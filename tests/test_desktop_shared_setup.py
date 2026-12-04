@@ -1,4 +1,4 @@
-"""The terminal and native app share one saved Desktop connection and allowlist."""
+"""Saved desktop configuration, setup and access policy."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ import pytest
 from typer.testing import CliRunner
 
 from mindroom.cli import desktop as desktop_cli
+from mindroom.constants import RuntimePaths
 from mindroom.desktop import native_config
+from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
     NativeCaptureConfig,
@@ -84,14 +86,15 @@ def _setup_args() -> list[str]:
     ]
 
 
-def test_cli_setup_is_visible_to_an_already_open_app(
+def test_cli_setup_stays_outside_native_account_storage(
     shared_setup: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A successful terminal claim publishes non-secret settings without restarting the helper."""
-    host = NativeDesktopHost(shared_setup, helper_version="test")
+    """Terminal setup does not publish an account to the native host."""
+    root = shared_setup.storage_root
+    host = NativeDesktopHost(RuntimePaths(root / "config.yaml", root, root / ".env", root), helper_version="test")
     monkeypatch.setattr(desktop_cli, "_pair_desktop", AsyncMock(return_value="verification"))
-    assert host.status()["config"]["state"] == "missing"
+    assert host.status()["accounts"] == {}
 
     result = CliRunner().invoke(desktop_cli.desktop_app, [*_setup_args(), "--allow-app", "com.apple.TextEdit"])
 
@@ -100,7 +103,7 @@ def test_cli_setup_is_visible_to_an_already_open_app(
     assert saved.allowed_agent_names == ("mind",)
     assert saved.allowed_requester_ids == ("@person:example.org",)
     assert saved.allowed_app_ids == ("com.apple.TextEdit",)
-    assert host.status()["config"]["controller_device_id"] == "CLOUD"
+    assert host.status()["accounts"] == {}
     assert "short-lived-code" not in repr(saved.to_payload())
     assert "private-token" not in repr(host.status())
 
@@ -313,15 +316,17 @@ def test_cli_run_keeps_relative_browser_path_support(
     assert browser.user_data_dir == root.resolve()
 
 
-def test_idle_host_refreshes_external_changes_and_removal(shared_setup: SimpleNamespace) -> None:
-    """Polling follows the shared file instead of retaining a stale allowlist."""
-    path = native_config_path(shared_setup.storage_root)
+def test_idle_host_refreshes_external_changes_and_removal(tmp_path: Path) -> None:
+    """Polling follows the account file instead of retaining a stale allowlist."""
+    key = desktop_account_key("https://example.org", "@person:example.org")
+    path = native_config_path(tmp_path / "accounts" / key)
     first = save_native_config(path, _config(), expected_revision=0)
-    host = NativeDesktopHost(shared_setup, helper_version="test")
+    paths = RuntimePaths(tmp_path / "config.yaml", tmp_path, tmp_path / ".env", tmp_path)
+    host = NativeDesktopHost(paths, helper_version="test")
     save_native_config(path, replace(first, allowed_app_ids=("com.example.New",)), expected_revision=first.revision)
-    assert host.status()["config"]["allowed_app_ids"] == ["com.example.New"]
+    assert host.status()["accounts"][key]["config"]["allowed_app_ids"] == ["com.example.New"]
     path.unlink()
-    assert host.status()["config"]["state"] == "missing"
+    assert host.status()["accounts"][key]["config"]["state"] == "missing"
 
 
 @pytest.mark.parametrize("command", ["setup", "run"])
@@ -365,7 +370,7 @@ def test_access_saves_folders_and_shell_for_the_native_loader_and_run(
     shared_setup: SimpleNamespace,
     run_bridge: AsyncMock,
 ) -> None:
-    """Terminal access edits reach the app's loader and the next run, and leave every other setting alone."""
+    """Terminal access edits reach the next run, and leave every other setting alone."""
     path = native_config_path(shared_setup.storage_root)
     previous = save_native_config(path, _config(), expected_revision=0)
     folder = _folder(shared_setup)
@@ -382,9 +387,6 @@ def test_access_saves_folders_and_shell_for_the_native_loader_and_run(
     assert str(folder) in _shown(result.output)
     assert "Shell command requests: enabled" in _shown(result.output)
     assert "full access" in _shown(result.output)
-    host_config = NativeDesktopHost(shared_setup, helper_version="test").status()["config"]
-    assert host_config["file_roots"] == [str(folder)]
-    assert host_config["shell_enabled"] is True
 
     run = CliRunner().invoke(desktop_cli.desktop_app, ["run"])
 

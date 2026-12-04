@@ -82,12 +82,15 @@ class ExtensionCDPRelay:
         peer: ExtensionPeer,
         *,
         rpc_timeout_seconds: float = 30.0,
+        scoped_cleanup: bool = False,
+        known_tab_ids: set[int] | None = None,
         on_tab_detached: Callable[[int, str], None] | None = None,
         on_tab_removed: Callable[[int], None] | None = None,
         on_peer_disconnect: Callable[[], None] | None = None,
     ) -> None:
         self._hub, self._peer = hub, peer
         self._rpc_timeout_seconds = rpc_timeout_seconds
+        self._scoped_cleanup = scoped_cleanup
         self._on_tab_detached, self._on_tab_removed = on_tab_detached, on_tab_removed
         self._on_peer_disconnect = on_peer_disconnect
         self._token = secrets.token_urlsafe(32)
@@ -98,6 +101,9 @@ class ExtensionCDPRelay:
         self._submitted_attachment: asyncio.Task[_TabSession] | None = None
         self._invalidated = False
         self._tab_sessions: dict[int, _TabSession] = {}
+        self._attached_tab_ids: set[int] = set()
+        self._known_tab_ids = known_tab_ids if known_tab_ids is not None else set()
+        self._retire_registration: Callable[[], tuple[set[int], ...]] | None = None
         self._session_to_tab: dict[str, int] = {}
         self._target_to_tab: dict[str, int] = {}
         self._child_sessions: dict[str, _ChildSession] = {}
@@ -136,7 +142,10 @@ class ExtensionCDPRelay:
         await runner.setup()
         try:
             await web.TCPSite(runner, "127.0.0.1", 0).start()
-            self._port, self._runner = _bound_port(runner), runner
+            async with self._peer.relay_retirement:
+                self._require_current()
+                self._port, self._runner = _bound_port(runner), runner
+                self._retire_registration = self._hub.register_relay(self._peer, self._attached_tab_ids)
         except BaseException:
             await runner.cleanup()
             raise
@@ -164,19 +173,39 @@ class ExtensionCDPRelay:
                 for site in self._runner.sites:
                     with suppress(Exception):
                         await site.stop()
-            if self._peer.connected:
-                async with self._peer.relay_retirement:
-                    return await self._detach_all(close_agent_tabs=close_agent_tabs)
-            return frozenset()
+            async with self._peer.relay_retirement:
+                others = self._unregister()
+                if not self._peer.connected:
+                    return frozenset()
+                if self._scoped_cleanup or others:
+                    return await self._detach_own_tabs(others, close_agent_tabs=close_agent_tabs)
+                return await self._detach_all(close_agent_tabs=close_agent_tabs)
         finally:
+            self._unregister()
             await self._close_transport()
 
+    def _unregister(self) -> tuple[set[int], ...]:
+        retire, self._retire_registration = self._retire_registration, None
+        return retire() if retire is not None else ()
+
+    async def _detach_own_tabs(self, others: tuple[set[int], ...], *, close_agent_tabs: bool) -> frozenset[int]:
+        candidates = self._attached_tab_ids | (self._known_tab_ids if close_agent_tabs else set())
+        exclusive = candidates.difference(*others)
+        removed: set[int] = set()
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
+                for tab_id in sorted(exclusive):
+                    with suppress(ExtensionRPCError, OSError):
+                        # Ask Chrome to check *current* ownership so keeping the tab beats cached ownership.
+                        params = {"tabId": tab_id, **({"closeAgentTab": True} if close_agent_tabs else {})}
+                        result = await self._peer.request("tabs.detach", params)
+                        if isinstance(result, dict) and result.get("removedTabIds") == [tab_id]:
+                            if close_agent_tabs:
+                                self._known_tab_ids.discard(tab_id)
+                            removed.add(tab_id)
+        return frozenset(removed)
+
     async def _detach_all(self, *, close_agent_tabs: bool) -> frozenset[int]:
-        # Old workers snapshot only completed attachments. Settle admitted setup before detaching.
-        if self._peer.connected and (setup := self._submitted_attachment) is not None:
-            await asyncio.wait((setup,))
-        if not self._peer.connected:
-            return frozenset()
         # Older workers drop ownership before Chrome confirms removal. Detach only on those peers.
         close_agent_tabs = close_agent_tabs and not is_extension_version_outdated(
             self._peer.extension_version,
@@ -216,6 +245,7 @@ class ExtensionCDPRelay:
         ):
             mapping.clear()
         self._browser_sessions.clear()
+        self._attached_tab_ids.clear()
 
     def _require_current(self) -> None:
         if self._stopped or self._invalidated or not self._peer.connected:
@@ -265,13 +295,8 @@ class ExtensionCDPRelay:
 
         def register(result: object, error: ExtensionRPCError | None) -> None:
             nonlocal attached
-            if (
-                not (self._stopped or self._invalidated)
-                and error is None
-                and isinstance(result, dict)
-                and (method != "tabs.attach" or result.get("tabId") == params["tabId"])
-            ):
-                attached = self._attach_from_payload(result, announce=method == "tabs.create")
+            if error is None and isinstance(result, dict):
+                attached = self._register_rpc_attachment(method, params.get("tabId"), result)
 
         def admit() -> None:
             if before_send is not None:
@@ -279,7 +304,8 @@ class ExtensionCDPRelay:
             self._submitted_attachment = asyncio.current_task()  # Under the peer's write lock.
 
         async def setup() -> _TabSession:
-            async with self._attach_gate:
+            # Serialize physical attachment with retirement so no sibling can attach a tab as it is detached.
+            async with self._attach_gate, self._peer.relay_retirement:
                 self._require_current()
                 if method == "tabs.attach" and (existing := self._tab_sessions.get(params["tabId"])) is not None:
                     if self._auto_attach:
@@ -295,6 +321,22 @@ class ExtensionCDPRelay:
                 return attached
 
         return await self._await_attachment(setup())
+
+    def _register_rpc_attachment(
+        self,
+        method: str,
+        requested_tab: object,
+        result: dict[str, Any],
+    ) -> _TabSession | None:
+        tab_id = result.get("tabId")
+        if not _is_int(tab_id) or (method == "tabs.attach" and tab_id != requested_tab):
+            return None
+        # A sent attach can still complete during stop; own it for scoped cleanup without publishing a Page.
+        self._attached_tab_ids.add(tab_id)
+        self._known_tab_ids.add(tab_id)
+        if self._stopped or self._invalidated:
+            return None
+        return self._attach_from_payload(result, announce=method == "tabs.create")
 
     async def _await_attachment(self, setup: Coroutine[Any, Any, _TabSession]) -> _TabSession:
         def settled(done: asyncio.Task[_TabSession]) -> None:
@@ -415,6 +457,8 @@ class ExtensionCDPRelay:
             **({"openerId": opener_target_id} if opener_target_id else {}),
         }
         session = _TabSession(chrome_tab_id, f"mr-tab-{uuid4().hex[:16]}", target_id, normalized, agent_created=owned)
+        self._attached_tab_ids.add(chrome_tab_id)
+        self._known_tab_ids.add(chrome_tab_id)
         self._tab_sessions[chrome_tab_id] = session
         self._session_to_tab[session.session_id] = chrome_tab_id
         self._target_to_tab[target_id] = chrome_tab_id
@@ -478,6 +522,7 @@ class ExtensionCDPRelay:
         return next((child for child in reversed(self._child_sessions.values()) if child.target_id == target_id), None)
 
     def _cleanup_and_detach_tab(self, chrome_tab_id: int) -> None:
+        self._attached_tab_ids.discard(chrome_tab_id)
         if (session := self._tab_sessions.pop(chrome_tab_id, None)) is None:
             return
         self._session_to_tab.pop(session.session_id, None)
@@ -571,8 +616,8 @@ class ExtensionCDPRelay:
             if parent_session_id is None:
                 async with self._attach_gate:
                     self._auto_attach = True
-                    for session in list(self._tab_sessions.values()):
-                        self._emit_attached(session)
+                    for attached in list(self._tab_sessions.values()):
+                        self._emit_attached(attached)
             return {}
         if method in {"Target.setDiscoverTargets", "Browser.setDownloadBehavior"}:
             return {}
@@ -777,12 +822,21 @@ class ExtensionCDPRelay:
                 with suppress(Exception):
                     self._on_tab_detached(tab_id, str(params[1]) if len(params) >= 2 else "detached")
         elif method == "chrome.tabs.onRemoved" and _is_int(first):
+            self._known_tab_ids.discard(first)
             self._cleanup_and_detach_tab(first)
             if self._on_tab_removed is not None:
                 with suppress(Exception):
                     self._on_tab_removed(first)
-        elif method in {"chrome.tabs.onPopupAttached", "extension.userAttachTab"} and isinstance(first, dict):
+        elif method == "chrome.tabs.onPopupAttached" and isinstance(first, dict):
+            self._attach_popup(first)
+        elif method == "extension.userAttachTab" and isinstance(first, dict):
             self._attach_from_payload(first)
+
+    def _attach_popup(self, payload: dict[str, Any]) -> None:
+        # The hub broadcasts popup events; only relays attached to the opener share the popup.
+        opener_id = payload.get("openerTabId")
+        if _is_int(opener_id) and opener_id in self._tab_sessions:
+            self._attach_from_payload(payload)
 
     def _handle_debugger_event(self, source: dict[str, Any], cdp_method: str, cdp_params: dict[str, Any]) -> None:
         tab_id = source.get("tabId")

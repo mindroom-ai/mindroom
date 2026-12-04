@@ -100,17 +100,15 @@ def main() -> None:
         _, response = _run_status(executable, state)
         assert response["ok"] is True, response
         status = response["result"]["status"]
-        assert status["config"]["state"] == "missing", response
-        assert status["bridge"]["state"] == "stopped", response
-        assert status["browser"]["mode"] == "extension", response
-        assert status["browser"]["runtime"] == "available", response
-        assert status["browser"]["stable_targeting"] is True, response
+        assert status["accounts"] == {}, response
+        assert status["device"]["helper"]["state"] == "running", response
         for permission in ("accessibility", "screen_recording"):
-            assert status["permissions"][permission]["state"] in {"granted", "missing"}, response
+            assert status["device"]["permissions"][permission]["state"] in {"granted", "missing"}, response
 
     with tempfile.TemporaryDirectory(prefix="mindroom-helper-smoke-cdp-") as directory:
         cdp_state = Path(directory)
-        bridge_dir = cdp_state / "storage" / "desktop_bridge"
+        account_key = hashlib.sha256(b'["https://example.org","@desktop:example.org"]').hexdigest()
+        bridge_dir = cdp_state / "storage" / "accounts" / account_key / "desktop_bridge"
         bridge_dir.mkdir(parents=True, mode=0o700)
         native_config = bridge_dir / "native_config.json"
         native_config.write_text(
@@ -137,7 +135,7 @@ def main() -> None:
         native_config.chmod(0o600)
         _, cdp_response = _run_status(executable, cdp_state)
         assert cdp_response["ok"] is True, cdp_response
-        cdp_status = cdp_response["result"]["status"]
+        cdp_status = cdp_response["result"]["status"]["accounts"][account_key]
         assert cdp_status["config"]["state"] == "ready", cdp_response
         assert cdp_status["browser"]["configured"] is True, cdp_response
         assert cdp_status["browser"]["mode"] == "cdp", cdp_response

@@ -17,19 +17,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from mindroom.legacy_streaming import has_legacy_terminal_suffix, strip_legacy_terminal_suffixes
 from mindroom.reply_lifecycle import NoteKind
-from mindroom.streaming import (
-    CANCELLED_RESPONSE_NOTE,
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
-    INTERRUPTED_RESPONSE_NOTE,
-    PROGRESS_PLACEHOLDER,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    TEAM_PROGRESS_PLACEHOLDER,
-    clean_partial_reply_text,
-    format_stream_error_note,
-)
 from mindroom.tool_system.events import (
     ToolTraceEntry,
     complete_pending_tool_block,
@@ -41,6 +33,84 @@ from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_tur
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+PROGRESS_PLACEHOLDER = "Thinking..."
+TEAM_PROGRESS_PLACEHOLDER = "🤝 Team Response: Thinking..."
+CANCELLED_RESPONSE_NOTE = "**[Response cancelled by user]**"
+INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted]**"
+RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
+CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
+STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
+
+
+def format_stream_error_note(error: Exception | str) -> str:
+    """Return a concise user-facing note for stream-time exceptions."""
+    normalized_error = " ".join(str(error).split())
+    if not normalized_error:
+        return f"{STREAM_ERROR_RESPONSE_NOTE}. Please retry.]**"
+    if len(normalized_error) > 220:
+        normalized_error = f"{normalized_error[:219]}…"
+    return f"{STREAM_ERROR_RESPONSE_NOTE}: {normalized_error}]**"
+
+
+# The notes that end a reply a Stop, a restart, or an interruption cut short, in the order their stripping checks them.
+_PARTIAL_REPLY_NOTES = (
+    CANCELLED_RESPONSE_NOTE,
+    INTERRUPTED_RESPONSE_NOTE,
+    RESTART_INTERRUPTED_RESPONSE_NOTE,
+    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
+)
+
+
+def is_interrupted_partial_reply(text: object) -> bool:
+    """Return True when text carries a terminal interrupted partial-reply marker."""
+    if not isinstance(text, str):
+        return False
+    trimmed_text = text.rstrip()
+    return (
+        has_legacy_terminal_suffix(trimmed_text)
+        or trimmed_text.endswith(_PARTIAL_REPLY_NOTES)
+        or (STREAM_ERROR_RESPONSE_NOTE in trimmed_text)
+    )
+
+
+def clean_partial_reply_text(text: str) -> str:
+    """Strip partial-reply status notes from persisted text."""
+    cleaned = strip_legacy_terminal_suffixes(text.rstrip())
+
+    while True:
+        matched = next((marker for marker in _PARTIAL_REPLY_NOTES if cleaned.endswith(marker)), None)
+        if matched is None:
+            break
+        cleaned = cleaned[: -len(matched)].rstrip()
+
+    if STREAM_ERROR_RESPONSE_NOTE in cleaned:
+        cleaned = cleaned.split(STREAM_ERROR_RESPONSE_NOTE, 1)[0].rstrip()
+
+    if cleaned in {PROGRESS_PLACEHOLDER, TEAM_PROGRESS_PLACEHOLDER} or not any(char.isalnum() for char in cleaned):
+        return ""
+    return cleaned
+
+
+def build_restart_interrupted_body(text: str, note: str = RESTART_INTERRUPTED_RESPONSE_NOTE) -> str:
+    """Return restart-note text for a stale in-progress message body."""
+    stripped_text = text.rstrip()
+    if not stripped_text or stripped_text == PROGRESS_PLACEHOLDER:
+        return note
+    if stripped_text.endswith(note):
+        return stripped_text
+    return f"{stripped_text}\n\n{note}"
+
+
+class ProgressPermission(Enum):
+    """What a reply's records allow for one direct progress edit."""
+
+    SEND = "send"
+    # An earlier durable write of the reply is unresolved, and a later edit shows this progress; or a Stop is
+    # recorded, and its note is the only write left.
+    DEFER = "defer"
+    REFUSE = "refuse"
+
 
 _PRESENTATION_VERSION = 1
 AGENT_PLACEHOLDER = PROGRESS_PLACEHOLDER
@@ -169,6 +239,33 @@ def render_body(presentation: Presentation) -> tuple[str, tuple[ToolTraceEntry, 
     return (body or presentation.placeholder), trace
 
 
+def with_display_body(presentation: Presentation, body: str, trace: tuple[ToolTraceEntry, ...]) -> Presentation:
+    """Freeze a whole display body separately from the canonical segments that produced it."""
+    return replace(presentation, segments=(Segment(kind="answer", text=body, tool_trace=trace),), trailing_note=None)
+
+
+def render_stream_body(
+    presentation: Presentation,
+    span: Segment,
+    *,
+    has_base: bool,
+) -> tuple[str, tuple[ToolTraceEntry, ...]]:
+    """Render the entire streamed answer without trimming the active span's open end."""
+    if not has_base:
+        return span.text, span.tool_trace
+    body, trace = render_body(presentation)
+    stripped = span.text.rstrip()
+    if (
+        presentation.trailing_note is None
+        and presentation.segments
+        and presentation.segments[-1] is span
+        and stripped
+        and stripped != presentation.placeholder
+    ):
+        body += span.text[len(stripped) :]
+    return body, trace
+
+
 def _terminal_status(state: str) -> Literal["completed", "cancelled", "error"]:
     if state == "completed":
         return "completed"
@@ -244,10 +341,15 @@ def after_restart(possibly_shown: Presentation, *, config_change: bool = False) 
 
 
 def with_answer(presentation: Presentation, answer: Segment) -> Presentation:
-    """Return the presentation with this span's answer segment set, appended after older ones."""
+    """Set this span's answer, preserving a continued answer during approval resume until there is output.
+
+    Blank text without trace or team state is not output. An empty team state still counts.
+    """
     if answer.kind != "answer":
         msg = "Only an answer segment can be a span's answer"
         raise ValueError(msg)
+    if not answer.text.strip() and not answer.tool_trace and answer.team_state is None:
+        return presentation
     segments = list(presentation.segments)
     if segments and segments[-1].kind == "answer" and segments[-1].span_id == answer.span_id:
         segments[-1] = answer

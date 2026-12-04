@@ -904,15 +904,6 @@ def test_unreadable_oauth_credentials_leave_agent_reset_tool_available(
     assert "reset_oauth_connection" in {function.name for function in toolkits["oauth_connections"].functions}
 
 
-def test_restricted_agent_omits_tool_execution_environment() -> None:
-    """Restricted in-process agents should not advertise unavailable capabilities."""
-    config = _test_config()
-
-    agent = _create_agent_for_test("general", config=config, disable_runtime_capabilities=True)
-
-    assert "## Tool Execution Environment" not in _role(agent)
-
-
 def test_hidden_tool_calls_prompt_is_injected() -> None:
     """Agents with hidden tool calls get a prompt hint to avoid narrating tool usage."""
     config = _test_config()
@@ -4392,96 +4383,6 @@ async def test_create_agent_runs_plugin_tool_hooks_for_generated_functions(tmp_p
 
     assert "[TOOL CALL DECLINED]" in str(skill_result.content)
     assert "SKILL BODY" not in str(skill_result.content)
-
-
-def test_create_agent_disable_runtime_capabilities_omits_all_tools_and_skills(
-    tmp_path: Path,
-) -> None:
-    """Restricted in-process agent construction should reuse persona/model without capabilities."""
-    config = _test_config()
-    config.agents["general"].tools = ["memory", "calculator"]
-    workspace = agent_workspace_root_path(tmp_path, "general")
-    workspace.mkdir(parents=True, exist_ok=True)
-    (workspace / "SOUL.md").write_text("Private workspace directive.", encoding="utf-8")
-    config.agents["general"].context_files = ["SOUL.md"]
-    runtime_paths = _runtime_paths(tmp_path)
-    config = _bind_runtime_paths(config, runtime_paths)
-    built_tools: list[str] = []
-
-    def fake_build_agent_toolkit(tool_name: str, **_kwargs: object) -> None:
-        built_tools.append(tool_name)
-
-    with (
-        patch("mindroom.tool_system.toolkit_builder.build_agent_toolkit", side_effect=fake_build_agent_toolkit),
-        patch("mindroom.agents._load_agent_skills") as load_agent_skills,
-    ):
-        agent = create_agent(
-            "general",
-            config=config,
-            runtime_paths=runtime_paths,
-            execution_identity=None,
-            disable_runtime_capabilities=True,
-            knowledge=None,
-            model=turn_model(config, runtime_paths, "general"),
-            plugins=config_plugins(config, runtime_paths),
-        )
-
-    assert built_tools == []
-    load_agent_skills.assert_not_called()
-    assert agent.spec.toolkits == ()
-    assert agent.prompt.skills_block is None
-    assert "Private workspace directive." not in _role(agent)
-    assert "## Personality Context" not in _role(agent)
-
-
-def test_create_agent_disable_runtime_capabilities_does_not_materialize_private_workspace(
-    tmp_path: Path,
-) -> None:
-    """Restricted in-process agent construction should resolve private paths without creating state."""
-    template_dir = tmp_path / "template"
-    template_dir.mkdir(parents=True, exist_ok=True)
-    (template_dir / "PRIVATE.md").write_text("Private template file.", encoding="utf-8")
-
-    config = _test_config()
-    config.agents["general"].private = AgentPrivateConfig(
-        per="user",
-        root="mind_data",
-        template_dir=str(template_dir),
-    )
-    runtime_paths = _runtime_paths(tmp_path / "storage", config_path=tmp_path / "cfg" / "config.yaml")
-    config = _bind_runtime_paths(config, runtime_paths)
-    identity = ToolExecutionIdentity(
-        channel="matrix",
-        agent_name="general",
-        requester_id="@alice:example.org",
-        room_id="!room:example.org",
-        thread_id="$thread",
-        resolved_thread_id="$thread",
-        session_id="session-1",
-    )
-    runtime = resolve_agent_runtime(
-        "general",
-        config,
-        runtime_paths,
-        execution_identity=identity,
-        create=False,
-    )
-    assert runtime.workspace is not None
-    assert not runtime.workspace.root.exists()
-
-    agent = create_agent(
-        "general",
-        config=config,
-        runtime_paths=runtime_paths,
-        execution_identity=identity,
-        disable_runtime_capabilities=True,
-        knowledge=None,
-        model=turn_model(config, runtime_paths, "general"),
-        plugins=config_plugins(config, runtime_paths),
-    )
-
-    assert agent.spec.toolkits == ()
-    assert not runtime.workspace.root.exists()
 
 
 def test_config_rejects_unknown_agent_knowledge_base_assignment() -> None:

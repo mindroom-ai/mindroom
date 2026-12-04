@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import ssl as ssl_module
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import aiohttp
 import nio
 from nio.client.async_client import client_session
 from nio.client.base_client import logged_in_async
+from nio.store.database import DefaultStore, SqliteStore
+from yarl import URL
 
 from mindroom.constants import (
     RuntimePaths,
@@ -35,6 +39,10 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_transport", default=False)
+
+_SAME_ORIGIN_REDIRECT_LIMIT = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_POST_REDIRECT_TO_GET_STATUSES = frozenset({301, 302, 303})
 
 _PERMANENT_MATRIX_STARTUP_ERROR_CODES = frozenset(
     {
@@ -103,6 +111,26 @@ def single_attempt_transport() -> Iterator[None]:
         _SINGLE_ATTEMPT_TRANSPORT.reset(token)
 
 
+def _http_origin(url: URL) -> tuple[str, str, int | None]:
+    # yarl's port property includes the default when the URL omits a port.
+    return url.scheme.lower(), (url.raw_host or "").lower(), url.port
+
+
+def _same_origin_redirect(url: URL, location: str | None) -> URL | None:
+    if not location or not (location := location.strip()):
+        return None
+    try:
+        reference = URL(location)
+        if (reference.scheme or location.startswith("//")) and not reference.raw_host:
+            return None
+        target = url.join(reference)
+        if target.raw_user is None and target.raw_password is None and _http_origin(target) == _http_origin(url):
+            return target
+    except ValueError:
+        return None
+    return None
+
+
 class MindRoomAsyncClient(nio.AsyncClient):
     """Matrix client for MindRoom-specific encrypted event behavior."""
 
@@ -142,15 +170,26 @@ class MindRoomAsyncClient(nio.AsyncClient):
             await custom_headers.prepare()
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
+        # aiohttp keeps custom headers (including machine credentials) on cross-origin redirects.
+        allow_redirects = not custom_headers
         # nio retries connection errors while logging only "Timed out", so name the real cause here.
+        bound = self.config.request_timeout
+        no_total_timeout = timeout == 0 and not isinstance(timeout, bool) and bound > 0
         try:
-            if timeout == 0 and not isinstance(timeout, bool) and self.config.request_timeout > 0:
-                response = await self._send_without_total_timeout(
+            if not allow_redirects or no_total_timeout:
+                request_timeout = (
+                    aiohttp.ClientTimeout(total=None, connect=bound, sock_connect=bound, sock_read=bound)
+                    if no_total_timeout
+                    else aiohttp.ClientTimeout(total=bound if timeout is None else timeout)
+                )
+                response = await self._send_with_transport_policy(
                     method,
                     path,
                     data=data,
                     headers=headers,
                     trace_context=trace_context,
+                    request_timeout=request_timeout,
+                    allow_redirects=allow_redirects,
                 )
             else:
                 response = await super().send(method, path, data, headers, trace_context, timeout)
@@ -161,7 +200,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         return response
 
     @client_session
-    async def _send_without_total_timeout(
+    async def _send_with_transport_policy(
         self,
         method: str,
         path: str,
@@ -169,29 +208,64 @@ class MindRoomAsyncClient(nio.AsyncClient):
         data: None | str | AsyncDataT,
         headers: dict[str, str] | None,
         trace_context: object,
+        request_timeout: aiohttp.ClientTimeout,
+        allow_redirects: bool,
     ) -> aiohttp.ClientResponse:
-        """Send one ``timeout=0`` request with no total cap while still bounding connect and read stalls."""
+        """Send with explicit timeout and redirect policy rather than nio defaults."""
         assert self.client_session is not None
         request_headers = dict(headers) if headers is not None else {}
         if self.config.custom_headers is not None:
             request_headers.update(self.config.custom_headers)
-        bound = self.config.request_timeout
-        request_timeout = aiohttp.ClientTimeout(
-            total=None,
-            connect=bound,
-            sock_connect=bound,
-            sock_read=bound,
-        )
         request_ssl = self.ssl if self.ssl is not None else True
-        return await self.client_session.request(
-            method,
-            self.homeserver + path,
-            data=data,
-            ssl=request_ssl,
-            headers=request_headers,
-            trace_request_ctx=trace_context,
-            timeout=request_timeout,
-        )
+        url: str | URL = self.homeserver + path
+        remaining_redirects = _SAME_ORIGIN_REDIRECT_LIMIT
+        method = method.upper()
+        total = request_timeout.total
+        # aiohttp treats a nonpositive or absent total as unbounded.
+        deadline = monotonic() + total if total is not None and total > 0 else None
+        hop_timeout = request_timeout
+        while True:
+            if deadline is not None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    msg = "Matrix request exhausted its total timeout."
+                    raise TimeoutError(msg)
+                hop_timeout = aiohttp.ClientTimeout(
+                    total=remaining,
+                    connect=request_timeout.connect,
+                    sock_connect=request_timeout.sock_connect,
+                    sock_read=request_timeout.sock_read,
+                    ceil_threshold=request_timeout.ceil_threshold,
+                )
+            response = await self.client_session.request(
+                method,
+                url,
+                data=data,
+                ssl=request_ssl,
+                headers=request_headers,
+                trace_request_ctx=trace_context,
+                timeout=hop_timeout,
+                allow_redirects=allow_redirects,
+            )
+            if allow_redirects or not remaining_redirects or response.status not in _REDIRECT_STATUSES:
+                return response
+            target = _same_origin_redirect(response.url, response.headers.get("Location"))
+            if target is None:
+                return response
+            if response.status == 303 and method not in {"GET", "HEAD", "POST"}:
+                return response  # Do not turn a Matrix PUT or DELETE into a GET.
+            if response.status in _POST_REDIRECT_TO_GET_STATUSES and method == "POST":
+                method, data = "GET", None
+                request_headers = {
+                    key: value
+                    for key, value in request_headers.items()
+                    if key.lower() not in {"content-length", "content-type"}
+                }
+            elif data is not None and not isinstance(data, (bytes, str)):
+                return response  # A streamed body cannot safely be sent again.
+            response.release()
+            url = target
+            remaining_redirects -= 1
 
     @logged_in_async
     async def room_get_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
@@ -279,16 +353,32 @@ def maybe_ssl_context(
     return None
 
 
+_OLM_PATH_ESCAPES = str.maketrans(
+    {char: f"%{ord(char):02X}" for char in "%/\\\0" + (':<>"|?*' if os.name == "nt" else "")},
+)
+
+
 def olm_store_dir(user_id: str, runtime_paths: RuntimePaths) -> Path:
-    """Return the per-user encryption store directory."""
-    safe_user_id = user_id.replace(":", "_").replace("@", "")
+    """Return the per-user encryption store directory as one path component."""
+    safe_user_id = user_id.replace(":", "_").replace("@", "").translate(_OLM_PATH_ESCAPES)
+    if safe_user_id in {"", ".", ".."}:
+        msg = "Matrix user ID does not name an encryption store directory."
+        raise ValueError(msg)
     return encryption_keys_dir(runtime_paths=runtime_paths) / safe_user_id
+
+
+def olm_store_database(user_id: str, device_id: str) -> tuple[str, type[DefaultStore | SqliteStore]]:
+    """Return the database basename and the nio source store class for adoption."""
+    default_name = f"{user_id}_{device_id}.db"
+    safe_name = default_name.translate(_OLM_PATH_ESCAPES)
+    # DefaultStore derives legacy trust sidecars from the raw IDs, not the supplied database name.
+    return safe_name, DefaultStore if safe_name == default_name else SqliteStore
 
 
 def olm_store_exists(user_id: str, device_id: str, runtime_paths: RuntimePaths) -> bool:
     """Return whether the persisted olm store for one device is present on disk."""
-    # nio's SqliteStore names its database {user_id}_{device_id}.db inside store_path.
-    return (olm_store_dir(user_id, runtime_paths) / f"{user_id}_{device_id}.db").is_file()
+    database_name, _ = olm_store_database(user_id, device_id)
+    return (olm_store_dir(user_id, runtime_paths) / database_name).is_file()
 
 
 def matrix_client_config(
@@ -373,6 +463,7 @@ __all__ = [
     "matrix_client_config",
     "matrix_startup_error",
     "maybe_ssl_context",
+    "olm_store_database",
     "olm_store_dir",
     "olm_store_exists",
     "require_runtime_paths_arg",

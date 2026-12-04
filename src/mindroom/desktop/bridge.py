@@ -125,7 +125,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.accessibility import AccessibilityState
     from mindroom.desktop.command_journal import DesktopCommandJournalEntry
     from mindroom.desktop.protocol import EncryptedDesktopMedia
-    from mindroom.desktop.shell import DesktopShellRequest
+    from mindroom.desktop.shell import DesktopApprovalInterlock, DesktopShellRequest
 
 logger = get_logger(__name__)
 
@@ -335,6 +335,7 @@ class DesktopBridge:
     browser_provider: BrowserProvider | None = None
     filesystem: DesktopFilesystem | None = None
     shell: DesktopShell | None = None
+    approval_interlock: DesktopApprovalInterlock | None = None
     clock: Callable[[], float] = time.time
     monotonic_clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -986,9 +987,11 @@ class DesktopBridge:
                 self.shell.revoke(controller_key=key)
         return self.local_status()
 
-    async def stop(self) -> None:
-        """Fence admission, settle active work, and give recorded replies a bounded final delivery."""
+    def fence(self) -> None:
+        """Synchronously end admission, control and shell access before teardown waits."""
         with self._control_lock:
+            if not self._accepting:
+                return
             self._accepting = False
             for operation, key in self._active_controls.items():
                 if (
@@ -1002,7 +1005,12 @@ class DesktopBridge:
                 parked.cancel()
         self.revoke_local_control()
         if self.shell is not None:
-            # Pending approval can otherwise hold the shell lane until the command expires.
+            self.shell.fence()
+
+    async def stop(self) -> None:
+        """Fence admission, settle active work, and give recorded replies a bounded final delivery."""
+        self.fence()
+        if self.shell is not None:
             await self.shell.close()
         async with self._execution_lock, self._shell_start_lock:
             try:
@@ -2594,6 +2602,8 @@ class DesktopBridge:
 
     def _agent_input(self) -> AbstractContextManager[None]:
         """Keep app input and a shell approval card or prompt from ever being live at the same time."""
+        if self.approval_interlock is not None:
+            return self.approval_interlock.agent_input()
         return self.shell.agent_input() if self.shell is not None else nullcontext()
 
     def _required_gui_provider(self) -> DesktopProvider:

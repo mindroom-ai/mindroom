@@ -16,11 +16,14 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from fastapi import FastAPI
 from nio import LocalProtocolError
 from structlog.testing import capture_logs
 
 from mindroom import runtime_shutdown
 from mindroom.api import main as api_main
+from mindroom.api.app_state import ensure_app_state
+from mindroom.approval.manager import get_approval_store, shutdown_approval_manager
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
@@ -82,7 +85,9 @@ from mindroom.runtime_shutdown import (
     RuntimeShutdownIntent,
     ShutdownBudget,
 )
+from mindroom.slack.delivery import SlackRuntime
 from mindroom.slack.integration import bound_slack_runtime
+from mindroom.tool_jobs.instances import get_background_runtime
 from tests.bot_helpers import make_test_agent_bot
 from tests.reply_turn_helpers import runner_for
 
@@ -3269,6 +3274,59 @@ async def test_orchestrator_stop_cancels_all_tasks(tmp_path: Path, fleet_sync: _
         assert max(quiesce_indexes) < min(cancel_indexes)
         assert shutdown_order.index("catalog_drain") < shutdown_order.index("mcp_teardown")
         assert shutdown_order.index("catalog_drain") < shutdown_order.index("entity_teardown")
+
+
+@pytest.mark.asyncio
+async def test_stop_fences_runtime_publication_from_late_startup_room_setup(tmp_path: Path) -> None:
+    """Detached startup cannot republish integrations, approvals, or job support during shutdown."""
+    app = FastAPI()
+    ensure_app_state(app)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    orchestrator.running = True
+    setup_entered = asyncio.Event()
+    finish_setup = asyncio.Event()
+    drained_slack_runtimes: list[SlackRuntime] = []
+    jobs_republished = False
+
+    async def hold_room_setup(_bots: list[AgentBot]) -> None:
+        setup_entered.set()
+        await finish_setup.wait()
+
+    async def drain(_timeout: float, *, owner: object, **_kwargs: object) -> None:
+        nonlocal jobs_republished
+        if isinstance(owner, SlackRuntime):
+            drained_slack_runtimes.append(owner)
+        if owner is orchestrator._mcp_catalog_change_task_owner:
+            # Approval shutdown and job quiescing are complete. Let any uncancelled startup resume now.
+            finish_setup.set()
+            await asyncio.wait_for(asyncio.gather(setup, return_exceptions=True), SETTLE_TIMEOUT_SECONDS)
+            jobs_republished = get_background_runtime(orchestrator.runtime_paths) is not None
+
+    with (
+        patch.object(api_main, "app", app),
+        patch.object(orchestrator._rooms, "setup", new=AsyncMock(side_effect=hold_room_setup)),
+        patch("mindroom.orchestrator.wait_for_background_tasks", new=drain),
+    ):
+        orchestrator._bind_integrations()
+        original_runtime = bound_slack_runtime(app)
+        assert original_runtime is not None
+        orchestrator._configure_approval_store_transport()
+        assert get_approval_store() is not None
+        bot = MagicMock(spec=AgentBot, running=True, first_sync_complete=True)
+        orchestrator._startup_maintenance.start([bot], orchestrator.config)
+        setup = orchestrator._startup_maintenance.task
+        assert setup is not None
+        try:
+            await asyncio.wait_for(setup_entered.wait(), SETTLE_TIMEOUT_SECONDS)
+            await orchestrator.stop()
+            assert bound_slack_runtime(app) is None
+            assert get_approval_store() is None
+            assert not jobs_republished
+            assert setup.cancelled()
+            assert drained_slack_runtimes == [original_runtime]
+        finally:
+            await orchestrator._startup_maintenance.cancel()
+            await shutdown_approval_manager()
 
 
 @pytest.mark.asyncio

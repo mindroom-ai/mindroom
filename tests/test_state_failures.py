@@ -19,7 +19,8 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.message_target import MessageTarget
-from mindroom.streaming import ProgressState, StreamingResponse
+from mindroom.reply_presentation import ProgressPermission
+from mindroom.streaming import StreamingResponse
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -205,7 +206,7 @@ async def test_shutdown_fenced_delivery_exception_and_non_final_stream_edit_log_
         target=MessageTarget.resolve(_ROOM_ID, None, "$src"),
         config=config,
         runtime_paths=runtime_paths,
-        progress_write_ahead=AsyncMock(),
+        progress_write_ahead=AsyncMock(return_value=ProgressPermission.SEND),
         progress_delivered=AsyncMock(),
     )
     stream.event_id = "$msg"
@@ -215,24 +216,8 @@ async def test_shutdown_fenced_delivery_exception_and_non_final_stream_edit_log_
     edit_client.room_send = AsyncMock(
         return_value=nio.RoomSendError("unknown error", room_id=_ROOM_ID, http_status=502),
     )
-    stream.terminal_edit = AsyncMock(return_value=None)
-    progress = ProgressState(text="x", tool_trace=(), presentation_state=None, placeholder_only=False)
+    stream.accumulated_text = "x"
     with capture_logs() as edit_logs:
-        await stream._send_content(
-            edit_client,
-            content={"msgtype": "m.text", "body": "x"},
-            display_text="x",
-            is_final=False,
-            progress=progress,
-        )
-        await stream._send_content(
-            edit_client,
-            content={"msgtype": "m.text", "body": "x"},
-            display_text="x",
-            is_final=True,
-            progress=progress,
-        )
+        assert not await stream._send_or_edit_message(edit_client)
     send_edit_logs = [entry for entry in edit_logs if entry["event"] == "matrix_message_send_failed"]
     assert [(entry["log_level"], entry["http_status"]) for entry in send_edit_logs] == [("warning", 502)]
-    failed_edits = [entry for entry in edit_logs if entry["event"] == "Failed to edit streaming message"]
-    assert [entry["log_level"] for entry in failed_edits] == ["warning", "error"]

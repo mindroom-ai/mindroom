@@ -12,7 +12,6 @@ import nio
 import pytest
 
 from mindroom import interactive
-from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
@@ -20,12 +19,11 @@ from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
     FinalDeliveryRequest,
-    FinalizeStreamedResponseRequest,
     ResponseIdentity,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.event_journal.models import DeliveryStage
-from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, StreamTransportOutcome
+from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.hooks import MessageEnvelope
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRecord, ToolExecution
@@ -39,8 +37,9 @@ from mindroom.post_response_effects import (
     ResponseOutcome,
     apply_post_response_effects,
 )
+from mindroom.reply_presentation import Segment
 from mindroom.response_sources import ResponseSources
-from mindroom.streaming import StreamingResponse, send_streaming_response
+from mindroom.streaming import StreamCompletion, send_streaming_response
 from tests.conftest import (
     bind_runtime_paths,
     ignore_final_delivery_handoff,
@@ -102,16 +101,6 @@ async def _empty_stream() -> AsyncIterator[str]:
         yield ""
 
 
-def _streaming_response(config: Config, records: FakeReplyRecords | None = None) -> StreamingResponse:
-    return StreamingResponse(
-        provenance=UNRESTRICTED_OUTPUT,
-        target=MessageTarget.resolve("!room:localhost", None, "$reply"),
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        **(records if records is not None else FakeReplyRecords()).hooks(),
-    )
-
-
 def _envelope() -> MessageEnvelope:
     return MessageEnvelope(
         source_event_id="$reply",
@@ -153,6 +142,7 @@ def _delivery_gateway(
 ) -> DeliveryGateway:
     config = _config(tmp_path)
     response_hooks = SimpleNamespace(
+        apply_final_response_transform=AsyncMock(side_effect=lambda **kwargs: SimpleNamespace(**kwargs)),
         apply_before_response=AsyncMock(
             return_value=SimpleNamespace(
                 response_text="final answer",
@@ -175,7 +165,7 @@ def _delivery_gateway(
             runtime_paths=runtime_paths_for(config),
             agent_name="code",
             logger=Mock(),
-            resolver=SimpleNamespace(deps=SimpleNamespace()),
+            resolver=SimpleNamespace(deps=SimpleNamespace(conversation_reader=make_conversation_reader_mock())),
             response_hooks=response_hooks,
             outbox=outbox or make_outbox_mock(),
             turn_handoff=ignore_final_delivery_handoff,
@@ -184,220 +174,12 @@ def _delivery_gateway(
 
 
 @pytest.mark.asyncio
-async def test_transport_terminal_first_send_fails_after_two_immediate_attempts(tmp_path: Path) -> None:
-    """A terminal first send that never lands fails after two immediate attempts, with no backoff sleep."""
-    config = _config(tmp_path)
-    mock_send = AsyncMock(side_effect=[None, None])
-    streaming = _streaming_response(config, FakeReplyRecords(send=mock_send))
-    streaming.accumulated_text = "hello"
-    sleep_mock = AsyncMock()
-
-    with patch("mindroom.streaming.asyncio.sleep", new=sleep_mock):
-        outcome = await streaming.finalize(_client())
-
-    assert mock_send.await_count == 2
-    sleep_mock.assert_not_awaited()
-    assert outcome.failed is True
-    assert outcome.last_physical_stream_event_id is None
-
-
-@pytest.mark.asyncio
-async def test_a_completed_first_event_answer_goes_through_the_durable_sender(tmp_path: Path) -> None:
-    """A stream with no placeholder still owes its answer a durable row.
-
-    When the placeholder was suppressed or its send failed, the answer is the
-    stream's first visible event and reaches the room through the send path.
-    Leaving that path on the plain sender makes exactly those answers
-    unrecoverable -- the ones whose turn already had a delivery problem.
-    """
-    delivered = DeliveredMatrixEvent(event_id="$answer", content_sent={"body": "complete answer"})
-    records = FakeReplyRecords(send=AsyncMock(return_value=delivered))
-    streaming = _streaming_response(_config(tmp_path), records)
-    streaming.event_id = None
-    streaming.accumulated_text = "complete answer"
-
-    outcome = await streaming.finalize(_client())
-
-    assert outcome.failed is False
-    [answer] = records.writes
-    assert (answer.kind, answer.event_id) == ("terminal", None)
-    assert answer.display_text == "complete answer"
-
-
-@pytest.mark.asyncio
-async def test_completed_terminal_ordinary_exception_keeps_immediate_retry(tmp_path: Path) -> None:
-    """Ordinary terminal failures keep the existing two immediate attempts."""
-    edit = AsyncMock(side_effect=RuntimeError("ordinary failure"))
-    streaming = _streaming_response(_config(tmp_path), FakeReplyRecords(edit=edit))
-    streaming.event_id = "$placeholder"
-    streaming.accumulated_text = "complete answer"
-    sleep_mock = AsyncMock()
-
-    with patch("mindroom.streaming.asyncio.sleep", new=sleep_mock):
-        outcome = await streaming.finalize(_client())
-
-    assert edit.await_count == 2
-    sleep_mock.assert_not_awaited()
-    assert outcome.failed is True
-
-
-@pytest.mark.asyncio
-async def test_transport_cancelled_terminal_update_does_not_sleep_behind_retry_backoff(tmp_path: Path) -> None:
-    """A stop landing on the terminal update ends it at once, without retry backoff, for its span exit to note."""
-    config = _config(tmp_path)
-    edit = AsyncMock(side_effect=asyncio.CancelledError("user-stop"))
-    streaming = _streaming_response(config, FakeReplyRecords(edit=edit))
-    streaming.event_id = "$placeholder"
-    streaming.accumulated_text = "complete answer"
-    sleep_mock = AsyncMock()
-    warning = MagicMock()
-
-    with (
-        patch("mindroom.streaming.asyncio.sleep", new=sleep_mock),
-        patch("mindroom.streaming.logger.warning", new=warning),
-        pytest.raises(asyncio.CancelledError, match="user-stop"),
-    ):
-        await streaming.finalize(_client())
-
-    edit.assert_awaited_once()
-    sleep_mock.assert_not_awaited()
-    warning.assert_called_once()
-    assert warning.call_args.kwargs["exc_info"] is True
-
-
-@pytest.mark.asyncio
-async def test_process_shutdown_stream_cancellations_do_not_format_tracebacks(
-    tmp_path: Path,
-) -> None:
-    """A saturated orderly stop must not synchronously render one traceback per stream."""
-    stream_count = 16
-    started = asyncio.Event()
-    entered = 0
-
-    async def blocked_edit(*_args: object, **_kwargs: object) -> None:
-        nonlocal entered
-        entered += 1
-        if entered == stream_count:
-            started.set()
-        await asyncio.Future()
-
-    streams = [_streaming_response(_config(tmp_path), FakeReplyRecords(edit=blocked_edit)) for _ in range(stream_count)]
-    for index, stream in enumerate(streams):
-        stream.event_id = f"$placeholder-{index}"
-        stream.accumulated_text = "partial answer"
-
-    warning = MagicMock()
-    with patch("mindroom.streaming.logger.warning", new=warning):
-        tasks = [asyncio.create_task(stream.finalize(_client())) for stream in streams]
-        await started.wait()
-        for task in tasks:
-            request_task_cancel(task, process_shutdown=True)
-        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-
-    assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
-    assert warning.call_count == len(streams)
-    assert all(call.kwargs["exc_info"] is False for call in warning.call_args_list)
-
-
-@pytest.mark.asyncio
-async def test_transport_failed_terminal_update_drops_committed_interactive_metadata(
-    tmp_path: Path,
-) -> None:
-    """Late terminal failures must not carry interactive metadata into a failed terminal outcome."""
-    config = _config(tmp_path)
-    records = FakeReplyRecords(
-        send=AsyncMock(
-            return_value=DeliveredMatrixEvent(
-                event_id="$interactive",
-                content_sent={"body": "Choose"},
-            ),
-        ),
-        edit=AsyncMock(return_value=None),
-    )
-    streaming = _streaming_response(config, records)
-    streaming.accumulated_text = """```interactive
-{"question":"Choose","options":[{"emoji":"✅","label":"Yes","value":"yes"}]}
-```"""
-
-    assert await streaming._send_or_edit_message(_client())
-
-    transport_outcome = await streaming.finalize(_client())
-
-    outcome = await _delivery_gateway(tmp_path).finalize_streamed_response(
-        FinalizeStreamedResponseRequest(
-            target=MessageTarget.resolve("!room:localhost", None, "$reply"),
-            stream_transport_outcome=transport_outcome,
-            initial_delivery_kind="sent",
-            identity=ResponseIdentity(
-                response_kind="ai",
-                response_envelope=_envelope(),
-                correlation_id="corr-interactive-preserved",
-                turn_id="turn-1",
-                sources=ResponseSources((_envelope().source_event_id,), (_envelope().source_event_id,)),
-            ),
-            tool_trace=None,
-            extra_content=None,
-        ),
-    )
-
-    assert transport_outcome.failed is True
-    assert transport_outcome.rendered_body is not None
-    assert outcome.option_map is None
-    assert outcome.options_list is None
-
-
-@pytest.mark.asyncio
-async def test_transport_failed_terminal_update_ignores_hidden_canonical_interactive_metadata(
-    tmp_path: Path,
-) -> None:
-    """Preserved visible streamed replies must not register interactive metadata from hidden canonical content."""
-    outcome = await _delivery_gateway(tmp_path).finalize_streamed_response(
-        FinalizeStreamedResponseRequest(
-            target=MessageTarget.resolve("!room:localhost", None, "$reply"),
-            stream_transport_outcome=StreamTransportOutcome(
-                last_physical_stream_event_id="$visible",
-                rendered_body="visible plain text",
-                visible_body_state="visible_body",
-                canonical_final_body_candidate="yes\n\n- ✅ approve",
-                failed=True,
-            ),
-            initial_delivery_kind="sent",
-            identity=ResponseIdentity(
-                response_kind="ai",
-                response_envelope=_envelope(),
-                correlation_id="corr-hidden-canonical-interactive",
-                turn_id="turn-1",
-                sources=ResponseSources((_envelope().source_event_id,), (_envelope().source_event_id,)),
-            ),
-            tool_trace=None,
-            extra_content=None,
-        ),
-    )
-
-    assert outcome.ending == Failed(FailureCause.DELIVERY_FAILED)
-    assert outcome.final_visible_body == "visible plain text"
-    assert dict(outcome.option_map or {}) == {}
-    assert list(outcome.options_list or ()) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("accepted", [True, False], ids=["landed", "failed"])
-async def test_transport_empty_adopted_placeholder_keeps_committed_placeholder(
-    tmp_path: Path,
-    *,
-    accepted: bool,
-) -> None:
-    """A completed placeholder-backed run with no visible text keeps the committed placeholder."""
+async def test_empty_stream_keeps_placeholder_for_span_exit(tmp_path: Path) -> None:
+    """Draining an empty stream reports the adopted placeholder without writing a terminal update."""
     config = _config(tmp_path)
     client = _client()
 
-    async def record_edit(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent | None:
-        if not accepted:
-            return None
-        content = _args[3]
-        return DeliveredMatrixEvent(event_id="$edit", content_sent=dict(content))
-
-    with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
+    with patch("mindroom.streaming.edit_message_result", new=AsyncMock()) as edit:
         outcome = await send_streaming_response(
             provenance=UNRESTRICTED_OUTPUT,
             client=client,
@@ -407,21 +189,24 @@ async def test_transport_empty_adopted_placeholder_keeps_committed_placeholder(
             response_stream=_empty_stream(),
             existing_event_id="$thinking",
             adopt_existing_placeholder=True,
-            **FakeReplyRecords(edit=record_edit).hooks(),
+            **FakeReplyRecords().hooks(),
         )
 
-    assert outcome.last_physical_stream_event_id == "$thinking"
-    assert outcome.failed is not accepted
-    assert outcome.rendered_body == "Thinking..."
-    assert outcome.visible_body_state == "placeholder_only"
+    assert outcome.event_id == "$thinking"
+    assert outcome.span.text == ""
+    assert outcome.acknowledged_body == "Thinking..."
+    assert outcome.acknowledged_visible_state == "placeholder_only"
+    edit.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_refused_final_edit_stays_owed_until_recovery(
+@pytest.mark.parametrize("existing_event_id", [None, "$placeholder"], ids=["create", "edit"])
+async def test_streamed_final_stays_owed_until_recovery(
     tmp_path: Path,
     journal_store: EventJournalStore,
+    existing_event_id: str | None,
 ) -> None:
-    """A refused final edit keeps the immutable FINAL owed without a competing error edit."""
+    """One foreground send attempts the frozen FINAL; only recovery resends it."""
     principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal)
     gateway = replace(gateway, deps=replace(gateway.deps, sending_device_id=lambda: "DEVICE"))
@@ -433,12 +218,15 @@ async def test_refused_final_edit_stays_owed_until_recovery(
         patch("mindroom.delivery_gateway.send_frozen_outcome", new=durable_edit),
         patch("mindroom.delivery_gateway.edit_message_outcome", new=failure_edit),
     ):
-        async with _reply_span(principal, placeholder_event_id="$placeholder"):
+        async with _reply_span(principal, placeholder_event_id=existing_event_id):
             outcome = await gateway.deliver_final(
                 FinalDeliveryRequest(
                     target=MessageTarget.resolve("!room:localhost", None, "$reply"),
-                    existing_event_id="$placeholder",
-                    response_text="final answer",
+                    existing_event_id=existing_event_id,
+                    stream_completion=StreamCompletion(
+                        span=Segment(kind="answer", text="final answer "),
+                        event_id=existing_event_id,
+                    ),
                     identity=ResponseIdentity(
                         response_kind="ai",
                         response_envelope=_envelope(),
@@ -461,8 +249,10 @@ async def test_refused_final_edit_stays_owed_until_recovery(
     assert not owed.retired
     assert not owed.permanently_failed
     assert owed.acknowledged_event_id is None
-    assert owed.edits_event_id == "$placeholder"
-    assert owed.payload["m.new_content"]["body"] == "final answer"
+    assert owed.edits_event_id == existing_event_id
+    visible = owed.payload["m.new_content"] if existing_event_id is not None else owed.payload
+    assert visible["body"] == "final answer "
+    assert visible["io.mindroom.stream_status"] == "completed"
     first_attempt = durable_edit.await_args
     durable_edit.return_value = DeliveredMatrixEvent("$final-edit", content_sent=owed.payload)
     with (
@@ -479,109 +269,8 @@ async def test_refused_final_edit_stays_owed_until_recovery(
     assert delivered.acknowledged_event_id == "$final-edit"
     assert delivered.payload == owed.payload
     assert delivered.transaction_id == owed.transaction_id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("shown", ["visible_body", "placeholder_only"])
-async def test_a_stream_whose_recorded_answer_was_refused_is_owed_like_a_whole_answer(
-    tmp_path: Path,
-    journal_store: EventJournalStore,
-    shown: str,
-) -> None:
-    """A stream whose terminal update recorded its answer before Matrix refused it leaves the answer owed to recovery.
-
-    This holds whether the stream had shown its text or only its placeholder.
-    """
-    principal = journal_store.principal("code@alice")
-    gateway = _delivery_gateway(tmp_path, principal)
-    identity = ResponseIdentity(
-        response_kind="ai",
-        response_envelope=_envelope(),
-        correlation_id="corr-refused-stream-final",
-        turn_id="turn-1",
-        sources=ResponseSources((_envelope().source_event_id,), (_envelope().source_event_id,)),
-    )
-    target = MessageTarget.resolve("!room:localhost", None, "$reply")
-    refused = AsyncMock(
-        return_value=MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup"),
-    )
-    with patch("mindroom.delivery_gateway.send_frozen_outcome", new=refused):
-        async with _reply_span(principal, placeholder_event_id="$placeholder"):
-            # The terminal update records the answer as the span's FINAL row before Matrix refuses it.
-            recorded = await gateway.deliver_final(
-                FinalDeliveryRequest(
-                    target=target,
-                    existing_event_id="$placeholder",
-                    response_text="final answer",
-                    identity=identity,
-                    tool_trace=None,
-                    extra_content=None,
-                ),
-            )
-            assert recorded.ending == Owed()
-            outcome = await gateway.finalize_streamed_response(
-                FinalizeStreamedResponseRequest(
-                    target=target,
-                    stream_transport_outcome=StreamTransportOutcome(
-                        last_physical_stream_event_id="$placeholder",
-                        rendered_body="final answer" if shown == "visible_body" else "Thinking...",
-                        visible_body_state=shown,
-                        canonical_final_body_candidate="final answer",
-                        failed=True,
-                    ),
-                    initial_delivery_kind="edited",
-                    identity=identity,
-                    tool_trace=None,
-                    extra_content=None,
-                ),
-            )
-
-    assert outcome.ending == Owed()
-    owed = await principal.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL)
-    assert owed is not None
-    assert owed.acknowledged_event_id is None
-    assert not owed.permanently_failed
-
-
-@pytest.mark.asyncio
-async def test_refused_final_send_stays_owed(
-    tmp_path: Path,
-    journal_store: EventJournalStore,
-) -> None:
-    """A refused final send leaves the answer owed to recovery."""
-    principal = journal_store.principal("code@alice")
-    gateway = _delivery_gateway(tmp_path, principal)
-    with patch(
-        "mindroom.delivery_gateway.send_frozen_outcome",
-        new=AsyncMock(
-            return_value=MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "homeserver hiccup"),
-        ),
-    ) as send:
-        async with _reply_span(principal):
-            outcome = await gateway.deliver_final(
-                FinalDeliveryRequest(
-                    target=MessageTarget.resolve("!room:localhost", None, "$reply"),
-                    existing_event_id=None,
-                    response_text="final answer",
-                    identity=ResponseIdentity(
-                        response_kind="ai",
-                        response_envelope=_envelope(),
-                        correlation_id="corr-refused-final-send",
-                        turn_id="turn-1",
-                        sources=ResponseSources((_envelope().source_event_id,), (_envelope().source_event_id,)),
-                    ),
-                    tool_trace=None,
-                    extra_content=None,
-                ),
-            )
-
-    send.assert_awaited_once()
-    assert outcome.ending == Owed()
-    assert outcome.final_visible_event_id is None
-    owed = await principal.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL)
-    assert owed is not None
-    assert owed.acknowledged_event_id is None
-    assert not owed.permanently_failed
+    gateway.deps.response_hooks.apply_final_response_transform.assert_awaited_once()
+    gateway.deps.response_hooks.apply_before_response.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -607,12 +296,12 @@ async def test_transport_final_event_only_body_uses_canonical_final_candidate(tm
             response_stream=final_only_stream(),
             existing_event_id="$thinking",
             adopt_existing_placeholder=True,
-            **FakeReplyRecords(edit=record_edit).hooks(),
+            **FakeReplyRecords().hooks(),
         )
 
-    assert outcome.failed is False
-    assert outcome.rendered_body == "Thinking..."
-    assert outcome.visible_body_state == "placeholder_only"
+    assert outcome.span.text == ""
+    assert outcome.acknowledged_body == "Thinking..."
+    assert outcome.acknowledged_visible_state == "placeholder_only"
     assert outcome.canonical_final_body_candidate == "hello from final event"
 
 
@@ -650,19 +339,21 @@ async def test_run_completed_content_does_not_rewrite_visible_stream_text(tmp_pa
             response_stream=tool_then_final_content(),
             existing_event_id="$placeholder",
             adopt_existing_placeholder=True,
-            **FakeReplyRecords(edit=record_edit).hooks(),
+            **FakeReplyRecords().hooks(),
         )
 
-    assert outcome.last_physical_stream_event_id == "$placeholder"
-    assert outcome.rendered_body is not None
-    assert outcome.rendered_body.startswith("Let me search...")
-    assert "🔧 `run_shell_command` [1]" in outcome.rendered_body
-    assert "Final answer" not in outcome.rendered_body
-    assert captured_edits[-1]["body"] == outcome.rendered_body
+    assert outcome.event_id == "$placeholder"
+    assert outcome.span.text.startswith("Let me search...")
+    assert "🔧 `run_shell_command` [1]" in outcome.span.text
+    assert "Final answer" not in outcome.span.text
+    assert captured_edits[-1]["body"] == outcome.acknowledged_body
 
 
 @pytest.mark.asyncio
-async def test_streamed_interactive_final_reply_registers_reactions_on_root_event(tmp_path: Path) -> None:
+async def test_streamed_interactive_final_reply_registers_reactions_on_root_event(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
     """A streamed final interactive block should register reactions on the displayed root event."""
     config = _config(tmp_path)
     target = MessageTarget.resolve("!room:localhost", "$thread-root", "$reply")
@@ -701,38 +392,43 @@ async def test_streamed_interactive_final_reply_registers_reactions_on_root_even
             response_stream=interactive_stream(),
             existing_event_id="$displayed-root",
             adopt_existing_placeholder=True,
-            interactive_creator_agent="code",
-            interactive_source_event_id="$source",
-            **FakeReplyRecords(edit=record_stream_edit).hooks(),
+            **FakeReplyRecords().hooks(),
         )
 
-    assert stream_outcome.last_physical_stream_event_id == "$displayed-root"
-    assert stream_outcome.rendered_body == formatted_interactive.formatted_text
-    assert stream_outcome.canonical_final_body_candidate == raw_interactive
-    assert len(captured_stream_edits) >= 2
-    assert all("io.mindroom.interactive" not in content for content in captured_stream_edits[:-1])
+    assert stream_outcome.event_id == "$displayed-root"
+    assert stream_outcome.acknowledged_body == formatted_interactive.formatted_text
+    assert stream_outcome.span.text == raw_interactive
+    assert all("io.mindroom.interactive" not in content for content in captured_stream_edits)
     assert captured_stream_edits[-1]["body"] == formatted_interactive.formatted_text
-    assert captured_stream_edits[-1]["io.mindroom.interactive"]["source_event_id"] == "$source"
-
     envelope = _envelope()
-    final_outcome = await _delivery_gateway(tmp_path, client=client).finalize_streamed_response(
-        FinalizeStreamedResponseRequest(
-            target=target,
-            stream_transport_outcome=stream_outcome,
-            initial_delivery_kind="sent",
-            identity=ResponseIdentity(
-                response_kind="ai",
-                response_envelope=envelope,
-                correlation_id="corr-streamed-interactive",
-                turn_id="turn-1",
-                sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
-            ),
-            tool_trace=None,
-            extra_content=None,
-        ),
-    )
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal, client=client)
+    # A different final provider body cannot replace streamed text or its question.
+    stream_outcome = replace(stream_outcome, canonical_final_body_candidate="```interactive\n{")
+    with patch(
+        "mindroom.delivery_gateway.send_frozen_outcome",
+        AsyncMock(return_value=DeliveredMatrixEvent("$final", {})),
+    ) as send:
+        async with _reply_span(principal, thread_id="$thread-root", placeholder_event_id="$displayed-root"):
+            final_outcome = await gateway.deliver_final(
+                FinalDeliveryRequest(
+                    target=target,
+                    stream_completion=stream_outcome,
+                    identity=ResponseIdentity(
+                        response_kind="ai",
+                        response_envelope=envelope,
+                        correlation_id="corr-streamed-interactive",
+                        turn_id="turn-1",
+                        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+                    ),
+                    tool_trace=None,
+                    extra_content=None,
+                ),
+            )
 
     assert final_outcome.ending == Completed()
+    assert send.await_args.args[2]["m.new_content"]["io.mindroom.interactive"]["source_event_id"] == "$reply"
+    assert final_outcome.delivery_kind == "sent"
     assert final_outcome.final_visible_event_id == "$displayed-root"
     assert final_outcome.final_visible_body == formatted_interactive.formatted_text
     assert dict(final_outcome.option_map or {}) == {
@@ -778,75 +474,6 @@ async def test_streamed_interactive_final_reply_registers_reactions_on_root_even
     assert reaction_targets == ["$displayed-root", "$displayed-root", "$displayed-root"]
     assert "$obsolete-edit" not in reaction_targets
     assert reaction_keys == ["✅", "❌", "🧪"]
-
-
-@pytest.mark.asyncio
-async def test_streamed_interactive_metadata_survives_unparseable_canonical_final_body(tmp_path: Path) -> None:
-    """Registration should use the same interactive parse that rendered the visible streamed body."""
-    config = _config(tmp_path)
-    target = MessageTarget.resolve("!room:localhost", "$thread-root", "$reply")
-    client = _client()
-    raw_interactive = (
-        "```interactive\n"
-        "{\n"
-        '  "question": "What next?",\n'
-        '  "options": [\n'
-        '    {"emoji": "🎙️", "label": "Transcribe audio", "value": "transcribe"},\n'
-        '    {"emoji": "📂", "label": "Inspect incoming", "value": "inspect"}\n'
-        "  ]\n"
-        "}\n"
-        "```"
-    )
-    formatted_interactive = interactive.parse_and_format_interactive(raw_interactive, extract_mapping=True)
-
-    async def interactive_stream() -> AsyncIterator[str]:
-        yield raw_interactive
-
-    edit = AsyncMock(return_value=DeliveredMatrixEvent("$edit", {}))
-    with patch("mindroom.streaming.edit_message_result", new=edit):
-        stream_outcome = await send_streaming_response(
-            provenance=UNRESTRICTED_OUTPUT,
-            client=client,
-            target=target,
-            config=config,
-            runtime_paths=runtime_paths_for(config),
-            response_stream=interactive_stream(),
-            existing_event_id="$displayed-root",
-            adopt_existing_placeholder=True,
-            **FakeReplyRecords(edit=edit).hooks(),
-        )
-
-    assert stream_outcome.rendered_body == formatted_interactive.formatted_text
-    stream_outcome = replace(
-        stream_outcome,
-        canonical_final_body_candidate='```interactive\n{"question": "What next?", "options": [',
-    )
-
-    final_outcome = await _delivery_gateway(tmp_path, client=client).finalize_streamed_response(
-        FinalizeStreamedResponseRequest(
-            target=target,
-            stream_transport_outcome=stream_outcome,
-            initial_delivery_kind="sent",
-            identity=ResponseIdentity(
-                response_kind="ai",
-                response_envelope=_envelope(),
-                correlation_id="corr-streamed-interactive-unparseable-canonical",
-                turn_id="turn-1",
-                sources=ResponseSources((_envelope().source_event_id,), (_envelope().source_event_id,)),
-            ),
-            tool_trace=None,
-            extra_content=None,
-        ),
-    )
-
-    assert final_outcome.final_visible_body == formatted_interactive.formatted_text
-    assert final_outcome.interactive_metadata is not None
-    assert dict(final_outcome.option_map or {}) == {
-        "🎙️": "transcribe",
-        "1": "transcribe",
-        "📂": "inspect",
-        "2": "inspect",
-    }
 
 
 @pytest.mark.asyncio
@@ -913,3 +540,149 @@ async def test_an_oversized_send_freezes_the_payload_matrix_receives(tmp_path: P
     # the homeserver's business; either way the row must hold the *prepared*
     # payload, because that is what goes on the wire and what a resend replays.
     assert len(frozen["body"]) < 100_000, "the row kept the oversized original"
+
+
+def _stream_request(completion: StreamCompletion) -> FinalDeliveryRequest:
+    envelope = _envelope()
+    return FinalDeliveryRequest(
+        target=MessageTarget.resolve("!room:localhost", None, envelope.source_event_id, room_mode=True),
+        stream_completion=completion,
+        identity=ResponseIdentity(
+            response_kind="ai",
+            response_envelope=envelope,
+            correlation_id="corr-stream-final",
+            turn_id="turn-1",
+            sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_final_only_answer_cannot_create_before_participation_is_approved(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """An undecided participant never runs whole-answer hooks or creates a FINAL from fallback text."""
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal)
+    completion = StreamCompletion(span=Segment(kind="answer", text=""), canonical_final_body_candidate="Answer")
+    request = replace(
+        _stream_request(completion),
+        allow_new_terminal_message=lambda: False,
+    )
+
+    async with _reply_span(principal):
+        outcome = await gateway.deliver_final(request)
+
+    assert outcome.ending == Failed(FailureCause.NOTHING_TO_SHOW)
+    assert await principal.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL) is None
+    gateway.deps.response_hooks.apply_before_response.assert_not_awaited()
+    gateway.deps.runtime.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suppress", [False, True], ids=["fallback", "suppressed"])
+async def test_an_explicit_empty_final_candidate_still_reaches_before_response(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    suppress: bool,
+) -> None:
+    """RunFinished with empty text is different from arriving at the end with no candidate at all."""
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal)
+    hooks = gateway.deps.response_hooks
+    hooks.apply_before_response.return_value.suppress = suppress
+    config = _config(tmp_path)
+    client = gateway.deps.runtime.client
+    client.room_send.return_value = _room_send_response("$answer")
+
+    async def final_only() -> AsyncIterator[RunFinished]:
+        yield RunFinished(RunRecord(run_id="run-empty-final", content=""))
+
+    completion = await send_streaming_response(
+        client,
+        _envelope().target,
+        config,
+        runtime_paths_for(config),
+        final_only(),
+        provenance=UNRESTRICTED_OUTPUT,
+        **FakeReplyRecords().hooks(),
+    )
+    assert completion.canonical_final_body_candidate == ""
+    async with _reply_span(principal):
+        outcome = await gateway.deliver_final(_stream_request(completion))
+
+    hooks.apply_before_response.assert_awaited_once()
+    assert hooks.apply_before_response.await_args.kwargs["response_text"] == ""
+    hooks.apply_final_response_transform.assert_not_awaited()
+    final = await principal.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL)
+    if suppress:
+        assert outcome.ending == Suppressed(Suppression.HOOK)
+        assert final is None
+        client.room_send.assert_not_awaited()
+    else:
+        assert outcome.ending == Completed()
+        assert final is not None
+        assert final.payload["body"] == "final answer"
+
+
+@pytest.mark.asyncio
+async def test_streamed_final_failure_before_enqueue_reports_only_the_acknowledged_answer(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+) -> None:
+    """A candidate prompt that never reaches the outbox is not reported as visible and cannot register reactions."""
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal)
+    prompt = '```interactive\n{"question":"Pick one", "options":[{"emoji":"✅", "label":"Yes", "value":"yes"}]}\n```'
+    completion = StreamCompletion(
+        span=Segment(kind="answer", text=prompt),
+        event_id="$existing",
+        acknowledged_body="Analyzing results.",
+        acknowledged_visible_state="visible_body",
+    )
+    refused = MatrixDeliveryFailure(MatrixDeliveryFailureKind.SEND_EXCEPTION, "cannot prepare Matrix event")
+    with patch.object(DeliveryGateway, "_capture_reply_row", AsyncMock(return_value=refused)) as capture:
+        async with _reply_span(principal, placeholder_event_id="$existing"):
+            outcome = await gateway.deliver_final(_stream_request(completion))
+
+    capture.assert_awaited_once()
+    assert "io.mindroom.interactive" in capture.await_args.args[2]
+    assert outcome.ending == Failed(FailureCause.DELIVERY_FAILED)
+    assert outcome.final_visible_event_id == "$existing"
+    assert outcome.final_visible_body == "Analyzing results."
+    assert outcome.interactive_metadata is None
+    assert "io.mindroom.interactive" not in (outcome.extra_content or {})
+    assert await principal.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transform_error", [False, True], ids=["blank", "failed"])
+async def test_a_blank_or_failing_final_transform_preserves_the_streamed_body(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    transform_error: bool,
+) -> None:
+    """Only a successful nonblank transform may replace the answer, and FINAL warns about an unclosed prompt."""
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal)
+    transform = gateway.deps.response_hooks.apply_final_response_transform
+    transform.side_effect = RuntimeError("transform failed") if transform_error else None
+    transform.return_value = SimpleNamespace(response_text="  \n")
+    original = 'Answer.\n\n```interactive\n{"question": "unfinished"'
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$answer", {}))
+    with (
+        patch("mindroom.delivery_gateway.send_frozen_outcome", send),
+        patch.object(interactive.logger, "warning") as warn,
+    ):
+        async with _reply_span(principal):
+            outcome = await gateway.deliver_final(
+                _stream_request(StreamCompletion(span=Segment(kind="answer", text=original))),
+            )
+
+    assert outcome.ending == Completed()
+    assert outcome.final_visible_body == original
+    assert send.await_args.args[2]["body"] == original
+    transform.assert_awaited_once()
+    warn.assert_called_once()
+    assert warn.call_args.args == ("Interactive block not parsed",)

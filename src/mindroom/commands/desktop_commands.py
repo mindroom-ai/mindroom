@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 import sqlite3
@@ -17,6 +18,7 @@ from mindroom.desktop.configuration import (
     desktop_configuration_state,
     desktop_disconnect_error,
     desktop_pairing_error,
+    desktop_pairing_owners,
 )
 from mindroom.desktop.credentials import (
     delete_desktop_credentials,
@@ -32,7 +34,12 @@ from mindroom.desktop.pairing import (
 )
 from mindroom.desktop.protocol import DesktopSetupDescriptor
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.matrix.room_membership import cached_member_ids, room_has_only
+from mindroom.matrix.room_membership import (
+    cached_joined_member_ids,
+    cached_member_ids,
+    ensure_room_membership_synced,
+    room_has_only,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -134,6 +141,44 @@ def desktop_room_agent(
     if len(answering) != 1:
         return None
     return answering[0] if eligibility_check(config, answering[0]) is None else None
+
+
+async def admits_desktop_revocation(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    room: nio.MatrixRoom,
+    *,
+    client: nio.AsyncClient | None,
+    agent_name: str,
+    requester_id: str,
+    args_text: str,
+) -> bool:
+    """Allow revocation without chat access only for an existing pairing in its private room."""
+    parsed = _parse_desktop_args(args_text)
+    if (
+        parsed is None
+        or parsed.operation != "disconnect"
+        or config.generated_agent_owners(agent_name) is None
+        or client is None
+    ):
+        return False
+    if not await ensure_room_membership_synced(client, room, sender_id=requester_id):
+        return False
+    joined = cached_joined_member_ids(room)
+    if requester_id not in joined or client.user_id not in joined:
+        return False
+    if desktop_room_agent(config, runtime_paths, room, requester_id, args_text=args_text) != agent_name:
+        return False
+    try:
+        saved = await asyncio.to_thread(
+            load_desktop_credentials,
+            get_runtime_credentials_manager(runtime_paths),
+            requester_id=requester_id,
+            agent_name=agent_name,
+        )
+    except CredentialsUnreadableError:
+        return False
+    return saved is not None
 
 
 def _validate_desktop_scope(scope: DesktopCommandScope) -> None:
@@ -313,6 +358,10 @@ def handle_desktop_command(args_text: str, *, scope: DesktopCommandScope) -> str
         return (
             f"❌ Desktop setup failed: Desktop command targets agent '{parsed.target_agent}', not '{scope.agent_name}'."
         )
+    if parsed.operation != "disconnect":
+        owners = desktop_pairing_owners(scope.config, scope.agent_name, scope.runtime_paths)
+        if owners is not None and scope.requester_id not in owners:
+            return "❌ Desktop setup failed: Only this agent's owners can set up or inspect its Desktop pairing."
     try:
         if parsed.operation in {"setup", "rotate"}:
             response = _setup_response(scope, explicit_agent=parsed.target_agent is not None)
@@ -335,4 +384,10 @@ def handle_desktop_command(args_text: str, *, scope: DesktopCommandScope) -> str
     return response
 
 
-__all__ = ["DesktopCommandScope", "chat_pairing_desktop_error", "desktop_room_agent", "handle_desktop_command"]
+__all__ = [
+    "DesktopCommandScope",
+    "admits_desktop_revocation",
+    "chat_pairing_desktop_error",
+    "desktop_room_agent",
+    "handle_desktop_command",
+]

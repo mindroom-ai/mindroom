@@ -303,7 +303,6 @@ def _credentialed_storage(tmp_path: Path, config: dict[str, Any]) -> None:
             "semantic memory_search needs a running MindRoom",
             id="semantic-memory",
         ),
-        pytest.param(lambda c, p: c.update(plugins=[_plugin(p)]), "plugins need a running MindRoom", id="plugins"),
         pytest.param(
             lambda c, _p: (
                 c.update(knowledge_graph={"model": "default"}) or c["agents"]["coder"].update(knowledge_graph=True)
@@ -556,7 +555,7 @@ import structlog
 if sys.argv[1] == "structlog":
     structlog.configure(wrapper_class=structlog.stdlib.BoundLogger, logger_factory=structlog.stdlib.LoggerFactory())
 
-from mindroom.headless import HeadlessConfigError, validate_config
+from mindroom.headless import validate_config
 from mindroom.logging_config import get_logger
 
 config = {
@@ -565,10 +564,7 @@ config = {
     "agents": {"coder": {"display_name": "Coder"}},
     "plugins": [sys.argv[2]],
 }
-try:
-    validate_config(config, agent="coder", storage=Path(sys.argv[3]))
-except HeadlessConfigError:
-    pass
+validate_config(config, agent="coder", storage=Path(sys.argv[3]))
 
 
 def fail(extra_header):

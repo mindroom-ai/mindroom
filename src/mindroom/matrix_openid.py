@@ -10,6 +10,7 @@ from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.constants import RuntimePaths, runtime_matrix_homeserver
 from mindroom.logging_config import get_logger
 from mindroom.matrix.server_features import homeserver_unstable_features
+from mindroom.matrix_identifiers import is_concrete_matrix_user_id, storable_matrix_id
 from mindroom.origins import deployment_origin, local_api_origin, normalized_origin
 from mindroom.requester_identity import runtime_matrix_domain
 
@@ -81,12 +82,30 @@ async def verify_matrix_openid(
     never comes from the request, whose `Host` header a replaying backend controls; `request_origin` only adds the fix
     to a failure's message.
     """
-    domain = runtime_matrix_domain(paths)
-    if token.matrix_server_name != domain:
+    if token.matrix_server_name != runtime_matrix_domain(paths):
         raise MatrixOpenIDError(401, "OpenID server does not match the configured Matrix server.")
+    return await _verify_openid_subject(
+        token.access_token,
+        paths,
+        audience=openid_audience(paths),
+        request_origin=request_origin,
+    )
+
+
+async def verify_unbound_matrix_openid(access_token: str, paths: RuntimePaths) -> str:
+    """Verify a standard Matrix OpenID token without a deployment audience or client session exchange."""
+    return await _verify_openid_subject(access_token, paths, audience=None)
+
+
+async def _verify_openid_subject(
+    access_token: str,
+    paths: RuntimePaths,
+    *,
+    audience: str | None,
+    request_origin: str | None = None,
+) -> str:
     url = runtime_matrix_homeserver(paths).rstrip("/") + "/_matrix/federation/v1/openid/userinfo"
-    params = {"access_token": token.access_token}
-    audience = openid_audience(paths)
+    params = {"access_token": access_token}
     if audience is not None:
         params[_AUDIENCE_PARAM] = audience
     try:
@@ -107,11 +126,12 @@ async def verify_matrix_openid(
         raise MatrixOpenIDError(503, "Matrix OpenID verifier is unavailable.") from None
     except (ValueError, UnicodeError):
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID response.") from None
-    subject = payload.get("sub") if isinstance(payload, dict) else None
-    if not isinstance(subject, str) or not subject.startswith("@") or ":" not in subject:
-        raise MatrixOpenIDError(401, "Invalid Matrix OpenID subject.")
-    localpart, subject_domain = subject[1:].split(":", 1)
-    if not localpart or subject_domain != domain or len(subject) > 255:
+    subject = storable_matrix_id(payload.get("sub")) if isinstance(payload, dict) else None
+    if (
+        subject is None
+        or not is_concrete_matrix_user_id(subject)
+        or subject.partition(":")[2] != runtime_matrix_domain(paths)
+    ):
         raise MatrixOpenIDError(401, "Invalid Matrix OpenID subject.")
     return subject
 

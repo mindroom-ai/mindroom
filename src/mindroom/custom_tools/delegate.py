@@ -37,11 +37,11 @@ from mindroom.delegation.workers import (
 from mindroom.tool_jobs.runtime import ManagedJobToolkit, get_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import current_tool_call
-from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
     current_budget_monitor,
     current_execution_identity,
     get_tool_runtime_context,
+    live_plugins,
 )
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_schema import closed_parameters
@@ -156,7 +156,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
     def _build_instructions(self) -> str:
         """Build toolkit instructions listing available delegation targets."""
         # The caller's own entry never repeats its configured role, which an authored copy must not see.
-        tools = config_plugins(self._config, self._runtime_paths).tools
+        tools = live_plugins(self._config, self._runtime_paths).tools
         lines = [
             f"{target_name}\n  - Yourself, run as a fresh copy."
             if target_name == self._agent_name

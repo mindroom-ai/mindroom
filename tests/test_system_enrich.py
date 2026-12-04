@@ -15,7 +15,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.final_delivery import Completed, FinalDeliveryOutcome, StreamTransportOutcome
+from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,
@@ -65,7 +65,7 @@ from tests.conftest import (
 from tests.delegation_helpers import turn_tool_context
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.reply_span_helpers import paused_for_approval
-from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, stream_transport
+from tests.response_runner_helpers import _bot, _noop_typing, _plain_request, _target, stream_completion
 from tests.test_reply_records_turns import (
     _acknowledge_selection,
     _answer,
@@ -84,6 +84,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.response_turn import ResponseTurnContext
+    from mindroom.streaming import StreamCompletion
 
 
 def _config(tmp_path: Path) -> Config:
@@ -550,10 +551,10 @@ async def test_agent_delivery_threads_system_enrichment_items(tmp_path: Path, st
         seen_items.append(ctx.system_enrichment_items)
         yield "handled"
 
-    async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+    async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamCompletion:
         response_stream = args[4]
         chunks = [str(chunk) async for chunk in response_stream]
-        return stream_transport("$response", "".join(chunks))
+        return stream_completion("$response", "".join(chunks))
 
     request = ResponseRequest(
         sources=ResponseSources(
@@ -587,7 +588,7 @@ async def test_agent_delivery_threads_system_enrichment_items(tmp_path: Path, st
             "mindroom.delivery_gateway.send_streaming_response",
             new=AsyncMock(side_effect=fake_send_streaming_response),
         ),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=AsyncMock(return_value=delivered)),
+        patch.object(DeliveryGateway, "deliver_final", new=AsyncMock(return_value=delivered)),
         patch_response_runner_module(
             typing_indicator=_noop_typing,
             stream_agent_response=fake_stream_agent_response,

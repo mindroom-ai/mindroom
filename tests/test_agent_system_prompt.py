@@ -82,7 +82,6 @@ def _build(
     tool_function_filter: Callable[[ToolFunction], bool] | None = None,
     agent_mode: AgentMode = "standard",
     persona: SubagentPersona | None = None,
-    disable_runtime_capabilities: bool = False,
 ) -> tuple[AgentBuild, RuntimePaths]:
     rp = _runtime_paths(tmp_path, process_env=process_env)
     payload: dict[str, Any] = {
@@ -112,7 +111,6 @@ def _build(
         tool_function_filter=tool_function_filter,
         agent_mode=agent_mode,
         persona=persona,
-        disable_runtime_capabilities=disable_runtime_capabilities,
     )
     return build, rp
 
@@ -380,7 +378,6 @@ def _secret_tool_hints(build: AgentBuild) -> list[str]:
         (("shell", *_SECRET_TOOLKITS), "eager", "run_shell_command", None),
         (("shell", "egress_credentials"), "eager", "broker-off", None),
         (("shell", *_SECRET_TOOLKITS), "eager", "broker-off", "TEMPORARY_SECRETS_PROMPT"),
-        (("shell", *_SECRET_TOOLKITS), "eager", "runtime-off", None),
         (("shell", *_SECRET_TOOLKITS), "eager", "workdir", "SECRET_TOOLS_PROMPT"),
     ],
 )
@@ -401,7 +398,6 @@ def test_secret_tool_prompt_gating(
             agent_cfg={"tools": list(toolkits) if discovery == "eager" else [{n: {"defer": True}} for n in toolkits]},
             native_tool_search=discovery == "native",
             process_env={"MINDROOM_EGRESS_BROKER_PORT": "off"} if constraint == "broker-off" else None,
-            disable_runtime_capabilities=constraint == "runtime-off",
             tool_function_filter=lambda fn: fn.name != constraint,
         )
     assert _secret_tool_hints(build) == ([PROMPT_DEFAULTS[prompt_name]] if prompt_name else [])

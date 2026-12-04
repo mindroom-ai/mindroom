@@ -3430,6 +3430,7 @@ def test_mac_perform_menu_shortcut_matches_enabled_items_and_fails_closed(
 ) -> None:
     """Match exact modifiers, distinguish a missing binding, and never press a disabled item."""
     backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
     services.attributes.update(
@@ -3639,6 +3640,7 @@ def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(
 ) -> None:
     """Depth-first per-menu walk prioritizes Edit so large Bookmarks/History menus cannot starve Cmd+F."""
     backend, services, _ = _fake_mac_backend()
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     bookmarks = [f"bm-{i}" for i in range(450)]
     for bm in bookmarks:

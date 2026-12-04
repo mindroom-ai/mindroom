@@ -20,7 +20,6 @@ from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
 )
-from mindroom.final_delivery import FinalDeliveryOutcome, StreamTransportOutcome
 from mindroom.hooks import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -35,9 +34,11 @@ from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport
+from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.streaming import StreamCompletion
 from mindroom.teams.formation import TeamIntent, TeamMemberStatus, TeamOutcome, TeamResolution, TeamResolutionMember
 from mindroom.teams.spec import TeamMode
 from mindroom.thread_summary.schedule import thread_summary_message_count_hint
@@ -90,6 +91,7 @@ if TYPE_CHECKING:
     from mindroom.constants import (
         RuntimePaths,
     )
+    from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.matrix.client_delivery import DeliveredMatrixEvent
     from mindroom.matrix.conversation_reads import DeliveredResponse
     from mindroom.matrix.users import AgentMatrixUser
@@ -1315,10 +1317,11 @@ class TestAgentBot(AgentBotTestBase):
             patch(
                 "mindroom.delivery_gateway.send_streaming_response",
                 new=AsyncMock(
-                    return_value=StreamTransportOutcome(
-                        last_physical_stream_event_id="$placeholder",
-                        rendered_body="stream chunk",
-                        visible_body_state="visible_body",
+                    return_value=StreamCompletion(
+                        span=Segment(kind="answer", text="stream chunk"),
+                        event_id="$placeholder",
+                        acknowledged_body="stream chunk",
+                        acknowledged_visible_state="visible_body",
                     ),
                 ),
             ) as mock_send_streaming_response,

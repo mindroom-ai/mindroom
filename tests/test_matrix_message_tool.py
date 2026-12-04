@@ -204,6 +204,38 @@ async def test_matrix_message_requires_runtime_context() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current_thread", "requested_thread"),
+    [
+        pytest.param("$thread", None, id="inherited-thread"),
+        pytest.param("$thread", "$thread", id="explicit-thread"),
+        pytest.param("$thread", "$reply", id="resolved-thread"),
+        pytest.param(None, None, id="inherited-timeline"),
+        pytest.param(None, "room", id="explicit-timeline"),
+    ],
+)
+async def test_plain_send_to_current_conversation_belongs_in_normal_reply(
+    current_thread: str | None,
+    requested_thread: str | None,
+) -> None:
+    """Use the resolved conversation, not only the caller's literal arguments."""
+    ctx = replace(
+        _make_context(thread_id=current_thread, agent_thread_mode="thread" if current_thread else "room"),
+        _matrix_reply_available=True,
+    )
+    if requested_thread == "$reply":
+        ctx = replace(ctx, relations=make_thread_reply_lookup("$reply", "$thread"))
+    with tool_runtime_context(ctx):
+        payload = json.loads(
+            await MatrixMessageTools().matrix_message(action="send", message="hello", thread_id=requested_thread),
+        )
+
+    assert payload["status"] == "error"
+    assert "write the message directly in your normal response" in payload["message"].lower()
+    ctx.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_matrix_message_send_defaults_to_current_conversation() -> None:
     """A recipientless send inherits its target and stays restricted for room watchers."""
     tool = MatrixMessageTools()
@@ -509,7 +541,7 @@ async def test_matrix_message_strips_targets_and_drops_blank_attachments() -> No
 async def test_matrix_message_send_room_sentinel_stays_room_level() -> None:
     """thread_id='room' should disable thread metadata for sends."""
     tool = MatrixMessageTools()
-    ctx = _make_context(thread_id="$ctx-thread:localhost")
+    ctx = replace(_make_context(thread_id="$ctx-thread:localhost"), _matrix_reply_available=True)
     ctx.conversation_reader.latest_thread_event_id = AsyncMock(return_value=None)
 
     with (
@@ -781,7 +813,7 @@ async def test_matrix_message_send_with_attachments_keeps_existing_thread(tmp_pa
         attachment_id="att_reply",
     )
     assert attachment is not None
-    ctx = _make_context(storage_path=tmp_path, attachment_ids=("att_reply",))
+    ctx = replace(_make_context(storage_path=tmp_path, attachment_ids=("att_reply",)), _matrix_reply_available=True)
 
     with (
         patch(
@@ -890,7 +922,7 @@ async def test_matrix_message_send_allows_attachment_only(tmp_path: Path) -> Non
         attachment_id="att_only",
     )
     assert attachment is not None
-    ctx = _make_context(storage_path=tmp_path, attachment_ids=("att_only",))
+    ctx = replace(_make_context(storage_path=tmp_path, attachment_ids=("att_only",)), _matrix_reply_available=True)
 
     with (
         patch(
@@ -1340,7 +1372,7 @@ async def test_matrix_message_accepts_register_attachment_ids_across_task_bounda
 async def test_matrix_message_react_happy_path(message: str | None, reaction: str) -> None:
     """React action should send a stripped Matrix annotation, defaulting to a thumbs-up."""
     tool = MatrixMessageTools()
-    ctx = _make_context()
+    ctx = replace(_make_context(), _matrix_reply_available=True)
     response = MagicMock(spec=nio.RoomSendResponse)
     response.event_id = "$react"
     ctx.client.room_send.return_value = response
@@ -1456,7 +1488,7 @@ def test_resolved_visible_message_to_dict_includes_msgtype() -> None:
 async def test_matrix_message_read_thread_enforces_max_limit() -> None:
     """Thread reads should be bounded by the configured max limit."""
     tool = MatrixMessageTools()
-    ctx = _make_context()
+    ctx = replace(_make_context(), _matrix_reply_available=True)
     thread_messages = [
         make_visible_message(event_id=f"${index}", timestamp=index, body=f"m{index}") for index in range(100)
     ]
@@ -2193,7 +2225,8 @@ async def test_matrix_message_send_to_a_thread_reply_posts_in_its_thread() -> No
     """A reply event ID as thread_id sends into that reply's thread, since Matrix rejects a reply as a thread root."""
     tool = MatrixMessageTools()
     ctx = replace(
-        _make_context(thread_id=None),
+        _make_context(),
+        _matrix_reply_available=True,
         relations=make_thread_reply_lookup("$reply-in-thread:localhost", "$root:localhost"),
     )
 
@@ -2272,7 +2305,7 @@ async def test_matrix_message_read_of_a_thread_reply_reads_its_thread() -> None:
 async def test_matrix_message_edit_happy_path() -> None:
     """Edit should update an existing message by target event ID."""
     tool = MatrixMessageTools()
-    ctx = _make_context(thread_id="$ctx-thread:localhost")
+    ctx = replace(_make_context(thread_id="$ctx-thread:localhost"), _matrix_reply_available=True)
     ctx.conversation_reader.latest_thread_event_id = AsyncMock(return_value="$latest")
     sent_content: dict[str, object] = {}
 
@@ -2492,10 +2525,11 @@ async def test_matrix_message_rate_limit_counts_attachments_weight(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_matrix_message_cross_room_send_does_not_inherit_context_thread() -> None:
+@pytest.mark.parametrize("thread_id", [None, "$origin-thread:localhost"])
+async def test_matrix_message_cross_room_send_does_not_inherit_context_thread(thread_id: str | None) -> None:
     """Authorized cross-room send should not inherit the origin room's thread."""
     tool = MatrixMessageTools()
-    ctx = _make_context(thread_id="$origin-thread:localhost")
+    ctx = replace(_make_context(thread_id=thread_id), _matrix_reply_available=True)
 
     with (
         patch("mindroom.custom_tools.matrix_message.room_access_allowed", return_value=True),
@@ -2930,6 +2964,7 @@ async def test_subagent_cannot_send_into_its_parent_conversation(
     """Guard the canonical thread before rate limiting or delivering any text or attachment."""
     ctx = replace(
         _make_context(storage_path=tmp_path),
+        _matrix_reply_available=True,
         relations=make_thread_reply_lookup("$nested", "$thread:localhost"),
     )
     config, owner, child = _prepared_child(ctx.runtime_paths)
@@ -2999,6 +3034,6 @@ async def test_subagent_cannot_send_into_its_parent_conversation(
                 for destination in ({"new_thread": True}, {"thread_id": "$other"}, {"room_id": "!other:localhost"}):
                     allowed = json.loads(await tool.matrix_message(action="send", message="allowed", **destination))
                     assert allowed["status"] == "ok", (destination, allowed)
-        allowed = json.loads(await tool.matrix_message(action="send", message="depth zero"))
-        assert allowed["status"] == "ok"
-        assert send.await_count == 6
+        refused = json.loads(await tool.matrix_message(action="send", message="depth zero"))
+        assert "normal response" in refused["message"]
+        assert send.await_count == 5

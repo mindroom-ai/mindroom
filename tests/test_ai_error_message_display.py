@@ -47,7 +47,7 @@ from tests.conftest import (
 )
 from tests.fakes.scripted_model import ScriptedModel
 from tests.response_attempt_helpers import install_direct_response_admission
-from tests.response_runner_helpers import _noop_typing, stream_transport, streamed_answer
+from tests.response_runner_helpers import _noop_typing, stream_completion, streamed_answer
 from tests.scripted_agent_helpers import stop_turn
 
 if TYPE_CHECKING:
@@ -226,7 +226,7 @@ class TestAIErrorDisplay:
             patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
             patch(
                 "mindroom.delivery_gateway.DeliveryGateway.deliver_stream",
-                new=AsyncMock(return_value=stream_transport("$thinking_1", error_text)),
+                new=AsyncMock(return_value=stream_completion("$thinking_1", error_text)),
             ) as mock_deliver_stream,
         ):
             _build_response_runner(bot)

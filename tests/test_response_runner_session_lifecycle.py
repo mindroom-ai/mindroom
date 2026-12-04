@@ -23,7 +23,6 @@ from mindroom.final_delivery import (
     Failed,
     FailureCause,
     FinalDeliveryOutcome,
-    StreamTransportOutcome,
     Suppressed,
     Suppression,
 )
@@ -48,12 +47,13 @@ from mindroom.llm.events import TextDelta, ToolCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import HelperUsage, RunMetrics
 from mindroom.message_target import MessageTarget
+from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_runner import ResponseRunner, _LockedTurn, _participation_for_request
 from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.streaming import StreamingDeliveryError
+from mindroom.streaming import StreamCompletion, StreamingDeliveryError
 from mindroom.tool_system.events import strip_visible_tool_markers
 from mindroom.tool_system.runtime_context import (
     get_tool_runtime_context,
@@ -87,7 +87,7 @@ from tests.response_runner_helpers import (
     answering_event,
     assert_interrupted_messages,
     attempt_in_place,
-    stream_transport,
+    stream_completion,
     streamed_answer,
     turn_left_to_replay,
 )
@@ -127,14 +127,14 @@ def _blocked_model(started: asyncio.Event) -> ScriptedModel:
     return ScriptedModel([[Await(block)]])
 
 
-def _stopping_delivery(*, after: Callable[[object], bool]) -> Callable[[object], Awaitable[StreamTransportOutcome]]:
+def _stopping_delivery(*, after: Callable[[object], bool]) -> Callable[[object], Awaitable[StreamCompletion]]:
     """Return a ``deliver_stream`` that reads the response stream until ``after`` holds for a chunk, then fails.
 
     It closes the stream before it raises, as the streamer does when a Matrix write fails, so the turn is left
     recorded as stopped.
     """
 
-    async def deliver(request: object) -> StreamTransportOutcome:
+    async def deliver(request: object) -> StreamCompletion:
         stream = cast("Any", request).response_stream
         async for chunk in stream:
             if after(chunk):
@@ -271,14 +271,14 @@ async def test_a_user_stop_mid_stream_ends_the_reply_stopped_by_the_user(
             message_target=MessageTarget.resolve("!test:localhost", "$thread-root", "$user_msg"),
         )
 
-        async def stopped_delivery(request: object) -> StreamTransportOutcome:
+        async def stopped_delivery(request: object) -> StreamCompletion:
             # The streamer re-raises the Stop without writing an ending.
             cast("Any", request).visible_event_id_callback("$thinking")
             raise asyncio.CancelledError(USER_STOP_CANCEL_MSG)
 
         coordinator.deps.delivery_gateway.deliver_stream.side_effect = stopped_delivery
         finalize = AsyncMock()
-        _set_gateway_method(coordinator.deps.delivery_gateway, "finalize_streamed_response", finalize)
+        _set_gateway_method(coordinator.deps.delivery_gateway, "deliver_final", finalize)
         coordinator.deps.delivery_gateway.deps.response_hooks._emit_cancelled_response.reset_mock()
 
         with patch(
@@ -337,11 +337,11 @@ def _session_runner(
     unique_room_send_responses(bot.client)
     streamed = iter(range(1, 100))
 
-    async def consume_delivery(request: object) -> StreamTransportOutcome:
+    async def consume_delivery(request: object) -> StreamCompletion:
         rendered = "".join([str(chunk) async for chunk in request.response_stream])
         event_id = f"$streamed{next(streamed)}"
         request.visible_event_id_callback(event_id)
-        return stream_transport(event_id, rendered)
+        return stream_completion(event_id, rendered)
 
     coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery
     return coordinator, storage
@@ -612,7 +612,7 @@ async def test_session_started_fires_after_a_streaming_delivery_error_once_the_s
 
     coordinator, storage = _session_runner(tmp_path, [started], streaming=True)
 
-    async def consume_delivery_and_fail(request: object) -> StreamTransportOutcome:
+    async def consume_delivery_and_fail(request: object) -> StreamCompletion:
         chunks = [chunk async for chunk in request.response_stream]
         accumulated = "".join(chunks)
         sequence.append(f"deliver:{accumulated}")
@@ -808,7 +808,7 @@ async def _cancel_while_the_model_runs(
             storage_path=tmp_path,
             message_target=MessageTarget.resolve("!test:localhost", "$thread-root", "$user_msg"),
         )
-        _set_gateway_method(coordinator.deps.delivery_gateway, "edit_text", AsyncMock())
+        _set_gateway_method(coordinator.deps.delivery_gateway, "_edit_content", AsyncMock(return_value=None))
         assert await coordinator.generate_response(_thread_request()) == Owned()
     return await turn_left_to_replay(coordinator), _persisted_run(_agent_store(config, runtime_paths))
 
@@ -1134,20 +1134,21 @@ async def test_generate_response_preserves_visible_stream_when_finalize_returns_
         )
 
         # The stream edits the reply's placeholder, which the homeserver named ``$thinking``.
-        async def consume_delivery(request: object) -> StreamTransportOutcome:
+        async def consume_delivery(request: object) -> StreamCompletion:
             async for _chunk in cast("Any", request).response_stream:
                 pass
-            return StreamTransportOutcome(
-                last_physical_stream_event_id="$thinking",
-                rendered_body="Hello!",
-                visible_body_state="visible_body",
+            return StreamCompletion(
+                span=Segment(kind="answer", text="Hello!"),
+                event_id="$thinking",
+                acknowledged_body="Hello!",
+                acknowledged_visible_state="visible_body",
             )
 
         coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery
 
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
-            "finalize_streamed_response",
+            "deliver_final",
             AsyncMock(
                 return_value=FinalDeliveryOutcome(
                     ending=Cancelled("interrupted"),
@@ -1212,20 +1213,21 @@ async def test_generate_response_preserves_visible_stream_on_late_finalize_error
         )
 
         # The stream edits the reply's placeholder, which the homeserver named ``$thinking``.
-        async def consume_delivery(request: object) -> StreamTransportOutcome:
+        async def consume_delivery(request: object) -> StreamCompletion:
             async for _chunk in cast("Any", request).response_stream:
                 pass
-            return StreamTransportOutcome(
-                last_physical_stream_event_id="$thinking",
-                rendered_body="Hello!",
-                visible_body_state="visible_body",
+            return StreamCompletion(
+                span=Segment(kind="answer", text="Hello!"),
+                event_id="$thinking",
+                acknowledged_body="Hello!",
+                acknowledged_visible_state="visible_body",
             )
 
         coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery
 
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
-            "finalize_streamed_response",
+            "deliver_final",
             AsyncMock(
                 return_value=FinalDeliveryOutcome(
                     ending=Failed(FailureCause.ERROR, "delivery crash"),
@@ -1259,9 +1261,9 @@ def _generating_runner(tmp_path: Path) -> ResponseRunner:
         storage_path=tmp_path,
     )
 
-    async def consume_delivery(request: object) -> StreamTransportOutcome:
+    async def consume_delivery(request: object) -> StreamCompletion:
         rendered = "".join([str(chunk) async for chunk in cast("Any", request).response_stream])
-        return stream_transport("$streamed", rendered)
+        return stream_completion("$streamed", rendered)
 
     coordinator.deps.delivery_gateway.deliver_stream.side_effect = consume_delivery
     _install_inert_post_response_effects(coordinator)
@@ -1366,9 +1368,9 @@ async def test_generate_response_reports_plain_streaming_exception_as_error(
         == "error"
     )
     # The exception's text reaches the reply's error note instead of the hook.
-    note_edit = coordinator.deps.delivery_gateway.edit_text.await_args.args[0]
+    note_edit, _room_id, content = coordinator.deps.delivery_gateway._edit_content.await_args.args
     assert note_edit.event_id == "$thinking"
-    assert note_edit.new_text == "**[Response interrupted by an error: plain boom]**"
+    assert content["body"] == "**[Response interrupted by an error: plain boom]**"
 
 
 @pytest.mark.asyncio

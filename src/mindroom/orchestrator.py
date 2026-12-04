@@ -109,6 +109,7 @@ from mindroom.tool_system.plugins import (
     dispose_plugins,
     prepare_plugins,
     publish_plugins,
+    release_plugins,
 )
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
 from mindroom.workers.runtime import (
@@ -329,6 +330,7 @@ class _MultiAgentOrchestrator:
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
     _pending_mcp_catalog_restarts: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False, repr=False)
     plugin_watch: PluginWatchState = field(init=False)
+    _plugin_generation: PluginGeneration | None = field(default=None, init=False, repr=False)
     _plugin_lifespans: PluginLifespans = field(init=False, repr=False)
     agent_cli_registry: TurnToolRegistry = field(default_factory=TurnToolRegistry, init=False)
     _knowledge_refresh_scheduler: KnowledgeRefreshScheduler = field(init=False)
@@ -763,7 +765,7 @@ class _MultiAgentOrchestrator:
 
     def _bind_integrations(self) -> None:
         """Let integration events reach the live agent bots; `self.agent_bots` stays current, so one binding lasts."""
-        if not self.api_enabled:
+        if not self.running or not self.api_enabled:
             return
         from mindroom.api import main as api_main  # noqa: PLC0415
 
@@ -964,6 +966,7 @@ class _MultiAgentOrchestrator:
     ) -> PluginReloadResult:
         """Publish ``generation``, make its hooks for ``config`` live, and adopt the watcher baselines taken before it loaded."""
         result = publish_plugins(generation)
+        self._plugin_generation = generation
         self.hook_registry_state.registry = config_plugins(config, self.runtime_paths).hooks
         self.plugin_watch.replace_snapshots(*watch)
         reset_worker_launch_config()
@@ -1253,6 +1256,8 @@ class _MultiAgentOrchestrator:
         log_startup_phase_finished("bind_runtime_support", phase_started)
 
         async with self.config_reload.startup_publication_admission() as apply_lock:
+            if runtime_shutdown_event.is_set():
+                return
             self.running = True
 
             # Owned membership commands need the source and admission pump.
@@ -1262,9 +1267,6 @@ class _MultiAgentOrchestrator:
             self.fleet.start_sync(started_bots)
             log_startup_phase_finished("start_matrix_sync_loops", phase_started)
             first_sync_deadline = self._first_sync_deadline()
-
-            if runtime_shutdown_event.is_set():
-                return
 
             # Publish semantic callbacks once every started bot's first own sync
             # settled, or its deadline passed, and this gate has waited up to 10 s for room-backed
@@ -1606,6 +1608,7 @@ class _MultiAgentOrchestrator:
             thread_export_runner=self._thread_export_runner,
             leave_matrix_room=self.leave_matrix_room,
             agent_bot=lambda agent_name: self.agent_bots.get(agent_name),
+            agent_is_disabled=self.fleet.is_disabled,
             active_calls=self.active_call_identities,
             active_script_runs=self._script_runtime.active_runs,
             config_reload_status=lambda: self.config_reload.status,
@@ -1651,11 +1654,13 @@ class _MultiAgentOrchestrator:
         self.agent_cli_registry.close()
         # The runtime's own hooks end now; each bot's end with its stop, after its agent:stopped hooks ran.
         self._hook_lifetime.end()
-        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         if self._runtime_shutdown_event is not None:
             self._runtime_shutdown_event.set()
         self._external_trigger_runtime.unbind()
         self._computer_runtime.unbind()
+        # Join startup maintenance before tearing down the runtime support it can publish.
+        await run_shutdown_step("startup_maintenance", self._startup_maintenance.cancel())
+        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         # Runners borrow bots' clients, so they end before any bot stops.
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
         await run_shutdown_step("call_transcripts", self._call_transcripts_runtime.stop())
@@ -1692,7 +1697,6 @@ class _MultiAgentOrchestrator:
                 f"{name}_events",
                 wait_for_background_tasks(5.0, owner=runtime, shutdown_intent=ORDERLY_SHUTDOWN),
             )
-        await run_shutdown_step("startup_maintenance", self._startup_maintenance.cancel())
         for service in reversed(self._services):
             await run_shutdown_step(service.name, service.stop())
         await run_shutdown_step("skill_reviews", self._skill_reviews.stop())
@@ -1713,6 +1717,9 @@ class _MultiAgentOrchestrator:
                 await run_shutdown_step("tool_job_runtime", self._tool_job_runtime.stop())
             except Exception:
                 logger.exception("Background tool job runtime shutdown failed")
+            if self._plugin_generation is not None:
+                release_plugins(self._plugin_generation)
+                self._plugin_generation = None
             if self._open_journal is not None:
                 journal, self._open_journal = self._open_journal, None
                 self._journal_held = False

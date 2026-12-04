@@ -184,14 +184,18 @@ def claim_desktop_pairing(
     device_user_id: str,
     device_id: str,
     device_ed25519: str,
+    allowed_requester_ids: tuple[str, ...] | None = None,
     now: int | None = None,
 ) -> PendingDesktopPairing:
-    """Attach one authenticated Matrix device to a pending pairing token."""
+    """Attach an authenticated device if the pending requester's pairing is still authorized."""
     current_time = int(time.time()) if now is None else now
     with _pairing_connection(runtime_paths) as connection:
         pending = _load_pairing(connection, token, now=current_time)
         if pending.agent_name != agent_name:
             msg = "Desktop pairing code belongs to another agent."
+            raise DesktopPairingError(msg)
+        if allowed_requester_ids is not None and pending.requester_id not in allowed_requester_ids:
+            msg = "The requester no longer owns this Desktop pairing's agent."
             raise DesktopPairingError(msg)
         if pending.initiator_device_id is not None and device_user_id != pending.requester_id:
             msg = "Desktop pairing code does not belong to this Matrix account."

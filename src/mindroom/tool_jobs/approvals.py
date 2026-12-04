@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from mindroom.approval import manager as approval_manager
@@ -95,6 +96,15 @@ async def ask_job_approvals(
     return tuple((decision.status == "approved", decision.reason) for decision in decided)
 
 
+@dataclass(frozen=True, slots=True)
+class ToolJobApproval:
+    """The approval of one exact job call and whether it came from a person's grant."""
+
+    approved: bool
+    reason: str | None
+    human_approved: bool = False
+
+
 async def ask_tool_call_approval(
     runtime: ToolJobRuntime,
     job_id: str,
@@ -104,7 +114,7 @@ async def ask_tool_call_approval(
     config: Config,
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
-) -> tuple[bool, str | None]:
+) -> ToolJobApproval:
     """Decide one gated tool call that runs as a job, from policy or the requester's answer on the job's card.
 
     The policy, the card, and the execution all read the same frozen arguments. ``response_event_id`` names the event
@@ -113,7 +123,7 @@ async def ask_tool_call_approval(
     call_id = call.context.call_id
     assert call_id is not None, "a managed call has its exact call identity"
     if call.tool.function.require_explicit_approval:
-        return False, "This tool requires explicit in-turn approval and cannot run as a job."
+        return ToolJobApproval(False, "This tool requires explicit in-turn approval and cannot run as a job.")
     name = call.tool.function.name
     # Only the approval policy gates a call that asks as its job; a tool's own confirmation keeps pausing the reply.
     tool = ToolExecution(
@@ -131,7 +141,7 @@ async def ask_tool_call_approval(
         room_id=owner.room_id,
         thread_id=owner.resolved_thread_id,
     )
-    [decision] = await ask_job_approvals(
+    [(approved, reason)] = await ask_job_approvals(
         runtime,
         job_id,
         plan.tools,
@@ -142,7 +152,7 @@ async def ask_tool_call_approval(
         response_event_id=response_event_id,
         pre_execution=True,
     )
-    return decision
+    return ToolJobApproval(approved, reason, human_approved=approved and plan.calls[0].human_approval_required is True)
 
 
 async def ask_tool_call_review(

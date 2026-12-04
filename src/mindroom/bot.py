@@ -1474,7 +1474,8 @@ class AgentBot:
 
         Does NOT arm the monotonic watchdog clock — that only starts when the
         first ``SyncResponse`` or ``SyncError`` arrives.  The watchdog has its
-        own startup timeout for the pre-first-response window.
+        own startup timeout for the pre-first-response window. A retiring
+        bot can still run sync for room leave without resuming bot work.
         """
         if not self._runtime_view.resume():
             return
@@ -2307,7 +2308,7 @@ class AgentBot:
                 restart_reason_category=restart_reason_category_for(shutdown_intent),
                 resulting_action="drain_then_cancel_response_runtime",
             )
-        self._runtime_view.begin_draining()
+        self._runtime_view.begin_draining(retiring=shutdown_intent.stop_reason == "entity_removed")
         self.invalidate_agent_reply_memberships(reason="observer_stopping")
         self._delivery_recovery_wake.set()
         if shutdown_intent.stop_reason == "shutdown":

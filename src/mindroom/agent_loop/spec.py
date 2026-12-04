@@ -103,7 +103,7 @@ class RunContext:
         """Return the state the run's tool calls share, its session's."""
         return self.session.session_state
 
-    def call_context(self, call_id: str) -> ToolCallContext:
+    def call_context(self, call_id: str, *, human_approved: bool = False) -> ToolCallContext:
         """Return the context of the call ``call_id`` this run makes, sharing the run's state and scope."""
         return ToolCallContext(
             run_id=self.run_id,
@@ -116,6 +116,7 @@ class RunContext:
             model_name=self.model_name,
             compaction_requests=self.compaction_requests,
             tool_output_reader=self.tool_output_reader,
+            human_approved=human_approved,
         )
 
 

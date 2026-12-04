@@ -29,9 +29,10 @@ class RunPhase(Enum):
 
     # New responses and callbacks run.
     ACCEPTING = auto()
-    # A sync shutdown is preparing (restart, removal, or a generic stop): work waiting for admission is refused while
-    # owned responses drain, and the next sync loop reopens unless ingestion is quiesced.
+    # Work waiting for admission is refused while owned responses drain; a new sync loop may reopen admission.
     DRAINING = auto()
+    # Entity removal drains the same work but never reopens, even while Matrix sync is still running to leave rooms.
+    RETIRING = auto()
     # Orderly process shutdown: nothing new starts, not even an inbox response, and nothing reopens.
     SHUTTING_DOWN = auto()
 
@@ -76,8 +77,8 @@ class BotRuntimeState:
     client: nio.AsyncClient | None = None
     runtime_started_at: float = field(default_factory=time.time)
     phase: RunPhase = field(default=RunPhase.ACCEPTING, init=False)
-    # Latched by process shutdown and by the fleet before it stops or removes the bot, so a late sync loop of this
-    # generation cannot reopen admission.
+    # Separate from the work phase: replacement and shutdown latch the Matrix source closed, but removal needs
+    # a live source and admission pump until it has left rooms.
     ingestion_quiesced: bool = field(default=False, init=False)
     # Set whenever the phase is not ACCEPTING, to wake responses waiting for admission.
     _stopping: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
@@ -106,9 +107,11 @@ class BotRuntimeState:
         """Record the runtime start time for this bot start."""
         self.runtime_started_at = time.time()
 
-    def begin_draining(self) -> None:
-        """Refuse work waiting for admission while a sync shutdown drains what this generation owns."""
-        if self.phase is RunPhase.ACCEPTING:
+    def begin_draining(self, *, retiring: bool = False) -> None:
+        """Refuse work waiting for admission, permanently for an entity being removed."""
+        if retiring and self.phase in (RunPhase.ACCEPTING, RunPhase.DRAINING):
+            self.phase = RunPhase.RETIRING
+        elif self.phase is RunPhase.ACCEPTING:
             self.phase = RunPhase.DRAINING
         self._stopping.set()
 
@@ -123,8 +126,8 @@ class BotRuntimeState:
         self.ingestion_quiesced = True
 
     def resume(self) -> bool:
-        """Accept work again for a fresh sync loop; refused once ingestion is quiesced."""
-        if self.ingestion_quiesced:
+        """Accept work again for a fresh sync loop unless removal, shutdown, or ingestion quiesce closed it."""
+        if self.ingestion_quiesced or self.phase in (RunPhase.RETIRING, RunPhase.SHUTTING_DOWN):
             return False
         self.phase = RunPhase.ACCEPTING
         self._stopping.clear()

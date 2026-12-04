@@ -53,7 +53,7 @@ from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
 from mindroom.reactive_triggers.matching import observed_room_message_denials
 from mindroom.reply_presentation import TEAM_PLACEHOLDER, decode_presentation, render_body
-from mindroom.response_lifecycle import ResponseLifecycle
+from mindroom.response_lifecycle import ResponseLifecycle, response_lifecycle_reservation_context
 from mindroom.response_runner import ResponseRunner, _mid_turn_for_request
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import skip_unapproved_attempt
@@ -712,7 +712,11 @@ async def test_a_reply_ending_early_keeps_what_its_live_frames_showed(
     assert _sent_bodies(bot)[-1] == f"Partial and the words after it\n\n{note}"
 
 
-async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("adopt_acknowledgement", [False, True], ids=["fresh", "adopted"])
+async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(
+    tmp_path: Path,
+    adopt_acknowledgement: bool,
+) -> None:
     """A preparation failure after the placeholder fails the reply and delivers its error through the reply.
 
     The span ends while the turn still holds the conversation, so a claim
@@ -720,6 +724,12 @@ async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(tmp_
     """
     bot = await _streaming_bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
+    request = _plain_request(_target())
+    if adopt_acknowledgement:
+        ack_event_id, span_id = await _acknowledge_selection(bot)
+        assert ack_event_id == "$sent1"
+        assert span_id is not None
+        request = replace(request, existing_event_id=ack_event_id, interactive_span_id=span_id)
     conversation = runner.lifecycle_coordinator._conversation_for(_target()).lock
     held_at_exit: list[bool] = []
     exit_span = runner._exit_span_on_error
@@ -737,7 +747,7 @@ async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(tmp_
         ),
     ):
         # The failed reply's records own the sources, so the response returns instead of raising.
-        assert await runner.generate_response(_plain_request(_target())) == Owned()
+        assert await runner.generate_response(request) == Owned()
 
     reply = await _reply(bot)
     assert reply.event_id == "$sent1"
@@ -746,7 +756,61 @@ async def test_setup_failure_after_the_placeholder_shows_the_dispatch_error(tmp_
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.FAILED]
     assert reply.confirmed_seq == reply.reply_sequence == 2
     assert not await bot._reply_runtime.store.is_pending("$event")
+    assert _sent_statuses(bot) == [STREAM_STATUS_PENDING, STREAM_STATUS_ERROR]
+    assert bot.client.room_send.await_args.kwargs["content"]["m.relates_to"]["event_id"] == reply.event_id
     assert held_at_exit == [True]
+
+
+async def test_a_claimed_turn_returning_unended_releases_before_the_next_claim(tmp_path: Path) -> None:
+    """A successful return that forgot its span releases it under the lock and keeps its sources pending."""
+    bot = await _streaming_bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    coordinator = runner.lifecycle_coordinator
+    request = _plain_request(_target())
+    first_claimed: asyncio.Future[reply_scope.SpanHandle] = asyncio.get_running_loop().create_future()
+    return_unclaimed = asyncio.Event()
+    ended_at_unlock: list[bool] = []
+
+    async def leave_unended(*_args: object, **_kwargs: object) -> Unclaimed:
+        handle = reply_scope.current_span()
+        assert handle is not None
+        first_claimed.set_result(handle)
+        await return_unclaimed.wait()
+        return Unclaimed(UnclaimedReason.NOTHING_TO_RUN)
+
+    async def claim_again() -> None:
+        assert ended_at_unlock == [True]
+        async with runner.deps.replies.span_scope():
+            await runner._claim_reply_span(request, history_scope=runner.deps.state_writer.history_scope())
+            retried = reply_scope.current_span()
+            assert retried is not None
+            assert retried.span.kind is rl.SpanKind.REPLAY
+            await runner.deps.delivery_gateway.end_reply_span(retried, reply_scope.release_decision(retried))
+
+    lock = coordinator._conversation_for(_target()).lock
+    unlock = lock.release
+    with patch.object(runner, "_prepare_claimed_request", new=leave_unended):
+        async with asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(runner.generate_response(request))
+            handle = await first_claimed
+            reservation = await coordinator.reserve_response_lifecycle(request.response_envelope)
+
+            def record_unlock() -> None:
+                ended_at_unlock.append(handle.exited)
+                unlock()
+
+            with response_lifecycle_reservation_context(reservation), patch.object(lock, "release", new=record_unlock):
+                return_unclaimed.set()
+                await coordinator.run_locked_response(
+                    target=_target(),
+                    response_envelope=request.response_envelope,
+                    pipeline_timing=None,
+                    locked_operation=claim_again,
+                )
+
+    assert first.result() == Owned()
+    assert await _span_outcomes(bot, await _reply(bot)) == [rl.SpanOutcome.RELEASED, rl.SpanOutcome.RELEASED]
+    assert await bot._reply_runtime.store.is_pending("$event")
 
 
 async def test_a_participation_turn_whose_preparation_fails_leaves_nothing_behind(tmp_path: Path) -> None:
@@ -1193,6 +1257,29 @@ async def test_regeneration_failing_before_its_first_write_keeps_the_old_answer(
     assert reply.presentation == before.presentation
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.COMPLETED, rl.SpanOutcome.RESTORED]
     assert not await bot._reply_runtime.store.is_pending("$edit")
+    assert _sent_bodies(bot) == ["Thinking...", "First answer."]
+
+
+async def test_regeneration_setup_failure_releases_the_edit_without_overwriting_the_answer(tmp_path: Path) -> None:
+    """A preparation error over a substantive answer is not treated as a placeholder failure."""
+    bot = await _streaming_bot(tmp_path)
+    await _answer(bot, _plain_request(_target()), AsyncMock(return_value="First answer."))
+    before = await _reply(bot)
+    assert before.confirmed
+    assert not before.placeholder_only
+    await _admit_edit(bot)
+
+    with (
+        patch.object(ResponseRunner, "prepare_response_runtime", new=AsyncMock(side_effect=RuntimeError("down"))),
+        pytest.raises(RuntimeError, match="down"),
+    ):
+        await _answer(bot, _regeneration(answer_event_id=before.event_id), AsyncMock())
+
+    reply = await _reply(bot)
+    assert reply.event_id == before.event_id
+    assert reply.presentation == before.presentation
+    assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.COMPLETED, rl.SpanOutcome.RELEASED]
+    assert await bot._reply_runtime.store.is_pending("$edit")
     assert _sent_bodies(bot) == ["Thinking...", "First answer."]
 
 

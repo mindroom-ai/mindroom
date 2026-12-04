@@ -390,7 +390,7 @@ def test_tool_runtime_context_field_classification() -> None:
         ),  # source journal and run/approval records
         "turn_local": (
             "active_model_name attachment_ids runtime_attachment_ids runtime_media_attachments "
-            "tool_function_filter tool_output_paths tool_calls_shown _resolved_thread_ids"
+            "tool_function_filter tool_output_paths tool_calls_shown _matrix_reply_available _resolved_thread_ids"
         ),
     }
     classification = {name: kind for kind, names in by_kind.items() for name in names.split()}

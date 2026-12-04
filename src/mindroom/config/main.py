@@ -1269,6 +1269,14 @@ class Config(BaseModel):
         """Return whether one personal or created agent was created and its allowed tools, or None for an authored one."""
         return self._generated_agents.get(agent_name)
 
+    def generated_agent_owners(self, agent_name: str) -> tuple[str, ...] | None:
+        """Return the owners of a personal or created agent, or None for a shared agent."""
+        if (info := self.generated_agent(agent_name)) is not None and info.owners:
+            return info.owners
+        if (instance := self.personal_agent_instance(agent_name)) is not None:
+            return (instance.user_id,)
+        return None
+
     def tool_ceiling(self, agent_name: str) -> tuple[str, ...]:
         """Return the tools this agent's edits, or the agents it creates, may choose from; pass one's if generated."""
         if (info := self._generated_agents.get(agent_name)) is not None:

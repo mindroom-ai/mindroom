@@ -48,10 +48,11 @@ mcp_servers:
       Authorization: Bearer ${MCP_API_TOKEN}
 ```
 
-Remote transports refuse loopback and private-network addresses; run local servers with `stdio` instead.
-A remote server on a private network, such as a cluster-internal service, needs `allow_private_network: true`; loopback, link-local and cloud metadata addresses stay refused.
-The opt-in opens every RFC 1918 and unique-local address to that server's URL and redirects, including MindRoom's own pods and Services, so set it only for a server you trust.
-`localhost` and `*.local` names stay refused, including Kubernetes `*.svc.cluster.local`; use the short Service name or `<service>.<namespace>.svc`.
+Remote transports refuse loopback and private-network addresses by default.
+Use `stdio` to launch a local server, or set `allow_loopback: true` to connect to a local HTTP sidecar using a loopback IP or a `localhost` or `*.localhost` name that resolves only to loopback.
+Private networks require a separate `allow_private_network: true` opt-in, for example to reach a cluster-internal service.
+Each opt-in applies to the server's URL and its redirects, including addresses used by MindRoom's own services, so enable it only for a server you trust.
+Link-local and cloud metadata addresses and `*.local` names stay refused; for Kubernetes Services, use the short Service name or `<service>.<namespace>.svc`.
 
 ### Credentials in Server Config
 
@@ -124,7 +125,8 @@ Without a usable icon, Connections picks one matching the server's name, or a pl
 | `env` | map[string,string] | `{}` | `stdio` environment variables; supports `${ENV_VAR}` |
 | `url` | string | `null` | Required for `sse` and `streamable-http` |
 | `headers` | map[string,string] | `{}` | Remote request headers; supports `${ENV_VAR}` |
-| `allow_private_network` | bool | `false` | Let a remote server's URL reach private-network addresses (RFC 1918 or IPv6 unique-local), such as a cluster-internal service; loopback, link-local and cloud metadata addresses stay refused |
+| `allow_private_network` | bool | `false` | Allow a remote server to reach RFC 1918 and IPv6 unique-local addresses; does not enable loopback |
+| `allow_loopback` | bool | `false` | Allow a remote server to reach loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`); not allowed on `stdio` |
 | `auth` | object | `null` | OAuth settings for remote servers; see [OAuth Settings](#oauth-settings) |
 | `tool_prefix` | string | server ID | Prefix for model-visible function names; letters, numbers, and underscores |
 | `include_tools` | list[string] | `[]` | Allowlist of remote tool names |

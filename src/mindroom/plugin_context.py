@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.plugin import PluginEntryConfig
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.plugins import ConfigPlugins
 
 
 @dataclass(frozen=True, eq=False)
@@ -34,6 +35,7 @@ class PluginContext:
     _settings: Mapping[str, Any] = field(repr=False)
     # The config the runtime serves now for ``runtime_paths``, or None when it serves none for them.
     _current_config: Callable[[], Config | None] = field(repr=False)
+    _plugins: ConfigPlugins | None = field(default=None, repr=False)
 
     @property
     def settings(self) -> Mapping[str, Any]:
@@ -55,15 +57,26 @@ class PluginContext:
 
     def is_active(self) -> bool:
         """Return whether the current config still loads this plugin."""
-        return _entry(self.plugin_name, self._current_config(), self.runtime_paths) is not None
+        config = self._current_config()
+        plugins = self._plugins if config is self._config else None
+        return _entry(self.plugin_name, config, self.runtime_paths, plugins=plugins) is not None
 
     def _require_active(self) -> None:
         if not self.is_active():
             raise PluginInactiveError(self.plugin_name)
 
 
-def _entry(plugin_name: str, config: Config | None, runtime_paths: RuntimePaths) -> PluginEntryConfig | None:
-    return None if config is None else config_plugins(config, runtime_paths).plugin_entry(plugin_name)
+def _entry(
+    plugin_name: str,
+    config: Config | None,
+    runtime_paths: RuntimePaths,
+    *,
+    plugins: ConfigPlugins | None,
+) -> PluginEntryConfig | None:
+    if config is None:
+        return None
+    view = plugins if plugins is not None else config_plugins(config, runtime_paths)
+    return view.plugin_entry(plugin_name)
 
 
 def build_plugin_context(
@@ -71,21 +84,29 @@ def build_plugin_context(
     config: Config | None,
     runtime_paths: RuntimePaths,
     current_config: Callable[[], Config | None],
+    *,
+    plugins: ConfigPlugins | None = None,
 ) -> PluginContext:
     """Return ``plugin_name``'s context under ``config``, raising ``PluginInactiveError`` when it does not load it."""
-    entry = _entry(plugin_name, config, runtime_paths)
+    entry = _entry(plugin_name, config, runtime_paths, plugins=plugins)
     if config is None or entry is None:
         raise PluginInactiveError(plugin_name)
     # A copy, so a write to a nested value reaches neither another context nor the config.
     settings = MappingProxyType(copy.deepcopy(entry.settings))
-    return PluginContext(plugin_name, runtime_paths, config, settings, current_config)
+    return PluginContext(plugin_name, runtime_paths, config, settings, current_config, plugins)
 
 
 def current_plugin_context(plugin_name: str) -> PluginContext:
-    """Return ``plugin_name``'s context under the config of the current conversation or OpenAI-compatible API request."""
+    """Return ``plugin_name``'s context for the current conversation or detached tool call."""
     if (runtime := get_tool_runtime_context()) is not None:
         return build_plugin_context(plugin_name, runtime.config, runtime.runtime_paths, lambda: runtime.current_config)
     if (detached := get_detached_requester_context()) is not None:
-        return build_plugin_context(plugin_name, detached.config, detached.runtime_paths, detached.config_provider)
+        return build_plugin_context(
+            plugin_name,
+            detached.config,
+            detached.runtime_paths,
+            detached.config_provider,
+            plugins=detached.plugins,
+        )
     msg = "current_plugin_context() needs a tool call in a Matrix conversation or an OpenAI-compatible API request"
     raise RuntimeError(msg)

@@ -8,13 +8,14 @@ import pytest
 from mindroom import redaction
 from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS
 from mindroom.judgment.state import JudgmentMessage, build_judgment_request
-from mindroom.llm.events import ReportedCall, ToolCallOrigin
+from mindroom.llm.events import ReportedCall, TextDelta, ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.mid_turn import MID_TURN_QUESTION
 from mindroom.tool_system.events import (
     _MAX_TOOL_RESULT_DISPLAY_CHARS,
     _TOOL_TRACE_KEY,
+    CollectedStreamPresentation,
     StreamingToolTracker,
     ToolTraceEntry,
     ToolTracePreviewLimits,
@@ -721,6 +722,36 @@ def test_streaming_tool_tracker_records_hidden_pending_and_completion() -> None:
     assert tracker.pending_tools == []
     assert len(tracker.completed_tools) == 1
     assert tracker.completed_tools[0].result_preview == "ok"
+
+
+@pytest.mark.parametrize(
+    ("track_hidden_tools", "live", "progress", "trace_count", "body"),
+    [
+        (False, False, False, 0, "Before. After."),
+        (True, False, True, 1, "Before.\n\n After."),
+        (False, True, True, 0, "Before.\n\n After."),
+    ],
+)
+def test_stream_reducer_hidden_tool_policies(
+    *,
+    track_hidden_tools: bool,
+    live: bool,
+    progress: bool,
+    trace_count: int,
+    body: str,
+) -> None:
+    """Live hidden calls count as progress without introducing uncommitted trace entries."""
+    presentation = CollectedStreamPresentation(show_tool_calls=False, track_hidden_tools=track_hidden_tools, live=live)
+    call = ReportedCall("call-1", "read", {})
+    presentation.apply_chunk(ToolStarted(call))
+    assert presentation.has_progress() is progress
+    presentation.apply_chunk(ToolCompleted(replace(call, result="read")))
+    assert len(presentation.tool_trace) == trace_count
+
+    presentation.apply_chunk("Before.")
+    presentation.apply_chunk(ToolStarted(replace(call, tool_call_id="call-2")))
+    presentation.apply_chunk(TextDelta(" After."))
+    assert presentation.response_text == body
 
 
 def test_streaming_tool_tracker_uses_the_member_for_name_fallback_matching() -> None:

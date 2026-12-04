@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -12,12 +13,14 @@ from mindroom.ai import run_delegated_child_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import CONTINUE_SUBAGENT, DelegationExecutor, SubagentPersona
 from mindroom.delegation.targets import lookup_follow_up_target, resolve_follow_up_target, resolve_fresh_target
 from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.conftest import publish_test_plugins, write_demo_tool_plugin
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.test_delegation_direct_audit import _identity
 
@@ -157,6 +160,35 @@ def test_a_fresh_call_stores_its_title_short_and_redacted(tmp_path: Path) -> Non
     assert not isinstance(result, str)
     assert len(result.title) <= 80
     assert result.title.startswith("Measure cold start Measure cold start")
+
+
+def test_matrix_delegation_refuses_a_toolkit_removed_by_plugin_reload(tmp_path: Path) -> None:
+    """A pending Matrix turn cannot pass a plugin tool that is no longer live to a new child."""
+    root = tmp_path / "plugin"
+    write_demo_tool_plugin(root, "demo_tool")
+    config, paths = _config(("demo_tool",)), _runtime_paths(tmp_path)
+    config.plugins.append(PluginEntryConfig(path=str(root)))
+    publish_test_plugins(config, paths)
+    context = _delegate_runtime_context(config, paths)
+    resolve = partial(
+        resolve_fresh_target,
+        {"task": "Read.", "system_prompt": "Keep it short.", "tools": ["demo_tool"]},
+        caller_name="leader",
+        config=config,
+        runtime_paths=paths,
+        depth=0,
+        workspace_root=lambda: tmp_path,
+        cap=None,
+    )
+    with tool_runtime_context(context):
+        assert not isinstance(resolve(), str)
+        (root / "tools.py").write_text("# This plugin no longer registers a toolkit.\n")
+        assert "demo_tool" not in publish_test_plugins(config, paths).tools
+        assert "demo_tool" in context.plugins.tools
+        refused = resolve()
+
+    assert isinstance(refused, str)
+    assert "unknown tool 'demo_tool'" in refused
 
 
 @pytest.mark.asyncio

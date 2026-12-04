@@ -89,6 +89,11 @@ class ApprovedCall(Protocol):
         """The function the call paused on."""
         ...
 
+    @property
+    def human_approval_required(self) -> bool | None:
+        """Whether this approved call required a person's grant; None when its provenance is unavailable."""
+        ...
+
     def binds_arguments(self, tool_args: Mapping[str, object] | None) -> bool:
         """Return whether these are exactly the arguments the approval was granted for."""
         ...
@@ -304,7 +309,7 @@ def decide_requirements(
             msg = f"Approved call {call.tool_call_id!r} no longer matches the paused call; retry the request"
             raise ValueError(msg)
     for call in approved:
-        requirements[call.tool_call_id].confirm()
+        requirements[call.tool_call_id].confirm(human_approved=call.human_approval_required is True)
     for call_id, note in denied.items():
         requirements[call_id].reject(note)
     for call_id, result in external_results.items():
