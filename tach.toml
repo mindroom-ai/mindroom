@@ -11111,6 +11111,11 @@ expose = [
 from = ["mindroom.matrix.client_session"]
 
 [[interfaces]]
+expose = ["olm_store_database"]
+from = ["mindroom.matrix.client_session"]
+visibility = ["mindroom.desktop.session", "mindroom.matrix._owned_session"]
+
+[[interfaces]]
 expose = [
     "MindRoomAsyncClient",
     "maybe_ssl_context",
@@ -13988,21 +13993,39 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.native_host"
 depends_on = [
+    "mindroom.desktop.account_key",
     "mindroom.desktop.bridge_session",
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.browser_extension_hub",
     "mindroom.desktop.command_journal",
     "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.local_dashboard",
     "mindroom.desktop.login_method",
     "mindroom.desktop.native_config",
+    "mindroom.desktop.native_host_slots",
     "mindroom.desktop.native_protocol",
     "mindroom.desktop.pairing_client",
     "mindroom.desktop.protocol",
     "mindroom.desktop.session",
+    "mindroom.desktop.shell",
     "mindroom.desktop.sso",
     "mindroom.desktop.startup_errors",
     "mindroom.file_locks",
 ]
+
+[[modules]]
+path = "mindroom.desktop.account_key"
+depends_on = []
+
+[[modules]]
+path = "mindroom.desktop.native_host_slots"
+depends_on = [
+    "mindroom.desktop.account_key",
+    "mindroom.desktop.native_config",
+    "mindroom.desktop.native_protocol",
+    "mindroom.desktop.session",
+]
+visibility = ["mindroom.desktop.native_host"]
 
 [[modules]]
 path = "mindroom.desktop.local_dashboard"

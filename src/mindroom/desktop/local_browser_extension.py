@@ -34,12 +34,16 @@ class ExtensionBrowserController:
         *,
         extension_hub: BrowserExtensionHub | None = None,
         call_timeout_seconds: float = 90.0,
+        scoped_cleanup: bool = False,
         is_closing: Callable[[], bool] = lambda: False,
     ) -> None:
         self._registry = registry
         self._hub = extension_hub
         self._owns_hub = False
         self._call_timeout_seconds = call_timeout_seconds
+        self._scoped_cleanup = scoped_cleanup
+        self._known_tab_ids: set[int] = set()
+        self._known_tab_browser: str | None = None
         self._is_closing = is_closing
         self.relay: ExtensionCDPRelay | None = None
         self.user_disconnected = False
@@ -106,10 +110,17 @@ class ExtensionBrowserController:
                 raise PlaywrightBrowserError(msg)
             check_browser_input()
 
+        # Tab IDs survive a transport reconnect, but are only unique within a browser instance.
+        browser = peer.instance_id or peer.peer_id
+        if browser != self._known_tab_browser:
+            self._known_tab_ids = set()
+            self._known_tab_browser = browser
         relay = ExtensionCDPRelay(
             self._hub,
             peer,
             rpc_timeout_seconds=self._call_timeout_seconds,
+            scoped_cleanup=self._scoped_cleanup,
+            known_tab_ids=self._known_tab_ids if self._scoped_cleanup else None,
             on_tab_detached=lambda tab, _: self._drop_tab(relay, tab, retire=False),
             on_tab_removed=lambda tab: self._drop_tab(relay, tab),
             on_peer_disconnect=lambda: on_relay_invalidated(relay),
@@ -209,7 +220,11 @@ class ExtensionBrowserController:
         self._registry.register(page, attach_dialog_handler=self.is_target_owned(target_id), target_id=target_id)
         self.unattached_tab_ids.pop(target_id, None)
         self._page_bindings[page] = (target_id, cdp_target, attachment_id)
-        page.on("close", lambda _=None: self._on_bound_page_closed(relay, chrome_tab_id, target_id, page))
+
+        def on_close(_page: Page) -> None:
+            self._on_bound_page_closed(relay, chrome_tab_id, target_id, page)
+
+        page.on("close", on_close)
         if (ready := self._page_ready.get(chrome_tab_id)) is not None:
             ready.set()
         return target_id

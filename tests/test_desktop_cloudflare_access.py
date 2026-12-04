@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock
 import aiohttp
 import nio
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from mindroom.desktop.cloudflare_access import (
     CloudflareAccessError,
@@ -260,3 +262,41 @@ def test_cloudflare_access_rejects_invalid_token_after_login(
 
     with pytest.raises(CloudflareAccessError):
         provider.token()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [False, True])
+async def test_access_credentials_are_not_forwarded_to_a_redirect_origin(*, interactive: bool) -> None:
+    """Even a trusted origin cannot redirect the Access and machine credentials to another host or port."""
+    requests: list[web.Request] = []
+
+    async def record(request: web.Request) -> web.Response:
+        requests.append(request)
+        return web.json_response({})
+
+    destination = web.Application()
+    destination.router.add_get("/", record)
+    async with TestServer(destination) as other_origin:
+
+        async def redirect(request: web.Request) -> web.Response:
+            requests.append(request)
+            raise web.HTTPFound(location=str(other_origin.make_url("/")))
+
+        trusted = web.Application()
+        trusted.router.add_get("/", redirect)
+        async with TestServer(trusted) as trusted_origin:
+            static = {"X-Machine-Credential": "fixture"}
+            headers = CloudflareAccessHeaders(_TestTokenProvider("fixture-jwt"), static) if interactive else static
+            client = MindRoomAsyncClient(
+                str(trusted_origin.make_url("")).rstrip("/"),
+                "@desktop:example.org",
+                config=matrix_client_config(http_headers=headers),
+            )
+            try:
+                async with await client.send("GET", "/") as response:
+                    assert response.status == 302
+            finally:
+                await client.close()
+    [sent] = requests
+    assert sent.headers.get("cf-access-token") == ("fixture-jwt" if interactive else None)
+    assert sent.headers["X-Machine-Credential"] == "fixture"

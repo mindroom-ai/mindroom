@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 from uuid import UUID, uuid4
@@ -13,7 +14,6 @@ from uuid import UUID, uuid4
 import aiohttp
 import nio
 from nio.durable import DurableSync, DurableSyncConfig, open_durable_sync
-from nio.store import DefaultStore
 
 from mindroom.desktop.cloudflare_access import cloudflare_access_headers
 from mindroom.desktop.login_method import DesktopLoginMethod
@@ -26,6 +26,7 @@ from mindroom.matrix.client_session import (
     login_flows,
     matrix_client_config,
     maybe_ssl_context,
+    olm_store_database,
     olm_store_dir,
     olm_store_exists,
 )
@@ -33,7 +34,7 @@ from mindroom.matrix.cross_signing import ensure_agent_cross_signing
 from mindroom.matrix.users import AgentMatrixUser
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -245,8 +246,9 @@ async def login_desktop_client(
     login_token: str | None = None,
     http_headers: Mapping[str, str] | None = None,
     cloudflare_access: bool = False,
+    select_paths: Callable[[DesktopMatrixSession], RuntimePaths] | None = None,
 ) -> tuple[DesktopOwnedSession, DesktopMatrixSession]:
-    """Exchange credentials without crypto, then open their single durable owner."""
+    """Exchange credentials before selecting storage and opening their single durable owner."""
     if (password is None) == (login_token is None):
         msg = "Desktop Matrix login requires exactly one password or SSO login token."
         raise DesktopSessionError(msg)
@@ -280,11 +282,17 @@ async def login_desktop_client(
             response.access_token,
             cloudflare_access,
         )
+        try:
+            destination = select_paths(session) if select_paths is not None else runtime_paths
+        except Exception:
+            with suppress(Exception):
+                await credentials.logout()
+            raise
     finally:
         await credentials.close()
     owner = await _open_owned_session(
         session,
-        runtime_paths=runtime_paths,
+        runtime_paths=destination,
         http_headers=http_headers,
         allow_create=True,
     )
@@ -357,7 +365,7 @@ def _load_or_create_transport_binding(path: Path, session: DesktopMatrixSession)
         return binding
     # Persist consumer identity before adoption. A crash here leaves an unfinished
     # binding that the same consumer can complete on its next open.
-    binding: dict[str, object] = {"v": 1, **identity, "consumer_id": str(uuid4()), "stream_id": None}
+    binding = {"v": 1, **identity, "consumer_id": str(uuid4()), "stream_id": None}
     write_json_file_durable(path, binding, strict_atomic_replace=True)
     return binding
 
@@ -403,6 +411,7 @@ async def _open_owned_session(
     path = desktop_transport_binding_path(runtime_paths, session)
     binding = _transport_binding(path, session)
     store_path = olm_store_dir(session.user_id, runtime_paths)
+    database_name, source_store_class = olm_store_database(session.user_id, session.device_id)
     store_path.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name != "nt":
         store_path.chmod(0o700)
@@ -423,7 +432,8 @@ async def _open_owned_session(
             client,
             consumer_id=UUID(str(binding["consumer_id"])),
             store_path=store_path,
-            source_store_class=DefaultStore,
+            database_name=database_name,
+            source_store_class=source_store_class,
             config=DurableSyncConfig(to_device_only=True),
         )
         _bind_stream(path, binding, source)

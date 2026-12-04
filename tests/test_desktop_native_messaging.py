@@ -135,7 +135,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.3.0"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.3.1"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
@@ -470,8 +470,10 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
     hub = BrowserExtensionHub(socket_path=sock_path)
     await hub.start()
 
+    version = bundled_browser_extension_version()
+
     def hub_info(*, active: bool, outdated: bool) -> dict[str, object]:
-        return {"t": "hub_info", "bundledExtensionVersion": "1.3.0", "activePeer": active, "outdated": outdated}
+        return {"t": "hub_info", "bundledExtensionVersion": version, "activePeer": active, "outdated": outdated}
 
     try:
         r1, w1 = await _connect_raw_peer(
@@ -488,13 +490,13 @@ async def test_hub_multi_browser_active_peer_switching_and_failover(short_sock_d
             sock_path,
             browser_name=" Brave ",
             instance_id="brave-1",
-            extension_version=" 1.3.0 ",
+            extension_version=f" {version} ",
         )
         assert await _read_shim_message(r1) == hub_info(active=True, outdated=True)
         assert await _read_shim_message(r2) == hub_info(active=False, outdated=False)
         assert hub.active_peer is chrome_peer
         status = hub.status_summary()
-        assert status["bundled_extension_version"] == "1.3.0"
+        assert status["bundled_extension_version"] == version
         assert status["outdated"] is True
         assert [peer["outdated"] for peer in status["connected_browsers"]] == [True, False]
 
@@ -692,7 +694,7 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
     tmp_path: Path,
     short_sock_dir: Path,
 ) -> None:
-    """serve_native_stream starts the extension hub and pushes live extension_peer status frames while browser stays disabled."""
+    """serve_native_stream starts the extension hub and pushes live extension_peer status frames without any accounts."""
     live_sock = short_sock_dir / "host" / "relay.sock"
     host = NativeDesktopHost(
         runtime_paths(tmp_path),
@@ -709,9 +711,8 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
             for line in bytes(data).splitlines():
                 record = json.loads(line)
                 if record.get("type") == "status":
-                    browser = record["status"]["browser"]
-                    pushed_statuses.append(browser)
-                    peer = browser["extension_peer"]
+                    peer = record["status"]["device"]["extension_peer"]
+                    pushed_statuses.append(peer)
                     if peer["state"] == "connected" and not peer["paused"]:
                         connected_event.set()
                     if peer["paused"]:
@@ -725,9 +726,7 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
     )
     try:
         await _wait_until(lambda: host.extension_hub.running and len(pushed_statuses) >= 1)
-        assert pushed_statuses[0]["extension"] == "disabled"
-        assert pushed_statuses[0]["extension_peer"]["state"] == "waiting"
-        assert pushed_statuses[0]["stable_targeting"] is True
+        assert pushed_statuses[0]["state"] == "waiting"
 
         _peer_r, peer_w = await _connect_raw_peer(live_sock, browser_name="Brave", instance_id="live-1")
         await asyncio.wait_for(connected_event.wait(), timeout=2.0)
@@ -743,7 +742,7 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
         peer_w.close()
         await peer_w.wait_closed()
         await asyncio.wait_for(disconnected_event.wait(), timeout=2.0)
-        assert all(entry["extension"] == "disabled" for entry in pushed_statuses)
+        assert host.status()["accounts"] == {}
     finally:
         os.close(write_fd)
         with suppress(Exception):

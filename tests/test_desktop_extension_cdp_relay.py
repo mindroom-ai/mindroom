@@ -50,7 +50,9 @@ from tests.test_desktop_local_browser import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from playwright.async_api import CDPSession, Frame, Page
+    from playwright.async_api import Browser, CDPSession, Frame, Page
+
+    from mindroom.desktop.browser_contract import BrowserProviderResult
 
 _FIXTURE_HTML = """<!doctype html>
 <html>
@@ -79,6 +81,12 @@ _FIXTURE_HTML = """<!doctype html>
 </html>"""
 
 
+def _listed_tabs(result: BrowserProviderResult) -> list[dict[str, Any]]:
+    tabs = result.payload["tabs"]
+    assert isinstance(tabs, list)
+    return tabs
+
+
 async def _verify_artifacts_and_lifecycle(
     provider: LocalPlaywrightDesktopBrowser,
     sim: SimulatedChromeExtension,
@@ -95,7 +103,9 @@ async def _verify_artifacts_and_lifecycle(
         assert img.format == "PNG"
 
     console = await provider.execute("console", {"targetId": pre_id})
-    assert any("clicked-log:Ada" in str(entry.get("text")) for entry in console.payload["entries"])
+    entries = console.payload["entries"]
+    assert isinstance(entries, list)
+    assert any("clicked-log:Ada" in str(entry.get("text")) for entry in entries)
 
     pdf_path = Path(str((await provider.execute("pdf", {"targetId": pre_id})).payload["path"]))
     assert pdf_path.read_bytes().startswith(b"%PDF-")
@@ -272,8 +282,7 @@ async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close
             assert sim.attach_calls == 0
             assert sim.attached_tab_ids == set()
 
-            tabs = (await provider.execute("tabs", {})).payload["tabs"]
-            assert isinstance(tabs, list)
+            tabs = _listed_tabs(await provider.execute("tabs", {}))
             fixture_tab = next(t for t in tabs if "/fixture" in t["url"])
             second_tab = next(t for t in tabs if t["url"].endswith("/second"))
             unused_id = next(str(t["targetId"]) for t in tabs if t["url"].endswith("?unused"))
@@ -294,7 +303,7 @@ async def test_extension_e2e_lazy_attach_chunked_screenshot_pdf_upload_and_close
             assert second.payload["title"] == "Second Tab"
             assert sim.attach_calls == 2
             assert provider.registry.active_target_id is None
-            tabs_after = (await provider.execute("tabs", {})).payload["tabs"]
+            tabs_after = _listed_tabs(await provider.execute("tabs", {}))
             assert next(t for t in tabs_after if t["targetId"] == pre_id)["attached"] is True
 
             await _assert_pause_resume_preserves_chrome_target(provider, sim, pre_id)
@@ -363,7 +372,7 @@ async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_
             provider,
         ):
             # 1. Dialog protection on lazily attached pre-existing user tab: unarmed alert is NOT auto-dismissed.
-            user_tab = next(t for t in (await provider.execute("tabs", {})).payload["tabs"] if "/user" in t["url"])
+            user_tab = next(t for t in _listed_tabs(await provider.execute("tabs", {})) if "/user" in t["url"])
             user_id = str(user_tab["targetId"])
             await provider.execute("focus", {"targetId": user_id})
             tab_page = provider.registry.tabs[user_id].page
@@ -449,7 +458,7 @@ async def _stop_with_unclosable_tab(
     with pytest.raises(PlaywrightBrowserError, match="not running"):
         await provider.execute("close", {"targetId": target_id})
     started = await provider.execute("start", {})
-    tab = next(tab for tab in started.payload["tabs"] if tab["targetId"] == target_id)
+    tab = next(tab for tab in _listed_tabs(started) if tab["targetId"] == target_id)
     assert (tab["owned"], tab["attached"]) == (True, False)
 
 
@@ -470,7 +479,7 @@ async def test_extension_e2e_restores_owned_tab_guards_after_reconnect(
         async with extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, sim, provider):
             assert provider.capabilities()["allow_loopback"] is False
             started = await provider.execute("start", {})
-            user_id = started.payload["tabs"][0]["targetId"]
+            user_id = _listed_tabs(started)[0]["targetId"]
             await provider.execute("snapshot", {"targetId": user_id})
             assert await _probe_page_fetch(provider.registry.tabs[user_id].page, probe_url) == "ok:200:ok"
             server_hits.clear()
@@ -478,7 +487,7 @@ async def test_extension_e2e_restores_owned_tab_guards_after_reconnect(
             # Creates a real agent-owned tab through tabs.create; leave it blank under the strict URL policy.
             opened = await provider.open_tab(focus=True)
             page, target_id = opened.page, opened.target_id
-            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            tabs = _listed_tabs(await provider.execute("tabs", {}))
             assert next(tab for tab in tabs if tab["targetId"] == target_id)["owned"] is True
             assert (await _probe_page_fetch(page, probe_url)).startswith("blocked:")
             assert server_hits == []
@@ -659,7 +668,7 @@ async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect
             sim,
             provider,
         ):
-            user_tab = next(t for t in (await provider.execute("tabs", {})).payload["tabs"] if "/page" in t["url"])
+            user_tab = next(t for t in _listed_tabs(await provider.execute("tabs", {})) if "/page" in t["url"])
             assert user_tab["attached"] is False
             pre_id = str(user_tab["targetId"])
 
@@ -680,7 +689,7 @@ async def test_extension_relay_security_user_attach_id_reuse_and_peer_disconnect
             # 2. Proactive popup attach (`extension.userAttachTab`) reuses the exact unattached targetId.
             await sim.trigger_user_attach_tab(provider._extension.unattached_tab_ids[pre_id])
             await wait_for_condition(lambda: pre_id in provider.registry.tabs)
-            tabs_after = (await provider.execute("tabs", {})).payload["tabs"]
+            tabs_after = _listed_tabs(await provider.execute("tabs", {}))
             assert next(t for t in tabs_after if t["targetId"] == pre_id)["attached"] is True
 
             # 3. A dead Playwright driver must not require the caller to rediscover targets.
@@ -729,6 +738,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
             output_dir=tmp_path / "out",
             allow_loopback=True,
             extension_hub=hub,
+            scoped_extension_cleanup=True,
         )
         try:
             await hub.start()
@@ -740,8 +750,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
             assert hub.active_peer.browser_name == "Chrome"
 
             # 1. Provider targets Browser A initially and attaches a tab on Browser A.
-            tabs_a = (await provider.execute("tabs", {})).payload["tabs"]
-            tab_a = next(t for t in tabs_a if "/browser-a" in t["url"])
+            tab_a = next(t for t in _listed_tabs(await provider.execute("tabs", {})) if "/browser-a" in t["url"])
             eval_a = await provider.execute(
                 "act",
                 {"targetId": tab_a["targetId"], "request": {"kind": "evaluate", "fn": "() => document.title"}},
@@ -756,7 +765,8 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
             await wait_for_condition(lambda: not provider.running and not sim_a.attached_tab_ids)
 
             # 3. Subsequent tabs/actions seamlessly target Browser B without touching Browser A.
-            tabs_b = (await provider.execute("tabs", {})).payload["tabs"]
+            tabs_b = _listed_tabs(await provider.execute("tabs", {}))
+            assert not cast("ExtensionBrowserController", provider._extension)._known_tab_ids
             assert not any("/browser-a" in t["url"] for t in tabs_b)
             tab_b = next(t for t in tabs_b if "/browser-b" in t["url"])
             assert tab_b["targetId"] != tab_a["targetId"]
@@ -773,7 +783,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
             await sim_b.disconnect_uds()
             await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer.browser_name == "Chrome")
             await wait_for_condition(lambda: not provider.running)
-            tabs_failover = (await provider.execute("tabs", {})).payload["tabs"]
+            tabs_failover = _listed_tabs(await provider.execute("tabs", {}))
             assert next(t for t in tabs_failover if "/browser-a" in t["url"])["targetId"] == tab_a["targetId"]
         finally:
             await provider.close()
@@ -811,23 +821,26 @@ async def test_extension_binds_pages_by_current_cdp_identity() -> None:
         page.context = Mock(new_cdp_session=AsyncMock(return_value=cdp), pages=[page])
         return page
 
+    async def bind_page(page: _FakePage) -> str | None:
+        return await controller.bind_new_page(cast("Page", page), relay)
+
     closed_page = page_for(10, owned=True)
     relay._on_peer_event(peer, "chrome.tabs.onRemoved", [10])
     assert closed in registry.retired_target_ids
-    assert await controller.bind_new_page(closed_page, relay) is None
+    assert await bind_page(closed_page) is None
     second_page, popup, first_page = page_for(8), page_for(9, owned=True, opener="t-7"), page_for(7)
-    assert await controller.bind_new_page(second_page, relay) == second
+    assert await bind_page(second_page) == second
     assert controller.has_known_ownership(second)
     assert not controller.is_target_owned(second)
-    popup_id = await controller.bind_new_page(popup, relay)
+    popup_id = await bind_page(popup)
     assert popup_id not in {None, first, second}
     assert registry.tabs[popup_id].owns_tab
-    assert await controller.bind_new_page(first_page, relay) == first
+    assert await bind_page(first_page) == first
     first_page.url = "https://example.org/reloaded"
-    assert await controller.bind_new_page(first_page, relay) == first
+    assert await bind_page(first_page) == first
     assert registry.active_target_id is None
     controller.reset_session_state()
-    assert await controller.bind_new_page(second_page, relay) is None
+    assert await bind_page(second_page) is None
 
 
 @pytest.mark.asyncio
@@ -1084,7 +1097,7 @@ async def test_extension_e2e_cdp_ax_snapshot_shadow_dom_and_oopif_targeting(
             _sim,
             provider,
         ):
-            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            tabs = _listed_tabs(await provider.execute("tabs", {}))
             target_id = str(next(t for t in tabs if "/parent" in t["url"])["targetId"])
             snap = await provider.execute("snapshot", {"targetId": target_id})
             assert snap.payload["status"] == "ok"
@@ -1890,6 +1903,37 @@ async def test_extension_service_worker_only_clears_ownership_for_confirmed_remo
 
 
 @pytest.mark.asyncio
+async def test_extension_service_worker_scoped_detach_respects_current_ownership() -> None:
+    """The browser can close an agent popup but must preserve a popup the user has kept."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  const e = createEnv();
+  const opener = (await e.api.handleRpc("tabs.create", { url: "https://opener.example" })).tabId;
+  const [exclusive, kept, sibling] = [30, 31, 32];
+  for (const id of [exclusive, kept, sibling]) {
+    const popup = { id, windowId: 1, openerTabId: opener, url: "https://popup.example", groupId: -1 };
+    e.tabs.set(id, popup);
+    e.listeners.created.forEach((fn) => fn(popup));
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert(e.api.agentCreatedTabs.has(kept));
+  await e.api.handleRpc("tabs.keep", { tabId: kept });
+  const result = await e.api.handleRpc("tabs.detach", { tabId: exclusive, closeAgentTab: true });
+  await e.api.handleRpc("tabs.detach", { tabId: kept, closeAgentTab: true });
+  assert.deepEqual(Array.from(result.removedTabIds), [exclusive]);
+  assert(!e.tabs.has(exclusive));
+  assert(e.tabs.has(kept));
+  assert(e.tabs.has(sibling));
+  assert.deepEqual(e.calls.detach, [exclusive, kept]);
+  console.log(JSON.stringify({ ok: true }));
+})().catch((err) => { console.error(err); process.exit(1); });
+""",
+    )
+
+
+@pytest.mark.asyncio
 async def test_extension_service_worker_restart_preserves_tab_ownership() -> None:
     """Persisted chrome.storage.session ownership survives MV3 service-worker restarts, prunes stale tabs, and respects Keep."""
     out = await _run_extension_js_harness(_BG_SW_RESTART_HARNESS)
@@ -2058,10 +2102,11 @@ async def test_extension_target_id_recovers_from_catalogue_and_is_retired_on_rem
         {"tabId": 8, "attachable": True, "active": True},
     ]
     expected = hashlib.sha256(b"chrome-1:7").hexdigest()[:12]
-    page = _FakePage()
+    fake_page = _FakePage()
     cdp = AsyncMock()
     cdp.send.return_value = {"targetInfo": {"targetId": "page-proof"}, "mindroomAttachmentId": "attachment"}
-    page.context = Mock(new_cdp_session=AsyncMock(return_value=cdp))
+    fake_page.context = Mock(new_cdp_session=AsyncMock(return_value=cdp))
+    page = cast("Page", fake_page)
     relay.tab_for_page_identity.return_value = None
     assert await controller.bind_new_page(page, relay) is None
 
@@ -2136,7 +2181,7 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
     extension.relay = relay
     page = _FakePage()
     context = _FakeContext([page])
-    provider._browser = _FakeBrowser([context])
+    provider._browser = cast("Browser", _FakeBrowser([context]))
     cdp = AsyncMock()
     monkeypatch.setattr(context, "new_cdp_session", AsyncMock(return_value=cdp), raising=False)
     cdp.send.return_value = {}
@@ -2222,7 +2267,8 @@ async def _keep_tab_with_dialog_and_stop(
 
 
 @pytest.mark.asyncio
-async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scoped_cleanup", [False, True], ids=["standalone", "native-account"])
+async def test_extension_e2e_reconnect_and_teardown_cleanup(tmp_path: Path, *, scoped_cleanup: bool) -> None:
     """E2E extension mode surfaces owned tabs, groups agent tabs, preserves user/kept tabs on disconnect, and cleans up on stop/close."""
     pages = {
         "/user": "<html><title>User</title><body>User</body></html>",
@@ -2233,8 +2279,12 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
     runner, port = await start_fixture_http_server(pages)
     base = f"http://127.0.0.1:{port}"
     try:
-        async with extension_e2e_harness(tmp_path, initial_url=f"{base}/user") as (hub, sim, provider):
-            user_tab = next(t for t in (await provider.execute("tabs", {})).payload["tabs"] if "/user" in t["url"])
+        async with extension_e2e_harness(
+            tmp_path,
+            initial_url=f"{base}/user",
+            scoped_cleanup=scoped_cleanup,
+        ) as (hub, sim, provider):
+            user_tab = next(t for t in _listed_tabs(await provider.execute("tabs", {})) if "/user" in t["url"])
             user_id = str(user_tab["targetId"])
             temp_id = str((await provider.execute("open", {"targetUrl": f"{base}/agent-temp"})).payload["targetId"])
             kept_id = str((await provider.execute("open", {"targetUrl": f"{base}/agent-kept"})).payload["targetId"])
@@ -2242,7 +2292,7 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
             tid_map = provider._extension._target_id_to_chrome_tab
             user_cid, temp_cid, kept_cid = tid_map[user_id], tid_map[temp_id], tid_map[kept_id]
 
-            by_id = {str(t["targetId"]): t for t in (await provider.execute("tabs", {})).payload["tabs"]}
+            by_id = {str(t["targetId"]): t for t in _listed_tabs(await provider.execute("tabs", {}))}
             assert (by_id[user_id]["owned"], by_id[temp_id]["owned"], by_id[kept_id]["owned"]) == (False, True, True)
             assert sim.tab_group_id(user_cid) == -1
             assert sim.tab_group_id(temp_cid) == sim.tab_group_id(kept_cid) != -1
@@ -2255,14 +2305,17 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
             await wait_for_condition(lambda: not provider.running)
             await sim.connect_uds()
             await wait_for_condition(lambda: hub.active_peer is not None)
-            tabs = (await provider.execute("tabs", {})).payload["tabs"]
+            tabs = _listed_tabs(await provider.execute("tabs", {}))
             temp_tab = next(t for t in tabs if t["targetId"] == temp_id)
             assert (temp_tab["owned"], temp_tab["attached"]) == (True, False)
             await provider.execute("snapshot", {"targetId": user_id})
             await provider.execute("snapshot", {"targetId": kept_id})
+            if scoped_cleanup:
+                # The account reattaches after reconnect; Chrome still owns the creation record.
+                await provider.execute("snapshot", {"targetId": temp_id})
 
             await _keep_tab_with_dialog_and_stop(sim, provider, kept_id, kept_cid)
-            assert sim.detach_all_close_flags[-1] is True
+            assert sim.detach_all_close_flags == ([] if scoped_cleanup else [True])
             await wait_for_condition(
                 lambda: not any("/agent-temp" in str(i.get("url")) for i in sim._target_infos.values()),
             )
@@ -2270,7 +2323,7 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
             assert temp_cid not in sim._agent_created_tabs
             assert not {user_id, kept_id} & provider.registry.retired_target_ids
             started = await provider.execute("start", {})
-            by_id = {str(t["targetId"]): t for t in started.payload["tabs"]}
+            by_id = {str(t["targetId"]): t for t in _listed_tabs(started)}
             assert (by_id[user_id]["owned"], by_id[kept_id]["owned"]) == (False, False)
             for target_id in (user_id, kept_id):
                 assert (await provider.execute("snapshot", {"targetId": target_id})).payload["targetId"] == target_id
@@ -2279,7 +2332,7 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
 
             await provider.execute("open", {"targetUrl": f"{base}/agent-teardown"})
             await provider.close()
-            assert sim.detach_all_close_flags[-1] is True
+            assert sim.detach_all_close_flags == ([] if scoped_cleanup else [True, True])
             await wait_for_condition(
                 lambda: not any("/agent-teardown" in str(i.get("url")) for i in sim._target_infos.values()),
             )
@@ -2287,3 +2340,179 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
             assert {"/user", "/agent-kept"} <= remaining_paths
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["pause", "reconnect"])
+async def test_scoped_stop_closes_agent_tabs_without_live_attachments(tmp_path: Path, interruption: str) -> None:
+    """Pause or reconnect can drop the attachment without ending the account's cleanup responsibility."""
+    async with extension_e2e_harness(tmp_path, scoped_cleanup=True) as (hub, sim, provider):
+        assert provider._extension is not None
+        first = await provider.open_tab(focus=True)
+        first_id = provider._extension._target_id_to_chrome_tab[first.target_id]
+        chrome_ids = {first_id}
+        original_relay = provider._extension.relay
+        original_peer = hub.active_peer
+        assert original_relay is not None
+        assert original_peer is not None
+
+        if interruption == "pause":
+            await sim.pause()
+            await wait_for_condition(lambda: original_peer.paused)
+            assert not sim.attached_tab_ids
+        else:
+            await sim.disconnect_uds()
+            await wait_for_condition(lambda: not provider.running)
+            await sim.connect_uds()
+            await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer is not original_peer)
+            second = await provider.open_tab(focus=True)
+            chrome_ids.add(provider._extension._target_id_to_chrome_tab[second.target_id])
+            assert len(chrome_ids) == 2
+            assert provider._extension.relay is not original_relay
+
+        relay = provider._extension.relay
+        assert relay is not None
+        assert first_id not in relay._attached_tab_ids
+        assert chrome_ids <= sim._agent_created_tabs
+        await provider.execute("stop", {})
+        await wait_for_condition(lambda: not chrome_ids.intersection(sim._tab_to_target))
+        assert sim.detach_all_calls == 0
+        assert not provider._extension._known_tab_ids
+
+
+@pytest.mark.asyncio
+async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None:
+    """Only the last account attached to an agent-created tab may close it."""
+    writer = Mock(is_closing=lambda: False, drain=AsyncMock())
+    peer = ExtensionPeer("shared", writer, extension_version="1.3.1")
+    hub = BrowserExtensionHub()
+    calls: list[tuple[str, dict[str, Any]]] = []
+    created = iter([1, 2, 4])
+    open_tabs = {1, 2, 3, 4, 5}
+
+    def respond(frame: bytes) -> None:
+        sent = json.loads(frame[4:])
+        method, params = sent["method"], sent["params"]
+        calls.append((method, params))
+        result: dict[str, Any] = {}
+        if method in {"tabs.attach", "tabs.create"}:
+            tab_id = next(created) if method == "tabs.create" else params["tabId"]
+            result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}, "agentCreated": tab_id in {1, 2, 4}}
+        elif method == "tabs.detach" and params.get("closeAgentTab") and params["tabId"] in {1, 2}:
+            # Chrome reports that tab 4 has since been kept by the user; 3 and 5 were user tabs.
+            open_tabs.remove(params["tabId"])
+            result = {"removedTabIds": [params["tabId"]]}
+        peer.resolve_response(sent["id"], {"result": result})
+
+    writer.write.side_effect = respond
+    first, second = (ExtensionCDPRelay(hub, peer, scoped_cleanup=True) for _ in range(2))
+    try:
+        await first.start()
+        await second.start()
+        for _ in range(3):
+            await first._attach_via_rpc("tabs.create", {"url": "about:blank"})
+        await first.attach_tab(5, before_send=lambda: None)
+        for tab_id in (2, 3):
+            await second.attach_tab(tab_id, before_send=lambda: None)
+        calls.clear()
+        assert await first.stop(close_agent_tabs=True) == frozenset({1})
+        await second.attach_tab(2, before_send=lambda: None)  # The shared attachment needs no new RPC.
+        assert open_tabs == {2, 3, 4, 5}
+        assert await second.stop(close_agent_tabs=True) == frozenset({2})
+        assert calls == [("tabs.detach", {"tabId": tab_id, "closeAgentTab": True}) for tab_id in (1, 4, 5, 2, 3)]
+        assert open_tabs == {3, 4, 5}
+    finally:
+        await asyncio.gather(first.stop(), second.stop())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sibling", ["idle-before", "idle-after", "shared-popup"])
+async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(sibling: str) -> None:
+    """Scoped stop closes locally created popups, even with an idle sibling already connected."""
+    writer = Mock(is_closing=lambda: False, drain=AsyncMock())
+    peer = ExtensionPeer("shared", writer, extension_version="1.3.1")
+    hub = BrowserExtensionHub()
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def respond(frame: bytes) -> None:
+        sent = json.loads(frame[4:])
+        method, params = sent["method"], sent["params"]
+        calls.append((method, params))
+        result: dict[str, Any] = {}
+        if method in {"tabs.create", "tabs.attach"}:
+            tab_id = 1 if method == "tabs.create" else params["tabId"]
+            result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}, "agentCreated": True}
+        elif method == "tabs.detach" and params.get("closeAgentTab"):
+            # Popup 4 was kept in Chrome after its attachment event.
+            result = {"removedTabIds": [] if params["tabId"] == 4 else [params["tabId"]]}
+        peer.resolve_response(sent["id"], {"result": result})
+
+    writer.write.side_effect = respond
+    first, second = ExtensionCDPRelay(hub, peer), ExtensionCDPRelay(hub, peer)
+    try:
+        await first.start()
+        if sibling == "idle-before":
+            await second.start()
+        await first._handle_root_command("Target.createTarget", {"url": "about:blank"})
+        await first.attach_tab(5, before_send=lambda: None)  # Agent-created in Chrome, but not by this relay.
+        for tab_id, opener_id in ((2, 1), (3, 2), (4, 1), (6, 5)):
+            popup = {
+                "tabId": tab_id,
+                "openerTabId": opener_id,
+                "targetInfo": {"targetId": f"tab-{tab_id}"},
+                "agentCreated": True,
+            }
+            hub._handle_peer_event(peer, "chrome.tabs.onPopupAttached", [popup])
+        await second.start()
+        if sibling == "shared-popup":
+            await second.attach_tab(3, before_send=lambda: None)
+
+        calls.clear()
+        closed = (1, 2, 5, 6) if sibling == "shared-popup" else (1, 2, 3, 5, 6)
+        assert await first.stop(close_agent_tabs=True) == frozenset(closed)
+        assert calls == [("tabs.detach", {"tabId": tab_id, "closeAgentTab": True}) for tab_id in sorted((*closed, 4))]
+    finally:
+        await asyncio.gather(first.stop(), second.stop())
+
+
+@pytest.mark.asyncio
+async def test_scoped_relay_stop_does_not_close_tabs_left_by_an_earlier_relay() -> None:
+    """A sole surviving account must not clean up another account's disconnected tabs."""
+    writer = Mock(is_closing=lambda: False, drain=AsyncMock())
+    peer = ExtensionPeer("shared", writer, extension_version="1.3.1")
+    hub = BrowserExtensionHub()
+    calls: list[tuple[str, dict[str, Any]]] = []
+    open_tabs: set[int] = set()
+    created = iter((1, 2))
+
+    def respond(frame: bytes) -> None:
+        sent = json.loads(frame[4:])
+        method, params = sent["method"], sent["params"]
+        calls.append((method, params))
+        result: dict[str, Any] = {}
+        if method == "tabs.create":
+            tab_id = next(created)
+            open_tabs.add(tab_id)
+            result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}, "agentCreated": True}
+        elif method == "tabs.detach" and params.get("closeAgentTab"):
+            open_tabs.remove(params["tabId"])
+            result = {"removedTabIds": [params["tabId"]]}
+        elif method == "tabs.detachAll" and params["closeAgentTabs"]:
+            result = {"removedTabIds": list(open_tabs)}
+            open_tabs.clear()
+        peer.resolve_response(sent["id"], {"result": result})
+
+    writer.write.side_effect = respond
+    first = ExtensionCDPRelay(hub, peer, scoped_cleanup=True)
+    second = ExtensionCDPRelay(hub, peer, scoped_cleanup=True)
+    try:
+        for relay in (first, second):
+            await relay.start()
+            await relay._handle_root_command("Target.createTarget", {"url": "about:blank"})
+        await second.stop()
+        calls.clear()
+        assert await first.stop(close_agent_tabs=True) == frozenset({1})
+        assert calls == [("tabs.detach", {"tabId": 1, "closeAgentTab": True})]
+        assert open_tabs == {2}
+    finally:
+        await asyncio.gather(first.stop(), second.stop())
