@@ -3064,6 +3064,17 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.api.connections_model_accounts"
+depends_on = [
+    "mindroom.api.auth",
+    "mindroom.api.config_lifecycle",
+    "mindroom.api.connection_agents",
+    "mindroom.providers.login_notices",
+    "mindroom.providers.openai",
+    "mindroom.requester_identity",
+]
+
+[[modules]]
 path = "mindroom.api.connections_native"
 depends_on = [
     "mindroom.api.config_lifecycle",
@@ -3235,6 +3246,7 @@ depends_on = [
     "mindroom.api.mcp_gateway",
     "mindroom.api.connections",
     "mindroom.api.connections_contacts",
+    "mindroom.api.connections_model_accounts",
     "mindroom.api.connections_native",
     "mindroom.api.connections_session",
     "mindroom.api.thread_exports",
