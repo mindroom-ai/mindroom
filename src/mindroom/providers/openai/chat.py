@@ -174,6 +174,8 @@ class ChatAdapter:
         )
         openrouter = self.wire.route == "openrouter"
         cache_key = settings.prompt_cache_key if self.wire.route == "kimi" else None
+        # Keep the persisted route key where the replay format did not change.
+        new_reasoning_replay = self.wire.route in {"openai", "llama_cpp"} and self.wire.replays_reasoning_content
         return v2_digest(
             (
                 self.identity.id,
@@ -181,6 +183,7 @@ class ChatAdapter:
                 self.identity.endpoint,
                 self.wire.route,
                 self.wire.system_role,
+                *(("replay_reasoning_content",) if new_reasoning_replay else ()),
                 azure_routing,
                 *settings.routing_parts(
                     self.identity.id,

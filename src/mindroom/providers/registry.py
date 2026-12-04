@@ -34,7 +34,12 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.names import provider_route
 from mindroom.providers.ollama.settings import OllamaSettings
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOINT_VARIABLES
-from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, ProviderRuntime, configured_openai_local_tokenizer
+from mindroom.providers.openai.build import (
+    OPENAI_FAMILY_PROVIDERS,
+    ProviderRuntime,
+    check_extra_kwargs_values,
+    configured_openai_local_tokenizer,
+)
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
 from mindroom.providers.pipeline.compose import wrap_provider
@@ -382,10 +387,9 @@ def stream_idle_timeout_seconds(model_config: ModelConfig, runtime_paths: Runtim
 
 
 def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -> None:
-    """Raise ``ValueError`` for an ``extra_kwargs`` key the route that serves ``model_config`` does not accept.
+    """Raise ``ValueError`` for unsupported keys or invalid wire controls in ``extra_kwargs``.
 
-    Config load calls this so such a key fails before any model is built; it reads only the routes' key tables,
-    so no provider SDK loads.
+    Config load calls this before building any models, without loading provider SDKs.
     """
     provider = provider_route(model_config.provider)
     if provider in OPENAI_FAMILY_PROVIDERS:
@@ -399,3 +403,5 @@ def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -
     for level in model_config.reasoning.levels if model_config.reasoning else ():
         extra_kwargs.update(apply_reasoning_level(model_config.at_level(level)).extra_kwargs or {})
     reject_unsupported_extra_kwargs(extra_kwargs, allowed, provider=model_config.provider)
+    if provider in OPENAI_FAMILY_PROVIDERS:
+        check_extra_kwargs_values(extra_kwargs)
