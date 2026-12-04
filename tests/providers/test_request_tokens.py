@@ -235,7 +235,7 @@ _REASONING = "The forecast says rain in the evening, so a light jacket and close
 _THINKING = "Weigh the evening forecast against the walking plan before suggesting what to pack. " * 12
 
 
-def _route(family: str, tmp_path: Path, name: str = "", **extra_kwargs: object) -> ModelProvider:
+def _route(family: str, tmp_path: Path, name: str = "", /, **extra_kwargs: object) -> ModelProvider:
     """Return the adapter one of ``family``'s goldens configures, with ``extra_kwargs``, under its own directory."""
     root = tmp_path / f"{family}{name}"
     root.mkdir()
@@ -270,10 +270,25 @@ def _difference(route: ModelProvider, answer: Message, without: Message) -> int:
     return route.request_tokens(_conversation(answer)) - route.request_tokens(_conversation(without))
 
 
-@pytest.mark.parametrize(("family", "replays"), [("kimi", True), ("deepseek", True), ("openai_chat", False)])
-def test_a_chat_route_counts_the_reasoning_content_it_sends_back(family: str, replays: bool, tmp_path: Path) -> None:
-    """The Kimi and DeepSeek routes send each earlier answer's ``reasoning_content`` back, so its size counts it."""
-    route = _route(family, tmp_path)
+@pytest.mark.parametrize(
+    ("family", "override", "replays"),
+    [
+        ("kimi", {}, True),
+        ("deepseek", {}, True),
+        ("llama_cpp", {}, True),
+        ("llama_cpp", {"replay_reasoning_content": False}, False),
+        ("openai_chat", {}, False),
+        ("openai_chat", {"replay_reasoning_content": True}, True),
+    ],
+)
+def test_a_chat_route_counts_the_reasoning_content_it_sends_back(
+    family: str,
+    override: dict[str, bool],
+    replays: bool,
+    tmp_path: Path,
+) -> None:
+    """Earlier answers' ``reasoning_content`` counts toward the request only when the route sends it back."""
+    route = _route(family, tmp_path, **override)
     plain = Message(role="assistant", content="Pack a light rain jacket.", from_history=True)
     reasoned = replace(plain, reasoning_content=_REASONING)
 

@@ -74,8 +74,8 @@ _GROQ_COMPOUND_MODELS = frozenset({"groq/compound", "groq/compound-mini", "compo
 _CEREBRAS_SERIAL_TOOL_MODEL = "llama-4-scout-17b-16e-instruct"
 # Routes that stream usage in the last chunk unasked; Cerebras does not take the ``stream_options`` that ask for it.
 _UNASKED_STREAM_USAGE_ROUTES = frozenset({"groq", "cerebras"})
-# Routes whose thinking models need each assistant message's ``reasoning_content`` sent back, as their APIs document.
-_REASONING_CONTENT_ROUTES = frozenset({"deepseek", "kimi"})
+# Routes that replay assistant ``reasoning_content`` by default.
+_REASONING_CONTENT_ROUTES = frozenset({"deepseek", "kimi", "llama_cpp"})
 # The ``create`` arguments that are request options, not body fields; ``extra_body`` merges into the body.
 SDK_OPTION_KEYS = ("extra_headers", "extra_query", "extra_body", "timeout")
 _CHAT_STOP_REASONS: dict[str, StopReason] = {
@@ -91,14 +91,22 @@ _CHAT_STOP_REASONS: dict[str, StopReason] = {
 class ChatWire:
     """How one route shapes Chat Completions requests and reads responses.
 
-    The route selects the rules its API differs by, such as ``deepseek``, ``kimi``, and ``openrouter`` replaying their
-    reasoning fields and ``groq`` streaming its usage in its own chunk extension. ``system_role`` is the role the system
-    prompt goes as: ``developer`` to OpenAI's own API, ``system`` to every other endpoint, an OpenAI-compatible server
-    behind the ``openai`` route included.
+    The route selects the reasoning replay format and defaults: ``deepseek``, ``kimi``, and ``llama_cpp`` replay
+    assistant ``reasoning_content`` by default, while ``openrouter`` has separate ``reasoning_details`` replay.
+    ``replay_reasoning_content`` overrides the route default when set. ``system_role`` is ``developer`` for OpenAI's
+    own API and ``system`` for other endpoints, including compatible servers behind the ``openai`` route.
     """
 
     route: str
     system_role: Literal["system", "developer"]
+    replay_reasoning_content: bool | None = None
+
+    @property
+    def replays_reasoning_content(self) -> bool:
+        """Return whether to send stored assistant reasoning text in the request history."""
+        if self.replay_reasoning_content is None:
+            return self.route in _REASONING_CONTENT_ROUTES
+        return self.replay_reasoning_content
 
 
 @dataclass(slots=True, kw_only=True)
@@ -251,7 +259,7 @@ def _chat_message(
         "tool_call_id": message.tool_call_id,
         "tool_calls": [_chat_call(call) for call in message.tool_calls or ()] or None,
     }
-    if wire.route in _REASONING_CONTENT_ROUTES:
+    if message.role == "assistant" and wire.replays_reasoning_content:
         values["reasoning_content"] = message.reasoning_content
     formatted = {key: value for key, value in values.items() if value is not None}
     images = [part for image in message.images or () if (part := chat_image_part(image, provider=provider)) is not None]

@@ -181,6 +181,7 @@ class ChatAdapter:
                 self.identity.endpoint,
                 self.wire.route,
                 self.wire.system_role,
+                self.wire.replays_reasoning_content,
                 azure_routing,
                 *settings.routing_parts(
                     self.identity.id,

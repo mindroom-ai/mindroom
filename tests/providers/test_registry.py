@@ -44,11 +44,11 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import PROVIDER_ROUTES
 from mindroom.providers.ollama.adapter import OllamaProvider
-from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS
+from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.registry import build_model_provider, stream_idle_timeout_seconds
+from mindroom.providers.registry import build_model_provider, check_extra_kwargs, stream_idle_timeout_seconds
 from mindroom.providers.synthetic_adapter import SyntheticProvider
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
@@ -63,7 +63,7 @@ from tests.providers.golden_support import (
     parsed_turn,
     sse_response,
 )
-from tests.providers.openai_family_support import write_cli_logins
+from tests.providers.openai_family_support import provider_runtime, write_cli_logins
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -296,6 +296,50 @@ def test_unknown_models_are_rejected(runtime_paths: RuntimePaths) -> None:
 
     with pytest.raises(ValueError, match=r"^Unknown model: missing\. Available models: a, b$"):
         build_model_provider(config, runtime_paths, "missing")
+
+
+@pytest.mark.parametrize("route", ["llama_cpp", "openai-chat-completions"])
+@pytest.mark.parametrize("value", [True, False, None])
+def test_chat_routes_accept_a_boolean_or_null_reasoning_replay_setting(
+    runtime_paths: RuntimePaths,
+    route: str,
+    value: bool | None,
+) -> None:
+    model = ModelConfig(**_ROUTES[route][0], extra_kwargs={"replay_reasoning_content": value})
+
+    check_extra_kwargs(model, runtime_paths)
+    adapter = build_provider(model, provider_runtime(runtime_paths))
+
+    assert isinstance(adapter, ChatAdapter)
+    assert adapter.wire.replay_reasoning_content is value
+
+
+@pytest.mark.parametrize(
+    ("route", "value", "error"),
+    [
+        ("llama_cpp", "false", r"extra_kwargs\.replay_reasoning_content must be a boolean or null, not str"),
+        ("llama_cpp", 1, r"extra_kwargs\.replay_reasoning_content must be a boolean or null, not int"),
+        (
+            "openai-chat-completions",
+            "false",
+            r"extra_kwargs\.replay_reasoning_content must be a boolean or null, not str",
+        ),
+        ("openai-chat-completions", 1, r"extra_kwargs\.replay_reasoning_content must be a boolean or null, not int"),
+        ("openai-responses", True, "Unsupported extra_kwargs for provider 'openai': replay_reasoning_content"),
+    ],
+)
+def test_invalid_reasoning_replay_settings_fail_validation_and_build(
+    runtime_paths: RuntimePaths,
+    route: str,
+    value: str | int,
+    error: str,
+) -> None:
+    model = ModelConfig(**_ROUTES[route][0], extra_kwargs={"replay_reasoning_content": value})
+
+    with pytest.raises(ValueError, match=error):
+        check_extra_kwargs(model, runtime_paths)
+    with pytest.raises(ValueError, match=error):
+        build_provider(model, provider_runtime(runtime_paths))
 
 
 def test_config_load_rejects_an_unknown_provider_at_its_model() -> None:

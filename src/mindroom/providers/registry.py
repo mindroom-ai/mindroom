@@ -382,10 +382,9 @@ def stream_idle_timeout_seconds(model_config: ModelConfig, runtime_paths: Runtim
 
 
 def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -> None:
-    """Raise ``ValueError`` for an ``extra_kwargs`` key the route that serves ``model_config`` does not accept.
+    """Raise ``ValueError`` for unsupported keys or invalid wire controls in ``extra_kwargs``.
 
-    Config load calls this so such a key fails before any model is built; it reads only the routes' key tables,
-    so no provider SDK loads.
+    Config load calls this before building any models, without loading provider SDKs.
     """
     provider = provider_route(model_config.provider)
     if provider in OPENAI_FAMILY_PROVIDERS:
