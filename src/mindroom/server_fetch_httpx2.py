@@ -26,8 +26,15 @@ _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 class _ServerFetchAsyncNetworkBackend(httpcore2.AsyncNetworkBackend):
     """httpcore2 async network backend that validates the address it dials."""
 
-    def __init__(self, *, allow_private_networks: bool, private_networks: tuple[_IPNetwork, ...] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        allow_private_networks: bool,
+        allow_loopback: bool | None = None,
+        private_networks: tuple[_IPNetwork, ...] = (),
+    ) -> None:
         self._allow_private_networks = allow_private_networks
+        self._allow_loopback = allow_loopback
         self._private_networks = private_networks
         self._backend: httpcore2.AsyncNetworkBackend = AnyIOBackend()
 
@@ -45,6 +52,7 @@ class _ServerFetchAsyncNetworkBackend(httpcore2.AsyncNetworkBackend):
             host,
             port=port,
             allow_private_networks=self._allow_private_networks,
+            allow_loopback=self._allow_loopback,
             private_networks=self._private_networks,
         )
         return await connect_validated_async(
@@ -74,13 +82,16 @@ class _ServerFetchAsyncNetworkBackend(httpcore2.AsyncNetworkBackend):
 class ServerFetchAsyncHTTPX2Transport(httpx2.AsyncHTTPTransport):
     """Async httpx2 transport that validates server-fetch URLs and dialed addresses.
 
-    `private_networks` lets requests reach private addresses in those networks; loopback and metadata stay blocked.
+    `private_networks` allows private addresses in those networks without opening loopback.
+    `allow_loopback=True` allows loopback literals and loopback names that resolve to loopback addresses.
+    Metadata addresses stay blocked.
     """
 
     def __init__(
         self,
         *,
         allow_private_networks: bool = False,
+        allow_loopback: bool | None = None,
         private_networks: tuple[_IPNetwork, ...] = (),
         verify: ssl.SSLContext | str | bool = True,
         cert: CertTypes | None = None,
@@ -93,6 +104,7 @@ class ServerFetchAsyncHTTPX2Transport(httpx2.AsyncHTTPTransport):
         socket_options: Iterable[httpcore2.SOCKET_OPTION] | None = None,
     ) -> None:
         self._allow_private_networks = allow_private_networks
+        self._allow_loopback = allow_loopback
         self._private_networks = private_networks
         ssl_context = httpx2.create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
         self._pool: httpcore2.AsyncConnectionPool = httpcore2.AsyncConnectionPool(
@@ -105,6 +117,7 @@ class ServerFetchAsyncHTTPX2Transport(httpx2.AsyncHTTPTransport):
             local_address=local_address,
             network_backend=_ServerFetchAsyncNetworkBackend(
                 allow_private_networks=allow_private_networks,
+                allow_loopback=allow_loopback,
                 private_networks=private_networks,
             ),
             retries=retries,
@@ -116,6 +129,7 @@ class ServerFetchAsyncHTTPX2Transport(httpx2.AsyncHTTPTransport):
         validate_server_fetch_url(
             str(request.url),
             allow_private_networks=self._allow_private_networks,
+            allow_loopback=self._allow_loopback,
             resolve_hostnames=False,
             private_networks=self._private_networks,
         )
