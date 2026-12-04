@@ -748,6 +748,10 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
         ("ghr_1234567890abcdef1234", "[REDACTED_API_KEY]"),
         ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature", "[REDACTED_JWT]"),
         ("password=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature:tail8", "password=[REDACTED_SECRET]"),
+        # Outside the JWT, neither assignment has any digits or other secret-like characters.
+        ("password: prefix:eyJhbGciOiJIUzI1NiJ9.payload.signature:suffix", "password: [REDACTED_SECRET]"),
+        ("password: eyJhbGciOiJIUzI1NiJ9.payload.signature:suffix", "password: [REDACTED_SECRET]"),
+        ("password: eyJhbGciOiJIUzI1NiJ9.payload.signature", "password: [REDACTED_JWT]"),
         ('password="ghs_1234567890abcdef1234!tail8"', 'password="[REDACTED_SECRET]"'),
         ("DB_PASSWORD=topsecretvalue99", "DB_PASSWORD=[REDACTED_SECRET]"),
         (

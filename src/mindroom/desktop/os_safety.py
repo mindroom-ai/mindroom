@@ -439,7 +439,7 @@ def _replace_secret_assignment(match: re.Match[str]) -> str:
     has_sep = "_" in value or "-" in value
     is_tight_eq = sep == "="
     looks_secret = (
-        value.startswith("[REDACTED_")  # A token rule may have masked only a prefix of this assignment.
+        "[REDACTED_" in value  # A token rule may have masked only part of this assignment.
         or has_digit
         or has_punct
         or (bool(quote) and (has_sep or len(value) >= 12 or any(ch.isspace() for ch in value)))
