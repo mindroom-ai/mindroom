@@ -39,12 +39,19 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
+    AI_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SILENT_SCHEDULE_RUN_EVENT_TYPE,
+    SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
+    SUPPRESS_PUSH_KEY,
     TOOL_TRACE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
+from mindroom.delivery_gateway import SilentRunDeliveryPendingError
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
@@ -73,6 +80,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
+from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_presentation import TEAM_PLACEHOLDER, Presentation, decode_presentation, render_body
 from mindroom.response_sources import Owned, SourceFate
@@ -178,6 +186,8 @@ class _Homeserver:
 
     events: dict[str, str] = field(default_factory=dict)
     writes: list[dict[str, Any]] = field(default_factory=list)
+    audits: dict[str, dict[str, Any]] = field(default_factory=dict)
+    lose_audit_ack: bool = False
     hold_text: str | None = None
     held: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
@@ -196,7 +206,7 @@ class _Homeserver:
         content: dict[str, Any],
         tx_id: str | None = None,
         **_kwargs: object,
-    ) -> nio.RoomSendResponse:
+    ) -> nio.RoomSendResponse | nio.RoomSendError:
         """Accept one send, collapsing a repeated transaction ID onto one event."""
         if message_type == "m.room.message" and self.fail_text is not None and self.fail_text in _body(content):
             self.fail_text = None
@@ -212,6 +222,11 @@ class _Homeserver:
             self.fail_completed -= 1
             return nio.RoomSendError(message="homeserver unavailable", status_code="M_UNKNOWN")
         event_id = self.events.setdefault(tx_id or f"anon-{len(self.events)}", f"$sent{len(self.events)}")
+        if message_type == SILENT_SCHEDULE_RUN_EVENT_TYPE:
+            self.audits.setdefault(event_id, content)
+            if self.lose_audit_ack:
+                self.lose_audit_ack = False
+                return nio.RoomSendError(message="lost response", status_code="M_UNKNOWN")
         if message_type == "m.room.message":
             self.writes.append(content)
             if self.hold_text is not None and self.hold_text in _body(content):
@@ -279,6 +294,8 @@ def _hook_registry(
         hooks.fired.append(("before", {"text": ctx.draft.response_text, "kind": ctx.draft.response_kind}))
         if hooks.suppress:
             ctx.draft.suppress = True
+            ctx.draft.tool_trace = None
+            ctx.draft.extra_content = None
 
     @hook(EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM)
     async def transform(ctx: FinalResponseTransformContext) -> None:
@@ -1037,6 +1054,141 @@ async def test_a_silent_schedule_that_reports_nothing_shows_nothing(
     assert not await turn.pending()
 
 
+def _auditable_schedule(request: ResponseRequest) -> ResponseRequest:
+    thread_id = request.response_envelope.target.source_thread_id
+    task = {"task_id": "poll", "description": "Check for changes", "trigger_event_id": _SOURCE}
+    return replace(_silent_schedule(request), silent_schedule=task | ({"thread_id": thread_id} if thread_id else {}))
+
+
+@pytest.mark.parametrize(
+    ("answer_text", "outcome"),
+    [("NO_REPLY", "no_report"), ("Disk full.", "suppressed"), ("Disk full.", None)],
+)
+async def test_silent_schedule_audits_exactly_one_terminal_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer_text: str,
+    outcome: str | None,
+) -> None:
+    """A report carries its own hidden calls; no report sends a custom audit instead, even if hooks clear the draft."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=False,
+        tools=["calculator"],
+        scripts={"default": [calls(tool_call("calculate", "check", action="multiply", a=6, b=7)), answer(answer_text)]},
+    )
+    turn.hooks.suppress = outcome == "suppressed"
+    # Standalone scope is also the executor's target for new_thread=True.
+    target = _target(thread_id="$thread") if turn.hooks.suppress else MessageTarget.resolve(_ROOM, None, None)
+    request = _auditable_schedule(_plain_request(target))
+    assert await turn.runner.generate_response(request) == Owned()
+    assert not await turn.pending()
+    if outcome is None:
+        assert not turn.homeserver.audits
+        [content] = turn.homeserver.writes
+        assert _body(content) == answer_text
+        assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
+        assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
+        assert "m.relates_to" not in content
+    else:
+        assert not turn.homeserver.writes
+        [content] = turn.homeserver.audits.values()
+        assert content[SUPPRESS_PUSH_KEY] is content[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
+        assert content[SOURCE_KIND_KEY] == SILENT_SCHEDULE_SOURCE_KIND
+        assert {"body", "msgtype"}.isdisjoint(content)
+        audit = content[SILENT_SCHEDULE_RUN_CONTENT_KEY]
+        started, ended = audit["started_at_ms"], audit["ended_at_ms"]
+        assert type(started) is type(ended) is int
+        assert 0 < started <= ended
+        assert audit == {
+            "version": 1,
+            **(request.silent_schedule or {}),
+            "outcome": outcome,
+            "reply_id": (await turn.reply()).reply_id,
+            "agent_name": "general",
+            "started_at_ms": started,
+            "ended_at_ms": ended,
+            "prompt_preview": request.response_envelope.body,
+        }
+        if target.source_thread_id is None:
+            assert "m.relates_to" not in content
+        else:
+            assert content["m.relates_to"] == {"rel_type": "m.reference", "event_id": target.source_thread_id}
+        assert content[AI_RUN_METADATA_KEY]["status"] == "completed"
+        assert content[AI_RUN_METADATA_KEY]["model"]
+    [call] = _trace_events(content)
+    assert call["tool_call_id"] == "check"
+    assert call["tool_name"] == "calculate"
+    assert "42" in call["result_preview"]
+
+
+async def test_silent_schedule_retry_after_lost_audit_ack_reuses_the_matrix_transaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If Matrix accepted a send that was not acknowledged, replay can settle without another audit or visible failure."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        scripts={"default": [answer("NO_REPLY"), answer("NO_REPLY")]},
+    )
+    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
+    turn.homeserver.lose_audit_ack = True
+    with pytest.raises(SilentRunDeliveryPendingError):
+        await turn.runner.generate_response(request)
+    assert await turn.pending()
+    assert await turn.runner.generate_response(request) == Owned()
+    assert not await turn.pending()
+    assert len(turn.homeserver.audits) == 1
+    assert not turn.homeserver.writes
+    assert await turn.span_outcomes() == [rl.SpanOutcome.RELEASED, rl.SpanOutcome.SUPPRESSED]
+
+
+async def test_silent_schedule_audit_includes_calls_from_before_a_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The replay's audit includes the calls from its lost span, even without any presentation trace for that span."""
+    running = asyncio.Event()
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        tools=["calculator"],
+        scripts={
+            "default": [
+                calls(tool_call("calculate", "before", action="multiply", a=6, b=7)),
+                [_blocks(running)],
+                calls(tool_call("calculate", "after", action="multiply", a=3, b=4)),
+                answer("NO_REPLY"),
+            ],
+        },
+    )
+    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
+    response = asyncio.create_task(turn.runner.generate_response(request))
+    await asyncio.wait_for(running.wait(), timeout=10)
+    request_task_cancel(response, process_shutdown=True)
+    with pytest.raises(asyncio.CancelledError):
+        await response
+    turn.bot._reply_runtime.generation = "restarted"
+    await turn.bot._reply_runtime.start()
+    assert await turn.runner.generate_response(request) == Owned()
+    [content] = turn.homeserver.audits.values()
+    assert not turn.homeserver.writes
+    assert await turn.span_outcomes() == [rl.SpanOutcome.LOST, rl.SpanOutcome.SUPPRESSED]
+    events = _trace_events(content)
+    assert [(call["tool_name"], call["tool_call_id"]) for call in events] == [
+        ("calculate", "before"),
+        ("calculate", "after"),
+    ]
+    assert "42" in events[0]["result_preview"]
+    assert "12" in events[1]["result_preview"]
+
+
 async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team: bool = False) -> None:
     """Answer ``request``, whose ``echo`` call pauses for an approval the policy grants at once, so the reply resumes.
 
@@ -1120,13 +1272,18 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     )
 
     # A model switch needs a thread.
-    await _respond_auto_approved(turn, _silent_schedule(_plain_request(_target(thread_id="$thread"))))
+    request = _auditable_schedule(_plain_request(_target(thread_id="$thread")))
+    await _respond_auto_approved(turn, request)
 
     reply = await turn.reply()
     assert reply.state is rl.ReplyState.COMPLETED
     # The pause's message is the only one, and its end is an edit of it.
     assert turn.homeserver.statuses == ["pending", "completed"]
     assert turn.homeserver.bodies[-1] == (shown_calls if show_tool_calls else "Done.")
+    assert not turn.homeserver.audits
+    visible = visible_content_from_content(turn.homeserver.writes[-1])
+    assert visible[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
+    assert {call["tool_name"] for call in _trace_events(visible)} == set(re.findall(r"🔧 `(\w+)`", shown_calls))
     assert turn.bot.client.room_redact.await_args_list == []
     assert turn.bot.client.room_typing.await_args_list == []
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None

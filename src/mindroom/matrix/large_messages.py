@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import nullcontext
+from copy import deepcopy
 from functools import partial
 from html import unescape as html_unescape
 from time import monotonic
@@ -32,6 +33,7 @@ from mindroom.constants import (
     REASONING_CONTENT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
@@ -322,6 +324,34 @@ def fits_one_event(client: nio.AsyncClient, room_id: str, content: dict[str, Any
     if "body" in source_content and calculate_event_size(content) > size_limit:
         return False
     return delivery_size(content) <= _MATRIX_EVENT_HARD_LIMIT
+
+
+def fit_silent_run_content(
+    content: dict[str, Any],
+    *,
+    fits_wire: Callable[[dict[str, Any]], bool] | None = None,
+) -> dict[str, Any]:
+    """Fit one audit event without dropping any call or rewriting it as a message attachment."""
+
+    def fits(candidate: dict[str, Any]) -> bool:
+        size = len(nio.Api.to_json(candidate).encode())
+        return size <= 48 * 1024 and (fits_wire is None or fits_wire(candidate))
+
+    if fits(content):
+        return content
+    fitted = deepcopy(content)
+    trace = fitted.get(TOOL_TRACE_CONTENT_KEY, {})
+    for field_name in ("result_preview", "args_preview"):
+        for entry in trace.get("events", ()):
+            if field_name in entry:
+                del entry[field_name]
+                entry["truncated"] = True
+                trace["content_truncated"] = True
+                fitted[SILENT_SCHEDULE_RUN_CONTENT_KEY]["content_truncated"] = True
+        if fits(fitted):
+            return fitted
+    msg = "Silent schedule audit cannot fit one Matrix event even without tool previews"
+    raise MatrixEventTooLargeError(msg)
 
 
 def is_edit_message(content: dict[str, Any]) -> bool:

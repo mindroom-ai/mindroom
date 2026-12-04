@@ -1,0 +1,38 @@
+"""Size limits for the standalone Matrix audit event."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from mindroom.constants import SILENT_SCHEDULE_RUN_CONTENT_KEY, TOOL_TRACE_CONTENT_KEY
+from mindroom.matrix.large_messages import fit_silent_run_content
+
+
+@pytest.mark.parametrize("args_length", [10, 3_000])
+def test_silent_run_fit_trims_results_before_args_without_omitting_calls(args_length: int) -> None:
+    """Non-ASCII previews count in bytes; the first reduction must not drop the arguments or any tool entry."""
+    events = [
+        {
+            "type": "tool_call_completed",
+            "tool_name": f"tool_{index}",
+            "is_error": index % 2 == 0,
+            "args_preview": "🧰" * args_length,
+            "result_preview": "🔍" * 1_000,
+        }
+        for index in range(40)
+    ]
+    content: dict[str, Any] = {
+        SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "poll"},
+        TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": events},
+    }
+    fitted = fit_silent_run_content(content)
+    assert len(json.dumps(fitted, ensure_ascii=False, separators=(",", ":")).encode()) <= 49_152
+    assert fitted[SILENT_SCHEDULE_RUN_CONTENT_KEY]["content_truncated"] is True
+    entries = fitted[TOOL_TRACE_CONTENT_KEY]["events"]
+    assert [(e["tool_name"], e["is_error"]) for e in entries] == [(e["tool_name"], e["is_error"]) for e in events]
+    assert all(entry["truncated"] is True and "result_preview" not in entry for entry in entries)
+    assert all(("args_preview" in entry) == (args_length == 10) for entry in entries)
+    assert all("result_preview" in entry for entry in events)  # The original trace was not mutated.

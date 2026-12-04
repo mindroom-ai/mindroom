@@ -29,6 +29,7 @@ from mindroom.constants import (
     ROUTER_AGENT_NAME,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     VOICE_PREFIX,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_TRANSCRIPT_KEY,
@@ -40,6 +41,7 @@ from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_journal_thread_event,
 )
 from mindroom.dispatch_source import (
+    SILENT_SCHEDULE_SOURCE_KIND,
     ScheduledHistoryBudget,
     scheduled_history_limit_from_content,
 )
@@ -1370,6 +1372,20 @@ class TurnDispatcher:
                 )
             )
 
+            schedule = event.source.get("content", {}).get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
+            silent_schedule = None
+            if dispatch.envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND and isinstance(schedule, dict):
+                task_id, description = schedule.get("task_id"), schedule.get("description")
+                if isinstance(task_id, str) and task_id:
+                    silent_schedule = {
+                        "task_id": task_id,
+                        "trigger_event_id": route_ids[-1] if route_ids else event.event_id,
+                    }
+                    if isinstance(description, str) and description:
+                        silent_schedule["description"] = description[:200]
+                    if dispatch.target.source_thread_id is not None:
+                        silent_schedule["thread_id"] = dispatch.target.source_thread_id
+
             response_request = ResponseRequest(
                 thread_history=dispatch.context.thread_history,
                 member_display_names=room_member_display_names(room),
@@ -1392,6 +1408,7 @@ class TurnDispatcher:
                 requires_model_history_refresh=dispatch.context.requires_model_history_refresh,
                 scheduled_history_budget=dispatch.scheduled_history_budget,
                 scheduled_model=dispatch.scheduled_model,
+                silent_schedule=silent_schedule,
                 participation=action.participation,
                 on_participation_approved=on_participation_approved,
                 payload_preparation=payload_preparation,

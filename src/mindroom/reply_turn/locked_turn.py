@@ -22,7 +22,7 @@ from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history
 from mindroom.conversation_state_writer import session_started_on_creation
-from mindroom.delivery_gateway import ResponseIdentity
+from mindroom.delivery_gateway import ResponseIdentity, SilentRunDeliveryPendingError
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.error_handling import StructuredReplyError, log_reply_error, model_error_labels
 from mindroom.failure_text import failure_text
@@ -469,6 +469,8 @@ class LockedTurns:
                     ending=Failed(FailureCause.APPROVAL_NOT_STARTED),
                     event_id=existing_event_id(request),
                 )
+        except SilentRunDeliveryPendingError:
+            raise  # Leave the span and trigger pending for recovery rather than publish a conflicting reply.
         except Exception as error:
             if current_task_is_process_shutdown():
                 raise
@@ -636,6 +638,8 @@ class LockedTurns:
         telemetry: TurnTelemetry | None = None,
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
+        if (handle := current_span()) is not None:
+            handle.silent_schedule = request.silent_schedule
         return ResponseLifecycle(
             ResponseLifecycleDeps(
                 response_hooks=self.deps.delivery_gateway.deps.response_hooks,
@@ -650,6 +654,7 @@ class LockedTurns:
                 turn_id=request.turn_id,
                 participating_agent_names=request.participating_agent_names or (self.deps.agent_name,),
                 contact_turn=request.contact is not None,
+                silent_schedule=request.silent_schedule,
             ),
             pipeline_timing=request.pipeline_timing,
             telemetry=telemetry,

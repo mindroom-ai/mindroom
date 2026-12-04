@@ -2672,6 +2672,7 @@ class ResponseRunner:
                 response_text=response_text,
                 identity=response_identity,
                 tool_trace=tool_trace if runtime.show_tool_calls else None,
+                hidden_tool_trace=tuple(tool_trace) if request.silent_schedule and not runtime.show_tool_calls else (),
                 extra_content=final_extra_content(),
             ),
         )

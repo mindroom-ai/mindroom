@@ -5264,6 +5264,7 @@ def _silent_schedule_trigger_event(
     config: Config,
     *,
     event_id: str = "$silent-schedule-trigger:localhost",
+    extra_content: Mapping[str, Any] | None = None,
 ) -> nio.UnknownEvent:
     """Build the custom event admitted before message-shaped dispatch."""
     event = nio.Event.parse_event(
@@ -5272,6 +5273,7 @@ def _silent_schedule_trigger_event(
                 "body": "Poll the queue without posting the trigger",
                 constants.SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND,
                 constants.ORIGINAL_SENDER_KEY: _SENDER,
+                **(extra_content or {}),
             },
             "event_id": event_id,
             "sender": _entity_user_id(config, "general"),
@@ -6113,9 +6115,10 @@ async def test_scheduled_fire_into_persisted_thread_keeps_thread_session(config:
 
 
 @pytest.mark.asyncio
-async def test_silent_schedule_trigger_in_existing_thread_keeps_thread_session(tmp_path: Path) -> None:
-    """A relation-bearing silent trigger must not be demoted to room scope."""
-    config = _single_agent_config(tmp_path, "thread")
+@pytest.mark.parametrize("rel_type", ["m.reference", "m.thread"])
+async def test_silent_schedule_trigger_in_existing_thread_keeps_thread_session(tmp_path: Path, rel_type: str) -> None:
+    """A silent reference (or legacy thread relation) targets the thread even in room mode."""
+    config = _single_agent_config(tmp_path, "room")
     thread_history = thread_history_result(
         [
             make_visible_message(
@@ -6129,15 +6132,27 @@ async def test_silent_schedule_trigger_in_existing_thread_keeps_thread_session(t
     )
     harness = _build_harness(config, tmp_path, thread_history=thread_history)
     room = _room_with_members(config, "general")
-    event = _silent_schedule_event(
+    relation = {"rel_type": rel_type, "event_id": _THREAD_ROOT}
+    event = _silent_schedule_trigger_event(
         config,
-        extra_content={"m.relates_to": {"rel_type": "m.thread", "event_id": _THREAD_ROOT}},
+        extra_content={"m.relates_to": relation, constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": "poll"}},
     )
+    dispatcher = _obligation_runner(
+        harness,
+        tracking_path=tmp_path / "dispatch-tracking",
+        matrix_user_id=_entity_user_id(config, "general"),
+        entity_name="general",
+        room=room,
+    )
+    await admit_dispatch_event(dispatcher, room, event, EventKind.SCHEDULE_TRIGGER, EventClass.ACTIONABLE)
+    await dispatcher.drain_once()
+    await harness.gate.drain_all()
+    await harness.runner.settle_inbox_responses()
 
-    await harness.deliver(room, event)
-
-    assert len(harness.runner.requests) == 1
-    envelope = harness.runner.requests[0].response_envelope
+    [request] = harness.runner.requests
+    assert event.source["content"]["m.relates_to"] == relation
+    assert request.silent_schedule == {"task_id": "poll", "trigger_event_id": event.event_id, "thread_id": _THREAD_ROOT}
+    envelope = request.response_envelope
     assert envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
     assert envelope.target.source_thread_id == _THREAD_ROOT
     assert envelope.target.resolved_thread_id == _THREAD_ROOT
@@ -6179,16 +6194,21 @@ async def test_a_routed_room_level_silent_schedule_stays_quiet_and_replies_to_no
         AsyncMock(return_value=ResponderSelection("research")),
     )
 
-    await steward.deliver(room, _silent_schedule_event(config, extra_content={}))
+    task = {"task_id": "poll", "description": "Check for changes"}
+    event = _silent_schedule_event(config, extra_content={constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: task})
+    await steward.deliver(room, event)
 
     assert steward.runner.requests == []
     [route] = steward.gateway.routes
+    assert route[constants.SILENT_SCHEDULE_CLEARTEXT_KEY] is route[constants.SUPPRESS_PUSH_KEY] is True
+    assert "m.relates_to" not in route
     responder = _build_harness(config, tmp_path / "responder", agent_name="research")
 
     await responder.deliver(room, _route_as_delivered(config, route, steward=ROUTER_AGENT_NAME))
 
     [request] = responder.runner.requests
     assert request.user_id == _SENDER
+    assert request.silent_schedule == {**task, "trigger_event_id": event.event_id}
     assert request.quiet is True
     assert request.reply_to_event_id is None
     envelope = request.response_envelope

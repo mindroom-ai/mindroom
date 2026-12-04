@@ -67,6 +67,7 @@ from mindroom.matrix.client_delivery import (
     MatrixDeliveryFailureKind,
     MatrixSendOutcome,
     build_edit_event_content,
+    cached_room,
     edit_message_outcome,
     resolve_room_encryption_outcome,
     send_frozen_outcome,
@@ -78,6 +79,8 @@ from mindroom.matrix.large_messages import (
     MatrixEventTooLargeError,
     MatrixSidecarUploadError,
     fit_reasoning_to_ordinary_event,
+    fit_silent_run_content,
+    fits_one_event,
     prepare_large_message,
 )
 from mindroom.matrix.mentions import room_message_formatter
@@ -139,7 +142,7 @@ from mindroom.streaming import (
     send_streaming_response,
     stream_progress_edits,
 )
-from mindroom.tool_system.events import tool_markers_in_text
+from mindroom.tool_system.events import build_tool_trace_content, message_tool_trace, tool_markers_in_text
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -351,6 +354,7 @@ def _ensure_terminal_ai_run_metadata(
     reply_model: Mapping[str, str] | None,
     provisional: Mapping[str, Any] | None = None,
     edited_existing: bool,
+    required: bool = False,
 ) -> None:
     """Guarantee that a finalized write never leaves ``io.mindroom.ai_run`` status-less or drops an earlier one."""
     ai_run = extra_content.get(constants.AI_RUN_METADATA_KEY)
@@ -360,7 +364,7 @@ def _ensure_terminal_ai_run_metadata(
             updated_ai_run["model"] = dict(reply_model)
         updated_ai_run["status"] = constants.STREAM_STATUS_COMPLETED
         extra_content[constants.AI_RUN_METADATA_KEY] = updated_ai_run
-    elif edited_existing and constants.AI_RUN_METADATA_KEY not in extra_content:
+    elif (edited_existing or required) and constants.AI_RUN_METADATA_KEY not in extra_content:
         extra_content.update(
             build_terminal_note_ai_run_metadata_content(
                 "completed",
@@ -368,6 +372,56 @@ def _ensure_terminal_ai_run_metadata(
                 provisional=provisional,
             ),
         )
+
+
+def _capture_silent_run(request: FinalDeliveryRequest, handle: SpanHandle) -> dict[str, Any]:
+    """Snapshot the model's metadata before a before-response hook can change or suppress the draft."""
+    handle.silent_schedule = request.identity.silent_schedule
+    if handle.silent_schedule is None:
+        return {}
+    handle.schedule_tool_trace = deepcopy(tuple(request.tool_trace or ()) + request.hidden_tool_trace)
+    ai_run = (request.extra_content or {}).get(constants.AI_RUN_METADATA_KEY)
+    return {constants.AI_RUN_METADATA_KEY: deepcopy(ai_run)} if isinstance(ai_run, dict) else {}
+
+
+async def _silent_run_trace(
+    handle: SpanHandle,
+    shown: Sequence[ToolTraceEntry],
+    *,
+    audit: bool = False,
+) -> dict[str, object]:
+    """Keep visible marker indices, or use execution order for an audit with no body."""
+    trace = list(shown)
+    known = {(entry.tool_name, entry.tool_call_id): i for i, entry in enumerate(trace) if entry.tool_call_id}
+    for entry in handle.schedule_tool_trace:
+        if (call_id := entry.tool_call_id) is not None:
+            key = (entry.tool_name, call_id)
+            if key in known:
+                continue
+            known[key] = len(trace)
+        elif entry in trace:
+            continue
+        trace.append(entry)
+    # Only match against presentation, not the newly appended durable calls: each journal row is one execution.
+    durable = await handle.runtime.reply_tool_calls(handle.reply_id)
+    matched: set[int] = set()
+    unplaced: list[ToolTraceEntry] = []
+    for entry in durable:
+        if (call_id := entry.tool_call_id) is not None and (
+            index := known.pop((entry.tool_name, call_id), None)
+        ) is not None:
+            trace[index] = entry
+            matched.add(index)
+        else:
+            unplaced.append(entry)
+    ordered = (
+        [*durable, *(entry for i, entry in enumerate(trace) if i not in matched)] if audit else [*trace, *unplaced]
+    )
+    return build_tool_trace_content(ordered) or {}
+
+
+class SilentRunDeliveryPendingError(RuntimeError):
+    """The audit send did not acknowledge; the trigger is still pending for replay."""
 
 
 @dataclass(frozen=True)
@@ -450,6 +504,7 @@ class ResponseIdentity:
     participating_agent_names: tuple[str, ...] = ()
     # Set for a contact turn, whose answer is never shown.
     contact_turn: bool = False
+    silent_schedule: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -500,6 +555,7 @@ class FinalDeliveryRequest:  # noqa: D101
     tool_trace: list[ToolTraceEntry] | None
     extra_content: dict[str, Any] | None
     skip_mentions: bool = False
+    hidden_tool_trace: tuple[ToolTraceEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1115,6 +1171,10 @@ class DeliveryGateway:
         prepared. A rule that writes no row raises ``ReplyWriteRefusedError``.
         The returned event is the one the reply shows on.
         """
+        handle = write.handle
+        if handle is not None and handle.silent_schedule is not None and not write.placeholder_only:
+            content[constants.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **handle.silent_schedule}
+            content.update(await _silent_run_trace(handle, message_tool_trace(content) or ()))
         prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
@@ -1942,6 +2002,99 @@ class DeliveryGateway:
             **log_context,
         )
 
+    async def _audit_unshown_schedule(
+        self,
+        request: FinalDeliveryRequest,
+        handle: SpanHandle,
+        reply: rl.Reply | None,
+        suppression: Suppression,
+        ai_run_content: dict[str, Any],
+    ) -> None:
+        """Publish the audit only when this reply has shown nothing in the room."""
+        if (
+            handle.silent_schedule is not None
+            and suppression in (Suppression.SILENT_NO_REPORT, Suppression.HOOK)
+            and request.existing_event_id is None
+            and reply is not None
+            and reply.event_id is None
+            and not reply.unapplied_stop
+        ):
+            await self._send_silent_run(request, handle, suppression, ai_run_content)
+
+    async def _send_silent_run(
+        self,
+        request: FinalDeliveryRequest,
+        handle: SpanHandle,
+        suppression: Suppression,
+        ai_run_content: dict[str, Any],
+    ) -> None:
+        """Publish the audit before settling its trigger, with a stable transaction across replays."""
+        assert handle.silent_schedule is not None
+        agent_name = self.deps.agent_name
+        room_id = request.target.room_id
+        source = handle.silent_schedule
+        # Audit events bypass the reply outbox, so fence the trigger's membership here before sending.
+        if not await self.deps.outbox.turn_membership_is_current(turn_id=handle.span.delivery_id, room_id=room_id):
+            return
+        metadata: dict[str, Any] = {
+            "version": 1,
+            **source,
+            "reply_id": handle.reply_id,
+            "agent_name": agent_name,
+            "outcome": "no_report" if suppression is Suppression.SILENT_NO_REPORT else "suppressed",
+            "started_at_ms": handle.reply.created_at_ns // 1_000_000,
+            "ended_at_ms": time.time_ns() // 1_000_000,
+        }
+        if prompt := request.identity.response_envelope.body[:200]:
+            metadata["prompt_preview"] = prompt
+        _ensure_terminal_ai_run_metadata(
+            ai_run_content,
+            reply_model=handle.reply_model,
+            provisional=handle.ai_run_progress.payload(fallback_model=handle.reply_model),
+            edited_existing=False,
+            required=True,
+        )
+        content = {
+            constants.SUPPRESS_PUSH_KEY: True,
+            constants.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+            constants.SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND,
+            constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: metadata,
+            **ai_run_content,
+            **await _silent_run_trace(handle, render_body(handle.base)[1], audit=True),
+        }
+        if thread_id := source.get("thread_id"):
+            content["m.relates_to"] = {"rel_type": "m.reference", "event_id": thread_id}
+        client = self._ready_client()
+        room = cached_room(client, room_id)
+        # Size for Megolm if room state is absent; frozen delivery still requires proven encryption state.
+        content = fit_silent_run_content(
+            content,
+            fits_wire=lambda value: fits_one_event(
+                client,
+                room_id,
+                value,
+                room_encrypted=room is None or room.encrypted,
+            ),
+        )
+        transaction_id = str(
+            uuid5(
+                NAMESPACE_URL,
+                json.dumps([constants.SILENT_SCHEDULE_RUN_EVENT_TYPE, room_id, source["trigger_event_id"], agent_name]),
+            ),
+        )
+        delivered = await send_frozen_outcome(
+            client,
+            room_id,
+            FrozenContent(content),
+            message_type=constants.SILENT_SCHEDULE_RUN_EVENT_TYPE,
+            transaction_id=transaction_id,
+            operation="send_silent_schedule_run",
+            write_allowed=lambda: not handle.stopped(),
+        )
+        if not isinstance(delivered, DeliveredMatrixEvent):
+            msg = "Silent schedule audit was not acknowledged by Matrix"
+            raise SilentRunDeliveryPendingError(msg)
+
     async def deliver_final(
         self,
         request: FinalDeliveryRequest,
@@ -1960,6 +2113,7 @@ class DeliveryGateway:
             # Only a running reply span writes an answer; one that ended meanwhile writes nothing.
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
+        ai_run_content = _capture_silent_run(request, handle)
         try:
             draft = await self.deps.response_hooks.apply_before_response(
                 identity=request.identity,
@@ -1998,9 +2152,11 @@ class DeliveryGateway:
                 correlation_id=request.identity.correlation_id,
                 suppression_reason=suppression_reason.value,
             )
+            reply = await self.deps.outbox.replies.load(handle.reply_id)
+            await self._audit_unshown_schedule(request, handle, reply, suppression_reason, ai_run_content)
             return await self._end_unshown(
                 handle,
-                await self.deps.outbox.replies.load(handle.reply_id),
+                reply,
                 suppress_decision(handle),
                 ending=Suppressed(suppression_reason),
                 tool_trace=draft.tool_trace,

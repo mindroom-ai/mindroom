@@ -12,9 +12,12 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
+    SUPPRESS_PUSH_KEY,
 )
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
@@ -95,7 +98,7 @@ async def _build_workflow_message_content(
         f"⏰ [Automated Task]\n{message_text}\n\n_Note: Automated task - follow-up expected when complete._"
     )
     latest_thread_event_id = None
-    if target.resolved_thread_id is not None:
+    if target.resolved_thread_id is not None and not workflow.silent:
         latest_thread_event_id = await conversation_reader.latest_thread_event_id(
             room_id=target.room_id,
             thread_id=target.resolved_thread_id,
@@ -104,7 +107,7 @@ async def _build_workflow_message_content(
         config,
         runtime_paths,
         automated_message,
-        thread_event_id=target.resolved_thread_id,
+        thread_event_id=None if workflow.silent else target.resolved_thread_id,
         latest_thread_event_id=latest_thread_event_id,
     )
 
@@ -217,7 +220,12 @@ async def _prepare_scheduled_trigger(
     if workflow.created_by:
         content[ORIGINAL_SENDER_KEY] = workflow.created_by
     content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND if workflow.silent else SCHEDULED_SOURCE_KIND
-    if workflow.new_thread and not workflow.silent:
+    if workflow.silent:
+        content[SUPPRESS_PUSH_KEY] = content[SILENT_SCHEDULE_CLEARTEXT_KEY] = True
+        content[SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"task_id": task_id, "description": workflow.description[:200]}
+        if target.resolved_thread_id is not None:
+            content["m.relates_to"] = {"rel_type": "m.reference", "event_id": target.resolved_thread_id}
+    elif workflow.new_thread:
         content[PER_FIRE_THREAD_ROOT_KEY] = True
     if workflow.history_limit is not None:
         content[SCHEDULED_HISTORY_LIMIT_KEY] = workflow.history_limit

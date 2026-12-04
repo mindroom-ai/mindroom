@@ -23,6 +23,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     COMPACTIONS_CONTENT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SKIP_MENTIONS_KEY,
     STREAM_STATUS_COMPLETED,
     STREAM_STATUS_ERROR,
@@ -1615,8 +1616,10 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
     bot = await _streaming_bot(tmp_path)
     hooks = unwrap_extracted_collaborator(bot._delivery_gateway).deps.response_hooks
     request = _plain_request(_target())
+    task = {"task_id": "poll", "trigger_event_id": request.response_envelope.source_event_id}
     silent = replace(
         request,
+        silent_schedule=task,
         response_envelope=replace(
             request.response_envelope,
             origin=message_origin(
@@ -1634,6 +1637,9 @@ async def test_a_silent_schedule_whose_hook_fails_reports_the_failure(tmp_path: 
     assert reply.state is rl.ReplyState.FAILED
     assert await _span_outcomes(bot, reply) == [rl.SpanOutcome.FAILED]
     assert _sent_bodies(bot) == ["Response failed. Please retry."]
+    [sent] = bot.client.room_send.await_args_list
+    assert sent.kwargs["message_type"] == "m.room.message"
+    assert sent.kwargs["content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
     assert not await bot._reply_runtime.store.is_pending("$event")
 
 
