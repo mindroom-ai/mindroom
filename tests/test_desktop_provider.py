@@ -887,7 +887,6 @@ async def test_escape_releases_fallback_click_modifier(monkeypatch: pytest.Monke
     provider, mouse, _ = _provider()
     monkeypatch.setattr(mouse, "keyDown", lambda key: mouse.calls.append(("held", key)), raising=False)
     monkeypatch.setattr(mouse, "keyUp", lambda key: mouse.calls.append(("released", key)), raising=False)
-    monkeypatch.setattr("mindroom.desktop.provider.time.sleep", lambda _duration: None)
     command = _command("click", parameters={"x": 0, "y": 0, "click_count": 2, "modifiers": ["shift"]})
     with pytest.raises(UserInterruptedError) as exc:
         await execute_fallback_control(
