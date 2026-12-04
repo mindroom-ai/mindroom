@@ -717,7 +717,10 @@ def _integer(raw: object, label: str, *, minimum: int, maximum: int | None = Non
 def _optional_absolute_path(raw: object, label: str) -> Path | None:
     if raw is None:
         return None
-    value = Path(_text(raw, label)).expanduser()
+    try:
+        value = Path(_text(raw, label)).expanduser()
+    except RuntimeError as exc:
+        raise NativeConfigError("invalid_request", f"Native desktop {label} has no resolvable home directory.") from exc
     if not value.is_absolute():
         raise NativeConfigError("invalid_request", f"Native desktop {label} must be an absolute path.")
     return value

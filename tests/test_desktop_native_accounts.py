@@ -357,8 +357,18 @@ async def test_first_account_setup_keeps_legacy_browser_and_capture_settings(tmp
 
 
 @pytest.mark.asyncio
-async def test_first_account_setup_ignores_legacy_config_with_malformed_cdp_url(tmp_path: Path) -> None:
-    """An invalid legacy browser URL must not block fresh keyed setup."""
+@pytest.mark.parametrize(
+    "browser_overrides",
+    [
+        pytest.param({"mode": "cdp", "cdp_url": "http://[::1:9222"}, id="malformed-cdp-url"),
+        pytest.param({"mode": "profile", "profile_dir": "~nonexistent-user-xyz/Profile"}, id="unknown-home"),
+    ],
+)
+async def test_first_account_setup_ignores_invalid_legacy_browser_settings(
+    tmp_path: Path,
+    browser_overrides: dict[str, object],
+) -> None:
+    """Invalid legacy browser settings must not block fresh keyed setup."""
     paths = _paths(tmp_path)
     key = desktop_account_key(_HOME, _ALICE)
     slot = _slot_paths(tmp_path, key)
@@ -372,8 +382,7 @@ async def test_first_account_setup_ignores_legacy_config_with_malformed_cdp_url(
         "browser": {
             **cast("dict[str, object]", payload["browser"]),
             "enabled": True,
-            "mode": "cdp",
-            "cdp_url": "http://[::1:9222",
+            **browser_overrides,
         },
     }
     legacy_path.write_text(json.dumps(raw_config), encoding="utf-8")
@@ -384,6 +393,40 @@ async def test_first_account_setup_ignores_legacy_config_with_malformed_cdp_url(
     saved = load_native_config(native_config_path(slot.storage_root))
     assert saved.browser == NativeBrowserConfig()
     assert saved.capture == NativeCaptureConfig()
+
+
+@pytest.mark.asyncio
+async def test_first_account_setup_ignores_legacy_browser_settings_for_mismatched_pin(tmp_path: Path) -> None:
+    """A controller with a different public key cannot inherit legacy browser access."""
+    paths = _paths(tmp_path)
+    key = desktop_account_key(_HOME, _ALICE)
+    slot = _slot_paths(tmp_path, key)
+    save_desktop_session(desktop_session_path(paths), DesktopMatrixSession(_HOME, _ALICE, "OLD", "fixture-token"))
+    save_desktop_session(desktop_session_path(slot), DesktopMatrixSession(_HOME, _ALICE, "NEW", "fixture-token"))
+    payload = _config_payload()
+    payload["browser"] = {
+        **cast("dict[str, object]", payload["browser"]),
+        "enabled": True,
+        "allow_private_networks": True,
+        "allow_loopback": True,
+    }
+    save_native_config(native_config_path(tmp_path), NativeDesktopConfig.from_payload(payload), expected_revision=0)
+
+    host = NativeDesktopHost(paths, helper_version="1")
+    replacement_key = "different-key"
+    await host.handle(
+        _request(
+            "upsert_controller",
+            account_key=key,
+            expected_revision=0,
+            controller={**cast("dict[str, object]", payload["controller"]), "ed25519": replacement_key},
+            allowed_requester_ids=payload["allowed_requester_ids"],
+            allowed_agent_names=payload["allowed_agent_names"],
+        ),
+    )
+    saved = load_native_config(native_config_path(slot.storage_root))
+    assert saved.controllers[0].controller.ed25519 == replacement_key
+    assert saved.browser == NativeBrowserConfig()
 
 
 @pytest.mark.asyncio
