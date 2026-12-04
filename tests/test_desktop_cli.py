@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
@@ -1432,7 +1432,8 @@ def test_cli_replace_can_switch_accounts_after_full_legacy_revocation(
         ),
     )
     assert load_desktop_session(path) == SAVED_SESSION
-    assert old_key in cast("dict[str, object]", host.status()["accounts"])
+    before = cast("dict[str, Any]", host.status()["accounts"])
+    assert before[old_key]["config"]["controllers"] == []
     assert not binding.exists()
     empty = load_native_config(native_config_path(tmp_path))
     assert not empty.controllers
@@ -1447,8 +1448,10 @@ def test_cli_replace_can_switch_accounts_after_full_legacy_revocation(
     assert load_desktop_session(path).user_id == next_user
     new_key = desktop_account_key(SAVED_SESSION.homeserver, next_user)
     assert json.loads(binding.read_text()) == new_key
-    reopened = NativeDesktopHost(paths, helper_version="1")
-    assert cast("dict[str, object]", reopened.status()["accounts"]).keys() == {new_key}
+    after = cast("dict[str, Any]", host.status()["accounts"])
+    assert after.keys() == {new_key}
+    assert after[new_key]["pairing"]["session_state"] == "ready"
+    assert after[new_key]["pairing"]["user_id"] == next_user
     assert load_native_config(native_config_path(tmp_path)) == empty
 
 

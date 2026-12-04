@@ -505,6 +505,50 @@ async def test_legacy_session_replacement_does_not_adopt_existing_account(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_resident_helper_keeps_a_pinned_legacy_account_on_external_replacement(tmp_path: Path) -> None:
+    """An external session and binding rewrite cannot reassign a pinned legacy account in memory."""
+    paths = _paths(tmp_path)
+    alice, bob = (desktop_account_key(_HOME, user_id) for user_id in (_ALICE, _BOB))
+    session_path = desktop_session_path(paths)
+    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
+    host = NativeDesktopHost(paths, helper_version="1")
+    await host.handle(_request("configure", account_key=alice, expected_revision=0, config=_config_payload()))
+    binding = session_path.with_name("legacy_account_key.json")
+    assert json.loads(binding.read_text()) == alice
+
+    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _BOB, "BOB", "fixture-token"))
+    binding.write_text(json.dumps(bob))
+
+    accounts = _accounts(host)
+    assert accounts.keys() == {alice}
+    assert accounts[alice]["pairing"]["session_state"] == "invalid"
+    with pytest.raises(NativeProtocolError) as conflict:
+        await host.handle(_request("start", account_key=alice))
+    assert conflict.value.code == "session_conflict"
+
+
+@pytest.mark.parametrize("rewrite", ["replace", "remove", "corrupt"])
+def test_resident_helper_refreshes_an_unpinned_session(tmp_path: Path, rewrite: str) -> None:
+    """An inferred identity tracks the session file instead of becoming a durable pin."""
+    paths = _paths(tmp_path)
+    alice, bob = (desktop_account_key(_HOME, user_id) for user_id in (_ALICE, _BOB))
+    session_path = desktop_session_path(paths)
+    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
+    host = NativeDesktopHost(paths, helper_version="1")
+    assert _accounts(host).keys() == {alice}
+
+    if rewrite == "replace":
+        save_desktop_session(session_path, DesktopMatrixSession(_HOME, _BOB, "BOB", "fixture-token"))
+    elif rewrite == "remove":
+        session_path.unlink()
+    else:
+        session_path.write_text("invalid")
+
+    assert _accounts(host).keys() == ({bob} if rewrite == "replace" else set())
+    assert not session_path.with_name("legacy_account_key.json").exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("queued", [False, True], ids=["parallel-startup", "queued-admission"])
 async def test_stop_all_fences_startup_without_serializing_network_io(tmp_path: Path, *, queued: bool) -> None:
     """Healthy starts do not wait for a sibling's network; Stop All still fences queued and in-flight starts."""
