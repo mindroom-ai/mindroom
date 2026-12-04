@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
@@ -13,6 +14,7 @@ from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key, normalize_homeserver_url
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
+    NativeCaptureConfig,
     NativeDesktopConfig,
     load_native_config,
     native_config_path,
@@ -352,6 +354,36 @@ async def test_first_account_setup_keeps_legacy_browser_and_capture_settings(tmp
     await reopened.handle(_request("upsert_controller", account_key=alice, expected_revision=revision, **params))
     assert _accounts(reopened)[alice]["browser"]["configured"] is False
     assert load_native_config(legacy_path) == legacy
+
+
+@pytest.mark.asyncio
+async def test_first_account_setup_ignores_legacy_config_with_malformed_cdp_url(tmp_path: Path) -> None:
+    """An invalid legacy browser URL must not block fresh keyed setup."""
+    paths = _paths(tmp_path)
+    key = desktop_account_key(_HOME, _ALICE)
+    slot = _slot_paths(tmp_path, key)
+    save_desktop_session(desktop_session_path(paths), DesktopMatrixSession(_HOME, _ALICE, "OLD", "fixture-token"))
+    save_desktop_session(desktop_session_path(slot), DesktopMatrixSession(_HOME, _ALICE, "NEW", "fixture-token"))
+    payload = _config_payload()
+    legacy_path = native_config_path(tmp_path)
+    raw_config = {
+        **payload,
+        "capture": {"max_screenshot_width": 1024, "jpeg_quality": 85},
+        "browser": {
+            **cast("dict[str, object]", payload["browser"]),
+            "enabled": True,
+            "mode": "cdp",
+            "cdp_url": "http://[::1:9222",
+        },
+    }
+    legacy_path.write_text(json.dumps(raw_config), encoding="utf-8")
+    legacy_path.chmod(0o600)
+    host = NativeDesktopHost(paths, helper_version="1")
+    params = {field: payload[field] for field in ("controller", "allowed_requester_ids", "allowed_agent_names")}
+    await host.handle(_request("upsert_controller", account_key=key, expected_revision=0, **params))
+    saved = load_native_config(native_config_path(slot.storage_root))
+    assert saved.browser == NativeBrowserConfig()
+    assert saved.capture == NativeCaptureConfig()
 
 
 @pytest.mark.asyncio
