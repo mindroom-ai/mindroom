@@ -14,7 +14,7 @@ import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, cast
+from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 from yarl import URL
 
@@ -43,8 +43,8 @@ from mindroom.desktop.native_host_slots import (
     DesktopAccountSlot,
     DesktopAccountSlots,
     NativeBridgeRuntimeProtocol,
-    browser_runtime_available,
     saved_session_identity,
+    session_conflict,
 )
 from mindroom.desktop.native_protocol import (
     MAX_NATIVE_INPUT_BYTES,
@@ -59,7 +59,7 @@ from mindroom.desktop.shell import DesktopApprovalInterlock
 from mindroom.file_locks import async_exclusive_file_lock
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.bridge import DesktopBridge
@@ -72,7 +72,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CAPABILITIES = ("observe", "control", "browser", "files", "shell", "multi_account")
-_DEVICE_ACTIONS = frozenset({"status", "dashboard_configuration", "import_setup", "request_permission"})
+_DEVICE_ACTIONS = frozenset({"status", "dashboard_configuration", "request_permission", "install_browser_extension"})
 _MAX_REGULAR_NATIVE_REQUESTS = 4
 _MAX_STOP_NATIVE_REQUESTS = 1
 _IMMEDIATE_NATIVE_ACTIONS = frozenset(
@@ -90,7 +90,17 @@ _IMMEDIATE_NATIVE_ACTIONS = frozenset(
 )
 
 
-type _LoginHandler = Callable[[RuntimePaths, dict[str, object]], Awaitable[dict[str, object]]]
+class _LoginHandler(Protocol):
+    async def __call__(
+        self,
+        runtime_paths: RuntimePaths,
+        parameters: dict[str, object],
+        *,
+        select_paths: Callable[[str, str], RuntimePaths],
+        cloudflare_access: bool,
+    ) -> dict[str, object]: ...
+
+
 type _PairHandler = Callable[[RuntimePaths, NativeDesktopConfig, dict[str, object]], Awaitable[dict[str, object]]]
 type _RuntimeFactory = Callable[[RuntimePaths, NativeDesktopConfig], NativeBridgeRuntimeProtocol]
 
@@ -138,14 +148,6 @@ class NativeDesktopHost:
             self._owns_extension_hub = True
 
     @property
-    def _runtime(self) -> NativeBridgeRuntimeProtocol | None:
-        return self._slots.primary().runtime
-
-    @_runtime.setter
-    def _runtime(self, runtime: NativeBridgeRuntimeProtocol | None) -> None:
-        self._slots.primary().runtime = runtime
-
-    @property
     def extension_hub(self) -> BrowserExtensionHub:
         """Return the process-lifetime browser extension hub owned by this host."""
         return self._extension_hub
@@ -172,34 +174,122 @@ class NativeDesktopHost:
         }
 
     def status(self) -> dict[str, object]:
-        """Project per-account status with a deterministic legacy-compatible primary."""
-        self._slots.discover_legacy_identity()
-        extension_summary = self._extension_hub.status_summary()
-        accounts = {
-            key: {"account_key": key, **slot.status(extension_summary)}
-            for key, slot in sorted(self._slots.accounts.items())
-        }
-        primary = self._slots.primary()
-        top_level = (
-            {key: value for key, value in accounts[primary.account_key].items() if key != "account_key"}
-            if primary.account_key is not None
-            else primary.status(extension_summary)
-        )
-        state = "stopping" if self._shutting_down else "stopped" if self._helper_stopped else primary.state
-        helper = {"state": state, "version": self._helper_version}
-        permissions = _permission_status()
+        """Return device-wide state and each account's redacted status."""
+        state = "stopping" if self._shutting_down else "stopped" if self._helper_stopped else "running"
         return {
-            **top_level,
-            "helper": helper,
-            "permissions": permissions,
-            "capabilities": list(_CAPABILITIES),
             "device": {
-                "helper": helper,
-                "permissions": permissions,
-                "extension_peer": extension_summary,
-                "legacy_unclaimed": self._slots.has_unclaimed_legacy(),
+                "helper": {"state": state, "version": self._helper_version},
+                "permissions": _permission_status(),
+                "extension_peer": self._extension_hub.status_summary(),
             },
-            "accounts": accounts,
+            "accounts": {key: self._account_status(slot) for key, slot in sorted(self._slots.accounts.items())},
+        }
+
+    @staticmethod
+    def _account_status(slot: DesktopAccountSlot) -> dict[str, object]:
+        """Return one account's redacted status."""
+        slot.refresh_config()
+        config = slot.config
+        session_state, session_identity = saved_session_identity(slot.runtime_paths)
+        runtime_status = slot.runtime.status() if slot.runtime is not None else {}
+        identity_error = None
+        if isinstance(opened := runtime_status.get("session"), dict):
+            # A running bridge keeps the session it opened, whatever a later login saved.
+            session_state, session_identity = "ready", cast("dict[str, str]", opened)
+        elif session_state == "ready" and not slot.session_matches(session_identity):
+            session_state, session_identity = "invalid", {}
+            identity_error = session_conflict()
+        gui_mode = str(runtime_status.get("gui_mode", "stopped"))
+        bridge_state = (
+            gui_mode if gui_mode in {"stopped", "observe_only", "control", "stopping", "faulted"} else "faulted"
+        )
+        if slot.stop_task is not None:
+            bridge_state = "stopping"
+        browser_configured = bool(config and config.browser.enabled)
+        primary = _primary_controller(config)
+        raw_shell = runtime_status.get(
+            "shell",
+            {
+                "enabled": bool(config and config.shell.enabled),
+                "pending": None,
+                "auto_approve_remaining_seconds": 0,
+                "auto_approve_until_revoked": False,
+                "active_request_id": None,
+                "handles": [],
+            },
+        )
+        shell_status_payload = dict(cast("dict[str, object]", raw_shell))
+        shell_status_payload["ready"] = bool(shell_status_payload.get("enabled")) and bridge_state in {
+            "observe_only",
+            "control",
+        }
+        shell_status_payload["controllers"] = _shell_controllers_status(config, runtime_status)
+        if isinstance(pending := shell_status_payload.get("pending"), dict):
+            shell_status_payload["pending"] = {
+                **pending,
+                "account_key": slot.account_key,
+                "homeserver": session_identity.get("homeserver"),
+                "user_id": session_identity.get("user_id"),
+            }
+        return {
+            "account_key": slot.account_key,
+            "config": {
+                "state": "ready" if config is not None else ("invalid" if slot.config_error else "missing"),
+                "revision": config.revision if config is not None else slot.config_error_revision,
+                "enabled": config.enabled if config is not None else False,
+                "controller_user_id": primary.user_id if primary is not None else None,
+                "controller_device_id": primary.device_id if primary is not None else None,
+                "allowed_requester_ids": list(config.allowed_requester_ids) if config is not None else [],
+                "allowed_agent_names": list(config.allowed_agent_names) if config is not None else [],
+                "controllers": [
+                    {
+                        "controller_key": controller_journal_key(entry.controller),
+                        "user_id": entry.controller.user_id,
+                        "device_id": entry.controller.device_id,
+                        "ed25519": entry.controller.ed25519,
+                        "allowed_requester_ids": list(entry.allowed_requester_ids),
+                        "allowed_agent_names": list(entry.allowed_agent_names),
+                        "pairing_id": entry.pairing_id,
+                    }
+                    for entry in (config.controllers if config is not None else ())
+                ],
+                "allowed_app_ids": list(config.allowed_app_ids) if config is not None else [],
+                "file_roots": [str(root) for root in config.files.roots] if config is not None else [],
+                "shell_enabled": config.shell.enabled if config is not None else False,
+            },
+            "pairing": {
+                "state": slot.pairing_state,
+                "session_state": session_state,
+                "homeserver": session_identity.get("homeserver"),
+                "user_id": session_identity.get("user_id"),
+                "device_id": session_identity.get("device_id"),
+                "controller_fingerprint": primary.ed25519 if primary is not None else None,
+            },
+            "bridge": {
+                "state": bridge_state,
+                "active_action": runtime_status.get("active_action"),
+                "last_error": runtime_status.get(
+                    "last_error",
+                    identity_error.to_payload() if identity_error else slot.config_error or slot.last_error,
+                ),
+            },
+            "authority": {
+                "control_available": bool(runtime_status.get("control_available", False)),
+                "lease_remaining_seconds": runtime_status.get("lease_remaining_seconds", 0),
+                "lease_expires_at_ms": runtime_status.get("lease_expires_at_ms"),
+                "control_scope": runtime_status.get("control_scope", "saved_apps"),
+                "controllers": _authority_controllers_status(config, runtime_status),
+            },
+            "shell": shell_status_payload,
+            "browser": _browser_status_payload(
+                config=config,
+                browser_configured=browser_configured,
+                browser_connected=bool(runtime_status.get("browser_connected")),
+            ),
+            "apps": [
+                {"id": app_id, "name": app_id, "installed": None, "running": None}
+                for app_id in (config.allowed_app_ids if config is not None else ())
+            ],
         }
 
     async def handle(self, request: NativeRequest) -> dict[str, object]:
@@ -220,29 +310,26 @@ class NativeDesktopHost:
         try:
             if action in _DEVICE_ACTIONS:
                 return await self._dispatch_device(action, parameters)
-            if action == "start":
-                return await self._start_account(parameters)
-            account_key, parameters = _split_account_key(parameters)
-            self._slots.discover_legacy_identity()
-            if action == "login":
-                return await self._login_account(account_key, parameters)
             if action == "stop" and _optional_bool(parameters, "all"):
                 _expect_keys(parameters, {"all"})
-                await self._stop_all(account_key)
+                await self._stop_all()
                 return {"status": self.status()}
+            account_key, parameters = _split_account_key(parameters)
+            if action == "login":
+                return await self._login_account(account_key, parameters)
+            if account_key is None:
+                raise NativeProtocolError("account_key_required", "Specify account_key for this desktop action.")  # noqa: TRY301
+            if action == "start":
+                _expect_keys(parameters, set())
+                return await self._start_account(account_key)
+            if action == "import_setup":
+                _expect_keys(parameters, {"descriptor"})
+                return _import_setup(account_key, parameters.get("descriptor"))
             create = action in {"configure", "upsert_controller"}
-            legacy = False
-            if action == "remove_controller" and "legacy" in parameters:
-                legacy = _optional_bool(parameters, "legacy")
-                parameters = {key: value for key, value in parameters.items() if key != "legacy"}
-            if legacy:
-                slot = self._slots.resolve_legacy_for_revocation(account_key)
-            else:
-                slot = self._slots.resolve(account_key, create=create)
-            # Only publish a new keyed config after the first save succeeds.
+            slot = self._slots.resolve(account_key, create=create)
             result = await self._dispatch_account(slot, action, parameters)
-            if create and account_key is not None and slot is not self._slots.legacy:
-                self._slots.bind(slot, account_key)
+            if create:
+                self._slots.accounts[account_key] = slot
             return {**result, "status": self.status()}
         except NativeProtocolError:
             raise
@@ -269,9 +356,12 @@ class NativeDesktopHost:
             _expect_keys(parameters, set())
             # The port-owner check runs launchctl and lsof; the bridge tasks share this loop.
             return await asyncio.to_thread(local_dashboard_configuration, self._runtime_paths)
-        if action == "import_setup":
-            _expect_keys(parameters, {"descriptor"})
-            return DesktopSetupDescriptor.from_content(parameters.get("descriptor")).to_content()
+        if action == "install_browser_extension":
+            from mindroom.desktop.browser_extension_install import install_browser_extension
+
+            _expect_keys(parameters, set())
+            await asyncio.to_thread(install_browser_extension)
+            return {"status": self.status()}
         if action == "request_permission":
             _expect_keys(parameters, {"permission"})
             permission = parameters.get("permission")
@@ -377,14 +467,14 @@ class NativeDesktopHost:
                                 "session_missing",
                                 "Sign in to a saved Matrix session before finishing setup.",
                             )
-                        if session_identity != expected_session:
+                        if session_identity != expected_session or not slot.session_matches(session_identity):
                             raise NativeProtocolError(
                                 "session_conflict",
                                 "The saved Matrix session changed; review setup and retry.",
                             )
-                        self._save_slot_config(slot, config, expected_revision)
+                        _save_slot_config(slot, config, expected_revision)
                 else:
-                    self._save_slot_config(slot, config, expected_revision)
+                    _save_slot_config(slot, config, expected_revision)
             slot.last_error = None
             return {}
         if action == "upsert_controller":
@@ -434,7 +524,7 @@ class NativeDesktopHost:
                             recovery="Check that the controller device exists and matches the pinned key, then retry.",
                             retryable=True,
                         ) from exc
-                saved = self._save_slot_config(slot, updated, expected_revision)
+                saved = _save_slot_config(slot, updated, expected_revision)
                 if runtime is not None and slot.runtime is runtime:
                     runtime.update_controllers(saved)
             slot.last_error = None
@@ -446,24 +536,13 @@ class NativeDesktopHost:
                 expected_revision = _required_int(parameters, "expected_revision", minimum=0)
                 removed_key = _required_text(parameters, "controller_key")
                 updated = slot.require_config().with_removed_controller(removed_key)
-                revoke_legacy = slot is self._slots.legacy and not updated.controllers
-                if revoke_legacy:
-                    updated = updated.without_access()
-                slot.config = save_native_config(
-                    native_config_path(slot.runtime_paths.storage_root),
-                    updated,
-                    expected_revision=expected_revision,
-                )
+                saved = _save_slot_config(slot, updated, expected_revision)
                 runtime = slot.runtime
-                if not slot.config.controllers:
-                    try:
-                        if revoke_legacy:
-                            self._slots.release_legacy_binding()
-                    finally:
-                        await self._stop_slots([slot])
-                        slot.pairing_state = "unpaired"
+                if not saved.controllers:
+                    slot.pairing_state = "unpaired"
+                    await self._stop_slots([slot])
                 elif runtime is not None:
-                    runtime.update_controllers(slot.config)
+                    runtime.update_controllers(saved)
             slot.last_error = None
             return {}
         if action == "pair":
@@ -626,7 +705,7 @@ class NativeDesktopHost:
                     "Browser integration is disabled.",
                     recovery="Enable browser integration in Desktop Control.",
                 )
-            if not browser_runtime_available(config):
+            if not _browser_runtime_available(config):
                 recovery = (
                     "Install Playwright (`uv pip install playwright`)."
                     if config.browser.mode == "extension"
@@ -663,23 +742,6 @@ class NativeDesktopHost:
             return {}
         raise NativeProtocolError("invalid_request", "Native desktop action is unsupported.")
 
-    def _save_slot_config(
-        self,
-        slot: DesktopAccountSlot,
-        config: NativeDesktopConfig,
-        expected_revision: int,
-    ) -> NativeDesktopConfig:
-        saved = save_native_config(
-            native_config_path(slot.runtime_paths.storage_root),
-            config,
-            expected_revision=expected_revision,
-        )
-        slot.config = saved
-        # The first controller after revocation pins the currently visible, unbound legacy session again.
-        if slot is self._slots.legacy and slot.account_key is not None and saved.controllers:
-            self._slots.bind(slot, slot.account_key)
-        return saved
-
     async def _login_account(self, account_key: str | None, parameters: dict[str, object]) -> dict[str, object]:
         _allow_keys(
             parameters,
@@ -694,60 +756,30 @@ class NativeDesktopHost:
         if account_key is not None and expected_key != account_key:
             raise NativeProtocolError("invalid_request", "account_key does not match the requested Matrix account.")
         replace_existing = _optional_bool(parameters, "replace")
-        scoped = account_key is not None
 
         with self._host_lock_guard():
-            self._slots.discover_legacy_identity()
-            # An SSO login without a requested identity must still fit the single-account caller's slot.
-            slot = (
-                self._slots.resolve(None)
-                if expected_key is None
-                else self._slots.login_target(expected_key, scoped=scoped, replace_existing=replace_existing)
-            )
-
-            def switching_legacy(key: str | None) -> bool:
-                return (
-                    not scoped
-                    and replace_existing
-                    and slot is self._slots.legacy
-                    and self._slots.legacy_login_needs_revocation(key)
-                )
-
-            allow_active = switching_legacy(expected_key)
-            _check_login_destination(slot, replace_existing=replace_existing, allow_active=allow_active)
-            switch_on_save = False
+            slot = self._slots.resolve(expected_key, create=True) if expected_key is not None else None
+            if slot is not None:
+                _check_login_destination(slot, replace_existing=replace_existing)
 
             def select_paths(homeserver: str, user_id: str) -> RuntimePaths:
-                nonlocal slot, switch_on_save
+                nonlocal slot
                 actual_key = desktop_account_key(homeserver, user_id)
-                if expected_key is None:
-                    slot = self._slots.login_target(actual_key, scoped=False, replace_existing=replace_existing)
-                elif actual_key != expected_key:
+                if expected_key is not None and actual_key != expected_key:
                     raise NativeProtocolError("invalid_request", "Matrix login returned a different desktop account.")
-                switch_on_save = switching_legacy(actual_key)
-                if allow_active and not switch_on_save:
-                    # SSO can reveal the same account, which still requires a stopped bridge.
-                    _check_login_destination(slot, replace_existing=replace_existing)
+                if slot is None:
+                    slot = self._slots.resolve(actual_key, create=True)
+                _check_login_destination(slot, replace_existing=replace_existing)
                 return slot.runtime_paths
 
-            async def before_save() -> None:
-                if switch_on_save:
-                    await self._stop_slots([slot])
-                    self._slots.revoke_legacy_for_switch()
-
+            login = self._dependencies.login or _login
             try:
-                if self._dependencies.login is not None:
-                    details = await self._dependencies.login(slot.runtime_paths, parameters)
-                    select_paths(_required_text(details, "homeserver"), _required_text(details, "user_id"))
-                    await before_save()
-                else:
-                    details = await _login(
-                        self._runtime_paths,
-                        parameters,
-                        select_paths=select_paths,
-                        before_save=before_save,
-                        cloudflare_access=cloudflare_access,
-                    )
+                details = await login(
+                    self._runtime_paths,
+                    parameters,
+                    select_paths=select_paths,
+                    cloudflare_access=cloudflare_access,
+                )
             except (NativeConfigError, NativeProtocolError):
                 raise
             except Exception as exc:
@@ -757,21 +789,19 @@ class NativeDesktopHost:
                     recovery="Check the account, homeserver, and login method, then retry.",
                     retryable=True,
                 ) from exc
-            actual_key = desktop_account_key(_required_text(details, "homeserver"), _required_text(details, "user_id"))
-            self._slots.bind(slot, actual_key, allow_unpinned_switch=replace_existing and not scoped)
+            if slot is None:
+                raise RuntimeError("Matrix login did not select an account destination.")
+            self._slots.accounts[slot.account_key] = slot
             slot.pairing_state = "unpaired"
-        return {**_redacted_identity(details), "account_key": actual_key, "status": self.status()}
+        return {**_redacted_identity(details), "account_key": slot.account_key, "status": self.status()}
 
-    async def _start_account(self, parameters: dict[str, object]) -> dict[str, object]:
-        account_key, parameters = _split_account_key(parameters)
-        _expect_keys(parameters, set())
+    async def _start_account(self, account_key: str) -> dict[str, object]:
         epoch = self._stop_all_epoch
         # Reserve the slot against setup edits, then release the lock before Matrix or browser startup.
         async with self._setup_lock:
             self._require_available()
             if epoch != self._stop_all_epoch:
                 raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.")
-            self._slots.discover_legacy_identity()
             slot = self._slots.resolve(account_key)
             task = self._begin_slot_start(slot)
         try:
@@ -796,7 +826,6 @@ class NativeDesktopHost:
             raise NativeProtocolError("already_running", "The desktop bridge is already running.")
         self._ensure_host_lock()
         self._helper_stopped = False
-        slot.state = "starting"
 
         async def start() -> None:
             try:
@@ -816,20 +845,13 @@ class NativeDesktopHost:
                 await runtime.start()
                 slot.runtime = runtime
                 if slot.stop_task is not None:
-                    _fence_runtime(runtime)
+                    runtime.fence()
             except NativeProtocolError:
-                if slot.stop_task is None:
-                    slot.state = "faulted"
                 raise
             except Exception as exc:
                 from mindroom.desktop.startup_errors import desktop_startup_error
 
-                if slot.stop_task is None:
-                    slot.state = "faulted"
                 raise desktop_startup_error(exc) from exc
-            else:
-                if slot.stop_task is None:
-                    slot.state = "running"
 
         slot.startup_task = asyncio.create_task(start(), name="native_desktop_start")
         # Also runs if Stop All cancels the task before its coroutine first executes.
@@ -839,19 +861,16 @@ class NativeDesktopHost:
     def _slot_start_finished(self, slot: DesktopAccountSlot, task: asyncio.Task[None]) -> None:
         if slot.startup_task is task:
             slot.startup_task = None
-            if task.cancelled() and slot.stop_task is None:
-                slot.state = "running"
             self._release_host_lock_if_idle()
 
     def _begin_slot_stop(self, slot: DesktopAccountSlot) -> asyncio.Task[None] | None:
         if slot.stop_task is not None or not slot.active:
             return slot.stop_task
-        slot.state = "stopping"
         startup = slot.startup_task
         if startup is not None and not startup.cancelling():
             startup.cancel()
         if slot.runtime is not None:
-            _fence_runtime(slot.runtime)
+            slot.runtime.fence()
 
         async def drain() -> None:
             try:
@@ -862,20 +881,17 @@ class NativeDesktopHost:
             finally:
                 slot.runtime = None
                 slot.stop_task = None
-                slot.state = "running"
                 self._release_host_lock_if_idle()
 
         slot.stop_task = asyncio.create_task(drain(), name="native_desktop_stop")
         return slot.stop_task
 
-    async def _stop_all(self, account_key: str | None) -> None:
-        if account_key is not None:
-            raise NativeProtocolError("invalid_request", "Stop all cannot be combined with account_key.")
+    async def _stop_all(self) -> None:
         # Admission and the whole fence are atomic on the event loop: neither yields before registering/cancelling tasks.
         self._stop_all_epoch += 1
-        await self._stop_slots(self._slots.configured())
+        await self._stop_slots(self._slots.accounts.values())
 
-    async def _stop_slots(self, slots: list[DesktopAccountSlot], *, require_active: bool = False) -> None:
+    async def _stop_slots(self, slots: Iterable[DesktopAccountSlot], *, require_active: bool = False) -> None:
         # Fence every account before yielding the event loop to any of their drain tasks.
         tasks = [task for slot in slots if (task := self._begin_slot_stop(slot)) is not None]
         if require_active and not tasks:
@@ -888,7 +904,7 @@ class NativeDesktopHost:
         """Fence all slots immediately, then drain before closing the device hub."""
         self._shutting_down = True
         try:
-            await self._stop_all(None)
+            await self._stop_all()
         finally:
             try:
                 async with self._setup_lock, self._extension_start_lock:
@@ -914,7 +930,7 @@ class NativeDesktopHost:
             self._release_host_lock_if_idle()
 
     def _release_host_lock_if_idle(self) -> None:
-        if self._config_mutations or any(slot.active for slot in self._slots.configured()):
+        if self._config_mutations or any(slot.active for slot in self._slots.accounts.values()):
             return
         if self._shutting_down:
             return  # Shutdown retains ownership through the final hub close.
@@ -932,10 +948,20 @@ def _split_account_key(parameters: dict[str, object]) -> tuple[str | None, dict[
     return account_key, params
 
 
-def _fence_runtime(runtime: NativeBridgeRuntimeProtocol) -> None:
-    # Injected runtimes may have no authority to fence; every real NativeBridgeRuntime does.
-    if callable(fence := getattr(runtime, "fence", None)):
-        fence()
+def _import_setup(account_key: str, raw: object) -> dict[str, object]:
+    descriptor = DesktopSetupDescriptor.from_content(raw)
+    if desktop_account_key(descriptor.homeserver, descriptor.user_id) != account_key:
+        raise NativeProtocolError("invalid_request", "account_key does not match the setup descriptor.")
+    return descriptor.to_content()
+
+
+def _save_slot_config(slot: DesktopAccountSlot, config: NativeDesktopConfig, revision: int) -> NativeDesktopConfig:
+    slot.config = save_native_config(
+        native_config_path(slot.runtime_paths.storage_root),
+        config,
+        expected_revision=revision,
+    )
+    return slot.config
 
 
 class NativeBridgeRuntime:
@@ -1143,10 +1169,10 @@ class NativeBridgeRuntime:
         await session.close()
 
 
-def _check_login_destination(slot: DesktopAccountSlot, *, replace_existing: bool, allow_active: bool = False) -> None:
+def _check_login_destination(slot: DesktopAccountSlot, *, replace_existing: bool) -> None:
     from mindroom.desktop.session import desktop_session_path
 
-    if slot.active and not allow_active:
+    if slot.active:
         raise NativeProtocolError("busy", "Stop the desktop bridge before replacing its Matrix session.")
     session_path = desktop_session_path(slot.runtime_paths)
     try:
@@ -1173,7 +1199,6 @@ async def _login(
     parameters: dict[str, object],
     *,
     select_paths: Callable[[str, str], RuntimePaths],
-    before_save: Callable[[], Awaitable[None]],
     cloudflare_access: bool,
 ) -> dict[str, object]:
     from mindroom.desktop.session import (
@@ -1213,7 +1238,7 @@ async def _login(
                 announce=lambda message: print(message, file=sys.stderr, flush=True),
                 idp_id=_optional_text(parameters, "sso_idp"),
             )
-    destination = runtime_paths
+    destination: RuntimePaths
 
     def authenticated(session: DesktopMatrixSession) -> RuntimePaths:
         nonlocal destination
@@ -1231,7 +1256,6 @@ async def _login(
         select_paths=authenticated,
     )
     try:
-        await before_save()
         save_desktop_session(desktop_session_path(destination), session)
         return {
             "homeserver": session.homeserver,
@@ -1435,6 +1459,10 @@ async def run_native_stdio(runtime_paths: RuntimePaths, *, helper_version: str) 
     )
 
 
+def _primary_controller(config: NativeDesktopConfig | None) -> PinnedMatrixDevice | None:
+    return config.controllers[0].controller if config is not None and config.controllers else None
+
+
 def _resolve_pair_controller(config: NativeDesktopConfig, controller_key: str | None) -> NativeControllerEntry:
     if controller_key is None:
         if not config.controllers:
@@ -1466,6 +1494,58 @@ def _pair_result(
     if len(entry.allowed_agent_names) == 1:
         result["agent_confirmation_command"] = f"!desktop confirm {entry.allowed_agent_names[0]} {code} {verification}"
     return result
+
+
+def _authority_controllers_status(
+    config: NativeDesktopConfig | None,
+    runtime_status: dict[str, object],
+) -> dict[str, dict[str, object]]:
+    live = runtime_status.get("controllers")
+    if isinstance(live, dict):
+        return {
+            str(key): {
+                "control_available": bool(entry.get("control_available", False)),
+                "control_scope": entry.get("control_scope", "saved_apps"),
+                "lease_remaining_seconds": entry.get("lease_remaining_seconds", 0),
+                "lease_expires_at_ms": entry.get("lease_expires_at_ms"),
+            }
+            for key, entry in live.items()
+            if isinstance(entry, dict)
+        }
+    return {
+        controller_journal_key(entry.controller): {
+            "control_available": False,
+            "control_scope": "saved_apps",
+            "lease_remaining_seconds": 0,
+            "lease_expires_at_ms": None,
+        }
+        for entry in (config.controllers if config is not None else ())
+    }
+
+
+def _shell_controllers_status(
+    config: NativeDesktopConfig | None,
+    runtime_status: dict[str, object],
+) -> dict[str, dict[str, object]]:
+    live = runtime_status.get("controllers")
+    if isinstance(live, dict):
+        result: dict[str, dict[str, object]] = {}
+        for key, entry in live.items():
+            shell_entry = entry.get("shell") if isinstance(entry, dict) else None
+            if isinstance(shell_entry, dict):
+                result[str(key)] = {
+                    "auto_approve_remaining_seconds": shell_entry.get("auto_approve_remaining_seconds", 0),
+                    "auto_approve_until_revoked": bool(shell_entry.get("auto_approve_until_revoked", False)),
+                }
+        if result or not (config and config.controllers):
+            return result
+    return {
+        controller_journal_key(entry.controller): {
+            "auto_approve_remaining_seconds": 0,
+            "auto_approve_until_revoked": False,
+        }
+        for entry in (config.controllers if config is not None else ())
+    }
 
 
 def _optional_controller_key(parameters: dict[str, object]) -> tuple[dict[str, object], str | None]:
@@ -1537,6 +1617,44 @@ _SET_BROWSER_CONFIG_ALLOWED_KEYS = frozenset(
         "allow_loopback",
     },
 )
+
+
+def _browser_runtime_available(config: NativeDesktopConfig | None) -> bool:
+    """Tell status and browser connection whether the selected integration is installed."""
+    from mindroom.desktop.local_browser_runtime import is_playwright_installed, local_browser_runtime_available
+
+    if config is None:
+        return is_playwright_installed()
+    return local_browser_runtime_available(config.browser)
+
+
+def _browser_status_payload(
+    *,
+    config: NativeDesktopConfig | None,
+    browser_configured: bool,
+    browser_connected: bool,
+) -> dict[str, object]:
+    browser_mode = config.browser.mode if config else "extension"
+    extension_state = (
+        "connected"
+        if browser_configured and browser_connected
+        else ("disconnected" if browser_configured else "disabled")
+    )
+    return {
+        "configured": browser_configured,
+        "mode": browser_mode,
+        "stable_targeting": True,
+        "cdp_url": config.browser.cdp_url if config else None,
+        "profile_dir": str(config.browser.profile_dir) if config and config.browser.profile_dir else None,
+        "allow_private_networks": config.browser.allow_private_networks if config else False,
+        "allow_loopback": config.browser.allow_loopback if config else False,
+        "executable_path": str(config.browser.executable_path) if config and config.browser.executable_path else None,
+        "user_data_dir": str(config.browser.user_data_dir) if config and config.browser.user_data_dir else None,
+        "runtime": "available" if _browser_runtime_available(config) else "missing",
+        "extension": extension_state,
+        "reconnect_token_configured": False,
+        "last_error": None,
+    }
 
 
 def _updated_browser_config(current: NativeDesktopConfig, browser_raw: object) -> NativeDesktopConfig:

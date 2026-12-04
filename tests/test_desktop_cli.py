@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import stat
 import sys
 import threading
@@ -11,17 +10,15 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
-import nio
 import pytest
 import typer
 from typer.testing import CliRunner
 
 import mindroom.cli.desktop as desktop_cli
 from mindroom.cli.desktop import desktop_app
-from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps, DesktopWorkerStoppedError
 from mindroom.desktop.command_journal import DesktopCommandJournal, controller_journal_key, desktop_journal_path
@@ -38,19 +35,12 @@ from mindroom.desktop.native_config import (
     native_config_path,
     save_native_config,
 )
-from mindroom.desktop.native_host import NativeDesktopHost, desktop_host_lock
-from mindroom.desktop.native_protocol import NativeProtocolError, NativeRequest
+from mindroom.desktop.native_host import desktop_host_lock
+from mindroom.desktop.native_protocol import NativeProtocolError
 from mindroom.desktop.provider import DesktopProviderError
-from mindroom.desktop.session import (
-    DesktopMatrixSession,
-    DesktopSessionError,
-    desktop_session_path,
-    load_desktop_session,
-    save_desktop_session,
-)
+from mindroom.desktop.session import DesktopMatrixSession, DesktopSessionError, save_desktop_session
 from mindroom.desktop.shell import DesktopShellError
 from mindroom.matrix.device_identity import PinnedMatrixDevice
-from tests.conftest import test_runtime_paths as make_runtime_paths
 from tests.desktop_helpers import (
     SAVED_SESSION,
     FailingSource,
@@ -63,6 +53,8 @@ from tests.desktop_helpers import login_environment as login_environment  # noqa
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
+
+    import nio
 
 runner = CliRunner()
 _RUN_ARGS = [
@@ -122,7 +114,7 @@ def _stub_run_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, cloudf
     monkeypatch.setattr(desktop_cli, "_ensure_desktop_dependencies", ensure_dependencies)
     monkeypatch.setattr(
         "mindroom.desktop.session.load_desktop_session",
-        lambda _path: replace(SAVED_SESSION, cloudflare_access=cloudflare_access),
+        lambda _path: SimpleNamespace(homeserver="https://matrix.example.org", cloudflare_access=cloudflare_access),
     )
     return ensure_dependencies
 
@@ -161,7 +153,6 @@ def test_native_helper_command_uses_explicit_runtime(monkeypatch: pytest.MonkeyP
     )
     assert result.exit_code == 0, result.output
     activate.assert_called_once_with(tmp_path / "config.yaml", storage_path=tmp_path)
-    assert serve.await_args is not None
     assert serve.await_args.args == (runtime_paths,)
 
 
@@ -233,7 +224,6 @@ def test_desktop_login_accepts_explicit_homeserver(monkeypatch: pytest.MonkeyPat
     )
 
     assert result.exit_code == 0, result.output
-    assert login.await_args is not None
     assert login.await_args.kwargs["homeserver"] == "https://matrix.example.org"
     assert login.await_args.kwargs["http_headers"] == {"X-Access-Client": "test-secret"}
     assert login.await_args.kwargs["password"] == "test-password"  # noqa: S105 - Test-only password.
@@ -269,8 +259,6 @@ def test_desktop_login_uses_cloudflare_access_before_matrix_discovery(
 
     assert result.exit_code == 0, result.output
     access_headers.assert_called_once_with("https://matrix.example.org", None, cloudflare_access=True)
-    assert discover.await_args is not None
-    assert login.await_args is not None
     assert discover.await_args.kwargs["http_headers"] is headers
     assert login.await_args.kwargs["http_headers"] is headers
     assert login.await_args.kwargs["cloudflare_access"] is True
@@ -295,7 +283,6 @@ def test_desktop_login_uses_browser_sso_without_password_or_user_id(
 
     assert result.exit_code == 0, result.output
     discover.assert_awaited_once()
-    assert login.await_args is not None
     assert login.await_args.kwargs["user_id"] is None
     assert login.await_args.kwargs["password"] is None
     assert login.await_args.kwargs["login_token"] == "short-lived-token"  # noqa: S105 - Test-only token.
@@ -319,7 +306,6 @@ def test_desktop_login_sso_idp_selects_sso_and_reaches_browser(
     )
 
     assert result.exit_code == 0, result.output
-    assert discover.await_args is not None
     assert discover.await_args.args[0] is DesktopLoginMethod.SSO
     assert receive_token.call_args.kwargs["idp_id"] == "company-sso"
 
@@ -347,7 +333,6 @@ def test_desktop_pair_sends_claim_with_saved_local_session(monkeypatch: pytest.M
     result = runner.invoke(desktop_app, ["pair", *_PAIRING_ARGS])
 
     assert result.exit_code == 0, result.output
-    assert pair.await_args is not None
     assert pair.await_args.kwargs["session"] is session
     assert pair.await_args.kwargs["code"] == "short-code"
     assert pair.await_args.kwargs["controller_user_id"] == "@computer:example.org"
@@ -501,13 +486,7 @@ def test_desktop_setup_asks_for_access_while_only_a_browser_is_saved(
     saved = replace(
         _run_config(roots=(), shell_enabled=shell_enabled),
         revision=0,
-        controllers=(
-            NativeControllerEntry(
-                PinnedMatrixDevice("@computer:example.org", "CLOUD", "cloud-fingerprint"),
-                ("@alice:example.org",),
-                ("computer",),
-            ),
-        ),
+        controller=PinnedMatrixDevice("@computer:example.org", "CLOUD", "cloud-fingerprint"),
         browser=NativeBrowserConfig(enabled=True),
     )
     save_native_config(native_config_path(tmp_path), saved, expected_revision=0)
@@ -614,7 +593,6 @@ def test_desktop_run_loads_matrix_http_headers(monkeypatch: pytest.MonkeyPatch, 
 
     assert result.exit_code == 0, result.output
     ensure_dependencies.assert_called_once_with(SimpleNamespace(storage_root=tmp_path))
-    assert bridge.await_args is not None
     assert bridge.await_args.kwargs["http_headers"] == {"X-Access-Client": "test-secret"}
 
 
@@ -662,14 +640,13 @@ def test_desktop_run_restores_saved_cloudflare_access_mode(
 
     assert result.exit_code == 0, result.output
     access_headers.assert_called_once_with("https://matrix.example.org", None, cloudflare_access=True)
-    assert bridge.await_args is not None
     assert bridge.await_args.kwargs["http_headers"] is headers
 
 
-def test_desktop_dependencies_use_optional_extra_auto_install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_desktop_dependencies_use_optional_extra_auto_install(monkeypatch: pytest.MonkeyPatch) -> None:
     """Desktop startup reuses optional-extra installation, including macOS frameworks."""
     ensure = MagicMock()
-    runtime_paths = make_runtime_paths(tmp_path)
+    runtime_paths = SimpleNamespace()
     monkeypatch.setattr(desktop_cli.sys, "platform", "darwin")
     monkeypatch.setattr("mindroom.tool_system.dependencies.ensure_optional_deps", ensure)
 
@@ -686,7 +663,7 @@ def test_desktop_dependencies_use_optional_extra_auto_install(monkeypatch: pytes
     )
 
 
-def test_desktop_dependency_install_failure_is_provider_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_desktop_dependency_install_failure_is_provider_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Disabled or failed auto-install keeps the existing desktop-domain CLI error."""
     monkeypatch.setattr(desktop_cli.sys, "platform", "linux")
     monkeypatch.setattr(
@@ -695,7 +672,7 @@ def test_desktop_dependency_install_failure_is_provider_error(monkeypatch: pytes
     )
 
     with pytest.raises(DesktopProviderError, match=r"mindroom\[desktop\]"):
-        desktop_cli._ensure_desktop_dependencies(make_runtime_paths(tmp_path))
+        desktop_cli._ensure_desktop_dependencies(SimpleNamespace())
 
 
 @pytest.mark.parametrize(
@@ -977,9 +954,7 @@ async def test_folder_and_shell_bridge_revokes_shell_access_on_stop(
         [registration] = owner.client.to_device_callbacks
         bridge = registration.func.__self__
         assert isinstance(bridge, DesktopBridge)
-        shell_status = bridge.local_status()["shell"]
-        assert isinstance(shell_status, dict)
-        assert 290 < shell_status["auto_approve_remaining_seconds"] <= 300
+        assert 290 < bridge.local_status()["shell"]["auto_approve_remaining_seconds"] <= 300
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -1366,314 +1341,7 @@ def test_desktop_run_accepts_jpeg_quality_20_and_rejects_19(
 
     ok = runner.invoke(desktop_app, [*_RUN_ARGS, "--jpeg-quality", "20"])
     assert ok.exit_code == 0, ok.output
-    assert run_bridge.await_args is not None
     assert run_bridge.await_args.kwargs["config"].capture.jpeg_quality == 20
 
     bad = runner.invoke(desktop_app, [*_RUN_ARGS, "--jpeg-quality", "19"])
     assert bad.exit_code == 2
-
-
-@pytest.mark.parametrize("protection", ["invalid-config", "named-slot", "multi-slot-switch"])
-def test_cli_replace_rejects_a_different_account_before_opening_crypto(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    protection: str,
-) -> None:
-    """Do not replace an unreadable setup or silently switch on a multi-slot device."""
-    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
-    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
-    path = desktop_session_path(paths)
-    save_desktop_session(path, SAVED_SESSION)
-    next_user = "@other:example.org"
-    config = replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0)
-    save_native_config(native_config_path(tmp_path), config, expected_revision=0)
-    NativeDesktopHost(paths, helper_version="1")
-    if protection != "invalid-config":
-        sibling_user = next_user if protection == "named-slot" else "@sibling:example.org"
-        target_key = desktop_account_key(SAVED_SESSION.homeserver, sibling_user)
-        root = tmp_path / "desktop_bridge" / "accounts" / target_key
-        save_native_config(native_config_path(root), config, expected_revision=0)
-    else:
-        native_config_path(tmp_path).write_text("invalid")
-    original = path.read_bytes()
-    _stub_replacement_sso(monkeypatch, next_user)
-    open_owned = AsyncMock()
-    monkeypatch.setattr("mindroom.desktop.session._open_owned_session", open_owned)
-
-    result = runner.invoke(desktop_app, ["login", "--replace", "--homeserver", SAVED_SESSION.homeserver])
-
-    assert result.exit_code == 1
-    messages = {
-        "invalid-config": "Repair the legacy desktop configuration",
-        "named-slot": "matches a separate desktop account",
-        "multi-slot-switch": "multiple desktop accounts",
-    }
-    assert messages[protection] in result.output
-    assert path.read_bytes() == original
-    open_owned.assert_not_awaited()
-
-
-def _stub_replacement_sso(monkeypatch: pytest.MonkeyPatch, user_id: str) -> None:
-    discover = AsyncMock(return_value=DesktopLoginMethod.SSO)
-    monkeypatch.setattr("mindroom.desktop.session.resolve_desktop_login_method", discover)
-    monkeypatch.setattr("mindroom.desktop.sso.receive_sso_login_token", lambda *_args, **_kwargs: "fixture-sso")
-    login = nio.LoginResponse(user_id, "NEW", "fixture-auth")
-    monkeypatch.setattr(nio.AsyncClient, "login", AsyncMock(return_value=login))
-
-
-@pytest.mark.parametrize("session_state", ["pinned", "unreadable", "missing"])
-def test_cli_replace_revokes_legacy_access_before_switching_accounts(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    session_state: str,
-) -> None:
-    """Explicit replacement on a stopped, single-slot device does not inherit permissions."""
-    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
-    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
-    path = desktop_session_path(paths)
-    config_path = native_config_path(tmp_path)
-    config = replace(
-        _run_config(roots=(tmp_path,), apps=("com.example.Editor",), shell_enabled=True),
-        revision=0,
-        browser=NativeBrowserConfig(enabled=True),
-    )
-    original = save_native_config(config_path, config, expected_revision=0)
-    if session_state == "pinned":
-        save_desktop_session(path, SAVED_SESSION)
-    elif session_state == "unreadable":
-        path.write_text("invalid")
-    host = NativeDesktopHost(paths, helper_version="1")
-    binding = path.with_name("legacy_account_key.json")
-    assert binding.exists() is (session_state == "pinned")
-    next_user = "@other:example.org"
-    _stub_replacement_sso(monkeypatch, next_user)
-    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
-    args = ["login", "--homeserver", SAVED_SESSION.homeserver]
-
-    assert runner.invoke(desktop_app, args).exit_code == 1
-    with desktop_host_lock(tmp_path):
-        locked = runner.invoke(desktop_app, [*args, "--replace"])
-    assert locked.exit_code == 1
-    assert "Another MindRoom app" in locked.output
-    if session_state == "pinned":
-        assert load_desktop_session(path) == SAVED_SESSION
-    assert load_native_config(config_path) == original
-
-    def save_replacement(path: Path, replacement: DesktopMatrixSession) -> None:
-        assert not binding.exists()
-        config = load_native_config(config_path)
-        assert not config.enabled
-        assert not config.controllers
-        assert not config.has_local_capability
-        assert config.browser == NativeBrowserConfig()
-        save_desktop_session(path, replacement)
-
-    monkeypatch.setattr("mindroom.desktop.session.save_desktop_session", save_replacement)
-    result = runner.invoke(desktop_app, [*args, "--replace"])
-    assert result.exit_code == 0, result.output
-    assert load_desktop_session(path).user_id == next_user
-    assert not binding.exists()
-    assert cast("dict[str, object]", host.status()["accounts"]).keys() == {
-        desktop_account_key(SAVED_SESSION.homeserver, next_user),
-    }
-
-
-def test_cli_replace_rotates_same_legacy_account_with_named_sibling(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """CLI explicitly targets legacy storage and need not route to a sibling for rotation."""
-    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
-    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
-    path = desktop_session_path(paths)
-    save_desktop_session(path, SAVED_SESSION)
-    config = replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0)
-    config_path = native_config_path(tmp_path)
-    original = save_native_config(config_path, config, expected_revision=0)
-    NativeDesktopHost(paths, helper_version="1")
-    binding = path.with_name("legacy_account_key.json")
-    pinned = binding.read_bytes()
-    sibling = replace(SAVED_SESSION, user_id="@sibling:example.org", device_id="SIBLING")
-    sibling_root = path.parent / "accounts" / desktop_account_key(sibling.homeserver, sibling.user_id)
-    sibling_path = desktop_session_path(replace(paths, storage_root=sibling_root))
-    sibling_config = native_config_path(sibling_root)
-    save_desktop_session(sibling_path, sibling)
-    sibling_saved = save_native_config(sibling_config, config, expected_revision=0)
-    _stub_replacement_sso(monkeypatch, SAVED_SESSION.user_id)
-    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
-
-    result = runner.invoke(desktop_app, ["login", "--replace", "--homeserver", SAVED_SESSION.homeserver])
-
-    assert result.exit_code == 0, result.output
-    rotated = load_desktop_session(path)
-    assert (rotated.user_id, rotated.device_id) == (SAVED_SESSION.user_id, "NEW")
-    assert load_native_config(config_path) == original
-    assert binding.read_bytes() == pinned
-    assert load_desktop_session(sibling_path) == sibling
-    assert load_native_config(sibling_config) == sibling_saved
-
-
-def test_cli_replace_can_switch_accounts_after_full_legacy_revocation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Exercise terminal replacement with the visible but unpinned session left by native revocation."""
-    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
-    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
-    path = desktop_session_path(paths)
-    binding = path.with_name("legacy_account_key.json")
-    save_desktop_session(path, SAVED_SESSION)
-    config = save_native_config(
-        native_config_path(tmp_path),
-        replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0),
-        expected_revision=0,
-    )
-    old_key = desktop_account_key(SAVED_SESSION.homeserver, SAVED_SESSION.user_id)
-    host = NativeDesktopHost(paths, helper_version="1")
-    assert json.loads(binding.read_text()) == old_key
-    [controller] = config.controllers
-    asyncio.run(
-        host.handle(
-            NativeRequest(
-                "revoke",
-                "remove_controller",
-                {
-                    "account_key": old_key,
-                    "expected_revision": config.revision,
-                    "controller_key": controller_journal_key(controller.controller),
-                },
-            ),
-        ),
-    )
-    assert load_desktop_session(path) == SAVED_SESSION
-    before = cast("dict[str, Any]", host.status()["accounts"])
-    assert before[old_key]["config"]["controllers"] == []
-    assert not binding.exists()
-    empty = load_native_config(native_config_path(tmp_path))
-    assert not empty.controllers
-    assert not empty.has_local_capability
-
-    next_user = "@other:example.org"
-    _stub_replacement_sso(monkeypatch, next_user)
-    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
-    result = runner.invoke(desktop_app, ["login", "--replace", "--homeserver", SAVED_SESSION.homeserver])
-
-    assert result.exit_code == 0, result.output
-    assert load_desktop_session(path).user_id == next_user
-    new_key = desktop_account_key(SAVED_SESSION.homeserver, next_user)
-    assert not binding.exists()
-    after = cast("dict[str, Any]", host.status()["accounts"])
-    assert after.keys() == {new_key}
-    assert after[new_key]["pairing"]["session_state"] == "ready"
-    assert after[new_key]["pairing"]["user_id"] == next_user
-    assert load_native_config(native_config_path(tmp_path)) == empty
-
-
-def test_cli_bare_login_can_be_replaced_without_revocation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Signing in without saved controllers must not pin the legacy root."""
-    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
-    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
-    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
-    args = ["login", "--homeserver", SAVED_SESSION.homeserver]
-    path = desktop_session_path(paths)
-    binding = path.with_name("legacy_account_key.json")
-    _stub_replacement_sso(monkeypatch, SAVED_SESSION.user_id)
-    first = runner.invoke(desktop_app, args)
-    assert first.exit_code == 0, first.output
-    assert load_desktop_session(path).user_id == SAVED_SESSION.user_id
-    assert not binding.exists()
-
-    next_user = "@other:example.org"
-    _stub_replacement_sso(monkeypatch, next_user)
-    replaced = runner.invoke(desktop_app, [*args, "--replace"])
-    assert replaced.exit_code == 0, replaced.output
-    assert load_desktop_session(path).user_id == next_user
-    assert not binding.exists()
-
-
-@pytest.mark.parametrize("bound", [False, True], ids=["named-collision", "legacy-binding"])
-def test_cli_run_refuses_root_session_relabeling(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    *,
-    bound: bool,
-) -> None:
-    """CLI run must not load legacy allowlists with a replaced session nor shadow a named slot."""
-    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
-    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
-    monkeypatch.setattr("mindroom.logging_config.setup_logging", lambda **_kwargs: None)
-    bridge = AsyncMock()
-    monkeypatch.setattr(desktop_cli, "_run_bridge", bridge)
-    session_path = desktop_session_path(paths)
-    config = replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0)
-    save_native_config(native_config_path(tmp_path), config, expected_revision=0)
-    save_desktop_session(session_path, SAVED_SESSION)
-    if bound:
-        NativeDesktopHost(paths, helper_version="1")
-    replacement = replace(SAVED_SESSION, user_id="@other:example.org")
-    if not bound:
-        key = desktop_account_key(replacement.homeserver, replacement.user_id)
-        named = tmp_path / "desktop_bridge" / "accounts" / key
-        save_native_config(native_config_path(named), config, expected_revision=0)
-    save_desktop_session(session_path, replacement)
-
-    result = runner.invoke(desktop_app, ["run"])
-
-    assert result.exit_code == 1
-    assert ("bound to another account" if bound else "matches a separate desktop account") in result.output
-    assert load_desktop_session(session_path) == replacement
-    bridge.assert_not_awaited()
-
-
-@pytest.mark.parametrize("phase", ["key-upload", "session-save"])
-def test_failed_first_cli_login_does_not_bind_the_legacy_root(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    phase: str,
-) -> None:
-    """Only a saved login may bind an empty root; a retry can select a different account."""
-    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
-    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
-    discover = AsyncMock(return_value=DesktopLoginMethod.SSO)
-    monkeypatch.setattr("mindroom.desktop.session.resolve_desktop_login_method", discover)
-    monkeypatch.setattr("mindroom.desktop.sso.receive_sso_login_token", lambda *_args, **_kwargs: "fixture-sso")
-    next_user = "@other:example.org"
-    mock_login = AsyncMock(
-        side_effect=[
-            nio.LoginResponse(SAVED_SESSION.user_id, "FIRST", "fixture-first"),
-            nio.LoginResponse(next_user, "SECOND", "fixture-second"),
-        ],
-    )
-    monkeypatch.setattr(nio.AsyncClient, "login", mock_login)
-    path = desktop_session_path(paths)
-    binding = path.with_name("legacy_account_key.json")
-    owner = SimpleNamespace(client=object(), close=AsyncMock())
-    monkeypatch.setattr("mindroom.desktop.session._open_owned_session", AsyncMock(return_value=owner))
-    failure = DesktopSessionError("fixture first login failed")
-    prepare = AsyncMock(side_effect=[failure if phase == "key-upload" else None, None])
-    monkeypatch.setattr("mindroom.desktop.session.prepare_desktop_client", prepare)
-    monkeypatch.setattr("mindroom.desktop.session.client_ed25519_fingerprint", lambda _client: "fixture-fingerprint")
-    calls = 0
-
-    def save(path: Path, session: DesktopMatrixSession) -> None:
-        nonlocal calls
-        calls += 1
-        assert not binding.exists()
-        if calls == 1 and phase == "session-save":
-            raise failure
-        save_desktop_session(path, session)
-
-    monkeypatch.setattr("mindroom.desktop.session.save_desktop_session", save)
-    args = ["login", "--homeserver", SAVED_SESSION.homeserver]
-
-    failed = runner.invoke(desktop_app, args)
-    assert failed.exit_code == 1
-    assert str(failure) in failed.output
-    assert not path.exists()
-    assert not binding.exists()
-
-    retried = runner.invoke(desktop_app, args)
-    assert retried.exit_code == 0, retried.output
-    assert load_desktop_session(path).user_id == next_user
-    assert not binding.exists()
-    assert owner.close.await_count == 2

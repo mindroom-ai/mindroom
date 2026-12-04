@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from mindroom.constants import RuntimePaths
+from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.cloudflare_access import CloudflareAccessHeaders
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.native_config import (
@@ -32,27 +34,35 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+_ACCOUNT_KEY = desktop_account_key("https://example.org", "@me:example.org")
+
+
+def _account_root(root: Path) -> Path:
+    return root / "accounts" / _ACCOUNT_KEY
+
+
+def _pair_request(**parameters: object) -> NativeRequest:
+    return NativeRequest("pair", "pair", {"account_key": _ACCOUNT_KEY, **parameters})
+
+
 def _host(tmp_path: Path, *, origin: str | None = "https://example.org") -> NativeDesktopHost:
     headers_path = tmp_path / "headers.json"
     headers_path.write_text(json.dumps({"x-static-header": "static-value"}))
     headers_path.chmod(0o600)
-    paths = SimpleNamespace(
-        storage_root=tmp_path,
-        env_value={
-            "MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE": str(headers_path),
-            "MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN": origin,
-        }.get,
-    )
+    process_env = {"MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE": str(headers_path)}
+    if origin is not None:
+        process_env["MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN"] = origin
+    paths = RuntimePaths(tmp_path / "config.yaml", tmp_path, tmp_path / ".env", tmp_path, process_env=process_env)
     return NativeDesktopHost(paths, helper_version="1")
 
 
 def _save_pairing_setup(tmp_path: Path, *, cloudflare_access: bool = False) -> NativeDesktopConfig:
     save_desktop_session(
-        tmp_path / "desktop_bridge" / "matrix_session.json",
+        _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json",
         DesktopMatrixSession("https://example.org", "@me:example.org", "LOCAL", "secret", cloudflare_access),
     )
     return save_native_config(
-        native_config_path(tmp_path),
+        native_config_path(_account_root(tmp_path)),
         NativeDesktopConfig(
             revision=0,
             enabled=True,
@@ -142,7 +152,10 @@ def test_login_authenticates_with_configured_headers_and_saves_access_mode(
 
     result = asyncio.run(host.handle(NativeRequest("login", "login", parameters)))
 
-    assert load_desktop_session(tmp_path / "desktop_bridge" / "matrix_session.json").cloudflare_access is access
+    assert (
+        load_desktop_session(_account_root(tmp_path) / "desktop_bridge" / "matrix_session.json").cloudflare_access
+        is access
+    )
     assert result["device_id"] == "LOCAL"
     assert "secret" not in repr(result)
     owner.close.assert_awaited_once()
@@ -159,7 +172,7 @@ def test_pair_preserves_or_upgrades_saved_access_only_after_claim(
     config = _save_pairing_setup(tmp_path, cloudflare_access=saved_access)
     host = _host(tmp_path)
     _fake_access(monkeypatch)
-    session_path = tmp_path / "desktop_bridge" / "matrix_session.json"
+    session_path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
     original = session_path.read_bytes()
     owner = SimpleNamespace(client=object(), close=AsyncMock())
 
@@ -181,7 +194,7 @@ def test_pair_preserves_or_upgrades_saved_access_only_after_claim(
     if requested_access is not None:
         parameters.update(cloudflare_access=requested_access, expected_revision=config.revision)
 
-    result = asyncio.run(host.handle(NativeRequest("pair", "pair", parameters)))
+    result = asyncio.run(host.handle(_pair_request(**parameters)))
 
     assert result["confirmation_command"] == "!desktop confirm pairing-code ABCD-EFGH"
     assert result["agent_confirmation_command"] == "!desktop confirm assistant pairing-code ABCD-EFGH"
@@ -202,13 +215,13 @@ def test_pair_rejects_failed_claim_or_changed_setup_without_overwriting_session(
     config = _save_pairing_setup(tmp_path)
     host = _host(tmp_path)
     _fake_access(monkeypatch)
-    session_path = tmp_path / "desktop_bridge" / "matrix_session.json"
+    session_path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
     original_session = load_desktop_session(session_path)
     owner = SimpleNamespace(client=object(), close=AsyncMock())
 
     async def open_client(*_args: object, **_kwargs: object) -> object:
         if change == "config_replaced":
-            save_native_config(native_config_path(tmp_path), config, expected_revision=config.revision)
+            save_native_config(native_config_path(_account_root(tmp_path)), config, expected_revision=config.revision)
         return owner
 
     async def claim(*_args: object, **_kwargs: object) -> str:
@@ -225,11 +238,7 @@ def test_pair_rejects_failed_claim_or_changed_setup_without_overwriting_session(
     with pytest.raises(NativeProtocolError) as exc:
         asyncio.run(
             host.handle(
-                NativeRequest(
-                    "pair",
-                    "pair",
-                    {"code": "pairing-code", "cloudflare_access": True, "expected_revision": config.revision},
-                ),
+                _pair_request(code="pairing-code", cloudflare_access=True, expected_revision=config.revision),
             ),
         )
 
@@ -248,7 +257,7 @@ def test_pair_rejects_stale_revision_before_authentication(tmp_path: Path, monke
 
     with pytest.raises(NativeProtocolError) as exc:
         asyncio.run(
-            host.handle(NativeRequest("pair", "pair", {"code": "code", "expected_revision": config.revision - 1})),
+            host.handle(_pair_request(code="code", expected_revision=config.revision - 1)),
         )
 
     assert exc.value.code == "revision_conflict"
@@ -260,7 +269,9 @@ def test_pair_rejects_stale_revision_before_authentication(tmp_path: Path, monke
 def test_setup_access_parameter_requires_a_boolean(tmp_path: Path, action: str, invalid: object) -> None:
     _save_pairing_setup(tmp_path)
     host = _host(tmp_path)
-    parameters = {"homeserver": "https://example.org"} if action == "login" else {"code": "code"}
+    parameters = (
+        {"homeserver": "https://example.org"} if action == "login" else {"code": "code", "account_key": _ACCOUNT_KEY}
+    )
     parameters["cloudflare_access"] = invalid
 
     with pytest.raises(NativeProtocolError, match="boolean") as exc:
@@ -275,6 +286,6 @@ def test_pair_revision_parameter_requires_a_nonnegative_integer(tmp_path: Path, 
     host = _host(tmp_path)
 
     with pytest.raises(NativeProtocolError, match="expected_revision") as exc:
-        asyncio.run(host.handle(NativeRequest("invalid", "pair", {"code": "code", "expected_revision": invalid})))
+        asyncio.run(host.handle(_pair_request(code="code", expected_revision=invalid)))
 
     assert exc.value.code == "invalid_request"

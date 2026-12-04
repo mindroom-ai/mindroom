@@ -329,7 +329,7 @@ struct DesktopControlView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Sign in to \(store.homeserver) as \(store.matrixUserID). Browser sign-in opens your organization’s login page.")
                 .font(.callout)
-            if !store.status.requiresLoginReplacementConfirmation {
+            if store.status.pairing.sessionState == .missing {
                 Button("Sign In with Browser") { store.login() }.disabled(!store.identityConfirmed)
             } else {
                 if !store.savedSessionMatchesSetup {
@@ -341,7 +341,7 @@ struct DesktopControlView: View {
             DisclosureGroup("Use a password instead") {
                 SecureField("Password", text: $store.matrixPassword)
                 Button("Sign In with Password") {
-                    if !store.status.requiresLoginReplacementConfirmation { store.login(usePassword: true) }
+                    if store.status.pairing.sessionState == .missing { store.login(usePassword: true) }
                     else { replaceUsingPassword = true; isReplaceSessionConfirmationPresented = true }
                 }.disabled(store.matrixPassword.isEmpty || !store.identityConfirmed)
             }

@@ -340,18 +340,14 @@ class NativeDesktopConfig:
         return replace(self, controllers=tuple(updated))
 
     def with_removed_controller(self, controller_key: str) -> NativeDesktopConfig:
-        """Remove one controller matching ``controller_journal_key``; disable when removing the last controller."""
+        """Remove one controller matching ``controller_journal_key``; clear local access after the last controller."""
         if not isinstance(controller_key, str) or not controller_key.strip():
             raise NativeConfigError("invalid_request", "Native desktop controller key must be non-empty text.")
         remaining = tuple(entry for entry in self.controllers if _controller_key(entry.controller) != controller_key)
         if len(remaining) == len(self.controllers):
             raise NativeConfigError("invalid_request", "Native desktop controller was not found.")
-        if not remaining:
-            return replace(self, enabled=False, controllers=())
-        return replace(self, controllers=remaining)
-
-    def without_access(self) -> NativeDesktopConfig:
-        """Retain non-authority settings but revoke all controller and local access."""
+        if remaining:
+            return replace(self, controllers=remaining)
         return replace(
             self,
             enabled=False,

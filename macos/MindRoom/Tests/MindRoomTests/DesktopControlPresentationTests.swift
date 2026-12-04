@@ -8,18 +8,6 @@ final class DesktopControlPresentationTests: XCTestCase {
         XCTAssertEqual(value.startBlocker(isBusy: false, hasAccessChanges: false), .setup)
     }
 
-    func testReplacingLoginRequiresConfirmationWithSavedControllersEvenWithoutSession() {
-        XCTAssertFalse(DesktopStatus.stopped.requiresLoginReplacementConfirmation)
-        XCTAssertFalse(status(bridge: "stopped", helper: "ready", session: .missing, controllers: [])
-            .requiresLoginReplacementConfirmation)
-        XCTAssertTrue(status(bridge: "stopped", helper: "ready", config: "ready", session: .missing, enabled: false,
-                             controllers: [controller()]).requiresLoginReplacementConfirmation)
-        XCTAssertTrue(status(bridge: "stopped", helper: "ready", config: "ready", session: .missing)
-            .requiresLoginReplacementConfirmation) // Older helpers report the primary controller only.
-        XCTAssertTrue(status(bridge: "stopped", helper: "ready", session: .ready, controllers: [])
-            .requiresLoginReplacementConfirmation)
-    }
-
     func testStartupCanBeStoppedBeforeBridgeBecomesOnline() {
         XCTAssertTrue(status(bridge: "stopped", helper: "starting").canStopBridge)
     }

@@ -148,11 +148,8 @@ mindroom desktop login \
   --matrix-http-headers-file ~/.config/mindroom/matrix-http-headers.json
 ```
 
-MindRoom refuses group-readable or world-readable header files on Unix and does not copy headers into the saved session.
-In the macOS app, also set `MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN` to the trusted Matrix origin, for example `https://matrix.example.org`.
-The helper sends these headers only when the scheme, host, and port match that origin, whether or not interactive Cloudflare Access is enabled.
-Matrix requests carrying custom authentication headers do not follow HTTP redirects; configure the final Matrix URL directly.
-During CLI SSO, the browser handles interactive proxy authentication while the header file authenticates the command-line requests.
+MindRoom refuses group-readable or world-readable header files on Unix, adds the headers to every Matrix request the desktop client makes, and does not copy them into the saved session.
+During SSO, the browser handles interactive proxy authentication while the header file authenticates the command-line requests.
 Accept these machine credentials only for the Matrix endpoints the desktop device needs, keep normal Matrix authentication enabled, and do not combine `--cloudflare-access` with a static `cf-access-token` header.
 
 ## 3. Choose Local Access

@@ -7398,7 +7398,7 @@ depends_on = [
 visibility = [
     "mindroom.desktop.local_browser",
     "mindroom.desktop.local_browser_actions",
-    "mindroom.desktop.native_host_slots",
+    "mindroom.desktop.native_host",
 ]
 
 [[modules]]
@@ -8464,7 +8464,6 @@ depends_on = [
 path = "mindroom.cli.desktop"
 depends_on = [
     "mindroom.cli.config",
-    "mindroom.desktop.account_key",
     "mindroom.desktop.browser_extension_install",
     "mindroom.cli.help_format",
     "mindroom.constants",
@@ -8473,8 +8472,6 @@ depends_on = [
     "mindroom.desktop.command_journal",
     "mindroom.desktop.login_method",
     "mindroom.desktop.native_config",
-    "mindroom.desktop.native_host_slots",
-    "mindroom.desktop.native_protocol",
     "mindroom.desktop.pairing_client",
     "mindroom.desktop.provider",
     "mindroom.desktop.session",
@@ -13975,8 +13972,10 @@ path = "mindroom.desktop.native_host"
 depends_on = [
     "mindroom.desktop.account_key",
     "mindroom.desktop.bridge_session",
+    "mindroom.desktop.browser_extension_install",
     "mindroom.desktop.browser_extension_hub",
     "mindroom.desktop.command_journal",
+    "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.local_dashboard",
     "mindroom.desktop.login_method",
     "mindroom.desktop.native_config",
@@ -13999,15 +13998,11 @@ depends_on = []
 path = "mindroom.desktop.native_host_slots"
 depends_on = [
     "mindroom.desktop.account_key",
-    "mindroom.desktop.command_journal",
-    "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.native_config",
     "mindroom.desktop.native_protocol",
     "mindroom.desktop.session",
-    "mindroom.durable_write",
-    "mindroom.file_locks",
 ]
-visibility = ["mindroom.cli.desktop", "mindroom.desktop.native_host"]
+visibility = ["mindroom.desktop.native_host"]
 
 [[modules]]
 path = "mindroom.desktop.local_dashboard"

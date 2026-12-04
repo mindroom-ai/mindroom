@@ -694,7 +694,7 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
     tmp_path: Path,
     short_sock_dir: Path,
 ) -> None:
-    """serve_native_stream starts the extension hub and pushes live extension_peer status frames while browser stays disabled."""
+    """serve_native_stream starts the extension hub and pushes live extension_peer status frames without any accounts."""
     live_sock = short_sock_dir / "host" / "relay.sock"
     host = NativeDesktopHost(
         runtime_paths(tmp_path),
@@ -711,9 +711,8 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
             for line in bytes(data).splitlines():
                 record = json.loads(line)
                 if record.get("type") == "status":
-                    browser = record["status"]["browser"]
-                    pushed_statuses.append(browser)
-                    peer = browser["extension_peer"]
+                    peer = record["status"]["device"]["extension_peer"]
+                    pushed_statuses.append(peer)
                     if peer["state"] == "connected" and not peer["paused"]:
                         connected_event.set()
                     if peer["paused"]:
@@ -727,9 +726,7 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
     )
     try:
         await _wait_until(lambda: host.extension_hub.running and len(pushed_statuses) >= 1)
-        assert pushed_statuses[0]["extension"] == "disabled"
-        assert pushed_statuses[0]["extension_peer"]["state"] == "waiting"
-        assert pushed_statuses[0]["stable_targeting"] is True
+        assert pushed_statuses[0]["state"] == "waiting"
 
         _peer_r, peer_w = await _connect_raw_peer(live_sock, browser_name="Brave", instance_id="live-1")
         await asyncio.wait_for(connected_event.wait(), timeout=2.0)
@@ -745,7 +742,7 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
         peer_w.close()
         await peer_w.wait_closed()
         await asyncio.wait_for(disconnected_event.wait(), timeout=2.0)
-        assert all(entry["extension"] == "disabled" for entry in pushed_statuses)
+        assert host.status()["accounts"] == {}
     finally:
         os.close(write_fd)
         with suppress(Exception):

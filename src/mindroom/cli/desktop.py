@@ -235,8 +235,6 @@ def desktop_login(
     """Log in once, create an Olm device, and save its access token privately."""
     from mindroom.constants import runtime_matrix_homeserver  # noqa: PLC0415
     from mindroom.desktop.cloudflare_access import CloudflareAccessError  # noqa: PLC0415
-    from mindroom.desktop.native_config import NativeConfigError  # noqa: PLC0415
-    from mindroom.desktop.native_protocol import NativeProtocolError  # noqa: PLC0415
     from mindroom.desktop.session import (  # noqa: PLC0415
         DesktopSessionError,
         desktop_http_headers,
@@ -292,12 +290,11 @@ def desktop_login(
                 password=password,
                 login_token=login_token,
                 session_path=session_path,
-                replace_existing=replace,
                 http_headers=http_headers,
                 cloudflare_access=cloudflare_access,
             ),
         )
-    except (CloudflareAccessError, DesktopSessionError, DesktopSsoError, NativeConfigError, NativeProtocolError) as exc:
+    except (CloudflareAccessError, DesktopSessionError, DesktopSsoError) as exc:
         print_literal("[red]Desktop login failed:[/red] ", exc, console=_error_console)
         raise typer.Exit(1) from None
 
@@ -336,50 +333,30 @@ async def _login_and_save(
     password: str | None,
     login_token: str | None,
     session_path: Path,
-    replace_existing: bool,
     http_headers: Mapping[str, str] | None,
     cloudflare_access: bool,
 ) -> None:
-    from mindroom.desktop.account_key import desktop_account_key  # noqa: PLC0415
-    from mindroom.desktop.native_host import desktop_host_lock  # noqa: PLC0415
-    from mindroom.desktop.native_host_slots import DesktopAccountSlots  # noqa: PLC0415
     from mindroom.desktop.session import (  # noqa: PLC0415
-        DesktopSessionError,
         client_ed25519_fingerprint,
         login_desktop_client,
         save_desktop_session,
     )
 
-    with desktop_host_lock(runtime_paths.storage_root):
-        if session_path.exists() and not replace_existing:
-            msg = f"Session already exists at {session_path}. Use --replace explicitly."
-            raise DesktopSessionError(msg)
-        slots = DesktopAccountSlots(runtime_paths, persist_legacy=False)
-
-        def select_paths(session: DesktopMatrixSession) -> RuntimePaths:
-            key = desktop_account_key(session.homeserver, session.user_id)
-            return slots.legacy_login_target(key, replace_existing=replace_existing).runtime_paths
-
-        owner, session = await login_desktop_client(
-            homeserver=homeserver,
-            user_id=user_id,
-            password=password,
-            login_token=login_token,
-            runtime_paths=runtime_paths,
-            http_headers=http_headers,
-            cloudflare_access=cloudflare_access,
-            select_paths=select_paths,
-        )
-        try:
-            key = desktop_account_key(session.homeserver, session.user_id)
-            if replace_existing and slots.legacy_login_needs_revocation(key):
-                slots.revoke_legacy_for_switch()
-            save_desktop_session(session_path, session)
-            slots.bind(slots.legacy, key, allow_unpinned_switch=replace_existing)
-            fingerprint = client_ed25519_fingerprint(owner.client)
-            _print_device_identity(session, fingerprint=fingerprint, session_path=session_path)
-        finally:
-            await owner.close()
+    owner, session = await login_desktop_client(
+        homeserver=homeserver,
+        user_id=user_id,
+        password=password,
+        login_token=login_token,
+        runtime_paths=runtime_paths,
+        http_headers=http_headers,
+        cloudflare_access=cloudflare_access,
+    )
+    try:
+        save_desktop_session(session_path, session)
+        fingerprint = client_ed25519_fingerprint(owner.client)
+        _print_device_identity(session, fingerprint=fingerprint, session_path=session_path)
+    finally:
+        await owner.close()
 
 
 def _print_device_identity(
@@ -905,7 +882,6 @@ def desktop_run(
     from mindroom.desktop.bridge_session import DesktopWorkerStoppedError  # noqa: PLC0415
     from mindroom.desktop.cloudflare_access import CloudflareAccessError  # noqa: PLC0415
     from mindroom.desktop.native_host import desktop_host_lock  # noqa: PLC0415
-    from mindroom.desktop.native_host_slots import bind_legacy_account  # noqa: PLC0415
     from mindroom.desktop.provider import DesktopProviderError  # noqa: PLC0415
     from mindroom.desktop.session import (  # noqa: PLC0415
         DesktopSessionError,
@@ -919,33 +895,32 @@ def desktop_run(
     runtime_paths = _activate_desktop_runtime(config_path, storage_path=storage_path)
     setup_logging(level=log_level.upper(), runtime_paths=runtime_paths)
     try:
+        config = _resolve_run_config(
+            runtime_paths.storage_root,
+            controller_fields=(controller_user_id, controller_device_id, controller_ed25519),
+            allow_requester=allow_requester,
+            allow_agent=allow_agent,
+            allow_app=allow_app,
+            max_screenshot_width=max_screenshot_width,
+            jpeg_quality=jpeg_quality,
+            browser_extension=browser_extension,
+            browser_executable=browser_executable,
+            browser_user_data_dir=browser_user_data_dir,
+            browser_timeout_seconds=browser_timeout_seconds,
+        )
+        _require_saved_shell_for_auto_approval(config, shell_auto_approve_minutes)
+        _validate_browser_options(
+            enabled=config.browser.enabled,
+            executable_path=config.browser.executable_path if config.browser.enabled else browser_executable,
+            user_data_dir=config.browser.user_data_dir if config.browser.enabled else browser_user_data_dir,
+        )
+        session = load_desktop_session(desktop_session_path(runtime_paths))
+        http_headers = desktop_http_headers(
+            session.homeserver,
+            matrix_http_headers_file,
+            cloudflare_access=cloudflare_access or session.cloudflare_access,
+        )
         with desktop_host_lock(runtime_paths.storage_root):
-            config = _resolve_run_config(
-                runtime_paths.storage_root,
-                controller_fields=(controller_user_id, controller_device_id, controller_ed25519),
-                allow_requester=allow_requester,
-                allow_agent=allow_agent,
-                allow_app=allow_app,
-                max_screenshot_width=max_screenshot_width,
-                jpeg_quality=jpeg_quality,
-                browser_extension=browser_extension,
-                browser_executable=browser_executable,
-                browser_user_data_dir=browser_user_data_dir,
-                browser_timeout_seconds=browser_timeout_seconds,
-            )
-            _require_saved_shell_for_auto_approval(config, shell_auto_approve_minutes)
-            _validate_browser_options(
-                enabled=config.browser.enabled,
-                executable_path=config.browser.executable_path if config.browser.enabled else browser_executable,
-                user_data_dir=config.browser.user_data_dir if config.browser.enabled else browser_user_data_dir,
-            )
-            session = load_desktop_session(desktop_session_path(runtime_paths))
-            bind_legacy_account(runtime_paths, session.homeserver, session.user_id)
-            http_headers = desktop_http_headers(
-                session.homeserver,
-                matrix_http_headers_file,
-                cloudflare_access=cloudflare_access or session.cloudflare_access,
-            )
             # Folder and shell access need no GUI runtime or macOS GUI permissions.
             if config.allowed_app_ids:
                 _ensure_desktop_dependencies(runtime_paths)
