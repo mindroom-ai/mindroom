@@ -1037,8 +1037,8 @@ def test_unicode_stops_before_next_chunk_if_focus_changes(monkeypatch: pytest.Mo
             raise DesktopProviderError(msg)
 
     with pytest.raises(DesktopProviderError, match="focus changed"):
-        _type_macos_unicode("a" * 21, before_chunk=guard)
-    assert [event["text"] for event in posted] == ["a" * 20, "a" * 20]
+        _type_macos_unicode("a" * 15 + "🙂tail", before_chunk=guard)
+    assert [event["text"] for event in posted] == ["a" * 15, "a" * 15]
 
 
 def test_untargeted_macos_typing_stops_once_the_allowed_app_loses_keyboard_focus(

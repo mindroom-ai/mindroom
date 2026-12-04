@@ -1464,7 +1464,8 @@ async def test_bridge_escape_aborts_in_flight_multichunk_type_text_before_next_c
     assert resp.result["action_outcome"] == "unknown"
     assert bridge.user_interrupted is True
 
-    # 2. Re-observe primary-screen (clears user_interrupted) and test _type_macos_unicode (20-char chunks; 50 chars = 3 chunks).
+    # 2. Re-observe primary-screen, clear user_interrupted, then interrupt the HID route after 16 UTF-16 units.
+    first_chunk = "X" * 14 + "🙂"
     transport.reset_mock()
     await _handle(
         bridge,
@@ -1491,13 +1492,13 @@ async def test_bridge_escape_aborts_in_flight_multichunk_type_text_before_next_c
                 parameters={
                     "app": PRIMARY_SCREEN_APP_ID,
                     "state_id": ps_state_id,
-                    "text": "X" * 20 + "Y" * 20 + "Z" * 10,
+                    "text": first_chunk + "Y" * 16 + "Z" * 16,
                 },
             ),
         ),
     )
     ps_resp = _response(transport)
-    assert [ev["text"] for ev in hid_posted] == ["X" * 20, "X" * 20]
+    assert [ev["text"] for ev in hid_posted] == [first_chunk, first_chunk]
     assert ps_resp.ok is False
     assert ps_resp.error == USER_INTERRUPTED_ERROR
     assert ps_resp.result["interrupted_by_user"] is True
