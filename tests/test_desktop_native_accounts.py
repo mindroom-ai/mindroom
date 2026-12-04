@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
@@ -13,9 +14,11 @@ from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key, normalize_homeserver_url
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
+    NativeCaptureConfig,
     NativeDesktopConfig,
     load_native_config,
     native_config_path,
+    save_native_config,
 )
 from mindroom.desktop.native_host import (
     NativeBridgeRuntime,
@@ -308,6 +311,122 @@ async def test_two_live_accounts_isolate_authority_and_keep_root_lock_until_last
             assert _accounts(host)[bob]["bridge"]["state"] == "stopped"
     finally:
         await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_first_account_setup_keeps_legacy_browser_and_capture_settings(tmp_path: Path) -> None:
+    """Re-pairing the same account and controller preserves helper-owned preferences only."""
+    paths = _paths(tmp_path)
+    save_desktop_session(desktop_session_path(paths), DesktopMatrixSession(_HOME, _ALICE, "OLD", "fixture-token"))
+    legacy_path = native_config_path(tmp_path)
+    payload = _config_payload()
+    legacy = save_native_config(
+        legacy_path,
+        NativeDesktopConfig.from_payload(
+            {
+                **payload,
+                "capture": {"max_screenshot_width": 1024, "jpeg_quality": 85},
+                "browser": {**cast("dict[str, object]", payload["browser"]), "enabled": True, "timeout_seconds": 42},
+            },
+        ),
+        expected_revision=0,
+    )
+    host = NativeDesktopHost(paths, helper_version="1")
+    params = {field: payload[field] for field in ("controller", "allowed_requester_ids", "allowed_agent_names")}
+    alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+    for key, user in ((alice, _ALICE), (bob, _BOB)):
+        slot = _slot_paths(tmp_path, key)
+        save_desktop_session(desktop_session_path(slot), DesktopMatrixSession(_HOME, user, "NEW", "fixture-token"))
+        await host.handle(_request("upsert_controller", account_key=key, expected_revision=0, **params))
+
+    saved = load_native_config(native_config_path(_slot_paths(tmp_path, alice).storage_root))
+    assert not saved.enabled
+    assert not saved.allowed_app_ids
+    assert saved.browser == legacy.browser
+    assert saved.capture == legacy.capture
+    assert _accounts(host)[bob]["browser"]["configured"] is False
+
+    await host.handle(
+        _request("set_browser_config", account_key=alice, expected_revision=saved.revision, browser={"enabled": False}),
+    )
+    reopened = NativeDesktopHost(paths, helper_version="1")
+    revision = _accounts(reopened)[alice]["config"]["revision"]
+    await reopened.handle(_request("upsert_controller", account_key=alice, expected_revision=revision, **params))
+    assert _accounts(reopened)[alice]["browser"]["configured"] is False
+    assert load_native_config(legacy_path) == legacy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "browser_overrides",
+    [
+        pytest.param({"mode": "cdp", "cdp_url": "http://[::1:9222"}, id="malformed-cdp-url"),
+        pytest.param({"mode": "profile", "profile_dir": "~nonexistent-user-xyz/Profile"}, id="unknown-home"),
+    ],
+)
+async def test_first_account_setup_ignores_invalid_legacy_browser_settings(
+    tmp_path: Path,
+    browser_overrides: dict[str, object],
+) -> None:
+    """Invalid legacy browser settings must not block fresh keyed setup."""
+    paths = _paths(tmp_path)
+    key = desktop_account_key(_HOME, _ALICE)
+    slot = _slot_paths(tmp_path, key)
+    save_desktop_session(desktop_session_path(paths), DesktopMatrixSession(_HOME, _ALICE, "OLD", "fixture-token"))
+    save_desktop_session(desktop_session_path(slot), DesktopMatrixSession(_HOME, _ALICE, "NEW", "fixture-token"))
+    payload = _config_payload()
+    legacy_path = native_config_path(tmp_path)
+    raw_config = {
+        **payload,
+        "capture": {"max_screenshot_width": 1024, "jpeg_quality": 85},
+        "browser": {
+            **cast("dict[str, object]", payload["browser"]),
+            "enabled": True,
+            **browser_overrides,
+        },
+    }
+    legacy_path.write_text(json.dumps(raw_config), encoding="utf-8")
+    legacy_path.chmod(0o600)
+    host = NativeDesktopHost(paths, helper_version="1")
+    params = {field: payload[field] for field in ("controller", "allowed_requester_ids", "allowed_agent_names")}
+    await host.handle(_request("upsert_controller", account_key=key, expected_revision=0, **params))
+    saved = load_native_config(native_config_path(slot.storage_root))
+    assert saved.browser == NativeBrowserConfig()
+    assert saved.capture == NativeCaptureConfig()
+
+
+@pytest.mark.asyncio
+async def test_first_account_setup_ignores_legacy_browser_settings_for_mismatched_pin(tmp_path: Path) -> None:
+    """A controller with a different public key cannot inherit legacy browser access."""
+    paths = _paths(tmp_path)
+    key = desktop_account_key(_HOME, _ALICE)
+    slot = _slot_paths(tmp_path, key)
+    save_desktop_session(desktop_session_path(paths), DesktopMatrixSession(_HOME, _ALICE, "OLD", "fixture-token"))
+    save_desktop_session(desktop_session_path(slot), DesktopMatrixSession(_HOME, _ALICE, "NEW", "fixture-token"))
+    payload = _config_payload()
+    payload["browser"] = {
+        **cast("dict[str, object]", payload["browser"]),
+        "enabled": True,
+        "allow_private_networks": True,
+        "allow_loopback": True,
+    }
+    save_native_config(native_config_path(tmp_path), NativeDesktopConfig.from_payload(payload), expected_revision=0)
+
+    host = NativeDesktopHost(paths, helper_version="1")
+    replacement_key = "different-key"
+    await host.handle(
+        _request(
+            "upsert_controller",
+            account_key=key,
+            expected_revision=0,
+            controller={**cast("dict[str, object]", payload["controller"]), "ed25519": replacement_key},
+            allowed_requester_ids=payload["allowed_requester_ids"],
+            allowed_agent_names=payload["allowed_agent_names"],
+        ),
+    )
+    saved = load_native_config(native_config_path(slot.storage_root))
+    assert saved.controllers[0].controller.ed25519 == replacement_key
+    assert saved.browser == NativeBrowserConfig()
 
 
 @pytest.mark.asyncio

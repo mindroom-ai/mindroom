@@ -498,12 +498,13 @@ class NativeDesktopHost:
                     raise NativeProtocolError("invalid_request", str(exc)) from exc
                 current = slot.config
                 if current is None:
+                    legacy = self._slots.legacy_setup_preferences(slot, entry)
                     current = NativeDesktopConfig(
                         revision=0,
                         enabled=False,
                         allowed_app_ids=(),
-                        capture=NativeCaptureConfig(),
-                        browser=NativeBrowserConfig(),
+                        capture=legacy.capture if legacy is not None else NativeCaptureConfig(),
+                        browser=legacy.browser if legacy is not None else NativeBrowserConfig(),
                     )
                 updated = current.with_upserted_controller(entry)
                 if expected_revision != updated.revision:
