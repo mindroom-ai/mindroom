@@ -776,7 +776,7 @@ def test_extension_sync_replaces_destination_symlink_without_leaking_backup(tmp_
         ("unknown", "copy", False),
         ("1.3.0", "foreign", False),
         ("1.3.0", "symlink", False),
-        ("1.3.0", "write-failure", False),
+        ("1.3.0", "copy-failure", False),
     ],
 )
 async def test_hub_start_autosyncs_only_outdated_installed_extension(
@@ -795,8 +795,8 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     manifest_file.write_text(json.dumps({**manifest, "version": "1.3.1"}), encoding="utf-8")
     monkeypatch.setattr(browser_extension_install, "bundled_browser_extension_dir", lambda: source)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     dest = default_user_extension_dir()
+    assert dest.is_relative_to(tmp_path)
     if version is not None:
         installed = tmp_path / "checkout" if layout == "symlink" else dest
         installed.mkdir(parents=True)
@@ -808,13 +808,9 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
         (installed / "manifest.json").write_text(json.dumps({**manifest, "version": version}), encoding="utf-8")
         (installed / "background.js").write_text("old", encoding="utf-8")
 
-    if layout == "write-failure":
-
-        def deny_sync(*_args: object, **_kwargs: object) -> Path:
-            msg = "disk is read-only"
-            raise PermissionError(msg)
-
-        monkeypatch.setattr(browser_extension_install, "sync_browser_extension_dir", deny_sync)
+    if layout == "copy-failure":
+        # copytree creates staging before it encounters the dangling source symlink.
+        (source / "broken.js").symlink_to("missing.js")
 
     hub = BrowserExtensionHub(socket_path=short_sock_dir / "run" / "relay.sock")
     await hub.start()
@@ -827,8 +823,9 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
             expected = (source / "background.js").read_bytes() if updated else b"old"
             assert (dest / "background.js").read_bytes() == expected
             assert dest.is_symlink() is (layout == "symlink")
-        if layout == "write-failure":
+        if layout == "copy-failure":
             assert "Failed to sync installed browser extension" in caplog.text
+            assert not list(dest.parent.glob(f".{dest.name}.staging-*"))
     finally:
         await hub.stop()
 

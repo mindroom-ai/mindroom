@@ -202,9 +202,9 @@ def sync_browser_extension_dir(
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = target.parent / f".{target.name}.staging-{uuid4().hex[:8]}"
     backup = target.parent / f".{target.name}.backup-{uuid4().hex[:8]}"
-    shutil.copytree(src, staging)
     moved_old = False
     try:
+        shutil.copytree(src, staging)
         if target.exists() or target.is_symlink():
             target.rename(backup)
             moved_old = True

@@ -8,6 +8,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -37,6 +38,7 @@ def _run_status(executable: Path, state: Path) -> tuple[list[dict[str, Any]], di
             str(state / "storage"),
         ],
         input=json.dumps(request) + "\n",
+        env={**os.environ, "HOME": str(state)},
         capture_output=True,
         text=True,
         timeout=60,

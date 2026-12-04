@@ -3840,6 +3840,13 @@ def _isolate_structlog_configuration(
 
 
 @pytest.fixture(autouse=True)
+def _isolate_desktop_home(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Keep desktop helpers and their subprocesses away from the developer's extension install."""
+    if request.node.path.name.startswith("test_desktop_"):
+        monkeypatch.setenv("HOME", str(request.getfixturevalue("tmp_path")))
+
+
+@pytest.fixture(autouse=True)
 def _pin_matrix_homeserver(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep test runtime defaults isolated from shell-level runtime overrides.
 
