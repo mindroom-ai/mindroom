@@ -149,6 +149,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
+    from mindroom.event_journal.matrix_delivery import RecoveryReason
     from mindroom.event_journal.replies import Decide, PostCommitEffect
     from mindroom.history.reply_compactions import ReplyCompactions
     from mindroom.history.types import (
@@ -178,7 +179,7 @@ _BEFORE_RESPONSE_HOOK_FAILURE_TEXT = "Response failed. Please retry."
 _SEGMENT_PAYLOADS_RESULT_KEY = "io.mindroom.matrix_segment_payloads"
 
 
-type _FailedDeliveries = frozenset[tuple[str, DeliveryStage]]
+type _FailedDeliveries = Mapping[tuple[str, DeliveryStage], StuckDelivery]
 
 
 class _ResponseIntent(TypedDict):
@@ -399,7 +400,7 @@ class _SentNote:
     # The reply's event the row shows on; ``None`` when its delivery failed or the rule wrote no row.
     event_id: str | None
     refused: bool
-    skipped_busy: bool = False
+    deferred: RecoveryReason | None = None
 
 
 def _shown_before(reply: rl.Reply, handle: SpanHandle | None) -> Presentation:
@@ -446,8 +447,12 @@ class _DeliveryObservationError(RuntimeError):
     """Matrix did not provide authoritative metadata for a delivered event."""
 
 
-class _ReplySendBusyError(RuntimeError):
-    """Carry a skipped recovery write through the shared send/edit path to debt settlement."""
+class _ReplySendDeferredError(RuntimeError):
+    """Carry a blocked recovery write through the shared send/edit path to debt settlement."""
+
+    def __init__(self, reason: RecoveryReason) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -989,28 +994,18 @@ class DeliveryGateway:
         """
         outcome = await self._recovery_worker().recover()
         audit = await self._silent_run_worker().recover()
+        failed_deliveries = {
+            (item.delivery_id, item.stage): item
+            for item in outcome.unsent
+            if item.delivery_id is not None and item.stage is not None
+        }
         # Debt a crash or an earlier failure left: notes owed, events to redact.
-        failed = outcome.failed + audit.failed
-        busy_reply_debt = outcome.busy_reply_debt + audit.busy_reply_debt
-        stuck = [*outcome.stuck, *audit.stuck]
+        unsent = [*outcome.unsent, *audit.unsent]
         for reply in await self.deps.outbox.replies.with_pending_work():
-            reason = await self._settle_reply_debt(reply.reply_id, failed_deliveries=outcome.failed_deliveries)
-            if reason is None:
-                continue
-            failed += 1
-            if reason == "busy":
-                busy_reply_debt += 1
-            else:
-                stuck.append(StuckDelivery(reason=reason, reply_id=reply.reply_id))
-        return replace(
-            outcome,
-            recovered=outcome.recovered + audit.recovered,
-            failed=failed,
-            failed_deliveries=outcome.failed_deliveries | audit.failed_deliveries,
-            busy_deliveries=outcome.busy_deliveries | audit.busy_deliveries,
-            busy_reply_debt=busy_reply_debt,
-            stuck=tuple(stuck),
-        )
+            reason = await self._settle_reply_debt(reply.reply_id, failed_deliveries=failed_deliveries)
+            if reason is not None:
+                unsent.append(StuckDelivery(reason=reason, reply_id=reply.reply_id))
+        return replace(outcome, recovered=outcome.recovered + audit.recovered, unsent=tuple(unsent))
 
     async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Find a retry that no longer needs admission or preparation as a new response."""
@@ -1138,7 +1133,7 @@ class DeliveryGateway:
             else PreparedReplyRow(response_intent=intent, result=result)
         )
 
-    async def _deliver_reply_write(  # noqa: C901
+    async def _deliver_reply_write(  # noqa: C901, PLR0912
         self,
         write: ReplyWrite,
         *,
@@ -1206,14 +1201,14 @@ class DeliveryGateway:
                 and recorded
             ):
                 await self._acknowledge_reply_compactions(write.handle.compactions, recorded[0])
-        if delivery.skipped_busy:
-            raise _ReplySendBusyError
         if delivery.enqueue is not None:
             await self._run_reply_effects(delivery.enqueue.applied.post_commit)
             if delivery.enqueue.delivery_id is None:
                 # The rule wrote no row, refusing it or ending the span without one; a retried write is not
                 # refused: it resolves to the row already recorded.
                 raise ReplyWriteRefusedError(delivery.enqueue.transition)
+        if delivery.deferred is not None:
+            raise _ReplySendDeferredError(delivery.deferred)
         if delivery.event_id is None:
             return refused_failure or (preparation_failures[-1] if preparation_failures else None)
         reply = None if write.handle is None else write.handle.reply
@@ -1388,8 +1383,8 @@ class DeliveryGateway:
                     provisional=row.provisional,
                     failed_deliveries=failed_deliveries,
                 )
-            except _ReplySendBusyError:
-                return _SentNote(row, event_id=None, refused=False, skipped_busy=True)
+            except _ReplySendDeferredError as deferred:
+                return _SentNote(row, event_id=None, refused=False, deferred=deferred.reason)
             except ReplyWriteRefusedError as refused:
                 if refused.transition.outcome is ReplyOutcome.RECOMPUTE:
                     # The reply changed after this note was rendered; render it again.
@@ -1743,21 +1738,21 @@ class DeliveryGateway:
         """Return whether a Stop reaction on this event reaches a running reply or a pending create."""
         return await self.deps.outbox.replies.accepts_stop(event_id, room_id)
 
-    async def settle_reply_debt(self, reply_id: str, *, failed_deliveries: _FailedDeliveries | None = None) -> bool:
+    async def settle_reply_debt(self, reply_id: str) -> bool:
         """Redact what a reply owes removed and deliver its note; return whether both are settled."""
-        return await self._settle_reply_debt(reply_id, failed_deliveries=failed_deliveries) is None
+        return await self._settle_reply_debt(reply_id) is None
 
     async def _settle_reply_debt(
         self,
         reply_id: str,
         *,
-        failed_deliveries: _FailedDeliveries | None,
-    ) -> Literal["busy", "redaction_pending", "owed_write"] | None:
+        failed_deliveries: _FailedDeliveries | None = None,
+    ) -> RecoveryReason | None:
         """Return the reason reply debt remains unsettled, if any.
 
         A span ending the reply and a background settlement, such as the one a row's acknowledgement starts, can
         overlap. One waits for the other, so nothing is redacted twice and neither returns while the other is still
-        delivering what the reply owes. Recovery supplies its set of failed deliveries (even if empty), skips
+        delivering what the reply owes. Recovery supplies its unsent rows (even if empty), skips
         a busy reply, and does not wait out an upload outage.
         """
         lock = self._reply_debt_locks.get(reply_id)
@@ -1778,14 +1773,10 @@ class DeliveryGateway:
                     reply_id,
                     lambda current: rl.redactions_done(current, tuple(done), now_ns=time.time_ns()),
                 )
-            note_failure = (
-                None
-                if reply.owed_write is None
-                else await self._flush_owed_write(reply_id, failed_deliveries=failed_deliveries)
-            )
-            if len(done) != len(reply.redaction_pending):
-                return "redaction_pending"
-            return note_failure
+            note_failure = None
+            if reply.owed_write is not None:
+                note_failure = await self._flush_owed_write(reply_id, failed_deliveries=failed_deliveries)
+            return "redaction_pending" if len(done) != len(reply.redaction_pending) else note_failure
 
     async def _redact_owed(self, room_id: str, event_id: str) -> bool:
         """Redact one event a reply owes removed; a failed attempt stays owed for the next settlement."""
@@ -1808,7 +1799,7 @@ class DeliveryGateway:
         reply_id: str,
         *,
         failed_deliveries: _FailedDeliveries | None,
-    ) -> Literal["busy", "owed_write"] | None:
+    ) -> RecoveryReason | None:
         """Send the owed note; return why it still needs sending, if it does."""
 
         async def compose() -> _NoteRow | None:
@@ -1840,7 +1831,7 @@ class DeliveryGateway:
         current = await self.deps.outbox.replies.load(reply_id)
         if current is None:
             return None
-        failure = "busy" if sent.skipped_busy else "owed_write"
+        failure = sent.deferred or "owed_write"
         if current.owed_write is None:
             # Enqueue clears owed_write before the upload or send. A newly queued note
             # that is still unresolved will not have been counted by this pass's outbox scan.

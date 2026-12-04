@@ -1598,14 +1598,12 @@ class AgentBot:
         self._last_delivery_recovery_busy_prompt_rooms = outcome.busy_attempted_prompt_rooms
         if outcome.recovered:
             self.logger.info("Resent unacknowledged deliveries", deliveries=outcome.recovered)
-        stuck_count = outcome.failed - len(outcome.busy_deliveries) - outcome.busy_reply_debt
-        if stuck_count:
+        stuck = [item for item in outcome.unsent if item.reason != "busy"]
+        if stuck:
             self.logger.warning(
                 "Deliveries still unsent after recovery",
-                deliveries=stuck_count,
-                stuck=[
-                    {key: value for key, value in asdict(item).items() if value is not None} for item in outcome.stuck
-                ],
+                deliveries=len(stuck),
+                stuck=[{key: str(value) for key, value in asdict(item).items() if value is not None} for item in stuck],
             )
         return outcome.complete
 
