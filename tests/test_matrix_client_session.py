@@ -24,6 +24,7 @@ from nio.durable import DurableSyncConfig
 from nio.durable.transport import Transport
 from nio.store.database import DefaultStore, SqliteStore
 from structlog.testing import capture_logs
+from yarl import URL
 
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
@@ -1458,18 +1459,23 @@ async def test_outbox_sidecar_allows_slow_progress_past_request_timeout() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "redirected_method", "streaming"),
+    ("method", "status", "redirected_method", "streaming"),
     [
-        (200, None, False),
-        (301, "GET", False),
-        (302, "GET", False),
-        (303, "GET", False),
-        (307, "POST", False),
-        (308, "POST", False),
-        pytest.param(307, None, True, id="do-not-replay-stream"),
+        ("POST", 200, None, False),
+        ("POST", 301, "GET", False),
+        ("POST", 302, "GET", False),
+        ("POST", 303, "GET", False),
+        ("POST", 307, "POST", False),
+        ("POST", 308, "POST", False),
+        ("PUT", 301, "PUT", False),
+        ("PUT", 302, "PUT", False),
+        ("PUT", 303, None, False),
+        pytest.param("PUT", 302, None, True, id="do-not-replay-put-stream"),
+        pytest.param("POST", 307, None, True, id="do-not-replay-post-stream"),
     ],
 )
 async def test_send_custom_headers_follows_same_origin_redirect(
+    method: str,
     status: int,
     redirected_method: str | None,
     *,
@@ -1500,16 +1506,16 @@ async def test_send_custom_headers_follows_same_origin_redirect(
             if not streaming:
                 headers["CONTENT-LENGTH"] = "4"
             data = chunks() if streaming else "body"
-            async with await client.send("POST", "/login", data=data, headers=headers) as res:
-                assert res.status == (307 if streaming else 200)
-                assert await res.text() == ("" if streaming else "ok")
+            async with await client.send(method, "/login", data=data, headers=headers) as res:
+                assert res.status == (status if redirected_method is None else 200)
+                assert await res.text() == ("" if res.status != 200 else "ok")
         finally:
             await client.close()
 
     assert all(request.headers["X-Custom"] == "fixture" for request, _ in calls)
-    expected = [("POST", "/matrix/login", b"body")]
+    expected = [(method, "/matrix/login", b"body")]
     if redirected_method is not None:
-        expected.append((redirected_method, "/matrix/canonical", b"body" if redirected_method == "POST" else b""))
+        expected.append((redirected_method, "/matrix/canonical", b"body" if redirected_method == method else b""))
     assert [(request.method, request.path, body) for request, body in calls] == expected
     if redirected_method == "GET":
         assert "Content-Length" not in calls[-1][0].headers
@@ -1554,6 +1560,28 @@ async def test_send_custom_headers_stops_at_redirect_boundary(*, loop: bool) -> 
 
     assert visited == ["/start", *(["/next"] * (5 if loop else 1))]
     assert not foreign_requests
+
+
+@pytest.mark.asyncio
+async def test_send_custom_headers_shares_total_timeout_across_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each hop gets only the remaining time; once exhausted, do not send another request."""
+    base_url = "https://matrix.example.org"
+    redirects = [
+        Mock(spec=aiohttp.ClientResponse, status=307, url=URL(base_url + source), headers={"Location": target})
+        for source, target in [("/start", "/next"), ("/next", "/last")]
+    ]
+    request = AsyncMock(side_effect=redirects)
+    client = MindRoomAsyncClient(base_url, "", config=matrix_client_config(http_headers={"X-Custom": "fixture"}))
+    client.client_session = Mock(spec=aiohttp.ClientSession, request=request)
+    clock = Mock(side_effect=[10.0, 10.0, 12.0, 15.0])
+    monkeypatch.setattr(client_session, "monotonic", clock)
+
+    with pytest.raises(TimeoutError, match="total timeout"):
+        await client.send("GET", "/start", timeout=5)
+
+    assert [call.kwargs["timeout"].total for call in request.await_args_list] == [5.0, 3.0]
+    for redirect in redirects:
+        redirect.release.assert_called_once_with()
 
 
 @pytest.mark.asyncio
@@ -1602,7 +1630,7 @@ async def test_send_timeout_zero_session_init_headers_ssl_fence_and_unbounded_co
     unbounded = MindRoomAsyncClient(
         "https://matrix.example.org",
         "@agent:localhost",
-        config=nio.AsyncClientConfig(request_timeout=0),
+        config=nio.AsyncClientConfig(request_timeout=0, custom_headers={"X-Custom": "fixture"}),
     )
     await unbounded.send("GET", "/unbounded", timeout=0)
     assert calls[-1]["ssl"] is True

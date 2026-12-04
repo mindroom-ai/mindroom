@@ -7,6 +7,7 @@ import ssl as ssl_module
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import aiohttp
@@ -41,7 +42,7 @@ _SINGLE_ATTEMPT_TRANSPORT: ContextVar[bool] = ContextVar("matrix_single_attempt_
 
 _SAME_ORIGIN_REDIRECT_LIMIT = 5
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_REDIRECT_TO_GET_STATUSES = frozenset({301, 302, 303})
+_POST_REDIRECT_TO_GET_STATUSES = frozenset({301, 302, 303})
 
 _PERMANENT_MATRIX_STARTUP_ERROR_CODES = frozenset(
     {
@@ -218,7 +219,24 @@ class MindRoomAsyncClient(nio.AsyncClient):
         request_ssl = self.ssl if self.ssl is not None else True
         url: str | URL = self.homeserver + path
         remaining_redirects = _SAME_ORIGIN_REDIRECT_LIMIT
+        method = method.upper()
+        total = request_timeout.total
+        # aiohttp treats a nonpositive or absent total as unbounded.
+        deadline = monotonic() + total if total is not None and total > 0 else None
+        hop_timeout = request_timeout
         while True:
+            if deadline is not None:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    msg = "Matrix request exhausted its total timeout."
+                    raise TimeoutError(msg)
+                hop_timeout = aiohttp.ClientTimeout(
+                    total=remaining,
+                    connect=request_timeout.connect,
+                    sock_connect=request_timeout.sock_connect,
+                    sock_read=request_timeout.sock_read,
+                    ceil_threshold=request_timeout.ceil_threshold,
+                )
             response = await self.client_session.request(
                 method,
                 url,
@@ -226,7 +244,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                 ssl=request_ssl,
                 headers=request_headers,
                 trace_request_ctx=trace_context,
-                timeout=request_timeout,
+                timeout=hop_timeout,
                 allow_redirects=allow_redirects,
             )
             if allow_redirects or not remaining_redirects or response.status not in _REDIRECT_STATUSES:
@@ -234,7 +252,9 @@ class MindRoomAsyncClient(nio.AsyncClient):
             target = _same_origin_redirect(response.url, response.headers.get("Location"))
             if target is None:
                 return response
-            if response.status in _REDIRECT_TO_GET_STATUSES and method.upper() not in {"GET", "HEAD"}:
+            if response.status == 303 and method not in {"GET", "HEAD", "POST"}:
+                return response  # Do not turn a Matrix PUT or DELETE into a GET.
+            if response.status in _POST_REDIRECT_TO_GET_STATUSES and method == "POST":
                 method, data = "GET", None
                 request_headers = {
                     key: value
