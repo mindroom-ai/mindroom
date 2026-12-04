@@ -222,6 +222,8 @@ def leader_loop_hooks(
         compact_context_available=_offers_compact_context(built.spec.leader),
         tool_middleware=built.leader_middleware,
         tool_hook_registry=built.tool_hook_registry,
+        # Hook filters name the configured team, not the channel-specific routing identity.
+        batch_hook_agent_name=built.configured_team_name,
         participation=None,
         job_definitions=None,
         job_notices_for=jobs.name if jobs is not None else None,
@@ -247,6 +249,7 @@ def _loop_hooks(
     steering: bool,
     skill_review_capture: SkillReviewCapture | None,
     tool_hook_registry: HookRegistry | None = None,
+    batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LoopHooks:
@@ -339,7 +342,7 @@ def _loop_hooks(
         ),
         answer_tool_calls=_answer_tool_calls(),
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
-        plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry),
+        plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=batch_hook_agent_name),
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
         tool_middleware=tool_middleware,
         after_tool_batch=(
@@ -358,7 +361,13 @@ def _loop_hooks(
     )
 
 
-def _tool_batch_planner(turn: HookTurn, entity: str, registry: HookRegistry | None) -> PlanToolBatchHook:
+def _tool_batch_planner(
+    turn: HookTurn,
+    entity: str,
+    registry: HookRegistry | None,
+    *,
+    agent_name: str | None,
+) -> PlanToolBatchHook:
     async def plan(state: LoopState, batch: ToolBatch) -> ToolBatch:
         resolved = resolve_tool_batch_hooks(
             turn.config,
@@ -380,7 +389,7 @@ def _tool_batch_planner(turn: HookTurn, entity: str, registry: HookRegistry | No
         )
         kwargs = resolved.turn_hook_context_kwargs(EVENT_TOOL_BEFORE_BATCH)
         kwargs.update(
-            agent_name=resolved.agent_name or entity,
+            agent_name=agent_name or resolved.agent_name or entity,
             requester_id=resolved.requester_id or state.run.user_id,
             session_id=resolved.session_id or state.run.session_id,
         )

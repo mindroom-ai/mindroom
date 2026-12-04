@@ -3668,6 +3668,56 @@ def test_team_run_records_helper_usage_in_its_conversation(team_app_client: Test
     assert owners[0].session_id == session_ids[0]
 
 
+def test_configured_team_batch_hook_can_decline_a_leader_delegation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The configured team name selects the hook without changing the API request's execution identity."""
+    config = Config(
+        agents={"general": AgentConfig(display_name="General", model="member")},
+        models={
+            "default": ModelConfig(provider="ollama", id="leader-model"),
+            "member": ModelConfig(provider="ollama", id="member-model"),
+        },
+        teams={"squad": TeamConfig(display_name="Squad", role="Review work", agents=["general"])},
+    )
+    config.memory.backend = "none"
+    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    observed: list[tuple[str, str]] = []
+    reason = "Answer without delegating."
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("squad",))
+    async def decline_delegation(ctx: ToolBeforeBatchContext) -> None:
+        identity = current_execution_identity()
+        assert identity is not None
+        observed.append((ctx.agent_name, identity.agent_name))
+        [call] = ctx.calls
+        assert call.tool_name == "delegate_task_to_member"
+        call.decline(reason)
+
+    leader = ScriptedModel(
+        [
+            calls(tool_call("delegate_task_to_member", "delegate", member_id="general", task="Review this")),
+            answer("I reviewed it directly."),
+        ],
+    )
+    member = ScriptedModel([answer("Delegation executed.")])
+    install_model_providers(monkeypatch, {"default": leader, "member": member})
+    publish_hook_plugin(config, runtime_paths, "team-batch-policy", [decline_delegation])
+    with _openai_client(config, runtime_paths) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "team/squad", "messages": [{"role": "user", "content": "Review this"}]},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "team/squad"
+    assert observed == [("squad", "team/squad")]
+    assert not member.requests
+    [result] = [message for message in leader.requests[1].messages if message.role == "tool"]
+    assert (result.tool_call_id, result.tool_call_error, result.content) == ("delegate", True, reason)
+
+
 class TestTeamCompletion:
     """Tests for team model support (Phase 3)."""
 
