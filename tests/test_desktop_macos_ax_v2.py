@@ -815,6 +815,7 @@ async def test_escape_stops_native_ax_scroll_between_pages(monkeypatch: pytest.M
     services.attributes["button"].update(role="AXScrollArea")
     services.actions["button"] = UserList(["AXScrollDownByPage"])
     state = backend.get_app_state(APP_ID)
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     with pytest.raises(UserInterruptedError) as exc:
@@ -1512,8 +1513,9 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
     monkeypatch.setattr(macos_input, "type_text_background", type_chunks)
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     expected_outcome = "may be partial" if sent_chunks else "No input for this action was sent"
-    with pytest.raises(AccessibilityError, match=f"blocking sheet.*{expected_outcome}"):
+    with pytest.raises(AccessibilityError, match=f"blocking sheet.*{expected_outcome}") as exc:
         provider.type_text(app_id=APP_ID, state_id=state.state_id, element_index=1, text="first chunk, then second")
+    assert getattr(exc.value, "input_sent", None) is bool(sent_chunks)
     assert services.attributes["button"]["value"] == ("first chunk" if sent_chunks else "draft")
 
 

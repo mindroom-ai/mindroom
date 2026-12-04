@@ -691,15 +691,15 @@ def test_macos_window_capture_binds_process_and_exact_bounds(monkeypatch: pytest
 @pytest.mark.parametrize(
     ("action", "expected"),
     [
-        ("hover", ("move", (100, 649, 0))),
-        ("double_click", ("double_click", (100, 649, "left", 0.1))),
+        ("hover", [("move", (100, 649, 0))]),
+        ("double_click", [("click", (100, 649, "left"))] * 2),
     ],
 )
-def test_extended_pointer_primitives_stay_in_validated_app(action: str, expected: object) -> None:
+def test_extended_pointer_primitives_stay_in_validated_app(action: str, expected: list[object]) -> None:
     """Hover and double click preserve the app-normalized state boundary."""
     provider, pointer, accessibility = _provider()
     getattr(provider, action)(app_id="com.example.Editor", state_id="state-1", x=0, y=1000)
-    assert pointer.calls == [expected]
+    assert pointer.calls == expected
     assert accessibility.calls == [("prepare_fallback", ("com.example.Editor", "state-1"))]
 
 
