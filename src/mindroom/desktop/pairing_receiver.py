@@ -95,12 +95,21 @@ class DesktopPairingReceiver:
     def _current_config(self) -> Config | None:
         return self.config_getter() if self.config_getter is not None else self.config
 
-    def _is_sender_authorized(self, sender_id: str) -> bool:
+    def _is_sender_authorized(self, sender_id: str, *, is_claim: bool = False) -> bool:
         config = self._current_config()
         if config is None:
             return True
+        owners = config.generated_agent_owners(self.agent_name)
+        if is_claim and owners is None:
+            # Shared agents still accept manual claims from a separate bridge account with the pairing code.
+            return True
         if self.agent_name not in config.agents or not is_human_requester_id(sender_id, config, self.runtime_paths):
             return False
+        if owners is not None:
+            return sender_id in owners
+        return self._is_shared_sender_authorized(sender_id, config)
+
+    def _is_shared_sender_authorized(self, sender_id: str, config: Config) -> bool:
         membership_index = self.membership_index if self.membership_index is not None else AgentReplyMembershipIndex()
         if is_sender_allowed_for_responder(
             sender_id,
@@ -212,7 +221,7 @@ class DesktopPairingReceiver:
                 reason="untrusted_device",
             )
             return
-        if event.type != DESKTOP_PAIRING_CLAIM_EVENT_TYPE and not self._is_sender_authorized(event.sender):
+        if not self._is_sender_authorized(event.sender, is_claim=event.type == DESKTOP_PAIRING_CLAIM_EVENT_TYPE):
             logger.warning(
                 "desktop_pairing_event_rejected",
                 agent=self.agent_name,

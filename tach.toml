@@ -3222,6 +3222,7 @@ depends_on = [
     "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.credentials",
+    "mindroom.api.desktop_ownership",
     "mindroom.api.dictation",
     "mindroom.api.egress_broker",
     "mindroom.api.egress_credentials",
@@ -13611,6 +13612,7 @@ depends_on = [
     "mindroom.bounded_bytes",
     "mindroom.constants",
     "mindroom.matrix.server_features",
+    "mindroom.matrix_identifiers",
     "mindroom.origins",
     "mindroom.logging_config",
     "mindroom.requester_identity",
@@ -13649,6 +13651,18 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.workers.runtime",
 ]
+
+[[modules]]
+path = "mindroom.api.desktop_ownership"
+depends_on = [
+    "mindroom.api.config_lifecycle",
+    "mindroom.desktop.configuration",
+    "mindroom.entity_resolution",
+    "mindroom.matrix_identifiers",
+    "mindroom.matrix_openid",
+    "mindroom.requester_identity",
+]
+visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.api.client_sessions"

@@ -21,6 +21,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.commands.desktop_commands import DesktopCommandScope, desktop_room_agent, handle_desktop_command
 from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import Command, CommandType
+from mindroom.config.generated_agents import GeneratedAgentInfo
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import load_desktop_credentials, save_desktop_credentials
@@ -638,6 +639,7 @@ def test_chat_confirmation_saves_only_the_initiating_requester_agent_scope(
 
 
 def test_desktop_command_contains_pairing_database_errors(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A transient SQLite failure becomes a retryable chat response."""
@@ -645,9 +647,10 @@ def test_desktop_command_contains_pairing_database_errors(
         "mindroom.commands.desktop_commands._load_desktop_credentials",
         Mock(side_effect=sqlite3.OperationalError("database is locked")),
     )
-    scope = SimpleNamespace(agent_name="computer")
+    paths = test_runtime_paths(tmp_path)
+    scope = DesktopCommandScope(_desktop_config(paths), paths, "computer", "@alice:example.org", Mock())
 
-    response = handle_desktop_command("status", scope=scope)  # type: ignore[arg-type]
+    response = handle_desktop_command("status", scope=scope)
 
     assert "temporarily unavailable" in response
 
@@ -1225,6 +1228,20 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
     assert "/desktop disconnect dev confirm" in await run_cmd("disconnect dev")
     assert "Desktop disconnected" in await run_cmd("disconnect dev confirm")
 
+    config.record_generated_agents(
+        {"dev": GeneratedAgentInfo(created=True, allowed_tools=("desktop",), owners=("@bob:localhost",))},
+        added_agents_section=False,
+    )
+    for args in (
+        "setup dev",
+        "rotate dev",
+        "status dev",
+        "confirm dev token code",
+        "disconnect dev",
+        "disconnect dev confirm",
+    ):
+        assert "Only this agent's owners" in await run_cmd(args)
+
     # Adding a second human immediately causes /desktop setup dev to be refused.
     members_with_bob = [*members, "@bob:localhost"]
     room_with_bob = nio.MatrixRoom(room_id="!shared:localhost", own_user_id="@mindroom_dev:localhost")
@@ -1542,11 +1559,13 @@ async def test_disconnect_succeeds_under_disabled_desktop_pairing_via_chat_and_o
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.parametrize("generated", [False, True], ids=["static", "owned"])
 async def test_olm_pairing_receiver_rejects_unauthorized_senders_on_all_events(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    generated: bool,
 ) -> None:
-    """Unauthorized senders are dropped silently on setup, claim, confirm, and disconnect without leaking metadata."""
+    """Reject outsiders on every pairing event, even with general agent access for a generated agent."""
     runtime_paths = replace(
         test_runtime_paths(tmp_path),
         process_env={
@@ -1564,12 +1583,17 @@ async def test_olm_pairing_receiver_rejects_unauthorized_senders_on_all_events(
                     "display_name": "Computer",
                     "role": "Operate apps",
                     "tools": ["desktop"],
-                    "access": {"users": ["@alice:example.org"]},
+                    "access": {"users": ["@mallory:example.org" if generated else "@alice:example.org"]},
                 },
             },
         },
         runtime_paths,
     )
+    if generated:
+        config.record_generated_agents(
+            {"computer": GeneratedAgentInfo(created=False, allowed_tools=("desktop",), owners=("@alice:example.org",))},
+            added_agents_section=False,
+        )
     devices = {
         "@alice:example.org": {"CHAT_A": _olm_device("chat-a-key"), "HELP_A": _olm_device("help-a-key")},
         "@mallory:example.org": {"CHAT_M": _olm_device("chat-m-key"), "HELP_M": _olm_device("help-m-key")},
@@ -1695,11 +1719,13 @@ async def test_olm_pairing_receiver_rejects_unauthorized_senders_on_all_events(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("enforce_turn_authorization")
-async def test_legacy_dedicated_bridge_account_claim_accepted_by_receiver(
+@pytest.mark.parametrize("generated", [False, True], ids=["static", "owned"])
+async def test_legacy_dedicated_bridge_account_claim_requires_ownership_only_for_generated_agents(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    generated: bool,
 ) -> None:
-    """Dedicated bridge accounts outside access.users can still claim legacy manual pairings through the receiver."""
+    """A legacy manual code does not allow a non-owner to claim a generated agent."""
     runtime_paths = test_runtime_paths(tmp_path)
     config = validate_config_with_runtime(
         {
@@ -1716,27 +1742,44 @@ async def test_legacy_dedicated_bridge_account_claim_accepted_by_receiver(
         },
         runtime_paths,
     )
+    if generated:
+        config.record_generated_agents(
+            {"computer": GeneratedAgentInfo(created=True, allowed_tools=("desktop",), owners=("@alice:example.org",))},
+            added_agents_section=False,
+        )
+    owner, bridge = "@alice:example.org", "@alice-mac:example.org"
     devices = {
-        "@alice-mac:example.org": {"BRIDGE1": _olm_device("bridge1-key")},
+        owner: {"OWNER": _olm_device("owner-key")},
+        bridge: {"BRIDGE1": _olm_device("bridge1-key")},
     }
     receiver, sent = _olm_receiver(runtime_paths, monkeypatch, devices=devices, agent_name="computer", config=config)
 
     # Legacy manual /desktop setup pairing (no initiator_device_id) owned by @alice:example.org.
-    legacy = create_desktop_pairing(runtime_paths, requester_id="@alice:example.org", agent_name="computer")
-    await receiver.on_event(
-        _olm_event(
-            sender="@alice-mac:example.org",
-            device_id="BRIDGE1",
-            ed25519="bridge1-key",
-            event_type=DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
-            content=DesktopPairingClaim(legacy.token).to_content(),
-        ),
-    )
+    legacy = create_desktop_pairing(runtime_paths, requester_id=owner, agent_name="computer")
+    claim_content = DesktopPairingClaim(legacy.token).to_content()
+
+    async def claim(target: PinnedMatrixDevice) -> None:
+        await receiver.on_event(
+            _olm_event(
+                sender=target.user_id,
+                device_id=target.device_id,
+                ed25519=target.ed25519,
+                event_type=DESKTOP_PAIRING_CLAIM_EVENT_TYPE,
+                content=claim_content,
+            ),
+        )
+
+    expected_target = PinnedMatrixDevice(bridge, "BRIDGE1", "bridge1-key")
+    await claim(expected_target)
+    if generated:
+        assert sent == []
+        expected_target = PinnedMatrixDevice(owner, "OWNER", "owner-key")
+        await claim(expected_target)
     assert len(sent) == 1
     target, event_type, content = sent.pop()
-    assert target == PinnedMatrixDevice("@alice-mac:example.org", "BRIDGE1", "bridge1-key")
+    assert target == expected_target
     assert event_type == DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE
-    expected_ver = desktop_pairing_verification(legacy.token, "bridge1-key")
+    expected_ver = desktop_pairing_verification(legacy.token, target.ed25519)
     assert DesktopPairingAccepted.from_content(content).verification == expected_ver
 
     # The dedicated bridge account is still rejected on requester-only Olm operations.
