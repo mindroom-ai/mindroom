@@ -29,9 +29,9 @@ from mindroom.delegation.workers import (
 )
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.runtime_context import (
-    current_plugins,
     get_detached_requester_context,
     get_tool_runtime_context,
+    live_plugins,
 )
 
 if TYPE_CHECKING:
@@ -186,7 +186,7 @@ async def lookup_follow_up_target(
             previous_child.persona,
             owner.agent_name,
             live_config,
-            current_plugins(live_config, runtime_paths).tools,
+            live_plugins(live_config, runtime_paths).tools,
             delegation_depth=depth,
         ) or validate_sandbox_child(
             previous_child,
@@ -297,7 +297,7 @@ def resolve_fresh_target(
         available_toolkits=lambda: caller_toolkit_names(
             caller_name,
             (live_config := live_delegation_config(config)),
-            current_plugins(live_config, runtime_paths).tools,
+            live_plugins(live_config, runtime_paths).tools,
             delegation_depth=depth + 1,
         ),
         available_skills=lambda: caller_skill_names(

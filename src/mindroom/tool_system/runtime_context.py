@@ -714,7 +714,16 @@ def current_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugin
     """Use the running turn's captured generation for tool factories and hooks when it has one."""
     if (context := get_tool_runtime_context()) is not None:
         return context.plugins
-    if (detached := get_detached_requester_context()) is not None and (plugins := detached.plugins) is not None:
+    return live_plugins(config, runtime_paths)
+
+
+def live_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
+    """Use the published plugins for admission, or the invocation's pinned plugins in a detached turn."""
+    if (
+        get_tool_runtime_context() is None
+        and (detached := get_detached_requester_context()) is not None
+        and (plugins := detached.plugins) is not None
+    ):
         if config is detached.config and runtime_paths == detached.runtime_paths:
             return plugins
         return ConfigPlugins.of(plugins.generation, config, runtime_paths)

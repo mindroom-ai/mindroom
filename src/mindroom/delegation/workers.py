@@ -14,7 +14,7 @@ from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.agent_tools import AgentTools, turn_keeps_room_tools
 from mindroom.tool_system.placement import tool_placement
-from mindroom.tool_system.runtime_context import current_plugins
+from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.worker_routing import subagent_worker_key, worker_log_id
 from mindroom.workers.backend import RetiringWorkerBackend, WorkerBackendError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
@@ -215,7 +215,7 @@ def validate_sandbox_execution(  # noqa: PLR0911
     worker_target = execution.worker_target
     if execution.execution_scope is None or worker_target.worker_key is None:
         return "Cannot delegate: sandboxed subagents require an agent with a worker execution scope."
-    tools = current_plugins(config, runtime_paths).tools
+    tools = live_plugins(config, runtime_paths).tools
     agent_tools = AgentTools(config=config, facts=config.resolve_agent(child_name).tools, tools=tools)
     placement = tool_placement(runtime_paths, tools)
     minimal = agent_mode == "minimal"
