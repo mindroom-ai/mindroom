@@ -93,7 +93,7 @@ Design migrations around that assumption rather than adding machinery to coordin
 
 ### Legacy Compatibility Policy
 
-- All storage migrations run eagerly at startup, not on first use; no manual CLI commands or clicks. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
+- All storage migrations run eagerly at startup, not on first use; no manual CLI commands or clicks. Readers that fill defaults during regular use (such as `exploration`) are not separate storage migrations. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
 - Ship a Convergence Bridge release that eagerly converts the target formats. Once active deployments have booted it, raise the declared upgrade floor to that tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming the bridge, and delete their `legacy_*.py` modules.
 - Isolate historical schemas (migrations, readers, and retired-field diagnostics) in `legacy_<subject>.py` beside their owner. Keep current-format validation, transactions, locking, authorization, and retries in the owner; small defaults can stay in their model.
 - Mark every substantive legacy rule, including small defaults and notes beside their owner, with one nearby comment starting `# LEGACY_COMPAT: <short description>`. Include:

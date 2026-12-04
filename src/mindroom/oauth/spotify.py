@@ -17,7 +17,7 @@ from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
 from mindroom.oauth.credential_store import oauth_credential_transaction
 from mindroom.oauth.legacy_spotify_credentials import LEGACY_SPOTIFY_CREDENTIALS
 from mindroom.oauth.providers import OAuthProvider
-from mindroom.tool_system.worker_routing import resolve_worker_target
+from mindroom.tool_system.worker_routing import build_requester_execution_identity, build_worker_target_from_runtime_env
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -86,7 +86,16 @@ async def migrate_legacy_spotify_credentials(runtime_paths: RuntimePaths, config
     for name in scopes:
         try:
             manager = await run_blocking_until_complete(get_runtime_credentials_manager, runtime_paths)
-            target = None if name is None else resolve_worker_target("shared", name, execution_identity=None)
+            target = (
+                None
+                if name is None
+                else build_worker_target_from_runtime_env(
+                    "shared",
+                    name,
+                    build_requester_execution_identity(agent_name=name, runtime_paths=runtime_paths, requester_id=None),
+                    runtime_paths,
+                )
+            )
             context = resolve_oauth_credential_context(spotify_oauth_provider(), runtime_paths, manager, target)
             if await run_blocking_until_complete(LEGACY_SPOTIFY_CREDENTIALS.read, context) is None:
                 continue

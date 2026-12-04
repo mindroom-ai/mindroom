@@ -28,7 +28,7 @@ from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
-from mindroom.memory import MemoryAutoFlushService, add_agent_memory, auto_flush
+from mindroom.memory import MemoryAutoFlushService, add_agent_memory, auto_flush, legacy_auto_flush
 from mindroom.memory.auto_flush import _MemoryAutoFlushWorker
 from mindroom.memory.functions import append_agent_daily_memory
 from mindroom.prompt_message_tags import render_msg_tag
@@ -1525,7 +1525,7 @@ async def test_startup_migrates_flush_progress_for_all_locatable_agents(tmp_path
         "retry_at": 0,
         "failing_since": 0,
     }
-    assert migrated["agents/general"][session]["seq"] == 1
+    assert migrated["agents/general"][session]["seq"] is None
     assert migrated["agents/general"]["unstarted"] == unstarted
     assert migrated["agents/empty"][session] == {**unstarted, "seq": 7, "updated_at": 0}
     assert migrated["agents/absent"][session]["seq"] is None
@@ -1535,6 +1535,25 @@ async def test_startup_migrates_flush_progress_for_all_locatable_agents(tmp_path
     before = progress.stat().st_mtime_ns
     assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 0
     assert progress.stat().st_mtime_ns == before
+
+
+@pytest.mark.asyncio
+async def test_startup_does_not_open_a_database_for_empty_flush_markers(tmp_path: Path) -> None:
+    """An empty marker stays unstarted and malformed non-list markers are left alone."""
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    progress = tmp_path / "tracking" / "memory_auto_flush.json"
+    progress.parent.mkdir()
+    malformed = {"marker": {"when": 1}}
+    state = {"scopes": {"agents/general": {"unstarted": {"marker": []}, "broken": malformed}}}
+    progress.write_text(json.dumps(state), encoding="utf-8")
+
+    with patch.object(legacy_auto_flush, "open_prepared_conversation_store", side_effect=AssertionError("opened DB")):
+        assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 1
+
+    entries = json.loads(progress.read_bytes())["scopes"]["agents/general"]
+    assert entries["unstarted"] == {"updated_at": 0, "seq": None, "failures": 0, "failing_since": 0, "retry_at": 0}
+    assert entries["broken"] == malformed
 
 
 @pytest.mark.asyncio

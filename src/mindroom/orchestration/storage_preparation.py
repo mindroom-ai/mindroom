@@ -43,6 +43,8 @@ async def prepare_runtime_storage(
     await migrate_subagent_sessions(runtime_paths)
     await migrate_tool_credential_defaults(runtime_paths)
     await migrate_knowledge_index_state(runtime_paths)
+    await run_blocking_until_complete(partial(runtime_paths.storage_root.mkdir, parents=True, exist_ok=True))
+    await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
     if runtime_paths.control_state_root is not None:
         replay = external_trigger_replay_store(runtime_paths.control_state_root)
         try:
@@ -54,8 +56,6 @@ async def prepare_runtime_storage(
     except (OSError, sqlite3.Error) as exc:
         logger.warning("MCP gateway OAuth migration skipped", error_type=type(exc).__name__)
     await run_blocking_until_complete(migrate_legacy_sync_continuity_files, runtime_paths.storage_root)
-    await run_blocking_until_complete(partial(runtime_paths.storage_root.mkdir, parents=True, exist_ok=True))
-    await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
     if before_conversion is not None:
         before_conversion()
     await migrate_conversation_storage(runtime_paths)

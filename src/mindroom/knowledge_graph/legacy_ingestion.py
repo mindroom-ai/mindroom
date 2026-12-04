@@ -150,10 +150,12 @@ def _convert_graph_progress(
                 continue
             try:
                 current = translate_markers(markers, matrix_turns(storage, session_id))
-            except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+            except Exception as exc:
+                # Like the runtime reader, isolate any decode failure to the session whose rows we read.
                 logger.warning(
                     "Knowledge graph migration skipped a session",
                     path=str(path),
+                    session_id=session_id,
                     error_type=type(exc).__name__,
                 )
                 continue

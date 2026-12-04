@@ -20,22 +20,33 @@ from mindroom.delivery_replay import DeliveryReplayStoreError
 from mindroom.event_journal import turn_rows
 from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.external_triggers.store import external_trigger_replay_store
+from mindroom.history.session_runs import matrix_turns
 from mindroom.knowledge_graph.episodes import RUN_DONE
 from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
 from mindroom.knowledge_graph.scope import graph_scope
+from mindroom.llm.messages import Message
+from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.sync_continuity import migrate_legacy_sync_continuity_files
 from mindroom.mcp_gateway.store import GatewayOAuthStore, migrate_existing_gateway_oauth_store
 from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.orchestrator import _MultiAgentOrchestrator, main
-from mindroom.session_storage.agent_storage import agent_session_database_path, create_session_storage
-from mindroom.session_storage.schema import LOG_VERSION, quote_identifier
+from mindroom.session_storage.agent_storage import (
+    agent_session_database_path,
+    create_agent_state_storage,
+    create_session_storage,
+)
+from mindroom.session_storage.schema import LOG_VERSION, layout_version, quote_identifier
+from mindroom.session_storage.types import ConversationSession
+from mindroom.tool_system.worker_routing import agent_state_root_path
+from tests.conftest import seed_session
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from mindroom.constants import RuntimePaths
+    from mindroom.session_storage.store import ConversationStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -120,7 +131,15 @@ async def test_storage_preparation_converges_before_loading_config(tmp_path: Pat
     _write(root / "sync_continuity" / "broken.json", {**previous, "revision": False})
     linked_record = _write(tmp_path / "outside.json", previous)
     removed.with_name("linked.json").symlink_to(linked_record)
-    await prepare_runtime_storage(paths)
+
+    def retire_mounts(_paths: RuntimePaths) -> None:
+        assert shared.is_file()
+        assert json.loads(removed.read_bytes()) == previous
+        with closing(sqlite3.connect(gateway)) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (0,)
+
+    with patch("mindroom.orchestration.storage_preparation.retire_state_root_worker_mounts", side_effect=retire_mounts):
+        await prepare_runtime_storage(paths)
 
     assert not shared.exists()
     assert len(list(replay.root.glob("*.json"))) == 1  # No delivery has touched the store yet.
@@ -303,6 +322,112 @@ async def test_progress_preserves_history_dependent_markers_without_a_prepared_d
     assert "recheck_at" not in graph_entries["current"]
     assert {path: path.read_bytes() for path in db_path.parent.glob("*")} == before
     assert not list(root.rglob("sessions.incompatible-*"))
+
+
+def _seed_turns(storage: ConversationStore, session_id: str, *run_ids: str, matrix: bool = True) -> None:
+    agent = storage.names.storage_name
+    seed_session(
+        storage,
+        ConversationSession(
+            session_id=session_id,
+            kind="agent",
+            owner_id=agent,
+            runs=[
+                RunRecord(
+                    run_id=run_id,
+                    session_id=session_id,
+                    agent_id=agent,
+                    status=RunStatus.completed,
+                    created_at=(index + 1) * 10,
+                    metadata={"room_id": "!room:example.org"} if matrix else {},
+                    messages=[Message(role="user", content="A question")],
+                )
+                for index, run_id in enumerate(run_ids)
+            ],
+        ),
+    )
+
+
+def _legacy_progress_files(paths: RuntimePaths, config: Config, agent: str, **covered_runs: str) -> tuple[Path, Path]:
+    scope = graph_scope(agent, config, paths, None)
+    root = paths.storage_root
+    scope_key = agent_state_root_path(root, agent).relative_to(root).as_posix()
+    flush = _write(
+        root / "tracking" / "memory_auto_flush.json",
+        {"scopes": {scope_key: {session: {"marker": [10, run_id]} for session, run_id in covered_runs.items()}}},
+    )
+    graph = _write(
+        root / "knowledge_graph" / "ingestion" / f"{scope.graph_name}.json",
+        {
+            "sessions": {
+                session: {"markers": {"conversation": [10, run_id, RUN_DONE]}}
+                for session, run_id in covered_runs.items()
+            },
+        },
+    )
+    return flush, graph
+
+
+async def test_progress_conversion_isolates_bad_message_rows_and_converts_empty_sessions(tmp_path: Path) -> None:
+    """An unreadable session keeps its markers while healthy and non-Matrix sessions converge."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"off": AgentConfig(display_name="Off", knowledge_graph=False)})
+    store = create_session_storage("off", config, paths, None)
+    _seed_turns(store, "broken", "broken-run")
+    _seed_turns(store, "healthy", "covered", "later")
+    _seed_turns(store, "empty", "api-run", matrix=False)
+    with store.transaction(write=True) as db:
+        db.execute(
+            f"UPDATE {quote_identifier(store.names.log_messages)} SET data = ? WHERE run_id = ?",  # noqa: S608
+            ('{"content":"missing role"}', "broken-run"),
+        )
+    with pytest.raises(KeyError, match="role"):
+        matrix_turns(store, "broken")
+    assert matrix_turns(store, "empty") == []
+    flush, graph = _legacy_progress_files(paths, config, "off", broken="broken-run", healthy="covered", empty="old")
+
+    with capture_logs() as logs:
+        assert await migrate_legacy_auto_flush_state(paths, config) == 2
+        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 2
+
+    assert [log["session_id"] for log in logs if log.get("error_type") == "KeyError"] == ["broken", "broken"]
+    flush_entries = json.loads(flush.read_bytes())["scopes"]["agents/off"]
+    graph_entries = json.loads(graph.read_bytes())["sessions"]
+    assert flush_entries["broken"] == {"marker": [10, "broken-run"]}
+    assert graph_entries["broken"] == {"markers": {"conversation": [10, "broken-run", RUN_DONE]}}
+    covered_seq = matrix_turns(store, "healthy")[0].seq
+    assert flush_entries["healthy"]["seq"] == covered_seq
+    assert graph_entries["healthy"]["markers"]["conversation"] == [covered_seq, RUN_DONE]
+    assert flush_entries["empty"]["seq"] == 0
+    assert graph_entries["empty"]["markers"]["conversation"] == [0, RUN_DONE]
+
+
+async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_markers(tmp_path: Path) -> None:
+    """The startup sweep recognizes the DB's exact agent name, not just the normalized state directory name."""
+    paths = _paths(tmp_path)
+    config = Config(agents={"off_": AgentConfig(display_name="Off", knowledge_graph=False)})
+    assert not config.memory.auto_flush.enabled
+    store = create_session_storage("off_", config, paths, None)
+    directory = paths.storage_root / "agents" / "off"
+    assert store.path == directory / "sessions" / "off_.db"
+    _seed_turns(store, "healthy", "covered", "later")
+    [covered, _later] = matrix_turns(store, "healthy")
+    unrelated = create_agent_state_storage("other", directory)
+    for database in (store, unrelated):
+        with database.transaction(write=True) as db:
+            db.execute(f"UPDATE {quote_identifier(database.names.log_meta)} SET version = 6")  # noqa: S608
+    flush, graph = _legacy_progress_files(paths, config, "off_", healthy="covered")
+
+    await prepare_runtime_storage(paths)
+
+    with store.transaction(write=False) as db:
+        assert layout_version(db, store.names) == LOG_VERSION
+    with unrelated.transaction(write=False) as db:
+        assert layout_version(db, unrelated.names) == 6
+    assert await migrate_legacy_auto_flush_state(paths, config) == 1
+    assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
+    assert json.loads(flush.read_bytes())["scopes"]["agents/off"]["healthy"]["seq"] == covered.seq
+    assert json.loads(graph.read_bytes())["sessions"]["healthy"]["markers"]["conversation"] == [covered.seq, RUN_DONE]
 
 
 async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_start(tmp_path: Path) -> None:

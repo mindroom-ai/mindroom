@@ -1355,6 +1355,7 @@ depends_on = [
     "mindroom.session_storage.legacy_usage_ledger",
     "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
+    "mindroom.tool_system.worker_routing",
     "mindroom.usage.storage",
     "mindroom.background_tasks",
     "mindroom.logging_config",

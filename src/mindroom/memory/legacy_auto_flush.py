@@ -59,7 +59,8 @@ def migrate_auto_flush_progress(
 
 
 def _needs_session_log(entry: dict[str, Any]) -> bool:
-    return "marker" in entry and entry.get("seq") is None
+    marker = entry.get("marker")
+    return isinstance(marker, list) and bool(marker) and entry.get("seq") is None
 
 
 def _migration_database_path(
@@ -67,10 +68,9 @@ def _migration_database_path(
     scope: _FlushScope | None,
     runtime_paths: RuntimePaths,
     config: Config,
-) -> tuple[str, Path]:
+) -> Path:
     if scope is not None:
-        name = scope.agent_name
-        return name, agent_session_database_path(name, config, runtime_paths, scope.execution_identity)
+        return agent_session_database_path(scope.agent_name, config, runtime_paths, scope.execution_identity)
 
     prefix, _, name = key.partition("/")
     if (
@@ -84,7 +84,7 @@ def _migration_database_path(
         agents = runtime_paths.storage_root / "agents"
         root = agents / name
         if not agents.is_symlink() and not root.is_symlink():
-            return name, root / "sessions" / f"{name}.db"
+            return root / "sessions" / f"{name}.db"
     msg = "Cannot verify the session database location"
     raise ValueError(msg)
 
@@ -94,16 +94,16 @@ def _flush_migration_storage(
     scope: _FlushScope | None,
     runtime_paths: RuntimePaths,
     config: Config,
-) -> tuple[str, ConversationStore | None]:
+) -> ConversationStore | None:
     try:
-        name, path = _migration_database_path(key, scope, runtime_paths, config)
+        path = _migration_database_path(key, scope, runtime_paths, config)
         storage = open_prepared_conversation_store(path)
         if storage is not None:
-            return name, storage
+            return storage
         logger.warning("Memory auto-flush migration could not find the session database", scope=key)
     except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
         logger.warning("Memory auto-flush migration could not read the session database", scope=key, error=str(exc))
-    return "", None
+    return None
 
 
 def _migrate_flush_scopes(
@@ -132,14 +132,12 @@ def _migrate_flush_scopes(
 
     migrated = 0
     for key, entries in legacy.items():
-        name, storage = "", None
-        if any(map(_needs_session_log, entries.values())):
-            name, storage = _flush_migration_storage(key, configured.get(key), runtime_paths, config)
-        agent_starts = state.get("agents")
-        started_at = state.get("started_at", 0)
-        if isinstance(agent_starts, dict):
-            started_at = agent_starts.get(name, started_at)
-        changed = _convert_flush_entries(entries, storage, started_at, new_conversation)
+        storage = (
+            _flush_migration_storage(key, configured.get(key), runtime_paths, config)
+            if any(map(_needs_session_log, entries.values()))
+            else None
+        )
+        changed = _convert_flush_entries(entries, storage, new_conversation)
         state["scopes"][key].update(changed)
         migrated += len(changed)
     return migrated
@@ -148,31 +146,28 @@ def _migrate_flush_scopes(
 def _convert_flush_entries(
     entries: dict[str, dict[str, Any]],
     storage: ConversationStore | None,
-    started_at: int,
     new_conversation: Callable[[], _ConversationState],
 ) -> dict[str, dict[str, Any]]:
     changed = {}
     for session_id, entry in entries.items():
         seq = entry.get("seq")
+        if "marker" in entry and not isinstance(entry["marker"], list):
+            logger.warning("Memory auto-flush migration skipped a malformed marker", session_id=session_id)
+            continue
+        # An empty marker becomes the current unstarted cursor; the worker applies its live start time on first read.
         if _needs_session_log(entry):
-            marker = entry["marker"]
-            if not isinstance(marker, list):
-                logger.warning("Memory auto-flush migration skipped a malformed marker")
-                continue
             if storage is None:
-                # A non-empty marker only makes sense relative to the original session log. An empty marker can
-                # become the current unstarted cursor and still apply its configured start when read later.
-                if marker:
-                    continue
-            else:
-                try:
-                    turns = matrix_turns(storage, session_id)
-                    seq = released_flush_start(entry, turns)
-                    if seq is None:
-                        seq = start_seq(turns, older=lambda run: run.created_at < started_at)
-                except (OSError, ValueError, TypeError, IndexError, RuntimeError, sqlite3.Error) as exc:
-                    logger.warning("Memory auto-flush migration skipped a session", error_type=type(exc).__name__)
-                    continue
+                continue
+            try:
+                seq = released_flush_start(entry, matrix_turns(storage, session_id))
+            except Exception as exc:
+                # Like the runtime reader, isolate any decode failure to the session whose rows we read.
+                logger.warning(
+                    "Memory auto-flush migration skipped a session",
+                    session_id=session_id,
+                    error_type=type(exc).__name__,
+                )
+                continue
         changed[session_id] = {**{k: entry.get(k, v) for k, v in new_conversation().items()}, "seq": seq}
     return changed
 

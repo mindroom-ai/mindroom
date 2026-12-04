@@ -24,7 +24,12 @@ from mindroom.oauth.credential_lifecycle import (
 )
 from mindroom.oauth.registry import _builtin_oauth_providers
 from mindroom.oauth.spotify import SPOTIFY_SCOPES, migrate_legacy_spotify_credentials, spotify_oauth_provider
-from mindroom.tool_system.worker_routing import resolve_worker_target
+from mindroom.tool_system.worker_routing import (
+    build_agent_toolkit_worker_target,
+    build_requester_execution_identity,
+    build_worker_target_from_runtime_env,
+    resolve_worker_target,
+)
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -151,11 +156,16 @@ def test_a_scope_without_legacy_tokens_is_listed_without_creating_a_store(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tenant", [None, "tenant-1"], ids=["standalone", "tenant"])
 async def test_startup_adopts_shared_tokens_and_removes_stale_copies_without_overwriting_new_tokens(
     tmp_path: Path,
+    tenant: str | None,
 ) -> None:
-    """Only the dashboard's scopes with tokens migrate; a current OAuth connection is authoritative."""
-    paths, manager = _runtime(tmp_path)
+    """Startup uses the live binding; only old dashboard scopes migrate, while current tokens stay authoritative."""
+    process = {"SPOTIFY_CLIENT_ID": "spotify-client"}
+    if tenant is not None:
+        process["CUSTOMER_ID"] = tenant
+    paths, manager = _runtime(tmp_path, env=process)
     config = Config(agents={name: AgentConfig(display_name=name) for name in ("settings", "broken", "linked")})
     shared = manager.for_primary_runtime_agent_scope("assistant")
     unverifiable = manager.for_primary_runtime_agent_scope("assistant_")
@@ -179,7 +189,26 @@ async def test_startup_adopts_shared_tokens_and_removes_stale_copies_without_ove
     assert not (tmp_path / "agents").exists()
     assert await migrate_legacy_spotify_credentials(paths, config) == 2
     assert (await load_oauth_credentials_status(primary)).credentials == original.credentials == _ADOPTED
-    assert (await load_oauth_credentials_status(_context(paths, manager, _shared_target()))).credentials == _ADOPTED
+    identity = build_requester_execution_identity(
+        agent_name="assistant",
+        runtime_paths=paths,
+        requester_id="@alice:example.org",
+    )
+    targets = (
+        build_agent_toolkit_worker_target(
+            "shared",
+            "assistant",
+            is_private=False,
+            execution_identity=identity,
+            runtime_paths=paths,
+        ),
+        build_worker_target_from_runtime_env("shared", "assistant", identity, paths),
+    )
+    for target in targets:
+        assert target.worker_key == f"v1:{tenant or 'default'}:shared:assistant"
+        context = _context(paths, manager, target)
+        assert load_oauth_credentials_snapshot_sync(context).credentials == _ADOPTED
+        assert (await load_oauth_credentials_status(context, create_store=False)).credentials == _ADOPTED
     assert manager.load_credentials("spotify") == {"default_market": "US", "_source": "ui"}
     assert shared.load_credentials("spotify") == {"default_market": "GB", "_source": "ui"}
     assert unverifiable.load_credentials("spotify") == broken.load_credentials("spotify") == _LEGACY_DOCUMENT
