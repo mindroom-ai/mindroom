@@ -97,12 +97,14 @@ class _FakeHomeserver:
         _room_id: str,
         content: dict[str, object],
         *,
+        message_type: str,
         operation: str = "send_message",
         transaction_id: str | None = None,
         transient_failure_recoverable: bool = False,
     ) -> MatrixSendOutcome:
         """Accept one send, deduplicating on transaction ID like a homeserver."""
         del operation, transient_failure_recoverable
+        assert message_type == "m.room.message"
         if content.get("body") == "Thinking...":
             self.placeholder_sends.append((transaction_id, content.get(STREAM_STATUS_KEY)))
         if transaction_id is not None and transaction_id in self._event_id_by_transaction:

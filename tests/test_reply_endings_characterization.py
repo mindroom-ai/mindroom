@@ -1163,7 +1163,7 @@ async def test_silent_schedule_audits_exactly_one_terminal_event(
     assert "42" in call["result_preview"]
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown"])
+@pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])
 async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1185,7 +1185,7 @@ async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     )
     request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
     turn.bot._sending_device_id = turn.bot.client.device_id
-    turn.homeserver.audit_failure = failure
+    turn.homeserver.audit_failure = "unavailable" if failure == "replaced-device" else failure
     if failure == "shutdown":
         task = asyncio.create_task(turn.runner.generate_response(request))
         try:
@@ -1204,7 +1204,13 @@ async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     assert not await turn.pending()
     assert (await turn.reply()).event_id is None
     assert len(turn.homeserver.audit_attempts) == 1
+    if failure == "replaced-device":
+        turn.bot._sending_device_id = turn.bot.client.device_id = "REPLACEMENT"
+        turn.bot.client.room_messages.reset_mock()
     assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
+    if failure == "replaced-device":
+        [scan] = turn.bot.client.room_messages.await_args_list
+        assert scan.kwargs["message_filter"] == {"types": [SILENT_SCHEDULE_RUN_EVENT_TYPE, "m.room.encrypted"]}
     assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 0
     first, retry = turn.homeserver.audit_attempts
     assert first == retry

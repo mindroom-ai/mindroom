@@ -930,7 +930,6 @@ class DeliveryGateway:
             event_type=constants.SILENT_SCHEDULE_RUN_EVENT_TYPE,
             completes_turns=False,
             observe_delivered=None,
-            resend_after_reconciliation_miss=False,
         )
 
     async def _delivered_under_a_previous_device(self, claimed: MatrixDelivery) -> str | None:
