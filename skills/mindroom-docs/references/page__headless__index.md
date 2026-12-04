@@ -87,9 +87,9 @@ async def converse(config):
 
 `send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`. A non-`None` option overrides the session default for that send only.
 
-Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes or notes that exceed the channel limit raise `ValueError`. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
+Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 
-Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits; otherwise any committed output and running tool batch settle before the turn ends. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again or closing the session. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
+Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels that send and waits for it to stop before releasing resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
 
 ## Run a Python workflow
 

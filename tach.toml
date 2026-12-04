@@ -936,7 +936,9 @@ depends_on = [
     "mindroom.agent_cli.events",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.minimal_agent",
+    "mindroom.turn_continuation",
     "mindroom.turn_model",
+    "mindroom.usage.storage",
     "mindroom.config.resolution",
     "mindroom.delegation.cost",
     "mindroom.budgets.pricing",
@@ -1080,6 +1082,7 @@ visibility = [
 path = "mindroom.turn_continuation"
 depends_on = []
 visibility = [
+    "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.response_turn",
     "mindroom.delegation.execution",
@@ -15021,6 +15024,7 @@ depends_on = [
 path = "mindroom.usage.storage"
 depends_on = ["mindroom.history.types", "mindroom.llm"]
 visibility = [
+    "mindroom.ai",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.session_storage.legacy_usage_ledger",
     "mindroom.session_storage.legacy_usage_totals",

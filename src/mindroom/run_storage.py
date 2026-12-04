@@ -44,6 +44,8 @@ class RunStorage:
     replays: Callable[[AnyRunRecord], bool] | None = None
     usage_kind: IndependentUsageKind | None = None
     telemetry: TurnTelemetry | None = None
+    # Finalize the record before observing it or taking snapshots of usage and replayable messages.
+    before_persist: Callable[[AnyRunRecord], None] | None = None
 
 
 def scope_run_storage(
@@ -146,6 +148,8 @@ def persist_into[R: AnyRunRecord](
     )
 
     async def persist(record: AnyRunRecord) -> None:
+        if storage is not None and storage.before_persist is not None:
+            storage.before_persist(record)
         if terminal is not None:
             terminal.keep(record)
         if storage is not None and storage.telemetry is not None:

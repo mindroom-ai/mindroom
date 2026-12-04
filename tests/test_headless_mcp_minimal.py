@@ -35,6 +35,7 @@ from mindroom.hooks import hook
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.mcp.errors import MCPConnectionError
 from mindroom.mcp.toolkit import require_mcp_server_manager
+from mindroom.providers import model_http_client
 from mindroom.response_turn import detached_turn_context
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
 from mindroom.tool_system.output_files import current_tool_workdir
@@ -226,6 +227,64 @@ async def test_open_sessions_reuse_mcp_and_hooks_without_leaking_turn_scopes(
     _assert_process_gone(second_pid)
     assert all(not ctx.is_active() for _, ctx, _ in seen)
     assert_unbound()
+
+
+@pytest.mark.asyncio
+async def test_context_exit_cancels_active_send_and_preserves_the_body_error(
+    tmp_path: Path,
+    mcp_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller exception drains in-flight work before the session releases MCP, hooks, and HTTP."""
+    started, stopped = asyncio.Event(), asyncio.Event()
+    seen: list[ToolBeforeCallContext] = []
+
+    @hook("tool:before_call")
+    async def remember(ctx: ToolBeforeCallContext) -> None:
+        seen.append(ctx)
+
+    async def hold() -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    pidfile = tmp_path / "server.pid"
+    config = _config("mcp_echo")
+    config["mcp_servers"] = {"echo": _stdio(mcp_script, pidfile, "session")}
+    model = ScriptedModel([calls(tool_call("echo_echo", "echo", text="hello")), [Await(hold)]])
+    install_model_providers(monkeypatch, {"default": model})
+    session = HeadlessSession(config, agent="coder", storage=tmp_path, hooks=[remember])
+    task: asyncio.Task | None = None
+    client = model_http_client._loop_client()
+    msg = "caller failed"
+
+    async def send_then_fail() -> None:
+        nonlocal task
+        async with session:
+            task = asyncio.create_task(session.send("Call echo"))
+            await started.wait()
+            assert seen[0].is_active()
+            raise RuntimeError(msg)
+
+    try:
+        with pytest.raises(RuntimeError, match=msg):
+            await send_then_fail()
+        assert task is not None
+        assert stopped.is_set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not seen[0].is_active()
+        assert client.is_closed
+        _assert_process_gone(pidfile)
+        with pytest.raises(RuntimeError, match="not open"):
+            await session.send("Too late")
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await session.__aexit__(None, None, None)
 
 
 def test_import_headless_leaves_the_sdk_sse_opener_untouched() -> None:

@@ -62,6 +62,8 @@ if TYPE_CHECKING:
         BeforeRequestHook,
         ContinueAfterTextHook,
         LoopState,
+        ModelCallBudget,
+        TurnLoopControl,
         TurnProgressHook,
     )
     from mindroom.agent_loop.spec import AgentSpec
@@ -116,6 +118,8 @@ class HookTurn:
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
     execution_identity: ToolExecutionIdentity | None = None
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
+    model_call_budget: ModelCallBudget | None = None
+    loop_control: TurnLoopControl | None = None
 
 
 def offered_tool_output_version(spec: AgentSpec) -> int:
@@ -284,6 +288,9 @@ def _loop_hooks(
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
     before_request.extend(before_compaction)
+    control = turn.loop_control
+    if control is not None:
+        before_request.append(control.before_compaction)
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -309,17 +316,19 @@ def _loop_hooks(
         before_request.append(checkpoint.before_request)
     storage = turn.storage
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
+    text_hooks = (*continue_after_text, *turn.continue_after_text)
+    if queued_notices:
+        text_hooks = tuple(
+            ai_runtime.queued_notice_on_text_continuation(hook, notice_text, steering=steering) for hook in text_hooks
+        )
+    if control is not None:
+        text_hooks = (control.continue_after_text, *text_hooks)
     return LoopHooks(
         before_request=tuple(before_request),
         stream_steer=_stream_steer if queued_notices and steering else None,
-        continue_after_text=(
-            tuple(
-                ai_runtime.queued_notice_on_text_continuation(hook, notice_text, steering=steering)
-                for hook in (*continue_after_text, *turn.continue_after_text)
-            )
-            if queued_notices
-            else (*continue_after_text, *turn.continue_after_text)
-        ),
+        continue_after_text=text_hooks,
+        model_call_budget=turn.model_call_budget,
+        turn_control=control,
         after_turn=(
             native_compaction_after_turn_hook(
                 config=turn.config,

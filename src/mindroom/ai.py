@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Literal
@@ -136,14 +136,16 @@ from mindroom.tool_system.runtime_context import (
     get_tool_runtime_context,
     tool_runtime_context,
 )
+from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
+from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState, LoopStopReason, TurnProgressHook
+    from mindroom.agent_loop.model_loop import LoopHooks, LoopState, LoopStopReason, TurnLoopControl, TurnProgressHook
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.approval.resume import ResumeDecisions
     from mindroom.config.main import Config
@@ -365,7 +367,7 @@ class _AgentRunContext:
     # The turn's record, where the run's mid-turn compaction notes the calls a fold summarized.
     turn_recorder: TurnRecorder
     model_call_budget: ModelCallBudget | None = None
-    configure_loop: Callable[[LoopHooks], LoopHooks] | None = None
+    loop_control: TurnLoopControl | None = None
 
     @property
     def agent_name(self) -> str:
@@ -522,6 +524,50 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
     )
 
 
+def _before_persist_attempt(
+    run: TurnRunState,
+    run_context: _AgentRunContext,
+    continuation: TurnContinuationRunState,
+    state: _StreamingAttemptState,
+    record: AnyRunRecord,
+) -> None:
+    """Decide whether this terminal record is a stopped turn before taking its persistence snapshot."""
+    control = run_context.loop_control
+    budget = run.model_call_budget
+    if record.status is not RunStatus.completed or record.parent_run_id is not None:
+        if record.status is RunStatus.error and record.parent_run_id is None and control is not None:
+            control.settle()
+        return
+    if budget is None and control is None:
+        return
+
+    ctx = run_context.turn
+    is_empty = _is_empty_reply(state, record)
+    can_retry = (
+        is_empty and run.can_retry_empty_reply and not (ctx.allow_no_report_response or reply_ended_for_follow_up())
+    )
+    can_continue = False
+    if not is_empty and (budget is None or budget.stop_reason is None):
+        controls = cli_control_calls(record.run_id)
+        if not any(call.tool_name == CONFIG_RELOAD_CALL for call in controls):
+            can_continue = (
+                continuation_decision_from_tools(
+                    (*stopped_calls(record.tools or ()), *controls),
+                    original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
+                    continuation_count=run.continuation_count,
+                ).continuation
+                is not None
+            )
+    will_continue = (can_retry or can_continue) and (budget is None or not budget.stop_if_exhausted())
+    if control is not None and not will_continue:
+        control.settle()
+    if is_empty and budget is not None and budget.stop_reason is not None:
+        # Persist the user prompt without teaching the next request to give an empty assistant answer.
+        blank = [message for message in record.messages if message.role == "assistant"]
+        carry_request_usage(record, blank)
+        record.messages = [message for message in record.messages if message.role != "assistant"]
+
+
 def _begin_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
@@ -539,10 +585,17 @@ def _begin_attempt(
         replays=lambda record: replays_as_turn(
             run_context.turn,
             record,
-            is_empty=_is_empty_reply(stream_state, record),
+            is_empty=_is_empty_reply(stream_state, record)
+            and (run.model_call_budget is None or run.model_call_budget.stop_reason is None),
         ),
         usage_kind=run_context.turn.usage_kind,
     )
+    budget = run.model_call_budget
+    if run_context.loop_control is not None or (budget is not None and budget.limit is not None):
+        storage = replace(
+            storage,
+            before_persist=partial(_before_persist_attempt, run, run_context, continuation, stream_state),
+        )
     metadata = with_prior_usage(run_context.metadata, run.prior_usage)
     if (workflow_run_id := run_context.turn.workflow_run_id) is not None:
         metadata = {**(metadata or {}), "workflow_run_id": workflow_run_id}
@@ -618,6 +671,8 @@ def _agent_loop_hooks(
             on_usage_updated=on_usage_updated,
             execution_identity=ctx.execution_identity,
             continue_after_text=run_context.owner_effects.continue_after_text,
+            model_call_budget=run_context.model_call_budget,
+            loop_control=run_context.loop_control,
         ),
         participation=ctx.participation,
         skill_review_capture=ctx.skill_review_capture,
@@ -661,9 +716,6 @@ async def _start_agent_run(
     )
     spec = prepared.spec
     hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
-    if run_context.configure_loop is not None:
-        hooks = run_context.configure_loop(hooks)
-    hooks = replace(hooks, model_call_budget=run_context.model_call_budget)
     if build.surface.mode == "minimal":
         spec, hooks = await minimal_attempt(
             build,
@@ -771,16 +823,26 @@ def _assert_agent_target(agent_name: str, config: Config) -> None:
 
 
 def _turn_session_id(ctx: ResponseTurnContext) -> str:
-    """Return the turn's session id, which agent response turns always run with, and bind the turn's timing scope.
-
-    The timing scope is one short identifier for correlating AI timing logs; asyncio task contexts isolate it, and
-    the next turn in a reused task overwrites it.
-    """
+    """Return the session id required by an agent response turn."""
     if not ctx.session_id:
         msg = "agent response turns require ResponseTurnContext.session_id"
         raise ValueError(msg)
-    timing_scope.set((ctx.reply_to_event_id or ctx.run_id or ctx.session_id)[:20])
     return ctx.session_id
+
+
+@contextmanager
+def _agent_response_scope(ctx: ResponseTurnContext, config: Config) -> Iterator[None]:
+    """Bind the agent policy and timing scope only during stream pulls and close."""
+    with agent_ai_policy_scope(config, ctx.entity_label):
+        scope = ctx.reply_to_event_id or ctx.run_id or ctx.session_id
+        if scope is None:
+            yield
+            return
+        token = timing_scope.set(scope[:20])
+        try:
+            yield
+        finally:
+            timing_scope.reset(token)
 
 
 def _mark_pipeline_timing(pipeline_timing: DispatchPipelineTiming | None, label: str) -> None:
@@ -1177,7 +1239,7 @@ async def _prepare_agent_run_context(
     turn_recorder: TurnRecorder,
     on_model_resolved: Callable[[str], None] | None = None,
     model_call_budget: ModelCallBudget | None = None,
-    configure_loop: Callable[[LoopHooks], LoopHooks] | None = None,
+    loop_control: TurnLoopControl | None = None,
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
     model_name = continuation.active_model_name or ctx.active_model_name
@@ -1246,7 +1308,7 @@ async def _prepare_agent_run_context(
         runtime_paths=runtime_paths,
         turn_recorder=turn_recorder,
         model_call_budget=model_call_budget,
-        configure_loop=configure_loop,
+        loop_control=loop_control,
     )
 
 
@@ -1607,7 +1669,7 @@ def stream_agent_response(
     first fresh request.
     """
     return context_bound_async_stream(
-        context_factory=lambda: agent_ai_policy_scope(config, ctx.entity_label),
+        context_factory=lambda: _agent_response_scope(ctx, config),
         stream_factory=lambda: _stream_agent_response(ctx, runtime_paths, config, sinks=sinks, resume=resume),
     )
 
@@ -1693,7 +1755,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 turn_recorder=run.record,
                 on_model_resolved=sinks.on_model_resolved,
                 model_call_budget=run.model_call_budget,
-                configure_loop=sinks.configure_loop,
+                loop_control=sinks.loop_control,
             )
         except Exception as e:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="preparation_failed"):
@@ -1798,9 +1860,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             yield TextDelta(state.assistant_text[len(shown) :])
         is_empty = _is_empty_reply(state, record)
         budget = run.model_call_budget
-        explicit_stop = budget is not None and (
-            budget.stop_reason is not None or (is_empty and budget.stop_if_exhausted())
-        )
+        explicit_stop = budget is not None and budget.stop_reason is not None
         completed_without_output = (
             not explicit_stop
             and not reply_ended_for_follow_up()

@@ -366,14 +366,16 @@ async def drive_run[R: AnyRunRecord](
             resumed=resumed,
             nested_host=nested_host,
         )
-        async with closing_async_stream(loop):
-            async for event in loop:
-                if isinstance(event, LoopEnded):
-                    paused = event.paused
-                    if hooks.model_call_budget is not None:
-                        hooks.model_call_budget.stop_reason = event.stop_reason
-                else:
-                    yield event
+        try:
+            async with closing_async_stream(loop):
+                async for event in loop:
+                    if isinstance(event, LoopEnded):
+                        paused = event.paused
+                    else:
+                        yield event
+        finally:
+            if hooks.turn_control is not None:
+                hooks.turn_control.discard_unsent()
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             await persist(record)

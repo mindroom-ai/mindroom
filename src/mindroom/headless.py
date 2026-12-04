@@ -6,7 +6,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from time import monotonic
@@ -32,13 +32,13 @@ from mindroom.agent_loop.model_loop import (
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.ai_run_metadata import ai_run_error_from_metadata
-from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.background_tasks import run_coroutine_until_complete, wait_for_future_until_complete
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
-from mindroom.delegation.steering import SteeringChannel
+from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.hooks import HookBindings, HookRegistryState
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope
@@ -63,7 +63,7 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState, TextContinuation
+    from mindroom.agent_loop.model_loop import LoopState, TextContinuation
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.hooks import HookCallback
@@ -282,30 +282,48 @@ class _OpenSession:
     mcp: MCPServerManager | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _TurnControl:
-    steering: SteeringChannel
-    interrupted: asyncio.Event
+    task: asyncio.Task[Any]
+    steering: SteeringMailbox[str] = field(default_factory=SteeringMailbox)
+    interrupted: asyncio.Event = field(default_factory=asyncio.Event)
+    # A note is visible to compaction before it is acknowledged at request start.
+    staged: tuple[list[Message], Message, int] | None = None
 
-    async def before_request(self, state: LoopState) -> SendRequest:
-        if notes := self.steering.drain():
-            update = "\n\n".join(note.message for note in notes)
-            state.messages.append(Message(role="user", content=f"[Steering update]\n{update}"))
+    async def before_compaction(self, state: LoopState) -> SendRequest:
+        if notes := self.steering.peek():
+            update = "\n\n".join(notes)
+            message = Message(
+                role="user",
+                content=f"[Steering update]\n{update}",
+                meta=MessageMeta(parent_steering=True),
+            )
+            self.staged = state.messages, message, len(notes)
+            state.messages.append(message)
         return SendRequest()
+
+    def request_started(self) -> None:
+        if self.staged is not None:
+            self.steering.drain(self.staged[2])
+            self.staged = None
+
+    def discard_unsent(self) -> None:
+        if self.staged is not None:
+            messages, unsent, _count = self.staged
+            messages[:] = [message for message in messages if message.id != unsent.id]
+            self.staged = None
 
     async def continue_after_text(self, _state: LoopState, _turn: TurnCompleted) -> TextContinuation:
         return ContinueText() if self.steering.has_pending else PassText()
 
-    def hooks(self, hooks: LoopHooks) -> LoopHooks:
-        stream_steer = StreamSteerHook(self.interrupted.wait, self.interrupted.is_set, carry_request_usage)
-        return replace(
-            hooks,
-            # Drain only after the earlier hooks have allowed the request to proceed.
-            before_request=(*hooks.before_request, self.before_request),
-            continue_after_text=(self.continue_after_text, *hooks.continue_after_text),
-            interrupted=self.interrupted.is_set,
-            stream_steer=lambda: stream_steer,
-        )
+    def stream_steer(self) -> StreamSteerHook:
+        return StreamSteerHook(self.interrupted.wait, self.interrupted.is_set, carry_request_usage)
+
+    def is_interrupted(self) -> bool:
+        return self.interrupted.is_set()
+
+    def settle(self) -> None:
+        self.steering.seal()
 
 
 class HeadlessSession:
@@ -346,6 +364,7 @@ class HeadlessSession:
         self._max_model_calls = max_model_calls
         self._loop: asyncio.AbstractEventLoop | None = None
         self._open: _OpenSession | None = None
+        self._closing = False
         self._active: _TurnControl | None = None
 
     @property
@@ -378,12 +397,17 @@ class HeadlessSession:
     ) -> None:
         """Release resources on the entering loop, after any active send has finished."""
         self._check_loop()
-        if self._active is not None:
-            msg = "Cannot close a HeadlessSession with an active send"
-            raise RuntimeError(msg)
+        self._closing = True
         opened, self._open = self._open, None
-        if opened is not None:
-            await opened.stack.aclose()
+        if opened is None:
+            return
+        try:
+            if (active := self._active) is not None and active.task is not asyncio.current_task():
+                active.settle()
+                active.task.cancel()
+                await wait_for_future_until_complete(asyncio.gather(active.task, return_exceptions=True))
+        finally:
+            await run_coroutine_until_complete(opened.stack.aclose())
 
     def _check_loop(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
@@ -391,7 +415,7 @@ class HeadlessSession:
             raise RuntimeError(msg)
 
     def _require_open(self) -> _OpenSession:
-        if self._open is None:
+        if self._closing or self._open is None:
             msg = "HeadlessSession is not open"
             raise RuntimeError(msg)
         self._check_loop()
@@ -413,10 +437,9 @@ class HeadlessSession:
         identity, authority = opened.identity, opened.authority
         agent, config, paths = identity.agent_name, authority.config, authority.runtime_paths
         budget = ModelCallBudget(self._max_model_calls if max_model_calls is None else max_model_calls)
-        control = _TurnControl(
-            SteeringChannel(self.session_id, agent, authority.requester_id, {}, 0, {}),
-            asyncio.Event(),
-        )
+        task = asyncio.current_task()
+        assert task is not None
+        control = _TurnControl(task)
         self._active = control
         try:
             model = resolve_turn_model(config, paths, ModelScope(entity=agent), TurnBudget(None, identity.requester_id))
@@ -440,10 +463,10 @@ class HeadlessSession:
                         replace(turn, show_tool_calls=False, agent_mode="minimal" if self._minimal else "standard"),
                         paths,
                         config,
-                        sinks=TurnSinks(model_call_budget=budget, configure_loop=control.hooks),
+                        sinks=TurnSinks(model_call_budget=budget, loop_control=control),
                     )
         finally:
-            undelivered = tuple(note.message for note in control.steering.close())
+            undelivered = control.steering.close()
             self._active = None
         metadata = result.run_metadata
         error = ai_run_error_from_metadata(metadata) or (
@@ -467,20 +490,24 @@ class HeadlessSession:
         if (control := self._active) is None:
             msg = "HeadlessSession has no active send to steer"
             raise RuntimeError(msg)
-        if not message.strip():
+        if control.steering.closed:
+            msg = "The active send no longer accepts steering"
+            raise RuntimeError(msg)
+        message = message.strip()
+        if not message:
             msg = "A steering message cannot be blank"
             raise ValueError(msg)
-        match control.steering.enqueue(message):
-            case "closed":
-                msg = "The active send no longer accepts steering"
-                raise RuntimeError(msg)
-            case "full" | "limit":
-                msg = "The active send's steering limit was exceeded"
-                raise ValueError(msg)
+        if len(message) > MAX_STEERING_CHARS:
+            msg = f"A steering message cannot exceed {MAX_STEERING_CHARS} characters"
+            raise ValueError(msg)
+        rejected = control.steering.enqueue_note(message, lambda _seq, text: text)
+        if rejected in ("full", "limit"):
+            msg = "The active send's steering limit was exceeded"
+            raise ValueError(msg)
 
     def interrupt(self) -> bool:
         """Signal the active send to stop at a safe boundary; return false when idle or closed."""
-        if (control := self._active) is None:
+        if self._closing or (control := self._active) is None or control.steering.closed:
             return False
         self._check_loop()
         control.interrupted.set()
