@@ -3082,7 +3082,9 @@ class DesktopBridge:
         )
 
     def _blocking_sheet_response(
-        self, command: DesktopCommand, exc: AccessibilityBlockingSheetError
+        self,
+        command: DesktopCommand,
+        exc: AccessibilityBlockingSheetError,
     ) -> DesktopResponse:
         result: dict[str, object] = {"refusal_reason": "blocking_sheet"}
         if not exc.input_sent:
