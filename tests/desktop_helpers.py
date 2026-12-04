@@ -332,8 +332,10 @@ class FakeProvider:
         state_id: str,
         element_index: int,
         action_name: str,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one advertised accessibility action."""
+        del is_interrupted
         self.calls.append(("perform_action", (app_id, state_id, element_index, action_name)))
 
     def select_text(

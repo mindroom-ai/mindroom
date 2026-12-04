@@ -34,7 +34,7 @@ from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_co
 from mindroom.desktop.input import normalize_click_modifiers, normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
 from mindroom.desktop.macos_ax_helpers import read_element_attributes
-from mindroom.desktop.os_safety import UserInterruptedError
+from mindroom.desktop.os_safety import DisplaySleepAssertion, UserInterruptedError
 from mindroom.desktop.protocol import (
     MAX_BATCH_TOTAL_WAIT_MS,
     DesktopProtocolError,
@@ -56,7 +56,7 @@ from tests.test_desktop_accessibility import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 
@@ -813,24 +813,17 @@ def test_escape_around_scroll_to_visible_reports_actual_ax_progress(
     assert exc.value.action_outcome == ("not_sent" if before_scroll else "partial")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["click_element", "scroll_element"])
-async def test_escape_after_scroll_to_visible_reports_partial_without_pointer_target(
+@pytest.fixture
+def ax_receipt_bridge(
     monkeypatch: pytest.MonkeyPatch,
-    action: str,
-) -> None:
-    """A successful viewport scroll is partial on Esc even if the wide row still does not fit."""
-    monkeypatch.setattr(sys, "platform", "linux")  # Keep the real Esc monitor and display guard inactive.
+) -> Iterator[tuple[DesktopBridge, MacAccessibilityBackend, _BatchedMacServices]]:
+    """Run bridge actions against fake AX and inert OS guards."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace(screenshot=Mock()))
     backend, services, _ = _batched_backend()
-    row = services.attributes["button"]
-    row.update(role="AXRow", position=SimpleNamespace(x=100, y=900), size=SimpleNamespace(width=1800, height=30))
-    services.actions["button"] = UserList(["AXScrollToVisible"])
-    state = backend.get_app_state(APP_ID)
-    args = {"direction": "down", "pages": 1} if action == "scroll_element" else {}
-    command = _command(action, parameters={"app": APP_ID, "state_id": state.state_id, "element_index": 1, **args})
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     controller = PinnedMatrixDevice("@controller:example.org", "CTRL", "ed25519key")
+    command = _command()
     policy = DesktopBridgePolicy(
         controller,
         frozenset({command.requester_id}),
@@ -838,24 +831,124 @@ async def test_escape_after_scroll_to_visible_reports_partial_without_pointer_ta
         frozenset({APP_ID}),
         allow_control=True,
     )
-    bridge = DesktopBridge(client=Mock(), provider=provider, policy=policy, clock=lambda: 10.0)
-
-    def scroll_and_interrupt() -> None:
-        row["position"] = SimpleNamespace(x=100, y=500)
-        bridge._user_interrupted_event.set()
-
-    services.action_hooks["button", "AXScrollToVisible"] = scroll_and_interrupt
+    bridge = DesktopBridge(
+        client=Mock(),
+        provider=provider,
+        policy=policy,
+        clock=lambda: 10.0,
+        escape_monitor_factory=Mock(return_value=Mock(start=Mock(return_value=False))),
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _: None),
+    )
     try:
-        key = controller_journal_key(controller)
-        bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
-        receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
-        assert isinstance(receipt, DesktopResponse)
-        assert not receipt.ok
-        assert receipt.result["interrupted_by_user"] is True
-        assert receipt.result["action_outcome"] == "partial"
-        assert services.performed_actions == [("button", "AXScrollToVisible")]
+        yield bridge, backend, services
     finally:
         bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "interrupt_at", "outcome"),
+    [
+        ("click_element", "bounds", "partial"),
+        ("scroll_element", "bounds", "partial"),
+        ("click_element", "activation", "partial"),
+        ("click_element", "move", "unknown"),
+    ],
+)
+async def test_escape_after_scroll_to_visible_reports_receipt(
+    ax_receipt_bridge: tuple[DesktopBridge, MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    interrupt_at: str,
+    outcome: str,
+) -> None:
+    """Report partial delivery after AX scrolling until the first pointer event is actually posted."""
+    bridge, backend, services = ax_receipt_bridge
+    row = services.attributes["button"]
+    width = 1800 if interrupt_at == "bounds" else 200
+    row.update(role="AXRow", position=SimpleNamespace(x=100, y=900), size=SimpleNamespace(width=width, height=30))
+    services.actions["button"] = UserList(["AXScrollToVisible"])
+    state = backend.get_app_state(APP_ID)
+    args = {"direction": "down", "pages": 1} if action == "scroll_element" else {}
+    command = _command(action, parameters={"app": APP_ID, "state_id": state.state_id, "element_index": 1, **args})
+    post = Mock()
+    if interrupt_at != "bounds":
+        monkeypatch.setattr(sys, "platform", "darwin")
+        monkeypatch.setattr(PyAutoGuiDesktopProvider, "_mapped_display", Mock())
+        monkeypatch.setattr("mindroom.desktop.provider._macos_input_target", Mock(return_value=(42, 88, state.window)))
+        monkeypatch.setattr(macos_input, "_quartz", Mock())
+        monkeypatch.setattr(macos_input, "_post_pid_mouse", post)
+        monkeypatch.setattr(macos_input.macos_skylight, "activate_without_raise", Mock())
+
+        def sleep(delay: float) -> None:
+            if delay == (0.05 if interrupt_at == "activation" else 0.015):
+                bridge._user_interrupted_event.set()
+
+        monkeypatch.setattr(macos_input.time, "sleep", sleep)
+
+    def scroll_to_visible() -> None:
+        row["position"] = SimpleNamespace(x=100, y=500)
+        if interrupt_at == "bounds":
+            bridge._user_interrupted_event.set()
+
+    services.action_hooks["button", "AXScrollToVisible"] = scroll_to_visible
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    assert isinstance(receipt, DesktopResponse)
+    assert not receipt.ok
+    assert receipt.result.get("interrupted_by_user") is True, receipt
+    assert receipt.result["action_outcome"] == outcome
+    assert services.performed_actions == [("button", "AXScrollToVisible")]
+    assert post.call_count == (1 if interrupt_at == "move" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "pages_sent"),
+    [("scroll_element", 0), ("scroll_element", 1), ("perform_action", 0)],
+)
+async def test_standalone_ax_dispatch_honors_escape_and_reports_progress(
+    ax_receipt_bridge: tuple[DesktopBridge, MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    pages_sent: int,
+) -> None:
+    """Report standalone native scroll progress, and never dispatch AXPress after Esc during traversal."""
+    bridge, backend, services = ax_receipt_bridge
+    native_page = ("button", "AXScrollDownByPage")
+    if action == "scroll_element":
+        services.actions["button"] = UserList([native_page[1]])
+    state = backend.get_app_state(APP_ID)
+    if pages_sent:
+        services.action_hooks[native_page] = bridge._user_interrupted_event.set
+    else:
+        read = services.AXUIElementCopyMultipleAttributeValues
+
+        def interrupt_during_traversal(
+            ref: object,
+            attrs: list[str],
+            options: int,
+            unused: object,
+        ) -> tuple[int, list[object]]:
+            bridge._user_interrupted_event.set()
+            return read(ref, attrs, options, unused)
+
+        monkeypatch.setattr(services, "AXUIElementCopyMultipleAttributeValues", interrupt_during_traversal)
+
+    args = {"direction": "down", "pages": 2} if action == "scroll_element" else {"action_name": "AXPress"}
+    command = _command(action, parameters={"app": APP_ID, "state_id": state.state_id, "element_index": 1, **args})
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    bridge._observations.mark_delivered(state.state_id, controller_key=key)
+    assert bridge._observations.previous_state(APP_ID, window_id=state.window_id) is not None
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+    assert isinstance(receipt, DesktopResponse)
+    assert not receipt.ok
+    assert receipt.result["interrupted_by_user"] is True
+    assert receipt.result["action_outcome"] == ("partial" if pages_sent else "not_sent")
+    assert services.performed_actions == [native_page] * pages_sent
+    assert (bridge._observations.previous_state(APP_ID, window_id=state.window_id) is None) == bool(pages_sent)
 
 
 @pytest.mark.parametrize("phase", ["traversal_sheet", "traversal_popover", "press_opens_sheet"])
@@ -884,6 +977,21 @@ def test_native_press_checks_current_sheet_before_dispatch(monkeypatch: pytest.M
     else:
         assert backend.click_element(APP_ID, state.state_id, 1) is None
         assert services.performed_actions == [("button", "AXPress")]
+
+
+def test_native_press_allows_main_window_control_after_sheet_dismissal() -> None:
+    """A dismissed sheet does not invalidate semantic actions on the still-pinned main window."""
+    backend, services, _ = _batched_backend()
+    window = services.attributes["window-1"]
+    services.attributes["modal"] = {"role": "AXSheet"}
+    window["children"] = UserList(["button", "modal"])
+    state = backend.get_app_state(APP_ID)
+    assert state.has_attached_sheet
+    button = next(element for element in state.elements if element.name == "Save")
+
+    window["children"] = UserList(["button"])
+    backend.perform_action(APP_ID, state.state_id, button.index, "AXPress")
+    assert services.performed_actions == [("button", "AXPress")]
 
 
 def test_native_scroll_checks_for_a_sheet_between_pages() -> None:

@@ -714,7 +714,15 @@ class AccessibilityBackend(Protocol):
         """Set one accessibility value after verifying it is writable."""
         ...
 
-    def perform_action(self, app_id: str, state_id: str, element_index: int, action: str) -> None:
+    def perform_action(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        action: str,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
         """Invoke one action explicitly advertised by the element."""
         ...
 
@@ -2260,11 +2268,19 @@ class MacAccessibilityBackend:
             raise AccessibilityActionOutcomeUnknownError(msg)
         self._verify_value_update(reference, value)
 
-    def perform_action(self, app_id: str, state_id: str, element_index: int, action: str) -> None:
+    def perform_action(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        action: str,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
         """Perform only an action present in the fresh element's advertised action list without raising."""
         current, current_index = self._current_action_state(app_id, state_id, element_index)
         reference = self._advertised_action_target(current, current_index, action)
-        self._check_ax_dispatch(current)
+        self._check_ax_dispatch(current, is_interrupted=is_interrupted)
         error = self._services.AXUIElementPerformAction(reference, action)
         if error != self._services.kAXErrorSuccess:
             msg = f"macOS accessibility action returned error {error}; the outcome is unknown."
@@ -2333,7 +2349,8 @@ class MacAccessibilityBackend:
         except AccessibilityError:
             self._states.pop(state_id, None)
             raise
-        self._require_same_attached_sheets(observed, current.attached_sheets)
+        if current.attached_sheets:
+            self._require_same_attached_sheets(observed, current.attached_sheets)
         reference = self._validate_element_index(observed, element_index)
         matching_indexes = [index for index, candidate in enumerate(current.references) if candidate == reference]
         if len(matching_indexes) == 1:
@@ -3572,9 +3589,17 @@ class ScreenshotOnlyAccessibilityBackend:
         del value, allow_value_change
         self.element_for_action(app_id, state_id, element_index)
 
-    def perform_action(self, app_id: str, state_id: str, element_index: int, action: str) -> None:
+    def perform_action(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        action: str,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
         """Reject semantic actions on a screenshot-only backend."""
-        del action
+        del action, is_interrupted
         self.element_for_action(app_id, state_id, element_index)
 
     def _require_primary(self, app_id: str) -> None:

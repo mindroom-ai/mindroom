@@ -372,6 +372,7 @@ def click_background(
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
+    on_post: Callable[[], None] | None = None,
     modifiers: Sequence[str] = (),
 ) -> None:
     """Deliver background click events with optional count/modifiers without raising the app or moving the cursor."""
@@ -383,6 +384,8 @@ def click_background(
     _activate_window(pid, window_id)
     check((x, y))
     _post_pid_move(target, (x, y))
+    if on_post is not None:
+        on_post()
     time.sleep(0.015)
     if button == "left":
         check((x, y))
@@ -426,6 +429,7 @@ def drag_background(
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
+    on_post: Callable[[], None] | None = None,
     before_press: Callable[[], object] | None = None,
 ) -> None:
     """Deliver a background left-button drag directly to one app and always release on failure."""
@@ -435,6 +439,8 @@ def drag_background(
     _activate_window(pid, window_id)
     check(start)
     _post_pid_move(target, start)
+    if on_post is not None:
+        on_post()
     time.sleep(0.015)
     if before_press is not None:
         before_press()
@@ -470,11 +476,14 @@ def scroll_background(
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
+    on_post: Callable[[], None] | None = None,
 ) -> None:
     """Deliver a line-based wheel event directly to one app without moving the physical cursor."""
     api = _quartz()
     check((x, y))
     _post_pid_move(_PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS)), (x, y))
+    if on_post is not None:
+        on_post()
     time.sleep(0.015)
     check((x, y))
     event = api.CGEventCreateScrollWheelEvent(

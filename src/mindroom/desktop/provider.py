@@ -103,6 +103,7 @@ class _BackgroundPointerTarget:
     window_id: int
     window_rect: DesktopRect
     check: Callable[[tuple[int, int]], None]
+    mark_posted: Callable[[], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +209,7 @@ class DesktopProvider(Protocol):
         state_id: str,
         element_index: int,
         action_name: str,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Perform one action advertised by a state-scoped element."""
         ...
@@ -716,9 +718,10 @@ class PyAutoGuiDesktopProvider:
         state_id: str,
         element_index: int,
         action_name: str,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Invoke one action explicitly advertised in the current state."""
-        self._accessibility.perform_action(app_id, state_id, element_index, action_name)
+        self._accessibility.perform_action(app_id, state_id, element_index, action_name, is_interrupted=is_interrupted)
 
     def click(
         self,
@@ -776,7 +779,7 @@ class PyAutoGuiDesktopProvider:
         target = target.for_recipient(target_pid)
         chunk_guard: Callable[[], None] = target
         if target_pid != process_id:
-            verify = self._pinned_input_target_guard(
+            verify, _ = self._pinned_input_target_guard(
                 process_id,
                 window,
                 window_id=target.window_id,
@@ -1247,6 +1250,7 @@ class PyAutoGuiDesktopProvider:
                     window_id=bg.window_id,
                     window_rect=bg.window_rect,
                     check=bg.check,
+                    on_post=bg.mark_posted,
                     before_press=before_press,
                 )
             else:
@@ -1307,12 +1311,11 @@ class PyAutoGuiDesktopProvider:
         is_interrupted: Callable[[], bool] | None = None,
         keyboard_target: KeyboardTarget | None = None,
         ax_scroll_sent: bool = False,
-    ) -> Callable[[], None]:
+    ) -> tuple[Callable[[], None], Callable[[], None]]:
         """Verify the background target window still exists with the same PID/window_id/bounds, ignoring occlusion."""
         pointer_posted = False
 
         def verify() -> None:
-            nonlocal pointer_posted
             posted = keyboard_target.input_started if keyboard_target is not None else pointer_posted
             if is_interrupted is not None and is_interrupted():
                 raise UserInterruptedError(input_sent=posted, partial=ax_scroll_sent and not posted)
@@ -1334,10 +1337,12 @@ class PyAutoGuiDesktopProvider:
                 raise AccessibilityActionOutcomeUnknownError(msg) from cause
             if is_interrupted is not None and is_interrupted():
                 raise UserInterruptedError(input_sent=posted, partial=ax_scroll_sent and not posted)
-            if keyboard_target is None:
-                pointer_posted = True
 
-        return verify
+        def mark_posted() -> None:
+            nonlocal pointer_posted
+            pointer_posted = True
+
+        return verify, mark_posted
 
     def _background_pointer_target(
         self,
@@ -1358,7 +1363,7 @@ class PyAutoGuiDesktopProvider:
             input_window_id=input_window_id,
             allow_xpc_panel=allow_xpc_panel,
         )
-        verify = self._pinned_input_target_guard(
+        verify, mark_posted = self._pinned_input_target_guard(
             process_id,
             window_rect,
             window_id=window_id,
@@ -1374,6 +1379,7 @@ class PyAutoGuiDesktopProvider:
             window_id=resolved_target[1],
             window_rect=resolved_target[2],
             check=lambda _point: verify(),
+            mark_posted=mark_posted,
         )
 
     def _click_input(
@@ -1439,6 +1445,7 @@ class PyAutoGuiDesktopProvider:
                     window_id=bg.window_id,
                     window_rect=bg.window_rect,
                     check=bg.check,
+                    on_post=bg.mark_posted,
                     **modifier_kwargs,  # ty: ignore[invalid-argument-type]
                 )
             else:
@@ -1498,6 +1505,7 @@ class PyAutoGuiDesktopProvider:
                     window_id=bg.window_id,
                     window_rect=bg.window_rect,
                     check=bg.check,
+                    on_post=bg.mark_posted,
                 )
             else:
                 macos_input.scroll(

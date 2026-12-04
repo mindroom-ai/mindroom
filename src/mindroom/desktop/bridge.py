@@ -2329,12 +2329,11 @@ class DesktopBridge:
         *,
         app_id: str | None = None,
     ) -> DesktopResponse:
-        if not exc.input_sent:
-            return self._user_interrupted_response(command)
-        if app_id is not None:
-            self._observations.invalidate_diff_bases(app_id)
-        else:
-            self._invalidate_app_diff_bases_for_command(command)
+        if exc.input_sent:
+            if app_id is not None:
+                self._observations.invalidate_diff_bases(app_id)
+            else:
+                self._invalidate_app_diff_bases_for_command(command)
         return self._user_interrupted_response(
             command,
             extra={"action": command.action, "action_outcome": exc.action_outcome},

@@ -116,12 +116,6 @@ class FakePyAutoGui:
         """Record the corresponding external pointer operation."""
         self.calls.append(("up", button))
 
-    def doubleClick(self, *, x: int, y: int, button: str, interval: float) -> None:  # noqa: N802
-        """Simulate both pairs when click delivery is delegated as a single operation."""
-        del interval
-        self.click(x=x, y=y, button=button)
-        self.click(x=x, y=y, button=button)
-
     def hscroll(self, clicks: int, *, x: int, y: int) -> None:
         """Record the corresponding external pointer operation."""
         self.calls.append(("hscroll", (clicks, x, y)))
@@ -1311,8 +1305,9 @@ def test_macos_drag_does_not_call_duplicate_prepare_fallback(monkeypatch: pytest
         window_rect: DesktopRect | None,
         check: object,
         before_press: object,
+        on_post: object,
     ) -> None:
-        del duration, window_rect, check
+        del duration, window_rect, check, on_post
         assert callable(before_press)
         before_press()
         drag_calls.append((pid, window_id, start, end))
@@ -1794,6 +1789,9 @@ def _install_recording_macos_background_inputs(
             check = kwargs.get("check")
             assert callable(check)
             check((0, 0))
+            on_post = kwargs.get("on_post")
+            if callable(on_post):
+                on_post()
             checks.append(check)
 
         return _handler
