@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -22,10 +22,11 @@ from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import start_auto_approve
 from mindroom.config.agent import AgentConfig
-from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.event_journal import (
     JOB_ENDED_REASON,
     REPLY_STOPPED_REASON,
@@ -67,7 +68,7 @@ from mindroom.tool_system.tool_function import (
     ToolFunction,
     ToolGate,
 )
-from tests.conftest import FakeApprovalTransport
+from tests.conftest import FakeApprovalTransport, delivered_matrix_side_effect
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
@@ -383,6 +384,46 @@ async def test_gated_call_waits_for_its_approval_then_runs_once(
             assert "No." in _tool_result(response)
             assert run.effects == []
     assert transitions == [("running", None), ("awaiting_approval", True), ("running", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("human_approval", [True, False], ids=["human-grant", "policy-only"])
+async def test_same_conversation_matrix_send_as_a_job_requires_human_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    human_approval: bool,
+) -> None:
+    """A job skips the guard only when a human authorized its call, never just because policy allowed it."""
+    async with _GatedRun(tmp_path, monkeypatch, approval_wait_timeout=None) as run:
+        if not human_approval:
+            run.config.tool_approval.rules = [
+                ApprovalRuleConfig(match="matrix_message", arguments={"action": "send"}, action="auto_approve"),
+            ]
+        toolkit = MatrixMessageTools()
+        [tool] = toolkit_job_tools(toolkit, authored_name="matrix_message").values()
+        [function] = gated_functions(toolkit, run.config, authored_as="matrix_message", approvals_as_jobs=True).values()
+        assert function.gate is ToolGate.JOB
+        actor = job_actor(replace(tool, function=function))
+        model = ScriptedModel(
+            [calls(tool_call("matrix_message", "send", action="send", message="Reminder")), answer("Done")],
+        )
+        send = AsyncMock(side_effect=delivered_matrix_side_effect("$sent"))
+        monkeypatch.setattr("mindroom.custom_tools.matrix_conversation_operations.send_message_result", send)
+        async with execution_resources():
+            with tool_runtime_context(replace(run.context, _matrix_reply_available=True)):
+                reply = asyncio.create_task(run_job_turn(actor, model))
+                if human_approval:
+                    await asyncio.wait_for(run.cards.posted.wait(), JOB_TEST_TIMEOUT)
+                    send.assert_not_awaited()
+                    run.decide("approved")
+                result = _tool_result(await asyncio.wait_for(reply, JOB_TEST_TIMEOUT))
+        if human_approval:
+            assert json.loads(result).get("event_id") == "$sent", result
+            send.assert_awaited_once()
+        else:
+            assert "normal response" in result
+            assert not run.cards.requested
+            send.assert_not_awaited()
 
 
 @pytest.mark.asyncio

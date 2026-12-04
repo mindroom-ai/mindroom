@@ -4479,6 +4479,7 @@ depends_on = [
     "mindroom.custom_tools.tool_payloads",
     "mindroom.thread_summary.notices",
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.invocation",
     "mindroom.requester_identity",
 ]
 

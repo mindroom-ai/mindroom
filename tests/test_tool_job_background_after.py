@@ -26,6 +26,7 @@ from mindroom.llm.provider import ToolSpec
 from mindroom.llm.runs import RunStatus
 from mindroom.participation import ParticipationGate
 from mindroom.shell import policy as shell_policy
+from mindroom.tool_jobs.approvals import ToolJobApproval
 from mindroom.tool_jobs.background_after import background_after_schema
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution import approval_can_run_as_job, offered_definitions, project_definitions, wait_mode
@@ -715,9 +716,9 @@ async def test_offer_background_after_false_hides_schema_while_keeping_job_gate_
 
         approved_calls: list[str] = []
 
-        async def approve(*_args: object, **_kwargs: object) -> tuple[bool, str | None]:
+        async def approve(*_args: object, **_kwargs: object) -> ToolJobApproval:
             approved_calls.append("approved")
-            return True, None
+            return ToolJobApproval(True, None, human_approved=True)
 
         monkeypatch.setattr("mindroom.tool_jobs.execution.ask_tool_call_approval", approve)
         model = ScriptedModel([calls(tool_call("calculate", "gated-add", action="add", a=2, b=3)), answer("done")])

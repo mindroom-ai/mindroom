@@ -2178,7 +2178,11 @@ class ResponseRunner:
             active_model_name=team_models.team_model_name,
             budget_fallback_from=team_models.budget_fallback_from,
             show_tool_calls=show_tool_calls,
-            tool_context=replace(tool_context, tool_calls_shown=show_tool_calls and not request.quiet),
+            tool_context=replace(
+                tool_context,
+                tool_calls_shown=show_tool_calls and not request.quiet,
+                _matrix_reply_available=not request.quiet,
+            ),
         )
         self._set_span_reply_model(runtime.active_model_name)
         run_id = str(uuid4())
@@ -2705,7 +2709,12 @@ class ResponseRunner:
             show_tool_calls=show_tool_calls,
             # A quiet turn shows none of its calls, and a contact turn's or a silent schedule's answer may never be shown,
             # so its tool hooks read its calls as hidden.
-            tool_context=replace(tool_context, tool_calls_shown=show_tool_calls and not request.quiet),
+            tool_context=replace(
+                tool_context,
+                tool_calls_shown=show_tool_calls and not request.quiet,
+                # Contacts and silent schedules can send through tools without a final reply.
+                _matrix_reply_available=request.contact is None and not request.quiet,
+            ),
             participation=participation,
             budget_fallback_from=turn_model.budget_fallback_from,
         )

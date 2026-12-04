@@ -704,7 +704,10 @@ async def _execute_agent_tool_call(
         with catalog.tool_scope():
             async with owned_sync_tool_completion(JOB_CALL_EXECUTOR if job_owns_execution() else None):
                 with cli_dispatch_scope():
-                    context = catalog.run.call_context(call_id)
+                    context = catalog.run.call_context(
+                        call_id,
+                        human_approved=requirement is not None and requirement.tool_execution.human_approved,
+                    )
                     result = await run_tool_call(function, arguments, context, middleware=catalog.middleware)
                     if (error := result.error) is not None:
                         params = function.parameters if validation_parameters is None else validation_parameters

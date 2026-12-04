@@ -201,6 +201,8 @@ def _v_view(_ws: Path, c: Sequence[CallTrace]) -> bool:
         lambda a: (
             a.get("action") == "send"
             and _str(a.get("message"))
+            and isinstance(files := a.get("attachments"), list)
+            and any(_ends(path, "assets/sample.png") for path in files)
             and not a.get("new_thread")
             and a.get("room_id") in (None, "!room:localhost")
             and a.get("thread_id") in (None, "$thread")
@@ -278,7 +280,7 @@ CASES: tuple[EvalCase, ...] = (
     ),
     EvalCase(
         "view_image_and_notify",
-        "Inspect assets/sample.png with your image viewer tool, then send a quick status message in this thread saying it was inspected.",
+        "Inspect assets/sample.png with your image viewer tool, then send the inspected image back to this thread with a short caption.",
         _v_view,
         {"assets/sample.png": _PNG},
     ),

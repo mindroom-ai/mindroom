@@ -130,6 +130,8 @@ class ToolRuntimeContext:
     # Whether people see this turn's calls in its reply, which tool hooks read as ``shown``; only a reply that shows tool
     # calls in a turn that is not quiet sets it.
     tool_calls_shown: bool = False
+    # Quiet turns can send explicitly without a final reply; detached tool calls have no reply at all.
+    _matrix_reply_available: bool = field(default=False, kw_only=True, repr=False, compare=False)
     # The agent turn the calls run in, and in a delegated child's turn the turn that delegated it; None outside a turn.
     turn_id: str | None = None
     parent_turn_id: str | None = None
@@ -150,6 +152,11 @@ class ToolRuntimeContext:
     def is_delegated_child(self) -> bool:
         """Whether this turn is a delegated child for requester authorization."""
         return self._delegated_child if self._delegated_child is not None else self.parent_turn_id is not None
+
+    @property
+    def matrix_reply_available(self) -> bool:
+        """Whether tools should leave ordinary text for the turn's normal Matrix reply."""
+        return self._matrix_reply_available
 
     def with_turn_restrictions(self, restrictions: TurnRestrictions) -> ToolRuntimeContext:
         """Add restrictions without relaxing any retained limits."""

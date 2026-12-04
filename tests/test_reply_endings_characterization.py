@@ -1187,6 +1187,57 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
 
 
 @pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("path", ["agent", "team", "resumed"])
+async def test_a_silent_schedule_sends_an_alert_without_a_normal_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """An unaddressed tool alert reaches the current thread even though the turn ends with NO_REPLY."""
+    alert = "Disk usage crossed 90%."
+    check = [calls(tool_call("matrix_message", "alert", action="send", message=alert)), answer("NO_REPLY")]
+    scripts = {"default": check}
+    if path == "team":
+        scripts = _team_scripts(consensus=answer("NO_REPLY"))
+        scripts["writer-model"] = check
+        scripts["checker-model"] = [answer("NO_REPLY")]
+    elif path == "resumed":
+        scripts["default"] = [calls(tool_call("echo", "pause", text="check disk")), *check]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=False,
+        scripts=scripts,
+        tools=["matrix_message", _ECHO_TOOL] if path == "resumed" else ["matrix_message"],
+    )
+    request = _silent_schedule(_plain_request(_target(thread_id="$thread")))
+    if path == "team":
+        turn.bot.config.agents["writer"].tools = ["matrix_message"]
+        assert await _team_reply(turn, request) == Owned()
+    elif path == "resumed":
+        await _respond_auto_approved(turn, request)
+    else:
+        assert await turn.runner.generate_response(request) == Owned()
+
+    reply = await turn.reply()
+    if path == "resumed":
+        # The approval's waiting message is edited to Done; the tool alert is the only new message after the wait.
+        assert turn.homeserver.statuses == ["pending", None, "completed"]
+        _, sent, ending = turn.homeserver.writes
+        assert ending["m.relates_to"]["event_id"] == reply.event_id
+        assert turn.homeserver.bodies[-1] == "Done."
+    else:
+        [sent] = turn.homeserver.writes
+        assert reply.state is rl.ReplyState.GONE
+        assert await turn.final() is None
+    assert sent["body"] == alert
+    assert sent["m.relates_to"]["rel_type"] == "m.thread"
+    assert sent["m.relates_to"]["event_id"] == "$thread"
+    assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
 @pytest.mark.parametrize(
     ("resumed", "shown_calls"),

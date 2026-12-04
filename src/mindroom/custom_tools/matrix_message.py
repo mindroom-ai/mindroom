@@ -30,6 +30,7 @@ from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, validate_thread_summary_text
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.invocation import current_tool_call
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
@@ -43,6 +44,17 @@ _CONTACT_TURN_ERROR = (
     "Error: in a contact conversation you can only write to this room, or send a message without recipient or "
     "idempotency_key to your owner's personal room, in its timeline or a new thread"
 )
+
+
+def _human_approved_send() -> bool:
+    """The reply can report this exact approved action, but cannot substitute for it."""
+    call = current_tool_call()
+    return (
+        call is not None
+        and call.context.human_approved
+        and call.arguments.get("action") == "send"
+        and (call.function.registered_toolkit, call.function.name) == ("matrix_message", "matrix_message")
+    )
 
 
 def _contact_target_error(
@@ -255,7 +267,7 @@ class MatrixMessageTools(Toolkit):
     ) -> str:
         """Send, read, edit, or react to Matrix messages.
 
-        `send` and `read` use the current conversation. Set new_thread=True to start a separate thread, thread_id to continue another thread, or thread_id="room" for the room timeline. Another room never inherits the current thread.
+        `send` and `read` default to this conversation; another room never inherits its thread. When a normal Matrix reply is available, use it for text here without a recipient or attachments.
 
         Set recipient to an agent/team name from matrix_room(action="agents") to request a response, including from yourself for a human requester. Only that recipient is dispatched; without recipient, names in the body do not start agents. Room-mode recipients use the room timeline and cannot accept new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.
 
@@ -400,6 +412,24 @@ class MatrixMessageTools(Toolkit):
             is not None
         ):
             return self._payload("error", room_id=room_id, message=error)
+        # Opening a claim hasn't prepared a send yet. Honor already prepared sends, including pending retries.
+        if (
+            action == "send"
+            and context.matrix_reply_available
+            and room_id == context.room_id
+            and not target.starts_thread
+            and target.thread_id == context.resolved_thread_id
+            and target.recipient_user_id is None
+            and not attachments
+            and (send_claim is None or send_claim.intent is None)
+            and not _human_approved_send()
+        ):
+            return self._payload(
+                "error",
+                action=action,
+                room_id=room_id,
+                message='Write the message directly in your normal response instead of calling matrix_message(action="send").',
+            )
         result = await self._operations.dispatch_action(
             context,
             action=action,
