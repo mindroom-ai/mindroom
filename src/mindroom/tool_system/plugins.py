@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.plugin_lifecycle import PluginLifespan
     from mindroom.tool_system.declarations import ToolMetadata
+    from mindroom.tool_system.registry import ToolkitGrants
 
 logger = get_logger(__name__)
 
@@ -62,6 +63,9 @@ _CONFIGURED_PLUGIN_ROOT_CACHE_MAX_SIZE = 128
 # Guards the canonical plugin modules in sys.modules, the module cache, the root packages, and the published generation.
 _PLUGIN_LOCK = threading.RLock()
 _CANDIDATE_NAMESPACES = itertools.count()
+_EMPTY_HOOKS = HookRegistry.empty()
+
+type _HookKey = tuple[tuple[Path, int, str], ...]
 
 
 class _ConfiguredPluginRootCacheKey(NamedTuple):
@@ -121,19 +125,33 @@ class PluginGeneration:
     modules: Mapping[str, ModuleType] = field(default_factory=lambda: MappingProxyType({}))
     module_cache: Mapping[str, plugin_imports._ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
     primary_owned: bool = False
-    _hooks: dict[tuple[str, str], HookRegistry] = field(default_factory=dict, repr=False)
+    _hooks: weakref.WeakValueDictionary[_HookKey, HookRegistry] = field(
+        default_factory=weakref.WeakValueDictionary,
+        repr=False,
+    )
     _hooks_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def hooks(self, configured: Sequence[_ConfiguredPlugin], key: tuple[str, str]) -> HookRegistry:
-        """Return the hooks of the configured plugins this generation loaded, one registry per equal plugin entries.
+    def hooks(self, configured: Sequence[_ConfiguredPlugin]) -> HookRegistry:
+        """Share hook snapshots while live views hold them, by resolved roots and compilation inputs.
 
-        Hook contexts tell whether their registry is still live by identity, so configs whose plugin entries are equal
-        share one registry.
+        Hook contexts tell whether their registry is still live by identity.
         """
+        loaded = [plugin for plugin in configured if plugin.loaded is not None]
+        if not loaded:
+            return _EMPTY_HOOKS
+        key = tuple(
+            (
+                plugin.loaded.root,
+                plugin.plugin_order,
+                json.dumps(plugin.entry_config.model_dump(mode="json", include={"settings", "hooks"}), sort_keys=True),
+            )
+            for plugin in loaded
+            if plugin.loaded is not None
+        )
         with self._hooks_lock:
             registry = self._hooks.get(key)
             if registry is None:
-                registry = HookRegistry.from_plugins(plugin for plugin in configured if plugin.loaded is not None)
+                registry = HookRegistry.from_plugins(loaded)
                 self._hooks[key] = registry
             return registry
 
@@ -206,11 +224,22 @@ class ConfigPlugins:
     runtime_paths: RuntimePaths
     plugin_entries: tuple[PluginEntryConfig, ...]
     mcp_servers: Mapping[str, MCPServerConfig]
+    local_toolkits: ToolkitGrants = field(default_factory=lambda: MappingProxyType({}), repr=False)
+    local_hooks: tuple[HookCallback, ...] = field(default=(), repr=False)
 
     @classmethod
     def of(cls, generation: PluginGeneration, config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
         """Return ``config``'s view of ``generation``."""
         return cls(generation, runtime_paths, tuple(config.plugins), MappingProxyType(dict(config.mcp_servers)))
+
+    def for_config(self, config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
+        """Apply another config within the same invocation, retaining its in-process grants and callbacks."""
+        return replace(
+            self,
+            runtime_paths=runtime_paths,
+            plugin_entries=tuple(config.plugins),
+            mcp_servers=MappingProxyType(dict(config.mcp_servers)),
+        )
 
     @cached_property
     def _configured(self) -> tuple[_ConfiguredPlugin, ...]:
@@ -250,16 +279,12 @@ class ConfigPlugins:
             unavailable=unavailable,
             unresolved_plugin_sources=frozenset(unresolved),
         )
-        return mask_runtime_unavailable_tools(registry, self.runtime_paths)
+        return mask_runtime_unavailable_tools(registry, self.runtime_paths).with_toolkit_grants(self.local_toolkits)
 
     @cached_property
     def hooks(self) -> HookRegistry:
         """Return the hooks of the configured plugins, with the config's plugin settings and hook overrides."""
-        key = (
-            str(self.runtime_paths.config_dir),
-            json.dumps([entry.model_dump(mode="json") for entry in self.plugin_entries], sort_keys=True),
-        )
-        return self.generation.hooks(self._configured, key)
+        return self.generation.hooks(self._configured).with_callbacks(self.local_hooks)
 
     @cached_property
     def skill_roots(self) -> tuple[Path, ...]:

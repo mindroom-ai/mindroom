@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import agent_ai_policy_scope, check_tool_allowed
@@ -20,11 +21,12 @@ from mindroom.tool_system.settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from mindroom.config.main import Config
     from mindroom.config.resolution import AgentToolFacts
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.placement import ToolPlacement
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
@@ -70,13 +72,22 @@ class AgentTools:
         """The agent these toolkits belong to."""
         return self.facts.agent_name
 
+    @property
+    def local_toolkits(self) -> Mapping[str, Toolkit]:
+        """Return the borrowed instances granted to this agent, not to other agents sharing their names."""
+        return self.tools.local_toolkits.get(self.agent_name, {})
+
+    @cached_property
+    def _implicit_local_names(self) -> tuple[str, ...]:
+        return tuple(name for name in self.local_toolkits if name not in self.facts.tool_names)
+
     def runs_in_worker(self, tool_name: str, placement: ToolPlacement) -> bool:
         """Return whether this agent's calls of ``tool_name`` run in a worker under ``placement``.
 
         Toolkits MindRoom builds in this process without a registry factory, such as memory or delegation, never do.
         """
         metadata = self.tools.get(tool_name)
-        if metadata is not None and metadata.factory is None:
+        if metadata is not None and metadata.factory is None and tool_name not in self.local_toolkits:
             return False
         return placement.runs_in_worker(tool_name, self.facts.worker_tools)
 
@@ -95,10 +106,12 @@ class AgentTools:
 
         Unavailable or AI-policy-blocked toolkits stay authored but are not offered.
         """
-        return tuple(name for name in self.facts.tool_names if self._available(name))
+        return tuple(name for name in (*self.facts.tool_names, *self._implicit_local_names) if self._available(name))
 
     def _available(self, name: str) -> bool:
         if not self.tools.available(name):
+            return False
+        if self.tools.local_toolkits and name in self.tools.local_tool_names and name not in self.local_toolkits:
             return False
         if not is_ai_service_tool(name, self.tools.get(name)):
             return True
@@ -121,10 +134,13 @@ class AgentTools:
 
     def _available_authored(self) -> tuple[EffectiveToolConfig, ...]:
         """Return the authored entries that name a preset or a tool available here."""
-        return tuple(
-            entry
-            for entry in self.facts.authored
-            if self.config.is_tool_preset(entry.name) or self._available(entry.name)
+        return (
+            *(
+                entry
+                for entry in self.facts.authored
+                if self.config.is_tool_preset(entry.name) or self._available(entry.name)
+            ),
+            *(EffectiveToolConfig(name, {}) for name in self._implicit_local_names if self._available(name)),
         )
 
     def _visible_authored(self, attached: set[str]) -> list[EffectiveToolConfig]:
@@ -234,8 +250,16 @@ class AgentTools:
             paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"])
             or self.runs_in_worker(entry.name, tool_placement(paths, self.tools))
         )
+        metadata = self.tools.entries[entry.name]
+        if (toolkit := self.local_toolkits.get(entry.name)) is not None:
+            # Keep schema adaptation off the config-validation import path.
+            from mindroom.tool_system.toolkits import toolkit_function_names  # noqa: PLC0415
+
+            if not (names := toolkit_function_names(toolkit)):
+                return frozenset(), False
+            metadata = replace(metadata, function_names=names)
         return offered_functions(
-            self.tools.entries[entry.name],
+            metadata,
             settings.values,
             validate_filters=validate_filters,
             runs_in_worker=runs_in_worker,

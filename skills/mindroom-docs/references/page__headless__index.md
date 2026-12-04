@@ -27,20 +27,22 @@ print(result.text)
 
 ## API
 
-`mindroom.headless.run_turn(config, *, agent, prompt, storage, workdir=None, requester_id=None, request_headers=None, minimal=False)` is a coroutine that returns a `HeadlessResult`.
+`mindroom.headless.run_turn(config, *, agent, prompt, storage, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, request_headers=None, minimal=False)` is a coroutine that returns a `HeadlessResult`.
 
 | Argument | Meaning |
 |---|---|
-| `config` | A mapping with what `config.yaml` holds, validated as MindRoom validates `config.yaml`; tools that read or edit the config, such as `self_config`, use a `config.yaml` in `storage` instead. |
+| `config` | A mapping with what `config.yaml` holds, validated as MindRoom validates `config.yaml`. |
 | `agent` | The configured agent that answers. |
 | `prompt` | The message it answers. |
 | `storage` | The directory where MindRoom keeps the run's state: sessions, saved tool outputs, subagent records, and the agent's workspace. |
+| `config_dir` | The directory for relative plugin paths and `.env`, defaulting to `storage`; no `config.yaml` is needed unless a tool reads or edits it. |
+| `toolkits`, `hooks` | In-process [toolkit grants and hook callbacks](#in-process-tools-and-hooks) for this invocation only. |
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
 | `requester_id` | The Matrix user ID the agent answers; it must be in `administrators`, and defaults to the first of them. |
 | `minimal` | Run the lead agent in [minimal mode](https://docs.mindroom.chat/tools/agent-cli/) instead of standard mode. |
 | `request_headers` | A function that takes a `HeadlessRun` and returns the headers that run's model requests carry; see [Request headers](#request-headers). |
 
-Provider API keys come from the process environment, or from a `.env` file in `storage`.
+Provider API keys come from the process environment, or from `.env` in `config_dir`.
 Give headless runs a storage of their own: `mindroom run` with its default password accounts cannot start on a storage a headless run used.
 [Budgets](https://docs.mindroom.chat/budgets/) do not count a headless run's spend, so only a `monthly_limit_usd` of `0` switches a priced model to the `fallback_model`.
 Each call is a new conversation, so the agent sees no history from earlier calls, and it does not write memories on its own after the turn.
@@ -57,11 +59,13 @@ Each call is a new conversation, so the agent sees no history from earlier calls
 
 Cancelling the call, directly or through `asyncio.timeout`, stops the turn, its subagents, and any shell command still running before the cancellation reaches the caller.
 
-`mindroom.headless.validate_config(config, *, agent, storage, workdir=None, requester_id=None, minimal=False, workflow=False)` returns the validated config without opening a listener, discovering MCP tools, or calling a model. Use `workflow=True` to check workflow requirements. It cannot be combined with `minimal=True`: workflow scripts select the mode of each agent node.
+`mindroom.headless.validate_config(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, minimal=False, workflow=False)` returns the validated config without opening a listener, discovering MCP tools, running hooks, or calling a model.
+Use `workflow=True` to check workflow requirements.
+It cannot be combined with `minimal=True`: workflow scripts select the mode of each agent node.
 
 ## Run a Python workflow
 
-`mindroom.headless.run_workflow(config, *, agent, storage, source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](https://docs.mindroom.chat/tools/workflows/) to completion without Matrix.
+`mindroom.headless.run_workflow(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](https://docs.mindroom.chat/tools/workflows/) to completion without Matrix.
 
 Give the owner the `workflow` tool and opt in to local execution (for example, `defaults.allow_shell_without_worker: true`). Workflows need Linux or macOS process supervision, and cannot run in workers or sandboxes. **Run only trusted workflow Python:** the script can access the host just as other local Python programs can. Its private loopback gateway serves only that invocation's script, workflow, and (when needed) agent CLI capabilities.
 
@@ -150,6 +154,17 @@ Plugin routes (`routes_module`), origins (`origin_module`), lifespans (`lifecycl
 Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.
 Headless runs with enabled plugins cannot run in a process that already runs MindRoom-managed plugins; run them in a separate process (otherwise `run_turn` and `run_workflow` raise `HeadlessConfigError`).
 `validate_config` checks plugin manifests and tool placement without publishing the plugins.
+
+## In-process tools and hooks
+
+Pass `toolkits=[toolkit]` to grant a [`Toolkit`](https://docs.mindroom.chat/plugins/#tools-module) instance to the lead and its self-copies, or `toolkits={"coder": [toolkit], "reviewer": [other_toolkit]}` to grant instances to named agents.
+The grant does not need a matching config `tools` entry, but an entry can set function filters or defer the toolkit to Code Mode.
+Different agents may have different instances with the same name, but a grant cannot reuse a built-in, plugin, or MCP toolkit's name.
+These functions are available to standard and minimal agents, Code Mode, and workflow `tool()` calls under the usual tool restrictions.
+They run in the calling process with its permissions, and MindRoom does not connect or close them; toolkits with `requires_connect=True` are not supported.
+
+Pass `hooks=[callback]` with async functions decorated with [`@hook`](https://docs.mindroom.chat/hooks/) to add tool hooks without installing a plugin.
+Each callback follows its decorator's priority and filters alongside configured plugin hooks, and its context reports active only while that turn or workflow is running.
 
 ## Subagents
 

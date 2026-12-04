@@ -84,6 +84,7 @@ class DetachedRequesterContext:
     budget_monitor: BudgetMonitor | None
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     plugins: ConfigPlugins | None = None
+    hooks: HookBindings | None = None
 
 
 @dataclass(frozen=True)
@@ -338,9 +339,13 @@ class DetachedToolRuntime:
     authority: DetachedRequesterContext
     execution_identity: ToolExecutionIdentity
     correlation_id: str | None = None
-    hooks: HookBindings = field(default_factory=HookBindings)
     tool_function_filter: Callable[[ToolFunction], bool] | None = None
     persona: SubagentPersona | None = None
+
+    @property
+    def hooks(self) -> HookBindings:
+        """Return the same bindings as the detached agent and its CLI catalog."""
+        return self.authority.hooks if self.authority.hooks is not None else HookBindings()
 
     @property
     def config(self) -> Config:
@@ -732,7 +737,7 @@ def live_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
     ):
         if config is detached.config and runtime_paths == detached.runtime_paths:
             return plugins
-        return ConfigPlugins.of(plugins.generation, config, runtime_paths)
+        return plugins.for_config(config, runtime_paths)
     return config_plugins(config, runtime_paths)
 
 

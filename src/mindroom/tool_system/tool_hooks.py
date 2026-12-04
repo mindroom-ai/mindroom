@@ -356,7 +356,7 @@ def _resolve_tool_context(
     return _ResolvedToolContext(
         execution_identity=identity,
         reply_to_event_id=reply_to_event_id if isinstance(reply_to_event_id, str) else None,
-        hooks=detached_hooks(),
+        hooks=detached.hooks if detached is not None and detached.hooks is not None else detached_hooks(),
         config=config,
         runtime_paths=runtime_paths,
         correlation_id=_correlation_id_for_runtime_context(None, origin),

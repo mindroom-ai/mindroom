@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _PLUGIN_NAME_PATTERN = re.compile(r"^[a-z0-9_-]+$")
+LOCAL_HOOK_PLUGIN_NAME = "__headless__"
 
 
 def validate_plugin_name(plugin_name: str) -> str:
