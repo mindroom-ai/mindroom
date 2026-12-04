@@ -267,8 +267,7 @@ class MatrixMessageTools(Toolkit):
     ) -> str:
         """Send, read, edit, or react to Matrix messages.
 
-        `send` and `read` use the current conversation. Set new_thread=True to start a separate thread, thread_id to continue another thread, or thread_id="room" for the room timeline. Another room never inherits the current thread.
-        When a normal Matrix reply is available, put unaddressed text-only replies to the current conversation there.
+        `send` and `read` default to this conversation; another room never inherits its thread. When a normal Matrix reply is available, use it for text here without a recipient or attachments.
 
         Set recipient to an agent/team name from matrix_room(action="agents") to request a response, including from yourself for a human requester. Only that recipient is dispatched; without recipient, names in the body do not start agents. Room-mode recipients use the room timeline and cannot accept new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.
 

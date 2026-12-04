@@ -119,8 +119,12 @@ def _unwrap(provider: object) -> tuple[object, list[object]]:
     return provider, stages
 
 
+def _send_image(**target: object) -> dict[str, Any]:
+    return _call("matrix_message", action="send", message="Inspected.", attachments=["assets/sample.png"], **target)
+
+
 _VIEW = _call("view_file", path="assets/sample.png")
-_SEND = _call("matrix_message", action="send", message="Inspected.")
+_SEND = _send_image()
 _SCRIPTS: dict[str, list[_Step]] = {
     "canvas_dashboard": [
         [_call("tool_search", query="show_canvas")],
@@ -389,19 +393,31 @@ _FAILURE_SCENARIOS: dict[str, tuple[str, list[_Step], bool, dict[str, int]]] = {
     "scheduler_rejects_short_delay": ("scheduler_reminder", [[_sched(new_thread=False, delay_seconds=1)]], False, {}),
     "view_rejects_new_thread_true": (
         "view_image_and_notify",
-        [[_VIEW, _call("matrix_message", action="send", message="Done.", new_thread=True)]],
+        [[_VIEW, _send_image(new_thread=True)]],
         False,
         {},
     ),
     "view_rejects_room_thread_id": (
         "view_image_and_notify",
-        [[_VIEW, _call("matrix_message", action="send", message="Done.", thread_id="room")]],
+        [[_VIEW, _send_image(thread_id="room")]],
+        False,
+        {},
+    ),
+    "view_rejects_text_only_send": (
+        "view_image_and_notify",
+        [[_VIEW, _call("matrix_message", action="send", message="Inspected.")]],
+        False,
+        {},
+    ),
+    "view_rejects_the_wrong_attachment": (
+        "view_image_and_notify",
+        [[_VIEW, _call("matrix_message", action="send", message="Inspected.", attachments=["assets/other.png"])]],
         False,
         {},
     ),
     "view_rejects_missing_action": (
         "view_image_and_notify",
-        [[_VIEW, _call("matrix_message", message="Done.")]],
+        [[_VIEW, _call("matrix_message", message="Inspected.", attachments=["assets/sample.png"])]],
         False,
         {"missing_required_param": 1},
     ),
