@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
-from mindroom.desktop.input import MINDROOM_APP_IDS
+from mindroom.desktop.input import is_mindroom_app
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -481,7 +481,7 @@ def load_native_config(path: Path) -> NativeDesktopConfig:
     # Coverage: tests/test_desktop_native_config.py::test_saved_config_that_allows_mindroom_itself_loads_and_saves_without_it.
     if isinstance(payload, dict) and isinstance(app_ids := payload.get("allowed_app_ids"), list):
         payload["allowed_app_ids"] = [
-            app_id for app_id in app_ids if not isinstance(app_id, str) or app_id not in MINDROOM_APP_IDS
+            app_id for app_id in app_ids if not isinstance(app_id, str) or not is_mindroom_app(app_id)
         ]
     # Persisted paths may disappear; they must not prevent unrelated settings from being loaded or edited.
     config = NativeDesktopConfig.from_payload(payload, validate_browser_paths=False)
@@ -698,7 +698,7 @@ def _text_tuple(raw: object, label: str, *, allow_empty: bool = False) -> tuple[
 
 def _allowed_app_ids(raw: object) -> tuple[str, ...]:
     app_ids = _text_tuple(raw, "allowed application", allow_empty=True)
-    if reserved := sorted(set(app_ids) & MINDROOM_APP_IDS):
+    if reserved := sorted(app_id for app_id in app_ids if is_mindroom_app(app_id)):
         raise NativeConfigError(
             "invalid_request",
             f"MindRoom cannot allow agents to control MindRoom itself ({', '.join(reserved)}); "

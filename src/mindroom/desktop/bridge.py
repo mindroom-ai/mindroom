@@ -66,7 +66,7 @@ from mindroom.desktop.os_safety import (
     DisplaySleepAssertion,
     EscapeInterruptMonitor,
     UserInterruptedError,
-    is_protected_system_app,
+    is_protected_app,
     per_app_guidance_hint,
     protected_security_app_error,
 )
@@ -1469,7 +1469,7 @@ class DesktopBridge:
     def _require_safe_observation(self, app_id: str) -> None:
         if os_safety.is_macos_screen_locked():
             raise DesktopProviderError(SCREEN_LOCKED_ERROR)
-        if is_protected_system_app(app_id):
+        if is_protected_app(app_id):
             raise DesktopProviderError(protected_security_app_error(app_id))
         if app_id == PRIMARY_SCREEN_APP_ID and (blocked := os_safety.find_visible_protected_security_app()) is not None:
             raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
@@ -1704,7 +1704,7 @@ class DesktopBridge:
             error = self._local_capability_error(command.action)
         elif command.action in DESKTOP_BROWSER_ACTIONS:
             error = self._browser_policy_error(command, controller_key)
-        elif command.action in DESKTOP_APP_ACTIONS and isinstance(app_id, str) and is_protected_system_app(app_id):
+        elif command.action in DESKTOP_APP_ACTIONS and isinstance(app_id, str) and is_protected_app(app_id):
             error = protected_security_app_error(app_id)
         elif command.action in DESKTOP_APP_ACTIONS and not (
             isinstance(app_id, str)
@@ -1981,7 +1981,7 @@ class DesktopBridge:
             apps = await asyncio.to_thread(self.provider.list_apps) if self.provider is not None else []
             # Computer scope lists every running Dock app, so the reply keeps the prefix that fits, primary screen first.
             listed = sorted(
-                (app.to_result() for app in apps if not is_protected_system_app(app.app_id)),
+                (app.to_result() for app in apps if not is_protected_app(app.app_id)),
                 key=lambda app: app["id"] != PRIMARY_SCREEN_APP_ID,
             )
 
@@ -2337,7 +2337,7 @@ class DesktopBridge:
         step: ResolvedBatchStep,
     ) -> str | None:
         error = self._control_policy_error(controller_key)
-        if error is None and is_protected_system_app(app_id):
+        if error is None and is_protected_app(app_id):
             error = protected_security_app_error(app_id)
         elif error is None and os_safety.is_macos_screen_locked():
             error = SCREEN_LOCKED_ERROR
@@ -2417,7 +2417,7 @@ class DesktopBridge:
             error_text = f"{error_text[: _MAX_ERROR_CHARS - 3]}..."
         skip_follow_up = (
             _is_security_block_error(error)
-            or is_protected_system_app(app_id)
+            or is_protected_app(app_id)
             or os_safety.is_macos_screen_locked()
             or (app_id == PRIMARY_SCREEN_APP_ID and os_safety.find_visible_protected_security_app() is not None)
         )

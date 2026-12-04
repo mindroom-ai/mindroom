@@ -215,12 +215,12 @@ Leases are never saved or renewed automatically, so a restarted bridge is observ
 
 ### Full Control
 
-**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of every app and the `primary-screen` target with no expiry, until a person turns it off.
+**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of the `primary-screen` target and all apps except the [exclusions below](#security-model) with no expiry, until a person turns it off.
 Consent is stored in macOS Keychain, bound to the signed and provisioned MindRoom release, not in an app preference or the bridge's setup.
 Unsigned builds and builds without the Keychain entitlement cannot enable Full Control.
 Each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
-While that grant is live, `list_apps` returns the saved apps, every running app with a Dock icon, and `primary-screen`; any bundle ID except MindRoom's own and protected macOS security apps can be inspected, launched, and controlled, and `status` reports `control_scope` as `computer`.
-A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; the bundle ID of any installed app is valid as `app` even when the list omits it.
+While that grant is live, `list_apps` returns the permitted saved apps, permitted running apps with a Dock icon, and `primary-screen`, and `status` reports `control_scope` as `computer`.
+A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; a permitted installed app can be targeted by bundle ID even when the list omits it.
 When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
 **Revoke** in the macOS app or its menu ends it at once and clears consent, **Stop Access** ends it until access starts again, and turning the switch off does both.
 Changing which controller is primary, changing any paired controller or its allowed agents or requesters, or removing `primary-screen` from the saved apps clears consent.
@@ -281,12 +281,14 @@ A pre-armed JavaScript dialog answer only runs under the same live control grant
 
 - **Control is local**: Applications are observe-only until a person at the computer grants a control lease in the macOS app's **Computer access** section or the local terminal, or turns on [full control](#full-control) in the macOS app.
 - **Exact identities**: The bridge accepts commands only from the paired cloud agent device, for locally allowed requesters, agents, and apps, and rejects expired or replayed commands.
-- **Local allowlists**: Only applications selected locally can be listed, launched, inspected, captured, or controlled, unless full control is live, which covers every app.
+- **Local allowlists**: Subject to the exclusions below, MindRoom can only list, launch, inspect, capture, or control locally selected apps unless full control is live.
   An allowed app can still open a link or document in another app, which the bridge cannot then inspect or control unless that app is also allowlisted.
   Allowlisting a browser exposes whichever window and tab is selected, not one website.
 - **MindRoom is excluded**: MindRoom's own apps (`chat.mindroom.menubar`, `chat.mindroom.app`) and their helpers (`chat.mindroom.desktophelper`, `chat.mindroom.app.helper*`) can never be allowlisted or targeted under full control, because their windows grant shell auto-approval, control, and app access.
 - **Protected macOS security apps are excluded**: macOS authentication and credential UIs (`com.apple.SecurityAgent`, `com.apple.LocalAuthentication.UIAgent`, `com.apple.LocalAuthenticationRemoteService`, `com.apple.Passwords`, and `com.apple.keychainaccess`) are hard-blocked from listing, observation, and control, even under full control.
   `primary-screen` screenshots and input also fail closed whenever any of those protected security apps is frontmost or visible on screen.
+- **Third-party password managers are excluded from direct targeting**: MindRoom does not list, launch, observe, or control supported versions of 1Password (including 1Password 7 and 1Password for Safari), Bitwarden, KeePassXC, Dashlane, Proton Pass, or Enpass by app ID, even under full control.
+  A visible third-party password manager does not block `primary-screen` screenshots or input, so close or hide its windows if you do not want the agent to see or interact with them.
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
 - **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
@@ -296,7 +298,7 @@ A pre-armed JavaScript dialog answer only runs under the same live control grant
 - **Not exposed**: The bridge offers no clipboard, microphone, webcam, unlock, privilege elevation, or arbitrary local RPC, and it cannot bypass operating-system permission prompts.
 
 !!! warning "Full control, and some allowlisted apps, give an agent your own authority"
-    Full control is the widest form of this: the agent can use Terminal, System Settings, password managers, and every browser and chat app signed in as you, and can click MindRoom's own windows through `primary-screen`.
+    Full control is the widest form of this: the agent can use Terminal, System Settings, and every browser and chat app signed in as you, and can reach MindRoom and third-party password manager windows through `primary-screen`.
 
     Controlling a terminal emulator, a scripting or automation app such as Script Editor, Shortcuts, or Automator, or the `primary-screen` target lets an agent run anything your account can, without any shell approval.
     The agent can type commands into a terminal or script, and `primary-screen` input reaches whatever app is under the pointer or has focus, including MindRoom's own windows while no shell request is pending.

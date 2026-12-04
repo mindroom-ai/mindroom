@@ -47,14 +47,8 @@ def check_controller_binding(storage_root: Path, controller: PinnedMatrixDevice)
     """Verify that any existing command journal is readable with a supported schema, without modifying it."""
     del controller
     path = desktop_journal_path(storage_root)
-    try:
-        mode = path.lstat().st_mode
-    except FileNotFoundError:
+    if not _existing_private_journal(path):
         return
-    if not stat.S_ISREG(mode):
-        msg = "Desktop journal must be a regular file."
-        raise DesktopCommandJournalError(msg)
-    _require_private(path)
     try:
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as database:
             version_row = database.execute("PRAGMA user_version").fetchone()
@@ -110,7 +104,7 @@ class DesktopCommandJournal:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if os.name != "nt":
                 path.parent.chmod(0o700)
-            _require_private(path)
+            _existing_private_journal(path)
             descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
             os.close(descriptor)
         database = sqlite3.connect(str(path) if path is not None else ":memory:")
@@ -505,8 +499,7 @@ class DesktopCommandJournal:
     def _import_legacy(self, path: Path) -> None:
         if self._database.execute("SELECT 1 FROM metadata WHERE key='legacy_imported'").fetchone():
             return
-        _require_private(path)
-        if not path.exists():
+        if not _existing_private_journal(path):
             return
         try:
             entries, sequences = parse_legacy_records(json.loads(path.read_text(encoding="utf-8")))
@@ -577,14 +570,18 @@ def _delivery_id(controller_key: str, encoded_response: str) -> str:
     ).hexdigest()
 
 
-def _require_private(path: Path) -> None:
+def _existing_private_journal(path: Path) -> bool:
     try:
-        mode = path.stat().st_mode
+        mode = path.lstat().st_mode
     except FileNotFoundError:
-        return
+        return False
+    if not stat.S_ISREG(mode):
+        msg = "Desktop journal must be a regular file."
+        raise DesktopCommandJournalError(msg)
     if os.name != "nt" and stat.S_IMODE(mode) & 0o077:
         msg = "Desktop command journal must not grant permissions to group or other users."
         raise DesktopCommandJournalError(msg)
+    return True
 
 
 __all__ = [

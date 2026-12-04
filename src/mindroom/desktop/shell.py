@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -187,6 +188,23 @@ def _validate_command(command: object) -> None:
     _reject_padding(command, "Shell command")
 
 
+def _validate_working_directory(cwd: object) -> None:
+    # Check path syntax and size before approval without probing the requested directory.
+    if not isinstance(cwd, str) or "\x00" in cwd or not Path(cwd).is_absolute():
+        message = "Shell working directory must be an absolute path."
+        raise DesktopShellError(message)
+    try:
+        cwd_size = len(os.fsencode(cwd))
+    except UnicodeEncodeError as exc:
+        message = "Shell working directory must be encodable as a local path."
+        raise DesktopShellError(message) from exc
+    # Query a fixed path, not the caller's directory. PATH_MAX includes the terminating NUL.
+    if os.name == "posix" and 0 < (path_max := os.pathconf("/", "PC_PATH_MAX")) <= cwd_size:
+        message = f"Shell working directory must be at most {path_max - 1} bytes."
+        raise DesktopShellError(message)
+    _reject_padding(cwd, "Shell working directory")
+
+
 def _reject_padding(text: str, field: str) -> None:
     blanks = lines = marks = 0
     for character in text:
@@ -257,11 +275,7 @@ class DesktopShell:
             message = "Shell request identity is invalid."
             raise DesktopShellError(message)
         _validate_command(request.command)
-        # Only syntax is checked before approval, so the remote caller learns nothing about local directories.
-        if not isinstance(request.cwd, str) or "\x00" in request.cwd or not Path(request.cwd).is_absolute():
-            message = "Shell working directory must be an absolute path."
-            raise DesktopShellError(message)
-        _reject_padding(request.cwd, "Shell working directory")
+        _validate_working_directory(request.cwd)
         if (
             not isinstance(request.timeout_seconds, int)
             or isinstance(request.timeout_seconds, bool)
