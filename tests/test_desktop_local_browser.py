@@ -1002,7 +1002,10 @@ async def test_wait_validation_rejects_bad_steps_before_batch_dispatch(
     [("Protocol error (Page.printToPDF): Printing is not available", "unsupported"), ("Tab closed", "Tab closed")],
 )
 async def test_pdf_errors_are_definite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str, message: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: str,
+    message: str,
 ) -> None:
     """A printing failure isn't ambiguous, even after a browser call was issued."""
     page = _FakePage()
