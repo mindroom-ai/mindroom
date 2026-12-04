@@ -32,7 +32,8 @@ if TYPE_CHECKING:
     from mindroom.desktop.filesystem import DesktopFilesystem
 
 
-def _find_chromium_binary() -> str | None:
+def find_chromium_binary() -> str | None:
+    """Find the Chromium binary used by the extension relay harness."""
     if (explicit := os.environ.get("MINDROOM_TEST_BROWSER_EXECUTABLE")) and Path(explicit).is_file():
         return explicit
     for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
@@ -58,7 +59,7 @@ async def launch_headless_chromium(
     initial_url: str = "about:blank",
 ) -> tuple[asyncio.subprocess.Process, int]:
     """Launch a real headless Chromium process with CDP enabled on an ephemeral loopback port."""
-    chromium = _find_chromium_binary()
+    chromium = find_chromium_binary()
     if chromium is None:
         pytest.skip("Chromium binary required for real extension CDP relay E2E tests")
     profile = tmp_path / "chromium-profile"

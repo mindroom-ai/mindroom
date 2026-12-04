@@ -23,7 +23,7 @@ from PIL import Image
 from typer.testing import CliRunner
 
 from mindroom.cli.desktop import desktop_app
-from mindroom.desktop import native_entry, native_messaging_framing
+from mindroom.desktop import browser_extension_install, native_entry, native_messaging_framing
 from mindroom.desktop.browser_extension_hub import (
     BrowserExtensionHub,
     ExtensionPeerDisconnectedError,
@@ -34,6 +34,7 @@ from mindroom.desktop.browser_extension_install import (
     build_native_messaging_manifest,
     bundled_browser_extension_dir,
     bundled_browser_extension_version,
+    default_user_extension_dir,
     install_browser_extension,
     is_extension_version_outdated,
     sync_browser_extension_dir,
@@ -762,6 +763,91 @@ def test_extension_sync_replaces_destination_symlink_without_leaking_backup(tmp_
     assert (dest / "manifest.json").is_file()
     assert list(referent.iterdir()) == []
     assert not list(tmp_path.glob(".extension.backup-*"))
+
+
+def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the competing install and remove the losing sync's staging and backup directories."""
+    dest = tmp_path / "extension"
+    dest.mkdir()
+    rename = Path.rename
+
+    def rename_with_competing_install(path: Path, target: Path) -> Path:
+        if target == dest:
+            dest.mkdir()
+            (dest / "winner").touch()
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", rename_with_competing_install)
+    with pytest.raises(OSError, match=r" -> .*extension"):
+        sync_browser_extension_dir(dest)
+
+    assert list(dest.iterdir()) == [dest / "winner"]
+    assert list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "layout", "updated"),
+    [
+        ("1.3.0", "copy", True),
+        (None, "absent", False),
+        ("1.3.1.0", "copy", False),
+        ("1.4.0", "copy", False),
+        ("unknown", "copy", False),
+        ("1.3.0", "foreign", False),
+        ("1.3.0", "symlink", False),
+        ("1.3.0", "copy-failure", False),
+    ],
+)
+async def test_hub_start_autosyncs_only_outdated_installed_extension(
+    tmp_path: Path,
+    short_sock_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    version: str | None,
+    layout: str,
+    *,
+    updated: bool,
+) -> None:
+    """Publish fresh unpacked files at startup without changing other installs or failing to start."""
+    source = shutil.copytree(bundled_browser_extension_dir(), tmp_path / "bundle")
+    manifest_file = source / "manifest.json"
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    manifest_file.write_text(json.dumps({**manifest, "version": "1.3.1"}), encoding="utf-8")
+    monkeypatch.setattr(browser_extension_install, "bundled_browser_extension_dir", lambda: source)
+    dest = default_user_extension_dir()
+    assert dest.is_relative_to(tmp_path)
+    if version is not None:
+        installed = tmp_path / "checkout" if layout == "symlink" else dest
+        installed.mkdir(parents=True)
+        if layout == "symlink":
+            dest.parent.mkdir(parents=True)
+            dest.symlink_to(installed, target_is_directory=True)
+        if layout == "foreign":
+            manifest["key"] = "YWJj"
+        (installed / "manifest.json").write_text(json.dumps({**manifest, "version": version}), encoding="utf-8")
+        (installed / "background.js").write_text("old", encoding="utf-8")
+
+    if layout == "copy-failure":
+        # copytree creates staging before it encounters the dangling source symlink.
+        (source / "broken.js").symlink_to("missing.js")
+
+    hub = BrowserExtensionHub(socket_path=short_sock_dir / "run" / "relay.sock")
+    await hub.start()
+    try:
+        assert hub.running
+        if version is None:
+            assert not dest.parent.exists()
+        else:
+            assert bundled_browser_extension_version(dest) == ("1.3.1" if updated else version)
+            expected = (source / "background.js").read_bytes() if updated else b"old"
+            assert (dest / "background.js").read_bytes() == expected
+            assert dest.is_symlink() is (layout == "symlink")
+        if layout == "copy-failure":
+            assert "Failed to sync installed browser extension" in caplog.text
+            assert not list(dest.parent.glob(f".{dest.name}.staging-*"))
+    finally:
+        await hub.stop()
 
 
 def test_installer_atomic_sync_manifests_and_cli_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
