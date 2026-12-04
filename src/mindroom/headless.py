@@ -25,7 +25,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.ai import ai_response
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
-from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.config.runtime import validate_config_with_runtime_tools
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.entity_resolution import persist_offline_entity_accounts
@@ -41,7 +41,13 @@ from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.placement import tool_placement
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.plugins import (
+    HeadlessPluginOwnershipError,
+    config_plugins,
+    load_headless_plugins,
+    mask_runtime_unavailable_tools,
+    raise_if_required_plugin_skipped,
+)
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     detached_authority_scope,
@@ -60,6 +66,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.manager import MCPServerManager
+    from mindroom.tool_system.plugins import ConfigPlugins
+    from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
 
@@ -150,9 +158,15 @@ async def _headless_model_connections() -> AsyncIterator[None]:
             await aclose_model_http_client()
 
 
-def _agent_problems(config: Config, runtime_paths: RuntimePaths, agent: str) -> list[str]:
+def _agent_problems(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent: str,
+    *,
+    tools: ToolRegistry | None = None,
+) -> list[str]:
     """Return why ``agent`` or a subagent it may delegate to needs a running MindRoom or a Matrix room."""
-    tools = config_plugins(config, runtime_paths).tools
+    tools = tools if tools is not None else config_plugins(config, runtime_paths).tools
     placement = tool_placement(runtime_paths, tools)
     allow_shell = config.defaults.allow_shell_without_worker
     problems = []
@@ -238,6 +252,8 @@ def _problems(
     agent: str,
     requester_id: str | None,
     workdir: Path | None,
+    *,
+    tools: ToolRegistry | None = None,
 ) -> list[str]:
     problems = []
     if agent in config.teams:
@@ -245,13 +261,11 @@ def _problems(
     elif agent not in config.agents:
         problems.append(f"no agent named {agent!r} is configured")
     else:
-        problems.extend(_agent_problems(config, runtime_paths, agent))
+        problems.extend(_agent_problems(config, runtime_paths, agent, tools=tools))
     if requester_id is None:
         problems.append("administrators is empty; add the requester to it")
     elif requester_id not in config.administrators:
         problems.append(f"requester {requester_id!r} is not in administrators")
-    if any(entry.enabled for entry in config.plugins):
-        problems.append("plugins need a running MindRoom to load them")
     if any(
         account.password or account.access_token
         for account in matrix_state_for_runtime(runtime_paths).accounts.values()
@@ -263,6 +277,42 @@ def _problems(
     if workdir is not None and not workdir.is_dir():
         problems.append(f"workdir {workdir} is not an existing directory")
     return problems
+
+
+def _check_mode(
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+    tools: ToolRegistry,
+    *,
+    minimal: bool,
+    workflow: bool,
+) -> None:
+    agent = identity.agent_name
+    if minimal and (
+        problems := minimal_mode_problems(config, paths, agent, identity, require_api_server=False, tools=tools)
+    ):
+        raise HeadlessConfigError([f"agent {agent!r}: {problem}" for problem in problems])
+    if workflow and (problems := workflow_problems(config, paths, agent, tools=tools)):
+        raise HeadlessConfigError(problems)
+
+
+def _load_and_check_plugins(
+    config: Config,
+    paths: RuntimePaths,
+    identity: ToolExecutionIdentity,
+    *,
+    minimal: bool = False,
+    workflow: bool = False,
+) -> ConfigPlugins:
+    try:
+        plugins = load_headless_plugins(config, paths)
+    except HeadlessPluginOwnershipError as exc:
+        raise HeadlessConfigError([str(exc)]) from exc
+    if problems := _agent_problems(config, paths, identity.agent_name, tools=plugins.tools):
+        raise HeadlessConfigError(problems)
+    _check_mode(config, paths, identity, plugins.tools, minimal=minimal, workflow=workflow)
+    return plugins
 
 
 def _validated(
@@ -285,10 +335,16 @@ def _validated(
     use_library_logging()
     storage = storage.expanduser().resolve()
     runtime_paths = resolve_runtime_paths(config_path=storage / "config.yaml", storage_path=storage)
-    validated = validate_config_with_runtime(dict(config), runtime_paths)
+    validated, tools, skipped = validate_config_with_runtime_tools(
+        dict(config),
+        runtime_paths,
+        tolerate_plugin_load_errors=True,
+    )
+    raise_if_required_plugin_skipped(validated, skipped)
+    tools = mask_runtime_unavailable_tools(tools, runtime_paths)
     workdir = workdir.expanduser().resolve() if workdir is not None else None
     requester = requester_id if requester_id is not None else next(iter(validated.administrators), None)
-    if problems := _problems(validated, runtime_paths, agent, requester, workdir):
+    if problems := _problems(validated, runtime_paths, agent, requester, workdir, tools=tools):
         raise HeadlessConfigError(problems)
     assert requester is not None, "a missing requester is one of the problems"
     identity = build_tool_execution_identity(
@@ -301,12 +357,7 @@ def _validated(
         resolved_thread_id=None,
         session_id=f"headless:{uuid4().hex}",
     )
-    if minimal and (
-        problems := minimal_mode_problems(validated, runtime_paths, agent, identity, require_api_server=False)
-    ):
-        raise HeadlessConfigError([f"agent {agent!r}: {problem}" for problem in problems])
-    if workflow and (problems := workflow_problems(validated, runtime_paths, agent)):
-        raise HeadlessConfigError(problems)
+    _check_mode(validated, runtime_paths, identity, tools, minimal=minimal, workflow=workflow)
     return validated, runtime_paths, workdir, identity
 
 
@@ -400,6 +451,7 @@ async def run_turn(
         requester_id=requester_id,
         minimal=minimal,
     )
+    _load_and_check_plugins(validated, runtime_paths, identity, minimal=minimal)
     persist_offline_entity_accounts(validated, runtime_paths)
     authority = _requester_context(validated, runtime_paths, identity)
     requester = authority.requester_id
@@ -472,6 +524,7 @@ async def run_workflow(
             minimal=False,
             workflow=True,
         )
+        plugins = _load_and_check_plugins(validated, paths, identity, workflow=True)
         persist_offline_entity_accounts(validated, paths)
         with detached_child_run_scope():
             async with _headless_model_connections(), _headless_mcp_scope(validated, paths, agent) as mcp:
@@ -479,6 +532,7 @@ async def run_workflow(
                     _requester_context(validated, paths, identity),
                     identity,
                     arguments,
+                    plugins=plugins,
                     workdir=workdir,
                     mcp=mcp,
                     headers=partial(_headers_scope, agent, request_headers),

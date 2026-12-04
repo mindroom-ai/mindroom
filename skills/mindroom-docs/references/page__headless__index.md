@@ -129,7 +129,6 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 | `shell` without `defaults.allow_shell_without_worker: true` | Without it, every command the agent runs returns an error. |
 | OAuth-backed [MCP](https://docs.mindroom.chat/mcp/) servers | A running MindRoom manages their OAuth connections. |
 | [`knowledge_bases`](https://docs.mindroom.chat/knowledge/), semantic file `memory_search`, and the [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) | A running MindRoom indexes them. |
-| Enabled [`plugins`](https://docs.mindroom.chat/plugins/) | A running MindRoom loads them. |
 | A requester who is not in `administrators`, or no administrators | Without a room, only administrators pass every shared agent's responder access, which delegation checks. |
 | A `storage` holding Matrix account credentials, such as one `mindroom run` set up | Headless runs record accounts without credentials, which would stop that instance from starting. |
 
@@ -142,6 +141,15 @@ Headless turns can use non-OAuth [MCP](https://docs.mindroom.chat/mcp/) servers 
 Each turn connects only to enabled servers used by the lead or its reachable subagents and disconnects on exit, including on cancellation.
 If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
 `validate_config` checks the settings without connecting to any server.
+
+## Plugins
+
+`run_turn` and `run_workflow` load enabled [plugins](https://docs.mindroom.chat/plugins/) for their tools, skills, and tool hooks (`tool:before_call`, `tool:after_call`, `tool:result_transform`, and `tool:environment`), with settings and storage available through `current_plugin_context()`.
+If a `required: true` plugin fails to load, `validate_config`, `run_turn`, and `run_workflow` raise `PluginValidationError`; optional plugins log a warning and contribute no tools while unavailable.
+Plugin routes, origins, lifecycle lifespans, OAuth flows, automations, worker services, and Matrix or daemon hooks such as `message:enrich` and `system:enrich` do not run headlessly.
+Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.
+If the process already runs MindRoom-managed plugins, headless runs can use an unchanged subset; a change requires a separate process and raises `HeadlessConfigError`.
+`validate_config` checks plugin manifests and tool placement without publishing the plugins.
 
 ## Subagents
 

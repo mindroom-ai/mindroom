@@ -44,10 +44,12 @@ def _shell_problems(
     runtime_paths: RuntimePaths,
     agent_name: str,
     worker_target: ResolvedWorkerTarget,
+    *,
+    tools: ToolRegistry | None = None,
 ) -> list[str]:
     """Check the agent's effective shell functions without opening integrations or a worker."""
     try:
-        tools = config_plugins(config, runtime_paths).tools
+        tools = tools if tools is not None else config_plugins(config, runtime_paths).tools
         shell = _effective_shell(config, agent_name, tools)
         if shell is None:
             return [f"Add the `shell` tool to `{agent_name}`, because minimal mode reaches every tool through it."]
@@ -77,6 +79,7 @@ def minimal_mode_problems(
     execution_identity: ToolExecutionIdentity,
     *,
     require_api_server: bool = True,
+    tools: ToolRegistry | None = None,
 ) -> list[str]:
     """Return every unmet agent and deployment requirement for one agent scope."""
     try:
@@ -92,7 +95,7 @@ def minimal_mode_problems(
         return [str(exc)]
     endpoint = headless_agent_cli_endpoint(execution_identity)
     problems = [
-        *_shell_problems(config, runtime_paths, agent_name, worker_target),
+        *_shell_problems(config, runtime_paths, agent_name, worker_target, tools=tools),
         *minimal_shell_problems(
             config,
             runtime_paths,
@@ -100,6 +103,7 @@ def minimal_mode_problems(
             worker_target=worker_target,
             require_api_server=require_api_server,
             headless_base_url=endpoint.base_url if endpoint is not None else None,
+            tools=tools,
         ),
     ]
     if execution_identity.channel == "headless" and tool_may_require_approval(

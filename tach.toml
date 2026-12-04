@@ -13836,6 +13836,7 @@ path = "mindroom.plugin_worker_services"
 depends_on = [
     "mindroom.http_error_detail",
     "mindroom.tool_system.placement",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.worker_proxy_client",
     "mindroom.workers.backend_kinds",
@@ -19949,6 +19950,7 @@ depends_on = [
     "mindroom.custom_tools.workflow_peers",
     "mindroom.event_journal",
     "mindroom.file_locks",
+    "mindroom.hooks",
     "mindroom.mcp.toolkit",
     "mindroom.path_confinement",
     "mindroom.script_runs.broker",

@@ -30,6 +30,7 @@ from mindroom.workers.backends.docker_config import DOCKER_HOST_ALIAS
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = ["agent_cli_shell_env", "minimal_shell_problems"]
@@ -38,8 +39,14 @@ _PRIMARY_URL_ENV = "MINDROOM_AGENT_CLI_PRIMARY_URL"
 _GATEWAY_URL_ENV = "MINDROOM_SCRIPT_GATEWAY_URL"
 
 
-def _shell_runs_in_primary(config: Config, runtime_paths: RuntimePaths, agent_name: str) -> bool:
-    tools = config_plugins(config, runtime_paths).tools
+def _shell_runs_in_primary(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    agent_name: str,
+    *,
+    tools: ToolRegistry | None = None,
+) -> bool:
+    tools = tools if tools is not None else config_plugins(config, runtime_paths).tools
     return not resolve_agent_tools(config, agent_name, tools).runs_in_worker(
         "shell",
         tool_placement(runtime_paths, tools),
@@ -186,11 +193,12 @@ def minimal_shell_problems(
     worker_target: ResolvedWorkerTarget | None = None,
     require_api_server: bool = True,
     headless_base_url: str | None = None,
+    tools: ToolRegistry | None = None,
 ) -> list[str]:
     """Return what keeps minimal Bash from reaching MindRoom where this agent's shell runs, each phrased as its fix."""
-    runs_in_primary = _shell_runs_in_primary(config, runtime_paths, agent_name)
+    tools = tools if tools is not None else config_plugins(config, runtime_paths).tools
+    runs_in_primary = _shell_runs_in_primary(config, runtime_paths, agent_name, tools=tools)
     if runs_in_primary:
-        tools = config_plugins(config, runtime_paths).tools
         try:
             for entry in resolve_agent_tools(config, agent_name, tools).candidates():
                 if entry.name != "shell":
