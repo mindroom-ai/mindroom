@@ -2415,7 +2415,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         sleep.assert_not_awaited()
         client.upload.assert_awaited_once()
         assert (outcome.recovered, outcome.failed) == (1, 1)
-        assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
+        assert {(item.delivery_id, item.stage) for item in outcome.unsent} == {("$cause", DeliveryStage.FINAL)}
         assert not pending.attempted
         assert await _turn_row(alice, DeliveryStage.FINAL) == pending
         ready = await _turn_row(alice, DeliveryStage.FINAL, "$ready")
@@ -2469,7 +2469,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             await self._enqueue_ready_in_another_room(alice, client)
             outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert (outcome.recovered, outcome.failed) == (1, 1)
-            assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
             assert not outcome.complete
             assert outcome.unsent == (StuckDelivery("busy", "$cause", DeliveryStage.FINAL, _ROOM_ID),)
             assert (await _turn_row(alice, DeliveryStage.FINAL, "$ready")).acknowledged_event_id == "$ready-sent"
@@ -2638,7 +2637,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                 outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
             assert not outcome.complete
             assert outcome.failed == 2
-            assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
             assert outcome.unsent == (busy_final, StuckDelivery(reason="busy", reply_id=final.reply_id))
             assert any(stage is DeliveryStage.EDIT for _, stage in await alice.unresolved_reply_rows(final.reply_id))
             client.room_send.assert_awaited_once()
@@ -2678,32 +2676,52 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
         client.upload.reset_mock()
         outcome = await gateway.recover_deliveries()
-        assert outcome.failed_deliveries == {("$cause", DeliveryStage.INITIAL), ("$cause", DeliveryStage.FINAL)}
+        assert {(item.delivery_id, item.stage) for item in outcome.unsent if item.stage is not None} == {
+            ("$cause", DeliveryStage.INITIAL),
+            ("$cause", DeliveryStage.FINAL),
+        }
         assert StuckDelivery("retry_required", "$cause", DeliveryStage.FINAL, _ROOM_ID) in outcome.unsent
         client.upload.assert_awaited_once()
         client.room_send.assert_not_awaited()
         assert any(stage is DeliveryStage.EDIT for _, stage in await alice.unresolved_reply_rows(final.reply_id))
 
+    @pytest.mark.parametrize("reply_row", [True, False], ids=["reply", "non-reply"])
     async def test_recovery_keeps_a_row_behind_a_busy_predecessor_busy(
         self,
         tmp_path: Path,
         alice: PrincipalStore,
+        reply_row: bool,
     ) -> None:
         """Releasing the lock does not unblock a successor while its skipped predecessor is still owed."""
-        gateway = _gateway(tmp_path, alice)
-        gateway.deps.runtime.client.room_send.side_effect = nio.LocalProtocolError("temporary send failure")
-        request = self._final_request("Answer")
-        async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
-            placeholder = initial_write(handle, Presentation(), placeholder_only=True)
-            await gateway.send_text(
-                SendTextRequest(request.target, "Thinking...", reply_write=placeholder, provenance=SYSTEM_OUTPUT),
-            )
-            assert (await gateway.deliver_final(request)).ending == Owed()
+        if reply_row:
+            gateway = _gateway(tmp_path, alice)
+            gateway.deps.runtime.client.room_send.side_effect = nio.LocalProtocolError("temporary send failure")
+            request = self._final_request("Answer")
+            async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+                placeholder = initial_write(handle, Presentation(), placeholder_only=True)
+                await gateway.send_text(
+                    SendTextRequest(request.target, "Thinking...", reply_write=placeholder, provenance=SYSTEM_OUTPUT),
+                )
+                assert (await gateway.deliver_final(request)).ending == Owed()
+            lock_key = f"reply:{handle.reply_id}"
+        else:
+            lock_key = "$cause"
+            for stage in (DeliveryStage.INITIAL, DeliveryStage.FINAL):
+                await alice.enqueue_matrix_delivery(
+                    delivery_id=lock_key,
+                    stage=stage,
+                    room_id=_ROOM_ID,
+                    thread_id=None,
+                    payload={"msgtype": "m.text", "body": stage.value},
+                )
+                if stage is DeliveryStage.INITIAL:
+                    # The non-reply FINAL can overtake only an unattempted INITIAL.
+                    assert await alice.claim_matrix_delivery(delivery_id=lock_key, stage=stage)
 
         send = AsyncMock()
         worker = MatrixDeliveryWorker(store=alice, send=send)
         lock = asyncio.Lock()
-        worker.delivery_locks[f"reply:{handle.reply_id}"] = lock
+        worker.delivery_locks[lock_key] = lock
         await lock.acquire()
         visited_predecessor = False
 
@@ -2717,7 +2735,6 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         outcome = await worker.recover(worker_for)
         assert not outcome.complete
         assert outcome.failed == 2
-        assert outcome.failed_deliveries == {("$cause", DeliveryStage.INITIAL), ("$cause", DeliveryStage.FINAL)}
         assert outcome.unsent == (
             StuckDelivery("busy", "$cause", DeliveryStage.INITIAL, _ROOM_ID),
             StuckDelivery("busy", "$cause", DeliveryStage.FINAL, _ROOM_ID),

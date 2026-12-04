@@ -82,15 +82,6 @@ class RecoveryOutcome:
         return len(self.unsent)
 
     @property
-    def failed_deliveries(self) -> frozenset[tuple[str, DeliveryStage]]:
-        """Return the outbox row keys, excluding debt not yet seen by the scan."""
-        return frozenset(
-            (item.delivery_id, item.stage)
-            for item in self.unsent
-            if item.delivery_id is not None and item.stage is not None
-        )
-
-    @property
     def complete(self) -> bool:
         """Return whether nothing is left for a later pass to retry."""
         return self.failed == 0
@@ -888,8 +879,14 @@ class MatrixDeliveryWorker:
                     continue
                 if sent is not None:
                     recovered += 1
-                elif outcome.retry_reason is not None:
-                    unsent[key] = StuckDelivery(outcome.retry_reason, *key, delivery.room_id)
+                elif (reason := outcome.retry_reason) is not None:
+                    initial = (
+                        unsent.get((delivery.delivery_id, DeliveryStage.INITIAL))
+                        if reason == "blocked_by_initial" and delivery.reply_id is None
+                        else None
+                    )
+                    reason = initial.reason if initial is not None else reason
+                    unsent[key] = StuckDelivery(reason, *key, delivery.room_id)
                     if (
                         outcome.skipped_busy
                         and delivery.attempted
