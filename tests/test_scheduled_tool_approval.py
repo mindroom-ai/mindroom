@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import weakref
 from collections.abc import AsyncIterator, Iterator, Sequence  # noqa: TC003 - tool schema reads annotations at runtime
@@ -10,7 +11,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 from unittest.mock import AsyncMock, patch
 
 import nio
@@ -26,6 +27,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.serper import SerperTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
@@ -2200,6 +2202,50 @@ async def test_live_function_runs_once_under_the_runs_tool_call_policy(
 
         assert "already used" in _failed_answer(repeat)
         assert len(runs) == 1
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_preapproved_matrix_send_reaches_the_scheduled_turns_own_thread(
+    journal_database: Callable[[], EventJournalStore],
+    tmp_path: Path,
+) -> None:
+    """The turn reports the result of the approved send; its reply cannot replace that send."""
+    journal = journal_database()
+    manager = _manager(journal, tmp_path, [])
+    message = "Good morning!"
+    binding = replace(
+        _binding(),
+        toolkit_name="matrix_message",
+        tool_name="matrix_message",
+        arguments_json=canonical_arguments({"action": "send", "message": message}),
+    )
+    agent = _live_agent(toolkit=MatrixMessageTools(), toolkit_name="matrix_message", gate=ToolGate.POLICY)
+    context = replace(_turn_context(_code_config()), _matrix_reply_available=True)
+    send = cast("AsyncMock", context.client.room_send)
+    send.return_value = nio.RoomSendResponse("$sent", _ROOM)
+    cast("AsyncMock", context.conversation_reader.latest_thread_event_id).return_value = _THREAD
+    try:
+        assert await manager.request_scheduled_call_approval(
+            binding,
+            approver_user_id=_REQUESTER,
+            scheduled_for_text="9:00 AM EDT",
+            any_arguments_offered=False,
+        )
+        assert (await _decide(manager, "approved")).consumed
+        assert await _arm(manager) == "armed"
+
+        result = await _run(manager, agent, context=context)
+
+        assert isinstance(result, str)
+        assert json.loads(result).get("event_id") == "$sent", result
+        send.assert_awaited_once()
+        sent = send.await_args.kwargs
+        assert sent["room_id"] == _ROOM
+        assert sent["content"]["body"] == message
+        assert sent["content"]["m.relates_to"]["event_id"] == _THREAD
+        assert await _binding_column(journal, "outcome") == "completed"
     finally:
         await manager.shutdown()
 
