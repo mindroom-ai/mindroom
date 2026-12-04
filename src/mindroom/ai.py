@@ -68,7 +68,7 @@ from mindroom.hooks import (
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import EMPTY_META, Message, wake_prompt_event
+from mindroom.llm.messages import EMPTY_META, Message, is_parent_steering_message, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -103,6 +103,7 @@ from mindroom.response_turn import (
     build_llm_request_log_context,
     build_matrix_run_metadata,
     collect_streamed_response_content,
+    completed_attempt_followup,
     is_empty_reply,
     pause_without_approval_error,
     paused_attempt_from_response,
@@ -136,7 +137,6 @@ from mindroom.tool_system.runtime_context import (
     get_tool_runtime_context,
     tool_runtime_context,
 )
-from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from mindroom.usage.storage import carry_request_usage
 
@@ -156,7 +156,7 @@ if TYPE_CHECKING:
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.events import RunEvent
+    from mindroom.llm.events import ReportedCall, RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
@@ -524,6 +524,11 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
     )
 
 
+def _reload_stop_text(controls: Sequence[ReportedCall]) -> str | None:
+    """Return the visible explanation when a config reload ended this attempt."""
+    return next((call.result for call in controls if call.tool_name == CONFIG_RELOAD_CALL), None)
+
+
 def _before_persist_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
@@ -541,27 +546,28 @@ def _before_persist_attempt(
     if budget is None and control is None:
         return
 
-    ctx = run_context.turn
-    is_empty = _is_empty_reply(state, record)
-    can_retry = (
-        is_empty and run.can_retry_empty_reply and not (ctx.allow_no_report_response or reply_ended_for_follow_up())
+    controls = cli_control_calls(record.run_id)
+    stopped = _reload_stop_text(controls)
+    is_empty = not stopped and _is_empty_reply(state, record)
+    followup = completed_attempt_followup(
+        run_context.turn,
+        run,
+        continuation,
+        is_empty=is_empty,
+        tool_executions=record.tools or (),
+        control_calls=() if stopped else controls,
     )
-    can_continue = False
-    if not is_empty and (budget is None or budget.stop_reason is None):
-        controls = cli_control_calls(record.run_id)
-        if not any(call.tool_name == CONFIG_RELOAD_CALL for call in controls):
-            can_continue = (
-                continuation_decision_from_tools(
-                    (*stopped_calls(record.tools or ()), *controls),
-                    original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
-                    continuation_count=run.continuation_count,
-                ).continuation
-                is not None
+    if control is not None:
+        if followup.retry_empty:
+            # The retry will not replay this run. Keep the delivered steering as ordinary request input.
+            run.retry_messages = tuple(
+                message
+                for message in record.messages
+                if not message.from_history and is_parent_steering_message(message)
             )
-    will_continue = (can_retry or can_continue) and (budget is None or not budget.stop_if_exhausted())
-    if control is not None and not will_continue:
-        control.settle()
-    if is_empty and budget is not None and budget.stop_reason is not None:
+        elif not followup.will_continue:
+            control.settle()
+    if is_empty and budget is not None and budget.stops_response:
         # Persist the user prompt without teaching the next request to give an empty assistant answer.
         blank = [message for message in record.messages if message.role == "assistant"]
         carry_request_usage(record, blank)
@@ -586,7 +592,7 @@ def _begin_attempt(
             run_context.turn,
             record,
             is_empty=_is_empty_reply(stream_state, record)
-            and (run.model_call_budget is None or run.model_call_budget.stop_reason is None),
+            and (run.model_call_budget is None or not run.model_call_budget.stops_response),
         ),
         usage_kind=run_context.turn.usage_kind,
     )
@@ -1240,6 +1246,7 @@ async def _prepare_agent_run_context(
     on_model_resolved: Callable[[str], None] | None = None,
     model_call_budget: ModelCallBudget | None = None,
     loop_control: TurnLoopControl | None = None,
+    retry_messages: tuple[Message, ...] = (),
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
     model_name = continuation.active_model_name or ctx.active_model_name
@@ -1248,6 +1255,7 @@ async def _prepare_agent_run_context(
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
+        runtime_context_messages=(*ctx.runtime_context_messages, *retry_messages),
         prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
@@ -1756,6 +1764,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 on_model_resolved=sinks.on_model_resolved,
                 model_call_budget=run.model_call_budget,
                 loop_control=sinks.loop_control,
+                retry_messages=run.take_retry_messages(),
             )
         except Exception as e:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="preparation_failed"):
@@ -1852,15 +1861,14 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             return
 
         control_calls = cli_control_calls(attempt.run_id)
-        stopped = next((call.result for call in control_calls if call.tool_name == CONFIG_RELOAD_CALL), None)
-        if stopped:
+        if stopped := _reload_stop_text(control_calls):
             # The run stopped after the refused call, before the model could answer: the reply ends with why.
             shown = state.assistant_text
             state.assistant_text = append_stream_text(shown, stopped, separate=True)
             yield TextDelta(state.assistant_text[len(shown) :])
         is_empty = _is_empty_reply(state, record)
         budget = run.model_call_budget
-        explicit_stop = budget is not None and budget.stop_reason is not None
+        explicit_stop = budget is not None and budget.stops_response
         completed_without_output = (
             not explicit_stop
             and not reply_ended_for_follow_up()

@@ -936,7 +936,6 @@ depends_on = [
     "mindroom.agent_cli.events",
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.minimal_agent",
-    "mindroom.turn_continuation",
     "mindroom.turn_model",
     "mindroom.usage.storage",
     "mindroom.config.resolution",
@@ -1082,7 +1081,6 @@ visibility = [
 path = "mindroom.turn_continuation"
 depends_on = []
 visibility = [
-    "mindroom.ai",
     "mindroom.agent_cli.cli_approval_recovery",
     "mindroom.response_turn",
     "mindroom.delegation.execution",

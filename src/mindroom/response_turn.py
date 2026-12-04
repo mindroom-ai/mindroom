@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.turn_continuation import ModelSwitchContinuation
     from mindroom.usage.storage import IndependentUsageKind
     from mindroom.workers.models import WorkerSandboxConfig
 
@@ -577,12 +578,19 @@ class TurnRunState:
     model_call_budget: ModelCallBudget | None = None
     continuation_count: int = 0
     empty_response_retried: bool = False
+    # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
+    retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
 
     @property
     def can_retry_empty_reply(self) -> bool:
         """Whether the driver can spend another attempt on an empty reply."""
         return not self.empty_response_retried and self.continuation_count < TURN_CONTINUATION_LIMIT
+
+    def take_retry_messages(self) -> tuple[Message, ...]:
+        """Consume the already-delivered input carried into the next attempt."""
+        messages, self.retry_messages = self.retry_messages, ()
+        return messages
 
     def partial_snapshot(self) -> TurnPartialSnapshot:
         """Return the running attempt's partial output, empty while no attempt runs."""
@@ -999,13 +1007,10 @@ def _settle_empty_run(
     ctx: ResponseTurnContext,
     run: TurnRunState,
     resolution: CompletedAttempt,
-) -> bool:
-    """Log the empty completed run, which was never stored as a turn; return whether one retry is granted.
-
-    The one-shot retry borrows a continuation slot so the outer loop's iteration
-    budget stays authoritative; a granted retry drops the spent attempt exactly
-    like the continuation handoff.
-    """
+    *,
+    retry: bool,
+) -> None:
+    """Log the empty run and, if retrying, drop the spent attempt without losing its usage."""
     logger.warning(
         "model_returned_empty_response",
         entity=ctx.entity_label,
@@ -1013,11 +1018,9 @@ def _settle_empty_run(
         run_id=resolution.run_id,
         output_tokens=resolution.usage.tokens.output_tokens if resolution.usage is not None else None,
     )
-    if not run.can_retry_empty_reply:
-        return False
-    run.empty_response_retried = True
-    _drop_spent_attempt(ctx, run, resolution)
-    return True
+    if retry:
+        run.empty_response_retried = True
+        _drop_spent_attempt(ctx, run, resolution)
 
 
 def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution: CompletedAttempt) -> None:
@@ -1137,13 +1140,53 @@ class _CompletionSettle:
     reports_nothing: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _CompletedAttemptFollowup:
+    """What a completed attempt needs before its turn can settle."""
+
+    retry_empty: bool = False
+    quiet_empty: bool = False
+    model_switch: ModelSwitchContinuation | None = None
+    limit_message: str | None = None
+
+    @property
+    def will_continue(self) -> bool:
+        """Whether the turn still needs to make another attempt."""
+        return self.retry_empty or self.model_switch is not None
+
+
+def completed_attempt_followup(
+    ctx: ResponseTurnContext,
+    run: TurnRunState,
+    continuation: TurnContinuationRunState,
+    *,
+    is_empty: bool,
+    tool_executions: Sequence[ToolExecution] = (),
+    control_calls: Sequence[ReportedCall] = (),
+) -> _CompletedAttemptFollowup:
+    """Use the same follow-up rules before persisting an attempt and when settling it."""
+    budget = run.model_call_budget
+    if budget is not None and budget.stops_response:
+        return _CompletedAttemptFollowup()
+    if is_empty:
+        quiet = ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up()
+        retry = not quiet and run.can_retry_empty_reply and (budget is None or not budget.stop_if_exhausted())
+        return _CompletedAttemptFollowup(retry_empty=retry, quiet_empty=quiet)
+    decision = continuation_decision_from_tools(
+        (*stopped_calls(tool_executions), *control_calls),
+        original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
+        continuation_count=run.continuation_count,
+    )
+    if decision.continuation is not None and budget is not None and budget.stop_if_exhausted():
+        return _CompletedAttemptFollowup()
+    return _CompletedAttemptFollowup(model_switch=decision.continuation, limit_message=decision.limit_message)
+
+
 def _settle_completed_attempt(
     ctx: ResponseTurnContext,
     run: TurnRunState,
     resolution: CompletedAttempt,
     continuation: TurnContinuationRunState,
-    *,
-    continuation_count: int,
 ) -> _CompletionSettle:
     """Settle one completed attempt into a record/deliver plan or a continuation."""
     if resolution.owner_run is not None:
@@ -1156,13 +1199,21 @@ def _settle_completed_attempt(
         recorded_tools=resolution.completed_tools,
         response_text=resolution.response_text,
     )
-    budget = run.model_call_budget
-    if budget is not None and budget.stop_reason is not None:
+    followup = completed_attempt_followup(
+        ctx,
+        run,
+        continuation,
+        is_empty=resolution.is_empty,
+        tool_executions=resolution.tool_executions,
+        control_calls=resolution.control_calls,
+    )
+    if run.model_call_budget is not None and run.model_call_budget.stops_response:
         return settled
     if resolution.is_empty:
-        if ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up():
+        if followup.quiet_empty:
             return _CompletionSettle(keep_going=False, continuation=continuation)
-        if _settle_empty_run(ctx, run, resolution):
+        _settle_empty_run(ctx, run, resolution, retry=followup.retry_empty)
+        if followup.retry_empty:
             return _CompletionSettle(keep_going=True, continuation=continuation.next_attempt())
         # The notice falls through: run metadata and recorder completion
         # still apply to this notice-only turn.
@@ -1171,23 +1222,15 @@ def _settle_completed_attempt(
             continuation=continuation,
             response_text=ai_runtime.EMPTY_RESPONSE_NOTICE,
         )
-    decision = continuation_decision_from_tools(
-        (*stopped_calls(resolution.tool_executions), *resolution.control_calls),
-        original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
-        continuation_count=continuation_count,
-    )
-    if decision.continuation is not None and (budget is None or not budget.stop_if_exhausted()):
+    if (switch := followup.model_switch) is not None:
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
-            continuation=continuation.advance(
-                continuation_prompt=decision.continuation.prompt,
-                active_model_name=decision.continuation.model_name,
-            ),
+            continuation=continuation.advance(continuation_prompt=switch.prompt, active_model_name=switch.model_name),
         )
-    if decision.limit_message is not None:
+    if followup.limit_message is not None:
         if not resolution.has_visible_content:
-            settled = replace(settled, recorded_text=decision.limit_message, response_text=decision.limit_message)
+            settled = replace(settled, recorded_text=followup.limit_message, response_text=followup.limit_message)
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
         # An approval resume already streamed its final text. Tool presentation is not semantic prose.
         settled = replace(settled, response_text="", reports_nothing=True)
@@ -1323,7 +1366,6 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
                     run,
                     resolution,
                     continuation,
-                    continuation_count=continuation_count,
                 )
                 continuation = settle.continuation
                 keep_going = settle.keep_going

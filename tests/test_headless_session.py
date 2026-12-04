@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import headless, logging_config
+from mindroom import ai, headless, logging_config
 from mindroom.agent_cli.lifetime import CliTurnLifetime
 from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS
 from mindroom.headless import HeadlessConfigError, run_turn
@@ -82,6 +82,37 @@ async def test_empty_reply_retry_spends_the_same_budget(
     assert result.error is None
     assert (result.stop_reason, result.text) == (("max_model_calls", "") if limit == 1 else ("completed", "Recovered"))
     assert result.model_calls == len(model.requests) == limit
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_retry_keeps_steering_from_its_discarded_attempt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty attempt does not discard steering that its request already read."""
+    preparing, proceed = asyncio.Event(), asyncio.Event()
+
+    async def turn_start_context() -> tuple[Message, ...]:
+        preparing.set()
+        await proceed.wait()
+        return ()
+
+    monkeypatch.setattr(ai, "turn_start_job_context_messages", turn_start_context)
+    model = ScriptedModel([answer(""), answer("Recovered")])
+    install_model_providers(monkeypatch, {"default": model})
+    note = "Keep it short."
+    async with headless.HeadlessSession(_config(tools=[]), agent="coder", storage=tmp_path) as session:
+        send = asyncio.create_task(session.send("Hello", max_model_calls=2))
+        await asyncio.wait_for(preparing.wait(), timeout=5)
+        session.steer(note)
+        proceed.set()
+        result = await send
+
+    assert (result.text, result.stop_reason, result.model_calls) == ("Recovered", "completed", 2)
+    first, retry = model.requests
+    assert _sent(first, "user").count(note) == 1
+    assert _sent(retry, "user").count(note) == 1
+    assert result.undelivered_steers == ()
 
 
 @pytest.mark.asyncio
@@ -374,11 +405,13 @@ async def test_empty_reply_budget_does_not_hide_retry_failure(
         assert result.model_calls == limit
         if limit == 2:
             assert result.stop_reason == "error"
+            assert (result.completed, result.failed) == (False, True)
             assert result.error is not None
             assert result.error.type == "provider_unavailable"
             assert result.text
         else:
             assert (result.stop_reason, result.text, result.error) == ("max_model_calls", "", None)
+            assert (result.completed, result.failed) == (True, False)
             assert (await session.send("Continue")).text == "Continued"
             replay = model.requests[-1]
             assert "Keep this prompt" in _sent(replay, "user")
@@ -562,6 +595,14 @@ async def test_steering_is_sized_with_the_next_request(
             assert len(model.requests) == 3
             assert note in _sent(model.requests[-1], "user")
             assert all(message.role != "tool" for message in model.requests[-1].messages)
+
+
+@pytest.mark.asyncio
+async def test_session_exit_before_enter_reports_that_the_session_was_not_entered(tmp_path: Path) -> None:
+    """An unentered session has no owning event loop to compare against."""
+    session = headless.HeadlessSession(_config(tools=[]), agent="coder", storage=tmp_path)
+    with pytest.raises(RuntimeError, match="HeadlessSession was not entered"):
+        await session.__aexit__(None, None, None)
 
 
 @pytest.mark.asyncio

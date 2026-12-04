@@ -95,11 +95,16 @@ class ModelCallBudget:
         """Whether starting another request would exceed the turn's limit."""
         return self.limit is not None and self.started >= self.limit
 
+    @property
+    def stops_response(self) -> bool:
+        """Whether a caller stop, rather than the loop's tool guard, ends the response itself."""
+        return self.stop_reason in ("max_model_calls", "interrupted")
+
     def stop_if_exhausted(self) -> bool:
         """Record why a retry or continuation cannot start, preserving any earlier stop."""
-        if self.stop_reason is None and self.exhausted:
+        if not self.stops_response and self.exhausted:
             self.stop_reason = "max_model_calls"
-        return self.stop_reason is not None
+        return self.stops_response
 
 
 @dataclass

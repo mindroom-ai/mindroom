@@ -400,7 +400,10 @@ class HeadlessSession:
         _exc: BaseException | None,
         _tb: TracebackType | None,
     ) -> None:
-        """Release resources on the entering loop, after any active send has finished."""
+        """Release resources on the entering loop, cancelling and draining any active send first."""
+        if self._loop is None:
+            msg = "HeadlessSession was not entered"
+            raise RuntimeError(msg)
         self._check_loop()
         self._closing = True
         opened, self._open = self._open, None
@@ -478,10 +481,11 @@ class HeadlessSession:
         error = ai_run_error_from_metadata(metadata) or (
             result.failed.error_info if result.failed is not None else None
         )
+        failed = result.stop_reason == "error"
         return HeadlessResult(
             text=result.text,
-            completed=result.completed is not None,
-            failed=result.failed is not None,
+            completed=not failed,
+            failed=failed,
             tool_calls=metadata.get(AI_RUN_METADATA_KEY, {}).get("tools", {}).get("count", 0),
             run_metadata=metadata,
             stop_reason=result.stop_reason,

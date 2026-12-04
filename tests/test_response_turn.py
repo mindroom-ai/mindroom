@@ -14,6 +14,7 @@ from structlog.testing import capture_logs
 
 from mindroom import constants
 from mindroom import response_turn as response_turn_module
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE
 from mindroom.constants import (
     MATRIX_EVENT_ID_METADATA_KEY,
@@ -1484,6 +1485,24 @@ def test_streaming_external_cancel_without_recorder_persists_snapshot(
     assert run_id == "run-live"
 
 
+def test_tool_request_guard_does_not_bypass_the_empty_reply_policy() -> None:
+    """The tool guard is not an explicit caller stop; an empty reply still retries."""
+    seen: list[str | None] = []
+
+    async def attempt(_run: TurnRunState, continuation: TurnContinuationRunState) -> CompletedAttempt:
+        seen.append(continuation.active_run_id)
+        if len(seen) == 1:
+            return CompletedAttempt(is_empty=True, run_id="empty")
+        return CompletedAttempt(response_text="Recovered")
+
+    chunks = _run_turn(
+        _streamed(attempt),
+        sinks=TurnSinks(model_call_budget=ModelCallBudget(stop_reason="max_tool_calls")),
+    )
+    assert chunks == ["notice:Recovered"]
+    assert len(seen) == 2
+
+
 def test_streaming_no_report_empty_run_completes_without_retry_or_notice() -> None:
     """An allowed streamed empty completion records success without yielding a notice."""
     recorder = _FakeTurnRecorder()
@@ -1738,7 +1757,18 @@ def test_streaming_unexpected_error_yields_its_shaped_error_text() -> None:
     )
 
     assert chunks == ["chunk", FailedReply("shaped: boom", error)]
-    assert failures == [HandledAttempt(FailedReply("shaped: boom", error))]
+    assert failures == [
+        HandledAttempt(
+            FailedReply("shaped: boom", error),
+            error_info={
+                "kind": "runtime_error",
+                "title": "Reply failed",
+                "summary": "boom",
+                "retryable": False,
+                "fallback": "shaped: boom",
+            },
+        ),
+    ]
 
 
 def test_streaming_completed_response_text_is_emitted_after_settle() -> None:

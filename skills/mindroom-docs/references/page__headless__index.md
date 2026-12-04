@@ -53,8 +53,8 @@ Each `run_turn()` call starts a new conversation, and the agent does not write m
 | Field | Meaning |
 |---|---|
 | `text` | The reply, without tool calls. |
-| `completed` | Whether the turn completed. |
-| `failed` | Whether the turn failed with `text` as its error reply, such as a provider error. |
+| `completed` | Whether the turn ended without an error, including budget stops and interrupts. |
+| `failed` | Whether `stop_reason` is `"error"`, with `text` as the error reply. |
 | `tool_calls` | How many tool calls the agent itself made in the attempt that ended the turn; its subagents' calls are not counted. |
 | `run_metadata` | The run metadata MindRoom stores with a reply, including the model, usage, and cost. |
 | `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"interrupted"`, or `"error"`. |
@@ -87,9 +87,9 @@ async def converse(config):
 
 `send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`. A non-`None` option overrides the session default for that send only.
 
-Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
+Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 
-Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels that send and waits for it to stop before releasing resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
+Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
 
 ## Run a Python workflow
 
@@ -170,7 +170,7 @@ As in the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/#limitat
 ## MCP servers
 
 Headless turns can use non-OAuth [MCP](https://docs.mindroom.chat/mcp/) servers over `stdio`, `sse`, or `streamable-http`.
-Each turn connects only to enabled servers used by the lead or its reachable subagents and disconnects on exit, including on cancellation.
+MindRoom connects only to enabled servers used by the lead or its reachable subagents. `run_turn()` and `run_workflow()` disconnect on exit, including on cancellation. `HeadlessSession` reuses its MCP connections across `send()` calls and closes them when the session exits.
 If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
 `validate_config` checks the settings without connecting to any server.
 
@@ -192,7 +192,7 @@ These functions are available to standard and minimal agents, Code Mode, and wor
 They run in the calling process with its permissions, and MindRoom does not connect or close them; toolkits with `requires_connect=True` are not supported.
 
 Pass `hooks=[callback]` with async functions decorated with [`@hook`](https://docs.mindroom.chat/hooks/) to add tool hooks without installing a plugin.
-Each callback follows its decorator's priority and filters alongside configured plugin hooks, and its context reports active only while that turn or workflow is running.
+Each callback follows its decorator's priority and filters alongside configured plugin hooks. Its context remains active until the owning `run_turn()`, `run_workflow()`, or `HeadlessSession` exits. For a session, the lifetime spans all `send()` calls even though callbacks run only during a send.
 
 ## Subagents
 
