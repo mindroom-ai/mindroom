@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+__all__ = ["workspace_changes"]
+
 logger = get_logger(__name__)
 
 _INTERVAL_SECONDS = 0.15

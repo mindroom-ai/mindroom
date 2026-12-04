@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.microsoft_graph import GraphSession
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MicrosoftOneNoteTools"]
+
 _ReadAction = Literal["list_notebooks", "list_sections", "list_pages", "get_page"]
 _WriteAction = Literal["create_page", "append_to_page"]
 _WRITE_ALLOWED_ARGS: dict[str, frozenset[str]] = {

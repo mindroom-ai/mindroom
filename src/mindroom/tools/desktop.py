@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
     from mindroom.custom_tools.desktop import DesktopTools
 
+__all__ = ["desktop_tools"]
+
 
 # LEGACY_COMPAT: Tool approval rules and scripts matching desktop(action="run_shell").
 # Legacy format: tool_approval rules/scripts targeting tool_name == "desktop" (including action == "run_shell", command, cwd, and mindroom_output_path).

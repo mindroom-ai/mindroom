@@ -24,6 +24,17 @@ if TYPE_CHECKING:
     from mindroom.runtime_protocols import SupportsConfig
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 
+__all__ = [
+    "JobCancelRequest",
+    "cancel_jobs_command",
+    "cancel_room_jobs",
+    "cancel_stopped_reply_jobs",
+    "conversation_jobs",
+    "handle_job_cancel_event",
+    "jobs_listing",
+    "person_may_cancel",
+]
+
 
 @dataclass(frozen=True)
 class JobCancelRequest:

@@ -31,6 +31,14 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "authorize_prepared_tool_call",
+    "check_prepared_catalog_authority",
+    "require_original_toolkit",
+    "required_approval_tool_names",
+    "validate_approval_tool_owners",
+]
+
 # Fields of an agent's own entry that shape only its prompt and model, never the toolkits a prepared catalog built or
 # their permissions. Every other field of the entry, and any config section `_catalog_authority` does not name,
 # including one added later, counts as the catalog's authority.

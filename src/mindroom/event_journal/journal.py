@@ -77,6 +77,37 @@ if TYPE_CHECKING:
 
     from .backend import Row, Transaction
 
+__all__ = [
+    "admit_ingestion_batch",
+    "admit_snapshotting_source",
+    "admitted_membership_owner",
+    "admitted_thread_id",
+    "claim_semantic_consumer",
+    "has_pending_for_conversation",
+    "ingestion_membership_position",
+    "install_hydration_chunk",
+    "install_room_history_recovery_chunk",
+    "is_pending",
+    "is_settled",
+    "load",
+    "pending",
+    "pending_among",
+    "pending_thread_events_after",
+    "read_generation",
+    "record_follow_up_turn_restrictions",
+    "redact_for_agent",
+    "response_recovery_state",
+    "revise_pending",
+    "room_history_recovery",
+    "settle_many",
+    "settle_room_history_recovery",
+    "settle_runtime_sources_of",
+    "settle_turn_sources",
+    "store_generation",
+    "unsettled_event_ids",
+    "validate_ingestion_batch_admission",
+]
+
 logger = get_logger(__name__)
 
 _JOURNAL_COLUMNS = """

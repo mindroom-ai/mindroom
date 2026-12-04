@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.event_sources import ExternalMatchValue
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
+__all__ = ["migrate_legacy_slack_watches"]
+
 logger = get_logger(__name__)
 
 _LEGACY_MIGRATION_NAME = "slack_watches_v1"

@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["YouTubeTools"]
+
 logger = get_logger(__name__)
 
 _YOUTUBE_OEMBED_URL = "https://www.youtube.com/oembed"

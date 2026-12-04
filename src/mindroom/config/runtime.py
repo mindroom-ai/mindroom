@@ -59,6 +59,15 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugin_imports import SkippedPlugin
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = [
+    "load_config",
+    "load_config_or_user_error",
+    "validate_config_with_runtime",
+    "validate_config_with_runtime_tools",
+    "validate_loaded_config_source",
+    "validate_tool_registry",
+]
+
 _APPROVED_EGRESS_ENABLED_ENV = "MINDROOM_APPROVED_EGRESS_ENABLED"
 
 logger = get_logger(__name__)

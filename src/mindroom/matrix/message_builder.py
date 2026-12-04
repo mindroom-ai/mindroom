@@ -22,6 +22,16 @@ from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
 from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
 from mindroom.matrix.identity import valid_matrix_server_name
 
+__all__ = [
+    "build_matrix_edit_content",
+    "build_message_content",
+    "build_reaction_content",
+    "build_thread_relation",
+    "markdown_fenced_code_ranges",
+    "markdown_to_html",
+    "opens_with_markdown_block",
+]
+
 # Standard Matrix-safe HTML tags.
 _GENERAL_FORMATTED_BODY_TAGS = frozenset(
     {

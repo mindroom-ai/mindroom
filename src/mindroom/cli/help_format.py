@@ -10,6 +10,8 @@ from typer.core import TyperCommand, TyperGroup
 if TYPE_CHECKING:
     import click
 
+__all__ = ["PanelOrderedGroup", "apply_help_theme", "examples"]
+
 # Command panels in the order help pages show them; commands without a panel come first.
 _HELP_PANELS = (
     # Top level

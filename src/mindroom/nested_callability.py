@@ -10,6 +10,8 @@ from mindroom.delegation.state import is_delegate_toolkit_function
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["inline_nested_callable"]
+
 
 def inline_nested_callable(function: ToolFunction) -> bool:
     """Keep approvals, native-only calls, run control, job controls, and child runs with the reply."""

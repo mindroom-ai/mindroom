@@ -28,6 +28,12 @@ if TYPE_CHECKING:
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "SemanticFileMemoryIndexUnavailableError",
+    "schedule_semantic_file_memory_refresh",
+    "search_semantic_file_memories",
+]
+
 logger = get_logger(__name__)
 _SEMANTIC_TIMING_PREFIX = "system_prompt_assembly.memory_search.semantic"
 

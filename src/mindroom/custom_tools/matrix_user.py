@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
     type _Run = Callable[[nio.AsyncClient, MatrixUserActor], Awaitable[dict[str, object]]]
 
+__all__ = ["MatrixUserTools"]
+
 _NOT_SET_UP = "matrix_user is not set up: the runtime has no MATRIX_USER_APPSERVICE_TOKEN."
 _NOT_THIS_AGENT = "matrix_user acts only for the agent it was built for."
 _READ_ACTIONS = frozenset({"rooms", "messages", "search", "room", "people", "download"})

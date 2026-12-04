@@ -14,6 +14,16 @@ from mindroom.matrix_identifiers import is_concrete_matrix_user_id, storable_mat
 from mindroom.origins import deployment_origin, local_api_origin, normalized_origin
 from mindroom.requester_identity import runtime_matrix_domain
 
+__all__ = [
+    "MatrixOpenIDError",
+    "MatrixOpenIDToken",
+    "homeserver_binds_openid_audience",
+    "homeserver_openid_binding",
+    "openid_audience",
+    "verify_matrix_openid",
+    "verify_unbound_matrix_openid",
+]
+
 # MindRoom's Tuwunel fork binds tokens to this audience (`io.mindroom.openid_audience`); other homeservers ignore it.
 _AUDIENCE_PARAM = "io.mindroom.audience"
 # The fork lists this in `/_matrix/client/versions` `unstable_features` while it binds tokens.

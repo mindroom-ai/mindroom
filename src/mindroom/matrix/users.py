@@ -37,6 +37,20 @@ from mindroom.matrix.identity import MatrixID, managed_account_key, parse_curren
 from mindroom.matrix.state import MatrixAccount, matrix_state_for_runtime, update_matrix_state
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
 
+__all__ = [
+    "INTERNAL_USER_ACCOUNT_KEY",
+    "INTERNAL_USER_AGENT_NAME",
+    "AgentMatrixUser",
+    "ManagedAccountProvisioningRequest",
+    "create_agent_http_client",
+    "create_agent_user",
+    "load_agent_user",
+    "login_agent_http_client",
+    "login_agent_owned_session",
+    "preflight_managed_account_provisioning",
+    "throwaway_agent_session",
+]
+
 logger = get_logger(__name__)
 
 _ONE_TIME_SESSION_LOGOUT_TIMEOUT_SECONDS = 10

@@ -60,6 +60,38 @@ if TYPE_CHECKING:
     from mindroom.api.connections_session_cookie import ConnectionsSession
     from mindroom.constants import EnvValueSource, RuntimePaths
 
+__all__ = [
+    "CONNECTIONS_SIGN_IN_REQUIRED",
+    "ApiAuthState",
+    "allow_connections_session_for_oauth_flow",
+    "authenticate_user",
+    "browser_origin",
+    "clear_auth_session",
+    "complete_platform_sso",
+    "create_auth_session",
+    "dashboard_cors_origins",
+    "dashboard_host_public_origin",
+    "dashboard_link",
+    "dashboard_requires_credential",
+    "is_administrator",
+    "login_redirect_for_request",
+    "non_administrator_chat_redirect",
+    "oauth_callback_hostname",
+    "request_has_frontend_access",
+    "request_path_with_query",
+    "require_budget_service",
+    "require_connections_user",
+    "require_operator_key",
+    "require_personal_user",
+    "require_same_origin",
+    "require_usage_service",
+    "router",
+    "sanitize_next_path",
+    "standalone_login",
+    "trusted_upstream_email_to_matrix_user_id",
+    "verify_user",
+]
+
 logger = get_logger(__name__)
 router = APIRouter(tags=["auth"])
 

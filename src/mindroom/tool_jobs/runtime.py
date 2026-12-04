@@ -76,6 +76,43 @@ if TYPE_CHECKING:
     from mindroom.event_journal import EventJournalStore, SavedToolJob, ToolJobStore
     from mindroom.tool_jobs.execution_authority import JobTool
 
+__all__ = [
+    "FOLLOW_UP_ID_PREFIX",
+    "JOB_TURN_RESTRICTIONS_KEY",
+    "PRE_EXECUTION_APPROVAL_KEY",
+    "SOURCE_TURN_FIELDS",
+    "SOURCE_TURN_KEY",
+    "AcknowledgeWait",
+    "BackgroundJob",
+    "BackgroundOutcome",
+    "EncodedResultPayload",
+    "JobAccessError",
+    "JobClaim",
+    "JobGrant",
+    "JobRecoveryBlockedError",
+    "JobSpec",
+    "JobUnavailableError",
+    "JobWaitingOn",
+    "ManagedJobToolkit",
+    "ToolJobRuntime",
+    "call_job_id",
+    "describe_job",
+    "format_job_handle",
+    "is_workflow_node_job",
+    "job_summary",
+    "job_turn_restrictions",
+    "job_visible_to_current_follow_up",
+    "parent_channel",
+    "register_background_runtime",
+    "saved_jobs",
+    "undelivered_workflow_jobs",
+    "validate_source_turn",
+    "waited_for_approval",
+    "waited_for_user",
+    "workflow_job_admission",
+    "workflow_job_standing",
+]
+
 type _HumanWaitKind = Literal["secret", "desktop", "user"]
 type JobWaitingOn = Literal["approval", "secret", "desktop", "user"]
 type _OutcomeStatus = Literal["completed", "failed", "cancelled", "denied", "interrupted"]

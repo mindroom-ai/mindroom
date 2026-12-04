@@ -11,6 +11,8 @@ from baidusearch.baidusearch import search
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
 
+__all__ = ["BaiduSearchTools"]
+
 logger = get_logger(__name__)
 
 

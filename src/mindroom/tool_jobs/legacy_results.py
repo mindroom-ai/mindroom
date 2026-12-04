@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+__all__ = ["LEGACY_TOOL_VALUE_TAG", "drop_legacy_payload_fields"]
+
 # LEGACY_COMPAT: Tool-job result payloads saved by the Agno-based tool executor.
 # Legacy format: the payload's field mapping also holds `elapsed` (the call's duration), `replay` (each drained stream
 # item's text length and its Agno run event under a class path such as `agno.run.agent.RunContentEvent`), and

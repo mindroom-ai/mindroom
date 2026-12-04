@@ -23,6 +23,17 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import FileAccess
 
+__all__ = [
+    "AuthorizedFile",
+    "UploadSourceError",
+    "agent_file_access",
+    "checked_upload_source",
+    "open_upload_source",
+    "read_upload_source",
+    "resolve_agent_file",
+    "write_agent_file",
+]
+
 
 @dataclass(frozen=True)
 class AuthorizedFile:

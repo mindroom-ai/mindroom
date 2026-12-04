@@ -68,6 +68,18 @@ if TYPE_CHECKING:
     )
     from mindroom.event_journal.approval_signals import DecidedCard
 
+__all__ = [
+    "RUNTIME_NOT_READY_REASON",
+    "ApprovalActionResult",
+    "ApprovalManager",
+    "ToolApprovalTransportError",
+    "UnverifiableApprovalCardError",
+    "approval_card_store",
+    "get_approval_store",
+    "initialize_approval_store",
+    "shutdown_approval_manager",
+]
+
 _ResolutionStatus = Literal["approved", "denied"]
 
 _STARTUP_RECOVERY_SCAN_PAGE = 256

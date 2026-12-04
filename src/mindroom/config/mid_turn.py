@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold, reject_disabled_judgment
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = ["MidTurnConfig"]
+
 
 class MidTurnConfig(BaseModel):
     """Choose whether an agent's active turn may finish before handling queued messages."""

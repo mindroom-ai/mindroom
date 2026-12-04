@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = ["ThreadHistoryResult", "thread_history_result"]
+
 type _ThreadHistoryDiagnosticValue = str | int | float | bool
 
 

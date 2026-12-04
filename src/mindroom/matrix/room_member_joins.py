@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal import DispatchView
 
+__all__ = ["RoomMemberJoin", "RoomMemberLeave", "emit_room_member_join_at_least_once", "room_member_left_from_event"]
+
 
 @dataclass(frozen=True, slots=True)
 class RoomMemberJoin:

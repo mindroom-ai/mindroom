@@ -16,6 +16,13 @@ from mindroom.runtime_env_policy import (
     MATRIX_MANAGED_ACCOUNT_AUTH_ENV,
 )
 
+__all__ = [
+    "ManagedAccountAuth",
+    "login_appservice_credentials",
+    "register_appservice_user",
+    "resolve_managed_account_auth",
+]
+
 _ManagedAccountAuthMode = Literal["password", "appservice"]
 
 _APPSERVICE_LOGIN_TYPE = "m.login.application_service"

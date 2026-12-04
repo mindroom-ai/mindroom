@@ -42,6 +42,9 @@ if TYPE_CHECKING:
         PrincipalStore,
     )
     from mindroom.event_journal.matrix_delivery import ResolveDelivered, SendDelivery
+
+__all__ = ["ApprovalMatrixTransport"]
+
 logger = get_logger(__name__)
 
 _UNAVAILABLE_NOTICE_APPROVAL_ID_KEY = "io.mindroom.approval_unavailable_id"

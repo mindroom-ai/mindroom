@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["OnboardingRateLimiter"]
+
 
 class OnboardingRateLimiter:
     """Enforce aggregate and per-source accepted-request limits."""

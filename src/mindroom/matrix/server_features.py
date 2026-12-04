@@ -7,6 +7,8 @@ import aiohttp
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.logging_config import get_logger
 
+__all__ = ["homeserver_unstable_features"]
+
 logger = get_logger(__name__)
 
 

@@ -20,6 +20,8 @@ from mindroom.tools.native_helpers import validate_action_params
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["ThreadSnoozeTools"]
+
 _NOT_A_DATETIME = "until must be an ISO-8601 datetime."
 _SnoozeAction = Literal["snooze", "unsnooze"]
 _ALLOWED_PARAMS: dict[str, frozenset[str]] = {

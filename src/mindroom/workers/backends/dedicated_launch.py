@@ -28,6 +28,14 @@ from mindroom.tool_system.worker_routing import WORKER_SHARED_CREDENTIALS_DIRNAM
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+__all__ = [
+    "DedicatedWorkerLayout",
+    "dedicated_worker_runner_env",
+    "dedicated_worker_startup_manifest_hash",
+    "dedicated_worker_startup_runtime_paths",
+    "write_dedicated_worker_startup_manifest",
+]
+
 
 @dataclass(frozen=True, slots=True)
 class DedicatedWorkerLayout:

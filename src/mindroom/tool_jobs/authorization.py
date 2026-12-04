@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["authority_snapshot", "locally_allowed", "toolkit_authority", "toolkit_offered"]
 
 # LEGACY_COMPAT: Pre-upgrade read-only knowledge_graph function names retained so saved read jobs
 # stay authorized when `knowledge_graph_edits=False`, while unknown or retired edit jobs fail closed.

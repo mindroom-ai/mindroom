@@ -33,6 +33,43 @@ if TYPE_CHECKING:
     from mindroom.llm.events import ReportedCall, ToolCallOrigin
     from mindroom.llm.runs import ToolExecution
 
+__all__ = [
+    "CollectedStreamPresentation",
+    "FailedReply",
+    "StreamInputChunk",
+    "StreamingToolTracker",
+    "StructuredStreamChunk",
+    "ToolTraceEntry",
+    "append_stream_text",
+    "body_with_tool_tags",
+    "body_without_tool_markers",
+    "build_tool_trace_content",
+    "complete_pending_tool_block",
+    "deserialize_tool_trace",
+    "ensure_visible_tool_marker_spacing",
+    "format_tool_combined",
+    "format_tool_completed_event",
+    "format_tool_started_event",
+    "has_placeholder_body",
+    "has_tool_trace",
+    "html_block_spans",
+    "is_visible_tool_marker_line",
+    "message_tool_trace",
+    "remap_visible_tool_marker_indices",
+    "renumbered_tool_trace",
+    "serialize_tool_trace",
+    "serialize_tool_trace_entry",
+    "strip_visible_tool_markers",
+    "tool_args_chat_preview",
+    "tool_entry_live_started_at",
+    "tool_markers_in_text",
+    "tool_markers_match_trace",
+    "tool_markers_out_of_text",
+    "tool_trace_identity",
+    "tool_traces_match",
+    "with_stored_calls",
+]
+
 logger = get_logger(__name__)
 
 _TOOL_TRACE_KEY = TOOL_TRACE_CONTENT_KEY

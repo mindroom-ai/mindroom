@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.turn_store import TurnStore
 
+__all__ = ["VisibleResponseReconciler", "VisibleResponseReconcilerDeps"]
+
 
 @dataclass(frozen=True)
 class VisibleResponseReconcilerDeps:

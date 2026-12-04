@@ -11,6 +11,18 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+__all__ = [
+    "BROWSER_INPUT_GUARD",
+    "CDP_ACTION_TIMEOUT_SECONDS",
+    "INPUT_RELEASE_TIMEOUT_SECONDS",
+    "BrowserInputDeniedError",
+    "BrowserInputGuard",
+    "check_browser_input",
+    "dispatch_atomic_browser_gesture",
+    "dispatch_browser_input",
+    "mark_browser_dispatch",
+]
+
 CDP_ACTION_TIMEOUT_SECONDS = 30.0
 INPUT_RELEASE_TIMEOUT_SECONDS = 2.0
 

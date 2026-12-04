@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
 
+__all__ = ["mark_waiting_for_approval"]
+
 
 class _ApprovalWaitSupport(Protocol):
     """Collaborators the approval-wait reaction needs."""

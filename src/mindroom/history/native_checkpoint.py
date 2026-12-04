@@ -49,6 +49,15 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = [
+    "client_compaction_due",
+    "compact_native_scope",
+    "frame_static_tokens",
+    "native_prefix_overhead",
+    "pending_idle_compaction_is_current",
+    "prepare_native_before_reply",
+]
+
 logger = get_logger(__name__)
 
 

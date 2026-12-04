@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["LAUNCH_PATH"]
+
 LAUNCH_PATH = Path("/tmp/mindroom-ssh/launch.json")  # noqa: S108
 _SFTP_SERVER = "/usr/lib/openssh/sftp-server"
 _TERMINAL_ONLY = ("PROMPT_COMMAND", "INPUTRC")

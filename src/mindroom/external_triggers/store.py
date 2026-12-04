@@ -36,6 +36,24 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "MAX_HEARTBEAT_INTERVAL_SECONDS",
+    "MIN_HEARTBEAT_INTERVAL_SECONDS",
+    "ExternalTriggerRecord",
+    "ExternalTriggerRecordNotDeliverableError",
+    "ExternalTriggerStore",
+    "ExternalTriggerStoreError",
+    "ExternalTriggerTarget",
+    "TriggerDeliverySnapshot",
+    "external_trigger_replay_store",
+    "heartbeat_activity_anchor",
+    "heartbeat_grace_seconds",
+    "last_heartbeat_or_delivery_at",
+    "list_active_external_triggers_readonly",
+    "public_key_fingerprint",
+    "require_human_owner",
+]
+
 _TRIGGER_ID_PATTERN = r"^[a-zA-Z0-9_-]+$"
 _TRIGGER_RECORDS_VERSION = 1
 _EXTERNAL_TRIGGER_STATE_DIR = "external_triggers"

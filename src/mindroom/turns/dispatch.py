@@ -117,6 +117,8 @@ if TYPE_CHECKING:
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
     from mindroom.voice.visible_voice_echo import VisibleVoiceEchoLifecycle
 
+__all__ = ["TurnDispatchDeps", "TurnDispatcher", "run_response_action"]
+
 
 def _room_level_context_event(event: PreparedIngress) -> PreparedIngress:
     """Return an event view without its Matrix relation, so a turn decided room-level is targeted like a plain message."""

@@ -18,6 +18,21 @@ if TYPE_CHECKING:
 
     from mindroom.knowledge_graph.names import KnownEntity
 
+__all__ = [
+    "ENTITY_TYPES",
+    "EXCLUDED_ENTITY_TYPES",
+    "Account",
+    "Agent",
+    "Document",
+    "Event",
+    "Location",
+    "Organization",
+    "Person",
+    "Product",
+    "Project",
+    "extraction_instructions",
+]
+
 
 class Person(BaseModel):
     """A human being. A handle, Matrix ID, or email address names whoever it belongs to, a person or an agent, and is never an entity of its own."""

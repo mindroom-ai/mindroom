@@ -27,6 +27,17 @@ if TYPE_CHECKING:
         TriggerEvent,
     )
 
+__all__ = [
+    "REACTIVE_TRIGGER_DEDUPE_KEY",
+    "REACTIVE_TRIGGER_ID_KEY",
+    "is_human_room_trigger_actor",
+    "is_reactive_trigger_event_content",
+    "lookup_data_key",
+    "matches_external_event",
+    "matches_room_message",
+    "observed_room_message_denials",
+]
+
 logger = get_logger(__name__)
 
 REACTIVE_TRIGGER_ID_KEY = "io.mindroom.reactive_trigger.id"

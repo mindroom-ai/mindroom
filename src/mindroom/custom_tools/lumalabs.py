@@ -20,6 +20,8 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["LumaLabTools"]
+
 logger = get_logger(__name__)
 
 _LumaAspectRatio = Literal["1:1", "16:9", "9:16", "4:3", "3:4", "21:9", "9:21"]

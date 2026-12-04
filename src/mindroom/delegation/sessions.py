@@ -32,6 +32,22 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "SUBAGENT_BUSY",
+    "SUBAGENT_PREFIX_PATTERN",
+    "PausedChildTools",
+    "SubagentSessionError",
+    "load_paused_child_tools",
+    "load_retained_subagent_turn",
+    "load_subagent",
+    "reserve_subagent_turn",
+    "resolve_subagent_id",
+    "subagent_liveness",
+    "subagent_recovery_lock",
+    "update_subagent_turn",
+    "update_subagent_turn_sync",
+]
+
 _UNAVAILABLE = "Subagent ID is not available in this conversation."
 SUBAGENT_BUSY = "Subagent is busy or awaiting approval. Finish its current turn before sending a follow-up."
 _SUBAGENT_ID_PATTERN = re.compile(r"[a-f0-9]{32}")

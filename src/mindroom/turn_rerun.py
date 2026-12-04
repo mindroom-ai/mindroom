@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from mindroom.reply_lifecycle import Reply
     from mindroom.turn_record import TurnRecord
 
+__all__ = ["bind_turn_rerunner", "prepare_rerun_replay"]
 
 logger = get_logger(__name__)
 _RERUN_PREFIX = "rerun:"

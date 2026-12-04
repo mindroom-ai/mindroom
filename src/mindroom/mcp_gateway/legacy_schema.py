@@ -12,6 +12,8 @@ if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Callable
 
+__all__ = ["CURRENT_SCHEMA_VERSION", "has_legacy_selections", "migrate_legacy_selections", "migrate_schema"]
+
 CURRENT_SCHEMA_VERSION = 3
 
 # The allowance covers fixed columns, row/index bookkeeping, and numeric counters.

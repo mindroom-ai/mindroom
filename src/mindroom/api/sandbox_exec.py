@@ -44,6 +44,29 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.workers.backends.local import LocalWorkerStatePaths
 
+__all__ = [
+    "EXECUTION_ENV_TOOL_NAMES",
+    "WorkspaceEnvHookError",
+    "generic_subprocess_env",
+    "request_execution_env",
+    "resolve_subprocess_worker_context",
+    "resolve_workspace_env_hook_path",
+    "runner_dedicated_worker_key",
+    "runner_dedicated_worker_root",
+    "runner_storage_root",
+    "runner_subprocess_timeout_seconds",
+    "runner_uses_dedicated_worker",
+    "runner_uses_forkserver",
+    "runner_uses_subprocess",
+    "source_workspace_env_hook",
+    "subprocess_env_for_request",
+    "subprocess_worker_command",
+    "tool_runtime_paths_with_request_env",
+    "worker_resource_limit_env",
+    "worker_subprocess_env",
+    "worker_tmp_dir",
+]
+
 _DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 120.0
 _TMPDIR_LINK_ROOT = Path("/tmp")  # noqa: S108
 _WORKSPACE_ENV_HOOK_RELATIVE_PATH = Path(".mindroom") / "worker-env.sh"

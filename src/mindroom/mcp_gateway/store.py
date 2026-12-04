@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+__all__ = ["GatewayOAuthCapacityError", "GatewayOAuthStore", "migrate_existing_gateway_oauth_store"]
+
 _T = TypeVar("_T")
 _REGISTRATION_TTL = 86_400
 

@@ -79,6 +79,8 @@ if TYPE_CHECKING:
     from mindroom.shell.runner import ShellRunResult
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["shell_refuses_commands", "shell_tools"]
+
 _WORKSPACE_CWD_NOTE = (
     "CWD is your agent workspace. Always use relative paths or `$MINDROOM_AGENT_WORKSPACE` instead of `~` "
     "(worker-routed execution maps `~` to the workspace; local execution maps it to the host home)."

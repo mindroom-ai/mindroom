@@ -43,6 +43,16 @@ if TYPE_CHECKING:
     from mindroom.secret_requests import KeyTarget, PendingSecretRequest, SecretRequestOutcome, SecretRequestStatus
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = [
+    "LINK_REFUSAL",
+    "SecretRequestCard",
+    "ask_with_card",
+    "card_line",
+    "card_link",
+    "card_reason",
+    "chat_refusal",
+]
+
 logger = get_logger(__name__)
 
 _MAX_REASON_LENGTH = 500

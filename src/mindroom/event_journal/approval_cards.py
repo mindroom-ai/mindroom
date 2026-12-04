@@ -30,6 +30,34 @@ if TYPE_CHECKING:
     from .approval_calls import CallKey, DecisionStatus, OwnerKind
     from .backend import Row, Transaction
 
+__all__ = [
+    "TIMEOUT_REASON",
+    "ApprovalCardReservation",
+    "ApprovalCardView",
+    "ApprovalDecisionMetadata",
+    "RecordedApprovalDecision",
+    "card_event_of",
+    "card_for_delivery",
+    "card_for_event",
+    "decode_object_payload",
+    "deny_for_departed_card_owner",
+    "expire_for_departed_responder",
+    "pending_cards",
+    "pending_room_ids",
+    "queue_terminal_edit",
+    "remember_alias",
+    "request_card",
+    "reserve",
+    "reserve_detached_card",
+    "reserve_reply_cards",
+    "retire",
+    "retire_completed_for_departure",
+    "retire_receipts",
+    "sender_of",
+    "terminal_content",
+    "terminal_resolution",
+]
+
 type _CardKind = Literal["request", "grant_receipt", "scheduled_receipt"]
 
 TIMEOUT_REASON = "Tool approval request timed out."

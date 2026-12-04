@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
     from mindroom.workers.models import WorkerHandle
 
+__all__ = ["computer_request", "computer_stream"]
+
 _STATUS = TypeAdapter(ComputerStatus)
 
 

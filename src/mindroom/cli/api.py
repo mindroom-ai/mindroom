@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["get_api_response", "is_loopback_host", "resolve_api_target"]
+
 
 def is_loopback_host(host: str) -> bool:
     """Return whether a host name or address only reaches this machine."""

@@ -19,6 +19,23 @@ from mindroom.redaction import redact_sensitive_text
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+__all__ = [
+    "OUTPUT_WRITE_STARTED",
+    "OUTPUT_WRITE_TRACKING_HEADER",
+    "cap_progress",
+    "cap_report",
+    "note_tool_output_write",
+    "output_write_tracking_headers",
+    "report_tool_metadata",
+    "report_tool_progress",
+    "shown_progress",
+    "structured_result_requested",
+    "structured_tool_result",
+    "tool_progress_reporter",
+    "tool_progress_through",
+    "track_tool_output_writes",
+]
+
 # Enough for the last screenful of output, small enough to show in every job summary.
 _MAX_PROGRESS_CHARS = 2000
 # A live reply shows this much of a running call's output.

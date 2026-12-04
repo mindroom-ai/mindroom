@@ -21,6 +21,8 @@ from mindroom.services.config import (
 )
 from mindroom.services.runtime import ServiceConfigMissingError, resolve_service_environment
 
+__all__ = ["manager"]
+
 _LINUX_UV_PATHS = [Path("/usr/bin/uv")]
 
 

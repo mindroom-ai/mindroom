@@ -43,6 +43,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.worker_computer.browser_proxy import BrowserEgress
 
+__all__ = ["agentql_tools"]
+
 logger = get_logger(__name__)
 
 _credentialed_page_cls: type[Any] | None = None

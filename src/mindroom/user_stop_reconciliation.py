@@ -9,6 +9,8 @@ if TYPE_CHECKING:
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.turn_store import TurnStore
 
+__all__ = ["UserStopReconciler", "UserStopReconcilerDeps"]
+
 
 @dataclass(frozen=True)
 class UserStopReconcilerDeps:

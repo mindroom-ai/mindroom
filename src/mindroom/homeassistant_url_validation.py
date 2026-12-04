@@ -5,6 +5,8 @@ from __future__ import annotations
 from mindroom.logging_config import get_logger
 from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
 
+__all__ = ["homeassistant_url_error_detail", "validate_homeassistant_instance_url"]
+
 logger = get_logger(__name__)
 
 _HOMEASSISTANT_PRIVATE_URL_OPT_IN_DETAIL = (

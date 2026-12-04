@@ -22,6 +22,20 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from typing import BinaryIO
 
+__all__ = [
+    "blocked_git_metadata_message",
+    "format_path_for_output",
+    "is_within_base_dir",
+    "read_resolved_file",
+    "remove_resolved_path",
+    "resolve_base_dir_path",
+    "resolve_tool_base_dir",
+    "spell_output_paths",
+    "spelled_output_path",
+    "split_search_pattern",
+    "write_resolved_file",
+]
+
 _BASE_DIR_ESCAPE_HINT = "Set the agent's file_access to 'unrestricted' to allow paths outside the workspace."
 # A toolkit rooted at a shared directory reports paths as the caller spelled that directory, never relative to it,
 # so a listed name is never read back from the workspace instead.

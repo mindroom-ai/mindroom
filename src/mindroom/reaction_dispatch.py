@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from mindroom.turns.facts import IngressFacts
     from mindroom.user_stop_reconciliation import UserStopReconciler
 
+__all__ = ["ReactionDispatcher", "ReactionDispatcherDeps"]
+
 
 @dataclass(frozen=True)
 class ReactionDispatcherDeps:

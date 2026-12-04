@@ -145,6 +145,21 @@ if TYPE_CHECKING:
     from mindroom.room_settings import RoomThreadMode, SettingRead
     from mindroom.tool_system.worker_routing import WorkerScope
 
+__all__ = [
+    "CONFIG_LOAD_USER_ERROR_TYPES",
+    "Config",
+    "ConfigFileChangedError",
+    "ConfigLoadUserError",
+    "ConfigRuntimeValidationError",
+    "config_validation_issues",
+    "config_validation_summary",
+    "dashboard_config_schema",
+    "format_invalid_config_message",
+    "iter_config_validation_messages",
+    "redact_authored_config",
+    "validation_issue_message",
+]
+
 logger = get_logger(__name__)
 
 

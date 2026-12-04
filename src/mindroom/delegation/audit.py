@@ -32,6 +32,18 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import RunMetrics
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "ChildAudit",
+    "child_response_usage",
+    "finish_child_record",
+    "flush_child_audit",
+    "open_child_audit",
+    "record_child_event",
+    "record_child_response",
+    "record_child_steering",
+    "record_undelivered_child_steering",
+    "start_child_record",
+]
 
 logger = get_logger(__name__)
 

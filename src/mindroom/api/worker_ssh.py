@@ -25,6 +25,8 @@ from mindroom.workers.protocol import ExecuteRequest  # noqa: TC001 - pydantic r
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["router", "start", "stop_worker_ssh"]
+
 router = APIRouter(prefix="/api/sandbox-runner/ssh", tags=["worker-ssh"])
 _START_SECONDS = 15.0
 _START_FAILED = "The worker's SSH server did not start."

@@ -1,5 +1,13 @@
 """Provider name spelling shared by config validation, model dispatch, pricing, and the wire adapters; imports nothing."""
 
+__all__ = [
+    "PROVIDER_ROUTES",
+    "ROUTE_PROVIDERS",
+    "is_openrouter_gemini_model",
+    "normalized_provider_name",
+    "provider_route",
+]
+
 # ``provider`` values that select the same route as the value they map to.
 _PROVIDER_ALIASES = {"copilot": "github_copilot", "gemini": "google", "openai_codex": "codex", "kimi_code": "kimi"}
 

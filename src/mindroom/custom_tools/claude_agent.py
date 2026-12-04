@@ -38,6 +38,8 @@ from mindroom.tools.native_helpers import validate_action_params
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["ClaudeAgentTools"]
+
 _PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
 _WriteAction = Literal["start", "send", "interrupt", "end"]
 _WRITE_ALLOWED: dict[str, frozenset[str]] = {

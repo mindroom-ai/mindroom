@@ -19,6 +19,16 @@ from mindroom.external_triggers.models import MAX_REPLAY_KEY_BYTES, replay_key_t
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "TriggerAuthError",
+    "TriggerSignatureHeaders",
+    "canonical_trigger_signing_payload",
+    "mint_trigger_capability",
+    "sign_trigger_request",
+    "trigger_capability_matches",
+    "verify_trigger_request",
+]
+
 _VERSION = "MINDROOM-TRIGGER-V1"
 _KEY_ID_HEADER = "x-mindroom-trigger-key-id"
 _TIMESTAMP_HEADER = "x-mindroom-trigger-timestamp"

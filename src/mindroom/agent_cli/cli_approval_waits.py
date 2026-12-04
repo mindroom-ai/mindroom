@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import PausedAttempt
 
+__all__ = ["CliApprovalWaits", "CliWaiters"]
 
 # What a response that ended without saying how leaves its paused CLI call to fail with.
 _ENDED_BEFORE_FINAL = approval_failure(

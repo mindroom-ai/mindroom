@@ -77,6 +77,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MCPServerManager"]
+
 logger = get_logger(__name__)
 
 # The cap matches STARTUP_RETRY_MAX_DELAY_SECONDS so a recovered required server

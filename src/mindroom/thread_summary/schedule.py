@@ -19,6 +19,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "PASSIVE_THREAD_SUMMARY_MIN_MESSAGES",
+    "THREAD_SUMMARY_BASELINES",
+    "first_reply_reaches_first_threshold",
+    "should_queue_thread_summary",
+    "thread_summary_message_count_hint",
+]
+
 _PREQUEUE_CONCURRENCY_MARGIN = 2
 # A new thread's first reply brings it to two messages: the prompt and the answer.
 _NEW_THREAD_SIZE_AFTER_FIRST_REPLY = 2

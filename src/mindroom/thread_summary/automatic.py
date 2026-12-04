@@ -79,6 +79,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.conversation_reads import ConversationReader, DeliveredResponse
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
 
+__all__ = ["maybe_generate_prompt_summary", "maybe_generate_thread_summary", "read_countable_thread_history"]
+
 logger = get_logger(__name__)
 # Automatic notices may summarize any turn; add a wildcard to the system source's denials.
 _AUTOMATIC_TITLE_OUTPUT = TurnOutput(TurnRestrictions.combine((SYSTEM_OUTPUT.restrictions, DENY_ALL)))

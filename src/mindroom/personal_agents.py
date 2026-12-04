@@ -60,6 +60,17 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.state import MatrixAccount
 
+__all__ = [
+    "delete_created_agent",
+    "generated_agent_settings",
+    "is_mindroom_account_id",
+    "provision_created_agent",
+    "provision_personal_agent",
+    "read_personal_agent_user_ids",
+    "set_generated_agent_avatar",
+    "update_generated_agent",
+]
+
 type _RosterEntry = PersonalAgentRosterEntry | CreatedAgentEntry
 
 logger = get_logger(__name__)

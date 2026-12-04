@@ -45,6 +45,22 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+__all__ = [
+    "PRELOAD_ENV",
+    "TEMPLATE_ARG",
+    "ForkserverError",
+    "ForkserverStartupError",
+    "ForkserverTimeoutError",
+    "ForkserverUnreachableError",
+    "abandon_preload",
+    "forkserver_supported",
+    "get_sandbox_forkserver",
+    "preloading_forkserver",
+    "serve_template",
+    "start_preloading_forkserver",
+    "threads_and_open_files",
+]
+
 logger = get_logger(__name__)
 
 TEMPLATE_ARG = "--sandbox-forkserver-template"

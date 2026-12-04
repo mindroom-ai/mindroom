@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import cast
 
+__all__ = ["split_shared_replay_store"]
+
 _SECTIONS = ("nonces", "events", "threads")
 
 

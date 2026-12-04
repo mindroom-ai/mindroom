@@ -60,6 +60,17 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "NAMED_WORKERS_MAX_ENV",
+    "KubernetesWorkerBackendConfig",
+    "configured_named_workers_max",
+    "configured_sandbox_mount_blocking_runtime_class",
+    "kubernetes_backend_cleanup_signature",
+    "kubernetes_backend_config_signature",
+    "resolve_kubeconfig_paths",
+    "validated_kubernetes_object",
+]
+
 
 class _WorkerSeccompProfile(TypedDict):
     """Validated Kubernetes wire mapping for the main worker's Localhost profile."""

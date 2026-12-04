@@ -11,6 +11,8 @@ from nio.durable.transport import HttpError
 from mindroom.event_journal.models import RoomMembershipPosition
 from mindroom.logging_config import get_logger
 
+__all__ = ["change_local_membership"]
+
 logger = get_logger(__name__)
 _OPERATION_NAMESPACE = UUID("0bd4e975-c3e9-5b10-8d46-68fdda1adc07")
 

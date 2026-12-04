@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.config.reload_status import ConfigReloadStatus
     from mindroom.constants import RuntimePaths
 
+__all__ = ["config_apply_bundle", "config_classify_change", "config_install_bundle", "initialize_runtime_bundle"]
+
 type _ApplyStatus = Literal["applied", "pending", "failed", "rolled_back", "unconfirmed", "restart_required"]
 
 _APPLY_EXIT_CODES: dict[_ApplyStatus, int] = {

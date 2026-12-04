@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = ["minimal_mode_problems", "minimal_subagent_candidates", "render_minimal_mode_problems"]
+
 _SETUP_URL = "https://docs.mindroom.chat/tools/agent-cli/#deployment-requirements"
 
 

@@ -17,6 +17,8 @@ from mindroom.logging_config import get_logger
 from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_public_url_sync
 from mindroom.tool_system.authoring import Toolkit, tool
 
+__all__ = ["WebsiteTools"]
+
 logger = get_logger(__name__)
 
 _PREFERRED_CONTENT_SELECTORS = (

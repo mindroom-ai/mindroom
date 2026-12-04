@@ -29,6 +29,15 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = [
+    "current_approval_wait_timeout",
+    "current_conversation",
+    "current_ended_jobs",
+    "current_source_turn",
+    "restored_job_context",
+    "unheld_jobs",
+]
+
 
 def current_source_turn() -> dict[str, Any] | None:
     """Snapshot the bound turn's provenance for job continuations and follow-ups."""

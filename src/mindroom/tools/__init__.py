@@ -181,6 +181,8 @@ from mindroom.tools.zoom import zoom_tools
 if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
 
+__all__ = []
+
 
 # These three register here rather than in their own modules: a saved background job records its factory's
 # module and name, and moving a factory makes that tool's jobs saved before an upgrade unavailable after it.

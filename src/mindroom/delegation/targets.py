@@ -47,6 +47,15 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
 
+__all__ = [
+    "DelegationTarget",
+    "lookup_follow_up_target",
+    "minimal_mode_refusal",
+    "resolve_delegation_target",
+    "resolve_follow_up_target",
+    "resolve_fresh_target",
+]
+
 
 @dataclass(frozen=True)
 class DelegationTarget:

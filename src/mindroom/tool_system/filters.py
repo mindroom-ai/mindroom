@@ -2,6 +2,8 @@
 
 from collections.abc import Collection
 
+__all__ = ["tool_name_allowed"]
+
 
 def tool_name_allowed(
     name: str,

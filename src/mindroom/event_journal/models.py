@@ -20,6 +20,45 @@ if TYPE_CHECKING:
     from .projection import ProjectedEvent
     from .replies import PostCommitEffect
 
+__all__ = [
+    "RUNTIME_SOURCE_KINDS",
+    "TURN_BACKED_KINDS",
+    "AdmissionFacts",
+    "AdmissionResult",
+    "ConversationCursor",
+    "ConversationPage",
+    "DeliveryAcknowledgement",
+    "DeliveryProjectionPendingError",
+    "DeliveryStage",
+    "DepartureSource",
+    "EventClass",
+    "EventKind",
+    "FinalAnswerEnqueue",
+    "HydrationCoverage",
+    "HydrationPolicy",
+    "InboundEvent",
+    "IngestionBatchAdmission",
+    "IngestionBatchIntegrityError",
+    "IngestionBatchSequenceError",
+    "IngestionBatchValidationError",
+    "IngestionConsumer",
+    "IngestionConsumerBindingError",
+    "IngestionRecordAdmission",
+    "IngestionRecordDisposition",
+    "JournalEvent",
+    "MatrixDelivery",
+    "PendingPage",
+    "PermanentDeliveryFailure",
+    "RefreshRequest",
+    "ReplyRowFacts",
+    "ResponseRecoveryState",
+    "RoomMembershipPosition",
+    "RoomPage",
+    "SemanticConsumer",
+    "UnreadableMatrixDelivery",
+    "VisibleMessage",
+]
+
 
 class IngestionConsumerBindingError(RuntimeError):
     """The durable consumer identity disagrees with a requested binding."""

@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import sqlite3
 
+__all__ = ["migrate_legacy_script_run_columns"]
+
 _SCRIPT_RUN_COLUMN_MIGRATIONS = (
     # LEGACY_COMPAT: Script runs before durable turn restrictions.
     # Legacy format: No turn_restrictions_json; watch runs may carry a hook_source string.

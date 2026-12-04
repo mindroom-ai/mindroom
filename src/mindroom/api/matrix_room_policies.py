@@ -19,6 +19,8 @@ from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import managed_room_alias
 from mindroom.runtime_state import get_runtime_state
 
+__all__ = ["matrix_room_policies", "router"]
+
 router = APIRouter(prefix="/api/matrix", tags=["matrix"])
 logger = get_logger(__name__)
 _ROOM_KEY = re.compile(r"[a-zA-Z0-9._=-]+")

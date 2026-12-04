@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["chunk_contexts"]
+
 #: Model calls one file keeps in flight.
 _CONCURRENCY = 8
 #: Document text sent with each chunk; a longer document sends the window around the chunk.

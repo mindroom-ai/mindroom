@@ -49,6 +49,15 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "answer_contact_invite",
+    "contact_member_event",
+    "contact_room_left",
+    "is_contact_invite",
+    "reconcile_remote_contacts",
+    "store_contact_invite",
+]
+
 logger = get_logger(__name__)
 
 

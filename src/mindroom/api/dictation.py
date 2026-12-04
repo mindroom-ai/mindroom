@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["DictationLimiter", "close_dictation_http_client", "dictation_status", "router", "transcribe_dictation"]
+
 logger = get_logger(__name__)
 
 _MAX_SEGMENT_SECONDS = 30

@@ -16,6 +16,8 @@ from mindroom.matrix.client_session import MindRoomAsyncClient
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
 
+__all__ = ["typing_indicator"]
+
 logger = get_logger(__name__)
 
 _MAX_REFRESH_INTERVAL_SECONDS = 15

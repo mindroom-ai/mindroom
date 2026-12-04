@@ -12,6 +12,13 @@ if TYPE_CHECKING:
     from .backend import Transaction
     from .upgrades import SchemaInspector
 
+__all__ = [
+    "upgrade_hydration_walk_version",
+    "upgrade_legacy_journal",
+    "upgrade_outbox_reply_rows",
+    "upgrade_outbox_response_intent",
+]
+
 logger = get_logger(__name__)
 
 # LEGACY_COMPAT: Application-owned journal ingestion before durable Matrix consumers.

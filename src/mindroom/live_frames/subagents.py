@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
     from mindroom.delegation.activity import SubagentSnapshot
 
+__all__ = ["RunFrameStream", "publish", "publish_stream", "stop_stream"]
+
 logger = get_logger(__name__)
 
 _SUBAGENT_EVENT_TYPE = "io.mindroom.subagents"

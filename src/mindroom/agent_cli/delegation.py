@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import RunRequirement, ToolExecution
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
 
+__all__ = ["advance_cli_delegation", "approval_calls_for_cli_pause"]
+
 
 def approval_calls_for_cli_pause(
     paused: PausedAttempt,

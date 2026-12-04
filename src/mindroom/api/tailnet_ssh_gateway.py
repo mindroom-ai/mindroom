@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["active_tailnet_ssh_worker_keys", "serve_tailnet_ssh_gateway_listener"]
+
 _TOKEN_ENV = "MINDROOM_TAILNET_SSH_GATEWAY_TOKEN"  # noqa: S105 - the variable's name
 _PORT_ENV = "MINDROOM_TAILNET_SSH_PORT"
 _DEFAULT_PORT = 8769

@@ -44,6 +44,26 @@ if TYPE_CHECKING:
     from mindroom.oauth import OAuthProvider
     from mindroom.tool_system.catalog import ToolMetadata
 
+__all__ = [
+    "AgentConnections",
+    "AgentState",
+    "ConnectionConsentGroup",
+    "ConnectionService",
+    "ConnectionStatus",
+    "ConnectionTool",
+    "ConnectionsCatalog",
+    "ConnectionsIdentity",
+    "agent_state",
+    "avatar",
+    "catalog",
+    "connect",
+    "connect_consent_group",
+    "disconnect",
+    "me",
+    "router",
+    "status",
+]
+
 router = APIRouter(prefix="/api/connections", tags=["connections"])
 logger = get_logger(__name__)
 

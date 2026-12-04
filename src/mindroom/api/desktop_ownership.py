@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["OWNED_AGENTS_PATH", "OwnedDesktopAgent", "OwnedDesktopAgentsResponse", "owned_agents", "router"]
+
 router = APIRouter(tags=["Desktop"])
 OWNED_AGENTS_PATH = "/v1/desktop/owned-agents"
 _NOT_READY_DETAIL = "Desktop agents are not ready yet. Please retry."

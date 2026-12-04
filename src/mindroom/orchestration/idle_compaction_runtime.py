@@ -47,6 +47,8 @@ if TYPE_CHECKING:
     from mindroom.history.types import CompactionOutcome, ResolvedHistorySettings
     from mindroom.message_target import MessageTarget
 
+__all__ = ["IdleCompactionService"]
+
 logger = get_logger(__name__)
 _INITIAL_DELAY_SECONDS = 1.0
 _TRANSIENT_RETRY_SECONDS = 1.0

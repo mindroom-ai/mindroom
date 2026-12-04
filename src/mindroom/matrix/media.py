@@ -24,6 +24,47 @@ from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.state_failures import response_http_status
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 
+__all__ = [
+    "MATRIX_MEDIA_EVENT_TYPES",
+    "AudioMessageEvent",
+    "FileMessageEvent",
+    "FileOrVideoMessageEvent",
+    "ImageMessageEvent",
+    "MatrixMediaDispatchEvent",
+    "MatrixMediaEvent",
+    "MatrixMediaUpstreamError",
+    "cached_homeserver_max_upload_size",
+    "carried_media_content",
+    "decrypt_media_bytes",
+    "download_media_bytes",
+    "download_mxc_bytes",
+    "extract_media_caption",
+    "fetch_matrix_thumbnail",
+    "format_byte_size",
+    "homeserver_max_upload_size",
+    "is_audio_message_event",
+    "is_encrypted_media_event_source",
+    "is_file_message_event",
+    "is_file_or_video_message_event",
+    "is_image_message_event",
+    "is_matrix_media_dispatch_event",
+    "is_matrix_media_msgtype",
+    "is_retryable_upload_error",
+    "is_video_message_event",
+    "matrix_profile_avatar_uri",
+    "media_mime_type",
+    "media_payload_exceeds_limit",
+    "media_size_exceeds_limit",
+    "parse_matrix_media_dispatch_event_source",
+    "parse_matrix_media_event_source",
+    "prepare_media_upload",
+    "resolve_image_mime_type",
+    "transport_closed_for_shutdown",
+    "upload_content_uri",
+    "upload_http_status",
+    "upload_media_bytes",
+]
+
 logger = get_logger(__name__)
 
 

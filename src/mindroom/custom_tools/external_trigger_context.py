@@ -7,6 +7,8 @@ from dataclasses import replace
 from mindroom.external_triggers.store import require_human_owner
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context
 
+__all__ = ["ExternalTriggerContextError", "require_external_trigger_owner_context"]
+
 
 class ExternalTriggerContextError(RuntimeError):
     """Raised when an external-trigger tool lacks its required live context."""

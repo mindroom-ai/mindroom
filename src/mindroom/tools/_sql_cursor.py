@@ -11,6 +11,8 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tools.native_helpers import format_tabular_rows, require_non_empty
 
+__all__ = ["SqlCursorToolkit", "SqlInspectAction"]
+
 logger = get_logger(__name__)
 
 SqlInspectAction = Literal["show_tables", "describe_table", "summarize_table", "inspect_query"]

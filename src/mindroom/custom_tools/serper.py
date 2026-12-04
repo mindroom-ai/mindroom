@@ -19,6 +19,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["SerperTools"]
+
 logger = get_logger(__name__)
 
 _SERPER_SEARCH_BASE_URL = "https://google.serper.dev"

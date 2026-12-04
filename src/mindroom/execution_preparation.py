@@ -88,6 +88,15 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.turn_model import TurnModel
 
+__all__ = [
+    "ThreadHistoryRenderLimits",
+    "prepare_agent_execution_context",
+    "prepare_bound_team_run_context",
+    "render_current_prompt",
+    "render_prepared_messages_text",
+    "transient_turn_messages",
+]
+
 logger = get_logger(__name__)
 
 _NO_MEMBER_DISPLAY_NAMES: Mapping[str, str] = MappingProxyType({})

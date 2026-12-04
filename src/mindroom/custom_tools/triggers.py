@@ -145,6 +145,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_restrictions import GitHubPRScope, TurnRestrictions
 
+__all__ = ["TriggersTools"]
+
 logger = get_logger(__name__)
 
 _MAX_EXPIRES_IN_HOURS = 8760.0

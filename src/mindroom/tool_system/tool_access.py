@@ -25,6 +25,19 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ToolSpec
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = [
+    "InvalidToolArgumentsError",
+    "ToolKey",
+    "UnknownToolError",
+    "bm25_corpus_stats",
+    "bm25_query_groups",
+    "bm25_term_score",
+    "search_tool_metadata",
+    "tokenize_search_text",
+    "tool_definition",
+    "validate_tool_arguments",
+]
+
 logger = get_logger(__name__)
 
 _VALIDATION_MESSAGE_LIMIT = 256

@@ -23,6 +23,15 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "THREAD_MODEL_STORAGE_ERROR",
+    "apply_root_thread_model",
+    "clear_thread_model_override",
+    "copy_thread_model_override",
+    "resolve_thread_model_override",
+    "set_thread_model_override",
+]
+
 logger = get_logger(__name__)
 
 THREAD_MODEL_STORAGE_ERROR = "Thread model storage is unavailable. Please try again."

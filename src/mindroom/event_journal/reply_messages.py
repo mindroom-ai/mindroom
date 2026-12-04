@@ -26,6 +26,37 @@ if TYPE_CHECKING:
 
     from .backend import Row, Transaction
 
+__all__ = [
+    "DeletionEnding",
+    "active_generation",
+    "depart_room",
+    "drop_unbindable_stops",
+    "event_ids_of_spans",
+    "for_event",
+    "for_sources",
+    "forget_pending_stops",
+    "forget_reply",
+    "forgettable_replies",
+    "has_open_delivery",
+    "has_unresolved_create",
+    "held_by",
+    "in_states",
+    "load",
+    "lock",
+    "naming_redaction_source",
+    "open_event_id",
+    "open_replies",
+    "persist",
+    "record_deletion_ending",
+    "record_pending_stop",
+    "spans_in_room",
+    "take_deletion_endings",
+    "take_pending_stop",
+    "waiting_to_replay",
+    "with_pending_work",
+    "write_generation",
+]
+
 # The approval that holds a ``reply_messages`` row: a continuation that names one of the
 # reply's spans. The continuation row is the only record of the hold; the reply reads
 # it, so the two cannot disagree.

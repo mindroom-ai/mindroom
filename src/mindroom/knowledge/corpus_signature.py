@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
+__all__ = ["FileSignature", "corpus_signature", "file_signature", "scan_corpus", "scan_file_signatures_async"]
+
 #: ``(stamp, size, content digest)`` for one source file. The stamp is the file's status-change time
 #: (``st_ctime_ns``), or 0 for a file read while it was changing. The content digest is what makes resume safe across
 #: Git checkouts, which rewrite the stamp without changing content.

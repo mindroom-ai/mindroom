@@ -16,6 +16,8 @@ import httpx
 from mindroom.logging_config import get_logger
 from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport
 
+__all__ = ["OpenIDToken", "SfuGrant", "discover_livekit_service_url", "request_sfu_grant"]
+
 logger = get_logger(__name__)
 
 _RTC_FOCI_WELL_KNOWN_KEY = "org.matrix.msc4143.rtc_foci"

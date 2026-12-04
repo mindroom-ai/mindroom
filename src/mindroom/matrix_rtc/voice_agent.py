@@ -47,6 +47,22 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.focus import SfuGrant
     from mindroom.matrix_rtc.realtime_tts import RealtimeTTS
 
+__all__ = [
+    "MATRIX_CALLS_MODULES",
+    "CallAgentResponse",
+    "CallVoiceAgentOptions",
+    "CascadedVoiceAgentOptions",
+    "CascadedVoiceBridge",
+    "LiveVoiceAgentOptions",
+    "LiveVoiceUsage",
+    "RealtimeCallUsage",
+    "RealtimeVoiceBridge",
+    "SpeechServiceOptions",
+    "VoiceAgentOptions",
+    "VoiceSession",
+    "matrix_calls_dependencies_available",
+]
+
 logger = get_logger(__name__)
 
 #: Frame-crypto settings mirroring Element Call's ``MatrixKeyProvider``

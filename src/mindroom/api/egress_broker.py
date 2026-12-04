@@ -55,6 +55,21 @@ if TYPE_CHECKING:
     from mindroom.oauth import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = [
+    "ServicesResponse",
+    "allow_service_account_reuse",
+    "connect_service_account",
+    "delete_service_secret",
+    "disconnect_service_account",
+    "get_ca_pem",
+    "get_logs",
+    "get_presets",
+    "get_services",
+    "put_service_secret",
+    "router",
+    "stop_service_account_reuse",
+]
+
 router = APIRouter(
     prefix="/api/egress-broker",
     tags=["egress-broker"],

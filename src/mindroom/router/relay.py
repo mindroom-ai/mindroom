@@ -70,6 +70,8 @@ if TYPE_CHECKING:
     from mindroom.turn_store import TurnStore
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
 
+__all__ = ["execute_router_relay"]
+
 
 class _RouterRelaySupport(Protocol):
     """Collaborators required by router relay execution."""

@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from mindroom.turns.facts import IngressFacts
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
 
+__all__ = ["InteractiveSelectionDispatch", "InteractiveSelections", "InteractiveSelectionsDeps"]
 
 # A selection queues as an ``interactive_selection`` barrier behind earlier ingress, but its
 # answer replies to a message, so mid-turn judging treats it as one.

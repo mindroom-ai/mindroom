@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["migrate_team_memory"]
+
 logger = get_logger(__name__)
 
 _RECEIPT = "team_memory_merged.json"

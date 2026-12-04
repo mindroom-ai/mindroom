@@ -20,6 +20,8 @@ from mindroom.tools.native_helpers import validate_action_params
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["ThreadResolutionTools"]
+
 logger = get_logger(__name__)
 
 _ResolutionAction = Literal["resolve", "reopen"]

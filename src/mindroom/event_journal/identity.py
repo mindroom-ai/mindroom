@@ -10,6 +10,15 @@ import uuid
 
 from mindroom.matrix_identifiers import storable_matrix_id
 
+__all__ = [
+    "agent_of_principal",
+    "decode_thread_id",
+    "delivery_transaction_id",
+    "encode_thread_id",
+    "journal_principal_id",
+    "matrix_user_of_principal",
+]
+
 _UNTHREADED_STORAGE_VALUE = ""
 
 # Stable namespace for deterministic Matrix transaction IDs. Changing it would

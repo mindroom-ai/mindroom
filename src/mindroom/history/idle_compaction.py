@@ -48,6 +48,15 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = [
+    "compact_idle_scope",
+    "fast_below_idle_threshold",
+    "idle_compaction_window",
+    "idle_policy_eligible",
+    "idle_session_blocked",
+    "resolve_idle_compaction_threshold",
+    "resolve_idle_prompt_cache_policy",
+]
 
 logger = get_logger(__name__)
 _PLAIN_ANSWER_WRAPPER_BYTES = 128  # Heuristic allowance for the serialized reply envelope.

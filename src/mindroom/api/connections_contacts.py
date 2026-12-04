@@ -40,6 +40,21 @@ if TYPE_CHECKING:
     from mindroom.contacts.store import ContactParty, ContactRecord
     from mindroom.tool_system.declarations import ToolMetadata
 
+__all__ = [
+    "ContactAgent",
+    "ContactPartyView",
+    "ContactTerms",
+    "ContactToolChoice",
+    "ContactView",
+    "ContactsPage",
+    "accept",
+    "contacts",
+    "decline",
+    "remove",
+    "router",
+    "update",
+]
+
 router = APIRouter(prefix="/api/connections/contacts", tags=["connections"])
 
 type _ToolReach = Literal["code", "unconfined", "files", "none"]

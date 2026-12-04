@@ -9,6 +9,16 @@ from mindroom.constants import SKIP_MENTIONS_KEY, STREAM_VISIBLE_BODY_KEY, STREA
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
 
+__all__ = [
+    "bundled_visible_body_preview",
+    "has_trusted_stream_body_metadata",
+    "skips_mentions",
+    "strip_matrix_rich_reply_fallback",
+    "visible_body_from_content",
+    "visible_body_from_event_source",
+    "visible_content_from_content",
+]
+
 
 def _sender_is_trusted(sender_id: object, *, trusted_sender_ids: Collection[str]) -> bool:
     """Return whether one sender may override canonical visible-body reads."""

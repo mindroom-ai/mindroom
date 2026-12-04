@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MindRoomMCPToolkit", "bind_mcp_server_manager", "mcp_server_manager_scope", "require_mcp_server_manager"]
+
 _ACTIVE_MCP_SERVER_MANAGER: MCPServerManager | None = None
 _UNSET = object()
 _SCOPED_MCP_SERVER_MANAGER: ContextVar[MCPServerManager | object | None] = ContextVar(

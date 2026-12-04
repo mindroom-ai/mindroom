@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from mindroom.turn_store import TurnStore
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
 
+__all__ = ["CommandTurnExecutor", "CommandTurnExecutorDeps"]
+
 _UNCERTAIN_COMMAND_RESULT = (
     "⚠️ This command was interrupted after execution began, so its outcome is uncertain. "
     "Inspect the current state before retrying it."

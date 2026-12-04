@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = ["TailnetSshConfig"]
+
 _KEY_TYPE_PATTERN = re.compile(r"(?:ssh|ecdsa|sk)-[A-Za-z0-9.@-]+")
 _PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _NOT_A_KEY = "Expected an SSH public key line from a .pub file."

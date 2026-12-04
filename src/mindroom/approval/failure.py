@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from mindroom.event_journal import ApprovalContinuation, MatrixDelivery, PrincipalStore
     from mindroom.reply_lifecycle import SpanOutcome
 
+__all__ = ["cancelled_failure", "prepare_approval_failure", "read_final"]
+
 _CANCELLED_KINDS = {
     "user_stop": ApprovalFailureKind.USER_STOP,
     "sync_restart": ApprovalFailureKind.RESTART,

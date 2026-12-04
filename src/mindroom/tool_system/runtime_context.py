@@ -68,6 +68,47 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
     from mindroom.workers.models import WorkerReadyProgress
 
+__all__ = [
+    "CallOutputStream",
+    "DetachedRequesterContext",
+    "DetachedToolRuntime",
+    "ToolExecutionContext",
+    "ToolRuntimeContext",
+    "ToolRuntimeSupport",
+    "WorkerProgressEvent",
+    "WorkerProgressPump",
+    "append_tool_runtime_attachment_id",
+    "attachment_id_available_in_tool_runtime_context",
+    "call_progress_sink_scope",
+    "current_execution_identity",
+    "current_plugins",
+    "detached_authority_scope",
+    "detached_judgment_observation",
+    "detached_tool_scope",
+    "emit_custom_event",
+    "get_call_output_stream",
+    "get_call_progress_sink",
+    "get_tool_runtime_media_attachment",
+    "get_worker_progress_pump",
+    "list_tool_runtime_attachment_ids",
+    "live_config_context",
+    "live_plugins",
+    "live_runtime_config",
+    "member_tool_scope",
+    "note_call_cancelled_never_ran",
+    "note_call_refusal",
+    "register_tool_runtime_media_attachment",
+    "require_tool_runtime_context",
+    "retained_runtime_attachment_ids",
+    "scope_hook_context_kwargs",
+    "scope_workspace_root",
+    "tool_execution_scope",
+    "tool_runtime_context",
+    "tool_runtime_model_context",
+    "with_derived_turn_restrictions",
+    "worker_progress_pump_scope",
+]
+
 logger = get_logger(__name__)
 _StreamChunk = TypeVar("_StreamChunk")
 

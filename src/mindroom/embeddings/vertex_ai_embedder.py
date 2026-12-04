@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
     from mindroom.llm.errors import ProviderError
 
+__all__ = ["VertexAIEmbedder"]
+
 _PROVIDER = "vertex_ai"
 #: Attempts per text outside a health probe, as many as the OpenAI SDK's default.
 _ATTEMPTS = 3

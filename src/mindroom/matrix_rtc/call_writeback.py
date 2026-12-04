@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.call_origin import CallOrigin
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["call_writeback_eligible", "format_call_writeback", "post_call_writeback"]
+
 logger = get_logger(__name__)
 
 _MIN_WRITEBACK_SECONDS = 10

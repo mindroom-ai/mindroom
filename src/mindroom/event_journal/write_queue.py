@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
     from .backend import Operation, PublishSignals
 
+__all__ = ["CLOSED_MESSAGE", "WriteOutcome", "WriteQueue"]
 
 CLOSED_MESSAGE = "The event-journal store is closed"
 _WRITER_STOPPED_MESSAGE = "The event-journal writer stopped before running this write"

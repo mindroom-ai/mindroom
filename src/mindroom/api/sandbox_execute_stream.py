@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
+__all__ = ["stream_execution"]
+
 _KEEPALIVE_LINE = b'{"keepalive": true}\n'
 
 

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolValue
 
+__all__ = ["project_cli_result", "project_tool_search", "register_cli_media", "schema_context_document"]
 
 # Budget encoded JSON: control characters can expand sixfold on the wire.
 _INLINE_BUDGET = 16 * 1024

@@ -14,6 +14,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from apify_client import ApifyClient
 
+__all__ = ["apify_tools"]
+
 logger = get_logger(__name__)
 
 _MAX_DESCRIPTION_LEN = 350

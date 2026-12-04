@@ -66,6 +66,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["EgressCredentialsTools"]
+
 logger = get_logger(__name__)
 
 _NO_WORKER_NOTE = (

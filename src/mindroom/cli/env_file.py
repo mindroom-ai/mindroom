@@ -14,6 +14,8 @@ from dotenv.parser import parse_stream
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["env_path_for_config", "format_env_assignment", "upsert_env_values", "write_private_env_text"]
+
 # str.splitlines, which reads the file back for the next upsert, breaks lines at each of these characters.
 _LINE_BREAK_CHARACTERS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 

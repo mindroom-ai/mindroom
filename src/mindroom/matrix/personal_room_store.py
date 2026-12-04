@@ -21,6 +21,20 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "PersonalRoomAdoption",
+    "PersonalRoomRecord",
+    "is_personal_room",
+    "personal_room_cleanup_exclusions",
+    "personal_room_create_lock",
+    "personal_room_digest",
+    "personal_room_ids",
+    "personal_room_record_path",
+    "read_personal_room",
+    "retained_personal_rooms",
+    "write_personal_room",
+]
+
 
 class PersonalRoomAdoption(BaseModel):
     """Operator attestation for one existing room; never inferred from an alias."""

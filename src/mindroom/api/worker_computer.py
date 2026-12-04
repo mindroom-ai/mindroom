@@ -17,6 +17,8 @@ from mindroom.worker_computer.protocol import ComputerStatus
 from mindroom.worker_computer.rfb import RfbClientFilter, RfbProtocolError
 from mindroom.worker_computer.runtime import ComputerControlError, WorkerComputerRuntime
 
+__all__ = ["Computer", "ComputerControlRequest", "agent_browser", "control", "router", "start", "status", "stream"]
+
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/computer", tags=["worker-computer"])

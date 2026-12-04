@@ -19,6 +19,23 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "ContactBook",
+    "ContactParty",
+    "ContactRecord",
+    "ContactSide",
+    "ContactStatus",
+    "PartyKind",
+    "SideName",
+    "agent_contacts",
+    "contact_room_ids",
+    "is_contact_room",
+    "owner_contacts",
+    "read_contacts",
+    "remove_kept_contacts",
+    "update_contacts",
+]
+
 type PartyKind = Literal["agent", "person", "remote_agent"]
 type ContactStatus = Literal["pending", "active", "declined", "removed"]
 type SideName = Literal["requester", "target"]

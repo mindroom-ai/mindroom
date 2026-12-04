@@ -13,6 +13,8 @@ from httpx2._utils import get_environment_proxies
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
+__all__ = ["MODEL_HTTP_CLIENT", "aclose_model_http_client", "closing_model_connections"]
+
 # The connection limits and TCP keep-alive probes the Anthropic SDK gives the client it builds when none is passed
 # in; the probes keep long silent requests alive through NAT idle timeouts. macOS names TCP_KEEPIDLE TCP_KEEPALIVE.
 _TRANSPORT_OPTIONS: dict[str, Any] = {

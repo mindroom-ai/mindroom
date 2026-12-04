@@ -24,6 +24,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["newspaper4k_tools"]
+
 logger = get_logger(__name__)
 
 _MAX_PAGE_BYTES = 10 * 1024 * 1024

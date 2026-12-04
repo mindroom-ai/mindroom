@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["CallTranscriptsRuntimeCoordinator"]
+
 logger = get_logger(__name__)
 
 # How long the loop waits while call transcripts are off, and after a pass that failed.

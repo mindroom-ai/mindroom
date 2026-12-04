@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.llm.provider import TokenCounter
 
+__all__ = ["check_curation"]
+
 logger = get_logger(__name__)
 
 _ENTRYPOINT = "MEMORY.md"

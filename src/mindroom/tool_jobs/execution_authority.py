@@ -23,6 +23,15 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "JobCall",
+    "JobTool",
+    "authorized_tool_call",
+    "check_current_execution_authority",
+    "current_job_call",
+    "enclosing_grant",
+]
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class JobTool:

@@ -16,6 +16,8 @@ from mindroom.path_confinement import open_directory_within_root
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = ["StaticSiteSnapshotError", "resolve_static_site_asset", "snapshot_static_site"]
+
 _STATIC_SITE_MAX_FILES = 200
 _STATIC_SITE_MAX_DIRECTORIES = 200
 _STATIC_SITE_MAX_BYTES = 10 * 1024 * 1024

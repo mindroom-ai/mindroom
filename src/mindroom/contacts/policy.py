@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.contacts.store import ContactRecord, ContactSide, SideName
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["NO_CONTACT_RULES", "ContactVerdict", "check_contact_message", "effective_rules"]
+
 _CONTACT_RULES_QUESTION_ID = "contact_rules"
 
 NO_CONTACT_RULES = "No extra rules; share only what the owner would expect."

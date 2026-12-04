@@ -12,6 +12,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["OAuthConnectionTools"]
+
 
 class OAuthConnectionTools(Toolkit):
     """Issue browser-confirmed resets for OAuth connections the requester may manage."""

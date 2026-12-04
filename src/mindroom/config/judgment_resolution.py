@@ -15,6 +15,19 @@ if TYPE_CHECKING:
     from mindroom.config.judgment import JudgmentConfig
     from mindroom.config.main import Config
 
+__all__ = [
+    "cold_cache",
+    "cold_cache_cheap_model_issue",
+    "cold_cache_judgment",
+    "contacts_judgment",
+    "mid_turn",
+    "mid_turn_judgment",
+    "participation",
+    "participation_judgment",
+    "resolve_judgment",
+    "router_judgment",
+]
+
 
 def _merge_agent_feature[T: ParticipationConfig | MidTurnConfig | ColdCacheConfig](
     default: T | None,

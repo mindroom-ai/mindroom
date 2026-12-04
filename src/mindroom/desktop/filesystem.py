@@ -19,6 +19,8 @@ from mindroom.path_confinement import (
 if TYPE_CHECKING:
     from typing import BinaryIO
 
+__all__ = ["DesktopFilesystem", "DesktopFilesystemError"]
+
 _MAX_ENTRIES = 200
 _MAX_READ_BYTES = 16_384
 

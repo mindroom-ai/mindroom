@@ -39,6 +39,21 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = [
+    "caller_knowledge_names",
+    "caller_skill_names",
+    "caller_toolkit_names",
+    "declared_function_names",
+    "follow_up_refusal",
+    "list_profiles",
+    "missing_persona_tool",
+    "persona_allows",
+    "persona_tool_policy",
+    "render_profile_listing",
+    "require_built_persona_tools",
+    "resolve_persona_request",
+]
+
 _MAX_PERSONA_PROMPT_BYTES = 64 << 10
 _PROFILE_DIRNAME = "subagents"
 _PROFILE_SUFFIX = ".md"

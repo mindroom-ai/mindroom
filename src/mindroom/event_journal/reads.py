@@ -30,6 +30,27 @@ from .projection import decode_content
 if TYPE_CHECKING:
     from .backend import Row, Transaction
 
+__all__ = [
+    "PAGE_CONTENT_BUDGET_BYTES",
+    "ThreadActivity",
+    "ThreadFingerprint",
+    "conversation_hydration_coverage",
+    "conversation_hydration_was_truncated",
+    "conversation_is_complete",
+    "conversation_is_hydrated",
+    "later_message_exists",
+    "latest_room_cursor",
+    "latest_visible_event_id",
+    "mark_conversation_hydrated",
+    "publish_conversation_hydration",
+    "read_conversation",
+    "read_room_after",
+    "revoke_room_hydration",
+    "room_thread_activity",
+    "thread_fingerprint",
+    "visible_ai_run_id",
+]
+
 _PAGE_COLUMNS = """
     logical_event_id, room_id, thread_id, sender, created_ts,
     revision_event_id, revision_ts, content_json, refresh_token, membership_epoch

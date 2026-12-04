@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from mindroom.desktop.protocol import DesktopAction, DesktopCommand
     from mindroom.desktop.provider import DesktopProvider
 
+__all__ = ["execute_batch_step", "execute_fallback_control", "execute_semantic_control"]
+
 _GUI_COMMAND_ENVELOPE_KEYS = frozenset({"app", "state_id"})
 _BATCH_WAIT_FOR_BACKOFF_SECONDS = (0.05, 0.1, 0.15, 0.25)
 

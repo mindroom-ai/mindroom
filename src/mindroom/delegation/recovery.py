@@ -50,6 +50,16 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "ChildToolEvidence",
+    "cancel_approval_delegations",
+    "interrupt_child",
+    "interrupt_stopped_child",
+    "load_settled_subagent",
+    "paused_for_approval",
+    "read_child_run",
+    "settled_subagent",
+]
 
 type ChildToolEvidence = dict[str, list[ToolExecution]]
 

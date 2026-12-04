@@ -13,6 +13,15 @@ if TYPE_CHECKING:
 
     from mindroom.credentials.manager import CredentialsManager
 
+__all__ = [
+    "SLACK_APP_NOT_CONFIGURED",
+    "SlackAppCredentials",
+    "SlackBotIdentity",
+    "cached_slack_bot_identity",
+    "load_slack_app",
+    "slack_bot_identity",
+]
+
 _SLACK_APP_SERVICE = "slack_app"
 SLACK_APP_NOT_CONFIGURED = "The MindRoom Slack app is not configured"
 

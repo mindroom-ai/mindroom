@@ -84,6 +84,34 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "CONFIG_PATH_OPTION",
+    "DEFAULT_API_HOST",
+    "DEFAULT_API_PORT",
+    "activate_cli_runtime",
+    "automation_reference_issues",
+    "check_env_keys",
+    "config_ai_policy",
+    "config_app",
+    "config_edit",
+    "config_init",
+    "config_path_cmd",
+    "config_resolve",
+    "config_show",
+    "config_use_local_model",
+    "config_validate",
+    "console",
+    "create_first_run_config",
+    "ensure_worker_dashboard_api_key",
+    "find_missing_env_variables",
+    "format_validation_errors",
+    "load_config_quiet",
+    "print_config_search_locations",
+    "print_literal",
+    "warn_dashboard_without_key",
+    "worker_dashboard_api_key_needed",
+]
+
 console = Console()
 # Warnings go to stderr so `config init --print` output stays valid YAML.
 _err_console = Console(stderr=True)

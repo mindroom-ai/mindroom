@@ -61,6 +61,8 @@ if TYPE_CHECKING:
     from mindroom.script_runs.broker import ScriptCheckTickSlot, ScriptToolBroker
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["build_script_check_tick_runner", "script_check_launch_timeout_seconds"]
+
 logger = get_logger(__name__)
 
 _PREPARE_TIMEOUT_SECONDS = 15.0

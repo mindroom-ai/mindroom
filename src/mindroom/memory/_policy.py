@@ -17,6 +17,17 @@ if TYPE_CHECKING:
     from mindroom.config.memory import MemoryBackend
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "TEAM_SCOPE_PREFIX",
+    "MemoryScope",
+    "caller_memory_backend",
+    "team_memory_root",
+    "team_scope",
+    "team_scopes",
+    "team_user_id",
+    "team_user_ids",
+]
+
 _TEAM_MEMORY_DIRNAME = "team_memory"
 TEAM_SCOPE_PREFIX = "team_"
 # Most filesystems allow a directory name of at most 255 bytes, and a scope directory name is ASCII.

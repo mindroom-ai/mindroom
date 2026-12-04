@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["consume_opaque_oauth_state", "issue_opaque_oauth_state", "read_opaque_oauth_state"]
+
 _oauth_state_lock = threading.Lock()
 _OAUTH_STATE_DIR_NAME = "oauth_state"
 _OAUTH_STATE_FILE_NAME = "oauth_state.json"

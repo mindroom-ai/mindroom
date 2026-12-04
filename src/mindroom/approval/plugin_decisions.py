@@ -15,6 +15,14 @@ if TYPE_CHECKING:
     from mindroom.event_journal import ApprovalCardView
     from mindroom.runtime_protocols import OrchestratorRuntime
 
+__all__ = [
+    "ToolApprovalDecisionRefusedError",
+    "ToolApprovalDecisionResult",
+    "ToolApprovalDecisionStatus",
+    "bind_tool_approval_decisions",
+    "decide_tool_approval",
+]
+
 logger = get_logger(__name__)
 
 type ToolApprovalDecisionStatus = Literal["decided", "already_decided", "not_found"]

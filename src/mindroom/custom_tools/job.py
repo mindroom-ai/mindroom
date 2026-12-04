@@ -43,6 +43,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["JobTools", "is_job_function"]
+
 # One answer for every reason, so a caller never learns whether a job of another conversation or caller exists.
 _UNAVAILABLE = (
     "No job with this ID is available to you in this conversation. The ID may be wrong or incomplete, the job may "

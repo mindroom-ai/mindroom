@@ -67,6 +67,8 @@ if TYPE_CHECKING:
     type _MediaItem = Image | Audio | Video | File
     type _MediaBundle = tuple[tuple[Image, ...], tuple[Audio, ...], tuple[Video, ...], tuple[File, ...]]
 
+__all__ = ["CodeModeTools", "code_mode_callable"]
+
 logger = get_logger(__name__)
 
 _COMPUTE_TIMEOUT_SECONDS = 30.0

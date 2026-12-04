@@ -39,6 +39,24 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
 
+__all__ = [
+    "AgentResponseDecision",
+    "RoomMentionAnalysis",
+    "analyze_message_mentions",
+    "decide_agent_response",
+    "explicit_mentioned_user_ids",
+    "explicit_team_request_members",
+    "get_agents_in_thread",
+    "get_last_thread_responder",
+    "has_multiple_non_agent_users_in_thread",
+    "history_mentioned_user_ids",
+    "mentions_another_participant",
+    "mentions_owner_alone",
+    "merge_mention_analyses",
+    "thread_participation_messages",
+    "thread_requires_explicit_agent_targeting",
+    "unjoined_mentions_in_sources",
+]
 
 # Matches <a href="https://matrix.to/#/@user:domain">...</a> pills used by bridges.
 # Accepts both single and double quotes (mautrix bridges use single quotes).

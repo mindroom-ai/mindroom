@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.config.participation import ParticipationConfig
     from mindroom.constants import RuntimePaths
 
+__all__ = ["create_participation_decider"]
+
 
 def create_participation_decider(
     participation: ParticipationConfig,

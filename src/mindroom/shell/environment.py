@@ -26,6 +26,16 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.tool_environment import ToolEnvironment
 
+__all__ = [
+    "SANDBOX_CA_FILE_ENV",
+    "SANDBOX_LOADER_ENV",
+    "sandbox_broker_environment",
+    "sandbox_command_environment",
+    "sandbox_home_environment",
+    "shell_path_prepend_entries",
+    "shell_subprocess_args",
+    "shell_subprocess_env",
+]
 
 _LOCAL_SHELL_PASSTHROUGH_ENV_KEYS = frozenset(
     {

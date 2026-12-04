@@ -10,6 +10,25 @@ from mindroom.constants import RuntimePaths, runtime_matrix_server_name, runtime
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+__all__ = [
+    "agent_username_localpart",
+    "authored_rooms_match",
+    "extract_server_name_from_homeserver",
+    "has_agent_username",
+    "is_concrete_matrix_user_id",
+    "is_managed_room_key",
+    "managed_room_alias",
+    "managed_room_alias_localpart",
+    "managed_room_key_for_alias",
+    "managed_space_alias_localpart",
+    "namespaced_username_localpart",
+    "server_emoji_alias_localpart",
+    "split_concrete_matrix_user_ids",
+    "storable_matrix_id",
+    "storable_text",
+    "unnamespaced_agent_name_from_username_localpart",
+]
+
 _AGENT_USERNAME_PREFIX = "mindroom_"
 _NAMESPACE_PATTERN = re.compile(r"^[a-z0-9]{4,32}$")
 _MAX_MATRIX_ID_BYTES = 255  # Matrix limits complete IDs to 255 UTF-8 bytes.

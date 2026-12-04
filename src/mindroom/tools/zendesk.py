@@ -27,6 +27,8 @@ from mindroom.tools.native_helpers import (
     safe_host_label,
 )
 
+__all__ = ["zendesk_tools"]
+
 _HTML_TAG_RE = re.compile(r"<.*?>")
 
 

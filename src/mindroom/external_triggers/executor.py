@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from mindroom.external_triggers.store import TriggerDeliverySnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
 
+__all__ = ["execute_external_trigger", "is_external_trigger_owner_joined_target_room", "post_external_trigger_notice"]
+
 logger = get_logger(__name__)
 
 _EXTERNAL_TRIGGER_ID_KEY = "io.mindroom.external_trigger.id"

@@ -56,6 +56,31 @@ if TYPE_CHECKING:
     from mindroom.plugin_lifecycle import PluginLifespan
     from mindroom.tool_system.declarations import ToolMetadata
 
+__all__ = [
+    "PLUGIN_NAME_SCOPE_KEY",
+    "ConfigPlugins",
+    "HeadlessPluginOwnershipError",
+    "PluginGeneration",
+    "PluginInactiveError",
+    "PluginReloadResult",
+    "PluginRoutesApp",
+    "candidate_tool_registry",
+    "config_plugins",
+    "dispose_plugins",
+    "get_configured_plugin_roots",
+    "load_headless_plugins",
+    "mask_runtime_unavailable_tools",
+    "plugin_process_state",
+    "preload_plugins",
+    "prepare_plugins",
+    "publish_plugins",
+    "raise_if_required_plugin_skipped",
+    "refresh_plugins",
+    "release_plugins",
+    "staged_plugins",
+    "worker_preload_plugin_paths",
+]
+
 logger = get_logger(__name__)
 
 _CONFIGURED_PLUGIN_ROOT_CACHE_MAX_SIZE = 128

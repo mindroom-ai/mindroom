@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
     from mindroom.turn_store import TurnClaim
 
+__all__ = ["InboxResponses"]
+
 _PROCESS_SHUTDOWN_CANCEL_RETRY_SECONDS = 0.01
 
 

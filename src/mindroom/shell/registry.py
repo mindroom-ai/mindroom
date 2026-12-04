@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.shell.output_capture import ShellOutputCapture, ShellOutputDestination, ShellSpillPolicy
     from mindroom.shell.process import ManagedProcess
 
+__all__ = ["MAX_BACKGROUNDED", "BackgroundProcess", "ProcessRegistry", "ProcessStatus", "SignalResult"]
+
 _STALE_RECORD_SECONDS = 600  # 10 minutes
 MAX_BACKGROUNDED = 16
 _MAX_TOTAL_BACKGROUNDED = 128

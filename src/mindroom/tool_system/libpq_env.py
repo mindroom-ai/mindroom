@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+__all__ = ["reject_ambient_libpq_env"]
+
 
 def reject_ambient_libpq_env(*, allow_hostaddr: bool = False) -> None:
     """Fail closed when ambient ``PGSERVICE`` or ``PGHOSTADDR`` would redirect a libpq connection."""

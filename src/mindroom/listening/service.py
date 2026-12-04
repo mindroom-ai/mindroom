@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = ["ListeningService"]
+
 logger = get_logger(__name__)
 
 _MARKERS_FILENAME = "listening_markers.json"

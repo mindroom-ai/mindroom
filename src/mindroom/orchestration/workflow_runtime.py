@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.models import WorkflowRun
 
+__all__ = ["WorkflowRuntimeLifecycle", "build_workflow_runtime"]
 
 logger = get_logger(__name__)
 

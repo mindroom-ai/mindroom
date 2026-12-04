@@ -68,6 +68,8 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
+__all__ = ["WorkflowTools", "continued_workflow_job", "handle_workflow_event", "stopped_workflow_job"]
+
 _WORKFLOW_READ = "workflow_read"
 _WORKFLOW_WRITE = "workflow_write"
 _WORKFLOW_WRITE_DESCRIPTION = """\

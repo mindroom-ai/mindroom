@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from mindroom.call_transcripts.service import Call, CallTranscriptService, LiveCall, RefusalCode
     from mindroom.call_transcripts.store import StoredLine
 
+__all__ = ["join_call", "leave_call", "live_call", "pause_call", "router", "upload_speech"]
+
 _STATUS: Mapping[RefusalCode, int] = {
     "invalid": 400,
     "forbidden": 403,

@@ -9,6 +9,8 @@ from mindroom.vendor_telemetry import disable_vendor_telemetry as _disable_vendo
 if TYPE_CHECKING:
     __version__: str
 
+__all__ = ["__dir__", "__getattr__"]
+
 
 def __getattr__(name: str) -> str:
     if name == "__version__":

@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from mindroom.workers.backends.local import LocalWorkerStatePaths
     from mindroom.workers.models import WorkerLaunchConfig
 
+__all__ = ["PROJECTED_CONFIGS_DIRNAME", "DockerProjectionManager"]
+
 logger = get_logger(__name__)
 
 _PROJECTED_ASSETS_DIRNAME = ".mindroom-worker-assets"

@@ -23,6 +23,15 @@ from mindroom.tool_system.registry import PLUGIN_MODULE_PREFIX, record_plugin_ro
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "DNS_LABEL",
+    "PLUGIN_API_VERSION",
+    "PluginValidationError",
+    "SkippedPlugin",
+    "agno_migration_error",
+    "declared_tool_metadata",
+]
+
 logger = get_logger(__name__)
 
 # The (major, minor) plugin API version `mindroom.plugin_api` exports; docs/plugins.md says when to bump it.

@@ -18,6 +18,24 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.state import MatrixState
 
+__all__ = [
+    "INTERNAL_USER_ENTITY_NAME",
+    "IdentityMemo",
+    "agent_instances",
+    "equivalent_requester_ids",
+    "is_access_checked_requester_id",
+    "is_historical_managed_entity_id",
+    "is_human_requester_id",
+    "is_managed_entity_id",
+    "is_persisted_managed_entity_id",
+    "is_platform_administrator",
+    "managed_entity_user_ids",
+    "memoized_entity_identities",
+    "mindroom_user_id",
+    "resolve_human_requester_alias",
+    "runtime_matrix_domain",
+]
+
 logger = get_logger(__name__)
 INTERNAL_USER_ENTITY_NAME = "user"
 # How many input combinations one identity memo keeps, enough for the runtime's and the API's configs.

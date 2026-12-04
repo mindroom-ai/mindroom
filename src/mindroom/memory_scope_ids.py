@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__ = ["agent_scope_user_id"]
+
 _AGENT_SCOPE_PREFIX = "agent_"
 
 

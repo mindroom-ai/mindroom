@@ -37,6 +37,14 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "ToolJobApproval",
+    "ask_job_approvals",
+    "ask_tool_call_approval",
+    "end_tool_call_approval",
+    "prune_job_approvals",
+]
+
 _INTERRUPTED_APPROVAL_REASON = "The runtime stopped while this call waited for its approval, so it did not run."
 
 

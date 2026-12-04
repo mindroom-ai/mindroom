@@ -6,6 +6,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = [
+    "KNOWLEDGE_GRAPH_EDIT_ACTIONS",
+    "KNOWLEDGE_GRAPH_READ_ACTIONS",
+    "KNOWLEDGE_GRAPH_SOURCE_ID",
+    "KnowledgeGraphConfig",
+    "KnowledgeGraphIngestConfig",
+]
+
 # The knowledge_graph tool's read and edit actions; edit actions require knowledge_graph_edits.
 KNOWLEDGE_GRAPH_READ_ACTIONS = ("search", "entity")
 KNOWLEDGE_GRAPH_EDIT_ACTIONS = ("update_summary", "merge", "delete_fact", "delete_entity")

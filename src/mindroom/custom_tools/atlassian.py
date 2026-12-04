@@ -84,6 +84,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["AtlassianToolkit", "AtlassianTools"]
+
 logger = get_logger(__name__)
 
 _MAX_PAGE_SIZE = 50

@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 
     from mindroom.llm.media import Audio, File, Image, Video
 
+__all__ = ["MediaInputs"]
+
 
 @dataclass(frozen=True)
 class MediaInputs:

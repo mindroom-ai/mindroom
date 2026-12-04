@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["DuckDuckGoTools", "GoogleSearchTools"]
+
 logger = get_logger(__name__)
 
 _VALID_TIMELIMITS = frozenset({"d", "w", "m", "y"})

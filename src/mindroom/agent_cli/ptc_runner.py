@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
     from typing import TextIO
 
+__all__ = ["run_python"]
+
 _COMMAND_FILENAME = "<string>"
 _STDIN_FILENAME = "<stdin>"
 _MAX_SPILL_BYTES = 8 * 1024 * 1024

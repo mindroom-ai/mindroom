@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from pathlib import Path
 
+__all__ = ["SkillUsage", "forget_missing_skill_usage", "load_skill_usage", "record_skill_use", "update_skill_usages"]
+
 logger = get_logger(__name__)
 
 _USAGE_FILENAME = ".usage.json"

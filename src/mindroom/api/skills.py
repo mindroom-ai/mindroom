@@ -25,6 +25,19 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.skills import SkillListing
 
+__all__ = [
+    "CreateSkillRequest",
+    "SkillDetail",
+    "SkillSummary",
+    "SkillUpdateRequest",
+    "create_skill",
+    "delete_skill",
+    "get_skill",
+    "list_skills",
+    "router",
+    "update_skill",
+]
+
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
 _VALID_SKILL_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")

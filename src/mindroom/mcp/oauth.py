@@ -18,6 +18,13 @@ if TYPE_CHECKING:
     from mindroom.mcp.config import MCPOAuthConfig, MCPServerConfig
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
 
+__all__ = [
+    "mcp_oauth_provider",
+    "mcp_oauth_provider_id",
+    "mcp_oauth_providers_for_config",
+    "retire_mcp_oauth_scope_session",
+]
+
 
 def mcp_oauth_provider_id(server_id: str, auth_config: MCPOAuthConfig | None) -> str:
     """Return the OAuth provider id for one MCP server."""

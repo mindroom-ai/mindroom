@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+__all__ = ["error_detail_from_response", "validation_error_detail"]
+
 _MAX_LENGTH = 300
 
 

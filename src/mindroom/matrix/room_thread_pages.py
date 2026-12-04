@@ -28,6 +28,22 @@ if TYPE_CHECKING:
 
     from nio.events import BadEventType
 
+__all__ = [
+    "ROOM_HISTORY_MESSAGE_TYPES",
+    "RoomThreadsPageError",
+    "ThreadRootEvent",
+    "event_activity_ts",
+    "is_standalone_thread_root",
+    "is_thread_root_event",
+    "message_tail_ts",
+    "raw_room_messages_page",
+    "read_room_thread_mode",
+    "refresh_buffered_standalone_roots",
+    "room_thread_mode_from_state_events",
+    "room_threads_page",
+    "thread_root_ids_page",
+]
+
 ROOM_HISTORY_MESSAGE_TYPES = ("m.room.message", "m.room.encrypted")
 
 type ThreadRootEvent = nio.Event | nio.BadEvent

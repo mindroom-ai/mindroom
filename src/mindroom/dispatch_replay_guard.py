@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.turns.facts import IngressFacts, RunIdentity
 
+__all__ = ["has_newer_unresponded_in_thread", "has_newer_unresponded_journal_thread_event"]
+
 # Classify a stored item from its sender and Matrix source the way ingress classifies a live event.
 type _Classify = Callable[[str, Mapping[str, object]], IngressFacts]
 # Which of these events already have a terminal outcome, answered or redacted in the turn's room.

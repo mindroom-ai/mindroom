@@ -30,6 +30,17 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "SupportsTerminalLaunch",
+    "TerminalError",
+    "TerminalEvent",
+    "TerminalInfo",
+    "TerminalLaunch",
+    "TerminalManager",
+    "TerminalSession",
+    "TerminalViewer",
+]
+
 logger = get_logger(__name__)
 
 _SCROLLBACK_BYTES = 256 * 1024

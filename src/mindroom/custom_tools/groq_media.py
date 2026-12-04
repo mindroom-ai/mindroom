@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import FileAccess
 
+__all__ = ["GroqTools"]
+
 logger = get_logger(__name__)
 
 

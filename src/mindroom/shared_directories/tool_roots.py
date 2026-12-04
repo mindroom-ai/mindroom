@@ -22,6 +22,8 @@ from mindroom.path_safety import resolve_tool_base_dir, spell_output_paths
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["SharedDirectoryRoot", "no_shared_directory_roots", "shared_directory_aware"]
+
 
 @dataclass(frozen=True, slots=True)
 class SharedDirectoryRoot:

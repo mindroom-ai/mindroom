@@ -20,6 +20,25 @@ if TYPE_CHECKING:
     from mindroom.event_journal import ApprovalContinuation, MatrixDelivery
     from mindroom.event_journal.approval_continuations import ApprovalContinuationState
 
+__all__ = [
+    "CliExit",
+    "ContinuationFacts",
+    "DiscardUnavailable",
+    "Dispatch",
+    "Fence",
+    "Finish",
+    "OwnerUnavailable",
+    "Release",
+    "Resume",
+    "Resumed",
+    "Settle",
+    "Step",
+    "Wait",
+    "WakeSources",
+    "continuation_facts",
+    "next_step",
+]
+
 
 class _FinalAnswer(StrEnum):
     """What became of the run's final answer: the FINAL delivery the continuation names."""

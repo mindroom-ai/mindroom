@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from mindroom.turn_record import TurnRecord
     from mindroom.turn_store import TurnStore
 
+__all__ = ["IngressTicket"]
+
 
 @dataclass(eq=False)
 class IngressTicket:

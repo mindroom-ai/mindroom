@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+__all__ = ["Backend", "Operation", "PublishSignals", "Row", "Transaction"]
 
 type _Params = Sequence[Any]
 type Row = Mapping[str, Any]

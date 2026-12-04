@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["build_export_groups", "export_rooms", "invited_export_rooms", "trusted_sender_ids_for_export"]
+
 
 def export_rooms(runtime_paths: RuntimePaths, room_filter: str | None) -> list[ThreadExportRoom]:
     """Return persisted Matrix rooms selected for export."""

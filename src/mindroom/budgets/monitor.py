@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["BudgetMonitor", "budget_model", "budget_user_id"]
+
 logger = get_logger(__name__)
 
 _MIN_SCAN_INTERVAL_SECONDS = 30.0

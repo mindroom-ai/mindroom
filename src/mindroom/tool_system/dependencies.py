@@ -29,6 +29,16 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "auto_install_enabled",
+    "auto_install_optional_extra_for_import_retry",
+    "check_deps_installed",
+    "ensure_optional_deps",
+    "ensure_tool_deps",
+    "install_command_for_current_python",
+    "optional_dependency_environment",
+]
+
 _PACKAGE_NAME = "mindroom"
 _RECEIPT_NAME = "uv-receipt.toml"
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]

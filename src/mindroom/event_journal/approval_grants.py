@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from .approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata, RecordedApprovalDecision
     from .backend import Row, Transaction
 
+__all__ = ["apply_active", "create", "for_card", "insert_scope", "lock", "maintain", "offer", "revoke"]
+
 
 @dataclass(frozen=True, slots=True)
 class _CardScope:

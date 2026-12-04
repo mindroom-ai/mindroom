@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TurnBudget
 
+__all__ = ["resolve_manual_compaction_plan", "schedule_compaction_before_next_reply", "scope_has_session"]
 
 logger = get_logger(__name__)
 

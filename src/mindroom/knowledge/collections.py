@@ -35,6 +35,17 @@ if TYPE_CHECKING:
     from mindroom.knowledge.corpus_signature import FileSignature
     from mindroom.knowledge.vector_store import CollectionMeta
 
+__all__ = [
+    "CollectionSpace",
+    "candidate_collection_name",
+    "cleanup_superseded_collections",
+    "drain_readers",
+    "open_collection",
+    "unusable_collection",
+    "working_collections",
+    "write_file_rows",
+]
+
 logger = get_logger(__name__)
 
 

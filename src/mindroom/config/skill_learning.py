@@ -4,6 +4,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = ["SkillLearningConfig"]
+
 
 class SkillLearningConfig(BaseModel):
     """Periodically review standalone agent conversations and maintain learned workspace skills."""

@@ -37,6 +37,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerScope
 
+__all__ = [
+    "EgressGrantSubject",
+    "WorkerEgressPolicy",
+    "canonical_hostname",
+    "is_hostname_allowed",
+    "load_static_allowlist",
+    "resolve_grant_subject",
+    "resolve_worker_egress_policy",
+]
+
 _DEFAULT_ALLOWLIST_PATH = "/etc/mindroom-egress/allowed-domains.txt"
 _MAX_DNS_NAME_LENGTH = 253
 _MAX_DNS_LABEL_LENGTH = 63

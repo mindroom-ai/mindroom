@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from .backend import Operation, PublishSignals, Row
 
+__all__ = ["SqliteBackend"]
 
 logger = get_logger(__name__)
 

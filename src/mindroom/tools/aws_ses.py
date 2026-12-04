@@ -13,6 +13,8 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
 
+__all__ = ["aws_ses_tools"]
+
 
 class _AWSSESTool(Toolkit):
     """Send plain-text email through Amazon SES."""

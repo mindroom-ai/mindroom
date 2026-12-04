@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.microsoft_todo import MicrosoftTodoTools
 
+__all__ = ["microsoft_todo_tools"]
+
 
 @register_tool_with_metadata(
     name="microsoft_todo",

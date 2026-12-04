@@ -28,6 +28,27 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 
+__all__ = [
+    "MAX_SCRIPT_CHECK_RESULT_BYTES",
+    "MAX_SCRIPT_CHECK_STATE_BYTES",
+    "SCRIPT_CHECK_AGENT_ERROR",
+    "SCRIPT_CHECK_BOOTSTRAP_SOURCE",
+    "SCRIPT_CHECK_MODULE_LOAD_TOOL_ERROR",
+    "SCRIPT_CHECK_STATE_PRELUDE",
+    "agent_supports_script_check",
+    "build_script_check_dry_run_event",
+    "check_script_check_access",
+    "clamp_script_check_poll_interval",
+    "is_owner_joined_in_state",
+    "normalize_script_check_event",
+    "parse_script_check_tool_target",
+    "sanitize_script_check_error_message",
+    "sanitize_script_check_output_excerpt",
+    "script_check_health_summary",
+    "validate_script_check_source",
+    "validate_script_check_state",
+]
+
 _MAX_SCRIPT_CHECK_SOURCE_BYTES = 64 * 1024
 MAX_SCRIPT_CHECK_STATE_BYTES = 32 * 1024
 MAX_SCRIPT_CHECK_RESULT_BYTES = 64 * 1024

@@ -80,6 +80,21 @@ if TYPE_CHECKING:
     from .context import HookBindings, HookContextSupport, TurnPlanContext
     from .registry import HookRegistry
 
+__all__ = [
+    "bot_judgment_observation",
+    "emit",
+    "emit_collect",
+    "emit_collect_environment",
+    "emit_final_response_transform",
+    "emit_gate",
+    "emit_policy",
+    "emit_tool_result_transform",
+    "emit_transform",
+    "emit_turn_plan",
+    "judgment_observation",
+    "service_bot_ready_emission",
+]
+
 logger = get_logger(__name__)
 
 _COLLECT_CONCURRENCY_LIMIT = 10

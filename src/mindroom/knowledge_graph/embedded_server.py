@@ -18,6 +18,8 @@ from pathlib import Path
 
 from mindroom.logging_config import get_logger
 
+__all__ = ["EmbeddedServer", "start_embedded_server"]
+
 logger = get_logger(__name__)
 
 _PIDFILE = "server.pid"

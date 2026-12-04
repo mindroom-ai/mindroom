@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.identity import MatrixID
 
+__all__ = ["filter_materializable_responders"]
+
 
 def _configured_team_is_materializable(
     team_name: str,

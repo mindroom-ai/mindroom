@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+__all__ = ["serve_startup_probes"]
+
 
 class _ProbeHandler(BaseHTTPRequestHandler):
     """Report liveness and not-ready readiness; the real API replaces this server once the wait ends."""

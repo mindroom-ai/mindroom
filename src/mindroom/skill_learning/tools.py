@@ -44,6 +44,18 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.skills import SkillsToolkit
 
+__all__ = [
+    "ReviewFile",
+    "ReviewProgress",
+    "SkillAction",
+    "SkillCatalog",
+    "SkillChange",
+    "SkillTools",
+    "library_turn",
+    "load_skill_catalog",
+    "manage_skill_in_chat",
+]
+
 # A plain alias: tool_schema unwraps Literal directly when building the provider schema.
 SkillAction = Literal["create", "patch", "edit", "write_file", "remove_file"]
 _SUPPORT_DIRS: dict[Literal["reference", "script"], str] = {"reference": "references", "script": "scripts"}

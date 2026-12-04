@@ -21,6 +21,8 @@ from mindroom.model_defaults import REPLICATE_VIDEO
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolValue
 
+__all__ = ["ReplicateTools"]
+
 logger = get_logger(__name__)
 
 _IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".webp"})

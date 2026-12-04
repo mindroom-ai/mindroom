@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+__all__ = ["CallTranscriptStore", "RowEdit", "StoredCall", "StoredLine", "database_path"]
+
 type _LineKind = Literal["speech", "gap"]
 type _GapReason = Literal["paused", "not-transcribed"]
 # The last edit made to an ended call's row: "ended" gives the end, "transcript" also links the transcript message.

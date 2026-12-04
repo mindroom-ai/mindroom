@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from .types import HookScope
 
+__all__ = ["HookRegistry", "HookRegistryLifetime", "HookRegistryPlugin", "HookRegistrySource", "HookRegistryState"]
+
 logger = get_logger(__name__)
 
 

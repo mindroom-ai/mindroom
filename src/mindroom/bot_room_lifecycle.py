@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.sync_continuity import SyncContinuityRecord, SyncContinuityStore
     from mindroom.matrix.users import AgentMatrixUser
 
+__all__ = ["BotRoomLifecycle", "BotRoomLifecycleDeps"]
 
 # An invitation whose join keeps failing stays pending for retry, so keep only
 # the newest entries and inviters cannot grow the ledger without bound.

@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["delegation_storage_config", "freeze_delegation_storage", "open_child_storage"]
+
 
 def freeze_delegation_storage(config: Config, agent_names: Iterable[str]) -> dict[str, dict[str, object]]:
     """Retain only fields that locate session state and workspace audit records."""

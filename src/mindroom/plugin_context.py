@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.plugins import ConfigPlugins
 
+__all__ = ["PluginContext", "build_plugin_context", "current_plugin_context"]
+
 
 @dataclass(frozen=True, eq=False)
 class PluginContext:

@@ -51,6 +51,37 @@ from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route
 from mindroom.tool_system.worker_routing import WorkerScope  # noqa: TC001
 
+__all__ = [
+    "TOOL_PRESETS",
+    "BackgroundToolJobsConfig",
+    "CoalescingConfig",
+    "CompactionConfig",
+    "CompactionOverrideConfig",
+    "DebugConfig",
+    "DefaultsConfig",
+    "EffectiveToolConfig",
+    "EmbedderConfig",
+    "FileAccess",
+    "IdleCompactionConfig",
+    "IdleCompactionOverrideConfig",
+    "ModelConfig",
+    "ModelPricing",
+    "ModelTable",
+    "ReasoningConfig",
+    "RouterConfig",
+    "StreamingConfig",
+    "ToolConfigEntry",
+    "ToolDeferMode",
+    "ToolTracePreviewConfig",
+    "fallback_references",
+    "lazy_loading_prohibited_reason",
+    "normalize_api_key_setting",
+    "reject_unmergeable_spellings",
+    "split_model_reference",
+    "unsupported_level_message",
+    "validate_unique_tool_entries",
+]
+
 FileAccess = Literal["workspace", "unrestricted"]
 ToolDeferMode = Literal["code_mode"] | bool
 

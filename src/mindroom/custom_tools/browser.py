@@ -82,6 +82,8 @@ if TYPE_CHECKING:
     from mindroom.desktop.client import DesktopResponseRouter
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["BrowserTools"]
+
 _DEFAULT_PROFILE = "mindroom"
 _DEFAULT_AI_SNAPSHOT_MAX_CHARS = pc.DEFAULT_AI_SNAPSHOT_MAX_CHARS
 _TAB_TITLE_TIMEOUT_SECONDS = pc.TAB_TITLE_TIMEOUT_SECONDS

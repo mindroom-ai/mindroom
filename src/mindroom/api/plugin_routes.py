@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.plugins import ConfigPlugins
 
+__all__ = ["FramedWebsocketDenials", "mount_plugin_routes", "published_plugins"]
+
 _MOUNT_PATH = "/api/plugins"
 # Uvicorn's websockets-sansio transport frames a websocket's denial response with its own of these and appends the
 # app's, and clients reject the duplicates as malformed HTTP. Remove once uvicorn 0.52.1 or later, which stops

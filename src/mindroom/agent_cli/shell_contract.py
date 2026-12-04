@@ -10,6 +10,18 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = [
+    "AGENT_CLI_TOKEN_ENV",
+    "AGENT_CLI_URL_ENV",
+    "AGENT_CLI_WINDOW_ENV",
+    "AGENT_CLI_WINDOW_HEADER",
+    "SHELL_FUNCTION",
+    "AgentCliShellEnv",
+    "bound_agent_cli_shell_env",
+    "current_agent_cli_shell_env",
+    "unbound_agent_cli_shell_env",
+]
+
 # The shell tool's command function; minimal Bash and the native shell window run commands through it.
 SHELL_FUNCTION = "run_shell_command"
 AGENT_CLI_URL_ENV = "MINDROOM_AGENT_CLI_URL"

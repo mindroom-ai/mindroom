@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 
+__all__ = ["capture", "hold"]
+
 _FAULT_DIR_ENV = "MINDROOM_WORKFLOW_FAULT_DIR"
 _POLL_SECONDS = 0.05
 

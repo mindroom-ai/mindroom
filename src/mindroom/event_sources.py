@@ -22,6 +22,23 @@ if TYPE_CHECKING:
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.reactive_triggers.models import ReactiveTriggerRecord, TriggerEvent
 
+__all__ = [
+    "EventSource",
+    "EventSourceAccessDenial",
+    "EventSourceContext",
+    "EventSourceDescriptor",
+    "EventSourceEmitter",
+    "EventSourceInactiveError",
+    "EventSourceRegistry",
+    "ExternalBindingValue",
+    "ExternalMatchValue",
+    "ValidatedSubscription",
+    "delivery_pause_reason",
+    "event_source_hook_source",
+    "github_pr_hook_source",
+    "safe_describe_event_source",
+]
+
 logger = get_logger(__name__)
 
 _RESERVED_BUILTIN_SOURCE_IDS: frozenset[str] = frozenset({"slack"})

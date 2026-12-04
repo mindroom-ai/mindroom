@@ -44,6 +44,16 @@ if TYPE_CHECKING:
     from mindroom.tool_system.agent_tools import AgentTools
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "AgentWorkspace",
+    "admission_room_members",
+    "admit_room_agent",
+    "admitted_room_agents",
+    "joined_room_members",
+    "room_agent_workspaces",
+    "room_execution_identity",
+]
+
 logger = get_logger(__name__)
 
 # Set on the primary when its shared ``static_runner`` mounts the agents' storage, as the Kubernetes chart's does, so a

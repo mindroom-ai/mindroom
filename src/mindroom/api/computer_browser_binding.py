@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.browser_mcp import BrowserMCPTools
     from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["select_browser_provider"]
+
 
 @dataclass(frozen=True)
 class _ComputerBrowserProvider:

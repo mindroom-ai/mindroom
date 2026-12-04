@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from pathlib import Path
 
+__all__ = ["attachment_records_to_media", "resolve_scoped_attachments"]
+
 logger = get_logger(__name__)
 
 

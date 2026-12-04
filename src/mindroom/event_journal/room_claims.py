@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .backend import Transaction
 
+__all__ = ["claim", "saved_owner"]
+
 _RETENTION_NS = 7 * 24 * 60 * 60 * 10**9
 
 

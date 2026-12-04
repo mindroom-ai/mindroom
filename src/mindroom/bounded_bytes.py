@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable
 
+__all__ = ["ByteLimitExceededError", "collect_bounded_bytes"]
+
 
 class ByteLimitExceededError(ValueError):
     """A byte stream exceeded the caller's collection limit."""

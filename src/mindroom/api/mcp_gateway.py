@@ -63,6 +63,8 @@ if TYPE_CHECKING:
     from mindroom.mcp_gateway.oauth import GatewayAccessToken
     from mindroom.mcp_gateway.types import GatewayErrorDetail, GatewayToolResponse, SearchResult
 
+__all__ = ["GatewayRuntime", "gateway_cors_origins", "gateway_lifespan", "install_gateway_routes"]
+
 logger = get_logger(__name__)
 _MACHINE_HEADERS = {**CONNECTIONS_HEADERS, "Access-Control-Allow-Origin": "*"}
 _CONSENT_PAGE_HEADERS = {

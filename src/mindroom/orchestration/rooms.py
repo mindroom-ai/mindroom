@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 
+__all__ = ["RoomSetup", "invite_configured_user_to_managed_rooms", "warn_about_foreign_homeserver_authorities"]
+
 logger = get_logger(__name__)
 
 

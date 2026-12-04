@@ -36,6 +36,8 @@ from mindroom.origins import connections_sign_in_enabled
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["confirm_native_sign_in", "continue_native_sign_in", "redeem_native_start", "router", "start_native_sign_in"]
+
 router = APIRouter(
     prefix="/api/connections/session/native",
     tags=["connections"],

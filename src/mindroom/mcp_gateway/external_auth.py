@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ExternalAuth", "ExternalAuthSettings", "ExternalIdentity"]
+
 _ALGORITHMS = ("RS256", "ES256")
 _MAX_TOKEN_BYTES = 16384
 _KEY_CACHE_SECONDS = 60

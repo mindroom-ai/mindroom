@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import non_empty_stripped
 
+__all__ = ["HookOverrideConfig", "PluginEntryConfig"]
+
 
 class HookOverrideConfig(BaseModel):
     """Per-hook deployer override configuration."""

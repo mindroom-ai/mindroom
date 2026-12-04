@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.run_telemetry import TurnTelemetry
     from mindroom.tool_system.events import ToolTraceEntry
 
+__all__ = ["TurnRecorder"]
+
 type _TurnOutcome = Literal["pending", "completed", "skipped", "suspended", "interrupted"]
 
 

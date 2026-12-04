@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["OAuthCredentialStoreContext"]
+
 
 class OAuthCredentialStoreContext(Protocol):
     """Fields the store needs from the lifecycle's canonical scope."""

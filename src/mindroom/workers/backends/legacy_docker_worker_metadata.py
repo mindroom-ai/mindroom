@@ -14,6 +14,8 @@ from mindroom.workers.worker_retirement import open_worker_state_root, read_work
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["drop_retired_docker_worker_record_keys", "legacy_docker_worker_keys"]
+
 logger = logging.getLogger(__name__)
 
 _LEGACY_METADATA_PATH = ("metadata", "worker.json")

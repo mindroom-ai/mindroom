@@ -20,14 +20,26 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.matrix.users import create_agent_http_client
 from mindroom.room_steward import room_steward
 
-router = APIRouter(prefix="/api/matrix", tags=["matrix"])
-_AVATAR_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
-
-
 if TYPE_CHECKING:
     from mindroom import constants
     from mindroom.config.agent import AgentConfig, TeamConfig
     from mindroom.config.main import Config
+
+__all__ = [
+    "AgentRoomsResponse",
+    "AllAgentsRoomsResponse",
+    "RoomLeaveRequest",
+    "get_agent_avatar",
+    "get_agent_rooms",
+    "get_all_agents_rooms",
+    "get_room_avatar",
+    "leave_room_endpoint",
+    "leave_rooms_bulk",
+    "router",
+]
+
+router = APIRouter(prefix="/api/matrix", tags=["matrix"])
+_AVATAR_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 
 class RoomLeaveRequest(BaseModel):

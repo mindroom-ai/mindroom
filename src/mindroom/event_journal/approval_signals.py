@@ -34,6 +34,20 @@ if TYPE_CHECKING:
     from .approval_continuations import ApprovalContinuation
     from .backend import Transaction
 
+__all__ = [
+    "ApprovalSignals",
+    "DecidedCard",
+    "EndedApproval",
+    "PausedReply",
+    "ShownCard",
+    "decided",
+    "ended",
+    "freed",
+    "load",
+    "paused",
+    "shown",
+]
+
 logger = get_logger(__name__)
 
 

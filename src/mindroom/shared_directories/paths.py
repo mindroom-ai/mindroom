@@ -29,6 +29,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.shared_directories.store import SharedDirectory
 
+__all__ = [
+    "agent_reads_shares_in_worker",
+    "agent_shared_directory_views",
+    "describe_agent_pending_invitations",
+    "describe_agent_shared_directories",
+    "shared_directory_roots",
+]
+
 _SHARE_READING_TOOLS = ("shell", "filesystem")
 
 

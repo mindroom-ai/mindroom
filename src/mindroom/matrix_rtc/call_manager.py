@@ -115,6 +115,18 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "ActiveWsCall",
+    "CallBusyError",
+    "CallManager",
+    "CallUnauthorizedError",
+    "CallUnavailableError",
+    "WsCallEnd",
+    "direct_call_room_allowed",
+    "maybe_build_call_manager",
+    "preload_matrix_call_dependencies",
+]
+
 logger = get_logger(__name__)
 # The admission gate is shared by a runtime's bots. Weak registries do not keep a stopped runtime alive.
 _call_peers: WeakValueDictionary[int, WeakSet[CallManager]] = WeakValueDictionary()

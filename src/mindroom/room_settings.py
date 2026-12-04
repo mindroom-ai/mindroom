@@ -41,6 +41,31 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks.types import EnrichmentItem
 
+__all__ = [
+    "MODEL",
+    "REPLY_MODE",
+    "ROOM_REPLY_MODES",
+    "ROOM_TEXT_SETTING_MAX_LENGTH",
+    "ROOM_THREAD_MODES",
+    "THREAD_MODE",
+    "RoomSetting",
+    "RoomThreadMode",
+    "SettingRead",
+    "classify_room_model",
+    "event_read_failed",
+    "observe_room_settings_event",
+    "on_thread_mode_change",
+    "read_room_text_setting",
+    "refresh_room_setting",
+    "refresh_room_settings",
+    "request_thread_mode_republish",
+    "resolve_room_model_override",
+    "resolve_room_setting",
+    "room_instructions_item",
+    "seed_room_settings",
+    "write_room_setting",
+]
+
 logger = get_logger(__name__)
 
 RoomThreadMode = Literal["thread", "room"]

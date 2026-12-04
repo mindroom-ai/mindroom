@@ -37,6 +37,32 @@ if TYPE_CHECKING:
     from .approval_calls import ApprovalCall
     from .backend import Row, Transaction
 
+__all__ = [
+    "HELD_SOURCES",
+    "ApprovalAdvance",
+    "ApprovalContinuation",
+    "ApprovalContinuationState",
+    "ApprovalFailure",
+    "ApprovalMemoryTurn",
+    "activate",
+    "all_owners",
+    "claim",
+    "create",
+    "delete",
+    "enqueue_unavailable_notice",
+    "failure_of_row",
+    "fence",
+    "for_source",
+    "get",
+    "get_locked",
+    "holds_source_in_room",
+    "may_discard_unavailable",
+    "may_finish",
+    "may_release",
+    "request_failure",
+    "unavailable_notice",
+]
+
 # ``claimed`` is never stored: a ready continuation is claimed by the span its
 # ``claim_span_id`` names, which the span's records own.
 type ApprovalContinuationState = Literal["waiting", "ready", "claimed", "failing"]

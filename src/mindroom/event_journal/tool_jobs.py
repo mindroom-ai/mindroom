@@ -17,6 +17,33 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
     from .upgrades import SchemaInspector
 
+__all__ = [
+    "TERMINAL_STATUSES",
+    "ListableToolJob",
+    "SavedToolJob",
+    "ToolJobExistsError",
+    "ToolJobOwnershipLostError",
+    "ToolJobSnapshotUpdate",
+    "accept",
+    "delete",
+    "is_workflow_node_payload",
+    "job_delegation_id_from_payload",
+    "load_all",
+    "load_by_delegation_ids",
+    "load_by_id",
+    "load_by_prefix",
+    "load_ended_rooms",
+    "load_expirable",
+    "load_listable",
+    "load_payload",
+    "load_startup",
+    "require_ownership",
+    "save_many",
+    "take_ownership",
+    "tool_job_updated_at_us",
+    "upgrade_tool_jobs_metadata",
+]
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # Statuses after which execution has ended for good, with an outcome a reply can retrieve.
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "denied", "interrupted"})

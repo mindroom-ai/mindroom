@@ -15,6 +15,14 @@ from mindroom.matrix.room_power import create_content_room_version, has_privileg
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = [
+    "RoomStateSnapshot",
+    "read_room_creators",
+    "read_room_state",
+    "read_state_event",
+    "room_state_snapshot_from_events",
+]
+
 logger = get_logger(__name__)
 
 

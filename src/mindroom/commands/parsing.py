@@ -10,6 +10,17 @@ from typing import Any
 from mindroom.constants import VOICE_PREFIX
 from mindroom.logging_config import get_logger
 
+__all__ = [
+    "COMMAND_TYPES_WITH_SIDE_EFFECTS",
+    "Command",
+    "CommandType",
+    "command_input",
+    "command_parser",
+    "get_command_help",
+    "get_compact_command_entries",
+    "goal_has_task",
+]
+
 logger = get_logger(__name__)
 
 

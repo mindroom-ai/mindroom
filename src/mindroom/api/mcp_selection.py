@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from mindroom.mcp_gateway.oauth import GatewayOAuthProvider
     from mindroom.mcp_gateway.selection import AgentSelections, GatewaySelections
 
+__all__ = ["selection_routes"]
+
 
 class _SelectionRuntime(Protocol):
     @property

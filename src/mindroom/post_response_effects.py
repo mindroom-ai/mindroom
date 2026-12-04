@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.message_target import MessageTarget
 
+__all__ = ["PostResponseEffectsDeps", "PostResponseEffectsSupport", "ResponseOutcome", "apply_post_response_effects"]
+
 
 @dataclass(frozen=True)
 class ResponseOutcome:

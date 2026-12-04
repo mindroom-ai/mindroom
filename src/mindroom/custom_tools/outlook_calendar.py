@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["OutlookCalendarTools"]
+
 _MAX_EVENTS = 50
 _MAX_CALENDARS = 100
 _MAX_WINDOW = timedelta(days=366)

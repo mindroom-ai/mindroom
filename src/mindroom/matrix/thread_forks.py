@@ -18,6 +18,19 @@ if TYPE_CHECKING:
 
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "CrossRoomForkAuthorization",
+    "CrossRoomForkDecision",
+    "CrossRoomForkHop",
+    "fork_parent_scopes",
+    "fork_parent_thread_id",
+    "fork_reference",
+    "fork_root_message",
+    "is_thread_fork_root",
+    "thread_fork_reference",
+    "with_fork_prefix",
+]
+
 _MAX_FORK_DEPTH = 8
 
 

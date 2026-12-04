@@ -17,6 +17,15 @@ from httpcore._backends.base import SOCKET_OPTION  # noqa: TC002
 from httpx._config import DEFAULT_LIMITS, create_ssl_context
 from httpx._types import CertTypes  # noqa: TC002
 
+__all__ = [
+    "ServerFetchAsyncHTTPTransport",
+    "ServerFetchUrlError",
+    "connect_validated_async",
+    "is_loopback_url_target",
+    "validate_server_fetch_url",
+    "validated_connect_addresses",
+]
+
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _GENERIC_DENY_MESSAGE = "URL is not allowed for server-side fetching"
 _LOCAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain"})

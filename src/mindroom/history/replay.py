@@ -31,6 +31,20 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = [
+    "HistorySummaryBudgetError",
+    "compaction_marker",
+    "configured_replay_plan",
+    "current_summary_text",
+    "estimate_prompt_visible_history_tokens",
+    "estimate_summary_text_tokens",
+    "estimate_summary_tokens",
+    "has_effective_persisted_replay",
+    "log_replay_plan",
+    "plan_replay_that_fits",
+    "prompt_visible_history",
+    "scope_visible_runs",
+]
 
 logger = get_logger(__name__)
 

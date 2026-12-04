@@ -54,6 +54,14 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "FileMemoryBackend",
+    "append_agent_daily_file_memory",
+    "read_scope_memory_files",
+    "refresh_agent_memory_search",
+    "write_scope_markdown_file",
+]
+
 logger = get_logger(__name__)
 
 # The file-memory scope directory is the agent's tool workspace, so code running

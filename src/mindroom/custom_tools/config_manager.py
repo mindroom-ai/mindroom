@@ -48,6 +48,15 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.catalog import ToolMetadata
 
+__all__ = [
+    "ConfigManagerTools",
+    "commit_authored_config",
+    "platform_administrator_error",
+    "preserve_tool_overrides",
+    "redaction_marker_error",
+    "validate_knowledge_bases",
+]
+
 logger = get_logger(__name__)
 _CONFIG_CHANGE_REJECTED_MESSAGE = "Changes were NOT applied."
 _PLATFORM_ADMIN_REQUIRED_MESSAGE = (

@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["run_provisioning_heartbeat"]
+
 logger = get_logger(__name__)
 
 _HEARTBEAT_INTERVAL_SECONDS = 6 * 60 * 60
