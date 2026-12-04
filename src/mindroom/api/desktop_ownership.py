@@ -68,9 +68,17 @@ def _discover_owned_agents(
             _require_human_requester(user_id, applied, paths)
         applied_can_pair = _can_pair(applied, name, user_id)
         if disabled:
-            # Editing a stopped agent retries startup. The committed edit can be ahead of the fleet.
+            # Fleet-wide edits can also retry startup; source-only edits never do.
             if not _can_pair(config, name, user_id) or (
-                bot is not None and applied_can_pair and applied.agents.get(name) == config.agents[name]
+                bot is not None
+                and applied_can_pair
+                and (
+                    applied is config
+                    or (
+                        applied.runtime_model_dump() == config.runtime_model_dump()
+                        and applied.tool_approval == config.tool_approval
+                    )
+                )
             ):
                 continue
         elif not applied_can_pair and (applied is config or not _can_pair(config, name, user_id)):

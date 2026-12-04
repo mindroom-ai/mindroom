@@ -218,9 +218,14 @@ async def test_owned_agents_omits_unowned_ineligible_and_permanently_disabled_ag
     ownership_client: httpx.AsyncClient,
 ) -> None:
     """Missing bots only matter if they can become pairing targets for this requester."""
-    config = require_api_state(app).snapshot.runtime_config
+    snapshot = require_api_state(app).snapshot
+    config = snapshot.runtime_config
     assert config is not None
-    bot = _live_bot(config.model_copy())
+    # A source-only edit can publish a new API snapshot without replacing the bots' runtime config.
+    applied = config.model_copy()
+    config_path = snapshot.runtime_paths.config_path
+    applied.record_source_metadata(config_path, {config_path: "previous-digest"}, uses_includes=False)
+    bot = _live_bot(applied)
     bot.running = False
     bind_test_embedded_runtime(app, agent_bot={"research": bot}.get, agent_is_disabled={"research"}.__contains__)
 
@@ -233,15 +238,23 @@ async def test_owned_agents_omits_unowned_ineligible_and_permanently_disabled_ag
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("user_id", [_CO_OWNER, "@carol:example.org"], ids=["co-owner", "unrelated-user"])
+@pytest.mark.parametrize("fleet_wide", [False, True], ids=["agent-edit", "matrix-sync-edit"])
 async def test_owned_agents_retries_disabled_agent_with_committed_edit(
     ownership_client: httpx.AsyncClient,
     user_id: str,
+    *,
+    fleet_wide: bool,
 ) -> None:
-    """A stopped agent's committed edit retries startup, but only its owners need to wait."""
+    """An agent edit or fleet-wide restart retries startup, but only owners need to wait."""
     config = require_api_state(app).snapshot.runtime_config
     assert config is not None
-    old_agents = {**config.agents, "research": config.agents["research"].model_copy(update={"role": "Previous role"})}
-    bot = _live_bot(config.model_copy(update={"agents": old_agents}))
+    if fleet_wide:
+        old_sync = config.matrix_sync.model_copy(update={"mode": "sliding"})
+        old_config = config.model_copy(update={"matrix_sync": old_sync})
+    else:
+        old_agent = config.agents["research"].model_copy(update={"role": "Previous role"})
+        old_config = config.model_copy(update={"agents": {**config.agents, "research": old_agent}})
+    bot = _live_bot(old_config)
     bot.running = False
     bind_test_embedded_runtime(app, agent_bot={"research": bot}.get, agent_is_disabled={"research"}.__contains__)
 

@@ -231,11 +231,10 @@ def test_client_chart_allows_server_snippets_to_handle_provisioning(base_path: s
     assert responses == dict.fromkeys(paths, ("200", "frame-ancestors 'self'", "SAMEORIGIN", payload))
 
 
-@pytest.mark.parametrize("base_path", ["/", "/chat", "/v1/desktop", "/v1/desktop/owned-agents"])
-def test_client_chart_desktop_ownership_api_fallback_is_cors_readable(base_path: str) -> None:
-    """A cross-origin client without a backend proxy can read the 404, not the SPA shell."""
+def test_client_chart_desktop_ownership_api_fallback_is_cors_readable() -> None:
+    """A cross-origin client without a backend proxy can read the 404, not the root SPA shell."""
     path = "/v1/desktop/owned-agents"
-    nginx_conf = _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false")
+    nginx_conf = _client_nginx_conf("basePath=/", "nginx.ipv6=false")
     files = {"/usr/share/nginx/html/index.html": "app shell"}
     headers = (
         "access-control-allow-origin",
@@ -269,8 +268,16 @@ def test_client_chart_desktop_ownership_api_fallback_is_cors_readable(base_path:
     assert "app shell" not in body
 
 
-@pytest.mark.parametrize("base_path", ["/", "/chat"])
-@pytest.mark.parametrize("location", ["= /v1/desktop/owned-agents", "/v1/desktop/"])
+@pytest.mark.parametrize(
+    ("base_path", "location"),
+    [
+        ("/", "= /v1/desktop/owned-agents"),
+        ("/", "/v1/desktop/"),
+        ("/chat", "= /v1/desktop/owned-agents"),
+        ("/chat", "/v1/desktop/"),
+        ("/chat", "/"),
+    ],
+)
 def test_client_chart_allows_server_snippet_to_proxy_desktop_ownership_api(base_path: str, location: str) -> None:
     """An operator's exact or prefix location takes precedence over the fallback."""
     path = "/v1/desktop/owned-agents"

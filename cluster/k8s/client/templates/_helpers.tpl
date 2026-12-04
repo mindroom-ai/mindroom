@@ -220,7 +220,6 @@ runtime-config.js straight from nginx and the Deployment bypasses the entrypoint
 {{- $base := include "mindroom-client.basePath" . -}}
 {{- $prefix := include "mindroom-client.pathPrefix" . -}}
 {{- $desktopOwnershipPath := "/v1/desktop/owned-agents" -}}
-{{- $desktopOwnershipInSpa := hasPrefix (printf "%s/" $prefix) $desktopOwnershipPath -}}
 {{- $navigationFallbackExcludePaths := default (list) .Values.serviceWorker.navigationFallbackExcludePaths | toJson -}}
 {{- $runtimeConfig := printf "window.__APP_BASE_PATH__ = \"%s\"; window.__ENABLE_SERVICE_WORKER__ = %t; window.__SERVICE_WORKER_NAVIGATION_FALLBACK_EXCLUDE_PATHS__ = %s;" $base .Values.serviceWorker.enabled $navigationFallbackExcludePaths -}}
 {{- if .Values.authenticationRecovery.enabled -}}
@@ -482,20 +481,12 @@ server {
     location ^~ /v1/local-mindroom/ {
       return 404;
     }
+
+{{ include "mindroom-client.desktopOwnershipFallback" $desktopOwnershipPath | indent 4 }}
 {{- else }}
     try_files /index.html =404;
 {{- end }}
-{{- if $desktopOwnershipInSpa }}
-
-{{ include "mindroom-client.desktopOwnershipFallback" $desktopOwnershipPath | indent 4 }}
-{{- end }}
   }
-{{- if not $desktopOwnershipInSpa }}
-
-  location / {
-{{ include "mindroom-client.desktopOwnershipFallback" $desktopOwnershipPath | indent 4 }}
-  }
-{{- end }}
 }
 {{- end -}}
 
