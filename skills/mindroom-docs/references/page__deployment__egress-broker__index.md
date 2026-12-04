@@ -714,6 +714,7 @@ agents:
 - `separate_account: true` marks a service with [its own account](#a-services-own-account), and the note tells the agent to name one of the user's own services with the `X-Agent-Keys-Service` header.
 - `admin_key: true` marks an [administrator key](#administrator-keys), and the note tells the agent to ask an administrator, not the user, when it is not configured.
 - `github_app_repositories` lists the repositories a [GitHub App](#github-app) service covers, each `read` or `read_write`.
+- Personal user-authored API-key services also report `restrict_to_rules`.
 - A service with nothing configured also reports `can_connect_account`.
   When it is `true`, the user can connect an account Agent Keys may use instead of adding a key, and `provider` names the OAuth provider id.
   It is `false` when the account is not allowed, the service has no account provider, the provider's OAuth client is not set up, a shared service account serves the provider, a stored connection needs a reset first, or the provider is GitHub or a requester-scoped Atlassian connection in a [shared sandbox](#personal-accounts-and-shared-sandboxes); `provider` is then `null` unless the account is not allowed.
@@ -726,7 +727,9 @@ agents:
 ### Asking in chat
 
 For a personal user-authored API-key service, an agent can call `edit_egress_service(service, edit_service={...})` to propose changing `display_name`, `description`, or `restrict_to_rules`.
-The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged. It never reads or replaces the key or changes its destinations.
+Edits to `display_name` and `description` can share one approval card, but changing `restrict_to_rules` requires its own card.
+The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged.
+It never reads or replaces the key or changes its destinations.
 The tool returns `saved` when it applies the edit, `declined` when the requester denies it or the card times out, and `error` for other refusals or failures.
 Turning off `restrict_to_rules` can let other traffic to the same hosts pass; operator restrictions still apply.
 Use the Agent Keys page for other edits or when the chat call cannot run as a managed conversation job.

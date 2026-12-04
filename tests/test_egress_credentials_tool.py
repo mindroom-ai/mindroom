@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import json
 import time
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
@@ -29,6 +30,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools import egress_credentials as egress_credentials_module
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
+from mindroom.egress_broker import user_services
 from mindroom.egress_broker.rules import EgressRules, Route, route_request
 from mindroom.egress_broker.secrets import egress_key_path, load_egress_document, save_secret
 from mindroom.egress_broker.user_services import (
@@ -1869,6 +1871,7 @@ async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decis
         "expired",
         "system-denied",
         "system-expired",
+        "save-error",
         "stale",
         "scope-changed",
         "stop",
@@ -1883,7 +1886,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
     decision: str,
 ) -> None:
     """The generic card reviews the exact edits; approval saves them without touching the key."""
-    tool, context = _asking(tmp_path, services={})
+    tool, context = _asking(tmp_path, services={}, MINDROOM_PUBLIC_URL="https://mindroom.example", **_PAGE_SERVED)
     manager = get_runtime_credentials_manager(context.runtime_paths)
     target = worker_target()
     started = {**_GITHUB_ACME}
@@ -1903,7 +1906,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         patch = {"restrict_to_rules": True}
         expected_review.update(
             restrict_to_rules="false → true",
-            effect="Requests to these hosts outside your rules will be blocked.",
+            effect="On matching hosts and ports, requests not covered by any of your personal rules will be blocked.",
         )
     _save_mine(manager, "github-acme", started, {})
     should_save = decision in {"approved", "labels", "restrict"}
@@ -1920,10 +1923,13 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
     key_bytes, mtime = key_path.read_bytes(), key_path.stat().st_mtime_ns
 
     def route(path: str) -> Route:
-        broker = effective_config(context.current_config.egress_broker, manager, target)
-        return route_request(EgressRules.from_config(broker), "api.github.com", 443, path)
+        operator = context.current_config.egress_broker
+        broker = effective_config(operator, manager, target)
+        return route_request(EgressRules(operator=operator, effective=broker), "api.github.com", 443, path)
 
-    assert route("/rate_limit").refusal == (None if decision == "restrict" else "path_not_allowed")
+    initial_route = route("/rate_limit")
+    assert initial_route.refusal == (None if decision == "restrict" else "path_not_allowed")
+    assert initial_route.restricted_by_operator is False
     runtime = await tool_job_runtime(tmp_path)
     pin_background_tool_jobs(context.config, context.runtime_paths)
     register_background_runtime(context.runtime_paths, runtime)
@@ -1947,6 +1953,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         sender_bot=lambda _entity, _room: object(),
     )
     monkeypatch.setattr(approval_manager, "get_approval_store", lambda: approvals)
+    failed_write = Mock(side_effect=OSError(errno.ENOSPC, "No space left on device", "/secret/internal/path"))
     if decision == "policy-only":
         context.config.tool_approval.rules = [
             ApprovalRuleConfig(match="edit_egress_service", action="require_approval"),
@@ -1985,6 +1992,8 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                 assert not sweep
                 assert content["arguments"] == expected_review
                 assert stored_entry() == before
+                if decision == "save-error":
+                    monkeypatch.setattr(user_services, "save_egress_document", failed_write)
                 if decision == "stale":
                     before = {**before, "description": "Changed on Agent Keys"}
                     _save_mine(manager, "github-acme", before, {})
@@ -2018,6 +2027,11 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                         assert "changed" in str(result["message"])
                     if decision == "scope-changed":
                         assert "personal" in str(result["message"])
+                    if decision == "save-error":
+                        failed_write.assert_called_once()
+                        assert "Could not save the service change. Use the Agent Keys page" in str(result["message"])
+                        assert result["link"] == "https://mindroom.example/connections/egress"
+                        assert "/secret/internal/path" not in json.dumps(result)
     finally:
         await runtime.shutdown()
         await approvals.shutdown()
@@ -2025,7 +2039,9 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
     assert stored_entry() == ({**before, **patch} if should_save else before)
     assert (key_path.read_bytes(), key_path.stat().st_mtime_ns) == (key_bytes, mtime)
     if decision == "restrict":
-        assert route("/rate_limit").refusal == "path_not_allowed"
+        personal_refusal = route("/rate_limit")
+        assert personal_refusal.refusal == "path_not_allowed"
+        assert personal_refusal.restricted_by_operator is False
     if decision == "approved":
         public = route("/rate_limit")
         assert (public.refusal, public.match) == (None, None)
@@ -2034,8 +2050,10 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         assert private.match.service == "github-acme"
         operator = EgressService.model_validate(_GITHUB_ACME)
         broker = context.config.egress_broker.model_copy(update={"services": {"operator": operator}})
-        rules = EgressRules.from_config(effective_config(broker, manager, target))
-        assert route_request(rules, "api.github.com", 443, "/rate_limit").restricted_by_operator
+        rules = EgressRules(operator=broker, effective=effective_config(broker, manager, target))
+        operator_refusal = route_request(rules, "api.github.com", 443, "/rate_limit")
+        assert operator_refusal.refusal == "path_not_allowed"
+        assert operator_refusal.restricted_by_operator is True
 
 
 @pytest.mark.asyncio

@@ -213,7 +213,7 @@ _EDITABLE = ("restrict_to_rules", "display_name", "description")
 _EDIT_EFFECTS = {
     False: "Other requests to these hosts may now pass, possibly with another service's key or account; "
     "this key's destinations do not change.",
-    True: "Requests to these hosts outside your rules will be blocked.",
+    True: "On matching hosts and ports, requests not covered by any of your personal rules will be blocked.",
 }
 
 
@@ -395,6 +395,8 @@ class EgressCredentialsTools(Toolkit):
             if status == "approved":
                 await run_sync_tool_entrypoint(functools.partial(prepare, baseline=baseline))
                 return json.dumps({"status": "saved", "service": service})
+        except OSError:
+            reason = "Could not save the service change."
         except (ValueError, UserServiceConflictError) as exc:
             reason = (
                 "The stored service or requested edits are invalid." if isinstance(exc, ValidationError) else str(exc)
