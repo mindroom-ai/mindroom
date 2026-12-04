@@ -29,6 +29,19 @@ def test_mcp_server_config_validates_stdio_shape() -> None:
     assert config.command == "npx"
 
 
+def test_mcp_server_close_timeout_defaults_to_five_seconds_and_can_be_overridden() -> None:
+    """A server can set its own teardown budget."""
+    assert MCPServerConfig(transport="stdio", command="npx").close_timeout_seconds == 5.0
+    assert MCPServerConfig(transport="stdio", command="npx", close_timeout_seconds=0.25).close_timeout_seconds == 0.25
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), -float("inf"), True, False])
+def test_mcp_server_close_timeout_requires_a_finite_positive_number(value: float) -> None:
+    """Infinite or nonnumeric budgets cannot be used to bound teardown."""
+    with pytest.raises(ValueError, match="close_timeout_seconds"):
+        MCPServerConfig(transport="stdio", command="npx", close_timeout_seconds=value)
+
+
 def test_mcp_server_config_rejects_invalid_transport_mix() -> None:
     """Reject fields that do not belong to the selected transport."""
     with pytest.raises(ValueError, match="stdio MCP servers do not allow url"):
