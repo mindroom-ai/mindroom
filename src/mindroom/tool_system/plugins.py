@@ -11,13 +11,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
-import json
 import sys
 import threading
 import tokenize
 import weakref
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
@@ -41,7 +41,7 @@ from mindroom.tool_system.registry import (
 from mindroom.tool_system.registry import factory_origin as tool_factory_origin
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
     from types import ModuleType
 
     from starlette.requests import HTTPConnection
@@ -65,32 +65,43 @@ _PLUGIN_LOCK = threading.RLock()
 _CANDIDATE_NAMESPACES = itertools.count()
 _EMPTY_HOOKS = HookRegistry.empty()
 
-type _HookKey = tuple[tuple[Path, int, str], ...]
+type _SettingsKey = tuple[type, Hashable]
+type _HookKey = tuple[tuple[Path, int, _SettingsKey, _SettingsKey], ...]
 
 
-def _json_settings(value: object) -> bool:
-    """Return whether JSON can key these settings without coercing their Python types."""
+def _settings_key(value: object) -> _SettingsKey:
+    """Freeze config values by type, ignoring mapping order but not sequence order."""
+    kind = type(value)
     if type(value) is dict:
-        return all(type(key) is str and _json_settings(item) for key, item in value.items())
-    if type(value) is list:
-        return all(_json_settings(item) for item in value)
-    return value is None or type(value) in {str, int, float, bool}
+        return kind, frozenset((_settings_key(key), _settings_key(item)) for key, item in value.items())
+    if type(value) is list or type(value) is tuple:
+        return kind, tuple(_settings_key(item) for item in value)
+    if type(value) is set or type(value) is frozenset:
+        return kind, frozenset(_settings_key(item) for item in value)
+    if type(value) is float:
+        # Unlike float equality, this preserves signed zero and keys repeated YAML NaNs consistently.
+        return kind, value.hex()
+    if type(value) is datetime:
+        # Equal instants may have different local times or time zones.
+        return kind, (value.isoformat(), value.fold, value.tzname())
+    if value is None or type(value) in {bool, int, str, bytes, date}:
+        return kind, cast("Hashable", value)
+    msg = "Plugin settings contain a value outside the supported config types"
+    raise TypeError(msg)
 
 
 def _hook_cache_key(configured: Sequence[_ConfiguredPlugin]) -> _HookKey | None:
-    """Key loaded roots and compilation inputs, or leave non-JSON settings out of the interner."""
+    """Key loaded roots and compilation inputs; arbitrary in-process objects need not be internable."""
     key = []
     try:
         for plugin in configured:
             if plugin.loaded is None:
                 continue
             entry = plugin.entry_config
-            if not _json_settings(entry.settings):
-                return None
-            overrides = {name: override.model_dump(mode="json") for name, override in entry.hooks.items()}
-            inputs = json.dumps((entry.settings, overrides), sort_keys=True, allow_nan=False, ensure_ascii=False)
-            key.append((plugin.loaded.root, plugin.plugin_order, inputs))
-    except (ValueError, RecursionError):
+            settings = _settings_key(entry.settings)
+            overrides = _settings_key({name: override.model_dump() for name, override in entry.hooks.items()})
+            key.append((plugin.loaded.root, plugin.plugin_order, settings, overrides))
+    except (TypeError, RecursionError):
         return None
     return tuple(key)
 
