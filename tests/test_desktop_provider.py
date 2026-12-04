@@ -562,7 +562,7 @@ def test_macos_type_text_routes_apps_to_background_and_primary_screen_to_hid(
 def test_macos_unicode_events_use_utf16_lengths(monkeypatch: pytest.MonkeyPatch) -> None:
     """Emoji and non-ASCII text are posted without truncating surrogate pairs."""
     configured: list[tuple[bool, int, str]] = []
-    posted: list[bool] = []
+    posted: list[bool | str] = []
 
     def create_event(_source: object, _keycode: int, key_down: bool) -> dict[str, bool]:
         return {"key_down": key_down}
@@ -581,10 +581,11 @@ def test_macos_unicode_events_use_utf16_lengths(monkeypatch: pytest.MonkeyPatch)
     )
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
 
-    _type_macos_unicode("a🙂b", before_chunk=lambda: None)
+    first_chunk = "a" * 15
+    _type_macos_unicode(first_chunk + "🙂b", before_chunk=lambda: posted.append("guard"))
 
-    assert configured == [(True, 4, "a🙂b"), (False, 4, "a🙂b")]
-    assert posted == [True, False]
+    assert configured == [(True, 15, first_chunk), (False, 15, first_chunk), (True, 3, "🙂b"), (False, 3, "🙂b")]
+    assert posted == ["guard", True, False, "guard", True, False]
 
 
 def test_macos_capture_requires_screen_recording_permission(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -804,6 +805,8 @@ def _install_occluded_background_quartz(
         kCGEventOtherMouseDown=6,
         kCGEventOtherMouseUp=7,
         kCGEventMouseMoved=8,
+        kCGMouseEventClickState=1,
+        kCGHIDEventTap="hid",
         kCGMouseButtonLeft=0,
         kCGMouseButtonRight=1,
         kCGMouseButtonCenter=2,
@@ -830,7 +833,10 @@ def _install_occluded_background_quartz(
     return quartz
 
 
-@pytest.mark.parametrize("action", ["click", "double_click", "hover", "scroll", "scroll_element", "drag"])
+@pytest.mark.parametrize(
+    "action",
+    ["click", "shift_click", "multi_click", "double_click", "hover", "scroll", "scroll_element", "drag"],
+)
 def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_window_disappears(
     monkeypatch: pytest.MonkeyPatch,
     action: str,
@@ -840,7 +846,7 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
     quartz = _install_occluded_background_quartz(monkeypatch, accessibility.window)
     state = quartz.state
 
-    def act() -> None:
+    def act() -> str | None:
         target = {"app_id": "com.example.Editor", "state_id": "state-1"}
         if action == "drag":
             provider.drag(**target, start_x=0, start_y=0, end_x=1000, end_y=0)
@@ -849,13 +855,28 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
         elif action == "scroll_element":
             accessibility.element_bounds = DesktopRect(*_normalized_point(accessibility.window, x=1000, y=0), 1, 1)
             provider.scroll_element(**target, element_index=0, direction="down", pages=1)
-        elif action == "click":
-            provider.click(**target, x=1000, y=0, button="left")
+        elif action in {"click", "shift_click", "multi_click"}:
+            return provider.click(
+                **target,
+                x=1000,
+                y=0,
+                button="left",
+                click_count=2 if action == "multi_click" else 1,
+                modifiers=("shift",) if action == "shift_click" else (),
+            )
+        elif action == "double_click":
+            return provider.double_click(**target, x=1000, y=0)
         else:
-            getattr(provider, action)(**target, x=1000, y=0)
+            provider.hover(**target, x=1000, y=0)
+        return None
 
-    # Succeeds completely despite foreign window covering the target; never touches global HID.
-    act()
+    # Events are posted to the occluded app, but multi-click and modifier-click effects are unverified.
+    warning = act()
+    if action in {"shift_click", "multi_click", "double_click"}:
+        assert warning is not None
+        assert "effect is unverified" in warning
+    else:
+        assert warning is None
     assert state.hid_posted == []
     assert state.pid_posted
     assert all(pid == 42 for pid, _ in state.pid_posted)
@@ -882,6 +903,13 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome may be partial"):
             act()
         assert state.pid_posted[-1][1]["kind"] == quartz.kCGEventLeftMouseUp
+
+    if action == "double_click":
+        # The warning is specific to background input, not the same chord on the global HID route.
+        accessibility.process_id = accessibility.window_id = None
+        assert provider.double_click(app_id="primary-screen", state_id="state-1", x=500, y=500) is None
+        assert len(state.hid_posted) == 4
+        assert state.pid_posted == []
 
 
 def test_macos_keypress_routes_app_to_background_and_primary_screen_to_pyautogui(
@@ -1439,7 +1467,7 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
         actions=(),
     )
     fallback_target = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: fallback_target)
+    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx, **_kwargs: fallback_target)
 
     bg_calls: list[tuple[int, int, int, str, int, int]] = []
     real_click_bg = macos_input.click_background
@@ -1450,8 +1478,25 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
 
     monkeypatch.setattr("mindroom.desktop.macos_input.click_background", spy_click_bg)
 
-    provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
+    def click_element(*, modifiers: tuple[str, ...] = ()) -> str | None:
+        return provider.click_element(
+            app_id="com.example.Editor",
+            state_id="state-1",
+            element_index=1,
+            modifiers=modifiers,
+        )
 
+    assert click_element() is None
+
+    assert bg_calls == [(42, 190, 140, "left", 1, 3)]
+    assert state.hid_posted == []
+    assert state.pid_posted != []
+
+    bg_calls.clear()
+    state.pid_posted.clear()
+    warning = click_element(modifiers=("shift",))
+    assert warning is not None
+    assert "effect is unverified" in warning
     assert bg_calls == [(42, 190, 140, "left", 1, 3)]
     assert state.hid_posted == []
     assert state.pid_posted != []

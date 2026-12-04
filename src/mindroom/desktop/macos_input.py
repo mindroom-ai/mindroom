@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.accessibility import DesktopRect
 
 _CLICK_GROUP_IDS = itertools.count(1)
-_MAX_BACKGROUND_UTF16_UNITS = 16
+_MAX_UTF16_UNITS = 16
 _CMD_FLAG_MASK = 0x00100000
 _ALT_FLAG_MASK = 0x00080000
 _CTRL_FLAG_MASK = 0x00040000
@@ -241,13 +241,14 @@ def _post_pid_key(
         _deliver_pid_event(api, pid, event, attach_auth_message=True)
 
 
-def _chunk_background_utf16(text: str) -> list[str]:
+def chunk_utf16(text: str) -> list[str]:
+    """Fit text into Quartz Unicode events by UTF-16 units without splitting a character."""
     chunks: list[str] = []
     chunk: list[str] = []
     utf16_units = 0
     for ch in text:
         units = 2 if ord(ch) > 0xFFFF else 1
-        if chunk and utf16_units + units > _MAX_BACKGROUND_UTF16_UNITS:
+        if chunk and utf16_units + units > _MAX_UTF16_UNITS:
             chunks.append("".join(chunk))
             chunk.clear()
             utf16_units = 0
@@ -495,7 +496,7 @@ def type_text_background(
     before_chunk: Callable[[], None],
 ) -> None:
     """Post bounded UTF-16 Unicode chunks directly to one background PID on keycode 0."""
-    for index, chunk in enumerate(_chunk_background_utf16(text)):
+    for index, chunk in enumerate(chunk_utf16(text)):
         _post_pid_key(
             pid,
             0,
@@ -528,6 +529,7 @@ def keypress_background(
 
 
 __all__ = [
+    "chunk_utf16",
     "click",
     "click_background",
     "drag",

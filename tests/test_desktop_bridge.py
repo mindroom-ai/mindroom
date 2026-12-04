@@ -7394,6 +7394,61 @@ async def test_batch_fails_closed_before_step_zero_on_validation_resolution_or_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("in_batch", [False, True])
+async def test_dispatched_click_with_unverified_effect_is_not_reported_as_completed(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    in_batch: bool,
+) -> None:
+    """The wire receipt calls for re-observation, and a batch skips steps that depend on the click."""
+    provider = FakeProvider()
+    double_click = provider.double_click
+
+    def post_double_click(**parameters: object) -> str:
+        double_click(**parameters)
+        return "Background click events were posted to the app, but their effect is unverified."
+
+    monkeypatch.setattr(provider, "double_click", post_double_click)
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state_id = _response(transport).result["state"]["state_id"]
+        click = {"x": 100, "y": 200, "button": "left"}
+        if in_batch:
+            await _send(
+                bridge,
+                "batch",
+                2,
+                app=APP_ID,
+                state_id=state_id,
+                steps=[
+                    {"action": "wait", "ms": 1},
+                    {"action": "double_click", **click},
+                    {"action": "type_text", "text": "not sent"},
+                ],
+            )
+        else:
+            await _send(bridge, "double_click", 2, app=APP_ID, state_id=state_id, **click)
+
+        response = _response(transport)
+        assert response.ok
+        assert response.result["action_outcome"] == "unknown"
+        assert response.result.get("action_completed") is not True
+        warning = str(response.result["warning"])
+        assert "effect is unverified" in warning
+        assert "do not repeat" in warning
+        assert "get_app_state" in warning
+        assert [action for action, _ in provider.calls if action in {"double_click", "type_text"}] == ["double_click"]
+        if in_batch:
+            assert response.result["completed_steps"] == 1
+            assert response.result["total_steps"] == 3
+            assert response.result["failed_step"] == {"index": 1, "action": "double_click"}
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_batch_reports_step_zero_error_partial_with_fresh_state_and_unknown_outcomes(
     transport: AsyncMock,
 ) -> None:

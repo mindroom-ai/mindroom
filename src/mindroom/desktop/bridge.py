@@ -2036,9 +2036,9 @@ class DesktopBridge:
         with self._active_control_scope(controller_key):
             try:
                 if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
-                    await execute_semantic_control(provider, command, app_id=app_id, state_id=state_id)
+                    unverified = await execute_semantic_control(provider, command, app_id=app_id, state_id=state_id)
                 else:
-                    await execute_fallback_control(
+                    unverified = await execute_fallback_control(
                         provider,
                         command,
                         app_id=app_id,
@@ -2056,6 +2056,9 @@ class DesktopBridge:
                 command,
                 extra={"action": command.action, "action_outcome": "unknown"},
             )
+        if unverified is not None:
+            self._observations.invalidate_diff_bases(app_id)
+            return self._unknown_control_response(command, reason=unverified)
         return _Execution(
             self._with_chromium_browser_hint({"action": command.action, "action_completed": True}, app_id),
             follow_up_app=app_id,
@@ -2241,7 +2244,7 @@ class DesktopBridge:
         deadline_monotonic: float | None = None,
     ) -> _Execution | DesktopResponse | None:
         try:
-            await execute_batch_step(
+            unverified = await execute_batch_step(
                 provider,
                 command,
                 app_id=app_id,
@@ -2308,7 +2311,26 @@ class DesktopBridge:
         finally:
             if step.action not in {"wait", "wait_for"}:
                 self._observations.invalidate_fingerprints(app_id)
-        return None
+        if unverified is None:
+            return None
+        self._observations.invalidate_diff_bases(app_id)
+        return (
+            self._batch_interrupted_response(
+                command,
+                app_id=app_id,
+                completed_steps=completed_steps,
+                total_steps=total_steps,
+                action_outcome="unknown",
+            )
+            if self._is_controller_interrupted(controller_key)
+            else self._unknown_control_response(
+                command,
+                reason=f"{unverified} The batch stopped at step {index} ({step.action}).",
+                completed_steps=completed_steps,
+                total_steps=total_steps,
+                failed_step={"index": index, "action": step.action},
+            )
+        )
 
     def _interrupted_execution_response(
         self,
