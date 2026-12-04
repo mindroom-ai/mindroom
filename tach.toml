@@ -4666,6 +4666,7 @@ depends_on = [
 path = "mindroom.delivery_gateway"
 depends_on = [
     "mindroom.ai_run_metadata",
+    "mindroom.background_tasks",
     "mindroom.cancellation",
     "mindroom.failure_text",
     "mindroom.matrix.provenance",

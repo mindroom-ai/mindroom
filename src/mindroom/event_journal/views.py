@@ -55,7 +55,7 @@ if TYPE_CHECKING:
         UnreadableMatrixDelivery,
     )
     from .projection import ProjectedEvent
-    from .replies import PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
+    from .replies import AppliedTransition, Decide, PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
 
 _DEFAULT_PENDING_LIMIT = 256
 _DEFAULT_UNACKNOWLEDGED_LIMIT = 256
@@ -587,6 +587,27 @@ class MatrixDeliveryView(_MembershipEpochView):
             edits_event_id=edits_event_id,
             permanent_failure_reason=permanent_failure_reason,
             turn_key=turn_key,
+        )
+
+    async def settle_silent_run(
+        self,
+        *,
+        reply_id: str,
+        span_id: str,
+        author_generation: str,
+        decide: Decide,
+        delivery_id: str,
+        payload: Mapping[str, object],
+    ) -> tuple[AppliedTransition, bool]:
+        """Settle a suppressed reply and atomically enqueue its audit if it showed nothing."""
+        return await self._write(
+            matrix_delivery_rows.settle_silent_run,
+            reply_id=reply_id,
+            span_id=span_id,
+            author_generation=author_generation,
+            decide=decide,
+            delivery_id=delivery_id,
+            payload=payload,
         )
 
     async def enqueue_reply_row(self, request: ReplyRowRequest, prepared: PreparedReplyRow) -> ReplyRowEnqueue | None:

@@ -104,7 +104,6 @@ class SpanHandle:
     ai_run_progress: ReplyAiRunProgress = field(default_factory=ReplyAiRunProgress, repr=False, compare=False)
 
     silent_schedule: dict[str, str] | None = None
-    schedule_tool_trace: tuple[ToolTraceEntry, ...] = ()
 
     def __post_init__(self) -> None:
         """Know from the start whether the claimed reply already shows an event."""

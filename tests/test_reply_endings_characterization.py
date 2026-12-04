@@ -19,12 +19,14 @@ bug; flip it deliberately when it is fixed.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import threading
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import nio
 import pytest
 from structlog.testing import capture_logs
@@ -51,7 +53,6 @@ from mindroom.constants import (
     TOOL_TRACE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
-from mindroom.delivery_gateway import SilentRunDeliveryPendingError
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
@@ -78,6 +79,7 @@ from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import MessageMetrics
+from mindroom.matrix.large_messages import fits_one_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
@@ -187,7 +189,8 @@ class _Homeserver:
     events: dict[str, str] = field(default_factory=dict)
     writes: list[dict[str, Any]] = field(default_factory=list)
     audits: dict[str, dict[str, Any]] = field(default_factory=dict)
-    lose_audit_ack: bool = False
+    audit_failure: str | None = None
+    audit_attempts: list[tuple[str | None, dict[str, Any]]] = field(default_factory=list)
     hold_text: str | None = None
     held: asyncio.Event = field(default_factory=asyncio.Event)
     release: asyncio.Event = field(default_factory=asyncio.Event)
@@ -221,18 +224,36 @@ class _Homeserver:
         if message_type == "m.room.message" and self.fail_completed and content.get(STREAM_STATUS_KEY) == "completed":
             self.fail_completed -= 1
             return nio.RoomSendError(message="homeserver unavailable", status_code="M_UNKNOWN")
-        event_id = self.events.setdefault(tx_id or f"anon-{len(self.events)}", f"$sent{len(self.events)}")
         if message_type == SILENT_SCHEDULE_RUN_EVENT_TYPE:
-            self.audits.setdefault(event_id, content)
-            if self.lose_audit_ack:
-                self.lose_audit_ack = False
-                return nio.RoomSendError(message="lost response", status_code="M_UNKNOWN")
+            return await self._send_audit(room_id, content, tx_id)
+        event_id = self.events.setdefault(tx_id or f"anon-{len(self.events)}", f"$sent{len(self.events)}")
         if message_type == "m.room.message":
             self.writes.append(content)
             if self.hold_text is not None and self.hold_text in _body(content):
                 self.hold_text = None
                 self.held.set()
                 await self.release.wait()
+        return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
+
+    async def _send_audit(
+        self,
+        room_id: str,
+        content: dict[str, Any],
+        tx_id: str | None,
+    ) -> nio.RoomSendResponse | nio.RoomSendError:
+        self.audit_attempts.append((tx_id, content))
+        failure, self.audit_failure = self.audit_failure, None
+        if failure == "unavailable":
+            error = nio.RoomSendError(message="homeserver unavailable", status_code="M_UNKNOWN")
+            error.transport_response = MagicMock(spec=aiohttp.ClientResponse, status=503)
+            return error
+        event_id = self.events.setdefault(tx_id or f"anon-{len(self.events)}", f"$sent{len(self.events)}")
+        self.audits.setdefault(event_id, content)
+        if failure == "shutdown":
+            self.held.set()
+            await self.release.wait()
+        if failure in {"lost-ack", "shutdown"}:
+            return nio.RoomSendError(message="lost response", status_code="M_UNKNOWN")
         return nio.RoomSendResponse(event_id=event_id, room_id=room_id)
 
     @property
@@ -263,6 +284,7 @@ class _Hooks:
 
     fired: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     suppress: bool = False
+    redact_tool_trace: bool = False
     # Text the final transform appends to the answer.
     transform_suffix: str = ""
 
@@ -296,6 +318,10 @@ def _hook_registry(
             ctx.draft.suppress = True
             ctx.draft.tool_trace = None
             ctx.draft.extra_content = None
+        if hooks.redact_tool_trace and ctx.draft.tool_trace is not None:
+            ctx.draft.tool_trace = [
+                replace(entry, args_preview=None, result_preview="(redacted)") for entry in ctx.draft.tool_trace
+            ]
 
     @hook(EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM)
     async def transform(ctx: FinalResponseTransformContext) -> None:
@@ -1061,25 +1087,32 @@ def _auditable_schedule(request: ResponseRequest) -> ResponseRequest:
 
 
 @pytest.mark.parametrize(
-    ("answer_text", "outcome"),
-    [("NO_REPLY", "no_report"), ("Disk full.", "suppressed"), ("Disk full.", None)],
+    ("answer_text", "outcome", "show_tool_calls"),
+    [
+        ("NO_REPLY", "no_report", False),
+        ("Disk full.", "suppressed", True),
+        ("Disk full.", None, False),
+        ("Disk full.", None, True),
+    ],
 )
 async def test_silent_schedule_audits_exactly_one_terminal_event(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     answer_text: str,
     outcome: str | None,
+    show_tool_calls: bool,
 ) -> None:
-    """A report carries its own hidden calls; no report sends a custom audit instead, even if hooks clear the draft."""
+    """Only the hidden audit bypasses display settings and a cleared or redacted draft."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=True,
-        show_tool_calls=False,
+        show_tool_calls=show_tool_calls,
         tools=["calculator"],
         scripts={"default": [calls(tool_call("calculate", "check", action="multiply", a=6, b=7)), answer(answer_text)]},
     )
     turn.hooks.suppress = outcome == "suppressed"
+    turn.hooks.redact_tool_trace = show_tool_calls
     # Standalone scope is also the executor's target for new_thread=True.
     target = _target(thread_id="$thread") if turn.hooks.suppress else MessageTarget.resolve(_ROOM, None, None)
     request = _auditable_schedule(_plain_request(target))
@@ -1088,63 +1121,178 @@ async def test_silent_schedule_audits_exactly_one_terminal_event(
     if outcome is None:
         assert not turn.homeserver.audits
         [content] = turn.homeserver.writes
-        assert _body(content) == answer_text
+        assert _body(content).endswith(answer_text)
         assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
         assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
         assert "m.relates_to" not in content
-    else:
-        assert not turn.homeserver.writes
-        [content] = turn.homeserver.audits.values()
-        assert content[SUPPRESS_PUSH_KEY] is content[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
-        assert content[SOURCE_KIND_KEY] == SILENT_SCHEDULE_SOURCE_KIND
-        assert {"body", "msgtype"}.isdisjoint(content)
-        audit = content[SILENT_SCHEDULE_RUN_CONTENT_KEY]
-        started, ended = audit["started_at_ms"], audit["ended_at_ms"]
-        assert type(started) is type(ended) is int
-        assert 0 < started <= ended
-        assert audit == {
-            "version": 1,
-            **(request.silent_schedule or {}),
-            "outcome": outcome,
-            "reply_id": (await turn.reply()).reply_id,
-            "agent_name": "general",
-            "started_at_ms": started,
-            "ended_at_ms": ended,
-            "prompt_preview": request.response_envelope.body,
-        }
-        if target.source_thread_id is None:
-            assert "m.relates_to" not in content
+        if show_tool_calls:
+            [call] = _trace_events(content)
+            assert call["result_preview"] == "(redacted)"
+            assert "args_preview" not in call
         else:
-            assert content["m.relates_to"] == {"rel_type": "m.reference", "event_id": target.source_thread_id}
-        assert content[AI_RUN_METADATA_KEY]["status"] == "completed"
-        assert content[AI_RUN_METADATA_KEY]["model"]
+            assert TOOL_TRACE_CONTENT_KEY not in content
+        return
+    assert not turn.homeserver.writes
+    [content] = turn.homeserver.audits.values()
+    assert content[SUPPRESS_PUSH_KEY] is content[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
+    assert content[SOURCE_KIND_KEY] == SILENT_SCHEDULE_SOURCE_KIND
+    assert {"body", "msgtype"}.isdisjoint(content)
+    audit = content[SILENT_SCHEDULE_RUN_CONTENT_KEY]
+    started, ended = audit["started_at_ms"], audit["ended_at_ms"]
+    assert type(started) is type(ended) is int
+    assert 0 < started <= ended
+    assert audit == {
+        "version": 1,
+        **(request.silent_schedule or {}),
+        "outcome": outcome,
+        "reply_id": (await turn.reply()).reply_id,
+        "agent_name": "general",
+        "started_at_ms": started,
+        "ended_at_ms": ended,
+        "prompt_preview": request.response_envelope.body,
+    }
+    if target.source_thread_id is None:
+        assert "m.relates_to" not in content
+    else:
+        assert content["m.relates_to"] == {"rel_type": "m.reference", "event_id": target.source_thread_id}
+    assert content[AI_RUN_METADATA_KEY]["status"] == "completed"
+    assert content[AI_RUN_METADATA_KEY]["model"]
     [call] = _trace_events(content)
     assert call["tool_call_id"] == "check"
     assert call["tool_name"] == "calculate"
     assert "42" in call["result_preview"]
 
 
-async def test_silent_schedule_retry_after_lost_audit_ack_reuses_the_matrix_transaction(
+@pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown"])
+async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
-    """If Matrix accepted a send that was not acknowledged, replay can settle without another audit or visible failure."""
+    """Matrix errors and shutdown after acceptance leave delivery debt, not model or tool work."""
     turn = await _turn(
         tmp_path,
         monkeypatch,
         streaming=False,
-        scripts={"default": [answer("NO_REPLY"), answer("NO_REPLY")]},
+        tools=["calculator"],
+        scripts={
+            "default": [
+                calls(tool_call("calculate", "check", action="multiply", a=6, b=7)),
+                answer("NO_REPLY"),
+                answer("A second attempt would publish this finding."),
+            ],
+        },
     )
     request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
-    turn.homeserver.lose_audit_ack = True
-    with pytest.raises(SilentRunDeliveryPendingError):
-        await turn.runner.generate_response(request)
-    assert await turn.pending()
+    turn.bot._sending_device_id = turn.bot.client.device_id
+    turn.homeserver.audit_failure = failure
+    if failure == "shutdown":
+        task = asyncio.create_task(turn.runner.generate_response(request))
+        try:
+            await asyncio.wait_for(turn.homeserver.held.wait(), timeout=10)
+            assert not await turn.pending()  # Settlement committed before the request reached Matrix.
+        finally:
+            request_task_cancel(task, process_shutdown=True)
+            turn.homeserver.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        turn.bot._reply_runtime.generation = "restarted"
+        await turn.bot._reply_runtime.start()
+    else:
+        assert await turn.runner.generate_response(request) == Owned()
+
+    assert not await turn.pending()
+    assert (await turn.reply()).event_id is None
+    assert len(turn.homeserver.audit_attempts) == 1
+    assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
+    assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 0
+    first, retry = turn.homeserver.audit_attempts
+    assert first == retry
+    assert first[0] is not None
+    [content] = turn.homeserver.audits.values()
+    [call] = _trace_events(content)
+    assert call["tool_call_id"] == "check"
+    assert "42" in call["result_preview"]
+    assert not turn.homeserver.writes
+    assert (await turn.reply()).event_id is None
+    assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
+    assert len(turn.models["default"].requests) == 2  # One tool request and one final answer, with no replay.
+    [span] = await turn.bot.journal_principal().replies.spans((await turn.reply()).reply_id)
+    assert len(await turn.bot.journal_principal().replies.tool_calls((span.span_id,))) == 1
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_silent_schedule_emits_one_audit_when_its_call_identities_alone_overflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+) -> None:
+    """A large durable trace is bounded even without previews, including Megolm overhead."""
+    entries = [
+        {
+            "type": "tool_call_completed",
+            "tool_name": f"long_named_tool_with_a_result_recorded_by_the_schedule_{index:03}",
+            "tool_call_id": f"call-{index}",
+            "is_error": index % 2 == 0,
+        }
+        for index in range(720)
+    ]
+
+    async def record_calls() -> None:
+        # Seed the same durable records the tool runner writes, without making 720 provider/tool invocations.
+        span_id = (await turn.reply()).current_span_id
+        assert span_id is not None
+        for index, entry in enumerate(entries):
+            await turn.bot.journal_principal().replies.record_tool_call(
+                span_id=span_id,
+                call_id=f"call-{index}",
+                entry_json=json.dumps(entry),
+                now_ns=index,
+            )
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        scripts={"default": [[Await(record_calls), *answer("NO_REPLY")]]},
+    )
+    turn.bot.client.rooms[_ROOM].encrypted = encrypted
+    if encrypted:
+        turn.bot.client.olm = MagicMock(device_id=turn.bot.client.device_id)
+    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
     assert await turn.runner.generate_response(request) == Owned()
     assert not await turn.pending()
-    assert len(turn.homeserver.audits) == 1
     assert not turn.homeserver.writes
-    assert await turn.span_outcomes() == [rl.SpanOutcome.RELEASED, rl.SpanOutcome.SUPPRESSED]
+    [content] = turn.homeserver.audits.values()
+    assert len(nio.Api.to_json(content).encode()) <= 49_152
+    assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY]["truncated"] is True
+    assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY]["content_truncated"] is True
+    retained = _trace_events(content)
+    assert 0 < len(retained) < len(entries)
+    assert [(entry["tool_name"], entry.get("is_error", False)) for entry in retained] == [
+        (entry["tool_name"], entry["is_error"]) for entry in entries[: len(retained)]
+    ]
+    assert fits_one_event(
+        turn.bot.client,
+        _ROOM,
+        content,
+        room_encrypted=encrypted,
+        message_type=SILENT_SCHEDULE_RUN_EVENT_TYPE,
+    )
+    # The next equally-sized error entry would not fit: prove which budget actually bound the test.
+    more = content | {TOOL_TRACE_CONTENT_KEY: content[TOOL_TRACE_CONTENT_KEY] | {"events": [*retained, retained[0]]}}
+    if encrypted:
+        assert len(nio.Api.to_json(more).encode()) <= 49_152
+        assert not fits_one_event(
+            turn.bot.client,
+            _ROOM,
+            more,
+            room_encrypted=True,
+            message_type=SILENT_SCHEDULE_RUN_EVENT_TYPE,
+        )
+    else:
+        assert len(nio.Api.to_json(more).encode()) > 49_152
 
 
 async def test_silent_schedule_audit_includes_calls_from_before_a_restart(
@@ -1283,7 +1431,9 @@ async def test_a_silent_schedule_that_reports_nothing_after_an_approval_ends_its
     assert not turn.homeserver.audits
     visible = visible_content_from_content(turn.homeserver.writes[-1])
     assert visible[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
-    assert {call["tool_name"] for call in _trace_events(visible)} == set(re.findall(r"🔧 `(\w+)`", shown_calls))
+    assert {call["tool_name"] for call in _trace_events(visible)} == (
+        set(re.findall(r"🔧 `(\w+)`", shown_calls)) if show_tool_calls else set()
+    )
     assert turn.bot.client.room_redact.await_args_list == []
     assert turn.bot.client.room_typing.await_args_list == []
     assert await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE) is None

@@ -12,6 +12,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
+from mindroom.constants import SILENT_SCHEDULE_RUN_EVENT_TYPE
 
 from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
 
     from .backend import Transaction
     from .projection import ProjectedEvent
-    from .replies import PostCommitEffect, PreparedReplyRow, ReplyRowRequest
+    from .replies import Decide, PostCommitEffect, PreparedReplyRow, ReplyRowRequest
 
 
 class ReplyRowRefusedError(Exception):
@@ -188,6 +189,62 @@ def enqueue_final_answer(
     settled = tuple(dict.fromkeys(bound or (delivery_id,)))
     journal.settle_many(transaction, principal_id, settled)
     return FinalAnswerEnqueue(transaction_id=transaction_id, settled_event_ids=settled)
+
+
+def settle_silent_run(
+    transaction: Transaction,
+    principal_id: str,
+    *,
+    reply_id: str,
+    span_id: str,
+    author_generation: str,
+    decide: Decide,
+    delivery_id: str,
+    payload: Mapping[str, object],
+) -> tuple[AppliedTransition, bool]:
+    """Give the outbox a frozen audit in the same commit that settles the trigger."""
+    enqueued = False
+
+    def decide_and_enqueue(reply: rl.Reply, span: rl.Span) -> rl.Transition:
+        nonlocal enqueued
+        transition = decide(reply, span)
+        if (
+            transition.applied
+            and any(ended.outcome is rl.SpanOutcome.SUPPRESSED for ended in transition.spans)
+            and any(isinstance(effect, rl.SettleSources) for effect in transition.effects)
+            and reply.event_id is None
+            and transition.reply is not None
+            and transition.reply.event_id is None
+            and not replies.has_unresolved_rows(transaction, principal_id, reply_id)
+        ):
+            # The trigger authorizes the send. The audit is not a reply row and never binds a visible event.
+            enqueued = (
+                enqueue_delivery(
+                    transaction,
+                    principal_id,
+                    delivery_id=delivery_id,
+                    admitted_event_id=span.sources.pending_event_ids[0],
+                    stage=DeliveryStage.FINAL,
+                    event_type=SILENT_SCHEDULE_RUN_EVENT_TYPE,
+                    room_id=reply.room_id,
+                    thread_id=reply.thread_id,
+                    payload=payload,
+                    result=None,
+                    edits_event_id=None,
+                )
+                is not None
+            )
+        return transition
+
+    applied = replies.decide_on_span(
+        transaction,
+        principal_id,
+        reply_id=reply_id,
+        span_id=span_id,
+        decide=decide_and_enqueue,
+        author_generation=author_generation,
+    )
+    return applied, enqueued
 
 
 def turn_membership_is_current(

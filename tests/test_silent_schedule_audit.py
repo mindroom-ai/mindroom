@@ -36,3 +36,19 @@ def test_silent_run_fit_trims_results_before_args_without_omitting_calls(args_le
     assert all(entry["truncated"] is True and "result_preview" not in entry for entry in entries)
     assert all(("args_preview" in entry) == (args_length == 10) for entry in entries)
     assert all("result_preview" in entry for entry in events)  # The original trace was not mutated.
+
+
+def test_silent_run_fit_can_send_an_audit_without_any_tool_entries() -> None:
+    """When no entry fits, the minimal audit still identifies the completed run and reports truncation."""
+    content: dict[str, Any] = {
+        SILENT_SCHEDULE_RUN_CONTENT_KEY: {"version": 1, "task_id": "poll", "trigger_event_id": "$fire"},
+        TOOL_TRACE_CONTENT_KEY: {"version": 2, "events": [{"type": "tool_call_completed", "tool_name": "poll"}]},
+    }
+    fitted = fit_silent_run_content(content, fits_wire=lambda candidate: TOOL_TRACE_CONTENT_KEY not in candidate)
+    assert fitted == {
+        SILENT_SCHEDULE_RUN_CONTENT_KEY: {
+            **content[SILENT_SCHEDULE_RUN_CONTENT_KEY],
+            "truncated": True,
+            "content_truncated": True,
+        },
+    }
