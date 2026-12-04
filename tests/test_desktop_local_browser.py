@@ -957,6 +957,69 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"selector": "#missing"}, "unsupported request keys: selector"),
+        ({"timeMs": True}, "timeMs must be an integer"),
+        ({"timeMs": -1}, "timeMs must be an integer"),
+        ({"timeMs": 1.5}, "timeMs must be an integer"),
+        ({"timeMs": 10**9}, "timeMs must be an integer"),
+        ({"text": " "}, "text must be a non-empty string"),
+        ({"textGone": None}, "textGone must be a non-empty string"),
+        ({"timeMs": 0, "text": "Ready"}, "accepts only one"),
+        ({"text": "Ready", "textGone": "Loading"}, "accepts only one"),
+    ],
+)
+async def test_wait_validation_rejects_bad_steps_before_batch_dispatch(
+    tmp_path: Path,
+    fields: dict[str, object],
+    message: str,
+) -> None:
+    """Invalid waits must not silently succeed or let earlier batch input go through."""
+    page = _FakePage()
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    provider._context = _FakeContext([page])
+    await provider.sync_contexts()
+    target_id = next(iter(provider.registry.tabs))
+    wait = {"kind": "wait", **fields}
+    try:
+        with pytest.raises(PlaywrightBrowserError, match=message):
+            await provider.execute("act", {"targetId": target_id, "request": wait})
+        with pytest.raises(PlaywrightBrowserError, match=rf"batch step 1 \(wait\): .*{message}"):
+            await provider.execute(
+                "act",
+                {"targetId": target_id, "request": {"kind": "batch", "steps": [{"kind": "press", "key": "a"}, wait]}},
+            )
+        assert not page.actions
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [("Protocol error (Page.printToPDF): Printing is not available", "unsupported"), ("Tab closed", "Tab closed")],
+)
+async def test_pdf_errors_are_definite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str, message: str
+) -> None:
+    """A printing failure isn't ambiguous, even after a browser call was issued."""
+    page = _FakePage()
+    monkeypatch.setattr(page, "pdf", AsyncMock(side_effect=PlaywrightError(error)))
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    provider._context = _FakeContext([page])
+    await provider.sync_contexts()
+    try:
+        with pytest.raises(PlaywrightBrowserError, match=message) as raised:
+            await provider.execute("pdf", {"targetId": next(iter(provider.registry.tabs))})
+        assert type(raised.value) is PlaywrightBrowserError
+        assert not list(tmp_path.rglob("*.pdf"))
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stale", [False, True], ids=["partial", "stale-ref"])
 async def test_failed_batch_requires_next_full_snapshot_on_its_tab(
     monkeypatch: pytest.MonkeyPatch,

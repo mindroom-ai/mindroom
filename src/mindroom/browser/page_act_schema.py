@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.browser.browser_settle import normalize_settle_ms
 from mindroom.browser.page_snapshot import (
+    DEFAULT_TIMEOUT_MS,
     BrowserTabState,
     capture_snapshot,
     clean_str,
@@ -43,6 +44,8 @@ CLICK_BUTTONS = frozenset({"left", "right", "middle"})
 SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
 MAX_SCROLL_PAGES = 10.0
 MAX_BATCH_STEPS = 10
+_WAIT_CONDITIONS = frozenset({"timeMs", "text", "textGone"})
+_WAIT_ALLOWED_KEYS = _WAIT_CONDITIONS | {"kind", "targetId", "observation", "settle_ms", "settleMs"}
 _NO_AUTO_OBSERVATION_ACT_KINDS = frozenset({"close", "evaluate"})
 _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS = 5.0
 _SNAPSHOT_REF_RE = re.compile(r"^e[1-9]\d*$")
@@ -364,6 +367,26 @@ def _validate_scroll(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
         )
 
 
+def _validate_wait(request: Mapping[str, Any]) -> None:
+    if unknown := request.keys() - _WAIT_ALLOWED_KEYS:
+        msg = f"wait has unsupported request keys: {', '.join(sorted(unknown))}; use timeMs, text, or textGone"
+        raise ValueError(msg)
+    conditions = request.keys() & _WAIT_CONDITIONS
+    if len(conditions) > 1:
+        msg = "wait accepts only one of request.timeMs, request.text, and request.textGone"
+        raise ValueError(msg)
+    if "timeMs" in conditions:
+        delay = request["timeMs"]
+        if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= DEFAULT_TIMEOUT_MS:
+            msg = f"wait request.timeMs must be an integer from 0 to {DEFAULT_TIMEOUT_MS}"
+            raise ValueError(msg)
+    elif conditions:
+        key = next(iter(conditions))
+        if clean_str(request[key]) is None:
+            msg = f"wait request.{key} must be a non-empty string"
+            raise ValueError(msg)
+
+
 def validate_act_request(  # noqa: C901, PLR0912
     tab: BrowserTabState,
     request: Mapping[str, Any],
@@ -424,7 +447,9 @@ def validate_act_request(  # noqa: C901, PLR0912
             raise ValueError(msg)
         if (raw_ref := clean_str(request.get("ref"))) is not None:
             _require_targetable_ref(tab, raw_ref, missing_message="evaluate requires a valid request.ref")
-    elif kind not in {"wait", "close"}:
+    elif kind == "wait":
+        _validate_wait(request)
+    elif kind != "close":
         msg = f"Unsupported act kind: {kind}"
         raise ValueError(msg)
     return kind

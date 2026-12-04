@@ -545,14 +545,18 @@ async function activateTabAndWindow(tabId) {
   }
 }
 
+const PAUSED_RPC_METHODS = new Set([
+  "tabs.create", "tabs.attach", "tabs.keep", "tabs.remove", "tabs.activate", "debugger.sendCommand",
+]);
+
 async function handleRpc(method, params = {}) {
   const epoch = attachmentEpoch;
   await ensureOwnershipLoaded();
+  if (paused && PAUSED_RPC_METHODS.has(method)) throw new Error("MindRoom Browser Control is paused.");
   switch (method) {
     case "tabs.list":
       return (await chrome.tabs.query({})).filter((tab) => typeof tab.id === "number").map(tabSummary);
     case "tabs.create": {
-      if (paused) throw new Error("MindRoom Browser Control is paused.");
       requireAttachmentEpoch(epoch);
       const url = typeof params.url === "string" && params.url ? params.url : "about:blank";
       if (!isAttachableUrl(url)) throw new Error(`Cannot create a tab with restricted browser URL: ${url}`);
@@ -568,7 +572,6 @@ async function handleRpc(method, params = {}) {
       return { tabId: tab.id, windowId: tab.windowId, targetInfo, agentCreated: isAgentOwnedTab(tab.id) };
     }
     case "tabs.attach": {
-      if (paused) throw new Error("MindRoom Browser Control is paused.");
       const tab = await chrome.tabs.get(params.tabId);
       const url = tab.url || tab.pendingUrl || "";
       if (!isAttachableUrl(url)) throw new Error(`Cannot attach to restricted browser URL: ${url || "(empty)"}`);

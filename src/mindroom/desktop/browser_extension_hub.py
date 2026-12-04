@@ -37,6 +37,9 @@ logger = get_logger(__name__)
 
 _DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 _MAX_PENDING_REQUESTS_PER_PEER = 256
+_PAUSED_RPC_METHODS = frozenset(
+    {"tabs.create", "tabs.attach", "tabs.keep", "tabs.remove", "tabs.activate", "debugger.sendCommand"}
+)
 
 
 class ExtensionRPCError(RuntimeError):
@@ -124,6 +127,14 @@ class ExtensionPeer:
         if len(self._pending) >= _MAX_PENDING_REQUESTS_PER_PEER:
             msg = "Too many in-flight requests to browser extension."
             raise ExtensionRPCError(msg)
+
+        def admit() -> None:
+            if self.paused and method in _PAUSED_RPC_METHODS:
+                msg = "MindRoom Browser Control is paused. Resume it from the extension toolbar popup and retry."
+                raise ExtensionRPCError(msg)
+            if before_send is not None:
+                before_send()
+
         request_id = uuid4().hex
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
@@ -132,7 +143,7 @@ class ExtensionPeer:
         try:
             await self.send_message(
                 {"t": "req", "id": request_id, "method": method, "params": params or {}},
-                before_send=before_send,
+                before_send=admit,
             )
             return await asyncio.wait_for(future, timeout=timeout_seconds)
         except TimeoutError as exc:

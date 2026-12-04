@@ -1869,6 +1869,7 @@ class DesktopBridge:
     ) -> BrowserProviderResult | DesktopResponse:
         stopped = "Desktop access stopped while browser action was running."
         control = command.action == "browser_control"
+        may_mutate = control and action != "pdf"
 
         def check_deadline() -> None:
             if command.expires_at_ms <= round(self.clock() * 1000):
@@ -1887,7 +1888,7 @@ class DesktopBridge:
             # Validate the lifetime at task entry, even if scheduling delayed the provider call.
             if (error := self._policy_error(command, controller_key)) is not None:
                 raise DesktopProtocolError(error)
-            if control and not getattr(browser, "guarded_dispatch", False):
+            if may_mutate and not getattr(browser, "guarded_dispatch", False):
                 guard.mark_dispatch()  # An opaque provider is a single driver handoff.
             result = await browser.execute(action, parameters)
             if not self._accepting:
@@ -1909,16 +1910,16 @@ class DesktopBridge:
             with self._active_control_scope(controller_key, operation):
                 return await operation if isinstance(operation, asyncio.Task) else await run()
         except BrowserInputDeniedError as exc:
-            err = PlaywrightActionOutcomeUnknownError if control and guard.dispatches else PlaywrightBrowserError
+            err = PlaywrightActionOutcomeUnknownError if may_mutate and guard.dispatches else PlaywrightBrowserError
             raise err(str(exc)) from exc
         except asyncio.CancelledError as exc:
             owner = asyncio.current_task()
             if owner is not None and owner.cancelling():
                 raise
             if exc.args == (_BROWSER_ESCAPE,):
-                extra = {"action_outcome": "unknown"} if guard.dispatches else {}
+                extra = {"action_outcome": "unknown"} if may_mutate and guard.dispatches else {}
                 return self._user_interrupted_response(command, extra={"action": command.action, **extra})
-            err = PlaywrightActionOutcomeUnknownError if control and guard.dispatches else PlaywrightBrowserError
+            err = PlaywrightActionOutcomeUnknownError if may_mutate and guard.dispatches else PlaywrightBrowserError
             detail = stopped if not self._accepting else "Desktop browser operation was cancelled."
             raise err(detail) from exc
         finally:

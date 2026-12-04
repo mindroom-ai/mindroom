@@ -1922,8 +1922,8 @@ async def _run_browser_bridge(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("action", "dispatched"),
-    [("tabs", False), ("start", False), ("start", True)],
-    ids=["observe", "before-handoff", "after-handoff"],
+    [("tabs", False), ("start", False), ("start", True), ("pdf", True)],
+    ids=["observe", "before-handoff", "after-handoff", "pdf-after-attach"],
 )
 async def test_provider_owned_browser_cancellation_settles_and_executor_keeps_serving(
     transport: AsyncMock,
@@ -1955,9 +1955,10 @@ async def test_provider_owned_browser_cancellation_settles_and_executor_keeps_se
         reply = await replies.get()
         reason = "Desktop browser operation was cancelled."
         assert reply.request_id == "request-1"
-        assert reply.ok is dispatched  # Unknown controls use a wire-OK safety warning.
-        assert reply.result.get("action_outcome") == ("unknown" if dispatched else None)
-        assert str(reply.result.get("warning") if dispatched else reply.error).startswith(reason)
+        unknown = dispatched and action != "pdf"
+        assert reply.ok is unknown  # Unknown controls use a wire-OK safety warning.
+        assert reply.result.get("action_outcome") == ("unknown" if unknown else None)
+        assert str(reply.result.get("warning") if unknown else reply.error).startswith(reason)
         await bridge.on_to_device_event(cancelled)
         assert await replies.get() == reply  # Replay the settled receipt, not the provider call.
         await bridge.on_to_device_event(_event(_browser_action("tabs", 2)))

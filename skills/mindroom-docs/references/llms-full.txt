@@ -11968,7 +11968,7 @@ The extension connects to the MindRoom Desktop bridge on the same computer using
    To use `browser_control`, you need an allowed app (saved or passed with `--allow-app`) and a local control lease (granted in the app or with `--allow-control`).
 
 Open the extension's toolbar popup to check that it shows **Connected**.
-Use **Attach Active Tab** to attach the current tab, **Pause** to detach debugger sessions and suspend new attachments, or **Detach** and **Detach all** to release tabs without pausing.
+Use **Attach Active Tab** to attach the current tab, **Pause** to suspend agent tab control, or **Detach** and **Detach all** to release tabs without pausing.
 The extension groups agent-created tabs under a blue **MindRoom** tab group where supported; use **Close agent tabs** to close them.
 If more than one browser is connected, choose **Use This Browser** to switch which one MindRoom uses.
 Restricted pages, such as browser settings and the Chrome Web Store, cannot be attached.
@@ -12017,12 +12017,13 @@ Enabling the browser extension grants access to every attachable tab and the sig
 In extension mode, `tabs` lists open tabs without attaching the debugger, while tab-level reads such as `snapshot` and `screenshot` attach `chrome.debugger` on demand to the tab identified by its `targetId`.
 An agent does not need you to attach an eligible tab first.
 Mutating browser actions (`browser_control`) require an active local control lease.
-**Pause** in the extension toolbar suspends new debugger attachments.
+**Pause** in the extension toolbar detaches debugger sessions and blocks agent tab operations, including closing and activating tabs; tab listing and disconnect cleanup still work.
 **Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
 A timeout in the desktop app does not confirm that detachment has completed.
 
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
+The first request of a popup in either mode can run before the popup's request checks are active.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
 

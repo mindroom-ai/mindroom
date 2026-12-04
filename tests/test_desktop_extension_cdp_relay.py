@@ -1993,7 +1993,10 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert.equal(second.calls.frames.find((m) => m.t === "hello").instanceId, instanceId);
   assert.equal(JSON.parse(sessionStore.get("mindroomInstanceId")), instanceId);
   assert((await second.popupMsg({ action: "getStatus" })).status.paused);
-  await assert.rejects(second.api.handleRpc("tabs.attach", { tabId: agent.tabId }), /paused/);
+  for (const method of ["tabs.attach", "tabs.remove", "tabs.activate"]) {
+    await assert.rejects(second.api.handleRpc(method, { tabId: agent.tabId }), /paused/);
+  }
+  assert((await second.api.handleRpc("tabs.list")).some((tab) => tab.id === agent.tabId));
   assert.deepEqual(JSON.parse(sessionStore.get("mindroomTabOwnership")), {
     agentCreatedTabs: [agent.tabId, keptAfterReload.tabId],
     userKeptTabs: [kept.tabId], agentTabGroupIds: [[agent.tabId, groupId], [keptAfterReload.tabId, groupId]],
