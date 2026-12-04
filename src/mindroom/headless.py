@@ -29,6 +29,7 @@ from mindroom.ai import ai_response
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
 from mindroom.config.runtime import validate_config_with_runtime_tools
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.entity_resolution import persist_offline_entity_accounts
@@ -288,9 +289,20 @@ def _problems(
 
 
 def _local_toolkit_problems(config: Config, paths: RuntimePaths, tools: ToolRegistry) -> list[str]:
-    """Validate effective filters against each borrowed instance without constructing it."""
+    """Check explicit grants and effective filters without constructing any borrowed toolkit."""
+    local_names = tools.local_tool_names
+    if not local_names:
+        return []
     problems = []
-    for name, grant in tools.local_toolkits.items():
+    for name, agent in config.agents.items():
+        grant = tools.local_toolkits.get(name, {})
+        problems.extend(
+            f"agents.{name}.tools: in-process toolkit {entry.name!r} is not granted to this agent"
+            for entry in agent.tools
+            if entry.name in local_names and entry.name not in grant
+        )
+        if not grant:
+            continue
         agent_tools = resolve_agent_tools(config, name, tools)
         for entry in agent_tools.facts.authored:
             if entry.name not in grant:
@@ -342,6 +354,9 @@ def _toolkit_grant(agent: str, values: Sequence[Toolkit]) -> Mapping[str, Toolki
         name = toolkit.name
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
             raise HeadlessConfigError([f"In-process toolkit for agent {agent!r} must have a valid tool name"])
+        canonical = canonical_tool_name(name)
+        if name != canonical:
+            raise HeadlessConfigError([f"In-process toolkit {name!r} is an alias for {canonical!r}"])
         if name in grant:
             raise HeadlessConfigError([f"Duplicate in-process toolkit {name!r} for agent {agent!r}"])
         if toolkit.requires_connect:

@@ -9175,7 +9175,7 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.tool_system.registry"
-depends_on = ["mindroom.config.tool_aliases", "mindroom.tool_system.declarations", "mindroom.logging_config"]
+depends_on = ["mindroom.tool_system.declarations", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_system.worker_media"
@@ -19387,6 +19387,7 @@ depends_on = [
     "mindroom.ai",
     "mindroom.config.runtime",
     "mindroom.config.resolution",
+    "mindroom.config.tool_aliases",
     "mindroom.constants",
     "mindroom.delegation.lifecycle",
     "mindroom.entity_resolution",

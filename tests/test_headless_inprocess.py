@@ -141,6 +141,20 @@ def _workspace_toolkit(label: str, agent: str, *, name: str = "workspace_api", i
     return Toolkit(name=name, tools=[workspace_read, workspace_write] if include_writer else [workspace_read])
 
 
+def test_an_explicit_toolkit_entry_requires_a_grant_for_that_agent(tmp_path: Path) -> None:
+    """A grant to the lead does not satisfy a helper's explicit toolkit entry."""
+    config = _config(delegate_to=["helper"])
+    config["agents"]["helper"] = {"display_name": "Helper", "tools": ["workspace_api"]}
+    grants = {"coder": [_workspace_toolkit("lead", "coder")]}
+
+    with pytest.raises(HeadlessConfigError, match=r"agents\.helper\.tools:.*'workspace_api' is not granted"):
+        validate_config(config, agent="coder", storage=tmp_path, toolkits=grants)
+
+    del config["agents"]["helper"]["tools"]
+    config["defaults"]["tools"] = ["workspace_api"]
+    validate_config(config, agent="coder", storage=tmp_path, toolkits=grants)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("minimal", [False, True], ids=["standard", "minimal"])
 async def test_shared_exclusions_keep_the_narrower_toolkit(
@@ -196,7 +210,8 @@ async def test_the_turn_offers_borrowed_functions_through_its_normal_paths(
 ) -> None:
     """Both authored filters and a self-copy persona narrow the same borrowed grant."""
     config = _config("shell", "code_mode", delegate_to=["coder"])
-    config["agents"]["other"] = {"display_name": "Other", "tools": ["workspace_api"]}
+    config["agents"]["other"] = {"display_name": "Other"}
+    config["defaults"]["tools"] = ["workspace_api"]
     steps = [[("workspace_read", {})]]
     if mode == "minimal":
         steps = [[("bash", {"command": _cli("workspace_api.workspace_read")})]]
