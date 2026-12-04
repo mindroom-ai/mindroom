@@ -650,6 +650,7 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
             element_index: int,
             click_count: int = 1,
             modifiers: list[str] | tuple[str, ...] = (),
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             events.append("click_element")
             super().click_element(
@@ -658,6 +659,7 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
+                is_interrupted=is_interrupted,
             )
 
         def launch_app(self, app_id: str) -> None:
@@ -1114,6 +1116,7 @@ def _make_escape_bridge(
             element_index: int,
             click_count: int = 1,
             modifiers: list[str] | tuple[str, ...] = (),
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             armed_during_click.append(bool(bridge_ref[0].local_status()["escape_kill_switch_armed"]))
             super().click_element(
@@ -1122,6 +1125,7 @@ def _make_escape_bridge(
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
+                is_interrupted=is_interrupted,
             )
             if interrupt_on_click and callable(captured_callback[0]):
                 captured_callback[0]()
@@ -2610,6 +2614,7 @@ async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed
             element_index: int,
             click_count: int = 1,
             modifiers: list[str] | tuple[str, ...] = (),
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             nonlocal locked
             super().click_element(
@@ -2618,6 +2623,7 @@ async def test_bridge_batch_screen_lock_skips_follow_up_and_observe_fails_closed
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
+                is_interrupted=is_interrupted,
             )
             locked = True
 
@@ -2718,6 +2724,7 @@ def _make_multi_controller_escape_bridge(
             element_index: int,
             click_count: int = 1,
             modifiers: list[str] | tuple[str, ...] = (),
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             super().click_element(
                 app_id=app_id,
@@ -2725,6 +2732,7 @@ def _make_multi_controller_escape_bridge(
                 element_index=element_index,
                 click_count=click_count,
                 modifiers=modifiers,
+                is_interrupted=is_interrupted,
             )
             if callable(captured_callback[0]):
                 captured_callback[0]()

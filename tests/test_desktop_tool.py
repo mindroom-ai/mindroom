@@ -2527,6 +2527,29 @@ async def test_batch_and_element_targeted_keypress_validation_and_wire_payload(
 
 
 @pytest.mark.asyncio
+async def test_blocking_sheet_refusal_is_structured_in_tool_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dry refusal reaches the model with both the reason and the delivery outcome."""
+    _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse(
+            "r1",
+            "s",
+            False,
+            error="A blocking sheet prevented input.",
+            result={"refusal_reason": "blocking_sheet", "action_outcome": "not_sent"},
+        ),
+    )
+    tool = _configured_tool(monkeypatch)
+    result = await tool.desktop_control("click_element", app="com.example.Editor", state_id="s1", element_index=0)
+    payload = json.loads(result.content)
+    assert (payload["status"], payload["refusal_reason"], payload["action_outcome"]) == (
+        "error",
+        "blocking_sheet",
+        "not_sent",
+    )
+
+
+@pytest.mark.asyncio
 async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

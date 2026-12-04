@@ -24,7 +24,8 @@ from mindroom.desktop.accessibility import (
     KeyboardTarget,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
-from mindroom.desktop.gui_actions import execute_batch_step
+from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control
+from mindroom.desktop.os_safety import UserInterruptedError
 from mindroom.desktop.protocol import DesktopCommand
 from mindroom.desktop.provider import (
     DesktopProviderError,
@@ -36,6 +37,7 @@ from mindroom.desktop.provider import (
     _type_macos_unicode,
     request_macos_desktop_permissions,
 )
+from tests.desktop_helpers import APP_ID, _command
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -98,7 +100,7 @@ class FakePyAutoGui:
         """Return a two-times-density capture."""
         return FakeImage((3024, 1964))
 
-    def click(self, *, x: int, y: int, button: str) -> None:
+    def click(self, *, x: int, y: int, button: str, _pause: bool = True) -> None:
         """Record a logical click."""
         self.calls.append(("click", (x, y, button)))
 
@@ -113,10 +115,6 @@ class FakePyAutoGui:
     def mouseUp(self, *, button: str) -> None:  # noqa: N802
         """Record the corresponding external pointer operation."""
         self.calls.append(("up", button))
-
-    def doubleClick(self, *, x: int, y: int, button: str, interval: float) -> None:  # noqa: N802
-        """Record the corresponding external pointer operation."""
-        self.calls.append(("double_click", (x, y, button, interval)))
 
     def hscroll(self, clicks: int, *, x: int, y: int) -> None:
         """Record the corresponding external pointer operation."""
@@ -270,6 +268,20 @@ class FakeAccessibilityBackend:
         """Record semantic click and return ``None`` unless overridden."""
         self.calls.append(("click_element", (app_id, state_id, element_index)))
         return None
+
+    def scroll_element(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        direction: str,
+        pages: int,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> ElementActionTarget:
+        """Use the wheel fallback in provider tests."""
+        del direction, pages, is_interrupted
+        return self.element_for_action(app_id, state_id, element_index)
 
     def prepare_keyboard(
         self,
@@ -828,6 +840,59 @@ def _install_occluded_background_quartz(
     )
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     return quartz
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "stop_after", "expected_kinds"),
+    [
+        ("double_click", 2, [8, 4, 5]),  # Esc after the first right-button down still allows its up.
+        ("scroll", 1, [8]),  # A move may have posted, but no wheel event should follow Esc.
+        ("hover", 0, []),
+    ],
+)
+async def test_escape_stops_background_pointer_input_at_safe_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    stop_after: int,
+    expected_kinds: list[int],
+) -> None:
+    """Stop between pointer operations without leaving a button down or touching global HID."""
+    provider, _, accessibility = _provider()
+    quartz = _install_occluded_background_quartz(monkeypatch, accessibility.window)
+    options = {"double_click": {"button": "right"}, "scroll": {"direction": "down"}, "hover": {}}[action]
+    command = _command(action, parameters={"x": 500, "y": 500, **options})
+    with pytest.raises(UserInterruptedError) as exc:
+        await execute_fallback_control(
+            provider,
+            command,
+            app_id=APP_ID,
+            state_id="state-1",
+            is_interrupted=lambda: len(quartz.state.pid_posted) >= stop_after,
+        )
+    assert exc.value.input_sent == bool(expected_kinds)
+    assert [event["kind"] for _, event in quartz.state.pid_posted] == expected_kinds
+    assert not quartz.state.hid_posted
+
+
+@pytest.mark.asyncio
+async def test_escape_releases_fallback_click_modifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The next click is skipped but a synthetic modifier cannot stay held."""
+    provider, mouse, _ = _provider()
+    monkeypatch.setattr(mouse, "keyDown", lambda key: mouse.calls.append(("held", key)), raising=False)
+    monkeypatch.setattr(mouse, "keyUp", lambda key: mouse.calls.append(("released", key)), raising=False)
+    monkeypatch.setattr("mindroom.desktop.provider.time.sleep", lambda _duration: None)
+    command = _command("click", parameters={"x": 0, "y": 0, "click_count": 2, "modifiers": ["shift"]})
+    with pytest.raises(UserInterruptedError) as exc:
+        await execute_fallback_control(
+            provider,
+            command,
+            app_id=APP_ID,
+            state_id="state-1",
+            is_interrupted=lambda: any(action == "click" for action, _ in mouse.calls),
+        )
+    assert exc.value.input_sent
+    assert [action for action, _ in mouse.calls] == ["held", "click", "released"]
 
 
 @pytest.mark.parametrize("action", ["click", "double_click", "hover", "scroll", "scroll_element", "drag"])

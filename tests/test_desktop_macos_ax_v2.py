@@ -807,6 +807,30 @@ def test_native_ax_scroll_by_page_and_scroll_to_visible_with_wheel_fallback(
     assert fallback.element.name == "Post 1"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_after", [0, 1])
+async def test_escape_stops_native_ax_scroll_between_pages(monkeypatch: pytest.MonkeyPatch, stop_after: int) -> None:
+    """A batch scroll never sends its next AX page after Esc."""
+    backend, services, _ = _batched_backend()
+    services.attributes["button"].update(role="AXScrollArea")
+    services.actions["button"] = UserList(["AXScrollDownByPage"])
+    state = backend.get_app_state(APP_ID)
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    with pytest.raises(UserInterruptedError) as exc:
+        await execute_batch_step(
+            provider,
+            _command("batch"),
+            app_id=APP_ID,
+            state_id=state.state_id,
+            step_action="scroll_element",
+            step_parameters={"element_index": 1, "direction": "down", "pages": 3},
+            is_interrupted=lambda: len(services.performed_actions) >= stop_after,
+        )
+    assert exc.value.input_sent == bool(stop_after)
+    assert services.performed_actions == [("button", "AXScrollDownByPage")] * stop_after
+
+
 def test_ax_display_redacts_multiline_quoted_secret_before_clipping() -> None:
     """The newline at the display cap must not hide the assignment's closing quote from redaction."""
     prefix = "x" * 131 + " "
@@ -1461,6 +1485,36 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
     assert (fallback_capture.image_width, fallback_capture.image_height) == (1000, 750)
     with Image.open(io.BytesIO(fallback_capture.content)) as decoded:
         assert decoded.size == (1000, 750)
+
+
+@pytest.mark.parametrize("sent_chunks", [0, 1])
+def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.MonkeyPatch, sent_chunks: int) -> None:
+    """Report dry vs partial when a sheet steals focus at the text delivery boundary."""
+    backend, services, _ = _batched_backend()
+    services.attributes["button"].update(role="AXTextArea", settable=True)
+    services.settable_attributes["button"] = {"value", "focused"}
+    services.focused_element = "button"
+    state = backend.get_app_state(APP_ID)
+
+    def type_chunks(_pid: int, _wid: int, _text: str, *, before_chunk: Callable[[], None]) -> None:
+        if sent_chunks:
+            before_chunk()
+            services.attributes["button"]["value"] = "first chunk"
+        services.attributes["window-1"]["sheets"] = ["sheet"]
+        services.attributes["sheet"] = {"role": "AXSheet"}
+        services.focused_element = "sheet"
+        before_chunk()
+        pytest.fail("A chunk would be sent to the blocking sheet")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
+    monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_args, **_kwargs: 7)
+    monkeypatch.setattr(macos_input, "type_text_background", type_chunks)
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    expected_outcome = "may be partial" if sent_chunks else "No input for this action was sent"
+    with pytest.raises(AccessibilityError, match=f"blocking sheet.*{expected_outcome}"):
+        provider.type_text(app_id=APP_ID, state_id=state.state_id, element_index=1, text="first chunk, then second")
+    assert services.attributes["button"]["value"] == ("first chunk" if sent_chunks else "draft")
 
 
 @pytest.mark.parametrize(("element_targeted", "applies_change"), [(True, True), (False, True), (True, False)])

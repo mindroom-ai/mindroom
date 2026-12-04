@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import math
 import sys
+import time
 import unicodedata
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -170,6 +171,7 @@ class DesktopProvider(Protocol):
         element_index: int,
         click_count: int = 1,
         modifiers: Sequence[str] = (),
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Press one state-scoped semantic element, with optional click count and modifier keys."""
         ...
@@ -194,6 +196,7 @@ class DesktopProvider(Protocol):
         element_index: int,
         direction: str,
         pages: int,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Scroll at one state-scoped semantic element."""
         ...
@@ -220,11 +223,21 @@ class DesktopProvider(Protocol):
         click_count: int = 1,
         modifiers: Sequence[str] = (),
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Click normalized app coordinates after revalidating state."""
         ...
 
-    def hover(self, *, app_id: str, state_id: str, x: int, y: int, allow_window_fallback: bool = False) -> None:
+    def hover(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        x: int,
+        y: int,
+        allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
         """Move inside the revalidated allowed window without pressing a button."""
         ...
 
@@ -237,6 +250,7 @@ class DesktopProvider(Protocol):
         y: int,
         button: str,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Perform a bounded double click at one validated app coordinate."""
         ...
@@ -282,6 +296,7 @@ class DesktopProvider(Protocol):
         y: int | None = None,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Scroll natively on an AX element or at normalized app coordinates after revalidating state."""
         ...
@@ -599,11 +614,14 @@ class PyAutoGuiDesktopProvider:
         element_index: int,
         click_count: int = 1,
         modifiers: Sequence[str] = (),
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Invoke the element's semantic press action, falling back to a validated background center click."""
         count = _validated_click_count(click_count)
         normalized_modifiers = _validated_click_modifiers(modifiers)
         require_fallback = count > 1 or bool(normalized_modifiers)
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         if require_fallback:
             fallback_target = self._accessibility.click_element(
                 app_id,
@@ -635,6 +653,7 @@ class PyAutoGuiDesktopProvider:
             window_id=fallback_target.window_id,
             input_window_id=fallback_target.input_window_id,
             allow_xpc_panel=fallback_target.allow_xpc_panel,
+            is_interrupted=is_interrupted,
         )
 
     def set_value(
@@ -660,16 +679,20 @@ class PyAutoGuiDesktopProvider:
         element_index: int,
         direction: str,
         pages: int,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Try native AX page scrolling first, falling back to wheel input at the element's center."""
         clicks = _scroll_clicks(direction, pages)
-        native_scroll = getattr(self._accessibility, "scroll_element", None)
-        if callable(native_scroll):
-            target = native_scroll(app_id, state_id, element_index, direction, pages)
-            if target is None:
-                return
-        else:
-            target = self._accessibility.element_for_action(app_id, state_id, element_index)
+        target = self._accessibility.scroll_element(
+            app_id,
+            state_id,
+            element_index,
+            direction,
+            pages,
+            is_interrupted=is_interrupted,
+        )
+        if target is None:
+            return
         if target.element.bounds is None:
             msg = f"Accessibility element {element_index} has no scrollable screen bounds."
             raise DesktopProviderError(msg)
@@ -685,6 +708,7 @@ class PyAutoGuiDesktopProvider:
             window_rect=target.window,
             input_window_id=target.input_window_id,
             allow_xpc_panel=target.allow_xpc_panel,
+            is_interrupted=is_interrupted,
         )
 
     def perform_action(
@@ -709,6 +733,7 @@ class PyAutoGuiDesktopProvider:
         click_count: int = 1,
         modifiers: Sequence[str] = (),
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Click normalized coordinates within a freshly validated app window."""
         if button not in {"left", "middle", "right"}:
@@ -723,7 +748,14 @@ class PyAutoGuiDesktopProvider:
             y,
             allow_window_fallback=allow_window_fallback,
         )
-        self._click_input(*point, button=button, count=count, modifiers=normalized_modifiers, target=target)
+        self._click_input(
+            *point,
+            button=button,
+            count=count,
+            modifiers=normalized_modifiers,
+            target=target,
+            is_interrupted=is_interrupted,
+        )
 
     def _type_text_background(
         self,
@@ -831,6 +863,7 @@ class PyAutoGuiDesktopProvider:
         y: int | None = None,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Scroll natively on an AX element or a bounded amount at normalized app coordinates."""
         if element_index is not None:
@@ -841,6 +874,8 @@ class PyAutoGuiDesktopProvider:
                 msg = "element_index must be a nonnegative integer."
                 raise DesktopProviderError(msg)
             if direction is None:
+                if is_interrupted is not None and is_interrupted():
+                    raise UserInterruptedError(input_sent=False)
                 self._accessibility.scroll_to_visible(app_id, state_id, element_index)
                 return
             self.scroll_element(
@@ -849,6 +884,7 @@ class PyAutoGuiDesktopProvider:
                 element_index=element_index,
                 direction=direction,
                 pages=pages,
+                is_interrupted=is_interrupted,
             )
             return
         if direction is None:
@@ -875,6 +911,7 @@ class PyAutoGuiDesktopProvider:
             window_rect=window,
             input_window_id=target.input_window_id,
             allow_xpc_panel=target.allow_xpc_panel,
+            is_interrupted=is_interrupted,
         )
 
     def select_text(
@@ -1093,7 +1130,16 @@ class PyAutoGuiDesktopProvider:
         else:
             self._pyautogui.hotkey(*normalized)
 
-    def hover(self, *, app_id: str, state_id: str, x: int, y: int, allow_window_fallback: bool = False) -> None:
+    def hover(
+        self,
+        *,
+        app_id: str,
+        state_id: str,
+        x: int,
+        y: int,
+        allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> None:
         """Move inside the revalidated allowed window without pressing a button."""
         point, target = self._fallback_target(
             app_id,
@@ -1110,6 +1156,7 @@ class PyAutoGuiDesktopProvider:
                     window_id=target.window_id,
                     input_window_id=target.input_window_id,
                     allow_xpc_panel=target.allow_xpc_panel,
+                    is_interrupted=is_interrupted,
                 )
                 macos_input.move_background(
                     bg.pid,
@@ -1119,8 +1166,10 @@ class PyAutoGuiDesktopProvider:
                     check=bg.check,
                 )
             else:
-                macos_input.move(*point)
+                macos_input.move(*point, check=_interruptible_pointer_check(is_interrupted))
         else:
+            if is_interrupted is not None and is_interrupted():
+                raise UserInterruptedError(input_sent=False)
             self._pyautogui.moveTo(*point)
 
     def double_click(
@@ -1132,6 +1181,7 @@ class PyAutoGuiDesktopProvider:
         y: int,
         button: str = "left",
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Perform a bounded double click at one validated app coordinate."""
         if button not in {"left", "middle", "right"}:
@@ -1144,7 +1194,7 @@ class PyAutoGuiDesktopProvider:
             y,
             allow_window_fallback=allow_window_fallback,
         )
-        self._click_input(*point, button=button, count=2, target=target)
+        self._click_input(*point, button=button, count=2, target=target, is_interrupted=is_interrupted)
 
     def drag(
         self,
@@ -1336,6 +1386,7 @@ class PyAutoGuiDesktopProvider:
         count: int,
         target: AccessibilityCapture,
         modifiers: tuple[str, ...] = (),
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         self._click_point(
             x,
@@ -1348,6 +1399,7 @@ class PyAutoGuiDesktopProvider:
             window_id=target.window_id,
             input_window_id=target.input_window_id,
             allow_xpc_panel=target.allow_xpc_panel,
+            is_interrupted=is_interrupted,
         )
 
     def _click_point(
@@ -1363,7 +1415,9 @@ class PyAutoGuiDesktopProvider:
         modifiers: tuple[str, ...] = (),
         input_window_id: int | None = None,
         allow_xpc_panel: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
+        check = _interruptible_pointer_check(is_interrupted)
         if sys.platform == "darwin":
             modifier_kwargs: dict[str, object] = {"modifiers": modifiers} if modifiers else {}
             if process_id is not None:
@@ -1373,6 +1427,7 @@ class PyAutoGuiDesktopProvider:
                     window_id=window_id,
                     input_window_id=input_window_id,
                     allow_xpc_panel=allow_xpc_panel,
+                    is_interrupted=is_interrupted,
                 )
                 macos_input.click_background(
                     bg.pid,
@@ -1386,21 +1441,23 @@ class PyAutoGuiDesktopProvider:
                     **modifier_kwargs,  # ty: ignore[invalid-argument-type]
                 )
             else:
-                macos_input.click(x, y, button=button, count=count, **modifier_kwargs)  # ty: ignore[invalid-argument-type]
+                macos_input.click(x, y, button=button, count=count, check=check, **modifier_kwargs)  # ty: ignore[invalid-argument-type]
             return
         held: list[str] = []
         pyautogui_modifiers = {"cmd": "command", "ctrl": "ctrl", "alt": "alt", "shift": "shift"}
         try:
+            if is_interrupted is not None and is_interrupted():
+                raise UserInterruptedError(input_sent=False)
             for modifier in modifiers:
                 key_name = pyautogui_modifiers[modifier]
                 self._pyautogui.keyDown(key_name)
                 held.append(key_name)
-            if count == 1:
-                self._pyautogui.click(x=x, y=y, button=button)
-            elif count == 2:
-                self._pyautogui.doubleClick(x=x, y=y, button=button, interval=0.1)
-            else:
-                self._pyautogui.click(x=x, y=y, clicks=count, interval=0.1, button=button)
+            for index in range(count):
+                if index:
+                    time.sleep(0.1)
+                if check is not None:
+                    check((x, y))
+                self._pyautogui.click(x=x, y=y, button=button, _pause=index == count - 1)
         finally:
             for key_name in reversed(held):
                 self._pyautogui.keyUp(key_name)
@@ -1417,6 +1474,7 @@ class PyAutoGuiDesktopProvider:
         window_id: int | None = None,
         input_window_id: int | None = None,
         allow_xpc_panel: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         if sys.platform == "darwin":
             if process_id is not None:
@@ -1426,6 +1484,7 @@ class PyAutoGuiDesktopProvider:
                     window_id=window_id,
                     input_window_id=input_window_id,
                     allow_xpc_panel=allow_xpc_panel,
+                    is_interrupted=is_interrupted,
                 )
                 macos_input.scroll_background(
                     bg.pid,
@@ -1438,8 +1497,16 @@ class PyAutoGuiDesktopProvider:
                     check=bg.check,
                 )
             else:
-                macos_input.scroll(x, y, clicks=clicks, horizontal=direction in {"left", "right"})
+                macos_input.scroll(
+                    x,
+                    y,
+                    clicks=clicks,
+                    horizontal=direction in {"left", "right"},
+                    check=_interruptible_pointer_check(is_interrupted),
+                )
             return
+        if is_interrupted is not None and is_interrupted():
+            raise UserInterruptedError(input_sent=False)
         operation = self._pyautogui.hscroll if direction in {"left", "right"} else self._pyautogui.scroll
         operation(clicks, x=x, y=y)
 

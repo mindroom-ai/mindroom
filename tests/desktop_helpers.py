@@ -289,8 +289,10 @@ class FakeProvider:
         element_index: int,
         click_count: int = 1,
         modifiers: list[str] | tuple[str, ...] = (),
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one semantic press."""
+        del is_interrupted
         if click_count != 1 or modifiers:
             self.calls.append(("click_element", (app_id, state_id, element_index, click_count, list(modifiers))))
         else:
@@ -317,8 +319,10 @@ class FakeProvider:
         element_index: int,
         direction: str,
         pages: int,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one element-scoped scroll."""
+        del is_interrupted
         self.calls.append(("scroll_element", (app_id, state_id, element_index, direction, pages)))
 
     def perform_action(
@@ -375,8 +379,10 @@ class FakeProvider:
         click_count: int = 1,
         modifiers: list[str] | tuple[str, ...] = (),
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one normalized fallback click."""
+        del is_interrupted
         if click_count != 1 or modifiers:
             self.calls.append(("click", (app_id, state_id, x, y, button, click_count, list(modifiers))))
         else:
@@ -416,8 +422,10 @@ class FakeProvider:
         y: int | None = None,
         element_index: int | None = None,
         allow_window_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record fallback or element-targeted scroll."""
+        del is_interrupted
         if element_index is not None:
             self.calls.append(("scroll", (app_id, state_id, direction, pages, element_index)))
         else:
@@ -442,12 +450,14 @@ class FakeProvider:
             self.calls.append(("keypress", (app_id, state_id, keys, element_index)))
         self.window_fallback_calls.append(("keypress", allow_window_fallback))
 
-    def double_click(self, **parameters: object) -> None:
+    def double_click(self, *, is_interrupted: Callable[[], bool] | None = None, **parameters: object) -> None:
         """Record a double click."""
+        del is_interrupted
         self.calls.append(("double_click", parameters))
 
-    def hover(self, **parameters: object) -> None:
+    def hover(self, *, is_interrupted: Callable[[], bool] | None = None, **parameters: object) -> None:
         """Record a hover."""
+        del is_interrupted
         self.calls.append(("hover", parameters))
 
     def drag(
