@@ -43,7 +43,6 @@ from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import (
     HeadlessPluginOwnershipError,
-    config_plugins,
     load_headless_plugins,
     mask_runtime_unavailable_tools,
     raise_if_required_plugin_skipped,
@@ -163,10 +162,9 @@ def _agent_problems(
     runtime_paths: RuntimePaths,
     agent: str,
     *,
-    tools: ToolRegistry | None = None,
+    tools: ToolRegistry,
 ) -> list[str]:
     """Return why ``agent`` or a subagent it may delegate to needs a running MindRoom or a Matrix room."""
-    tools = tools if tools is not None else config_plugins(config, runtime_paths).tools
     placement = tool_placement(runtime_paths, tools)
     allow_shell = config.defaults.allow_shell_without_worker
     problems = []
@@ -205,9 +203,9 @@ async def _headless_mcp_scope(
     config: Config,
     runtime_paths: RuntimePaths,
     agent: str,
+    tools: ToolRegistry,
 ) -> AsyncIterator[MCPServerManager | None]:
     """Own only the MCP sessions the lead and its reachable subagents can use."""
-    tools = config_plugins(config, runtime_paths).tools
     server_ids = {
         tools.mcp_server_id(tool)
         for name in config.get_agent_delegation_closure(agent)
@@ -253,7 +251,7 @@ def _problems(
     requester_id: str | None,
     workdir: Path | None,
     *,
-    tools: ToolRegistry | None = None,
+    tools: ToolRegistry,
 ) -> list[str]:
     problems = []
     if agent in config.teams:
@@ -387,6 +385,8 @@ def _requester_context(
     validated: Config,
     runtime_paths: RuntimePaths,
     identity: ToolExecutionIdentity,
+    *,
+    plugins: ConfigPlugins,
 ) -> DetachedRequesterContext:
     requester = identity.requester_id
     assert requester is not None
@@ -397,6 +397,7 @@ def _requester_context(
         agent_reply_memberships=AgentReplyMembershipIndex(),
         config_provider=lambda: validated,
         budget_monitor=None,
+        plugins=plugins,
     )
 
 
@@ -451,9 +452,9 @@ async def run_turn(
         requester_id=requester_id,
         minimal=minimal,
     )
-    _load_and_check_plugins(validated, runtime_paths, identity, minimal=minimal)
+    plugins = _load_and_check_plugins(validated, runtime_paths, identity, minimal=minimal)
     persist_offline_entity_accounts(validated, runtime_paths)
-    authority = _requester_context(validated, runtime_paths, identity)
+    authority = _requester_context(validated, runtime_paths, identity, plugins=plugins)
     requester = authority.requester_id
     model = resolve_turn_model(validated, runtime_paths, ModelScope(entity=agent), TurnBudget(None, requester))
     turn = detached_turn_context(
@@ -464,8 +465,8 @@ async def run_turn(
         prompt=prompt,
     )
     async with (
-        _headless_mcp_scope(validated, runtime_paths, agent),
-        agent_cli_scope(validated, runtime_paths, identity, minimal=minimal),
+        _headless_mcp_scope(validated, runtime_paths, agent, plugins.tools),
+        agent_cli_scope(validated, runtime_paths, identity, minimal=minimal, tools=plugins.tools),
         _headless_model_connections(),
     ):
         with (
@@ -527,12 +528,14 @@ async def run_workflow(
         plugins = _load_and_check_plugins(validated, paths, identity, workflow=True)
         persist_offline_entity_accounts(validated, paths)
         with detached_child_run_scope():
-            async with _headless_model_connections(), _headless_mcp_scope(validated, paths, agent) as mcp:
+            async with (
+                _headless_model_connections(),
+                _headless_mcp_scope(validated, paths, agent, plugins.tools) as mcp,
+            ):
                 return await execute_workflow(
-                    _requester_context(validated, paths, identity),
+                    _requester_context(validated, paths, identity, plugins=plugins),
                     identity,
                     arguments,
-                    plugins=plugins,
                     workdir=workdir,
                     mcp=mcp,
                     headers=partial(_headers_scope, agent, request_headers),

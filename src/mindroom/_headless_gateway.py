@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
@@ -52,6 +53,7 @@ def cli_reachable(
     runtime_paths: RuntimePaths,
     identity: ToolExecutionIdentity,
     *,
+    tools: ToolRegistry,
     include_self: bool = False,
 ) -> bool:
     """Return whether a reachable agent can use a minimal-mode CLI endpoint."""
@@ -67,6 +69,7 @@ def cli_reachable(
             child,
             replace(identity, agent_name=child),
             require_api_server=False,
+            tools=tools,
         )
         for child in (delegatees | {identity.agent_name} if include_self else delegatees)
     )
@@ -79,9 +82,10 @@ async def agent_cli_scope(
     identity: ToolExecutionIdentity,
     *,
     minimal: bool,
+    tools: ToolRegistry,
 ) -> AsyncIterator[None]:
     """Serve the CLI only when a standalone headless turn or a reachable child can use it."""
-    if not minimal and not cli_reachable(config, paths, identity):
+    if not minimal and not cli_reachable(config, paths, identity, tools=tools):
         with scoped_agent_cli_endpoint(None):
             yield
         return

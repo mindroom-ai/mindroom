@@ -19,7 +19,7 @@ from mindroom.knowledge.utils import semantic_agent_knowledge_base_ids
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolAuthoredOverrideValidator
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.tool_system.skills import (
     SKILL_FUNCTION_NAMES,
     SkillMarkdownError,
@@ -291,7 +291,7 @@ def caller_skill_names(
         config,
         runtime_paths,
         workspace_root=workspace_root,
-        plugin_skill_roots=config_plugins(config, runtime_paths).skill_roots,
+        plugin_skill_roots=current_plugins(config, runtime_paths).skill_roots,
     )
     return [] if toolkit is None else [skill.name for skill in toolkit.skills]
 

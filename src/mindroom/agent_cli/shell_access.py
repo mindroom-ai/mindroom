@@ -21,7 +21,7 @@ from mindroom.agent_cli.shell_contract import AgentCliShellEnv
 from mindroom.runtime_state import get_api_server_address
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.tool_system.settings import resolve_tool_settings
 from mindroom.tools.shell import shell_refuses_commands
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
@@ -46,7 +46,7 @@ def _shell_runs_in_primary(
     *,
     tools: ToolRegistry | None = None,
 ) -> bool:
-    tools = tools if tools is not None else config_plugins(config, runtime_paths).tools
+    tools = tools if tools is not None else current_plugins(config, runtime_paths).tools
     return not resolve_agent_tools(config, agent_name, tools).runs_in_worker(
         "shell",
         tool_placement(runtime_paths, tools),
@@ -196,7 +196,7 @@ def minimal_shell_problems(
     tools: ToolRegistry | None = None,
 ) -> list[str]:
     """Return what keeps minimal Bash from reaching MindRoom where this agent's shell runs, each phrased as its fix."""
-    tools = tools if tools is not None else config_plugins(config, runtime_paths).tools
+    tools = tools if tools is not None else current_plugins(config, runtime_paths).tools
     runs_in_primary = _shell_runs_in_primary(config, runtime_paths, agent_name, tools=tools)
     if runs_in_primary:
         try:

@@ -583,6 +583,13 @@ def publish_plugins(generation: PluginGeneration) -> PluginReloadResult:
     )
 
 
+def release_plugins(generation: PluginGeneration) -> None:
+    """Unpublish this generation on shutdown, unless another publisher already replaced it."""
+    with _PLUGIN_LOCK:
+        if _PUBLISHED is generation:
+            publish_plugins(PluginGeneration())
+
+
 def plugin_process_state(plugin_name: str) -> dict[str, Any]:
     """Return the state ``plugin_name``'s lifespans share for this process; reloads cancel no task held in it."""
     return _PROCESS_STATE.setdefault(plugin_name, {})

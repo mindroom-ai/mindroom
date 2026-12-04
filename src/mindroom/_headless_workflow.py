@@ -38,7 +38,6 @@ from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import JobAccessError, ToolJobRuntime, is_workflow_node_job
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
-from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
     tool_execution_scope,
@@ -75,7 +74,6 @@ if TYPE_CHECKING:
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.script_runs.models import ScriptRunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
-    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolExecutionContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -126,10 +124,9 @@ def workflow_problems(
     paths: RuntimePaths,
     agent: str,
     *,
-    tools: ToolRegistry | None = None,
+    tools: ToolRegistry,
 ) -> list[str]:
     """Explain why this configuration cannot own a local headless workflow."""
-    tools = tools if tools is not None else config_plugins(config, paths).tools
     problems = []
     if "workflow" not in resolve_agent_tools(config, agent, tools).tool_names:
         problems.append(f"agent {agent!r} needs the workflow tool grant")
@@ -380,7 +377,6 @@ async def execute_workflow(
     identity: ToolExecutionIdentity,
     arguments: Mapping[str, Any],
     *,
-    plugins: ConfigPlugins,
     workdir: Path | None,
     mcp: MCPServerManager | None,
     headers: Callable[[WorkflowRun | None, WorkflowNode | None], AbstractContextManager[None]],
@@ -388,8 +384,14 @@ async def execute_workflow(
 ) -> HeadlessWorkflowResult:
     """Reserve, launch and settle an inline root, returning its durable report and ledger."""
     paths = authority.runtime_paths
-    authority = replace(authority, turn_restrictions=authority.turn_restrictions.derived())
-    context = DetachedToolRuntime(authority, identity, plugins, hooks=HookBindings(registry=plugins.hooks))
+    plugins = authority.plugins
+    assert plugins is not None  # Headless preflight admitted this generation.
+    context = DetachedToolRuntime(
+        replace(authority, turn_restrictions=authority.turn_restrictions.derived()),
+        identity,
+        plugins,
+        hooks=HookBindings(registry=plugins.hooks),
+    )
     assert paths.control_state_root is not None
     directory = paths.control_state_root / "workflow_runs"
     store = WorkflowRunStore(directory / "workflow_runs.sqlite3")
@@ -414,7 +416,11 @@ async def execute_workflow(
         app.include_router(workflow_router)
         bind_script_tool_broker(app, broker)
         bind_workflow_engine(app, engine)
-        registry = include_agent_cli(app) if cli_reachable(context.config, paths, identity, include_self=True) else None
+        registry = (
+            include_agent_cli(app)
+            if cli_reachable(context.config, paths, identity, include_self=True, tools=plugins.tools)
+            else None
+        )
         if registry is not None:
             stack.callback(registry.close)
         endpoint: ScopedAgentCliEndpoint | None = None

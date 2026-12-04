@@ -35,8 +35,7 @@ from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovere
 from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
 from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
-from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import require_tool_runtime_context
+from mindroom.tool_system.runtime_context import current_plugins, require_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -174,7 +173,7 @@ def _authorize_continuation(
     runtime_paths: RuntimePaths,
     depth: int,
 ) -> Config | str:
-    tools = config_plugins(config, runtime_paths).tools
+    tools = current_plugins(config, runtime_paths).tools
     refusal = follow_up_refusal(child.persona, owner.agent_name, config, tools, delegation_depth=depth)
     if refusal is not None:
         return refusal

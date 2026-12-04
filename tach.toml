@@ -531,7 +531,7 @@ depends_on = [
     "mindroom.agent_cli.shell_contract",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
-    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
     "mindroom.workers.backend_kinds",
     "mindroom.tools.shell",
     "mindroom.workers.backends.docker_config",
@@ -9399,7 +9399,6 @@ depends_on = [
     "mindroom.tool_system.tool_environment",
     "mindroom.tool_system.tool_function",
     "mindroom.tool_system.worker_proxy_client",
-    "mindroom.tool_system.plugins",
     "mindroom.tool_system.progress",
     "mindroom.oauth.providers",
     "mindroom.background_tasks",
@@ -12853,7 +12852,6 @@ depends_on = [
     "mindroom.delegation.sessions",
     "mindroom.delegation.state",
     "mindroom.runtime_resolution",
-    "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
     "mindroom.delegation.workers",
 ]
@@ -12874,7 +12872,7 @@ depends_on = [
     "mindroom.path_confinement",
     "mindroom.tool_system.skills",
     "mindroom.tool_system.agent_tools",
-    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
     "mindroom.config.tool_aliases",
 ]
 
@@ -14397,7 +14395,6 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.events",
     "mindroom.tool_system.output_files",
-    "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
 ]
 visibility = ["mindroom.orchestration.tool_job_runtime"]
@@ -14726,7 +14723,7 @@ depends_on = [
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.catalog",
     "mindroom.tool_system.agent_tools",
-    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]
@@ -19300,7 +19297,7 @@ depends_on = [
     "mindroom.runtime_resolution",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.placement",
-    "mindroom.tool_system.plugins",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.workers.backend",
     "mindroom.workers.backend_kinds",
@@ -19962,7 +19959,6 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.output_files",
-    "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.agent_nodes",
@@ -19981,7 +19977,6 @@ depends_on = [
     "mindroom.config.resolution",
     "mindroom.delegation.lifecycle",
     "mindroom.script_runs.manager",
-    "mindroom.tool_system.plugins",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.settings",
     "mindroom.tool_system.worker_routing",

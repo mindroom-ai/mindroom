@@ -16,7 +16,7 @@ from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.catalog import get_tool_by_name
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import current_plugins
 from mindroom.tool_system.toolkits import toolkit_function_names
 
 if TYPE_CHECKING:
@@ -49,7 +49,7 @@ def _shell_problems(
 ) -> list[str]:
     """Check the agent's effective shell functions without opening integrations or a worker."""
     try:
-        tools = tools if tools is not None else config_plugins(config, runtime_paths).tools
+        tools = tools if tools is not None else current_plugins(config, runtime_paths).tools
         shell = _effective_shell(config, agent_name, tools)
         if shell is None:
             return [f"Add the `shell` tool to `{agent_name}`, because minimal mode reaches every tool through it."]
@@ -125,7 +125,7 @@ def minimal_subagent_candidates(
     endpoint = headless_agent_cli_endpoint(caller_identity)
     if caller_identity is not None and caller_identity.channel != "matrix" and endpoint is None:
         return []
-    tools = config_plugins(config, runtime_paths).tools
+    tools = current_plugins(config, runtime_paths).tools
     candidates = []
     for name in agent_names:
         if (
@@ -146,6 +146,7 @@ def minimal_subagent_candidates(
             name,
             worker_target=target,
             headless_base_url=endpoint.base_url if endpoint is not None else None,
+            tools=tools,
         ):
             candidates.append(name)
     return candidates

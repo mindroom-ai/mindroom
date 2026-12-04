@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom import logging_config, plugin_worker_services
+from mindroom import headless, logging_config, plugin_worker_services
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
+from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
 from mindroom.tool_system.plugin_imports import PluginValidationError
@@ -22,7 +24,13 @@ from tests.test_headless import _last_tool_result
 from tests.test_headless_mcp_minimal import _cli, _config, _forbidden
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
+
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.mcp.manager import MCPServerManager
+    from mindroom.tool_system.registry import ToolRegistry
 
 pytestmark = pytest.mark.asyncio
 
@@ -246,6 +254,86 @@ async def test_primary_owned_generation_is_borrowed_not_replaced(
         await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
     assert plugins._PUBLISHED is generation
     assert plugins.config_plugins(subset, paths).hooks is hooks
+
+
+@pytest.mark.parametrize("mode", ["turn", "workflow"])
+async def test_turn_uses_admitted_plugins_after_a_concurrent_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """A reload before agent construction cannot replace the first run's tools, hooks, or plugin context."""
+    if mode == "workflow" and not background_script_supervision_supported():
+        pytest.skip("Requires process supervision.")
+    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
+    provider = ScriptedProvider([[("chime", {})], "reloaded", [("greet", {})], "admitted"])
+    provider.install(monkeypatch)
+    source = _plugin(tmp_path / "greet")
+    config = _config_for(source, "workflow")
+    admitted_storage = tmp_path / "admitted"
+    admitted, resume = asyncio.Event(), asyncio.Event()
+    mcp_scope = headless._headless_mcp_scope
+
+    @asynccontextmanager
+    async def pause_after_preflight(
+        validated: Config,
+        paths: RuntimePaths,
+        agent: str,
+        tools: ToolRegistry,
+    ) -> AsyncIterator[MCPServerManager | None]:
+        if paths.storage_root == admitted_storage:
+            admitted.set()
+            await resume.wait()
+        async with mcp_scope(validated, paths, agent, tools) as mcp:
+            yield mcp
+
+    async def first_run() -> None:
+        if mode == "workflow":
+            result = await run_workflow(
+                config,
+                agent="coder",
+                storage=admitted_storage,
+                source="from mindroom.workflow import agent\ndef main(args): return agent('Greet')",
+            )
+            assert result.result == "admitted", result.error
+        else:
+            turn = await run_turn(config, agent="coder", prompt="go", storage=admitted_storage)
+            assert turn.text == "admitted"
+
+    monkeypatch.setattr(headless, "_headless_mcp_scope", pause_after_preflight)
+    async with asyncio.timeout(15), asyncio.TaskGroup() as group:
+        group.create_task(first_run())
+        await admitted.wait()
+        source.write_text(_SOURCE.replace("TOOL", "chime"))
+        manifest = source.with_name("mindroom.plugin.json")
+        manifest.write_text(manifest.read_text().replace('"greet"', '"chime"'))
+        reloaded = {**_config("chime"), "plugins": config["plugins"]}
+        fresh = await run_turn(reloaded, agent="coder", prompt="go", storage=tmp_path / "reloaded")
+        assert fresh.text == "reloaded"
+        resume.set()
+
+    assert _last_tool_result(provider.requests[1]) == "chime:hello"
+    assert _last_tool_result(provider.requests[3]) == "greet:hello"
+
+
+async def test_orchestrator_shutdown_releases_plugin_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stopping a primary unpublishes its modules and lets a later headless run load different plugins."""
+    data = _config_for(_plugin(tmp_path / "greet"))
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    config = validate_config(data, agent="coder", storage=tmp_path)
+    daemon = _MultiAgentOrchestrator(paths, config=config)
+    generation = plugins.prepare_plugins(config, paths)
+    daemon._commit_plugins(generation, config, daemon.plugin_watch.capture(config))
+    assert plugins._PUBLISHED is generation
+    await daemon.stop()
+    assert not plugins._PUBLISHED.primary_owned
+    assert not generation.modules.keys() & plugins._canonical_plugin_modules().keys()
+
+    provider = ScriptedProvider([[("chime", {})]])
+    provider.install(monkeypatch)
+    result = await run_turn(_config_for(_plugin(tmp_path / "chime")), agent="coder", prompt="go", storage=tmp_path)
+    assert result.completed
+    assert _last_tool_result(provider.requests[1]) == "chime:hello"
 
 
 async def test_broken_optional_stays_unavailable_until_repaired(

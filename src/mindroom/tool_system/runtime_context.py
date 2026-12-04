@@ -32,7 +32,7 @@ from mindroom.tool_system.context_scope import (
     get_tool_runtime_context,
 )
 from mindroom.tool_system.context_scope import tool_runtime_context as _bind_tool_runtime_context
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.plugins import ConfigPlugins, config_plugins
 from mindroom.tool_system.worker_routing import (
     bind_detached_execution_identity,
     build_tool_execution_identity,
@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.response_turn import PausedAttempt
     from mindroom.runtime_protocols import OrchestratorRuntime
-    from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
     from mindroom.workers.models import WorkerReadyProgress
@@ -84,6 +83,7 @@ class DetachedRequesterContext:
     config_provider: Callable[[], Config | None]
     budget_monitor: BudgetMonitor | None
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
+    plugins: ConfigPlugins | None = None
 
 
 @dataclass(frozen=True)
@@ -711,13 +711,14 @@ def current_execution_identity() -> ToolExecutionIdentity | None:
 
 
 def current_plugins(config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
-    """Return the plugins the running turn captured, else ``config``'s view of the published generation.
-
-    A build inside a Matrix turn (its agent, a team member it delegates to on demand, a delegated child) uses the
-    turn's capture, so its tools and the turn's tool hooks come from one plugin generation.
-    """
-    context = get_tool_runtime_context()
-    return context.plugins if context is not None else config_plugins(config, runtime_paths)
+    """Use the running turn's captured generation for tool factories and hooks when it has one."""
+    if (context := get_tool_runtime_context()) is not None:
+        return context.plugins
+    if (detached := get_detached_requester_context()) is not None and (plugins := detached.plugins) is not None:
+        if config is detached.config and runtime_paths == detached.runtime_paths:
+            return plugins
+        return ConfigPlugins.of(plugins.generation, config, runtime_paths)
+    return config_plugins(config, runtime_paths)
 
 
 def get_worker_progress_pump() -> WorkerProgressPump | None:

@@ -109,6 +109,7 @@ from mindroom.tool_system.plugins import (
     dispose_plugins,
     prepare_plugins,
     publish_plugins,
+    release_plugins,
 )
 from mindroom.tool_system.skills import clear_skill_cache, default_skill_roots, get_skill_snapshot
 from mindroom.workers.runtime import (
@@ -329,6 +330,7 @@ class _MultiAgentOrchestrator:
     _mcp_catalog_change_task_owner: object = field(default_factory=object, init=False, repr=False)
     _pending_mcp_catalog_restarts: dict[str, asyncio.Task[None]] = field(default_factory=dict, init=False, repr=False)
     plugin_watch: PluginWatchState = field(init=False)
+    _plugin_generation: PluginGeneration | None = field(default=None, init=False, repr=False)
     _plugin_lifespans: PluginLifespans = field(init=False, repr=False)
     agent_cli_registry: TurnToolRegistry = field(default_factory=TurnToolRegistry, init=False)
     _knowledge_refresh_scheduler: KnowledgeRefreshScheduler = field(init=False)
@@ -964,6 +966,7 @@ class _MultiAgentOrchestrator:
     ) -> PluginReloadResult:
         """Publish ``generation``, make its hooks for ``config`` live, and adopt the watcher baselines taken before it loaded."""
         result = publish_plugins(generation)
+        self._plugin_generation = generation
         self.hook_registry_state.registry = config_plugins(config, self.runtime_paths).hooks
         self.plugin_watch.replace_snapshots(*watch)
         reset_worker_launch_config()
@@ -1705,6 +1708,9 @@ class _MultiAgentOrchestrator:
         # No bot owns the grant refresh, and after the last bot stopped no sync frame asks for another.
         await run_shutdown_step("reply_membership_refresh", self.agent_reply_membership_sync.close())
         await run_shutdown_step("plugin_lifespans", self._plugin_lifespans.stop())
+        if self._plugin_generation is not None:
+            release_plugins(self._plugin_generation)
+            self._plugin_generation = None
         await run_shutdown_step("attachment_cleanup", wait_for_attachment_cleanup_tasks())
         # Last, because every bot borrows it: closing it earlier would pull the
         # store out from under a bot still draining its outbox.
