@@ -229,6 +229,26 @@ def test_client_chart_allows_server_snippets_to_handle_provisioning(base_path: s
     assert responses == dict.fromkeys(paths, ("200", "frame-ancestors 'self'", "SAMEORIGIN", payload))
 
 
+@pytest.mark.parametrize("base_path", ["/", "/chat", "/v1/desktop", "/v1/desktop/owned-agents"])
+def test_client_chart_does_not_serve_spa_for_desktop_ownership_api(base_path: str) -> None:
+    """The API gets a 404 even when it falls within the client base path."""
+    path = "/v1/desktop/owned-agents"
+    nginx_conf = _client_nginx_conf(f"basePath={base_path}", "nginx.ipv6=false")
+    responses = _serve(nginx_conf, {"/usr/share/nginx/html/index.html": "app shell"}, [path], ())
+    status, body = responses[path]
+    assert status == "404"
+    assert "app shell" not in body
+
+
+def test_client_chart_allows_server_snippet_to_proxy_desktop_ownership_api() -> None:
+    """An explicit operator location takes precedence over the chart's 404."""
+    path = "/v1/desktop/owned-agents"
+    payload = '{"owned_agents":[]}'
+    snippet = f"location = {path} {{ return 200 '{payload}'; }}"
+    nginx_conf = _client_nginx_conf("basePath=/", "nginx.ipv6=false", f"nginx.serverSnippet={snippet}")
+    assert _serve(nginx_conf, {}, [path], ()) == {path: ("200", payload)}
+
+
 @pytest.mark.parametrize("base_path", ["/", "/chat"])
 def test_client_chart_answers_404_below_the_files_a_gateway_makes_public(base_path: str) -> None:
     """A gateway rule that makes a file public also covers every path below it.

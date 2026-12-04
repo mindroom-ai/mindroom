@@ -203,6 +203,7 @@ runtime-config.js straight from nginx and the Deployment bypasses the entrypoint
 {{- define "mindroom-client.defaultNginxConf" -}}
 {{- $base := include "mindroom-client.basePath" . -}}
 {{- $prefix := include "mindroom-client.pathPrefix" . -}}
+{{- $desktopOwnershipPath := "/v1/desktop/owned-agents" -}}
 {{- $navigationFallbackExcludePaths := default (list) .Values.serviceWorker.navigationFallbackExcludePaths | toJson -}}
 {{- $runtimeConfig := printf "window.__APP_BASE_PATH__ = \"%s\"; window.__ENABLE_SERVICE_WORKER__ = %t; window.__SERVICE_WORKER_NAVIGATION_FALLBACK_EXCLUDE_PATHS__ = %s;" $base .Values.serviceWorker.enabled $navigationFallbackExcludePaths -}}
 {{- if .Values.authenticationRecovery.enabled -}}
@@ -241,9 +242,11 @@ server {
     return 308 {{ $base }}/;
   }
 
+{{- if ne $base $desktopOwnershipPath }}
   location = {{ $base }} {
     return 308 {{ $base }}/;
   }
+{{- end }}
 {{- end }}
 
   # index.html loads /runtime-config.js from the origin root regardless of basePath.
@@ -449,29 +452,30 @@ server {
     add_header Cache-Control $client_build_cache_control;
 {{ include "mindroom-client.frameHeaders" "self" | indent 4 }}
   }
-{{- if eq $base "/" }}
 
-  location / {
+  # Serve the SPA under basePath, except for backend API requests.
+  location {{ $prefix }}/ {
     root /usr/share/nginx/html;
     add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
 {{ include "mindroom-client.frameHeaders" "self" | indent 4 }}
+{{- if eq $base "/" }}
     try_files $uri $uri/ /index.html;
 
     # Do not serve the SPA shell for provisioning routes when no serverSnippet proxy handles them.
     location ^~ /v1/local-mindroom/ {
       return 404;
     }
-  }
 {{- else }}
-
-  # Everything else under basePath is an app route served by index.html.
-  location {{ $base }}/ {
-    root /usr/share/nginx/html;
-    add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
-{{ include "mindroom-client.frameHeaders" "self" | indent 4 }}
     try_files /index.html =404;
-  }
 {{- end }}
+{{- if hasPrefix (printf "%s/" $prefix) $desktopOwnershipPath }}
+
+    # Leave a server-level proxy free to serve this route.
+    location = {{ $desktopOwnershipPath }} {
+      return 404;
+    }
+{{- end }}
+  }
 }
 {{- end -}}
 

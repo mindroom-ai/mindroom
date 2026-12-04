@@ -99,6 +99,7 @@ async def ownership_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> A
         process_env={
             "MATRIX_HOMESERVER": "https://matrix.example.org/",
             "MATRIX_SERVER_NAME": "example.org",
+            "MINDROOM_NAMESPACE": "ab12cd34",
             "MINDROOM_PUBLIC_URL": "https://api.example.org",
             "MINDROOM_COMPUTER_ALLOWED_ORIGINS": f'["{_ORIGIN}"]',
         },
@@ -118,8 +119,14 @@ async def ownership_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> A
 @pytest.mark.parametrize(
     ("user_id", "owned"),
     [
-        (_OWNER, ["@mindroom_research:example.org", "@z.alice.studio:example.org"]),
-        (_CO_OWNER, ["@mindroom_research:example.org"]),
+        (
+            _OWNER,
+            [
+                {"user_id": "@mindroom_research_ab12cd34:example.org", "agent_name": "research"},
+                {"user_id": "@z.alice.studio:example.org", "agent_name": "studio_alice"},
+            ],
+        ),
+        (_CO_OWNER, [{"user_id": "@mindroom_research_ab12cd34:example.org", "agent_name": "research"}]),
         ("@carol:example.org", []),
     ],
     ids=["owner", "co-owner", "unrelated-user"],
@@ -127,14 +134,14 @@ async def ownership_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> A
 async def test_owned_agents_accepts_unbound_openid(
     ownership_client: httpx.AsyncClient,
     user_id: str,
-    owned: list[str],
+    owned: list[dict[str, str]],
 ) -> None:
-    """Resolve only active eligible agents and return their exact Matrix identities."""
+    """Return exact Matrix identities and config names, even when the localpart differs."""
     with aioresponses() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": user_id})
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN, "Origin": _ORIGIN})
     assert response.status_code == 200
-    assert response.json() == {"owned_agent_user_ids": owned}
+    assert response.json() == {"owned_agents": owned}
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["access-control-allow-origin"] == _ORIGIN
     assert "access-control-allow-credentials" not in response.headers
@@ -167,7 +174,7 @@ async def test_owned_agents_waits_for_applied_ownership(ownership_client: httpx.
         bot.config = snapshot.runtime_config
         response = await ownership_client.get(_OWNED_AGENTS, headers=headers)
     assert response.status_code == 200
-    assert response.json() == {"owned_agent_user_ids": [bot.matrix_id.full_id]}
+    assert response.json() == {"owned_agents": [{"user_id": bot.matrix_id.full_id, "agent_name": "research"}]}
 
 
 @pytest.mark.asyncio
@@ -220,7 +227,7 @@ async def test_owned_agents_omits_unowned_ineligible_and_permanently_disabled_ag
         upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER})
         response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
     assert response.status_code == 200
-    assert response.json() == {"owned_agent_user_ids": []}
+    assert response.json() == {"owned_agents": []}
 
 
 @pytest.mark.asyncio

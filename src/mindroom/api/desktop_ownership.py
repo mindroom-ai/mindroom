@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Request
+from pydantic import BaseModel
 
 from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
@@ -23,6 +24,19 @@ router = APIRouter(tags=["Desktop"])
 OWNED_AGENTS_PATH = "/v1/desktop/owned-agents"
 
 
+class OwnedDesktopAgent(BaseModel):
+    """A listed agent's Matrix ID and the config name used for Desktop pairing."""
+
+    user_id: str
+    agent_name: str
+
+
+class OwnedDesktopAgentsResponse(BaseModel):
+    """Active agents the caller can pair over Desktop."""
+
+    owned_agents: list[OwnedDesktopAgent]
+
+
 def _require_human_requester(user_id: str, config: Config, paths: RuntimePaths) -> None:
     if has_agent_username(user_id) or not is_human_requester_id(user_id, config, paths):
         raise HTTPException(403, "Only human Matrix accounts can discover owned Desktop agents.")
@@ -32,13 +46,20 @@ def _can_pair(config: Config, name: str, user_id: str) -> bool:
     return user_id in (config.generated_agent_owners(name) or ()) and desktop_pairing_error(config, name) is None
 
 
-def _owned_agent_ids(config: Config, paths: RuntimePaths, user_id: str, embedded: EmbeddedRuntime | None) -> list[str]:
+def _discover_owned_agents(
+    config: Config,
+    paths: RuntimePaths,
+    user_id: str,
+    embedded: EmbeddedRuntime | None,
+) -> list[OwnedDesktopAgent]:
     if embedded is None:
-        return sorted(
-            current_entity_id(name, paths).full_id for name in config.agents if _can_pair(config, name, user_id)
-        )
+        return [
+            OwnedDesktopAgent(user_id=current_entity_id(name, paths).full_id, agent_name=name)
+            for name in config.agents
+            if _can_pair(config, name, user_id)
+        ]
 
-    ids = []
+    agents = []
     for name in config.agents:
         if embedded.agent_is_disabled(name):
             continue
@@ -61,16 +82,16 @@ def _owned_agent_ids(config: Config, paths: RuntimePaths, user_id: str, embedded
         ):
             # A 200 omission looks like a stable lack of ownership to clients.
             raise HTTPException(503, "Desktop agents are not ready yet. Please retry.")
-        ids.append(bot.matrix_id.full_id)
-    return sorted(ids)
+        agents.append(OwnedDesktopAgent(user_id=bot.matrix_id.full_id, agent_name=name))
+    return agents
 
 
 @router.get(OWNED_AGENTS_PATH)
 async def owned_agents(
     request: Request,
     openid_token: Annotated[str | None, Header(alias="X-Matrix-OpenID-Token")] = None,
-) -> dict[str, list[str]]:
-    """List the Matrix IDs of active, pairing-eligible agents the caller owns."""
+) -> OwnedDesktopAgentsResponse:
+    """List the Matrix IDs and config names of active, pairing-eligible agents the caller owns."""
     token = (openid_token or "").strip()
     if not token:
         raise HTTPException(401, "Missing Matrix OpenID token.")
@@ -88,7 +109,7 @@ async def owned_agents(
     _require_human_requester(user_id, config, paths)
 
     try:
-        ids = _owned_agent_ids(config, paths, user_id, app_state(request.app).embedded)
+        agents = _discover_owned_agents(config, paths, user_id, app_state(request.app).embedded)
     except MissingManagedEntityAccountError:
         raise HTTPException(503, "Desktop agent identities are not available yet.") from None
-    return {"owned_agent_user_ids": ids}
+    return OwnedDesktopAgentsResponse(owned_agents=sorted(agents, key=lambda agent: (agent.user_id, agent.agent_name)))
