@@ -105,3 +105,30 @@ def test_a_lock_error_is_a_store_error(tmp_path: Path, monkeypatch: pytest.Monke
 
     with pytest.raises(DeliveryReplayStoreError, match="unavailable"):
         DeliveryReplayStore(root=tmp_path / "replay").mark_event_delivered("scope", "Ev1", now=0, ttl_seconds=60)
+
+
+def test_delete_scopes_fails_closed_on_root_io_errors_and_handles_missing_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing replay root is a no-op, whereas permission, I/O, or non-directory errors fail closed."""
+    store = DeliveryReplayStore(root=tmp_path / "missing_replay")
+    store.delete_scopes(["scope-a"])
+
+    not_a_dir = tmp_path / "replay_file"
+    not_a_dir.write_text("not a directory", encoding="utf-8")
+    with pytest.raises(DeliveryReplayStoreError, match="unavailable"):
+        DeliveryReplayStore(root=not_a_dir).delete_scopes(["scope-a"])
+
+    replay_root = tmp_path / "unreadable_replay"
+    replay_root.mkdir()
+    real_iterdir = type(replay_root).iterdir
+
+    def _fail_iterdir(self: Path) -> object:
+        if self == replay_root:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(type(replay_root), "iterdir", _fail_iterdir)
+    with pytest.raises(DeliveryReplayStoreError, match="unavailable"):
+        DeliveryReplayStore(root=replay_root).delete_scopes(["scope-a"])

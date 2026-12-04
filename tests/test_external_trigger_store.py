@@ -1705,3 +1705,54 @@ def test_retired_replay_scopes_survive_unlink_failure_and_restart_until_acked(
     assert replay_store.claim_nonce(scope_b1, "n-b1", now=1_000, ttl_seconds=300) is True
     assert replay_store.claim_nonce(scope_b2, "n-b2", now=1_000, ttl_seconds=300) is False
     assert replay_store.claim_nonce(scope_c1, "n-c1", now=1_000, ttl_seconds=300) is False
+
+
+def test_rotating_webhook_before_first_delivery_retires_scope_from_legacy_replay_json(tmp_path: Path) -> None:
+    """Rotating a webhook before legacy replay.json is split retires its old scope so later deliveries never restore it."""
+    config = _config()
+    runtime_paths = _runtime_paths(tmp_path)
+    assert runtime_paths.control_state_root is not None
+    store = ExternalTriggerStore(runtime_paths)
+
+    rec_a = _create(store, config, trigger_id="hook_a")
+    rec_b = _create(store, config, trigger_id="hook_b")
+    scope_a1 = f"{rec_a.uid}:1"
+    scope_b1 = f"{rec_b.uid}:1"
+
+    legacy_replay = runtime_paths.control_state_root / "external_triggers" / "replay.json"
+    legacy_replay.parent.mkdir(parents=True, exist_ok=True)
+    legacy_replay.write_text(
+        json.dumps(
+            {
+                "nonces": {
+                    scope_a1: {"nonce-a1": {"expires_at": 2_000}},
+                    scope_b1: {"nonce-b1": {"expires_at": 2_000}},
+                },
+                "events": {
+                    scope_a1: {"event-a1": {"state": "delivered", "expires_at": 2_000}},
+                    scope_b1: {"event-b1": {"state": "delivered", "expires_at": 2_000}},
+                },
+                "threads": {},
+            },
+        ),
+        encoding="utf-8",
+    )
+    replay_dir = runtime_paths.control_state_root / "external_triggers" / "replay"
+    assert not replay_dir.exists()
+
+    # Rotate hook_a BEFORE any delivery accesses legacy replay.json.
+    new_key = base64.b64encode(b"D" * 32).decode("ascii")
+    rotated = store.rotate_key("hook_a", public_key=new_key, key_id="v2", actor_user_id=_OWNER, config=config)
+    scope_a2 = f"{rotated.uid}:2"
+
+    assert not legacy_replay.exists()
+    assert _queued_retired_scopes(store.db_path) == set()
+    retired_stem = hashlib.sha256(scope_a1.encode()).hexdigest()
+    assert not list(replay_dir.glob(f"{retired_stem}*"))
+
+    # Next deliveries preserve hook_b's legacy claims and never recreate the retired hook_a epoch-1 scope.
+    replay_store = external_trigger_replay_store(runtime_paths.control_state_root)
+    assert replay_store.claim_nonce(scope_b1, "nonce-b1", now=1_000, ttl_seconds=300) is False
+    assert replay_store.claim_event_id(scope_b1, "event-b1", now=1_000, ttl_seconds=300) is DeliveryEventClaim.DELIVERED
+    assert replay_store.claim_nonce(scope_a2, "nonce-a2", now=1_000, ttl_seconds=300) is True
+    assert not list(replay_dir.glob(f"{retired_stem}*"))

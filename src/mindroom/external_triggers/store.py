@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from mindroom import trigger_registry
 from mindroom.authorization import administrators_pass_access
 from mindroom.config.validation import non_empty_stripped
-from mindroom.delivery_replay import DeliveryReplayStore
+from mindroom.delivery_replay import DeliveryReplayStore, DeliveryReplayStoreError
 from mindroom.entity_resolution import configured_routable_entity_names_for_room, names_room
 from mindroom.entity_rooms import get_rooms_for_entity
 from mindroom.external_triggers.models import (
@@ -668,7 +668,7 @@ class ExternalTriggerStore:
                 trigger_registry.ack_retired_replay_scopes(conn, pending)
         except TriggerRegistryError as exc:
             raise ExternalTriggerStoreError(str(exc)) from exc
-        except (sqlite3.Error, OSError) as exc:
+        except (DeliveryReplayStoreError, sqlite3.Error, OSError) as exc:
             msg = "external trigger store is unavailable"
             raise ExternalTriggerStoreError(msg) from exc
 

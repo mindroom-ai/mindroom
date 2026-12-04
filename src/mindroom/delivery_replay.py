@@ -16,7 +16,7 @@ from mindroom.file_locks import advisory_file_lock
 from mindroom.legacy_delivery_replay import split_shared_replay_store
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Collection, Iterable, Iterator
     from pathlib import Path
 
 # Every claim rewrites its scope's replay file, so one scope must not grow it without bound;
@@ -263,13 +263,23 @@ class DeliveryReplayStore:
 
     def delete_scopes(self, scopes: Iterable[str]) -> None:
         """Delete the replay records and lock files for the exact ``scopes`` that can no longer authenticate."""
-        retired_file_stems = {_scope_file_stem(scope) for scope in scopes}
-        if not retired_file_stems or not self.root.is_dir():
+        retired_scopes = frozenset(scopes)
+        if not retired_scopes:
             return
-        for path in self.root.iterdir():
-            # Lock and temporary files share their scope file's stem.
-            if path.name.partition(".")[0] in retired_file_stems:
-                path.unlink(missing_ok=True)
+        try:
+            self._split_legacy_store(skip_scopes=retired_scopes)
+            retired_file_stems = {_scope_file_stem(scope) for scope in retired_scopes}
+            try:
+                entries = list(self.root.iterdir())
+            except FileNotFoundError:
+                return
+            for path in entries:
+                # Lock and temporary files share their scope file's stem.
+                if path.name.partition(".")[0] in retired_file_stems:
+                    path.unlink(missing_ok=True)
+        except OSError as exc:
+            msg = "delivery replay store is unavailable"
+            raise DeliveryReplayStoreError(msg) from exc
 
     @contextmanager
     def _scope_lock(self, replay_scope: str) -> Iterator[Path]:
@@ -287,9 +297,13 @@ class DeliveryReplayStore:
         # Hashing makes every scope one fixed-length name that is valid on every filesystem.
         return self.root / f"{_scope_file_stem(replay_scope)}.json"
 
-    def _split_legacy_store(self) -> None:
+    def _split_legacy_store(self, *, skip_scopes: Collection[str] = ()) -> None:
         legacy_path = self.legacy_shared_file
-        if legacy_path is None or not legacy_path.exists():
+        if legacy_path is None:
+            return
+        try:
+            legacy_path.stat()
+        except FileNotFoundError:
             return
         legacy_lock_path = legacy_path.with_name(f"{legacy_path.name}.lock")
         with advisory_file_lock(legacy_lock_path):
@@ -302,7 +316,8 @@ class DeliveryReplayStore:
                 raise _invalid_store_structure()
             scope_stores = {scope: _normalize_store(sections) for scope, sections in scope_sections.items()}
             for scope, store in scope_stores.items():
-                self._write_store(self._scope_path(scope), store)
+                if scope not in skip_scopes:
+                    self._write_store(self._scope_path(scope), store)
             legacy_path.unlink()
             legacy_lock_path.unlink(missing_ok=True)
 
