@@ -47,7 +47,7 @@ _FAILING_TOOL_ERROR_TEXT = (
 # A success without text is stored with this, since providers show an empty result in their own way: Anthropic adds a
 # note, OpenRouter's Claude route shows ``...``, and most others show nothing. Storing it, rather than adding it when a
 # request is built, leaves earlier results, and the thinking and caches built on them, as they were sent.
-NO_OUTPUT_TEXT = "The tool call succeeded with no text output."
+_NO_OUTPUT_TEXT = "The tool call succeeded with no text output."
 # The user reads this at the end of a reply whose run the loop ended because the model kept calling a failing tool.
 _FAILING_TOOL_STOP_TEXT = (
     "Stopped: tool {name} failed in {failures} requests with no success in between. Its last error: {error}"
@@ -498,7 +498,7 @@ async def _run_call(
 
 def tool_result_content(result: str | None, *, is_error: bool | None) -> str | None:
     """Return the content a tool message stores for a call's result: a success without text says so."""
-    return result if result or is_error else NO_OUTPUT_TEXT
+    return result if result or is_error else _NO_OUTPUT_TEXT
 
 
 def tool_result_message(execution: ToolExecution, media: ToolValue | None = None) -> Message:
@@ -550,7 +550,6 @@ def media_follow_up(results: Sequence[Message]) -> Message | None:
 
 __all__ = [
     "MAX_CONSECUTIVE_TOOL_FAILURES",
-    "NO_OUTPUT_TEXT",
     "NestedToolHost",
     "PlannedCall",
     "PreparedTools",

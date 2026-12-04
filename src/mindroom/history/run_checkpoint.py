@@ -57,7 +57,7 @@ _RECOVERED_RUN_KEY = "mindroom_recovered_run"
 _CRASH_LOOP_ERROR = "Left out of history: the turn kept being interrupted while it continued from this run."
 
 
-class CheckpointHooks(NamedTuple):
+class _CheckpointHooks(NamedTuple):
     """Checkpoint the accepted work before a request and the tool calls before dispatch."""
 
     before_request: BeforeRequestHook
@@ -82,7 +82,7 @@ def checkpoint_hooks(
     storage: RunStorage | None,
     *,
     on_saved: Callable[[AnyRunRecord], Awaitable[None]] | None = None,
-) -> CheckpointHooks | None:
+) -> _CheckpointHooks | None:
     """Return the hooks that checkpoint a run stored in ``storage``, or None for a run that stores no turn.
 
     The hooks save the run before a tool batch runs, so its row ends in the calls about to take effect, and before
@@ -113,7 +113,7 @@ def checkpoint_hooks(
     async def before_dispatch(state: LoopState, _planned: Sequence[PlannedCall]) -> None:
         await checkpoint(state)
 
-    return CheckpointHooks(before_request, before_dispatch)
+    return _CheckpointHooks(before_request, before_dispatch)
 
 
 def is_recovered_run(run: AnyRunRecord) -> bool:
@@ -320,7 +320,6 @@ def link_response_event(store: ConversationStore, session_id: str, run_id: str, 
 __all__ = [
     "INTERRUPTED_CALL_RESULT",
     "STOPPED_BY_USER_NOTE",
-    "CheckpointHooks",
     "InterruptedTurn",
     "checkpoint_hooks",
     "is_recovered_run",

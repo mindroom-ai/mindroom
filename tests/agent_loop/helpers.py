@@ -20,7 +20,7 @@ from mindroom.tool_system.toolkits import adapt_toolkit
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
 
-    from mindroom.agent_loop.model_loop import LoopEvent, LoopHooks
+    from mindroom.agent_loop.model_loop import LoopHooks, _LoopEvent
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
@@ -115,7 +115,7 @@ async def run_loop(
     record: AnyRunRecord | None = None,
     request_template: ModelRequest = EMPTY_REQUEST,
     resumed: Sequence[RunRequirement] | None = None,
-) -> tuple[list[LoopEvent], AnyRunRecord]:
+) -> tuple[list[_LoopEvent], AnyRunRecord]:
     """Run a model loop to completion with the supplied hooks and record."""
     record = record or run_record()
     events = [

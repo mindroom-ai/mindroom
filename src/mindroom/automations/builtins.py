@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from mindroom.automations.registry import AutomationCatalog, AutomationDefinition
 
-BUILTIN_AUTOMATION_DEFINITIONS: Mapping[str, AutomationDefinition] = MappingProxyType(
+_BUILTIN_AUTOMATION_DEFINITIONS: Mapping[str, AutomationDefinition] = MappingProxyType(
     {
         definition.name: definition
         for definition in (
@@ -29,9 +29,9 @@ BUILTIN_AUTOMATION_DEFINITIONS: Mapping[str, AutomationDefinition] = MappingProx
 
 def resolve_automation_definition(name: str, catalog: AutomationCatalog) -> AutomationDefinition | None:
     """Return the built-in definition for ``name``, else the plugin definition in ``catalog``."""
-    if (builtin := BUILTIN_AUTOMATION_DEFINITIONS.get(name)) is not None:
+    if (builtin := _BUILTIN_AUTOMATION_DEFINITIONS.get(name)) is not None:
         return builtin
     return catalog.get(name)
 
 
-__all__ = ["BUILTIN_AUTOMATION_DEFINITIONS", "resolve_automation_definition"]
+__all__ = ["resolve_automation_definition"]

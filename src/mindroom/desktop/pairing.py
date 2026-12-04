@@ -28,7 +28,7 @@ class DesktopPairingError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
-class DesktopPairingStart:
+class _DesktopPairingStart:
     """New raw token returned only to the initiating requester."""
 
     token: str
@@ -36,7 +36,7 @@ class DesktopPairingStart:
 
 
 @dataclass(frozen=True, slots=True)
-class PendingDesktopPairing:
+class _PendingDesktopPairing:
     """One pending pairing claim bound to a requester and exact agent."""
 
     requester_id: str
@@ -107,7 +107,7 @@ def create_desktop_pairing(
     initiator_device_id: str | None = None,
     initiator_ed25519: str | None = None,
     now: int | None = None,
-) -> DesktopPairingStart:
+) -> _DesktopPairingStart:
     """Create one single-use pairing token bound to requester plus agent."""
     if (initiator_device_id is None) != (initiator_ed25519 is None):
         msg = "Initiator device ID and ed25519 key must both be provided or both omitted."
@@ -126,12 +126,12 @@ def create_desktop_pairing(
             """,
             (_token_hash(token), requester_id, agent_name, expires_at, initiator_device_id, initiator_ed25519),
         )
-    return DesktopPairingStart(token=token, expires_at=expires_at)
+    return _DesktopPairingStart(token=token, expires_at=expires_at)
 
 
 def _pending_pairing(
     row: tuple[str, str, int, str | None, str | None, str | None, str | None, str | None],
-) -> PendingDesktopPairing:
+) -> _PendingDesktopPairing:
     (
         requester_id,
         agent_name,
@@ -142,7 +142,7 @@ def _pending_pairing(
         initiator_device_id,
         initiator_ed25519,
     ) = row
-    return PendingDesktopPairing(
+    return _PendingDesktopPairing(
         requester_id=requester_id,
         agent_name=agent_name,
         expires_at=expires_at,
@@ -159,7 +159,7 @@ def _load_pairing(
     token: str,
     *,
     now: int,
-) -> PendingDesktopPairing:
+) -> _PendingDesktopPairing:
     _purge_expired(connection, now)
     row = connection.execute(
         """
@@ -186,7 +186,7 @@ def claim_desktop_pairing(
     device_ed25519: str,
     allowed_requester_ids: tuple[str, ...] | None = None,
     now: int | None = None,
-) -> PendingDesktopPairing:
+) -> _PendingDesktopPairing:
     """Attach an authenticated device if the pending requester's pairing is still authorized."""
     current_time = int(time.time()) if now is None else now
     with _pairing_connection(runtime_paths) as connection:
@@ -213,7 +213,7 @@ def claim_desktop_pairing(
             """,
             (*new_identity, _token_hash(token)),
         )
-        return PendingDesktopPairing(
+        return _PendingDesktopPairing(
             requester_id=pending.requester_id,
             agent_name=pending.agent_name,
             expires_at=pending.expires_at,
@@ -237,7 +237,7 @@ def confirm_desktop_pairing(
     expected_device_id: str | None = None,
     expected_device_ed25519: str | None = None,
     now: int | None = None,
-) -> PendingDesktopPairing:
+) -> _PendingDesktopPairing:
     """Return one claimed pairing only in its original requester-agent conversation."""
     current_time = int(time.time()) if now is None else now
     with _pairing_connection(runtime_paths) as connection:
@@ -275,8 +275,6 @@ def complete_desktop_pairing(runtime_paths: RuntimePaths, *, token: str) -> None
 
 __all__ = [
     "DesktopPairingError",
-    "DesktopPairingStart",
-    "PendingDesktopPairing",
     "claim_desktop_pairing",
     "complete_desktop_pairing",
     "confirm_desktop_pairing",

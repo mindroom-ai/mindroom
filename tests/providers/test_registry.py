@@ -35,21 +35,21 @@ from mindroom.llm.provider import ModelRequest, ProviderCallSink, ToolSpec, Turn
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers import names
-from mindroom.providers.anthropic.messages import ClaudeProvider
+from mindroom.providers.anthropic.messages import _ClaudeProvider
 from mindroom.providers.anthropic.settings import ClaudeRouteKind
 from mindroom.providers.claude_code.adapter import ClaudeCodeProvider
-from mindroom.providers.gemini.adapter import GeminiProvider
+from mindroom.providers.gemini.adapter import _GeminiProvider
 from mindroom.providers.github_copilot.adapter import GitHubCopilotProvider
 from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import PROVIDER_ROUTES
-from mindroom.providers.ollama.adapter import OllamaProvider
+from mindroom.providers.ollama.adapter import _OllamaProvider
 from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.responses import ResponsesAdapter
-from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.registry import build_model_provider, check_extra_kwargs, stream_idle_timeout_seconds
-from mindroom.providers.synthetic_adapter import SyntheticProvider
+from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
+from mindroom.providers.registry import _stream_idle_timeout_seconds, build_model_provider, check_extra_kwargs
+from mindroom.providers.synthetic_adapter import _SyntheticProvider
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
 from tests.providers.golden_support import (
@@ -111,15 +111,15 @@ def _texts(gemini_body: dict[str, Any]) -> list[str]:
 _BEDROCK_KEYS = {"aws_region": "us-east-1", "aws_access_key": "access", "aws_secret_key": "secret"}
 # Every documented ``provider`` value, with its adapter and the provider name its runs and usage record.
 _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
-    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-5"}, ClaudeProvider, "Anthropic"),
+    "anthropic": ({"provider": "anthropic", "id": "claude-sonnet-5-5"}, _ClaudeProvider, "Anthropic"),
     "bedrock_claude": (
         {"provider": "bedrock_claude", "id": "anthropic.claude-sonnet-5-5", "extra_kwargs": _BEDROCK_KEYS},
-        ClaudeProvider,
+        _ClaudeProvider,
         "AwsBedrock",
     ),
     "vertexai_claude": (
         {"provider": "vertexai_claude", "id": "claude-sonnet-5-5", "extra_kwargs": {"project_id": "p", "region": "r"}},
-        ClaudeProvider,
+        _ClaudeProvider,
         "VertexAI",
     ),
     "azure": ({"provider": "azure", "id": "gpt-6-astra"}, ChatAdapter, "Azure"),
@@ -166,14 +166,14 @@ _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
     ),
     "kimi": ({"provider": "kimi", "id": "k3"}, ChatAdapter, "Kimi"),
     "kimi_code": ({"provider": "kimi_code", "id": "k3"}, ChatAdapter, "Kimi"),
-    "google": ({"provider": "google", "id": "gemini-3.8-flash"}, GeminiProvider, "Google"),
-    "gemini": ({"provider": "gemini", "id": "gemini-3.8-flash"}, GeminiProvider, "Google"),
+    "google": ({"provider": "google", "id": "gemini-3.8-flash"}, _GeminiProvider, "Google"),
+    "gemini": ({"provider": "gemini", "id": "gemini-3.8-flash"}, _GeminiProvider, "Google"),
     "google-vertexai": (
         {"provider": "google", "id": "gemini-3.8-flash", "extra_kwargs": {"vertexai": True, "project_id": "p"}},
-        GeminiProvider,
+        _GeminiProvider,
         "Google",
     ),
-    "ollama": ({"provider": "ollama", "id": "qwen3.8:27b"}, OllamaProvider, "Ollama"),
+    "ollama": ({"provider": "ollama", "id": "qwen3.8:27b"}, _OllamaProvider, "Ollama"),
     "llama_cpp": ({"provider": "llama_cpp", "id": "qwen"}, ChatAdapter, "LlamaCpp"),
     "llama_cpp-spelled-loosely": ({"provider": " Llama-CPP ", "id": "qwen"}, ChatAdapter, "LlamaCpp"),
     "groq": ({"provider": "groq", "id": "openai/gpt-oss-120b"}, ChatAdapter, "Groq"),
@@ -181,7 +181,7 @@ _ROUTES: dict[str, tuple[dict[str, Any], type, str]] = {
     "cerebras": ({"provider": "cerebras", "id": "gpt-oss-120b"}, ChatAdapter, "Cerebras"),
     "deepseek": ({"provider": "deepseek", "id": "deepseek-flash"}, ChatAdapter, "DeepSeek"),
     "zai": ({"provider": "zai", "id": "glm-5.3"}, ChatAdapter, "ZAI"),
-    "synthetic": ({"provider": "synthetic", "id": "lorem-ipsum"}, SyntheticProvider, "Synthetic"),
+    "synthetic": ({"provider": "synthetic", "id": "lorem-ipsum"}, _SyntheticProvider, "Synthetic"),
     "github_copilot": (
         {"provider": "github_copilot", "id": "gpt-5-mini"},
         GitHubCopilotProvider,
@@ -223,7 +223,7 @@ def test_every_documented_provider_value_gets_its_adapter_and_identity(route: st
     # Pricing reads the same identity from the config alone.
     assert provider.identity == model_identity(config.models["target"], endpoint=provider.identity.endpoint)
     assert (provider.identity, provider.capabilities) == (adapter.identity, adapter.capabilities)
-    native_history = adapter if adapter_type in {ResponsesAdapter, ClaudeProvider} else None
+    native_history = adapter if adapter_type in {ResponsesAdapter, _ClaudeProvider} else None
     assert provider.native_history_route is native_history
     request = ModelRequest(messages=(Message(role="user", content="How large is this request?"),))
     assert provider.request_tokens(request) == adapter.request_tokens(request) > 0
@@ -496,20 +496,20 @@ def test_stream_idle_limit_policy(tmp_path: Path) -> None:
         process_env={"ANTHROPIC_VERTEX_BASE_URL": "https://vertex.proxy.example/v1"},
     )
     hosted = ModelConfig(provider="openai", id="gpt-6-astra")
-    assert stream_idle_timeout_seconds(hosted, with_vertex_base_url) == 300.0
+    assert _stream_idle_timeout_seconds(hosted, with_vertex_base_url) == 300.0
     vertex = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5")
-    assert stream_idle_timeout_seconds(vertex, with_base_url) == 300.0
-    assert stream_idle_timeout_seconds(ModelConfig(provider="llama_cpp", id="m"), paths) is None
+    assert _stream_idle_timeout_seconds(vertex, with_base_url) == 300.0
+    assert _stream_idle_timeout_seconds(ModelConfig(provider="llama_cpp", id="m"), paths) is None
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="zai", id="m", extra_kwargs={"base_url": "http://x"}), paths)
+        _stream_idle_timeout_seconds(ModelConfig(provider="zai", id="m", extra_kwargs={"base_url": "http://x"}), paths)
         is None
     )
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="openai", id="m", stream_idle_timeout_seconds=0), paths)
+        _stream_idle_timeout_seconds(ModelConfig(provider="openai", id="m", stream_idle_timeout_seconds=0), paths)
         is None
     )
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="groq", id="m", stream_idle_timeout_seconds=12), paths) == 12
+        _stream_idle_timeout_seconds(ModelConfig(provider="groq", id="m", stream_idle_timeout_seconds=12), paths) == 12
     )
 
 
@@ -572,8 +572,8 @@ async def test_an_endpoint_the_runtime_env_sets_has_no_idle_limit_by_default(
         await complete(provider, ModelRequest(messages=[_user()]))
 
     assert str(wire.requests[0].url).startswith(endpoint)
-    assert stream_idle_timeout_seconds(model_config, hosted) == 300.0
-    assert stream_idle_timeout_seconds(model_config, proxied) is None
+    assert _stream_idle_timeout_seconds(model_config, hosted) == 300.0
+    assert _stream_idle_timeout_seconds(model_config, proxied) is None
 
 
 # --- Credentials --------------------------------------------------------------------------------------------
@@ -1257,8 +1257,8 @@ async def test_a_malformed_tool_call_is_answered_once_with_guidance_that_is_not_
 
     assert turn.content == "Sunny."
     assert len(wire.requests) == 2
-    assert MALFORMED_FUNCTION_CALL_GUIDANCE not in _texts(wire.body(0))
-    assert _texts(wire.body(1)) == [*_texts(wire.body(0)), MALFORMED_FUNCTION_CALL_GUIDANCE]
+    assert _MALFORMED_FUNCTION_CALL_GUIDANCE not in _texts(wire.body(0))
+    assert _texts(wire.body(1)) == [*_texts(wire.body(0)), _MALFORMED_FUNCTION_CALL_GUIDANCE]
     assert [message.content for message in messages] == ["Weather in Paris?"]
 
 
@@ -1336,7 +1336,7 @@ async def test_a_second_malformed_tool_call_fails_the_request(runtime_paths: Run
         await complete(provider, ModelRequest(messages=[_user("Weather in Paris?")]))
 
     assert raised.value.code == MALFORMED_TOOL_CALL
-    assert [_texts(wire.body(index)).count(MALFORMED_FUNCTION_CALL_GUIDANCE) for index in range(2)] == [0, 1]
+    assert [_texts(wire.body(index)).count(_MALFORMED_FUNCTION_CALL_GUIDANCE) for index in range(2)] == [0, 1]
     assert len(wire.requests) == 2
 
 

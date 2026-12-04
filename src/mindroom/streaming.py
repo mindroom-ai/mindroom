@@ -107,7 +107,6 @@ __all__ = [
     "TEAM_PROGRESS_PLACEHOLDER",
     "USER_STOP_CANCEL_MSG",
     "CancelSource",
-    "InitialSend",
     "PausePresentationError",
     "ProgressDelivered",
     "ProgressPermission",
@@ -119,7 +118,6 @@ __all__ = [
     "StreamingDeliveryError",
     "StreamingLifecycleSuspensionError",
     "StreamingPresentation",
-    "StreamingResponse",
     "build_restart_interrupted_body",
     "clean_partial_reply_text",
     "current_task_is_process_shutdown",
@@ -393,7 +391,7 @@ class ProgressWriteAhead(Protocol):
 type ProgressDelivered = Callable[[ProgressState, str], None]
 
 
-class InitialSend(Protocol):
+class _InitialSend(Protocol):
     """Write the stream's first visible event through the reply's records."""
 
     def __call__(
@@ -427,7 +425,7 @@ class ProgressStream:
 
 
 @dataclass
-class StreamingResponse:
+class _StreamingResponse:
     """Manages a streaming response with incremental message updates."""
 
     target: MessageTarget
@@ -471,7 +469,7 @@ class StreamingResponse:
     progress_write_ahead: ProgressWriteAhead = field(kw_only=True)
     progress_delivered: ProgressDelivered = field(kw_only=True)
     # A progress-only stream edits an existing event, so it cannot create one.
-    initial_send: InitialSend | None = None
+    initial_send: _InitialSend | None = None
     # Whether direct transport still speaks for a membership the bot is in.
     # Progressive edits are not a turn's answer, so they never reach the
     # outbox and nothing else would stop them writing into a conversation the
@@ -1469,7 +1467,7 @@ def _queue_delivery_request(
 
 
 async def _flush_phase_boundary_if_needed(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Flush any buffered visible text before mutating the next phase."""
@@ -1490,7 +1488,7 @@ async def _flush_phase_boundary_if_needed(
 
 async def _consume_streaming_chunks(  # noqa: C901
     response_stream: AsyncIterator[StreamInputChunk],
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Reduce stream chunks and schedule the resulting progress updates."""
@@ -1547,7 +1545,7 @@ async def _consume_streaming_chunks(  # noqa: C901
 
 
 async def _drain_worker_progress_events(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     queue: asyncio.Queue[WorkerProgressEvent],
     pump: WorkerProgressPump,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
@@ -1579,7 +1577,7 @@ async def _drain_worker_progress_events(
 
 async def _drive_stream_delivery(  # noqa: C901, PLR0912
     client: nio.AsyncClient,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Own all non-terminal stream sends and edits from one supervised task."""
@@ -1833,7 +1831,7 @@ async def _handle_auxiliary_task_completion(
 
 def _start_live_frames(
     client: nio.AsyncClient,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> asyncio.Task[None] | None:
     """Start the reply's live frames, unless the operator switched them off."""
@@ -1844,7 +1842,7 @@ def _start_live_frames(
 
 async def _run_live_frames(
     client: nio.AsyncClient,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Publish the reply's live frames and schedule its durable checkpoints while they run."""
@@ -1888,7 +1886,7 @@ async def _run_live_frames(
 
 
 async def _show_placeholder_when_ready(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     placeholder_ready: Callable[[], Awaitable[bool]],
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
@@ -1899,7 +1897,7 @@ async def _show_placeholder_when_ready(
 
 async def _consume_stream_with_progress_supervision(
     response_stream: AsyncIterator[StreamInputChunk],
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     progress_task: asyncio.Task[None] | None,
     delivery_task: asyncio.Task[None] | None,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
@@ -1957,7 +1955,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     runtime_paths: RuntimePaths,
     response_stream: AsyncIterator[StreamInputChunk],
     *,
-    initial_send: InitialSend,
+    initial_send: _InitialSend,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
     replaces_text: bool = False,
@@ -1987,7 +1985,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     ``compactions`` records the reply's automatic compactions, which every write and frame of the stream shows.
     """
     sc = config.defaults.streaming
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         target=target,
         config=config,
         runtime_paths=runtime_paths,
@@ -2149,7 +2147,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
     terminal update can never race one.
     """
     stream_config = config.defaults.streaming
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         target=target,
         config=config,
         runtime_paths=runtime_paths,

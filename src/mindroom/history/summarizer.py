@@ -87,7 +87,7 @@ class Summarizer:
     before_request: Callable[[], None] | None = None
     clock: Callable[[], float] = time.time
 
-    def check_request_allowed(self) -> None:
+    def _check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
         if self.before_request is not None:
             self.before_request()
@@ -295,7 +295,7 @@ async def _try_fork_summary(
         log = logger.info if info else logger.warning
         log(event, **fields, **toks, duration_ms=_elapsed_ms(started), **extra)
 
-    summarizer.check_request_allowed()
+    summarizer._check_request_allowed()
     try:
         summary = await request_compaction_summary(
             model=fork.sizer.model,
@@ -442,7 +442,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
             "summary_input_budget_tokens": budget,
             "timeout_seconds": summarizer.timeout_seconds,
         }
-        summarizer.check_request_allowed()
+        summarizer._check_request_allowed()
         started = asyncio.get_running_loop().time()
         logger.info("Compaction summary chunk request", **fields)
         try:

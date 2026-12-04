@@ -12,17 +12,17 @@ from mindroom.oauth.providers import OAuthProvider
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-__all__ = ["GITHUB_USER_API_URL", "LOGIN_LOOKUP_TIMEOUT_SECONDS", "github_oauth_provider"]
+__all__ = ["github_oauth_provider"]
 
-GITHUB_USER_API_URL = "https://api.github.com/user"
-LOGIN_LOOKUP_TIMEOUT_SECONDS = 5.0
+_GITHUB_USER_API_URL = "https://api.github.com/user"
+_LOGIN_LOOKUP_TIMEOUT_SECONDS = 5.0
 # GitHub logins are 1 to 39 letters, digits, or single hyphens that never start the name.
 _GITHUB_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 
 
 def _login_lookup_client() -> httpx.Client:
     """Build the client for the login lookup; it never follows a redirect, so the token goes to one URL only."""
-    return httpx.Client(timeout=LOGIN_LOOKUP_TIMEOUT_SECONDS, follow_redirects=False)
+    return httpx.Client(timeout=_LOGIN_LOOKUP_TIMEOUT_SECONDS, follow_redirects=False)
 
 
 def _github_account_claims(token_data: Mapping[str, Any]) -> dict[str, Any]:
@@ -38,7 +38,7 @@ def _github_account_claims(token_data: Mapping[str, Any]) -> dict[str, Any]:
         return {}
     with _login_lookup_client() as client:
         response = client.get(
-            GITHUB_USER_API_URL,
+            _GITHUB_USER_API_URL,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",

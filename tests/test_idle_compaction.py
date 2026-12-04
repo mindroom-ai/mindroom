@@ -39,7 +39,7 @@ from mindroom.history.idle_compaction import idle_compaction_window, resolve_idl
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import latest_summary_row_id, read_scope_state, remove_history_of_redacted_events
-from mindroom.history.summary_fork import clear_fork_frames, remember_fork_frame, warm_frame_key
+from mindroom.history.summary_fork import _clear_fork_frames, remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_COMPACTION_AFTER, CompactionHookContext, HookBindings, HookRegistry, hook
@@ -284,9 +284,9 @@ def idle_compaction_env(
     )
     xml = summary_model(default="Idle must never use the XML model.")
     install_model_providers(monkeypatch, {"default": model, "summary": xml})
-    clear_fork_frames()
+    _clear_fork_frames()
     yield _Environment(config, paths, bot, model, xml)
-    clear_fork_frames()
+    _clear_fork_frames()
 
 
 type _WarmIdle = tuple[_Environment, ConversationStore, ModelProvider, str | None]

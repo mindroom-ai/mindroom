@@ -19,7 +19,7 @@ from mindroom.cli import config as config_cli
 from mindroom.cli import connect as cli_connect
 from mindroom.cli import setup_detection, setup_matrix
 from mindroom.cli.main import app
-from mindroom.cli.setup_detection import DetectionSnapshot, KeyCheckResult
+from mindroom.cli.setup_detection import DetectionSnapshot, _KeyCheckResult
 from mindroom.cli.setup_matrix import (
     _PROVISIONING_CONNECTIONS_PATH,
     _PROVISIONING_MISSING_OPENID_DETAIL,
@@ -296,7 +296,7 @@ class TestInteractiveFirstRunMatrixSetup:
         )
         monkeypatch.setattr(
             "mindroom.cli.setup_detection.verify_provider_api_key",
-            lambda _p, _k, **_kw: KeyCheckResult("valid"),
+            lambda _p, _k, **_kw: _KeyCheckResult("valid"),
         )
         monkeypatch.setattr(
             "mindroom.cli.service._get_service_manager",

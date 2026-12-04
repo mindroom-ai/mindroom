@@ -10,6 +10,7 @@ import pytest
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
 from mindroom.desktop.gui_actions import execute_fallback_control, execute_semantic_control
 from mindroom.desktop.protocol import (
+    _DESKTOP_FALLBACK_CONTROL_ACTIONS,
     BATCH_STEP_ACTIONS,
     DEFAULT_WAIT_FOR_TIMEOUT_MS,
     DESKTOP_APP_ACTIONS,
@@ -17,7 +18,6 @@ from mindroom.desktop.protocol import (
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
-    DESKTOP_FALLBACK_CONTROL_ACTIONS,
     DESKTOP_GUI_CONTROL_ACTIONS,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
@@ -561,8 +561,8 @@ def test_app_state_filter_options_validation() -> None:
         root_ref="a1b2c3d4",
         include_bounds=True,
     )
-    assert options.is_filtered is True
-    assert desktop_app_state_options("get_app_state", {"include_bounds": True}).is_filtered is False
+    assert options._is_filtered is True
+    assert desktop_app_state_options("get_app_state", {"include_bounds": True})._is_filtered is False
     assert desktop_app_state_options("screenshot", {}) == DesktopAppStateOptions()
 
     for action, params, mode, pattern in (
@@ -792,7 +792,7 @@ def _standalone_args(raw: dict[str, object]) -> _AppArguments:
 @pytest.mark.asyncio
 async def test_gui_control_action_contract_matches_across_standalone_batch_and_helper() -> None:
     """Standalone tool, batch step, and gui_actions execution share identical normalization and rejection rules."""
-    assert DESKTOP_SEMANTIC_CONTROL_ACTIONS | DESKTOP_FALLBACK_CONTROL_ACTIONS == DESKTOP_GUI_CONTROL_ACTIONS
+    assert DESKTOP_SEMANTIC_CONTROL_ACTIONS | _DESKTOP_FALLBACK_CONTROL_ACTIONS == DESKTOP_GUI_CONTROL_ACTIONS
     assert set(BATCH_STEP_ACTIONS) - {"wait", "wait_for"} == set(DESKTOP_GUI_CONTROL_ACTIONS)
     assert len(DESKTOP_GUI_CONTROL_ACTIONS) == 13
 

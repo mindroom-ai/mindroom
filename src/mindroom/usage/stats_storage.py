@@ -42,8 +42,6 @@ if TYPE_CHECKING:
     from mindroom.usage.storage import UsageKind
 
 __all__ = [
-    "UsageModelMetrics",
-    "UsageRequestMetrics",
     "UsageRunNode",
     "UsageSessionRow",
     "UsageStorageDiagnostic",
@@ -81,7 +79,7 @@ class UsageStorageSource:
 
 
 @dataclass(frozen=True, slots=True)
-class UsageModelMetrics:
+class _UsageModelMetrics:
     """Content-free token counters attributed to one stored model."""
 
     model_provider: str | None
@@ -90,7 +88,7 @@ class UsageModelMetrics:
 
 
 @dataclass(frozen=True, slots=True)
-class UsageRequestMetrics:
+class _UsageRequestMetrics:
     """Content-free counters, timestamp and optional model for one provider request."""
 
     created_at: int | float
@@ -112,9 +110,9 @@ class UsageRunNode:
     parent_run_id: str | None = None
     created_at: int | float | None = None
     # Empty means no detailed attribution was stored; None means it was unusable.
-    model_metrics: tuple[UsageModelMetrics, ...] | None = ()
+    model_metrics: tuple[_UsageModelMetrics, ...] | None = ()
     # None means request detail was absent or unusable, without discarding run totals.
-    requests: tuple[UsageRequestMetrics, ...] | None = None
+    requests: tuple[_UsageRequestMetrics, ...] | None = None
     kind: UsageKind = "run"
     voice_seconds: float | None = None
     voice_finalized: bool = False
@@ -619,11 +617,11 @@ def _extract_run(
     )
 
 
-def _extract_request_metrics(requests: object) -> tuple[UsageRequestMetrics, ...] | None:
+def _extract_request_metrics(requests: object) -> tuple[_UsageRequestMetrics, ...] | None:
     """Reject malformed request details independently from usable aggregate counters."""
     if not isinstance(requests, list) or not requests:
         return None
-    selected: list[UsageRequestMetrics] = []
+    selected: list[_UsageRequestMetrics] = []
     try:
         for raw_request in requests:
             if not isinstance(raw_request, dict):
@@ -636,7 +634,7 @@ def _extract_request_metrics(requests: object) -> tuple[UsageRequestMetrics, ...
             if any(key in request and not _optional_string(request[key]) for key in ("model_provider", "model")):
                 return None
             selected.append(
-                UsageRequestMetrics(
+                _UsageRequestMetrics(
                     created_at,
                     _select_metrics(cast("dict[str, object]", metrics)),
                     model_provider=_stored_provider(request.get("model_provider")),
@@ -648,13 +646,13 @@ def _extract_request_metrics(requests: object) -> tuple[UsageRequestMetrics, ...
     return tuple(selected)
 
 
-def _extract_model_metrics(details: object) -> tuple[UsageModelMetrics, ...] | None:
+def _extract_model_metrics(details: object) -> tuple[_UsageModelMetrics, ...] | None:
     """Read the per-role model lists of stored metrics details without discarding usable run totals."""
     if details is None:
         return ()
     if not isinstance(details, dict):
         return None
-    models: list[UsageModelMetrics] = []
+    models: list[_UsageModelMetrics] = []
     try:
         for entries in details.values():
             if not isinstance(entries, list):
@@ -664,7 +662,7 @@ def _extract_model_metrics(details: object) -> tuple[UsageModelMetrics, ...] | N
                     return None
                 model_metrics = cast("dict[str, object]", entry)
                 models.append(
-                    UsageModelMetrics(
+                    _UsageModelMetrics(
                         model_provider=_stored_provider(model_metrics.get("provider")),
                         model=_optional_string(model_metrics.get("id")),
                         metrics=_select_metrics(model_metrics),

@@ -16,9 +16,9 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.agent_loop.tools import (
+    _NO_OUTPUT_TEXT,
     _PROGRESS_FLUSH_SECONDS,
     MAX_CONSECUTIVE_TOOL_FAILURES,
-    NO_OUTPUT_TEXT,
     PreparedTools,
     RefusedCall,
     ToolBatch,
@@ -430,7 +430,7 @@ async def test_a_success_without_text_is_stored_saying_so() -> None:
     results = await _dispatch(_planned(functions, tool_call("quiet", "c1"), tool_call("picture", "c2")))
     failed = await _dispatch(_planned(functions, tool_call("boom", "c3", reason="")))
 
-    assert sorted((m.tool_call_id, m.content) for m in results) == [("c1", NO_OUTPUT_TEXT), ("c2", NO_OUTPUT_TEXT)]
+    assert sorted((m.tool_call_id, m.content) for m in results) == [("c1", _NO_OUTPUT_TEXT), ("c2", _NO_OUTPUT_TEXT)]
     assert [(m.tool_call_error, m.content) for m in failed] == [(True, "RuntimeError")]
 
 

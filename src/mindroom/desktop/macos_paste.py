@@ -16,7 +16,7 @@ from mindroom.desktop.input import PASTE_FORMATS
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-DEFAULT_RESTORE_DELAY_SECONDS = 0.15
+_DEFAULT_RESTORE_DELAY_SECONDS = 0.15
 _SKIP_RESTORE_PASTEBOARD_TYPES = frozenset(
     {"org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"},
 )
@@ -119,7 +119,7 @@ def _consume_paragraph(lines: list[str], index: int) -> tuple[str, int]:
     return f"<p>{rendered}</p>", index
 
 
-def markdown_to_html(markdown_text: str) -> str:
+def _markdown_to_html(markdown_text: str) -> str:
     """Convert lightweight Markdown text into clean, safe HTML suitable for macOS rich paste."""
     lines = markdown_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     blocks: list[str] = []
@@ -148,7 +148,7 @@ def markdown_to_html(markdown_text: str) -> str:
     return "".join(blocks)
 
 
-def html_to_plain_text(html_text: str) -> str:
+def _html_to_plain_text(html_text: str) -> str:
     """Derive a clean plain-text fallback from HTML markup for text-only paste targets."""
     without_scripts = _SCRIPT_STYLE_RE.sub("", html_text)
     with_breaks = _BLOCK_BREAK_RE.sub("\n", without_scripts)
@@ -243,9 +243,9 @@ def _restore_pasteboard(appkit: Any, pasteboard: Any, saved_items: list[list[tup
 
 def _paste_payload(text: str, fmt: str) -> tuple[str, str | None]:
     if fmt == "md":
-        return text, markdown_to_html(text)
+        return text, _markdown_to_html(text)
     if fmt == "html":
-        return html_to_plain_text(text) or text, text
+        return _html_to_plain_text(text) or text, text
     return text, None
 
 
@@ -255,7 +255,7 @@ def paste_with_clipboard(
     fmt: str = "text",
     before_paste: Callable[[], None] | None = None,
     send_paste: Callable[[Callable[[], None]], None],
-    restore_delay_seconds: float = DEFAULT_RESTORE_DELAY_SECONDS,
+    restore_delay_seconds: float = _DEFAULT_RESTORE_DELAY_SECONDS,
 ) -> None:
     """Write ``text`` (plain, Markdown->HTML, or HTML) to ``NSPasteboard``, paste, and restore safely."""
     if fmt not in PASTE_FORMATS:
@@ -304,9 +304,6 @@ def paste_with_clipboard(
 
 
 __all__ = [
-    "DEFAULT_RESTORE_DELAY_SECONDS",
     "ClipboardChangedError",
-    "html_to_plain_text",
-    "markdown_to_html",
     "paste_with_clipboard",
 ]

@@ -12,10 +12,10 @@ from openai._utils._json import openapi_dumps
 if TYPE_CHECKING:
     from openai._models import FinalRequestOptions
 
-__all__ = ["AsyncOpenAI", "encoded_body"]
+__all__ = ["AsyncOpenAI"]
 
 
-def encoded_body(body: dict[Any, Any]) -> bytes:
+def _encoded_body(body: dict[Any, Any]) -> bytes:
     """Return the bytes the SDK encodes ``body`` to, from each member and each item of a list member encoded alone.
 
     The JSON encoder holds the GIL through one call, so a worker thread encoding a long history in one call can still
@@ -56,6 +56,6 @@ class AsyncOpenAI(openai.AsyncOpenAI):
             return options
         if options.extra_json is not None:
             body = _merge_mappings(body, options.extra_json)
-        options.content = await asyncio.to_thread(encoded_body, body)
+        options.content = await asyncio.to_thread(_encoded_body, body)
         options.json_data = options.extra_json = None
         return options

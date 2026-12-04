@@ -14,7 +14,7 @@ from mindroom.cli.config import _full_template, _write_env_file
 from mindroom.cli.setup_matrix import hosted_matrix_selection, unconfigured_self_hosted_matrix_selection
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.providers.anthropic.messages import ClaudeProvider
+from mindroom.providers.anthropic.messages import _ClaudeProvider
 from mindroom.providers.registry import build_model_provider
 from tests.providers.bare_adapter import bare_adapter
 
@@ -24,9 +24,9 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 
-def _vertex_adapter(config: Config, runtime_paths: RuntimePaths) -> ClaudeProvider:
+def _vertex_adapter(config: Config, runtime_paths: RuntimePaths) -> _ClaudeProvider:
     adapter = bare_adapter(build_model_provider(config, runtime_paths))
-    assert isinstance(adapter, ClaudeProvider)
+    assert isinstance(adapter, _ClaudeProvider)
     assert adapter.route == "vertexai_claude"
     return adapter
 

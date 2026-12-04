@@ -41,17 +41,11 @@ __all__ = [
     "WORKER_BACKEND_ENV",
     "WORKER_COMPUTER_ENABLED_ENV",
     "credentials_encryption_key_value",
-    "is_credential_free_proxy_url",
-    "is_isolated_worker_runtime_env_name",
-    "is_public_worker_startup_env_name",
-    "is_runtime_control_env_name",
     "is_runtime_database_url_env_name",
     "is_shell_passthrough_allowed_env_name",
     "is_trusted_tool_runtime_env_file_name",
     "is_trusted_tool_runtime_process_env_name",
     "is_unset_env_value",
-    "is_worker_backend_config_env_name",
-    "is_worker_extra_env_name",
     "isolated_worker_runtime_env",
     "public_worker_startup_env",
     "sandbox_runner_runtime_state_env",
@@ -450,17 +444,17 @@ _KNOWN_WORKER_CREDENTIAL_ENV_NAMES = frozenset(
 )
 
 
-def is_runtime_control_env_name(name: str) -> bool:
+def _is_runtime_control_env_name(name: str) -> bool:
     """Return whether an env var is internal runtime/control-plane material."""
     return (
         name in _NON_SANDBOX_RUNTIME_CONTROL_ENV_NAMES
         or name in _CREDENTIAL_SEED_DECLARATION_ENV_NAMES
         or name.startswith(_SANDBOX_RUNTIME_ENV_PREFIX)
-        or is_worker_backend_config_env_name(name)
+        or _is_worker_backend_config_env_name(name)
     )
 
 
-def is_worker_backend_config_env_name(name: str) -> bool:
+def _is_worker_backend_config_env_name(name: str) -> bool:
     """Return whether an env var configures a primary-side worker backend."""
     return name in _WORKER_BACKEND_CONFIG_ENV_NAMES
 
@@ -470,11 +464,11 @@ def is_runtime_database_url_env_name(name: str) -> bool:
     return name in _RUNTIME_DATABASE_URL_NAMES or name.endswith(_RUNTIME_DATABASE_URL_SUFFIXES)
 
 
-def is_public_worker_startup_env_name(name: str) -> bool:
+def _is_public_worker_startup_env_name(name: str) -> bool:
     """Return whether an env var may be serialized into public worker startup manifests."""
     if name in _RUNTIME_STARTUP_EXCLUDED_NAMES:
         return False
-    if is_worker_backend_config_env_name(name) and name not in _WORKER_RUNTIME_STATE_ENV_NAMES:
+    if _is_worker_backend_config_env_name(name) and name not in _WORKER_RUNTIME_STATE_ENV_NAMES:
         return False
     if is_runtime_database_url_env_name(name) or name.endswith("_FILE"):
         return False
@@ -485,11 +479,11 @@ def is_public_worker_startup_env_name(name: str) -> bool:
     return not name.endswith(_RUNTIME_STARTUP_SECRET_SUFFIXES)
 
 
-def is_isolated_worker_runtime_env_name(name: str) -> bool:
+def _is_isolated_worker_runtime_env_name(name: str) -> bool:
     """Return whether inherited env may remain visible inside isolated workers."""
     if name in _EXECUTION_RUNTIME_EXCLUDED_NAMES:
         return False
-    if is_worker_backend_config_env_name(name) and name not in _WORKER_RUNTIME_STATE_ENV_NAMES:
+    if _is_worker_backend_config_env_name(name) and name not in _WORKER_RUNTIME_STATE_ENV_NAMES:
         return False
     if name.startswith(_SANDBOX_RUNTIME_ENV_PREFIX) and name not in _WORKER_RUNTIME_STATE_ENV_NAMES:
         return False
@@ -505,29 +499,29 @@ def is_trusted_tool_runtime_env_file_name(name: str) -> bool:
     return (
         name not in _EXECUTION_RUNTIME_EXCLUDED_NAMES
         and not is_runtime_database_url_env_name(name)
-        and not is_worker_backend_config_env_name(name)
+        and not _is_worker_backend_config_env_name(name)
     )
 
 
 def is_trusted_tool_runtime_process_env_name(name: str) -> bool:
     """Return whether a process env value may be visible to trusted tool construction."""
     return name not in _EXECUTION_RUNTIME_EXCLUDED_NAMES and (
-        is_public_worker_startup_env_name(name) or name in _KNOWN_WORKER_CREDENTIAL_ENV_NAMES
+        _is_public_worker_startup_env_name(name) or name in _KNOWN_WORKER_CREDENTIAL_ENV_NAMES
     )
 
 
 def is_shell_passthrough_allowed_env_name(name: str) -> bool:
     """Return whether explicit shell passthrough may expose this env var."""
-    return not is_runtime_control_env_name(name)
+    return not _is_runtime_control_env_name(name)
 
 
-def is_worker_extra_env_name(name: str) -> bool:
+def _is_worker_extra_env_name(name: str) -> bool:
     """Return whether backend extra env may be added to worker pods and startup manifests."""
     if name in _WORKER_EXTRA_ENV_GENERATED_NAMES:
         return False
     if name in _WORKER_EXTRA_ENV_SANDBOX_ENV_NAMES:
         return True
-    return name not in _VENDOR_TELEMETRY_ENV_NAMES and not is_runtime_control_env_name(name)
+    return name not in _VENDOR_TELEMETRY_ENV_NAMES and not _is_runtime_control_env_name(name)
 
 
 def is_unset_env_value(name: str, value: str) -> bool:
@@ -537,12 +531,12 @@ def is_unset_env_value(name: str, value: str) -> bool:
 
 def public_worker_startup_env(env: Mapping[str, str]) -> dict[str, str]:
     """Return the env safe to serialize into public worker startup manifests."""
-    return {key: value for key, value in env.items() if is_public_worker_startup_env_name(key)}
+    return {key: value for key, value in env.items() if _is_public_worker_startup_env_name(key)}
 
 
 def isolated_worker_runtime_env(env: Mapping[str, str]) -> dict[str, str]:
     """Return inherited env safe for isolated worker RuntimePaths."""
-    return {key: value for key, value in env.items() if is_isolated_worker_runtime_env_name(key)}
+    return {key: value for key, value in env.items() if _is_isolated_worker_runtime_env_name(key)}
 
 
 def sandbox_runner_startup_process_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -550,7 +544,7 @@ def sandbox_runner_startup_process_env(env: Mapping[str, str]) -> dict[str, str]
     return {
         key: value
         for key, value in env.items()
-        if key in _SANDBOX_RUNNER_STARTUP_ENV_NAMES or not is_runtime_control_env_name(key)
+        if key in _SANDBOX_RUNNER_STARTUP_ENV_NAMES or not _is_runtime_control_env_name(key)
     }
 
 
@@ -561,7 +555,7 @@ def sandbox_runner_runtime_state_env(env: Mapping[str, str]) -> dict[str, str]:
 
 def worker_extra_env(env: Mapping[str, str]) -> dict[str, str]:
     """Return user-provided worker env after dropping protected runtime and backend controls."""
-    return {key: value for key, value in env.items() if is_worker_extra_env_name(key)}
+    return {key: value for key, value in env.items() if _is_worker_extra_env_name(key)}
 
 
 def shell_passthrough_env(
@@ -628,7 +622,7 @@ _SANDBOX_SAFE_EXTRA_ENV_NAMES = frozenset(
 _ALLOWED_PROXY_URL_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 
 
-def is_credential_free_proxy_url(value: str) -> bool:
+def _is_credential_free_proxy_url(value: str) -> bool:
     """Return whether ``value`` parses as a credential-free proxy URL with an allowed scheme."""
     stripped = value.strip()
     if not stripped or any(ch.isspace() for ch in stripped):
@@ -657,7 +651,7 @@ def sandbox_worker_extra_env(env: Mapping[str, str]) -> dict[str, str]:
         key: value
         for key, value in worker_extra_env(env).items()
         if key in _SANDBOX_SAFE_EXTRA_ENV_NAMES
-        or (key in _SANDBOX_PROXY_URL_ENV_NAMES and is_credential_free_proxy_url(value))
+        or (key in _SANDBOX_PROXY_URL_ENV_NAMES and _is_credential_free_proxy_url(value))
     }
 
 
@@ -666,7 +660,7 @@ def strip_authenticated_proxy_env(env: Mapping[str, str]) -> dict[str, str]:
     return {
         key: value
         for key, value in env.items()
-        if key.lower() not in _PROXY_URL_ENV_LOWER_NAMES or is_credential_free_proxy_url(value)
+        if key.lower() not in _PROXY_URL_ENV_LOWER_NAMES or _is_credential_free_proxy_url(value)
     }
 
 

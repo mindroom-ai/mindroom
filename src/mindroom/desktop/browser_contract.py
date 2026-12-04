@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 MAX_RESULT_CHARS = 32_000
 MAX_RESULT_JSON_BYTES = 24_000
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _TRUNCATION_SUFFIX = "\n…"
 _OBSERVE_ACTIONS = frozenset({"status", "profiles", "tabs", "snapshot", "screenshot", "console"})
 BROWSER_STOP_ACTION = "stop"  # Exclusive teardown still requires control, but Esc does not interrupt it.
@@ -183,8 +183,8 @@ def validated_browser_image(content: bytes, mime_type: str) -> BrowserImage:
     if mime_type not in {"image/jpeg", "image/png"}:
         msg = f"Desktop browser returned unsupported image type: {mime_type}."
         raise PlaywrightBrowserError(msg)
-    if not content or len(content) > MAX_IMAGE_BYTES:
-        msg = f"Desktop browser image must contain between 1 and {MAX_IMAGE_BYTES} bytes."
+    if not content or len(content) > _MAX_IMAGE_BYTES:
+        msg = f"Desktop browser image must contain between 1 and {_MAX_IMAGE_BYTES} bytes."
         raise PlaywrightBrowserError(msg)
     return BrowserImage(content=content, mime_type=mime_type)
 
@@ -254,12 +254,12 @@ def truncate_result_text(text: str, *, max_chars: int) -> str:
     """Bound model-visible text by characters and its eventual nio JSON encoding."""
     if max_chars <= 0:
         return ""
-    if len(text) <= max_chars and json_string_size(rendered := text.rstrip()) <= MAX_RESULT_JSON_BYTES:
+    if len(text) <= max_chars and _json_string_size(rendered := text.rstrip()) <= MAX_RESULT_JSON_BYTES:
         return rendered
     suffix = _TRUNCATION_SUFFIX[-max_chars:]
     candidate = text[: max_chars - len(suffix)]
     rendered = candidate.rstrip() + suffix
-    if json_string_size(rendered) <= MAX_RESULT_JSON_BYTES:
+    if _json_string_size(rendered) <= MAX_RESULT_JSON_BYTES:
         return rendered
 
     low = 0
@@ -267,14 +267,14 @@ def truncate_result_text(text: str, *, max_chars: int) -> str:
     while low < high:
         midpoint = (low + high + 1) // 2
         rendered = candidate[:midpoint].rstrip() + suffix
-        if json_string_size(rendered) <= MAX_RESULT_JSON_BYTES:
+        if _json_string_size(rendered) <= MAX_RESULT_JSON_BYTES:
             low = midpoint
         else:
             high = midpoint - 1
     return candidate[:low].rstrip() + suffix
 
 
-def json_string_size(value: str) -> int:
+def _json_string_size(value: str) -> int:
     """Return the bytes nio's default JSON encoder uses for one string value."""
     return len(json.dumps(value, separators=(",", ":")).encode())
 
@@ -283,7 +283,6 @@ __all__ = [
     "ALL_BROWSER_ACTIONS",
     "BROWSER_OUTCOME_UNKNOWN_WARNING",
     "BROWSER_STOP_ACTION",
-    "MAX_IMAGE_BYTES",
     "MAX_RESULT_CHARS",
     "MAX_RESULT_JSON_BYTES",
     "PARALLEL_EXPLICIT_TARGETS",
@@ -298,7 +297,6 @@ __all__ = [
     "browser_action_requires_control",
     "browser_command_parameters",
     "browser_provider_capabilities",
-    "json_string_size",
     "optional_browser_bool",
     "optional_browser_nonnegative_int",
     "optional_browser_positive_int",

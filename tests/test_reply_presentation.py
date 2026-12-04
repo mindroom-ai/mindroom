@@ -38,8 +38,8 @@ from mindroom.streaming import (
 )
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     UNRESTRICTED,
     GitHubPRScope,
     TurnRestrictions,
@@ -118,7 +118,7 @@ def test_codec_fails_closed_on_present_malformed_restrictions(invalid: object) -
     stored = json.loads(encode_presentation(Presentation()))
     stored["turn_restrictions"] = invalid
     denials = decode_presentation(json.dumps(stored)).turn_restrictions
-    assert denials == MALFORMED_TURN_RESTRICTIONS
+    assert denials == _MALFORMED_TURN_RESTRICTIONS
     assert denials.denies("plugin:charge")
 
 

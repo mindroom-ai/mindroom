@@ -1337,7 +1337,7 @@ async def test_claude_sdk_workspace_preserves_warm_cache(tmp_path: Path) -> None
     credentials.chmod(0o600)
     wire = Wire(sse_reply([{"type": "text", "text": "Hi."}]))
 
-    def provider_for_workspace(workspace_id: str) -> claude_messages.ClaudeProvider:
+    def provider_for_workspace(workspace_id: str) -> claude_messages._ClaudeProvider:
         return route_provider(
             "anthropic",
             tmp_path,

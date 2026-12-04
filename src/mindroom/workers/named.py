@@ -65,7 +65,6 @@ __all__ = [
     "LockedWorkerSpec",
     "NamedWorkerCall",
     "NamedWorkerError",
-    "current_named_worker_owner",
     "deserialize_sandbox_config",
     "ensure_named_worker",
     "named_worker_call",
@@ -106,7 +105,7 @@ _starting: Counter[str] = Counter()
 _admission_lock = threading.Lock()
 
 
-def current_named_worker_owner() -> str | None:
+def _current_named_worker_owner() -> str | None:
     """Return the explicit named-worker fleet owner bound in this context, if any."""
     bound = _FLEET_OWNER.get()
     return None if bound is None else bound[0]
@@ -548,7 +547,7 @@ def named_worker_call(
         mount_read_only,
         runtime_paths=runtime_paths,
     )
-    fleet = _owned_fleet(current_named_worker_owner() or turn_id)
+    fleet = _owned_fleet(_current_named_worker_owner() or turn_id)
     if fleet is None:
         msg = (
             "A named worker belongs to a reply in a conversation, and this call runs outside one, "

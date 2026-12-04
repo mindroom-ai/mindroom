@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 
 import mindroom.orchestration.config_lifecycle as lifecycle_module
-from mindroom.ai_policy import current_ai_policy_scope, narrow_ai_policy_scope
+from mindroom.ai_policy import _narrow_ai_policy_scope, current_ai_policy_scope
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api.main import initialize_api_app
 from mindroom.config.agent import AgentConfig
@@ -238,7 +238,7 @@ async def test_requested_reload_does_not_inherit_the_callers_ai_scope(
 
     mock_update = AsyncMock(side_effect=update)
     lifecycle._update_config = mock_update
-    with narrow_ai_policy_scope(["local"], label="agents.caller"):
+    with _narrow_ai_policy_scope(["local"], label="agents.caller"):
         lifecycle.request_reload()
         task = lifecycle._reload_task
         assert task is not None

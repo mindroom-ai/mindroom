@@ -126,7 +126,7 @@ class TableNames:
         return f"{self.sessions}_log_removed"
 
 
-def log_schema_sql(names: TableNames) -> tuple[str, ...]:
+def _log_schema_sql(names: TableNames) -> tuple[str, ...]:
     """Return the idempotent DDL of a conversation database, new or converted, without its meta row.
 
     It creates the seven-column sessions table, the six log tables and their indexes, and the usage ledger, each only
@@ -199,7 +199,7 @@ def create_log_schema(connection: sqlite3.Connection, names: TableNames, owner: 
 
     A new meta row records version ``LOG_VERSION`` and ``next_seq`` 1; a database that has one keeps it.
     """
-    for statement in log_schema_sql(names):
+    for statement in _log_schema_sql(names):
         connection.execute(statement)
     connection.execute(
         f"INSERT OR IGNORE INTO {quote_identifier(names.log_meta)} (id, version, next_seq, owner_kind, owner_id) "  # noqa: S608
@@ -264,7 +264,6 @@ __all__ = [
     "index_sql",
     "is_current_layout",
     "layout_version",
-    "log_schema_sql",
     "meta_version",
     "quote_identifier",
     "table_columns",

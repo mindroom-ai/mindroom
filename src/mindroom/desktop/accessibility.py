@@ -66,7 +66,7 @@ class _Workspace(Protocol):
 
 
 PRIMARY_SCREEN_APP_ID = "primary-screen"
-MAX_ACCESSIBILITY_ELEMENTS = 350
+_MAX_ACCESSIBILITY_ELEMENTS = 350
 MAX_RETAINED_STATES = 128
 STATE_TTL_SECONDS = 120.0
 _ELEMENT_REF_HEX_CHARS = 8
@@ -493,7 +493,7 @@ class KeyboardTarget:
 
 
 @dataclass(frozen=True, slots=True)
-class ElementActionTarget:
+class _ElementActionTarget:
     """One validated semantic element plus its owning process and window geometry."""
 
     element: AccessibilityElement
@@ -589,7 +589,7 @@ class AccessibilityBackend(Protocol):
         app_id: str,
         state_id: str,
         element_index: int,
-    ) -> ElementActionTarget:
+    ) -> _ElementActionTarget:
         """Validate a fresh state and return one indexed element plus its process and window target."""
         ...
 
@@ -604,7 +604,7 @@ class AccessibilityBackend(Protocol):
         element_index: int,
         *,
         require_fallback: bool = False,
-    ) -> ElementActionTarget | None:
+    ) -> _ElementActionTarget | None:
         """Invoke AXPress on one element, or return a validated target for safe center-click fallback."""
         ...
 
@@ -615,7 +615,7 @@ class AccessibilityBackend(Protocol):
         element_index: int,
         direction: str,
         pages: int,
-    ) -> ElementActionTarget | None:
+    ) -> _ElementActionTarget | None:
         """Try native AX scroll actions on an element or its scroll container before wheel fallback."""
         ...
 
@@ -741,7 +741,7 @@ class _StoredMacState:
     child_window_id: int | None | _UnsetType = _UNSET
 
 
-class MacAccessibilityBackend:
+class _MacAccessibilityBackend:
     """macOS AXUIElement backend with exact app allowlisting and stale-state checks."""
 
     all_apps = False
@@ -931,7 +931,7 @@ class MacAccessibilityBackend:
                 raise AccessibilityError(msg)
             fresh_root_index = matching_indexes[0]
         self._remember_state(stored, replace_state_id=replace_state_id)
-        return filter_accessibility_state(
+        return _filter_accessibility_state(
             stored.public,
             interactive_only=interactive_only,
             query=query,
@@ -1290,7 +1290,7 @@ class MacAccessibilityBackend:
         app_id: str,
         state_id: str,
         element_index: int,
-    ) -> ElementActionTarget:
+    ) -> _ElementActionTarget:
         """Return one current element after structural revalidation without activating the app."""
         current, current_index = self._current_action_state(app_id, state_id, element_index)
         self._require_element_enabled(current, current_index)
@@ -1303,7 +1303,7 @@ class MacAccessibilityBackend:
             msg = f"Accessibility element {element_index} is outside the allowed app window."
             raise AccessibilityError(msg)
         process_id = None if current.application is None else int(current.application.processIdentifier())
-        return ElementActionTarget(
+        return _ElementActionTarget(
             element,
             process_id,
             window=current.public.window,
@@ -1333,7 +1333,7 @@ class MacAccessibilityBackend:
         element_index: int,
         *,
         require_fallback: bool = False,
-    ) -> ElementActionTarget | None:
+    ) -> _ElementActionTarget | None:
         """Perform AXPress when supported, else scroll into view and return a validated center-click target."""
         observed = self._stored_state(app_id, state_id)
         current, current_index = self._current_action_state(app_id, state_id, element_index)
@@ -1368,7 +1368,7 @@ class MacAccessibilityBackend:
         *,
         reference: object,
         allow_text_roles: bool = False,
-    ) -> ElementActionTarget:
+    ) -> _ElementActionTarget:
         if observed.raw_window_title is not None and current.raw_window_title != observed.raw_window_title:
             self._states.pop(observed.public.state_id, None)
             msg = "Accessibility target window title changed; request get_app_state again before acting."
@@ -1393,7 +1393,7 @@ class MacAccessibilityBackend:
             msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
             raise AccessibilityError(msg)
         process_id = None if current.application is None else int(current.application.processIdentifier())
-        return ElementActionTarget(
+        return _ElementActionTarget(
             element,
             process_id,
             window=current.public.window,
@@ -1433,7 +1433,7 @@ class MacAccessibilityBackend:
         element_index: int,
         direction: str,
         pages: int,
-    ) -> ElementActionTarget | None:
+    ) -> _ElementActionTarget | None:
         """Try native ``AXScroll*ByPage`` actions before falling back to validated wheel coordinates."""
         if direction not in DESKTOP_SCROLL_DIRECTIONS:
             msg = "direction must be up, down, left, or right."
@@ -1472,7 +1472,7 @@ class MacAccessibilityBackend:
             msg = f"Accessibility element {element_index} is outside the allowed app window."
             raise AccessibilityError(msg)
         process_id = None if current.application is None else int(current.application.processIdentifier())
-        return ElementActionTarget(
+        return _ElementActionTarget(
             element,
             process_id,
             window=current.public.window,
@@ -2660,7 +2660,7 @@ class MacAccessibilityBackend:
             )
             current_parent = parent_index
             if include:
-                if len(elements) >= MAX_ACCESSIBILITY_ELEMENTS:
+                if len(elements) >= _MAX_ACCESSIBILITY_ELEMENTS:
                     truncated = True
                     break
                 index = len(elements)
@@ -2779,7 +2779,7 @@ class MacAccessibilityBackend:
             reindex=lambda el, new_index, new_parent: replace(el, index=new_index, parent_index=new_parent),
             anchor_index=anchor_index,
             needed_slots=len(pending_nodes),
-            max_elements=MAX_ACCESSIBILITY_ELEMENTS,
+            max_elements=_MAX_ACCESSIBILITY_ELEMENTS,
         )
         for ref, node_ancestors, node_depth, meta, settable in pending_nodes:
             (
@@ -3217,7 +3217,7 @@ class MacAccessibilityBackend:
 
     @staticmethod
     def _require_element_enabled(stored: _StoredMacState, element_index: int) -> None:
-        MacAccessibilityBackend._validate_element_index(stored, element_index)
+        _MacAccessibilityBackend._validate_element_index(stored, element_index)
         if stored.public.elements[element_index].enabled is False:
             msg = f"Accessibility element {element_index} is disabled."
             raise AccessibilityError(msg)
@@ -3262,7 +3262,7 @@ class MacAccessibilityBackend:
             raise AccessibilityError(msg)
 
 
-class ScreenshotOnlyAccessibilityBackend:
+class _ScreenshotOnlyAccessibilityBackend:
     """Portable state binding for explicit primary-screen coordinate fallback."""
 
     all_apps = False
@@ -3362,7 +3362,7 @@ class ScreenshotOnlyAccessibilityBackend:
         app_id: str,
         state_id: str,
         element_index: int,
-    ) -> ElementActionTarget:
+    ) -> _ElementActionTarget:
         """Reject semantic element use when only pixels are available."""
         self.prepare_fallback(app_id, state_id)
         msg = f"Accessibility elements are unavailable; element index {element_index} cannot be used."
@@ -3379,7 +3379,7 @@ class ScreenshotOnlyAccessibilityBackend:
         element_index: int,
         *,
         require_fallback: bool = False,
-    ) -> ElementActionTarget | None:
+    ) -> _ElementActionTarget | None:
         """Reject semantic clicking on a screenshot-only backend."""
         del require_fallback
         self.element_for_action(app_id, state_id, element_index)
@@ -3392,7 +3392,7 @@ class ScreenshotOnlyAccessibilityBackend:
         element_index: int,
         direction: str,
         pages: int,
-    ) -> ElementActionTarget | None:
+    ) -> _ElementActionTarget | None:
         """Reject semantic scrolling on a screenshot-only backend."""
         del direction, pages
         self.element_for_action(app_id, state_id, element_index)
@@ -3555,10 +3555,10 @@ def create_accessibility_backend(
     """Create the native semantic backend or a state-bound pixel fallback."""
     if sys.platform == "darwin":
         try:
-            return MacAccessibilityBackend(allowed_app_ids, screen_size)
+            return _MacAccessibilityBackend(allowed_app_ids, screen_size)
         except ImportError:
-            return ScreenshotOnlyAccessibilityBackend(allowed_app_ids, screen_size)
-    return ScreenshotOnlyAccessibilityBackend(allowed_app_ids, screen_size)
+            return _ScreenshotOnlyAccessibilityBackend(allowed_app_ids, screen_size)
+    return _ScreenshotOnlyAccessibilityBackend(allowed_app_ids, screen_size)
 
 
 def _primary_screen_state(screen_size: tuple[int, int], *, state_id: str) -> AccessibilityState:
@@ -3622,7 +3622,7 @@ def _subtree_elements(
     return tuple(element for element in elements if element.index in included)
 
 
-def filter_accessibility_state(
+def _filter_accessibility_state(
     state: AccessibilityState,
     *,
     interactive_only: bool = False,
@@ -3985,7 +3985,6 @@ def _expected_menu_shortcut(keys: Sequence[str]) -> tuple[str, int] | None:
 
 __all__ = [
     "CHROMIUM_APP_IDS",
-    "MAX_ACCESSIBILITY_ELEMENTS",
     "MAX_RETAINED_STATES",
     "PRIMARY_SCREEN_APP_ID",
     "STATE_TTL_SECONDS",
@@ -4003,14 +4002,10 @@ __all__ = [
     "DesktopApp",
     "DesktopRect",
     "DesktopWindowInfo",
-    "ElementActionTarget",
     "KeyboardTarget",
-    "MacAccessibilityBackend",
-    "ScreenshotOnlyAccessibilityBackend",
     "app_targetable",
     "create_accessibility_backend",
     "diff_accessibility_states",
-    "filter_accessibility_state",
     "matches_wait_condition",
     "rect_inside",
     "state_fingerprint",

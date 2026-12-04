@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-    from mindroom.streaming import InitialSend, ProgressDelivered, ProgressState, ProgressWriteAhead
+    from mindroom.streaming import ProgressDelivered, ProgressState, ProgressWriteAhead, _InitialSend
 
 type SendTransport = Callable[[nio.AsyncClient, str, dict[str, Any]], Awaitable[DeliveredMatrixEvent | None]]
 
@@ -34,7 +34,7 @@ class ProgressHooks(TypedDict):
 class ReplyStreamHooks(ProgressHooks):
     """The hooks of a stream that owns its reply's create."""
 
-    initial_send: InitialSend
+    initial_send: _InitialSend
 
 
 @dataclass(frozen=True)

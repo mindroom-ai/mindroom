@@ -151,7 +151,7 @@ type RequestDecision = SendRequest | EndRun
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
 type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
-type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
+type _RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
 type AfterToolBatchHook = Callable[[list[Message], Sequence[Message]], Awaitable[bool | None]]
@@ -212,7 +212,7 @@ class LoopHooks:
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     answer_tool_calls: AnswerToolCalls | None = None
-    rewrite_tool_calls: RewriteToolCalls | None = None
+    rewrite_tool_calls: _RewriteToolCalls | None = None
     before_dispatch: BeforeDispatchHook | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
     after_tool_batch: tuple[AfterToolBatchHook, ...] = ()
@@ -231,7 +231,7 @@ class LoopEnded:
     paused: bool
 
 
-type LoopEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
+type _LoopEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
 
 
 @dataclass
@@ -256,7 +256,7 @@ async def run_model_loop(  # noqa: C901, PLR0912
     request_template: ModelRequest,
     resumed: Sequence[RunRequirement] | None = None,
     nested_host: NestedToolHost | None = None,
-) -> AsyncIterator[LoopEvent]:
+) -> AsyncIterator[_LoopEvent]:
     """Request, run the requested tools, and repeat until the run completes or pauses; ``LoopEnded`` comes last.
 
     ``messages`` is the list the run stores from: every assistant and tool message is appended to it.
@@ -992,12 +992,10 @@ __all__ = [
     "EndRun",
     "LoopEndHook",
     "LoopEnded",
-    "LoopEvent",
     "LoopHooks",
     "LoopState",
     "PassText",
     "RequestDecision",
-    "RewriteToolCalls",
     "SendRequest",
     "StopText",
     "StreamSteerHook",

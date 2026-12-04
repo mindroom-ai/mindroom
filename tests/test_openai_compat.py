@@ -51,7 +51,7 @@ from structlog.testing import capture_logs
 
 import mindroom.memory._file_backend as file_memory_module
 from mindroom import constants
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
 from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
 from mindroom.ai_run_metadata import build_ai_run_metadata_content, build_prepared_history_metadata_content
@@ -4702,7 +4702,7 @@ class TestTeamCompletion:
         assert response.status_code == 200
         assert "I will split the work." in response.json()["choices"][0]["message"]["content"]
         assert member.requests == []
-        assert leader.requests[1].messages[-1].content == CUT_OFF_TOOL_CALL_RESULT
+        assert leader.requests[1].messages[-1].content == _CUT_OFF_TOOL_CALL_RESULT
 
     def test_team_streaming_shows_the_tool_calls_of_the_leader_and_its_members_but_only_the_leader_s_text(
         self,

@@ -70,12 +70,12 @@ from mindroom.workers.backends import docker as docker_backend_module
 from mindroom.workers.backends import docker_projection as docker_projection_module
 from mindroom.workers.backends.docker import (
     _WORKER_CONTROL_DIRNAME,
-    DockerWorkerBackend,
+    _DockerWorkerBackend,
+    _ensure_docker_dependencies,
     _load_docker_client_and_errors,
     _WorkerImageIncompatibleError,
     check_docker_workers_absent_for_storage_upgrade,
     configure_docker_worker_backend,
-    ensure_docker_dependencies,
 )
 from mindroom.workers.backends.docker_config import (
     DockerWorkerBackendConfig,
@@ -91,7 +91,7 @@ from mindroom.workers.backends.local import local_worker_state_paths_for_root
 from mindroom.workers.compatibility import WorkerProtocolMismatch
 from mindroom.workers.models import WorkerLaunchConfig, WorkerReadyProgress, WorkerSpec, WorkerSshEndpoint
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
-from mindroom.workers.runtime import build_worker_launch_config, configured_primary_worker_manager_identity
+from mindroom.workers.runtime import _build_worker_launch_config, configured_primary_worker_manager_identity
 from mindroom.workspaces import resolve_agent_workspace_from_state_path
 from tests.conftest import test_runtime_paths
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
@@ -348,7 +348,7 @@ class _WorkerThreadContext(threading.local):
 class _ConcurrentTagUpdate:
     def __init__(
         self,
-        backend: DockerWorkerBackend,
+        backend: _DockerWorkerBackend,
         *,
         recovering_key: str,
         stale_reader_key: str,
@@ -790,7 +790,7 @@ def _backend(
     storage_root: Path | None = None,
     host_config_path: Path | None = None,
     name_prefix: str = "mindroom-worker",
-) -> tuple[DockerWorkerBackend, _FakeDockerClient, list[tuple[str, frozenset[str]]]]:
+) -> tuple[_DockerWorkerBackend, _FakeDockerClient, list[tuple[str, frozenset[str]]]]:
     config = DockerWorkerBackendConfig(
         image="ghcr.io/mindroom-ai/mindroom:latest",
         worker_port=8766,
@@ -854,10 +854,10 @@ def _launch(
 ) -> WorkerLaunchConfig:
     """Return the launch a primary that applied the config file of ``runtime_paths`` now would capture."""
     config = load_config(runtime_paths, tolerate_plugin_load_errors=True)
-    return build_worker_launch_config(config, tool_validation_snapshot=tool_validation_snapshot or {})
+    return _build_worker_launch_config(config, tool_validation_snapshot=tool_validation_snapshot or {})
 
 
-def _docker_backend(**kwargs: Any) -> DockerWorkerBackend:  # noqa: ANN401
+def _docker_backend(**kwargs: Any) -> _DockerWorkerBackend:  # noqa: ANN401
     """Build a backend whose applied launch is read from its config file, which these tests make the primary's."""
     if kwargs.get("runtime_paths") is None:
         # A primary whose environment declares nothing, booted from the backend's config file.
@@ -866,17 +866,17 @@ def _docker_backend(**kwargs: Any) -> DockerWorkerBackend:  # noqa: ANN401
             storage_path=kwargs["storage_root"],
             process_env={},
         )
-    backend = DockerWorkerBackend(current_launch=lambda: _applied_launch(backend), **kwargs)
+    backend = _DockerWorkerBackend(current_launch=lambda: _applied_launch(backend), **kwargs)
     return backend
 
 
 # The tool validation snapshot each test backend's applied launch carries; the config is the backend's config file.
-_APPLIED_TOOL_SNAPSHOTS: weakref.WeakKeyDictionary[DockerWorkerBackend, dict[str, dict[str, object]] | None] = (
+_APPLIED_TOOL_SNAPSHOTS: weakref.WeakKeyDictionary[_DockerWorkerBackend, dict[str, dict[str, object]] | None] = (
     weakref.WeakKeyDictionary()
 )
 
 
-def _applied_launch(backend: DockerWorkerBackend) -> WorkerLaunchConfig:
+def _applied_launch(backend: _DockerWorkerBackend) -> WorkerLaunchConfig:
     """Return the launch the backend's primary applies now: its config file, with the snapshot last set."""
     if backend in _APPLIED_TOOL_SNAPSHOTS and _APPLIED_TOOL_SNAPSHOTS[backend] is None:
         msg = "Dedicated workers need the applied config, and none is available yet."
@@ -885,7 +885,7 @@ def _applied_launch(backend: DockerWorkerBackend) -> WorkerLaunchConfig:
 
 
 def _spec(
-    backend: DockerWorkerBackend,
+    backend: _DockerWorkerBackend,
     worker_key: str,
     *,
     private_agent_names: frozenset[str] | None = None,
@@ -1098,7 +1098,7 @@ def test_docker_retirement_keeps_removing_old_containers_after_one_fails(
     assert [container.removed for container in containers[1:]] == [1, 1]
 
 
-def _committed_startup_runtime(backend: DockerWorkerBackend, worker_key: str) -> RuntimePaths:
+def _committed_startup_runtime(backend: _DockerWorkerBackend, worker_key: str) -> RuntimePaths:
     """Return the runtime one Docker worker boots from, as its startup manifest records it."""
     manifest_path = sandbox_startup_manifest_path(backend._worker_paths(worker_key).state.root)
     runtime_paths, _tool_validation_snapshot = deserialize_startup_manifest(
@@ -1107,11 +1107,11 @@ def _committed_startup_runtime(backend: DockerWorkerBackend, worker_key: str) ->
     return runtime_paths
 
 
-def _use_real_wait_for_ready(monkeypatch: pytest.MonkeyPatch, backend: DockerWorkerBackend) -> None:
+def _use_real_wait_for_ready(monkeypatch: pytest.MonkeyPatch, backend: _DockerWorkerBackend) -> None:
     monkeypatch.setattr(
         backend,
         "_wait_for_ready",
-        DockerWorkerBackend._wait_for_ready.__get__(backend),
+        _DockerWorkerBackend._wait_for_ready.__get__(backend),
     )
 
 
@@ -1133,7 +1133,7 @@ def _control_progress_clock(monkeypatch: pytest.MonkeyPatch) -> _ProgressClock:
 
 def _slow_configured_image_pull(
     monkeypatch: pytest.MonkeyPatch,
-    backend: DockerWorkerBackend,
+    backend: _DockerWorkerBackend,
     clock: _ProgressClock,
 ) -> None:
     """Make pulling the configured image take two seconds on ``clock``, past the cold-start grace period."""
@@ -1711,7 +1711,7 @@ def _projection_signature_for_hash_seed(hash_seed: str, workspace_root: Path) ->
         from mindroom.workers.backends.docker_config import DockerWorkerBackendConfig
         from mindroom.workers.backends.docker_projection import DockerProjectionManager
         from mindroom.workers.backends.local import local_worker_state_paths_for_root
-        from mindroom.workers.runtime import build_worker_launch_config
+        from mindroom.workers.runtime import _build_worker_launch_config
 
         tmp_path = Path(__WORKSPACE_ROOT__)
         runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
@@ -1736,7 +1736,7 @@ def _projection_signature_for_hash_seed(hash_seed: str, workspace_root: Path) ->
             runtime_paths=runtime_paths,
         )
         paths = local_worker_state_paths_for_root(tmp_path / "workers" / "worker-a")
-        launch = build_worker_launch_config(load_config(runtime_paths), tool_validation_snapshot={})
+        launch = _build_worker_launch_config(load_config(runtime_paths), tool_validation_snapshot={})
         projection = manager._projected_config(
             paths,
             launch=launch,
@@ -2365,7 +2365,7 @@ def test_docker_worker_that_never_answers_fails_with_a_start_timeout(
     monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
 
     with pytest.raises(WorkerStartTimeoutError, match="did not become ready"):
-        DockerWorkerBackend._wait_for_ready(backend, container)
+        _DockerWorkerBackend._wait_for_ready(backend, container)
 
 
 def test_docker_backend_reports_no_progress_when_a_running_worker_fails_its_health_check(
@@ -2471,7 +2471,7 @@ def test_docker_worker_readiness_poll_wakes_the_progress_reporter_on_each_retry(
     monkeypatch.setattr(docker_backend_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
     ticks: list[None] = []
 
-    DockerWorkerBackend._wait_for_ready(backend, container, on_poll_tick=lambda: ticks.append(None))
+    _DockerWorkerBackend._wait_for_ready(backend, container, on_poll_tick=lambda: ticks.append(None))
 
     assert len(ticks) == 2
 
@@ -3283,7 +3283,7 @@ def test_load_docker_client_auto_installs_optional_runtime(
         msg = f"Unexpected import: {name}"
         raise AssertionError(msg)
 
-    monkeypatch.setattr("mindroom.workers.backends.docker.ensure_docker_dependencies", _ensure)
+    monkeypatch.setattr("mindroom.workers.backends.docker._ensure_docker_dependencies", _ensure)
     monkeypatch.setattr("mindroom.workers.backends.docker.importlib.import_module", _import_module)
 
     client, errors = _load_docker_client_and_errors(runtime_paths=runtime_paths)
@@ -3317,7 +3317,7 @@ def test_load_docker_client_applies_migration_request_timeout(
         raise AssertionError(msg)
 
     monkeypatch.setattr(
-        "mindroom.workers.backends.docker.ensure_docker_dependencies",
+        "mindroom.workers.backends.docker._ensure_docker_dependencies",
         lambda _paths: pytest.fail("migration client must not install dependencies"),
     )
     monkeypatch.setattr("mindroom.workers.backends.docker.importlib.import_module", import_module)
@@ -3353,7 +3353,7 @@ def test_ensure_docker_dependencies_uses_explicit_runtime_paths(
 
     monkeypatch.setattr("mindroom.workers.backends.docker.ensure_optional_deps", _ensure_optional_deps)
 
-    ensure_docker_dependencies(runtime_paths)
+    _ensure_docker_dependencies(runtime_paths)
 
     assert captured["dependencies"] == ["docker"]
     assert captured["extra_name"] == "docker"
@@ -3709,7 +3709,7 @@ def test_docker_backend_retires_worker_despite_tampered_mounted_metadata(
     assert _control_metadata_path(tmp_path, run_key).exists() is False
 
 
-def _restart_backend(backend: DockerWorkerBackend, storage_root: Path) -> DockerWorkerBackend:
+def _restart_backend(backend: _DockerWorkerBackend, storage_root: Path) -> _DockerWorkerBackend:
     """Construct a new primary over the same storage root and fake Docker daemon."""
     return _docker_backend(config=backend.config, auth_token=_TEST_AUTH_TOKEN, storage_root=storage_root)
 
@@ -4049,7 +4049,7 @@ def test_docker_worker_ready_failure_surfaces_container_logs(
 
     # Call the real implementation; _backend patches the instance attribute.
     with pytest.raises(WorkerBackendError) as exc_info:
-        DockerWorkerBackend._wait_for_ready(backend, container)
+        _DockerWorkerBackend._wait_for_ready(backend, container)
     message = str(exc_info.value)
     assert "display_name" in message
     assert "sk-secret-value" not in message
@@ -4099,7 +4099,7 @@ def test_docker_worker_readiness_rejects_incompatible_image(
         WorkerBackendError,
         match=r"^Docker worker image '.+' is incompatible.*expected worker protocol",
     ):
-        DockerWorkerBackend._wait_for_ready(backend, container)
+        _DockerWorkerBackend._wait_for_ready(backend, container)
 
 
 @pytest.mark.parametrize("stale_protocol", [0, 3], ids=["no-protocol", "before-environment-removals"])
@@ -6761,7 +6761,7 @@ def _ssh_backend(
     *,
     publish_host: str = "127.0.0.1",
     endpoint_host: str = "127.0.0.1",
-) -> tuple[DockerWorkerBackend, _FakeDockerClient]:
+) -> tuple[_DockerWorkerBackend, _FakeDockerClient]:
     base_backend, fake_client, _sync_calls = _backend(monkeypatch, tmp_path, config_text=_SSH_CONFIG_TEXT)
     if (publish_host, endpoint_host) == (base_backend.config.publish_host, base_backend.config.endpoint_host):
         return base_backend, fake_client

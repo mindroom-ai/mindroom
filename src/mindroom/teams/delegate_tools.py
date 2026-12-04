@@ -28,8 +28,8 @@ if TYPE_CHECKING:
     from mindroom.teams.spec import TeamMember
 
 # What a coordinate call holds while its member is paused, and what the leader reads for a member that said nothing.
-MEMBER_PAUSED_RESULT = "Member '{name}' requires human input before continuing."
-NO_MEMBER_RESPONSE = "No response from the member agent."
+_MEMBER_PAUSED_RESULT = "Member '{name}' requires human input before continuing."
+_NO_MEMBER_RESPONSE = "No response from the member agent."
 # What a paused member's piece of a collaborate result says, under the member's label (``_labeled_piece``).
 _COLLABORATE_PAUSED_NOTICE = "Requires human input before continuing."
 
@@ -107,14 +107,14 @@ def delegate_functions(
             # The team run waits on the paused member run's calls (``TeamRunRecord.requirements``).
             record.member_responses.append(child)
             _running_call(record).child_run_id = child.run_id
-            return MEMBER_PAUSED_RESULT.format(name=member.name)
-        return member_result_text(child)
+            return _MEMBER_PAUSED_RESULT.format(name=member.name)
+        return _member_result_text(child)
 
     async def delegate_task_to_members(task: str) -> str:
         """Run every member on ``task`` at once and return what the leader reads of their runs."""
         async with asyncio.TaskGroup() as group:
             runs = [group.create_task(run_member(member, task)) for member in members]
-        return collaborate_result_text(members, [run.result() for run in runs], record)
+        return _collaborate_result_text(members, [run.result() for run in runs], record)
 
     entrypoint = delegate_task_to_members if mode is TeamMode.COLLABORATE else delegate_task_to_member
     definition = DELEGATION_TOOLS[mode]
@@ -127,7 +127,7 @@ def delegate_functions(
     return AdaptedToolkit(name="team_delegation", functions=(function,), instructions=None)
 
 
-def member_result_text(child: RunRecord) -> str:
+def _member_result_text(child: RunRecord) -> str:
     """Return what the leader reads for a finished member run: its text, else its tool results, else a notice.
 
     The text is the content the run hands over (``handover_content``): a resumed run's is what it wrote before its
@@ -139,10 +139,10 @@ def member_result_text(child: RunRecord) -> str:
         return content
     if child.tools:
         return ",".join(tool.result for tool in child.tools if tool.result)
-    return NO_MEMBER_RESPONSE
+    return _NO_MEMBER_RESPONSE
 
 
-def collaborate_result_text(
+def _collaborate_result_text(
     members: Sequence[TeamMember],
     children: Sequence[RunRecord],
     record: TeamRunRecord,
@@ -159,7 +159,7 @@ def collaborate_result_text(
             record.member_responses.append(child)
             pieces.append(_labeled_piece(member.name, _COLLABORATE_PAUSED_NOTICE))
         else:
-            pieces.append(_labeled_piece(member.name, member_result_text(child)))
+            pieces.append(_labeled_piece(member.name, _member_result_text(child)))
     return "\n\n".join(pieces)
 
 
@@ -182,9 +182,9 @@ def answer_delegation(
     the result of a member that finished before the pause or in an earlier resume. Return the answered call, or None
     when no call waits on the run.
     """
-    result = member_result_text(run)
+    result = _member_result_text(run)
     name = run.agent_display_name or member.name
-    coordinate = _waiting_coordinate_call(tools, run, MEMBER_PAUSED_RESULT.format(name=name))
+    coordinate = _waiting_coordinate_call(tools, run, _MEMBER_PAUSED_RESULT.format(name=name))
     if coordinate is not None:
         coordinate.result = result
         return coordinate
@@ -225,11 +225,7 @@ def _running_call(record: TeamRunRecord) -> ToolExecution:
 
 __all__ = [
     "DELEGATION_TOOLS",
-    "MEMBER_PAUSED_RESULT",
-    "NO_MEMBER_RESPONSE",
     "MemberRunner",
     "answer_delegation",
-    "collaborate_result_text",
     "delegate_functions",
-    "member_result_text",
 ]

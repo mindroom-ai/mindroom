@@ -81,7 +81,7 @@ def checked_pending_write(
     record: TurnRecord,
     *,
     room_id: str,
-) -> turn_rows.ReshapeResult:
+) -> turn_rows._ReshapeResult:
     """Record a pending turn, requiring what the write returns to be what a read in its transaction finds.
 
     The write assembles its result from the rows it read and wrote instead of reading them again.
@@ -226,7 +226,7 @@ class TurnStateAdapter:
         result = await self.store.deps.turn_records.write(checked_pending_write, record, room_id=room_id)
         if isinstance(result, turn_rows.Refused):
             return "declined"
-        return "already_completed" if isinstance(result, turn_rows.Answered) else "ok"
+        return "already_completed" if isinstance(result, turn_rows._Answered) else "ok"
 
     async def terminal(self, sources: Sequence[str], aliases: Sequence[str] = (), room: str | None = None) -> str:
         """Record a bare terminal turn, as ingress validation and the no-response path do."""

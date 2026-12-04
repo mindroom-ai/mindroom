@@ -35,7 +35,7 @@ from mindroom.config.knowledge import KnowledgeGitConfig
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.github_app_auth import GitHubAppTokenProvider
 from mindroom.knowledge.file_listing import knowledge_files_from_relative_paths
-from mindroom.knowledge.git_source import GitKnowledgeSource, GitSyncResult
+from mindroom.knowledge.git_source import GitKnowledgeSource, _GitSyncResult
 from mindroom.knowledge.index_metadata import publication_path
 from mindroom.knowledge.indexing_config import knowledge_git_dir
 from mindroom.knowledge.manager import KnowledgeManager
@@ -267,7 +267,7 @@ async def test_git_source_sync_does_not_mutate_index_directly(
 
     assert not hasattr(manager, "remove_file")
     assert not hasattr(manager, "index_file")
-    assert result == GitSyncResult(head="rev-source-only", updated=True)
+    assert result == _GitSyncResult(head="rev-source-only", updated=True)
 
 
 @pytest.mark.asyncio

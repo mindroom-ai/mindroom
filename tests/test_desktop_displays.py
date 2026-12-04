@@ -15,7 +15,7 @@ def test_negative_origin_retina_display_contains_exact_app_region() -> None:
     primary = DisplayGeometry("1", DesktopRect(0, 0, 1512, 982), 3024, 1964)
     selected = display_for_region((primary, secondary), DesktopRect(-1800, 100, 800, 600))
     assert selected.display_id == "2"
-    assert selected.scale == 2.0
+    assert selected._scale == 2.0
     assert selected.to_result() == {
         "id": "2",
         "bounds": {"x": -1920, "y": 0, "width": 1920, "height": 1080},
@@ -62,4 +62,4 @@ def test_macos_display_inventory_uses_global_bounds_and_pixels(monkeypatch: pyte
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
     displays = macos_displays()
     assert displays[1].bounds == DesktopRect(-1920, -200, 1920, 1080)
-    assert displays[1].scale == 2.0
+    assert displays[1]._scale == 2.0

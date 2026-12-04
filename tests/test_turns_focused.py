@@ -7629,7 +7629,7 @@ async def test_candidate_steward_authority_grid(  # noqa: C901, PLR0915 - one re
         if routable:
             key = CoalescingKey(_ROOM_ID, None, RequesterCoalescingOwner(_SENDER))
             async with asyncio.timeout(5):
-                while not harness.gate.queued_pending_events(key):  # noqa: ASYNC110
+                while not harness.gate._queued_pending_events(key):  # noqa: ASYNC110
                     await asyncio.sleep(0.001)
         edit = _text_event("* revised", event_id="$edit", origin_server_ts=1_000_003)
         edit.source["content"] |= {
@@ -8669,7 +8669,7 @@ async def test_an_edit_before_the_turn_starts_changes_what_it_answers_unless_an_
         await harness.ingress.handle_text_event(room, original)
 
         async def queued() -> None:
-            while not harness.gate.queued_pending_events(key):  # noqa: ASYNC110
+            while not harness.gate._queued_pending_events(key):  # noqa: ASYNC110
                 await asyncio.sleep(0.001)
 
         await asyncio.wait_for(queued(), timeout=5)
@@ -9881,7 +9881,7 @@ async def test_a_correction_a_waiting_message_took_survives_a_restart(
         await journal.drain_once()
 
         async def queued() -> None:
-            while not crashed.gate.queued_pending_events(key):  # noqa: ASYNC110
+            while not crashed.gate._queued_pending_events(key):  # noqa: ASYNC110
                 await asyncio.sleep(0.001)
 
         await asyncio.wait_for(queued(), timeout=5)
@@ -9937,7 +9937,7 @@ async def test_a_steward_routes_a_message_as_its_sender_edited_it_while_it_waite
         await harness.ingress.handle_text_event(room, original)
 
         async def queued() -> None:
-            while not harness.gate.queued_pending_events(key):  # noqa: ASYNC110
+            while not harness.gate._queued_pending_events(key):  # noqa: ASYNC110
                 await asyncio.sleep(0.001)
 
         await asyncio.wait_for(queued(), timeout=5)
@@ -9978,7 +9978,7 @@ async def test_a_candidate_steward_that_only_routes_a_sender_routes_their_queued
         await harness.ingress.handle_text_event(room, second)
 
         async def queued() -> None:
-            while len(harness.gate.queued_pending_events(key)) < 2:  # noqa: ASYNC110
+            while len(harness.gate._queued_pending_events(key)) < 2:  # noqa: ASYNC110
                 await asyncio.sleep(0.001)
 
         await asyncio.wait_for(queued(), timeout=5)
@@ -10037,7 +10037,7 @@ async def test_a_long_correction_read_after_a_restart_still_names_its_edit(
         await journal.drain_once()
 
         async def queued() -> None:
-            while not crashed.gate.queued_pending_events(key):  # noqa: ASYNC110
+            while not crashed.gate._queued_pending_events(key):  # noqa: ASYNC110
                 await asyncio.sleep(0.001)
 
         await asyncio.wait_for(queued(), timeout=5)

@@ -29,10 +29,10 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.providers.pipeline import retry as retry_stage
-from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.pipeline.media import FALLBACK_MARKER
+from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
+from mindroom.providers.pipeline.media import _FALLBACK_MARKER
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.providers.synthetic_adapter import SHELL_TOOL
+from mindroom.providers.synthetic_adapter import _SHELL_TOOL
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
 from mindroom.session_storage.schema import TableNames
 from tests.providers.family_support import (
@@ -407,7 +407,7 @@ async def test_composed_pipeline_recovers_logs_and_projects_for_every_family(fam
     assert (turn.content, turn.stop_reason, len(wire.requests)) == ("ok", "end", 2)
     body = wire.body()
     assert sorted(spec.wire_tools(body)) == ["call_tool", "tool_search"]
-    assert spec.user_text(body) == f"Look\n\n{FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    assert spec.user_text(body) == f"Look\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
     serialized = json.dumps(body)
     assert "inlineData" not in serialized
     assert "input_audio" not in serialized
@@ -418,7 +418,7 @@ async def test_composed_pipeline_recovers_logs_and_projects_for_every_family(fam
     (response,) = [record for record in records if record.get("record") == "response"]
     # Gemini's attempt with the unreadable image never reaches the wire, so it logs no record.
     assert len(requests) == 2
-    assert FALLBACK_MARKER in json.dumps(requests[-1]["body"])
+    assert _FALLBACK_MARKER in json.dumps(requests[-1]["body"])
     assert "lookup_order" not in json.dumps(requests[-1]["body"])
     assert response["usage"] == {
         "input_tokens": 40,
@@ -550,7 +550,7 @@ async def test_every_family_notes_an_attachment_file_it_cannot_read(family: str,
     turn = await complete(provider, ModelRequest(messages=[message]))
 
     assert (turn.content, len(wire.requests)) == ("ok", 1)
-    assert spec.user_text(wire.body()) == f"Look\n\n{FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    assert spec.user_text(wire.body()) == f"Look\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
 
 
 _KEPT_PROMPT = "Plan my packing."
@@ -563,7 +563,7 @@ _READABLE = {
 
 
 def _named_note(label: str) -> str:
-    return f"{_KEPT_PROMPT}\n\n{FALLBACK_MARKER}\nNot sent: {label}.\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    return f"{_KEPT_PROMPT}\n\n{_FALLBACK_MARKER}\nNot sent: {label}.\n{INLINE_MEDIA_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -589,7 +589,7 @@ async def test_every_family_sends_the_rest_of_the_media_beside_an_attachment_it_
 
     assert (turn.content, len(wire.requests)) == ("ok", 1)
     if kind in adapter.capabilities.omitted_media:
-        assert prompt_text(wire.body()) == f"{_KEPT_PROMPT}\n\n{FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+        assert prompt_text(wire.body()) == f"{_KEPT_PROMPT}\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
         return
     assert prompt_text(wire.body()) == _named_note(f"{kind} (att_gone)")
     assert sends(wire.body(), data)
@@ -672,7 +672,7 @@ async def test_every_family_leaves_out_an_empty_attachment_file_with_one_warning
     sent = json.dumps(wire.body())
     assert not [marker for marker in _MEDIA_PART_MARKERS if marker in sent]
     omitted = kind in adapter.capabilities.omitted_media
-    assert (FALLBACK_MARKER in sent) is omitted
+    assert (_FALLBACK_MARKER in sent) is omitted
     warnings = [log["event"] for log in logs if log["log_level"] == "warning"]
     assert warnings == ([] if omitted else ["media_file_empty"])
 
@@ -758,18 +758,18 @@ async def test_composed_pipeline_serves_the_synthetic_family(tmp_path: Path) -> 
     )
     request = ModelRequest(
         messages=[Message(role="user", content="Hi")],
-        tools=[_tool("call_tool"), _tool("lookup_order"), _tool(SHELL_TOOL), _tool("tool_search")],
+        tools=[_tool("call_tool"), _tool("lookup_order"), _tool(_SHELL_TOOL), _tool("tool_search")],
         deferred_tools=DeferredTools(names=frozenset({"lookup_order"}), portable=True),
     )
 
     calling = await complete(provider, request)
     (call,) = calling.tool_calls
-    result = Message(role="tool", content="hi", tool_call_id=call["id"], tool_name=SHELL_TOOL)
+    result = Message(role="tool", content="hi", tool_call_id=call["id"], tool_name=_SHELL_TOOL)
     answer = await complete(provider, replace(request, messages=[*request.messages, calling.message, result]))
 
-    assert (calling.stop_reason, call["function"]["name"], answer.stop_reason) == ("tool_use", SHELL_TOOL, "end")
+    assert (calling.stop_reason, call["function"]["name"], answer.stop_reason) == ("tool_use", _SHELL_TOOL, "end")
     assert len(calling.content + answer.content) == 200
-    assert [[tool.name for tool in sent.tools] for sent in received] == [["call_tool", SHELL_TOOL, "tool_search"]] * 2
+    assert [[tool.name for tool in sent.tools] for sent in received] == [["call_tool", _SHELL_TOOL, "tool_search"]] * 2
     assert received[1].messages[-1].tool_call_id == call["id"]
     assert not log_dir.exists()
 
@@ -1030,7 +1030,7 @@ async def test_a_malformed_function_call_does_not_strip_the_request_media(tmp_pa
     assert (raised.value.code, raised.value.retryable, len(wire.requests)) == (MALFORMED_TOOL_CALL, False, 2)
     assert all("inlineData" in json.dumps(wire.body(index)) for index in range(2))
     texts = [part["text"] for content in wire.body()["contents"] for part in content["parts"] if "text" in part]
-    assert texts[-1] == MALFORMED_FUNCTION_CALL_GUIDANCE
+    assert texts[-1] == _MALFORMED_FUNCTION_CALL_GUIDANCE
 
 
 @pytest.mark.asyncio

@@ -65,7 +65,6 @@ if TYPE_CHECKING:
     from .ingress_lanes import LaneDelivery
 
 __all__ = [
-    "CoalescingDrainResult",
     "CoalescingGate",
     "IngressAdmissionClosedError",
     "LaneSlot",
@@ -110,7 +109,7 @@ class _QueuedEvent:
 
 
 @dataclass(frozen=True)
-class CoalescingDrainResult:
+class _CoalescingDrainResult:
     """Outcome from flushing coalescing work during shutdown."""
 
     completed: bool
@@ -133,7 +132,7 @@ class _MutableDrainResult:
     dispatch_cancelled_count: int = 0
     admission_deferred_count: int = 0
 
-    def freeze(self) -> CoalescingDrainResult:
+    def freeze(self) -> _CoalescingDrainResult:
         completed = not any(
             (
                 self.released_reservation_count,
@@ -144,7 +143,7 @@ class _MutableDrainResult:
                 self.dispatch_cancelled_count,
             ),
         )
-        return CoalescingDrainResult(
+        return _CoalescingDrainResult(
             completed=completed,
             released_reservation_count=self.released_reservation_count,
             cancelled_unready_count=self.cancelled_unready_count,
@@ -365,7 +364,7 @@ class CoalescingGate:
                 return key, pending_event
         return None
 
-    def queued_pending_events(self, key: CoalescingKey) -> tuple[PendingEvent, ...]:
+    def _queued_pending_events(self, key: CoalescingKey) -> tuple[PendingEvent, ...]:
         """Return the unclaimed events still queued under one coalescing key."""
         gate = self._gates.get(key)
         return tuple(queued.pending_event for queued in gate.queue) if gate is not None else ()
@@ -374,7 +373,7 @@ class CoalescingGate:
         """Return whether a queue still holds a run other than this run identity's own messages for this agent."""
         return any(
             pending_event.facts.run_identity != run_identity or pending_event.event.for_another_participant
-            for pending_event in self.queued_pending_events(key)
+            for pending_event in self._queued_pending_events(key)
         )
 
     def _gate_owns_source_event(self, source_event_id: str) -> bool:
@@ -822,7 +821,7 @@ class CoalescingGate:
             queued_follow_up_notices=(
                 tuple(
                     pending_event.notice
-                    for pending_event in self.queued_pending_events(key)
+                    for pending_event in self._queued_pending_events(key)
                     if pending_event.notice is not None
                 )
                 if is_active_follow_up_coalescing_key(key)
@@ -926,7 +925,7 @@ class CoalescingGate:
             pending_event.facts.origin.blocks_unmentioned_managed_sender
             and event.raw_event is None
             and event.for_another_participant is not False
-            and not any(queued.event.sender == event.sender for queued in self.queued_pending_events(follow_up_key))
+            and not any(queued.event.sender == event.sender for queued in self._queued_pending_events(follow_up_key))
         ):
             # An agent's text that does not mention this agent is settled as chatter when dispatched, so it does not
             # wait for the response. An upload still waits, since a caption that mentions this agent may follow, and so
@@ -981,7 +980,7 @@ class CoalescingGate:
         ready_timeout_seconds: float | None = None,
         shutdown_budget: ShutdownBudget | None = None,
         shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
-    ) -> CoalescingDrainResult:
+    ) -> _CoalescingDrainResult:
         """Flush every active gate and await owned drain tasks."""
         if ready_timeout_seconds is not None and shutdown_budget is not None:
             message = "provide either a ready timeout or a shutdown budget, not both"
@@ -1652,7 +1651,7 @@ class _CoalescingDrainCoordinator:
         if self.gate._active_drain_context is self.context:
             self.gate._active_drain_context = None
 
-    async def run(self) -> CoalescingDrainResult:
+    async def run(self) -> _CoalescingDrainResult:
         self.gate._active_drain_context = self.context
         drain_completed = False
         try:

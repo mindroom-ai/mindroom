@@ -16,7 +16,7 @@ from nio.durable import DurableSyncConfig, RecordKind, SlidingSyncConfig, SyncBa
 from nio.durable.model import CryptoEvidence
 
 from mindroom.event_journal import EventKind, IngestionBatchIntegrityError
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from tests.durable_sync_helpers import skip_crypto_maintenance
 from tests.journal_membership_helpers import admit_room_membership
@@ -72,7 +72,7 @@ async def test_real_nio_late_decryption_preserves_work_and_history_silence(
                 if batch is None:
                     await session.wait_for_work()
                     continue
-                await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+                await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
                 if batch.completes_sync:
                     return
 
@@ -255,13 +255,13 @@ async def test_historical_ciphertext_cannot_become_a_new_request(journal_store: 
     stream = uuid4()
     principal = await principal_for(journal_store, stream)
     history = _ciphertext(nio.TimelineEventProvenance.HISTORY)
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (history,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (history,))), principal, account_id=ACCOUNT)
     clear = _decrypted(replace(history, provenance=nio.TimelineEventProvenance.LIVE))
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (clear,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (clear,))), principal, account_id=ACCOUNT)
     assert not await principal.is_pending("$cipher")
     page = await principal.read_conversation(room_id=ROOM, thread_id="$thread", limit=10)
     assert [event.content["body"] for event in page.messages] == ["old request"]
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 3, (clear,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 3, (clear,))), principal, account_id=ACCOUNT)
     assert not await principal.is_pending("$cipher")
 
 
@@ -275,16 +275,16 @@ async def test_historical_ciphertext_stays_silent_after_restart(
     principal = await principal_for(store, stream)
     history = _ciphertext(nio.TimelineEventProvenance.HISTORY)
     batch = SyncBatch(stream, 1, (history,))
-    await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
     await store.close()
     principal = await principal_for(journal_database(), stream)
-    await consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(batch), principal, account_id=ACCOUNT)
     retained = await principal.load_event("$cipher")
     assert retained is not None
     assert retained.kind is EventKind.OPAQUE_HISTORY
     assert retained.source == {}
     clear = _decrypted(replace(history, provenance=nio.TimelineEventProvenance.RECOVERED))
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (clear,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (clear,))), principal, account_id=ACCOUNT)
     assert not await principal.is_pending("$cipher")
     page = await principal.read_conversation(room_id=ROOM, thread_id="$thread", limit=10)
     assert [event.content["body"] for event in page.messages] == ["old request"]
@@ -305,7 +305,7 @@ async def test_opaque_duplicate_requires_the_same_envelope(
     opaque = _ciphertext(nio.TimelineEventProvenance.HISTORY)
     clear = _decrypted(replace(opaque, provenance=nio.TimelineEventProvenance.LIVE))
     first, second = (opaque, clear) if opaque_first else (clear, opaque)
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (first,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (first,))), principal, account_id=ACCOUNT)
     second = replace(
         second,
         source={**second.source, field: value},
@@ -313,7 +313,7 @@ async def test_opaque_duplicate_requires_the_same_envelope(
     )
     session = Session(SyncBatch(stream, 2, (second,)))
     with pytest.raises(IngestionBatchIntegrityError):
-        await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
     assert session.acked == []
     assert await principal.is_pending("$cipher") is not opaque_first
 
@@ -324,9 +324,9 @@ async def test_opaque_reobservation_cannot_downgrade_decrypted_work(journal_stor
     stream = uuid4()
     principal = await principal_for(journal_store, stream)
     clear = _decrypted(_ciphertext(nio.TimelineEventProvenance.LIVE))
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (clear,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (clear,))), principal, account_id=ACCOUNT)
     opaque = replace(clear, clear=None, crypto=None, provenance=nio.TimelineEventProvenance.HISTORY)
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (opaque,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (opaque,))), principal, account_id=ACCOUNT)
     retained = await principal.load_event("$cipher")
     assert retained is not None
     assert retained.kind is EventKind.MESSAGE
@@ -341,14 +341,14 @@ async def test_late_historical_decryption_respects_departure_and_rejoin(journal_
     principal = await principal_for(journal_store, stream)
     await admit_room_membership(principal, ROOM, "join")
     history = _ciphertext(nio.TimelineEventProvenance.HISTORY)
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (history,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 2, (history,))), principal, account_id=ACCOUNT)
     await admit_room_membership(principal, ROOM, "leave")
     clear = _decrypted(replace(history, membership_epoch=1, provenance=nio.TimelineEventProvenance.LIVE))
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 4, (clear,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 4, (clear,))), principal, account_id=ACCOUNT)
     page = await principal.read_conversation(room_id=ROOM, thread_id="$thread", limit=10)
     assert not page.messages
     await admit_room_membership(principal, ROOM, "join")
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, 6, (clear,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, 6, (clear,))), principal, account_id=ACCOUNT)
     assert not await principal.is_pending("$cipher")
     page = await principal.read_conversation(room_id=ROOM, thread_id="$thread", limit=10)
     assert [event.content["body"] for event in page.messages] == ["old request"]

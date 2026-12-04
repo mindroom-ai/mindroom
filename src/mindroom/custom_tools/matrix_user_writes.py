@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_delivery import MatrixSendOutcome
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
-__all__ = ["MatrixUserWrite", "mark_read", "write_as_person"]
+__all__ = ["MatrixUserWrite", "write_as_person"]
 
 logger = get_logger(__name__)
 
@@ -255,7 +255,7 @@ async def _write(  # noqa: PLR0911 - one return per action
         await matrix_json(client, "POST", f"/rooms/{room}/leave", {})
         return {"room_id": room_id}
     if write.action == "mark_read":
-        return await mark_read(client, room_id, event_id=write.event_id)
+        return await _mark_read(client, room_id, event_id=write.event_id)
     # The only action left: invite.
     await matrix_json(client, "POST", f"/rooms/{room}/invite", {"user_id": write.user_id})
     return {"room_id": room_id}
@@ -623,7 +623,7 @@ async def _only_the_two(client: nio.AsyncClient, room_id: str, person: str, them
     return memberships.get(person) == "join" and present == {person, them}
 
 
-async def mark_read(client: nio.AsyncClient, room_id: str, *, event_id: str | None) -> dict[str, object]:
+async def _mark_read(client: nio.AsyncClient, room_id: str, *, event_id: str | None) -> dict[str, object]:
     """Mark a room read up to ``event_id``, by default its newest event, and clear the person's marked-unread flag.
 
     It moves the read marker and a private read receipt, which only the person sees. An event the room does not hold

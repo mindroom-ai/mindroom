@@ -36,7 +36,7 @@ class _TokenProvider(Protocol):
 
 
 @dataclass(slots=True)
-class CloudflareAccessTokenProvider:
+class _CloudflareAccessTokenProvider:
     """Cache one user Access JWT and renew it through cloudflared after expiry."""
 
     app_url: str
@@ -47,7 +47,7 @@ class CloudflareAccessTokenProvider:
     _refresh_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @classmethod
-    def create(cls, app_url: str) -> CloudflareAccessTokenProvider:
+    def create(cls, app_url: str) -> _CloudflareAccessTokenProvider:
         """Create a provider or report how to install its required CLI."""
         executable = shutil.which("cloudflared")
         if executable is None:
@@ -77,7 +77,7 @@ class CloudflareAccessTokenProvider:
                 raise CloudflareAccessError(msg)
             return token
 
-    def current_token(self) -> str | None:
+    def current_token(self) -> str | None:  # privata: ignore — implements _TokenProvider.
         """Return the cached token until its documented expiry."""
         if self._token is None or self._expires_at <= self.clock():
             return None
@@ -123,7 +123,7 @@ class CloudflareAccessTokenProvider:
             raise CloudflareAccessError(msg)
 
 
-class CloudflareAccessHeaders(Mapping[str, str]):
+class _CloudflareAccessHeaders(Mapping[str, str]):
     """Resolve the Access JWT when nio copies headers for each request."""
 
     def __init__(
@@ -165,9 +165,9 @@ class CloudflareAccessHeaders(Mapping[str, str]):
 def cloudflare_access_headers(
     app_url: str,
     static_headers: Mapping[str, str] | None = None,
-) -> CloudflareAccessHeaders:
+) -> _CloudflareAccessHeaders:
     """Return request-time Cloudflare Access headers for one application."""
-    return CloudflareAccessHeaders(CloudflareAccessTokenProvider.create(app_url), static_headers)
+    return _CloudflareAccessHeaders(_CloudflareAccessTokenProvider.create(app_url), static_headers)
 
 
 def _access_token_expiration(token: str) -> float:
@@ -188,7 +188,5 @@ def _access_token_expiration(token: str) -> float:
 
 __all__ = [
     "CloudflareAccessError",
-    "CloudflareAccessHeaders",
-    "CloudflareAccessTokenProvider",
     "cloudflare_access_headers",
 ]

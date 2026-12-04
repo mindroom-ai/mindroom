@@ -10,7 +10,7 @@ from mindroom import loop_hooks
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, SendRequest
 from mindroom.config.main import Config
 from mindroom.history.message_content import _IN_TURN_TRANSIENT_IMAGE_TRIGGER_BYTES, prune_in_turn_tool_images
-from mindroom.history.run_checkpoint import CheckpointHooks
+from mindroom.history.run_checkpoint import _CheckpointHooks
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, Image
 from mindroom.llm.messages import (
@@ -222,7 +222,7 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
 
         return _hook
 
-    def fake_checkpoint(*_args: Any, **_kwargs: Any) -> CheckpointHooks:  # noqa: ANN401
+    def fake_checkpoint(*_args: Any, **_kwargs: Any) -> _CheckpointHooks:  # noqa: ANN401
         async def before_request(state: LoopState) -> SendRequest:
             checkpoint_counts.append(sum(len(m.images or ()) for m in state.messages))
             return SendRequest()
@@ -230,7 +230,7 @@ async def test_loop_hooks_prunes_before_compaction_and_checkpoint_without_mutati
         async def before_dispatch(_state: LoopState, _planned: Any) -> None:  # noqa: ANN401
             return None
 
-        return CheckpointHooks(before_request, before_dispatch)
+        return _CheckpointHooks(before_request, before_dispatch)
 
     monkeypatch.setattr(loop_hooks, "mid_turn_compaction_hook", fake_compaction)
     monkeypatch.setattr(loop_hooks, "checkpoint_hooks", fake_checkpoint)

@@ -23,18 +23,15 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 SNOOZE_RETRY_DELAY = timedelta(seconds=30)
-SNOOZE_STALE_AFTER = timedelta(hours=24)
-SNOOZE_NOTE_MAX_CHARS = 200
+_SNOOZE_STALE_AFTER = timedelta(hours=24)
+_SNOOZE_NOTE_MAX_CHARS = 200
 THREAD_SNOOZE_CONTENT_KEY = "io.mindroom.thread_snooze"
 
 __all__ = [
-    "SNOOZE_NOTE_MAX_CHARS",
     "SNOOZE_RETRY_DELAY",
-    "SNOOZE_STALE_AFTER",
     "THREAD_SNOOZE_CONTENT_KEY",
     "Snooze",
     "SnoozeClear",
-    "SnoozeDelivery",
     "SnoozeUnavailableError",
     "ThreadSnoozeRuntime",
     "snooze_from_state_event",
@@ -100,13 +97,13 @@ def snooze_from_state_event(
 
 def wake_message_body(note: str | None) -> str:
     """Return the wake message body with the note on one line, cut to its limit."""
-    one_line_note = " ".join((note or "").split())[:SNOOZE_NOTE_MAX_CHARS]
+    one_line_note = " ".join((note or "").split())[:_SNOOZE_NOTE_MAX_CHARS]
     if not one_line_note:
         return "⏰ Snooze ended"
     return f"⏰ Snooze ended: {one_line_note}"
 
 
-class SnoozeDelivery(Protocol):
+class _SnoozeDelivery(Protocol):
     """Matrix work the runtime needs to wake one thread."""
 
     async def current_until(self, room_id: str, thread_root_id: str) -> datetime | None:
@@ -139,7 +136,7 @@ def _utc_now() -> datetime:
 class ThreadSnoozeRuntime:
     """In-memory index of snoozed threads that wakes each one at its time."""
 
-    def __init__(self, delivery: SnoozeDelivery, *, clock: Callable[[], datetime] = _utc_now) -> None:
+    def __init__(self, delivery: _SnoozeDelivery, *, clock: Callable[[], datetime] = _utc_now) -> None:
         self._delivery = delivery
         self._clock = clock
         self._snoozes: dict[_ThreadKey, _Entry] = {}
@@ -189,7 +186,7 @@ class ThreadSnoozeRuntime:
                 except SnoozeUnavailableError as exc:
                     if self._snoozes.get(key) is not entry:
                         continue
-                    if self._clock() - entry.snooze.until > SNOOZE_STALE_AFTER:
+                    if self._clock() - entry.snooze.until > _SNOOZE_STALE_AFTER:
                         logger.warning(
                             "thread_snooze_stale_dropped",
                             room_id=key[0],
@@ -223,7 +220,7 @@ class ThreadSnoozeRuntime:
             self.track(replace(snooze, until=current_until))
             return
 
-        if self._clock() - snooze.until > SNOOZE_STALE_AFTER:
+        if self._clock() - snooze.until > _SNOOZE_STALE_AFTER:
             if await self._clear(key, entry):
                 logger.info("thread_snooze_stale_cleared", room_id=key[0], thread_root_id=key[1])
             return
@@ -264,7 +261,7 @@ class ThreadSnoozeRuntime:
         self._pending_sends[key] = _Entry(snooze, self._clock() + SNOOZE_RETRY_DELAY)
 
     async def _retry_send(self, key: _ThreadKey, entry: _Entry) -> None:
-        if self._clock() - entry.snooze.until > SNOOZE_STALE_AFTER:
+        if self._clock() - entry.snooze.until > _SNOOZE_STALE_AFTER:
             logger.info("thread_snooze_stale_send_dropped", room_id=key[0], thread_root_id=key[1])
             self._pending_sends.pop(key, None)
             return

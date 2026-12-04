@@ -12,7 +12,7 @@ from mindroom.browser.browser_snapshot_models import SnapshotElement, format_sna
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-DIFF_FULL_FALLBACK_RATIO = 0.60
+_DIFF_FULL_FALLBACK_RATIO = 0.60
 
 type _ElementKey = tuple[str | None, str, str, int | None]
 type _QueryKey = tuple[str, bool, str | None, int, int]
@@ -33,7 +33,7 @@ class SnapshotBaseline:
 
 
 @dataclass(frozen=True, slots=True)
-class BrowserSnapshotDiff:
+class _BrowserSnapshotDiff:
     """Structured element-level delta between two browser snapshots."""
 
     base_revision: int
@@ -45,14 +45,14 @@ class BrowserSnapshotDiff:
 
 
 @dataclass(frozen=True, slots=True)
-class BrowserSnapshotDiffResult:
+class _BrowserSnapshotDiffResult:
     """Final full-or-delta snapshot decision, rendered text, live elements, and next baseline."""
 
     is_diff: bool
     revision: int
     elements: tuple[SnapshotElement, ...]
     text: str
-    diff: BrowserSnapshotDiff | None
+    diff: _BrowserSnapshotDiff | None
     baseline: SnapshotBaseline
 
 
@@ -65,7 +65,7 @@ def _full_body_lines(elements: Sequence[SnapshotElement]) -> list[str]:
     return [format_snapshot_element_line(el) for el in elements]
 
 
-def _delta_body_lines(diff: BrowserSnapshotDiff) -> list[str]:
+def _delta_body_lines(diff: _BrowserSnapshotDiff) -> list[str]:
     lines: list[str] = []
     for heading, prefix, items in (
         ("Added:", "+", diff.added),
@@ -77,7 +77,7 @@ def _delta_body_lines(diff: BrowserSnapshotDiff) -> list[str]:
     return lines
 
 
-def _render_delta_text(url: str, title: str, diff: BrowserSnapshotDiff) -> str:
+def _render_delta_text(url: str, title: str, diff: _BrowserSnapshotDiff) -> str:
     body = _delta_body_lines(diff)
     if not (diff.added or diff.changed or diff.removed):
         summary = (
@@ -100,7 +100,7 @@ def _match_and_assign_refs(
     current_elements: Sequence[SnapshotElement],
     *,
     revision: int,
-) -> tuple[tuple[SnapshotElement, ...], BrowserSnapshotDiff, int]:
+) -> tuple[tuple[SnapshotElement, ...], _BrowserSnapshotDiff, int]:
     prev_buckets: dict[_ElementKey, list[SnapshotElement]] = defaultdict(list)
     curr_buckets: dict[_ElementKey, list[tuple[int, SnapshotElement]]] = defaultdict(list)
     for prev_el in previous.elements:
@@ -135,7 +135,7 @@ def _match_and_assign_refs(
         removed.extend(prev_group[shared:])
 
     live = tuple(el for el in reassigned if el is not None)
-    diff = BrowserSnapshotDiff(
+    diff = _BrowserSnapshotDiff(
         base_revision=previous.revision,
         revision=revision,
         added=tuple(live[i] for i in range(len(live)) if i in added_idx),
@@ -159,7 +159,7 @@ def compute_snapshot_diff(
     limit: int = 200,
     depth: int = 12,
     diff_enabled: bool = False,
-) -> BrowserSnapshotDiffResult:
+) -> _BrowserSnapshotDiffResult:
     """Compute a full snapshot or compact incremental delta against ``previous``."""
     revision = 1 if previous is None else previous.revision + 1
     origin = _url_origin(url)
@@ -176,22 +176,19 @@ def compute_snapshot_diff(
         has_el_changes = bool(diff.added or diff.changed or diff.removed)
         full_body = "\n".join(_full_body_lines(live))
         delta_body = "\n".join(_delta_body_lines(diff))
-        if (not has_el_changes) or (bool(full_body) and len(delta_body) <= DIFF_FULL_FALLBACK_RATIO * len(full_body)):
+        if (not has_el_changes) or (bool(full_body) and len(delta_body) <= _DIFF_FULL_FALLBACK_RATIO * len(full_body)):
             baseline = SnapshotBaseline(url, origin, title, live, revision, next_ref, query_key)
             text = _render_delta_text(url, title, diff)
-            return BrowserSnapshotDiffResult(True, revision, live, text, diff, baseline)
+            return _BrowserSnapshotDiffResult(True, revision, live, text, diff, baseline)
 
     sequential = tuple(replace(el, ref=f"e{idx}") for idx, el in enumerate(elements, start=1))
     baseline = SnapshotBaseline(url, origin, title, sequential, revision, len(sequential) + 1, query_key)
     header = [f"URL: {url}", f"Title: {title}"] if compact else [f"URL: {url}", f"Title: {title}", "Elements:"]
     text = "\n".join([*header, *_full_body_lines(sequential)])
-    return BrowserSnapshotDiffResult(False, revision, sequential, text, None, baseline)
+    return _BrowserSnapshotDiffResult(False, revision, sequential, text, None, baseline)
 
 
 __all__ = [
-    "DIFF_FULL_FALLBACK_RATIO",
-    "BrowserSnapshotDiff",
-    "BrowserSnapshotDiffResult",
     "SnapshotBaseline",
     "compute_snapshot_diff",
 ]

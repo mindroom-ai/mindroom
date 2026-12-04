@@ -52,7 +52,6 @@ if TYPE_CHECKING:
 __all__ = [
     "KnowledgeAccessSupport",
     "KnowledgeAvailabilityDetail",
-    "KnowledgeBaseAccessResolution",
     "configured_reranker",
     "file_memory_refresh_allowed",
     "format_knowledge_availability_notice",
@@ -88,7 +87,7 @@ class _KnowledgeResolution:
 
 
 @dataclass(frozen=True)
-class KnowledgeBaseAccessResolution:
+class _KnowledgeBaseAccessResolution:
     """Resolved access for one configured knowledge base."""
 
     knowledge: AgentKnowledge | None
@@ -496,7 +495,7 @@ async def resolve_knowledge_base_access_async(
     runtime_paths: RuntimePaths,
     *,
     execution_identity: ToolExecutionIdentity | None,
-) -> KnowledgeBaseAccessResolution:
+) -> _KnowledgeBaseAccessResolution:
     """Resolve one knowledge base, without going through an agent assignment or blocking the loop on index I/O."""
     source, availability, last_error = await _resolve_base_knowledge_async(
         base_id,
@@ -505,7 +504,7 @@ async def resolve_knowledge_base_access_async(
         refresh_scheduler=None,
         execution_identity=execution_identity,
     )
-    return KnowledgeBaseAccessResolution(
+    return _KnowledgeBaseAccessResolution(
         knowledge=AgentKnowledge(sources=(source,)) if source is not None else None,
         availability=availability,
         last_error=last_error,

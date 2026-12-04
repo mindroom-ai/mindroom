@@ -59,7 +59,7 @@ from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, NativeCompactionReplay, TokenCounter
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage.agent_storage import create_session_storage
 from tests.conftest import (
@@ -2072,7 +2072,7 @@ def _reported_run(
                 },
             ],
         }
-    stamp_model(answer, identity)
+    _stamp_model(answer, identity)
     run = _completed_run(run_id, messages=[Message(role="user", content="u" * 2_000, images=images), answer])
     run.model = identity.id
     run.model_provider = identity.provider

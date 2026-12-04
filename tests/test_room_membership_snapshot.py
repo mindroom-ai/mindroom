@@ -13,7 +13,7 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 
 from mindroom.authorization import cached_joined_member_ids, ensure_room_membership_synced
 from mindroom.event_journal import EventJournalStore
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.room_membership import invalidate_membership_lookups, room_membership_is_complete
 from tests.test_durable_ingestion_admission import ACCOUNT, ROOM, Session, principal_for
@@ -264,7 +264,7 @@ async def test_membership_record_invalidates_peer_absent_from_projection(tmp_pat
         provenance=nio.TimelineEventProvenance.LIVE,
     )
     try:
-        await consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (record,))), principal, account_id=ACCOUNT)
+        await _consume_one_ingestion_batch(Session(SyncBatch(stream, 1, (record,))), principal, account_id=ACCOUNT)
         assert await ensure_room_membership_synced(client, room, sender_id=PEER)
         assert cached_joined_member_ids(room) == {ACCOUNT}
         assert set(room.users) == {ACCOUNT}

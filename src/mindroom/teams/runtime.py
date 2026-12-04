@@ -67,7 +67,7 @@ class MemberEvent:
 
 
 type TeamRunEvent = RunEvent | MemberEvent
-type Emit = Callable[[TeamRunEvent], None]
+type _Emit = Callable[[TeamRunEvent], None]
 # One call a paused team waits for: the member whose run issued it, or None for the leader's own, and the call id.
 # Members' providers number their calls independently, so a call id alone does not name a call of the team.
 type TeamCallKey = tuple[str | None, str]
@@ -319,7 +319,7 @@ class _MemberRuns:
 
     record: TeamRunRecord
     ctx: RunContext
-    emit: Emit
+    emit: _Emit
     persist: Persist[AnyRunRecord]
     on_usage_updated: Callable[[], None] | None = None
     active_members: dict[str, RunRecord] = field(default_factory=dict)
@@ -455,7 +455,7 @@ async def _drive_team(
     ``entry`` is the work the run does with its members before the loop, and ``resumed`` the leader's decided calls.
     """
 
-    async def produce(emit: Emit) -> None:
+    async def produce(emit: _Emit) -> None:
         members: _MemberRuns
 
         def notify_usage(
@@ -520,7 +520,6 @@ async def _drive_team(
 
 
 __all__ = [
-    "Emit",
     "MemberEvent",
     "TeamCallKey",
     "TeamDecisions",

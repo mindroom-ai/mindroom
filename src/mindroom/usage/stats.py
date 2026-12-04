@@ -32,16 +32,9 @@ if TYPE_CHECKING:
     from mindroom.usage.storage import UsageKind
 
 __all__ = [
-    "UsageBreakdownRow",
-    "UsageCoverage",
-    "UsageCumulativeModelBreakdownRow",
     "UsageDailyBreakdownRow",
     "UsageModelBreakdownRow",
-    "UsagePrivateAgentBreakdownRow",
     "UsageReport",
-    "UsageRequestBreakdownRow",
-    "UsageUserBreakdownRow",
-    "UsageVoiceBreakdownRow",
     "collect_admin_daily_usage_with_entities",
     "collect_admin_usage",
     "collect_private_usage",
@@ -115,16 +108,16 @@ _VOICE_COVERAGE_NOTE = (
 
 
 @dataclass(frozen=True, slots=True)
-class UsageBreakdownRow:
+class _UsageBreakdownRow:
     """One retained entity in an admin report."""
 
     key: str
     totals: TokenCounts
     session_count: int
-    cumulative_model_breakdown: tuple[UsageCumulativeModelBreakdownRow, ...]
+    cumulative_model_breakdown: tuple[_UsageCumulativeModelBreakdownRow, ...]
     retained_run_totals: TokenCounts
     run_count: int
-    user_breakdown: tuple[UsageUserBreakdownRow, ...]
+    user_breakdown: tuple[_UsageUserBreakdownRow, ...]
 
     def to_dict(self) -> dict[str, object]:
         """Return the public breakdown row."""
@@ -141,7 +134,7 @@ class UsageBreakdownRow:
 
 
 @dataclass(frozen=True, slots=True)
-class UsageCoverage:
+class _UsageCoverage:
     """Small, honest description of the retained scan."""
 
     scanned_sources: int
@@ -173,7 +166,7 @@ class UsageModelBreakdownRow:
 
 
 @dataclass(frozen=True, slots=True)
-class UsageCumulativeModelBreakdownRow:
+class _UsageCumulativeModelBreakdownRow:
     """Session-aggregate usage for one provider and model."""
 
     model_provider: str
@@ -192,7 +185,7 @@ class UsageCumulativeModelBreakdownRow:
 
 
 @dataclass(frozen=True, slots=True)
-class UsageUserBreakdownRow:
+class _UsageUserBreakdownRow:
     """Retained usage for one canonical requester and their models."""
 
     user_id: str | None
@@ -234,14 +227,14 @@ class UsageDailyBreakdownRow:
 
 
 @dataclass(frozen=True, slots=True)
-class UsagePrivateAgentBreakdownRow:
+class _UsagePrivateAgentBreakdownRow:
     """Session totals and retained detail for one user's private agent."""
 
     agent_name: str
     user_id: str | None
     totals: TokenCounts
     session_count: int
-    cumulative_model_breakdown: tuple[UsageCumulativeModelBreakdownRow, ...]
+    cumulative_model_breakdown: tuple[_UsageCumulativeModelBreakdownRow, ...]
     retained_run_totals: TokenCounts
     run_count: int
     model_breakdown: tuple[UsageModelBreakdownRow, ...]
@@ -266,7 +259,7 @@ class UsagePrivateAgentBreakdownRow:
 
 
 @dataclass(frozen=True, slots=True)
-class UsageRequestBreakdownRow:
+class _UsageRequestBreakdownRow:
     """One reconciled provider request, without conversation identifiers or content."""
 
     entity: str
@@ -291,7 +284,7 @@ class UsageRequestBreakdownRow:
 
 
 @dataclass(frozen=True, slots=True)
-class UsageVoiceBreakdownRow:
+class _UsageVoiceBreakdownRow:
     """One provider voice session, without conversation content or identifiers."""
 
     entity: str
@@ -322,21 +315,21 @@ class UsageReport:
     scope: _Scope
     totals: TokenCounts
     session_count: int
-    breakdown: tuple[UsageBreakdownRow, ...]
-    coverage: UsageCoverage
+    breakdown: tuple[_UsageBreakdownRow, ...]
+    coverage: _UsageCoverage
     model_breakdown: tuple[UsageModelBreakdownRow, ...]
-    model_coverage: UsageCoverage
-    cumulative_model_breakdown: tuple[UsageCumulativeModelBreakdownRow, ...]
-    cumulative_model_coverage: UsageCoverage
-    user_breakdown: tuple[UsageUserBreakdownRow, ...] = ()
+    model_coverage: _UsageCoverage
+    cumulative_model_breakdown: tuple[_UsageCumulativeModelBreakdownRow, ...]
+    cumulative_model_coverage: _UsageCoverage
+    user_breakdown: tuple[_UsageUserBreakdownRow, ...] = ()
     daily_breakdown: tuple[UsageDailyBreakdownRow, ...] = ()
-    daily_coverage: UsageCoverage | None = None
-    private_agent_breakdown: tuple[UsagePrivateAgentBreakdownRow, ...] = ()
-    private_agent_coverage: UsageCoverage | None = None
-    request_breakdown: tuple[UsageRequestBreakdownRow, ...] = ()
-    request_coverage: UsageCoverage | None = None
-    voice_breakdown: tuple[UsageVoiceBreakdownRow, ...] = ()
-    voice_coverage: UsageCoverage | None = None
+    daily_coverage: _UsageCoverage | None = None
+    private_agent_breakdown: tuple[_UsagePrivateAgentBreakdownRow, ...] = ()
+    private_agent_coverage: _UsageCoverage | None = None
+    request_breakdown: tuple[_UsageRequestBreakdownRow, ...] = ()
+    request_coverage: _UsageCoverage | None = None
+    voice_breakdown: tuple[_UsageVoiceBreakdownRow, ...] = ()
+    voice_coverage: _UsageCoverage | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return the stable custom-tool payload fields."""
@@ -521,7 +514,7 @@ class _DailyUsageAccumulator:
 @dataclass(slots=True)
 class _RequestUsageAccumulator:
     enabled: bool
-    requests: list[UsageRequestBreakdownRow] = dataclass_field(default_factory=list)
+    requests: list[_UsageRequestBreakdownRow] = dataclass_field(default_factory=list)
     unavailable_sources: set[str] = dataclass_field(default_factory=set)
     seen_sessions: set[tuple[str, str]] = dataclass_field(default_factory=set)
 
@@ -543,7 +536,7 @@ class _RequestUsageAccumulator:
                 self.unavailable_sources.add(row.source.path_label)
             else:
                 self.requests.extend(
-                    UsageRequestBreakdownRow(
+                    _UsageRequestBreakdownRow(
                         entity=entity,
                         user_id=run.requester_id,
                         model_provider=provider,
@@ -555,7 +548,7 @@ class _RequestUsageAccumulator:
                     for created_at, (provider, model), request_totals in requests
                 )
 
-    def rows(self) -> tuple[UsageRequestBreakdownRow, ...]:
+    def rows(self) -> tuple[_UsageRequestBreakdownRow, ...]:
         """Return stable chronological request facts without exposing storage ordering."""
         return tuple(
             sorted(
@@ -754,7 +747,7 @@ class _PrivateUsageAccumulator:
                 source_path=row.source.path_label,
             )
 
-    def rows(self) -> tuple[UsagePrivateAgentBreakdownRow, ...]:
+    def rows(self) -> tuple[_UsagePrivateAgentBreakdownRow, ...]:
         """Build deterministic per-user, per-agent rows from shared accumulators."""
         rows = []
         for (user_id, agent_name), (usage, models) in sorted(
@@ -762,7 +755,7 @@ class _PrivateUsageAccumulator:
             key=lambda item: (item[0][0] or "", item[0][1]),
         ):
             rows.append(
-                UsagePrivateAgentBreakdownRow(
+                _UsagePrivateAgentBreakdownRow(
                     agent_name,
                     user_id,
                     usage.total,
@@ -776,14 +769,14 @@ class _PrivateUsageAccumulator:
             )
         return tuple(rows)
 
-    def coverage(self) -> UsageCoverage:
+    def coverage(self) -> _UsageCoverage:
         """Report unavailable attribution or metrics without guessing missing history."""
         unavailable = set(self.unavailable_sources)
         for usage, models in self.buckets.values():
             unavailable.update(usage.unavailable_sources | models.unavailable_sources)
             if models.daily_usage is not None:
                 unavailable.update(models.daily_usage.unavailable_sources)
-        return UsageCoverage(len(self.sources), len(unavailable), _PRIVATE_COVERAGE_NOTE)
+        return _UsageCoverage(len(self.sources), len(unavailable), _PRIVATE_COVERAGE_NOTE)
 
 
 def collect_private_usage(
@@ -903,7 +896,7 @@ def collect_requester_daily_usage(
     config: Config,
     runtime_paths: RuntimePaths,
     since: float,
-) -> tuple[dict[str | None, tuple[UsageDailyBreakdownRow, ...]], UsageCoverage]:
+) -> tuple[dict[str | None, tuple[UsageDailyBreakdownRow, ...]], _UsageCoverage]:
     """Collect each canonical requester's daily usage by model across admin sources, with the scan's daily coverage.
 
     The rows and coverage equal the ``user_breakdown`` daily rows and the ``daily_coverage`` of
@@ -943,7 +936,7 @@ def collect_requester_daily_usage(
         unavailable_sources |= days.unavailable_sources
     return (
         {requester_id: days.rows() for requester_id, days in requester_days.items()},
-        UsageCoverage(len(scanned_sources), len(unavailable_sources), _DAILY_COVERAGE_NOTE),
+        _UsageCoverage(len(scanned_sources), len(unavailable_sources), _DAILY_COVERAGE_NOTE),
     )
 
 
@@ -967,7 +960,7 @@ def _collect_usage(
     entity_models: dict[str, _ModelUsageAccumulator] = {}
     private_usage = _PrivateUsageAccumulator(include_daily)
     scanned_sources: set[str] = set()
-    voice_rows: list[UsageVoiceBreakdownRow] = []
+    voice_rows: list[_UsageVoiceBreakdownRow] = []
     voice_unavailable: set[str] = set()
     for discovered in sources:
         if isinstance(discovered, UsageStorageDiagnostic):
@@ -1012,7 +1005,7 @@ def _collect_usage(
                 private_usage.unavailable_sources.add(source.path_label)
 
     model_breakdown = _model_breakdown(model_usage.buckets)
-    model_coverage = UsageCoverage(
+    model_coverage = _UsageCoverage(
         scanned_sources=len(scanned_sources),
         unavailable_sources=len(model_usage.unavailable_sources),
         note=_MODEL_COVERAGE_NOTE,
@@ -1022,21 +1015,21 @@ def _collect_usage(
         totals=usage.total,
         session_count=len(usage.sessions),
         breakdown=_entity_breakdown(usage, entity_models),
-        coverage=UsageCoverage(
+        coverage=_UsageCoverage(
             scanned_sources=len(scanned_sources),
             unavailable_sources=len(usage.unavailable_sources),
         ),
         model_breakdown=model_breakdown,
         model_coverage=model_coverage,
         cumulative_model_breakdown=_cumulative_model_breakdown(usage.cumulative_model_buckets),
-        cumulative_model_coverage=UsageCoverage(
+        cumulative_model_coverage=_UsageCoverage(
             scanned_sources=len(scanned_sources),
             unavailable_sources=len(usage.cumulative_model_unavailable_sources),
             note=_CUMULATIVE_MODEL_COVERAGE_NOTE,
         ),
         user_breakdown=_user_breakdown(model_usage),
         daily_breakdown=daily_usage.rows() if daily_usage is not None else (),
-        daily_coverage=UsageCoverage(
+        daily_coverage=_UsageCoverage(
             scanned_sources=len(scanned_sources),
             unavailable_sources=len(model_usage.unavailable_sources | daily_usage.unavailable_sources),
             note=_DAILY_COVERAGE_NOTE,
@@ -1048,8 +1041,8 @@ def _collect_usage(
         private_agent_coverage=private_usage.coverage() if expected_agent is None else None,
         request_breakdown=request_usage.rows(),
         voice_breakdown=tuple(sorted(voice_rows, key=lambda row: (row.created_at, row.entity, row.user_id or ""))),
-        voice_coverage=UsageCoverage(len(scanned_sources), len(voice_unavailable), _VOICE_COVERAGE_NOTE),
-        request_coverage=UsageCoverage(
+        voice_coverage=_UsageCoverage(len(scanned_sources), len(voice_unavailable), _VOICE_COVERAGE_NOTE),
+        request_coverage=_UsageCoverage(
             scanned_sources=len(scanned_sources),
             unavailable_sources=len(
                 usage.unavailable_sources | model_usage.unavailable_sources | request_usage.unavailable_sources,
@@ -1088,7 +1081,7 @@ def _canonical_row(item: UsageSessionRow, canonical_requester: Callable[[str], s
     )
 
 
-def _voice_rows(row: UsageSessionRow, unavailable: set[str]) -> list[UsageVoiceBreakdownRow]:
+def _voice_rows(row: UsageSessionRow, unavailable: set[str]) -> list[_UsageVoiceBreakdownRow]:
     if not row.runs_available:
         unavailable.add(row.source.path_label)
     entity = _admin_entity_id(row)
@@ -1104,7 +1097,7 @@ def _voice_rows(row: UsageSessionRow, unavailable: set[str]) -> list[UsageVoiceB
         if run.requester_id is None:
             unavailable.add(row.source.path_label)
         result.append(
-            UsageVoiceBreakdownRow(
+            _UsageVoiceBreakdownRow(
                 entity,
                 run.requester_id,
                 run.model_provider,
@@ -1137,13 +1130,13 @@ def _add_entity_runs(
 def _entity_breakdown(
     usage: _UsageAccumulator,
     entity_models: Mapping[str, _ModelUsageAccumulator],
-) -> tuple[UsageBreakdownRow, ...]:
+) -> tuple[_UsageBreakdownRow, ...]:
     rows = []
     for entity_id in usage.buckets.keys() | entity_models.keys():
         aggregate = usage.buckets.get(entity_id, _Aggregate())
         models = entity_models.get(entity_id, _ModelUsageAccumulator())
         rows.append(
-            UsageBreakdownRow(
+            _UsageBreakdownRow(
                 key=entity_id,
                 totals=aggregate.totals,
                 session_count=aggregate.count,
@@ -1158,12 +1151,12 @@ def _entity_breakdown(
     return tuple(sorted(rows, key=lambda row: (-row.totals.total_tokens, row.key)))
 
 
-def _user_breakdown(usage: _ModelUsageAccumulator) -> tuple[UsageUserBreakdownRow, ...]:
-    rows: list[UsageUserBreakdownRow] = []
+def _user_breakdown(usage: _ModelUsageAccumulator) -> tuple[_UsageUserBreakdownRow, ...]:
+    rows: list[_UsageUserBreakdownRow] = []
     for user_id, models in usage.user_buckets.items():
         aggregate = usage.user_totals[user_id]
         rows.append(
-            UsageUserBreakdownRow(
+            _UsageUserBreakdownRow(
                 user_id,
                 aggregate.totals,
                 aggregate.count,
@@ -1183,9 +1176,9 @@ def _model_breakdown(buckets: Mapping[tuple[str, str], _Aggregate]) -> tuple[Usa
 
 def _cumulative_model_breakdown(
     buckets: Mapping[tuple[str, str], _Aggregate],
-) -> tuple[UsageCumulativeModelBreakdownRow, ...]:
+) -> tuple[_UsageCumulativeModelBreakdownRow, ...]:
     return tuple(
-        UsageCumulativeModelBreakdownRow(provider, model, aggregate.totals, aggregate.count)
+        _UsageCumulativeModelBreakdownRow(provider, model, aggregate.totals, aggregate.count)
         for (provider, model), aggregate in _largest_first(buckets)
     )
 

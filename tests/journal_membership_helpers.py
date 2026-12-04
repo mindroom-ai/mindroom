@@ -9,7 +9,7 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 from nio.durable.model import OwnMembership
 
 from mindroom.event_journal import DepartureSource
-from mindroom.matrix.durable_ingestion import validate_ingestion_batch
+from mindroom.matrix.durable_ingestion import _validate_ingestion_batch
 
 if TYPE_CHECKING:
     from mindroom.event_journal import IngestionBatchAdmission, PrincipalStore
@@ -58,7 +58,7 @@ async def room_membership_admission(
         ),
     )
     batch = SyncBatch(consumer.stream_id, int(sequence["next_sequence"]), (record,))
-    return validate_ingestion_batch(batch, account_id="@fixture:example.org")
+    return _validate_ingestion_batch(batch, account_id="@fixture:example.org")
 
 
 async def admit_room_membership(

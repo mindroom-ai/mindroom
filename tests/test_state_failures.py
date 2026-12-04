@@ -20,7 +20,7 @@ from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state_failures import StateFailure, state_failure
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import ProgressPermission
-from mindroom.streaming import StreamingResponse
+from mindroom.streaming import _StreamingResponse
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:
@@ -201,7 +201,7 @@ async def test_shutdown_fenced_delivery_exception_and_non_final_stream_edit_log_
 
     runtime_paths = test_runtime_paths(tmp_path)
     config = bind_runtime_paths(Config(), runtime_paths)
-    stream = StreamingResponse(
+    stream = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$src"),
         config=config,

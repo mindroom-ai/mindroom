@@ -242,7 +242,7 @@ class _AmbientGoogleCredentials:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ClaudeProvider:
+class _ClaudeProvider:
     """A Claude model behind one of the Anthropic Messages routes."""
 
     identity: ModelIdentity
@@ -485,7 +485,7 @@ class ClaudeProvider:
             owner["thinking"] = thinking
         return params
 
-    def has_strict_thinking_prefix(self, request: ModelRequest) -> bool:
+    def _has_strict_thinking_prefix(self, request: ModelRequest) -> bool:
         """Return whether rewriting earlier in-turn messages would invalidate active signed thinking blocks."""
         sent_model_id = self.settings.sent_model_id(self.identity.id)
         if not checks_thinking_prefix(sent_model_id, self.route):
@@ -1116,7 +1116,7 @@ def _bedrock_kwargs(authored: dict[str, Any], runtime_paths: RuntimePaths) -> di
     return kwargs
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> ClaudeProvider:
+def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _ClaudeProvider:
     """Build the adapter for one ``anthropic``, ``vertexai_claude``, or ``bedrock_claude`` model config.
 
     The direct route takes the model's own key, else the shared Anthropic key, unless the model authenticates
@@ -1137,12 +1137,12 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
     capabilities = _claude_capabilities(route, model_config, settings, endpoint)
     if capabilities.provider_default_sampling:
         _warn_dropped_sampling(route, model_config.id, settings)
-    provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
+    provider = _ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
     if not checks_thinking_prefix(settings.sent_model_id(model_config.id), route):
         return provider
     return replace(
         provider,
-        capabilities=replace(provider.capabilities, strict_thinking_prefix=provider.has_strict_thinking_prefix),
+        capabilities=replace(provider.capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix),
     )
 
 
@@ -1156,7 +1156,6 @@ def _warn_dropped_sampling(route: ClaudeRouteKind, model_id: str, settings: Clau
 
 
 __all__ = [
-    "ClaudeProvider",
     "build_provider",
     "predates_bedrock_api_2026",
     "send_key_as_x_api_key",

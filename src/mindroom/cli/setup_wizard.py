@@ -29,17 +29,13 @@ if TYPE_CHECKING:
 __all__ = [
     "PROVIDER_CHOICES",
     "PROVIDER_PRESETS",
-    "PresetInfo",
-    "ProviderMenuChoice",
     "ProviderPreset",
-    "SetupHints",
     "StarterModelSelection",
     "WizardIO",
     "default_model_selection",
     "normalize_provider_preset",
     "preset_api_key_env",
     "print_setup_summary",
-    "prompt_provider_choice",
     "prompt_provider_preset",
     "resolve_interactive_setup",
 ]
@@ -58,7 +54,7 @@ ProviderPreset = Literal[
     "openrouter",
     "vertexai_claude",
 ]
-ProviderMenuChoice = ProviderPreset | Literal["claude_code+codex"]
+_ProviderMenuChoice = ProviderPreset | Literal["claude_code+codex"]
 _CombinedDefaultChoice = Literal["sonnet", "sol", "opus"]
 
 _YAML_RESERVED_KEYS = frozenset({"true", "false", "yes", "no", "on", "off", "null", "y", "n"})
@@ -108,7 +104,7 @@ class StarterModelSelection:
 
 
 @dataclass(frozen=True)
-class SetupHints:
+class _SetupHints:
     """What a preset needs before agents can answer, worded for each place setup is described."""
 
     # First-run setup keeps starting MindRoom, which reads `.env` only at startup, so `.env` steps end in a restart.
@@ -119,7 +115,7 @@ class SetupHints:
 
 
 @dataclass(frozen=True)
-class PresetInfo:
+class _PresetInfo:
     """One provider preset: its menu entry, the extra names `--provider` accepts, and its setup hints."""
 
     label: str
@@ -128,12 +124,12 @@ class PresetInfo:
     # The `--provider` value help lists, when it is one of the aliases rather than the preset name.
     choice: str | None = None
     # None means the preset needs exactly one API key, which first-run setup asks for.
-    setup: SetupHints | None = None
+    setup: _SetupHints | None = None
 
 
-def _login_hints(command: str) -> SetupHints:
+def _login_hints(command: str) -> _SetupHints:
     """Describe the same login step for each setup path."""
-    return SetupHints(
+    return _SetupHints(
         first_run=f"Run {command} in another terminal",
         hosted=f"Run {command} before starting MindRoom (Matrix homeserver is prefilled)",
         self_hosted=f"Set your Matrix homeserver and run {command} before starting MindRoom",
@@ -141,25 +137,25 @@ def _login_hints(command: str) -> SetupHints:
 
 
 # Every provider preset in menu order, default first.
-PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
-    "openai": PresetInfo("OpenAI", "API key"),
-    "anthropic": PresetInfo("Anthropic", "API key", aliases=("claude",)),
-    "openrouter": PresetInfo("OpenRouter", "API key"),
-    "codex": PresetInfo(
+PROVIDER_PRESETS: dict[ProviderPreset, _PresetInfo] = {
+    "openai": _PresetInfo("OpenAI", "API key"),
+    "anthropic": _PresetInfo("Anthropic", "API key", aliases=("claude",)),
+    "openrouter": _PresetInfo("OpenRouter", "API key"),
+    "codex": _PresetInfo(
         "Codex",
         "ChatGPT sign-in through `codex login`",
         setup=_login_hints("`codex login`"),
     ),
-    "claude_code": PresetInfo(
+    "claude_code": _PresetInfo(
         "Claude subscription",
         "Claude sign-in through `claude auth login`",
         setup=_login_hints("`claude auth login`"),
     ),
-    "github_copilot": PresetInfo(
+    "github_copilot": _PresetInfo(
         "GitHub Copilot",
         "GitHub Copilot sign-in through `copilot login`",
         aliases=("copilot", "github-copilot"),
-        setup=SetupHints(
+        setup=_SetupHints(
             first_run="Run `copilot login` in another terminal, or set `COPILOT_GITHUB_TOKEN` in {env_path} "
             "and restart `mindroom run`",
             hosted="Run `copilot login` or set `COPILOT_GITHUB_TOKEN` before starting MindRoom "
@@ -168,56 +164,56 @@ PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
             "before starting MindRoom",
         ),
     ),
-    "kimi": PresetInfo(
+    "kimi": _PresetInfo(
         "Kimi Code",
         "Kimi sign-in through `kimi`",
         setup=_login_hints("`kimi` and `/login`"),
     ),
-    "ollama": PresetInfo(
+    "ollama": _PresetInfo(
         "Ollama",
         "Local models served by Ollama",
-        setup=SetupHints(
+        setup=_SetupHints(
             first_run="Start Ollama and pull the local models",
             hosted="Start Ollama and pull the local models (Matrix homeserver is prefilled)",
             self_hosted="Set your Matrix homeserver, start Ollama, and pull the local models",
         ),
     ),
-    "llama_cpp": PresetInfo(
+    "llama_cpp": _PresetInfo(
         "llama.cpp",
         "Local models served by llama.cpp",
         aliases=("llama.cpp", "llama-cpp"),
         choice="llama.cpp",
-        setup=SetupHints(
+        setup=_SetupHints(
             first_run="Start llama.cpp server with the local model",
             hosted="Start llama.cpp server with the local model (Matrix homeserver is prefilled)",
             self_hosted="Set your Matrix homeserver and start llama.cpp server with the local model",
         ),
     ),
-    "azure": PresetInfo(
+    "azure": _PresetInfo(
         "Azure OpenAI",
         "Azure OpenAI key and endpoint in .env",
         aliases=("azure_openai", "azure-openai"),
-        setup=SetupHints(
+        setup=_SetupHints(
             first_run="Set your Azure OpenAI key and endpoint in {env_path}, confirm the config model deployment name, "
             "and restart `mindroom run`",
             hosted="Set your Azure OpenAI key/endpoint and confirm the config model deployment name",
             self_hosted="Set your Matrix homeserver, Azure OpenAI key/endpoint, and config model deployment name",
         ),
     ),
-    "bedrock_claude": PresetInfo(
+    "bedrock_claude": _PresetInfo(
         "AWS Bedrock",
         "Claude on AWS Bedrock, AWS credentials in .env",
-        setup=SetupHints(
+        setup=_SetupHints(
             first_run="Set your AWS Bedrock region and credentials in {env_path} and restart `mindroom run`",
             hosted="Set AWS Bedrock region and credentials (Matrix homeserver is prefilled)",
             self_hosted="Set your Matrix homeserver, AWS Bedrock region, and AWS credentials",
         ),
     ),
-    "vertexai_claude": PresetInfo(
+    "vertexai_claude": _PresetInfo(
         "Vertex AI",
         "Claude on Vertex AI, Google Cloud project in .env",
         aliases=("vertexai", "vertex", "vertexai-anthropic", "vertex-anthropic"),
-        setup=SetupHints(
+        setup=_SetupHints(
             first_run="Set your Vertex AI project and region in {env_path}, sign in with Google auth, "
             "and restart `mindroom run`",
             hosted="Set your Vertex AI project/region and Google auth (Matrix homeserver is prefilled)",
@@ -349,13 +345,13 @@ def prompt_provider_preset(*, select_fn: _SelectFn = select) -> ProviderPreset:
     )
 
 
-def prompt_provider_choice(snapshot: DetectionSnapshot, *, select_fn: _SelectFn = select) -> ProviderMenuChoice:
+def _prompt_provider_choice(snapshot: DetectionSnapshot, *, select_fn: _SelectFn = select) -> _ProviderMenuChoice:
     """Show the starter provider menu, ordering detected ready/installed providers first."""
     if not snapshot.providers:
         return prompt_provider_preset(select_fn=select_fn)
 
     width = max(len("Claude + Codex"), *(len(info.label) for info in PROVIDER_PRESETS.values())) + 2
-    choices: list[tuple[ProviderMenuChoice, str] | Separator] = []
+    choices: list[tuple[_ProviderMenuChoice, str] | Separator] = []
     listed: set[ProviderPreset] = set()
 
     if snapshot.both_claude_and_codex_ready():
@@ -536,7 +532,7 @@ def resolve_interactive_setup(
             snapshot = detect_available_providers(runtime_paths)
         if summary := snapshot.summary_line():
             io.console.print(f"[dim]{escape(summary)}[/dim]")
-        choice = prompt_provider_choice(snapshot, select_fn=io.select)
+        choice = _prompt_provider_choice(snapshot, select_fn=io.select)
     else:
         single = detect_single_provider(explicit_preset, runtime_paths)
         snapshot = DetectionSnapshot(providers={explicit_preset: single} if single is not None else {})
@@ -546,7 +542,7 @@ def resolve_interactive_setup(
 
 
 def _finalize_interactive_choice(
-    choice: ProviderMenuChoice,
+    choice: _ProviderMenuChoice,
     snapshot: DetectionSnapshot,
     runtime_paths: RuntimePaths,
     *,

@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = [
-    "CurrentScriptTool",
     "resolve_current_script_tool",
     "resolve_script_launch_grants",
     "resolve_script_launch_toolkit_names",
@@ -80,7 +79,7 @@ def resolve_script_launch_toolkit_names(context: ToolExecutionContext) -> frozen
 
 
 @dataclass(frozen=True, slots=True)
-class CurrentScriptTool:
+class _CurrentScriptTool:
     """The live toolkit a script's call runs from and its granted function, adapted alone as an agent is offered it."""
 
     toolkit: Toolkit
@@ -93,7 +92,7 @@ def resolve_current_script_tool(
     *,
     run_kind: RunKind = "script",
     rejected_toolkit_cleanup: Callable[[Toolkit], None] | None = None,
-) -> CurrentScriptTool | None:
+) -> _CurrentScriptTool | None:
     """Build one requested live toolkit only when its granted function remains visible, adapting that function alone."""
     config = context.current_config
     if context.agent_name not in config.agents:
@@ -116,7 +115,7 @@ def resolve_current_script_tool(
         if rejected_toolkit_cleanup is not None:
             rejected_toolkit_cleanup(toolkit)
         return None
-    return CurrentScriptTool(toolkit, function)
+    return _CurrentScriptTool(toolkit, function)
 
 
 def _resolve_script_tools(

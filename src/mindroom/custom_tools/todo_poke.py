@@ -45,10 +45,8 @@ __all__ = [
     "ThreadHumanActivity",
     "TodoPokeDeliveryUnavailableError",
     "TodoPokeDeps",
-    "TodoPokePolicy",
     "TodoPokeRequesterKind",
     "TodoPokeWorker",
-    "scan_todo_pokes",
     "todo_poke_policy",
 ]
 
@@ -84,7 +82,7 @@ class TodoPokeRequesterKind(Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class TodoPokePolicy:
+class _TodoPokePolicy:
     """Timing and delivery limits for native todo pokes."""
 
     interval_seconds: float = 120
@@ -183,10 +181,10 @@ def _env_seconds(
     return value
 
 
-def todo_poke_policy(runtime_paths: RuntimePaths) -> TodoPokePolicy:
+def todo_poke_policy(runtime_paths: RuntimePaths) -> _TodoPokePolicy:
     """Build the todo poke policy from runtime-scoped environment values."""
-    defaults = TodoPokePolicy()
-    return TodoPokePolicy(
+    defaults = _TodoPokePolicy()
+    return _TodoPokePolicy(
         interval_seconds=_env_seconds(
             runtime_paths,
             "MINDROOM_TODO_POKE_INTERVAL_SECONDS",
@@ -647,7 +645,7 @@ async def _eligible_pokes(
     scopes: list[_TodoPokeScope],
     poke_state: Mapping[str, Any],
     session_poke_records: Mapping[str, _PokeRecord],
-    policy: TodoPokePolicy,
+    policy: _TodoPokePolicy,
     deps: TodoPokeDeps,
     now: float,
 ) -> list[_PokeCandidate]:
@@ -720,7 +718,7 @@ async def _suppressed_threads_by_room(
 async def _deliver_pokes(
     candidates: list[_PokeCandidate],
     suppressed_by_room: Mapping[str, frozenset[str | None]],
-    policy: TodoPokePolicy,
+    policy: _TodoPokePolicy,
     deps: TodoPokeDeps,
     session_poke_records: dict[str, _PokeRecord],
 ) -> int:
@@ -776,8 +774,8 @@ async def _deliver_pokes(
     return delivered
 
 
-async def scan_todo_pokes(
-    policy: TodoPokePolicy,
+async def _scan_todo_pokes(
+    policy: _TodoPokePolicy,
     deps: TodoPokeDeps,
     *,
     session_poke_records: dict[str, _PokeRecord] | None = None,
@@ -830,7 +828,7 @@ async def scan_todo_pokes(
 class TodoPokeWorker:
     """Sleep-first background loop for native todo scans."""
 
-    policy: TodoPokePolicy
+    policy: _TodoPokePolicy
     deps: TodoPokeDeps
     _stop_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _session_poke_records: dict[str, _PokeRecord] = field(default_factory=dict, init=False)
@@ -853,7 +851,7 @@ class TodoPokeWorker:
             if self._stop_event.is_set():
                 return
             try:
-                await scan_todo_pokes(
+                await _scan_todo_pokes(
                     self.policy,
                     self.deps,
                     session_poke_records=self._session_poke_records,

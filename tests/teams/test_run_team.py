@@ -22,7 +22,7 @@ from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunMetrics, RunRecord, RunStatus, TeamRunRecord
-from mindroom.teams.delegate_tools import MEMBER_PAUSED_RESULT, NO_MEMBER_RESPONSE
+from mindroom.teams.delegate_tools import _MEMBER_PAUSED_RESULT, _NO_MEMBER_RESPONSE
 from mindroom.teams.prompt import TEAM_MEMBER_NOT_FOUND_TEMPLATE, render_members_roster
 from mindroom.teams.runtime import MemberEvent, leader_tool_specs, team_usage
 from mindroom.teams.spec import MemberBuild, TeamMember, TeamMode
@@ -329,7 +329,7 @@ async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() 
         tools=[waiting],
         metrics=run_metrics(("checker-model", usage(85, 5))),
     )
-    paused_notice = MEMBER_PAUSED_RESULT.format(name="Checker")
+    paused_notice = _MEMBER_PAUSED_RESULT.format(name="Checker")
     assert settled(member) == settled(paused_member)
     assert settled(record) == settled(
         TeamRunRecord(
@@ -611,7 +611,7 @@ async def test_a_member_s_external_call_pauses_the_team_with_the_member_s_raw_ca
     assert f"{requirement.member_agent_id}:{requirement.tool_execution.tool_call_id}" == "checker:call-sub"
     assert requirement.member_run_id == member.run_id
     assert record.tools is not None
-    assert record.tools[0].result == MEMBER_PAUSED_RESULT.format(name="Checker")
+    assert record.tools[0].result == _MEMBER_PAUSED_RESULT.format(name="Checker")
     assert record.content is None
 
 
@@ -671,7 +671,7 @@ async def test_cancelling_the_team_stores_the_member_s_cancelled_row_before_the_
         pytest.param(
             [_blank()],
             [_silent()],
-            f"Agent Writer: {NO_MEMBER_RESPONSE}\n\nAgent Checker: {NO_MEMBER_RESPONSE}",
+            f"Agent Writer: {_NO_MEMBER_RESPONSE}\n\nAgent Checker: {_NO_MEMBER_RESPONSE}",
             id="empty",
         ),
         pytest.param(
@@ -947,8 +947,8 @@ async def test_a_member_whose_build_failed_is_built_again_on_its_next_delegation
 @pytest.mark.parametrize(
     ("writer_turns", "expected"),
     [
-        pytest.param([answer("")], NO_MEMBER_RESPONSE, id="empty"),
-        pytest.param([_blank()], NO_MEMBER_RESPONSE, id="blank"),
+        pytest.param([answer("")], _NO_MEMBER_RESPONSE, id="empty"),
+        pytest.param([_blank()], _NO_MEMBER_RESPONSE, id="blank"),
         pytest.param([calls(tool_call("echo", "call-x", text="x")), _silent()], "x", id="tool-only"),
     ],
 )

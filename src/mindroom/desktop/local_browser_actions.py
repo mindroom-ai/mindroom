@@ -59,7 +59,7 @@ _UPLOAD_ALLOWED_PARAMS = frozenset({"paths", "ref", "inputRef", "element", "targ
 _DIALOG_ALLOWED_PARAMS = frozenset({"accept", "promptText", "targetId", "timeoutMs"})
 
 
-class LocalBrowserActionHost(Protocol):
+class _LocalBrowserActionHost(Protocol):
     """Minimal host surface needed by stateless desktop browser action runners."""
 
     output_dir: Path
@@ -130,7 +130,7 @@ def _apply_observation_payload(payload: dict[str, object], obs: dict[str, Any] |
     payload.update(bounded)
 
 
-async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_open(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Open a validated URL in a new bridge-owned tab (background by default unless ``focus=True``)."""
     reject_unexpected_browser_params(parameters, _OPEN_ALLOWED_PARAMS)
     focus = optional_browser_bool(parameters, "focus") is True
@@ -166,7 +166,7 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
     return BrowserProviderResult(payload)
 
 
-async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_focus(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Focus one explicitly targeted live tab and bind it as active."""
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
     resolved_id, tab = await host.require_bound_tab(
@@ -186,14 +186,14 @@ async def _run_focus(host: LocalBrowserActionHost, parameters: dict[str, object]
     )
 
 
-async def _run_close(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_close(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Close one bound live tab and retire its target ID."""
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
     resolved_id = await _close_target(host, optional_browser_str(parameters, "targetId"), action="close")
     return BrowserProviderResult({**host.base_payload("close", running=True), "targetId": resolved_id})
 
 
-async def _close_target(host: LocalBrowserActionHost, requested_id: str | None, *, action: str) -> str:
+async def _close_target(host: _LocalBrowserActionHost, requested_id: str | None, *, action: str) -> str:
     async def do_close() -> str:
         if (closed_id := await host.close_extension_tab(requested_id, action=action)) is not None:
             return closed_id
@@ -235,7 +235,7 @@ def _optional_max_width(parameters: dict[str, object]) -> int | None:
     return snake if snake is not None else camel
 
 
-async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_navigate(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Navigate one bound live tab to a validated URL, settling and optionally returning a snapshot."""
     reject_unexpected_browser_params(parameters, _NAVIGATE_ALLOWED_PARAMS)
     observation = _optional_observation(parameters)
@@ -267,7 +267,7 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
     return BrowserProviderResult(payload)
 
 
-async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_snapshot(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Capture a bounded AI or ARIA snapshot from one bound tab."""
     reject_unexpected_browser_params(parameters, _SNAPSHOT_ALLOWED_PARAMS)
     max_chars = optional_browser_nonnegative_int(parameters, "maxChars")
@@ -319,7 +319,7 @@ async def _run_snapshot(host: LocalBrowserActionHost, parameters: dict[str, obje
     return BrowserProviderResult(payload)
 
 
-async def _run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_screenshot(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Capture a validated PNG/JPEG screenshot from one bound tab."""
     reject_unexpected_browser_params(parameters, _SCREENSHOT_ALLOWED_PARAMS)
     full_page = optional_browser_bool(parameters, "fullPage") or False
@@ -355,7 +355,7 @@ async def _run_screenshot(host: LocalBrowserActionHost, parameters: dict[str, ob
     )
 
 
-async def _run_console(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_console(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Collect bounded console entries across all tabs or one bound tab."""
     reject_unexpected_browser_params(parameters, frozenset({"targetId", "level"}))
     requested_target_id = optional_browser_str(parameters, "targetId")
@@ -390,7 +390,7 @@ async def _run_console(host: LocalBrowserActionHost, parameters: dict[str, objec
     return BrowserProviderResult(payload)
 
 
-async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_dialog(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Arm how the next dialog on one bound tab should be answered."""
     reject_unexpected_browser_params(parameters, _DIALOG_ALLOWED_PARAMS)
     accept = optional_browser_bool(parameters, "accept") or False
@@ -427,7 +427,7 @@ async def _run_dialog(host: LocalBrowserActionHost, parameters: dict[str, object
     return BrowserProviderResult(payload)
 
 
-async def _run_pdf(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_pdf(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Render one bound tab to a 0o600 PDF artifact beneath ``host.output_dir``."""
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="pdf")
@@ -443,7 +443,7 @@ async def _run_pdf(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     )
 
 
-async def _run_upload(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_upload(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Stage descriptor-confined local files and attach them to a file input on one bound tab."""
     reject_unexpected_browser_params(parameters, _UPLOAD_ALLOWED_PARAMS)
     raw_paths = parameters.get("paths")
@@ -538,7 +538,7 @@ def _parse_act_parameters(
 
 
 def _build_act_payload(
-    host: LocalBrowserActionHost,
+    host: _LocalBrowserActionHost,
     *,
     kind: str,
     target_id: str,
@@ -560,7 +560,7 @@ def _hide_failed_batch_snapshot(tab: pc.BrowserTabState, observation: dict[str, 
         tab.snapshot_baseline = replace(tab.snapshot_baseline, truncated=True)
 
 
-async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
+async def _run_act(host: _LocalBrowserActionHost, parameters: dict[str, object]) -> BrowserProviderResult:
     """Validate and execute one ``act`` request (or ``batch``) on a bound live tab."""
     request, requested_target_id, observation, settle_ms = _parse_act_parameters(parameters)
     try:
@@ -614,7 +614,7 @@ async def _run_act(host: LocalBrowserActionHost, parameters: dict[str, object]) 
 
 
 async def run_tab_state(
-    host: LocalBrowserActionHost,
+    host: _LocalBrowserActionHost,
     action: str,
     *,
     include_tab_count: bool,
@@ -641,7 +641,7 @@ async def run_tab_state(
     return BrowserProviderResult(payload)
 
 
-ACTION_HANDLERS: dict[str, Callable[[LocalBrowserActionHost, dict[str, object]], Awaitable[BrowserProviderResult]]] = {
+ACTION_HANDLERS: dict[str, Callable[[_LocalBrowserActionHost, dict[str, object]], Awaitable[BrowserProviderResult]]] = {
     "act": _run_act,
     "close": _run_close,
     "console": _run_console,
@@ -655,4 +655,4 @@ ACTION_HANDLERS: dict[str, Callable[[LocalBrowserActionHost, dict[str, object]],
     "upload": _run_upload,
 }
 
-__all__ = ["ACTION_HANDLERS", "LocalBrowserActionHost", "run_tab_state"]
+__all__ = ["ACTION_HANDLERS", "run_tab_state"]

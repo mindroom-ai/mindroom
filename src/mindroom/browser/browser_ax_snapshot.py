@@ -40,9 +40,9 @@ if TYPE_CHECKING:
 
     from playwright.async_api import CDPSession, Frame, Page
 
-DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS = 1.5
-DEFAULT_AX_FRAME_TIMEOUT_SECONDS = 0.5
-DEFAULT_AX_TOTAL_TIMEOUT_SECONDS = 2.5
+_DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS = 1.5
+_DEFAULT_AX_FRAME_TIMEOUT_SECONDS = 0.5
+_DEFAULT_AX_TOTAL_TIMEOUT_SECONDS = 2.5
 _MAX_CDP_AX_DOM_NODES = 40_000
 _OOPIF_BATCH_SIZE = 6
 
@@ -702,9 +702,9 @@ async def capture_cdp_ax_snapshot(
     interactive_only: bool,
     selector: str | None = None,
     warm_cdp: WarmCDPSession | None = None,
-    main_frame_timeout_s: float = DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS,
-    per_frame_timeout_s: float = DEFAULT_AX_FRAME_TIMEOUT_SECONDS,
-    total_timeout_s: float = DEFAULT_AX_TOTAL_TIMEOUT_SECONDS,
+    main_frame_timeout_s: float = _DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS,
+    per_frame_timeout_s: float = _DEFAULT_AX_FRAME_TIMEOUT_SECONDS,
+    total_timeout_s: float = _DEFAULT_AX_TOTAL_TIMEOUT_SECONDS,
 ) -> CapturedAXSnapshot | _AXFailureReason:
     """Capture a page snapshot via CDP or return a short reason for DOM fallback."""
     new_cdp_session = getattr(getattr(page, "context", None), "new_cdp_session", None)
@@ -737,9 +737,6 @@ async def capture_cdp_ax_snapshot(
 
 
 __all__ = [
-    "DEFAULT_AX_FRAME_TIMEOUT_SECONDS",
-    "DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS",
-    "DEFAULT_AX_TOTAL_TIMEOUT_SECONDS",
     "REDACTED_VALUE",
     "CapturedAXSnapshot",
     "SnapshotElement",

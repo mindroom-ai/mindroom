@@ -83,8 +83,6 @@ __all__ = [
     "CredentialLayers",
     "CredentialsManager",
     "CredentialsUnreadableError",
-    "StoredCredentialsUpdate",
-    "WorkerCredentialPathError",
     "credential_layers",
     "delete_scoped_credentials",
     "get_runtime_credentials_manager",
@@ -117,7 +115,7 @@ _credentials_managers: dict[_CredentialsManagerKey, CredentialsManager] = {}
 _credentials_manager_lock = threading.Lock()
 
 
-class WorkerCredentialPathError(RuntimeError):
+class _WorkerCredentialPathError(RuntimeError):
     """Raised when a worker credential directory is not a real directory."""
 
 
@@ -335,7 +333,7 @@ def _validate_worker_credential_directories(worker_root: Path, credential_paths:
     root_mode = _lstat_mode(worker_root)
     if root_mode is not None and not stat.S_ISDIR(root_mode):
         msg = f"Worker root '{worker_root}' is not a directory"
-        raise WorkerCredentialPathError(msg)
+        raise _WorkerCredentialPathError(msg)
     for path in credential_paths:
         _drop_planted_entry(path)
 
@@ -347,7 +345,7 @@ def _lstat_mode(path: Path) -> int | None:
         return None
     except OSError as exc:
         msg = f"Cannot inspect worker credential path '{path}'"
-        raise WorkerCredentialPathError(msg) from exc
+        raise _WorkerCredentialPathError(msg) from exc
 
 
 def _drop_planted_entry(path: Path) -> None:
@@ -363,7 +361,7 @@ def _drop_planted_entry(path: Path) -> None:
         return
     except OSError as exc:
         msg = f"Cannot remove the entry at worker credential path '{path}'"
-        raise WorkerCredentialPathError(msg) from exc
+        raise _WorkerCredentialPathError(msg) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,7 +866,7 @@ class _SavedDocumentsRemoval:
 
 
 @dataclass(frozen=True, slots=True)
-class StoredCredentialsUpdate:
+class _StoredCredentialsUpdate:
     """How one update across every credential store went."""
 
     rewritten: int
@@ -879,7 +877,7 @@ def update_stored_service_credentials(
     runtime_paths: RuntimePaths,
     service: str,
     update: Callable[[dict[str, Any]], dict[str, Any] | None],
-) -> StoredCredentialsUpdate:
+) -> _StoredCredentialsUpdate:
     """Rewrite one service's document in the primary store and every existing worker store.
 
     ``update`` returns the replacement document, or None to leave that store unchanged.
@@ -910,7 +908,7 @@ def update_stored_service_credentials(
         if updated is not None:
             manager._save_credentials_file(normalized_service, credentials_path, updated)
             rewritten += 1
-    return StoredCredentialsUpdate(rewritten=rewritten, unreadable=unreadable)
+    return _StoredCredentialsUpdate(rewritten=rewritten, unreadable=unreadable)
 
 
 @dataclass(frozen=True, slots=True)

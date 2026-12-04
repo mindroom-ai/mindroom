@@ -57,7 +57,7 @@ from mindroom.reply_presentation import (
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt, ResponsePausedForApproval
-from mindroom.streaming import StreamingResponse
+from mindroom.streaming import _StreamingResponse
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StructuredStreamChunk,
@@ -930,9 +930,9 @@ async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> 
             release_first.set()
         return CompletedApprovalRun("Approved answer.", {})
 
-    direct_transport_allowed = StreamingResponse._direct_transport_allowed
+    direct_transport_allowed = _StreamingResponse._direct_transport_allowed
 
-    async def hold_first_captured_edit(streaming: StreamingResponse) -> bool:
+    async def hold_first_captured_edit(streaming: _StreamingResponse) -> bool:
         if resuming and not first_captured.is_set():
             first_captured.set()
             await asyncio.wait_for(release_first.wait(), timeout=5)
@@ -977,7 +977,7 @@ async def test_a_resume_records_each_edit_below_earlier_work(tmp_path: Path) -> 
             ),
             patch.object(type(runner.approvals), "_continue_entity_call", AsyncMock(side_effect=resume_with_progress)),
             patch.object(ReplyStore, "write_ahead", record_write_ahead),
-            patch.object(StreamingResponse, "_direct_transport_allowed", hold_first_captured_edit),
+            patch.object(_StreamingResponse, "_direct_transport_allowed", hold_first_captured_edit),
         ):
             await runner.generate_response(_plain_request(_target()))
 

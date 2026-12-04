@@ -45,9 +45,9 @@ from mindroom.usage.provider_limits import (
     AgentUsage7d,
     DailyAccountUsage,
     ModelUsage7d,
-    ProviderLimitAccount,
-    ProviderUsageSnapshot,
     TokenMix,
+    _ProviderLimitAccount,
+    _ProviderUsageSnapshot,
     fit_to_device_budget,
     get_provider_usage_snapshot,
 )
@@ -63,8 +63,8 @@ FIXED_NOW = datetime(2026, 11, 23, 20, 0, 0, tzinfo=UTC)
 
 @pytest.fixture(autouse=True)
 def _clean_stores() -> None:
-    limit_store.clear()
-    provider_limits.clear_cache()
+    limit_store._clear()
+    provider_limits._clear_cache()
 
 
 type _DailyScan = tuple[tuple[UsageDailyBreakdownRow, ...], dict[str, tuple[UsageDailyBreakdownRow, ...]]]
@@ -110,11 +110,11 @@ def _make_fake_claude_cli(tmp_path: Path, body: str) -> Path:
 def test_wire_contract_fixture_round_trip() -> None:
     """ProviderUsageSnapshot.to_dict matches the locked wire contract fixture verbatim."""
     expected = json.loads(CONTRACT_FIXTURE.read_text(encoding="utf-8"))
-    snapshot = ProviderUsageSnapshot(
+    snapshot = _ProviderUsageSnapshot(
         checked_at="2026-11-23T20:00:00Z",
         partial=False,
         accounts=(
-            ProviderLimitAccount(
+            _ProviderLimitAccount(
                 id="claude_code:default",
                 provider="claude_code",
                 display_name="Claude Code",
@@ -147,7 +147,7 @@ def test_wire_contract_fixture_round_trip() -> None:
                 cost_estimated=False,
                 token_mix_7d=TokenMix(12400000, 1800000, 18500000, 2100000),
             ),
-            ProviderLimitAccount(
+            _ProviderLimitAccount(
                 id="codex:default",
                 provider="codex",
                 display_name="Codex",
@@ -180,7 +180,7 @@ def test_wire_contract_fixture_round_trip() -> None:
                 cost_estimated=False,
                 token_mix_7d=TokenMix(1800000, 700000, 7300000, 0),
             ),
-            ProviderLimitAccount(
+            _ProviderLimitAccount(
                 id="openrouter:1",
                 provider="openrouter",
                 display_name="OpenRouter",
@@ -204,7 +204,7 @@ def test_wire_contract_fixture_round_trip() -> None:
                 cost_estimated=True,
                 token_mix_7d=TokenMix(2100000, 900000, 3400000, 0),
             ),
-            ProviderLimitAccount(
+            _ProviderLimitAccount(
                 id="anthropic:default",
                 provider="anthropic",
                 display_name="Anthropic",
@@ -400,7 +400,7 @@ def test_limit_store_codex_and_claude_parsing(monkeypatch: pytest.MonkeyPatch) -
     ]
 
     # Bounded LRU promotes accessed entries and evicts the least recently used scope.
-    limit_store.clear()
+    limit_store._clear()
     monkeypatch.setattr(limit_store, "_MAX_SCOPES", 2)
     for scope in ("scope-1", "scope-2"):
         limit_store.record_codex_headers(scope, {"x-codex-primary-used-percent": "10"}, now=FIXED_NOW)
@@ -488,7 +488,7 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
 
     def _handler(request: httpx.Request) -> httpx.Response:
         seen_urls.append((str(request.url), dict(request.headers)))
-        if str(request.url) == provider_probes.CODEX_USAGE_URL:
+        if str(request.url) == provider_probes._CODEX_USAGE_URL:
             assert request.headers["authorization"] == "Bearer codex-tok"
             assert request.headers["chatgpt-account-id"] == "acct-42"
             return httpx.Response(
@@ -505,7 +505,7 @@ async def test_codex_openrouter_and_payg_probes_and_gateway_guard(
                     },
                 },
             )
-        if str(request.url) == provider_probes.OPENROUTER_KEY_URL:
+        if str(request.url) == provider_probes._OPENROUTER_KEY_URL:
             if request.headers["authorization"] == "Bearer sk-or-capped":
                 return httpx.Response(
                     200,
@@ -606,7 +606,7 @@ async def test_openrouter_limits_only_probe_the_default_authority(
         now=FIXED_NOW,
     )
 
-    assert [str(request.url) for request in requests] == ([provider_probes.OPENROUTER_KEY_URL] if should_probe else [])
+    assert [str(request.url) for request in requests] == ([provider_probes._OPENROUTER_KEY_URL] if should_probe else [])
 
 
 @pytest.mark.parametrize(
@@ -649,7 +649,7 @@ async def test_openai_on_openrouter_probes_with_effective_header_auth(
     )
     await get_provider_usage_snapshot(config=Config(models={"default": model}), runtime_paths=paths, now=FIXED_NOW)
     assert [(str(request.url), request.headers["Authorization"]) for request in sent] == (
-        [(provider_probes.OPENROUTER_KEY_URL, expected)] if expected else []
+        [(provider_probes._OPENROUTER_KEY_URL, expected)] if expected else []
     )
 
 
@@ -732,12 +732,12 @@ async def test_ai_policy_reload_blocks_provider_limit_probes_but_keeps_attribute
     _mock_httpx(monkeypatch, handle)
     before = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
     assert before.accounts[0].windows
-    assert calls == [provider_probes.OPENROUTER_KEY_URL]
+    assert calls == [provider_probes._OPENROUTER_KEY_URL]
 
     blocked = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
     after = await get_provider_usage_snapshot(config=blocked, runtime_paths=paths, now=FIXED_NOW)
 
-    assert calls == [provider_probes.OPENROUTER_KEY_URL]
+    assert calls == [provider_probes._OPENROUTER_KEY_URL]
     [account] = after.accounts
     assert account.windows == ()
     assert account.unavailable_reason == "unsupported"
@@ -890,7 +890,7 @@ Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
 time.sleep(60)
 """,
     )
-    monkeypatch.setattr(provider_probes, "CLAUDE_PROBE_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(provider_probes, "_CLAUDE_PROBE_TIMEOUT_SECONDS", 0.25)
     limit_store.record_claude_rate_limit(
         str(hung_cli.resolve()),
         rate_limit_type="five_hour",
@@ -1035,7 +1035,7 @@ async def test_7d_filtering_ambiguity_caching_stale_retention_and_budget_cap(
     assert stale_codex.windows[0].used_percent == 20.0
 
     # Codex falls back to passive limit_store windows on probe failure when no prior probe succeeded.
-    provider_limits.clear_cache()
+    provider_limits._clear_cache()
     passive_home = str(tmp_path / "passive-codex")
     limit_store.record_codex_headers(
         normalize_codex_scope_key(passive_home),
@@ -1562,7 +1562,7 @@ async def test_openrouter_anthropic_sdk_env_overrides_ignore_dotenv_and_secret_f
         cfg: Config = config,
         process_env: dict[str, str],
         dotenv_text: str | None = None,
-    ) -> tuple[list[str], ProviderLimitAccount]:
+    ) -> tuple[list[str], _ProviderLimitAccount]:
         seen_auth.clear()
         case_dir = tmp_path / name
         case_dir.mkdir(parents=True, exist_ok=True)
@@ -1695,7 +1695,7 @@ async def test_codex_transient_refresh_error_preserves_last_good_reading_while_a
         raise CodexAuthError(msg, status_code=401)
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        assert request.url == httpx.URL(provider_probes.CODEX_USAGE_URL)
+        assert request.url == httpx.URL(provider_probes._CODEX_USAGE_URL)
         return httpx.Response(
             200,
             json={
@@ -1753,7 +1753,7 @@ def _haiku_day_report(tokens: int) -> _DailyScan:
     return _empty_daily_usage((row,))
 
 
-def _acct(snap: ProviderUsageSnapshot, account_id: str) -> ProviderLimitAccount:
+def _acct(snap: _ProviderUsageSnapshot, account_id: str) -> _ProviderLimitAccount:
     return next(acct for acct in snap.accounts if acct.id == account_id)
 
 
@@ -1806,7 +1806,7 @@ async def test_cold_slow_usage_scan_returns_partial_then_evicts_on_completion(
         return _haiku_day_report(1500)
 
     config, paths, _clock, probe_calls = _setup_async_usage_env(monkeypatch, tmp_path, _slow_collect)
-    monkeypatch.setattr(provider_limits, "USAGE_REPORT_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(provider_limits, "_USAGE_REPORT_WAIT_SECONDS", 0.05)
     try:
         s1, s2 = await asyncio.gather(
             get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW),
@@ -1857,13 +1857,13 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         return _haiku_day_report(4200)
 
     config, paths, clock, _probe_calls = _setup_async_usage_env(monkeypatch, tmp_path, _collect)
-    monkeypatch.setattr(provider_limits, "USAGE_REPORT_WAIT_SECONDS", 5.0)
+    monkeypatch.setattr(provider_limits, "_USAGE_REPORT_WAIT_SECONDS", 5.0)
     loop = asyncio.get_running_loop()
     try:
         s1 = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
         assert (s1.partial, _acct(s1, "anthropic:default").tokens_7d, scan_calls[0]) == (False, 1500, 1)
 
-        clock[0] += provider_limits.USAGE_REPORT_TTL_SECONDS
+        clock[0] += provider_limits._USAGE_REPORT_TTL_SECONDS
         s2 = await asyncio.wait_for(
             get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW),
             timeout=1.0,
@@ -1873,7 +1873,7 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         assert len(inflight) == 1
 
         # force_refresh during the scan reuses the same single-flight refresh; fresh report suppresses cooldown re-scans.
-        clock[0] += provider_limits.REFRESH_COOLDOWN_SECONDS
+        clock[0] += provider_limits._REFRESH_COOLDOWN_SECONDS
         s2_force = await asyncio.wait_for(
             get_provider_usage_snapshot(config=config, runtime_paths=paths, force_refresh=True, now=FIXED_NOW),
             timeout=1.0,
@@ -1886,7 +1886,7 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         assert scan_calls[0] == 2
 
         alt_config = Config(models={"haiku": ModelConfig(provider="anthropic", id="claude-haiku-4-5")})
-        clock[0] += provider_limits.REFRESH_COOLDOWN_SECONDS / 2
+        clock[0] += provider_limits._REFRESH_COOLDOWN_SECONDS / 2
         s_fresh = await get_provider_usage_snapshot(
             config=alt_config,
             runtime_paths=paths,
@@ -1896,7 +1896,7 @@ async def test_stale_while_revalidate_returns_cached_7d_and_refreshes_in_backgro
         assert (s_fresh.accounts[0].tokens_7d, scan_calls[0]) == (4200, 2)
 
         # Once the snapshot cache TTL elapses (even across UTC midnight), cached daily_breakdown serves refreshed totals.
-        clock[0] += provider_limits.CACHE_TTL_SECONDS
+        clock[0] += provider_limits._CACHE_TTL_SECONDS
         next_utc_day = datetime(2026, 11, 24, 0, 5, 0, tzinfo=UTC)
         s3 = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=next_utc_day)
         assert (s3.partial, _acct(s3, "anthropic:default").tokens_7d, scan_calls[0]) == (False, 4200, 2)
@@ -1943,13 +1943,13 @@ async def test_failed_usage_scan_logs_warning_and_degrades_gracefully(
         assert "secret-token-value" not in json.dumps(cold_logs)
 
         # Warm the 7d cache, then let a stale-while-revalidate background refresh fail without failing the snapshot.
-        provider_limits.clear_cache()
+        provider_limits._clear_cache()
         mode[0] = "ok"
         warm_snap = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
         assert _acct(warm_snap, "anthropic:default").tokens_7d == 1500
 
         mode[0] = "stale_fail"
-        clock[0] += provider_limits.USAGE_REPORT_TTL_SECONDS
+        clock[0] += provider_limits._USAGE_REPORT_TTL_SECONDS
         with capture_logs() as stale_logs:
             stale_snap = await get_provider_usage_snapshot(config=config, runtime_paths=paths, now=FIXED_NOW)
             assert (
@@ -2241,7 +2241,7 @@ async def test_net_cache_savings_subtracts_cache_write_premium_and_omits_non_pos
     assert pos_snap.cache_savings_usd_7d == pytest.approx(0.62)
 
     # Write-heavy workload: read discount 50k*1.8=$0.09 < write premium 400k*0.5=$0.20 -> net -$0.11 -> omitted.
-    provider_limits.clear_cache()
+    provider_limits._clear_cache()
     net_negative = (
         UsageDailyBreakdownRow(
             "2026-11-23",
@@ -2373,11 +2373,11 @@ async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12
     assert (len(snapshot.top_models_7d), len(snapshot.top_agents_7d)) == (12, 12)
     assert [a.entity for a in snapshot.top_agents_7d[:4]] == ["agent-infra", "agent-14", "agent-13", "agent-12"]
 
-    empty_wire = ProviderUsageSnapshot(
+    empty_wire = _ProviderUsageSnapshot(
         checked_at="2026-11-23T20:00:00Z",
         partial=False,
         accounts=(
-            ProviderLimitAccount(
+            _ProviderLimitAccount(
                 "anthropic:default",
                 "anthropic",
                 "Anthropic",

@@ -56,9 +56,9 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-BINDING_FILENAME = "event_journal_binding.json"
-BINDING_LOCK_FILENAME = "event_journal_binding.lock"
-IN_USE_LOCK_FILENAME = "event_journal_store.lock"
+_BINDING_FILENAME = "event_journal_binding.json"
+_BINDING_LOCK_FILENAME = "event_journal_binding.lock"
+_IN_USE_LOCK_FILENAME = "event_journal_store.lock"
 
 # Keyed by config path rather than by the whole runtime context: the runtime
 # context carries the resolution environment, which is not part of which
@@ -73,9 +73,9 @@ _OPENED_DATABASES_LOCK = threading.Lock()
 _DESCRIBED_CONNECTION_FIELDS = ("host", "port", "dbname")
 
 
-def event_journal_in_use_lock_path(storage_path: Path) -> Path:
+def _event_journal_in_use_lock_path(storage_path: Path) -> Path:
     """Return the lock a process holds while it has this install's journal open."""
-    return storage_path / "tracking" / IN_USE_LOCK_FILENAME
+    return storage_path / "tracking" / _IN_USE_LOCK_FILENAME
 
 
 def _opened_database(
@@ -155,7 +155,7 @@ def _describe_database(backend: str, database_url: str | None) -> str:
     return _describe_postgres_connection(database_url)
 
 
-def record_opened_event_journal(
+def _record_opened_event_journal(
     journal_config: EventJournalConfig,
     *,
     runtime_paths: RuntimePaths,
@@ -188,19 +188,19 @@ class EventJournalBindingError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class EventJournalBinding:
+class _EventJournalBinding:
     """The event-journal database one install is bound to."""
 
     generation: str
     database: str
 
 
-def event_journal_binding_path(storage_path: Path) -> Path:
+def _event_journal_binding_path(storage_path: Path) -> Path:
     """Return where one install records the journal it is bound to."""
-    return storage_path / "tracking" / BINDING_FILENAME
+    return storage_path / "tracking" / _BINDING_FILENAME
 
 
-def event_journal_binding_lock_path(storage_path: Path) -> Path:
+def _event_journal_binding_lock_path(storage_path: Path) -> Path:
     """Return the lock that makes deciding and publishing a binding one step.
 
     Reading the binding, minting a generation, and publishing it are three
@@ -210,10 +210,10 @@ def event_journal_binding_lock_path(storage_path: Path) -> Path:
     written last survives -- so the loser spends its life writing into a
     database this install is not bound to.
     """
-    return storage_path / "tracking" / BINDING_LOCK_FILENAME
+    return storage_path / "tracking" / _BINDING_LOCK_FILENAME
 
 
-def read_event_journal_binding(storage_path: Path) -> EventJournalBinding | None:
+def _read_event_journal_binding(storage_path: Path) -> _EventJournalBinding | None:
     """Return the recorded binding, or ``None`` when this install has never bound one.
 
     An unreadable or malformed binding is refused rather than treated as
@@ -223,7 +223,7 @@ def read_event_journal_binding(storage_path: Path) -> EventJournalBinding | None
     can leave a partial multi-byte sequence, which is exactly the corruption
     this is here to catch.
     """
-    path = event_journal_binding_path(storage_path)
+    path = _event_journal_binding_path(storage_path)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -242,7 +242,7 @@ def read_event_journal_binding(storage_path: Path) -> EventJournalBinding | None
             "Remove it, then run `mindroom journal adopt` to bind the configured database."
         )
         raise EventJournalBindingError(msg)
-    return EventJournalBinding(generation=generation, database=database)
+    return _EventJournalBinding(generation=generation, database=database)
 
 
 def current_binding_description(storage_path: Path) -> str | None:
@@ -255,13 +255,13 @@ def current_binding_description(storage_path: Path) -> str | None:
     A corrupted file would then buy a gentler prompt than an intact one.
     """
     try:
-        binding = read_event_journal_binding(storage_path)
+        binding = _read_event_journal_binding(storage_path)
     except EventJournalBindingError:
-        return f"a binding this install can no longer read ({event_journal_binding_path(storage_path)})"
+        return f"a binding this install can no longer read ({_event_journal_binding_path(storage_path)})"
     return None if binding is None else binding.database
 
 
-def write_event_journal_binding(storage_path: Path, binding: EventJournalBinding) -> None:
+def _write_event_journal_binding(storage_path: Path, binding: _EventJournalBinding) -> None:
     """Publish the journal this install is bound to, replacing any previous binding.
 
     Durable rather than merely renamed. A binding that comes back from a crash
@@ -280,14 +280,14 @@ def write_event_journal_binding(storage_path: Path, binding: EventJournalBinding
     a network filesystem are outside what this guarantees.
     """
     write_json_file_durable(
-        event_journal_binding_path(storage_path),
+        _event_journal_binding_path(storage_path),
         {"generation": binding.generation, "database": binding.database},
         indent=2,
         trailing_newline=True,
     )
 
 
-def event_journal_sqlite_path(storage_path: Path) -> Path:
+def _event_journal_sqlite_path(storage_path: Path) -> Path:
     """Return the SQLite journal one storage root uses."""
     return storage_path / "tracking" / "event_journal.db"
 
@@ -301,13 +301,13 @@ def _probe_generation(
     """Return the configured database's generation without creating anything in it."""
     if journal_config.backend == "postgres":
         return probe_postgres_generation(journal_config.resolve_postgres_database_url(runtime_paths))
-    return probe_sqlite_generation(event_journal_sqlite_path(storage_path))
+    return probe_sqlite_generation(_event_journal_sqlite_path(storage_path))
 
 
 def _refuse_foreign_generation(
     generation: str | None,
     *,
-    binding: EventJournalBinding,
+    binding: _EventJournalBinding,
     description: str,
 ) -> str:
     """Return the generation, or raise the refusal it earns.
@@ -345,9 +345,9 @@ def _open_store(
     store = (
         EventJournalStore.open_postgres(journal_config.resolve_postgres_database_url(runtime_paths))
         if journal_config.backend == "postgres"
-        else EventJournalStore.open_sqlite(event_journal_sqlite_path(storage_path))
+        else EventJournalStore.open_sqlite(_event_journal_sqlite_path(storage_path))
     )
-    record_opened_event_journal(journal_config, runtime_paths=runtime_paths)
+    _record_opened_event_journal(journal_config, runtime_paths=runtime_paths)
     return store
 
 
@@ -415,7 +415,7 @@ def open_event_journal(
     one. Shared advisory locks on separate descriptors coexist, and the root
     stays claimed until the last of them is released.
     """
-    binding = read_event_journal_binding(storage_path)
+    binding = _read_event_journal_binding(storage_path)
     if binding is not None:
         _refuse_foreign_generation(
             _probe_generation(journal_config, runtime_paths=runtime_paths, storage_path=storage_path),
@@ -425,7 +425,7 @@ def open_event_journal(
     store = _open_store(journal_config, runtime_paths=runtime_paths, storage_path=storage_path)
     return OpenEventJournal(
         store=store,
-        _in_use_lock=acquire_shared_file_lock(event_journal_in_use_lock_path(storage_path)),
+        _in_use_lock=acquire_shared_file_lock(_event_journal_in_use_lock_path(storage_path)),
     )
 
 
@@ -444,13 +444,13 @@ async def bind_event_journal(
     async moment here, so this is where they find out.
     """
     description = describe_event_journal(journal_config, runtime_paths)
-    async with async_exclusive_file_lock(event_journal_binding_lock_path(storage_path)):
-        binding = read_event_journal_binding(storage_path)
+    async with async_exclusive_file_lock(_event_journal_binding_lock_path(storage_path)):
+        binding = _read_event_journal_binding(storage_path)
         if binding is None:
             generation = await store.generation(new_generation=uuid.uuid4().hex)
-            write_event_journal_binding(
+            _write_event_journal_binding(
                 storage_path,
-                EventJournalBinding(generation=generation, database=description),
+                _EventJournalBinding(generation=generation, database=description),
             )
             logger.info("event_journal_bound", database=description)
             return generation
@@ -486,8 +486,8 @@ async def adopt_event_journal(
     root on a network filesystem may not carry one across hosts.
     """
     description = describe_event_journal(journal_config, runtime_paths)
-    async with async_exclusive_file_lock(event_journal_binding_lock_path(storage_path)):
-        if not force and file_lock_is_held(event_journal_in_use_lock_path(storage_path)):
+    async with async_exclusive_file_lock(_event_journal_binding_lock_path(storage_path)):
+        if not force and file_lock_is_held(_event_journal_in_use_lock_path(storage_path)):
             msg = (
                 "Another process still has this install's event journal open, and it will go on writing "
                 "to the database it started with. Adopting now would split this install's history in two. "
@@ -499,19 +499,15 @@ async def adopt_event_journal(
             generation = await store.generation(new_generation=uuid.uuid4().hex)
         finally:
             await store.close()
-        write_event_journal_binding(
+        _write_event_journal_binding(
             storage_path,
-            EventJournalBinding(generation=generation, database=description),
+            _EventJournalBinding(generation=generation, database=description),
         )
     logger.info("event_journal_adopted", database=description)
     return generation
 
 
 __all__ = [
-    "BINDING_FILENAME",
-    "BINDING_LOCK_FILENAME",
-    "IN_USE_LOCK_FILENAME",
-    "EventJournalBinding",
     "EventJournalBindingError",
     "OpenEventJournal",
     "adopt_event_journal",
@@ -519,13 +515,6 @@ __all__ = [
     "current_binding_description",
     "describe_event_journal",
     "describe_in_force_event_journal",
-    "event_journal_binding_lock_path",
-    "event_journal_binding_path",
-    "event_journal_in_use_lock_path",
-    "event_journal_sqlite_path",
     "open_event_journal",
     "pending_event_journal_restart",
-    "read_event_journal_binding",
-    "record_opened_event_journal",
-    "write_event_journal_binding",
 ]

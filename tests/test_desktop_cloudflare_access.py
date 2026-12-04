@@ -17,8 +17,8 @@ from aiohttp.test_utils import TestServer
 
 from mindroom.desktop.cloudflare_access import (
     CloudflareAccessError,
-    CloudflareAccessHeaders,
-    CloudflareAccessTokenProvider,
+    _CloudflareAccessHeaders,
+    _CloudflareAccessTokenProvider,
     cloudflare_access_headers,
 )
 from mindroom.desktop.session import DesktopMatrixSession, _open_owned_session
@@ -75,12 +75,12 @@ async def test_request_headers_cache_current_token_and_reauthenticate_after_expi
         return next(results)
 
     monkeypatch.setattr("mindroom.desktop.cloudflare_access.subprocess.run", run)
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
         clock=lambda: now[0],
     )
-    headers = CloudflareAccessHeaders(provider, {"X-Static": "value"})
+    headers = _CloudflareAccessHeaders(provider, {"X-Static": "value"})
 
     await headers.prepare()
     assert dict(headers) == {"X-Static": "value", "cf-access-token": first_token}
@@ -118,7 +118,7 @@ def test_cloudflare_access_rejects_duplicate_token_header(monkeypatch: pytest.Mo
 
 def test_nio_config_preserves_request_time_access_headers() -> None:
     """Long-running Matrix client resolves the mapping again for every HTTP request."""
-    headers = CloudflareAccessHeaders(_TestTokenProvider("current-token"))
+    headers = _CloudflareAccessHeaders(_TestTokenProvider("current-token"))
 
     config = matrix_client_config(http_headers=headers)
 
@@ -129,7 +129,7 @@ def test_nio_config_preserves_request_time_access_headers() -> None:
 async def test_nio_refreshes_access_header_for_each_transport_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
     """An expired JWT is refreshed during nio's internal transport retry."""
     provider = _TestTokenProvider("first-token", "second-token")
-    headers = CloudflareAccessHeaders(provider)
+    headers = _CloudflareAccessHeaders(provider)
     client = MindRoomAsyncClient(
         "https://matrix.example.org",
         config=matrix_client_config(http_headers=headers),
@@ -175,7 +175,7 @@ async def test_desktop_device_client_prepares_access_header_before_first_request
         session,
         runtime_paths=make_runtime_paths(tmp_path),
         allow_create=True,
-        http_headers=CloudflareAccessHeaders(provider),
+        http_headers=_CloudflareAccessHeaders(provider),
     )
     sent_tokens: list[str] = []
 
@@ -202,7 +202,7 @@ async def test_desktop_device_client_prepares_access_header_before_first_request
 @pytest.mark.asyncio
 async def test_access_header_lookup_is_case_insensitive() -> None:
     """HTTP casing does not affect lookup of the dynamic Access header."""
-    headers = CloudflareAccessHeaders(_TestTokenProvider("current-token"))
+    headers = _CloudflareAccessHeaders(_TestTokenProvider("current-token"))
 
     await headers.prepare()
 
@@ -223,7 +223,7 @@ def test_failed_token_read_never_exposes_stdout(monkeypatch: pytest.MonkeyPatch)
         "mindroom.desktop.cloudflare_access.subprocess.run",
         lambda *_args, **_kwargs: next(results),
     )
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
     )
@@ -254,7 +254,7 @@ def test_cloudflare_access_rejects_invalid_token_after_login(
         "mindroom.desktop.cloudflare_access.subprocess.run",
         lambda *_args, **_kwargs: next(results),
     )
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
         clock=lambda: 100.0,
@@ -286,7 +286,7 @@ async def test_access_credentials_are_not_forwarded_to_a_redirect_origin(*, inte
         trusted.router.add_get("/", redirect)
         async with TestServer(trusted) as trusted_origin:
             static = {"X-Machine-Credential": "fixture"}
-            headers = CloudflareAccessHeaders(_TestTokenProvider("fixture-jwt"), static) if interactive else static
+            headers = _CloudflareAccessHeaders(_TestTokenProvider("fixture-jwt"), static) if interactive else static
             client = MindRoomAsyncClient(
                 str(trusted_origin.make_url("")).rstrip("/"),
                 "@desktop:example.org",

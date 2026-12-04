@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
-    from mindroom.teams.envelope import TeamStreamChunk
+    from mindroom.teams.envelope import _TeamStreamChunk
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -156,7 +156,7 @@ def delegate(call_id: str, member_id: str, task: str) -> list[ScriptStep]:
     return calls(tool_call("delegate_task_to_member", call_id, member_id=member_id, task=task), metrics=usage(40, 4))
 
 
-def rendered(chunk: TeamStreamChunk) -> str:
+def rendered(chunk: _TeamStreamChunk) -> str:
     """Return the text one streamed chunk shows."""
     if isinstance(chunk, StructuredStreamChunk):
         return chunk.content
@@ -318,9 +318,9 @@ class TeamTurn:
         *,
         message: str = "Hello",
         ctx: ResponseTurnContext | None = None,
-        chunks: list[TeamStreamChunk] | None = None,
+        chunks: list[_TeamStreamChunk] | None = None,
         **kwargs: Any,  # noqa: ANN401
-    ) -> list[TeamStreamChunk]:
+    ) -> list[_TeamStreamChunk]:
         """Stream one team reply as the response runner does and return its chunks.
 
         ``chunks`` collects them as they arrive, so a reply that pauses, which raises, keeps the chunks it sent first.

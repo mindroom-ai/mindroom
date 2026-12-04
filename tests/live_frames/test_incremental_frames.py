@@ -28,7 +28,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
-from mindroom.streaming import StreamingResponse
+from mindroom.streaming import _StreamingResponse
 from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry
 from mindroom.tool_system.runtime_context import WorkerProgressEvent
 from mindroom.workers.models import WorkerReadyProgress
@@ -57,7 +57,7 @@ def _streaming(
     *,
     encrypted: bool = False,
     replaces_text: bool = False,
-) -> StreamingResponse:
+) -> _StreamingResponse:
     async def _noop(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
         return DeliveredMatrixEvent(event_id="$reply", content_sent={})
 
@@ -66,7 +66,7 @@ def _streaming(
     runtime_paths = runtime_paths_for(config)
     compactions = ReplyCompactions()
     hooks = FakeReplyRecords(send=_noop).hooks()
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         target,
         config,
         runtime_paths,
@@ -107,14 +107,14 @@ def _entry(index: int, kind: str = "completed") -> ToolTraceEntry:
     )
 
 
-def _commit(streaming: StreamingResponse) -> None:
+def _commit(streaming: _StreamingResponse) -> None:
     snapshot = streaming._delivery_snapshot(allow_empty_progress=True)
     assert snapshot is not None
     streaming._mark_delivery_committed(streaming_module._prepare_delivery_from_snapshot(snapshot))
 
 
 def _start(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     tracker: StreamingToolTracker,
     tool_call_id: str,
     cmd: str = "x",
@@ -132,7 +132,7 @@ def _start(
 
 
 def _complete(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     tracker: StreamingToolTracker,
     tool_call_id: str,
     result: str = "ok",
@@ -186,21 +186,21 @@ class _Harness:
 
         monkeypatch.setattr(publisher_module, "send_live_frame", _send)
 
-    async def tick(self, streaming: StreamingResponse, dt: float = 0.1) -> LiveSendOutcome | None:
+    async def tick(self, streaming: _StreamingResponse, dt: float = 0.1) -> LiveSendOutcome | None:
         self.now += dt
         assert streaming.live is not None
         state = streaming.live_state()
         assert state is not None
         return await streaming.live._send_next(*state)
 
-    async def check(self, streaming: StreamingResponse, *, expect: bool) -> dict[str, object] | None:
+    async def check(self, streaming: _StreamingResponse, *, expect: bool) -> dict[str, object] | None:
         before = len(self.sent)
         await self.tick(streaming)
         assert len(self.sent) == before + int(expect)
         return self.sent[-1] if expect else None
 
 
-def _oracle_docs(streaming: StreamingResponse) -> tuple[str, LiveDocs]:
+def _oracle_docs(streaming: _StreamingResponse) -> tuple[str, LiveDocs]:
     assert streaming.event_id is not None
     display = streaming_module._visible_text(
         streaming.accumulated_text,
@@ -264,7 +264,7 @@ class _Oracle:
         self.last_sent: LiveDocs | None = None
         self.sent: list[dict[str, object]] = []
 
-    def step(self, now: float, streaming: StreamingResponse, outcome: LiveSendOutcome) -> None:
+    def step(self, now: float, streaming: _StreamingResponse, outcome: LiveSendOutcome) -> None:
         reply_event_id, docs = _oracle_docs(streaming)
 
         def fits(frame: dict[str, object]) -> bool:
@@ -426,7 +426,7 @@ async def test_class_level_fits_monkeypatch_uses_bisect_fallback(monkeypatch: py
 
 def _rand_tool(
     rng: random.Random,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     tracker: StreamingToolTracker,
     seq: list[int],
     step: int,
@@ -473,7 +473,7 @@ def _rand_tool(
         seq[0] += count
 
 
-def _rand_sideband(rng: random.Random, streaming: StreamingResponse, compaction_ids: list[str], step: int) -> None:
+def _rand_sideband(rng: random.Random, streaming: _StreamingResponse, compaction_ids: list[str], step: int) -> None:
     assert streaming.compactions is not None
     if rng.random() < 0.5:
         choice = rng.randrange(5)
@@ -500,7 +500,7 @@ def _rand_sideband(rng: random.Random, streaming: StreamingResponse, compaction_
 
 def _rand_meta(
     rng: random.Random,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     tracker: StreamingToolTracker,
     compaction_ids: list[str],
     step: int,

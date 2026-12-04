@@ -339,7 +339,7 @@ async def compact_scope_history(
             model=summary_model.model.identity.id,
         )
         after_tokens = await asyncio.to_thread(estimate_tokens, session=session)
-        outcome = await report_committed(
+        outcome = await _report_committed(
             CompactionOutcome(
                 mode=mode,
                 session_id=session.session_id,
@@ -466,7 +466,7 @@ async def commit_compaction(
         if on_commit is not None:
             on_commit()
         reported = await run_coroutine_until_complete(
-            report_committed(
+            _report_committed(
                 outcome,
                 scope=scope,
                 transcript=transcript,
@@ -715,7 +715,7 @@ async def compact_running_turn(
     )
 
 
-async def report_committed(
+async def _report_committed(
     outcome: CompactionOutcome,
     *,
     scope: HistoryScope,
@@ -762,6 +762,5 @@ __all__ = [
     "emit_compaction_hook",
     "iso_utc_now",
     "projected_messages_transcript",
-    "report_committed",
     "scope_usage_recorder",
 ]

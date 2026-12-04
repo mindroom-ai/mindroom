@@ -37,7 +37,7 @@ from mindroom.event_journal import ApprovalCall, ApprovalDecision
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.orchestration import tool_job_runtime as coordinator_module
-from mindroom.tool_jobs.execution import wait_mode
+from mindroom.tool_jobs.execution import _wait_mode
 from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -1426,7 +1426,7 @@ async def test_workflow_peers_refuses_caller_outside_bound_run(stack: WorkflowSt
             assert peer_tools is not None
             tools = toolkit_job_tools(peer_tools, authored_name="workflow_peers")
             job_tool = tools["send_peer_message"]
-            assert wait_mode(job_tool, depth=0, context=stack.context) == "native"
+            assert _wait_mode(job_tool, depth=0, context=stack.context) == "native"
             stack.coordinator._authorize_execution(owner_a, job_tool)
             stack.coordinator._authorize_execution(owner_a, tools["ask_user"])
             with pytest.raises(JobAccessError, match="no longer authorized"):

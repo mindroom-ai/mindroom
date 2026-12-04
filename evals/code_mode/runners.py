@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from nio import AsyncClient
 
     from mindroom.agent_cli.session import TurnToolRegistry
-    from mindroom.agent_loop.model_loop import LoopEvent, LoopHooks
+    from mindroom.agent_loop.model_loop import LoopHooks, _LoopEvent
     from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
     from mindroom.ai import TurnResult
@@ -513,7 +513,7 @@ def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[
         request_template: ModelRequest,
         resumed: Sequence[RunRequirement] | None = None,
         nested_host: NestedToolHost | None = None,
-    ) -> AsyncIterator[LoopEvent]:
+    ) -> AsyncIterator[_LoopEvent]:
         if result.arm in ("mindroom_monty", "mindroom_monty_only") and "code_mode" not in tools.functions:
             msg = "Code Mode tool was not built; install mindroom[code_mode]"
             raise RuntimeError(msg)

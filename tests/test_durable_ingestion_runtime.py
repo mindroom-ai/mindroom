@@ -31,7 +31,7 @@ from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal import DeliveryStage, EventClass, EventKind, RoomMembershipPosition
 from mindroom.hooks import EVENT_BOT_READY, HookRegistry, hook
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix.media import transport_closed_for_shutdown
 from mindroom.matrix.personal_rooms import PersonalRoomService
@@ -119,7 +119,7 @@ async def test_personal_room_reconciliation_does_not_delay_sync_ack(
     preparation = None
     try:
         async with asyncio.timeout(2):
-            await consume_one_ingestion_batch(
+            await _consume_one_ingestion_batch(
                 session,
                 principal,
                 account_id=bot.agent_user.user_id,
@@ -218,7 +218,7 @@ async def test_slow_first_frame_side_effect_does_not_delay_a_stewards_dispatch( 
     async def pump() -> None:
         """Consume the first frame, then the batch behind it, waking the dispatcher as the pump does."""
         for following in (next_batch, None):
-            await consume_one_ingestion_batch(
+            await _consume_one_ingestion_batch(
                 session,
                 principal,
                 account_id=bot.agent_user.user_id,
@@ -438,7 +438,7 @@ async def _consume_frame(bot: AgentBot, session: DurableSync, frame: bytes) -> N
     try:
         async with asyncio.timeout(30):
             while not completed:
-                facts = await consume_one_ingestion_batch(
+                facts = await _consume_one_ingestion_batch(
                     session,
                     bot.journal_principal(),
                     account_id=bot.agent_user.user_id,
@@ -483,7 +483,7 @@ async def _consume_repaired_frame(
                 batch = await session.next_batch()
                 if batch is not None:
                     seen.extend(batch.records)
-                facts = await consume_one_ingestion_batch(
+                facts = await _consume_one_ingestion_batch(
                     session,
                     bot.journal_principal(),
                     account_id=bot.matrix_id.full_id,
@@ -518,7 +518,7 @@ async def test_replayed_completion_does_not_complete_the_first_sync(tmp_path: Pa
     account = bot.agent_user.user_id
 
     async def consume(session: Session) -> None:
-        await consume_one_ingestion_batch(
+        await _consume_one_ingestion_batch(
             session,
             principal,
             account_id=account,
@@ -527,7 +527,7 @@ async def test_replayed_completion_does_not_complete_the_first_sync(tmp_path: Pa
         await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
     # The stopped process admitted the marker; its acknowledgement was not yet durable when it was killed.
-    await consume_one_ingestion_batch(Session(marker), principal, account_id=account)
+    await _consume_one_ingestion_batch(Session(marker), principal, account_id=account)
     replayed = Session(marker)
     try:
         # The marker drains while the first new response is still outstanding.
@@ -545,7 +545,7 @@ async def test_replayed_completion_does_not_complete_the_first_sync(tmp_path: Pa
 
         # The receive loop admitted one more completion and ended before acknowledging it; its successor replays it.
         unacknowledged = SyncBatch(marker.stream_id, 3, (), completes_sync=True)
-        await consume_one_ingestion_batch(Session(unacknowledged), principal, account_id=account)
+        await _consume_one_ingestion_batch(Session(unacknowledged), principal, account_id=account)
         membership_sync.observer_loop_started(bot.config, bot.matrix_id.full_id)
         await consume(Session(unacknowledged))
         assert bot.first_sync_complete
@@ -1056,7 +1056,7 @@ async def test_startup_cleanup_leaves_room_before_first_membership_observation(
             await asyncio.wait_for(first_poll.wait(), timeout=2)
             await asyncio.wait_for(bot._room_lifecycle.leave_unconfigured_rooms(), timeout=2)
             assert len(leave_requests) == 1
-            facts = await consume_one_ingestion_batch(session, principal, account_id=bot.agent_user.user_id)
+            facts = await _consume_one_ingestion_batch(session, principal, account_id=bot.agent_user.user_id)
             assert facts is not None
             assert await membership_position(principal, ROOM) == RoomMembershipPosition("leave", 0)
             assert await principal.ingestion_membership_position(ROOM) == RoomMembershipPosition("leave", 0)

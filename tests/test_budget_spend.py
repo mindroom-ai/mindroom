@@ -30,12 +30,12 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.stats_storage import (
-    UsageModelMetrics,
-    UsageRequestMetrics,
     UsageRunNode,
     UsageSessionRow,
     UsageStorageDiagnostic,
     UsageStorageSource,
+    _UsageModelMetrics,
+    _UsageRequestMetrics,
 )
 from mindroom.usage.storage import SYSTEM_USAGE_ENTITY
 from tests.conftest import persist_runs, persist_session, test_runtime_paths
@@ -481,11 +481,11 @@ def _requested_run(
         parent_run_id=parent_run_id,
         created_at=requests[0][0].timestamp(),
         model_metrics=tuple(
-            UsageModelMetrics(model_provider, model_id, MappingProxyType(counters))
+            _UsageModelMetrics(model_provider, model_id, MappingProxyType(counters))
             for (model_provider, model_id), counters in by_model.items()
         ),
         requests=tuple(
-            UsageRequestMetrics(
+            _UsageRequestMetrics(
                 created_at.timestamp(),
                 MappingProxyType(_counters(input_tokens)),
                 model_provider=model_provider,

@@ -424,7 +424,7 @@ class DesktopCommandJournal:
                 raise DesktopCommandJournalFullError(msg)
             self._queue_response(response, key)
 
-    def pending_responses(self, controller_key: str | None = None) -> list[tuple[str, DesktopResponse]]:
+    def _pending_responses(self, controller_key: str | None = None) -> list[tuple[str, DesktopResponse]]:
         """Read pending outcomes for one controller even after their command deadlines."""
         key = self._resolve_controller_key(controller_key)
         return [

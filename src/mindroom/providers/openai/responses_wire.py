@@ -63,14 +63,11 @@ if TYPE_CHECKING:
 __all__ = [
     "ResponsesReplay",
     "ResponsesStream",
-    "ResponsesTurnParts",
     "ResponsesWire",
     "conversation_digest",
     "replays_encrypted_state",
     "request_replay",
     "request_store",
-    "responses_input",
-    "responses_replay",
     "responses_request_kwargs",
     "responses_stop_reason",
     "usage_report",
@@ -195,7 +192,7 @@ def _continuable(message: Message, before: Sequence[Message], cache_route_key: s
     return (message.provider_data or {}).get(_CONVERSATION_DIGEST_KEY) == conversation_digest(before)
 
 
-def responses_replay(
+def _responses_replay(
     messages: Sequence[Message],
     *,
     store: bool | None,
@@ -240,7 +237,7 @@ def request_replay(
     cache_route_key: str | None = None,
 ) -> ResponsesReplay:
     """Return how ``request`` continues its history on ``wire`` (``responses_replay``)."""
-    return responses_replay(
+    return _responses_replay(
         request.messages,
         store=request_store(wire, request),
         portable_replay=request.portable_replay,
@@ -341,7 +338,7 @@ def replays_encrypted_state(replay: ResponsesReplay) -> bool:
     )
 
 
-def responses_input(
+def _responses_input(
     replay: ResponsesReplay,
     *,
     cache_system_prompt: bool,
@@ -501,7 +498,7 @@ def responses_request_kwargs(
     )
     if wire.route == "codex":
         _codex_params(params, settings, wire)
-    formatted_input = responses_input(
+    formatted_input = _responses_input(
         replay,
         cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,
         explicit_breakpoint=wire.explicit_breakpoint,
@@ -530,7 +527,7 @@ def _usage(usage: ResponseUsage) -> MessageMetrics:
 
 
 @dataclass(slots=True, kw_only=True)
-class ResponsesTurnParts:
+class _ResponsesTurnParts:
     """One finished Responses turn before it becomes the assistant message."""
 
     content: str | None = None
@@ -586,7 +583,7 @@ class ResponsesStream:
     conversation_digest: str
     encrypted_replay_reset: str | None = None
     compact_on_demand: bool = False
-    parts: ResponsesTurnParts = field(default_factory=ResponsesTurnParts)
+    parts: _ResponsesTurnParts = field(default_factory=_ResponsesTurnParts)
     # Whether the response ended, completed or incomplete; a stream that stops before then did not finish the turn.
     ended: bool = False
     _content: list[str] = field(default_factory=list)
@@ -693,7 +690,7 @@ class ResponsesStream:
         )
         parts.provider_data[RESPONSE_OUTPUT_KEY] = output
 
-    def finish(self) -> ResponsesTurnParts:
+    def finish(self) -> _ResponsesTurnParts:
         """Return the finished turn after the response ended."""
         self.parts.content = "".join(self._content) or None
         self.parts.reasoning = "".join(self._reasoning) or None

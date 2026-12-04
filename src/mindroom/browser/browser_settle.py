@@ -12,9 +12,9 @@ if TYPE_CHECKING:
 
     from playwright.async_api import Page
 
-DEFAULT_SETTLE_QUIET_MS = 100
+_DEFAULT_SETTLE_QUIET_MS = 100
 DEFAULT_SETTLE_MAX_WAIT_MS = 750
-MAX_SETTLE_MS = 2_000
+_MAX_SETTLE_MS = 2_000
 
 _DOM_QUIET_JS = """({ quietMs, maxMs }) => new Promise((resolve) => {
   let done = false;
@@ -57,7 +57,7 @@ def normalize_settle_ms(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         msg = "settle_ms must be a non-negative integer."
         raise ValueError(msg)
-    return min(value, MAX_SETTLE_MS)
+    return min(value, _MAX_SETTLE_MS)
 
 
 def _page_closed(page: Page) -> bool:
@@ -159,7 +159,7 @@ async def _settle_after_action(
 async def browser_settle_scope(
     page: Page,
     *,
-    quiet_ms: int = DEFAULT_SETTLE_QUIET_MS,
+    quiet_ms: int = _DEFAULT_SETTLE_QUIET_MS,
     max_wait_ms: int = DEFAULT_SETTLE_MAX_WAIT_MS,
     abort_event: asyncio.Event | None = None,
 ) -> AsyncIterator[None]:
@@ -211,7 +211,7 @@ async def browser_settle_scope(
 async def wait_for_browser_settle(
     page: Page,
     *,
-    quiet_ms: int = DEFAULT_SETTLE_QUIET_MS,
+    quiet_ms: int = _DEFAULT_SETTLE_QUIET_MS,
     max_wait_ms: int = DEFAULT_SETTLE_MAX_WAIT_MS,
     abort_event: asyncio.Event | None = None,
 ) -> None:
@@ -222,8 +222,6 @@ async def wait_for_browser_settle(
 
 __all__ = [
     "DEFAULT_SETTLE_MAX_WAIT_MS",
-    "DEFAULT_SETTLE_QUIET_MS",
-    "MAX_SETTLE_MS",
     "browser_settle_scope",
     "normalize_settle_ms",
     "wait_for_browser_settle",

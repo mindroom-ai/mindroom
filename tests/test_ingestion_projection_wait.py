@@ -19,7 +19,7 @@ from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch, run_ingestion_pump
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch, run_ingestion_pump
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import Presentation
 from mindroom.reply_scope import terminal_write
@@ -249,7 +249,7 @@ async def test_a_pass_with_unresolved_prompt_delivery_does_not_block_other_rooms
     assert await after_restart.claim_interactive_reaction(source_event_id="$reaction") is None
     assert await after_restart.claim_interactive_text(source_event_id="$answer") is None
     followup = _AdapterSession(SyncBatch(STREAM_ID, 4, (message("$followup"),)))
-    facts = await consume_one_ingestion_batch(followup, after_restart, account_id=ACCOUNT_ID)
+    facts = await _consume_one_ingestion_batch(followup, after_restart, account_id=ACCOUNT_ID)
     assert facts is not None
     assert facts.receipt_new
 
@@ -270,7 +270,7 @@ async def test_ordinary_edit_does_not_delay_interactive_admission(
     assert await principal.claim_matrix_delivery(delivery_id="$normal-edit", stage=DeliveryStage.FINAL) is not None
 
     session = _AdapterSession(batch)
-    await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT_ID)
+    await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT_ID)
 
     assert session.acked == [batch]
     selection = await principal.claim_interactive_reaction(source_event_id="$reaction")
@@ -342,7 +342,7 @@ async def test_unrelated_prompt_delivery_does_not_delay_selection(
         claim = principal.claim_interactive_text
     batch = replace(batch, records=(record,))
     session = _AdapterSession(batch)
-    await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT_ID)
+    await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT_ID)
 
     assert session.acked == [batch]
     selection = await claim(source_event_id=str(record.source["event_id"]))

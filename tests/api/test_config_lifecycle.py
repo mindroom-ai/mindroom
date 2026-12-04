@@ -26,7 +26,7 @@ from mindroom.config.load_attempt import ConfigLoad
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.personal_agents import read_personal_agent_roster
 from mindroom.config.runtime import load_config
-from mindroom.event_journal.opening import record_opened_event_journal
+from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.personal_agents import _append_personal_agent_roster_entry
 from tests.api.conftest import (
     api_snapshot,
@@ -527,7 +527,7 @@ class TestEventJournalPendingRestart:
         """A flag is only meaningful if it is quiet by default."""
         snapshot = api_snapshot(loaded_app)
         assert snapshot.runtime_config is not None
-        record_opened_event_journal(snapshot.runtime_config.event_journal, runtime_paths=snapshot.runtime_paths)
+        _record_opened_event_journal(snapshot.runtime_config.event_journal, runtime_paths=snapshot.runtime_paths)
 
         assert config_lifecycle.config_pending_restart(request_for(loaded_app)) is False
 
@@ -535,7 +535,7 @@ class TestEventJournalPendingRestart:
         """The dashboard shows the saved value, so it has to be told the value is not live yet."""
         before = api_snapshot(loaded_app)
         assert before.runtime_config is not None
-        record_opened_event_journal(before.runtime_config.event_journal, runtime_paths=before.runtime_paths)
+        _record_opened_event_journal(before.runtime_config.event_journal, runtime_paths=before.runtime_paths)
 
         moved = copy.deepcopy(VALID_CONFIG)
         moved["event_journal"] = {"backend": "postgres", "database_url": "postgresql://journal.invalid/moved"}

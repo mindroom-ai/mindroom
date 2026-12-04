@@ -34,7 +34,6 @@ __all__ = [
     "is_mem0_extraction_allowed",
     "is_model_allowed",
     "model_tags",
-    "narrow_ai_policy_scope",
     "narrowed_ai_policy",
     "rebind_ai_policy_scope",
     "refresh_active_ai_policy_scope",
@@ -42,7 +41,6 @@ __all__ = [
     "require_mem0_llm_allowed",
     "require_tags_allowed",
     "require_tool_allowed",
-    "reset_reported_blocks",
     "restricted_ai_policy_scope",
     "retained_destination",
     "team_ai_policy_scope",
@@ -103,7 +101,7 @@ def rebind_ai_policy_scope(scope: AIPolicyScope | None) -> Iterator[None]:
         _POLICY_SCOPE.reset(token)
 
 
-def narrow_ai_policy_scope(
+def _narrow_ai_policy_scope(
     tags: Collection[str] | None,
     *,
     label: str,
@@ -121,20 +119,20 @@ def refresh_active_ai_policy_scope(config: Config) -> _Scope:
     """Narrow the active execution using its principals' live caps without widening the outer scope."""
     if (scope := current_ai_policy_scope()) is None or not scope.principals:
         return rebind_ai_policy_scope(None)
-    return narrow_ai_policy_scope(_principal_allowlist(config, scope.principals), label=scope.label)
+    return _narrow_ai_policy_scope(_principal_allowlist(config, scope.principals), label=scope.label)
 
 
 def agent_ai_policy_scope(config: Config, agent_name: str) -> _Scope:
     """Bind the agent's allowlist from the supplied live configuration."""
     if (agent := config.agents.get(agent_name)) is None:
         return rebind_ai_policy_scope(None)
-    return narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
+    return _narrow_ai_policy_scope(agent.allow_ai_tags, label=f"agents.{agent_name}", principals=(agent_name,))
 
 
 def team_ai_policy_scope(config: Config, member_names: Sequence[str], *, team_name: str | None = None) -> _Scope:
     """Bind the intersection of the participating members' live allowlists."""
     label = f"teams.{team_name}" if team_name else ", ".join(member_names)
-    return narrow_ai_policy_scope(
+    return _narrow_ai_policy_scope(
         _principal_allowlist(config, member_names),
         label=label,
         principals=tuple(member_names),
@@ -401,7 +399,7 @@ def _report_block(policy: AIPolicyConfig | None, error: AIPolicyError, *, site: 
     )
 
 
-def reset_reported_blocks() -> None:
+def _reset_reported_blocks() -> None:
     """Forget prior block reports."""
     with _report_lock:
         _reported_blocks.clear()

@@ -12,7 +12,7 @@ import httpx2
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
 from mindroom.ai import ai_response
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.config.agent import AgentConfig
@@ -329,7 +329,7 @@ def test_each_run_gets_its_own_cut_off_retries() -> None:
             "tool",
             "toolu_cut",
             "save_file",
-            CUT_OFF_TOOL_CALL_RESULT,
+            _CUT_OFF_TOOL_CALL_RESULT,
             True,
         )
         assert second([_cut_off_call()], "output_limit")

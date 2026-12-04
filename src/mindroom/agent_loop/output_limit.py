@@ -25,7 +25,7 @@ logger = get_logger(__name__)
 # Every cut-off response spends the model's whole output budget, so a run gets this many corrective results and the
 # next cut-off ends it.
 _OUTPUT_LIMIT_RETRIES = 2
-CUT_OFF_TOOL_CALL_RESULT = (
+_CUT_OFF_TOOL_CALL_RESULT = (
     "Not run: your previous response hit the output limit and was cut off before it was complete, "
     "so none of its tool calls ran. Split large content across several smaller tool calls, "
     "for example by writing a long file in parts, then continue."
@@ -50,11 +50,11 @@ def output_limit_policy() -> AnswerToolCalls:
             raise ModelOutputLimitError(msg)
         logger.warning("tool_calls_cut_off_by_output_limit", cut_off_responses=cut_off_responses)
         return [
-            failed_answer(call.get("id"), (call.get("function") or {}).get("name"), CUT_OFF_TOOL_CALL_RESULT)
+            failed_answer(call.get("id"), (call.get("function") or {}).get("name"), _CUT_OFF_TOOL_CALL_RESULT)
             for call in messages[-1].tool_calls or []
         ]
 
     return answer
 
 
-__all__ = ["CUT_OFF_TOOL_CALL_RESULT", "output_limit_policy"]
+__all__ = ["output_limit_policy"]

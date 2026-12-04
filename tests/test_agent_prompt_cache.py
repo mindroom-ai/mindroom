@@ -20,7 +20,7 @@ from mindroom.hooks import EnrichmentItem, render_system_enrichment_block
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest
 from mindroom.media_inputs import MediaInputs
-from mindroom.providers.anthropic.messages import ClaudeProvider
+from mindroom.providers.anthropic.messages import _ClaudeProvider
 from mindroom.providers.anthropic.prompt_cache import _count_cache_markers, prepare_request_body
 from mindroom.tool_system.plugins import config_plugins
 from tests.conftest import test_runtime_paths
@@ -88,7 +88,7 @@ def _agent_request(
         ),
     ]
     claude = bare_adapter(build.spec.model)
-    assert isinstance(claude, ClaudeProvider)
+    assert isinstance(claude, _ClaudeProvider)
     body = claude._request_body(ModelRequest(messages=tuple(messages))).kwargs
     return system_text(system), body
 

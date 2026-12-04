@@ -117,7 +117,7 @@ async def test_blocked_lookup_burst_preserves_executor_capacity_context_and_queu
                 active -= 1
 
     monkeypatch.setattr(utils, "get_published_index", lookup)
-    tasks: list[asyncio.Task[utils.KnowledgeBaseAccessResolution]] = []
+    tasks: list[asyncio.Task[utils._KnowledgeBaseAccessResolution]] = []
     with ThreadPoolExecutor(max_workers=1) as executor:
         asyncio.get_running_loop().set_default_executor(executor)
         try:
@@ -154,6 +154,6 @@ async def test_blocked_lookup_burst_preserves_executor_capacity_context_and_queu
     assert peak == 4
     assert sorted(started) == ["request-0", "request-1", "request-2", "request-3"]
     for result in results[:4]:
-        assert isinstance(result, utils.KnowledgeBaseAccessResolution)
+        assert isinstance(result, utils._KnowledgeBaseAccessResolution)
         assert result.knowledge is not None
     assert all(isinstance(result, asyncio.CancelledError) for result in results[4:])

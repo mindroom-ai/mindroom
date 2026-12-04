@@ -211,13 +211,13 @@ def test_provider_limits_endpoint_enforces_admin_auth_and_returns_contract_shape
     """GET /api/usage/provider-limits requires admin auth, sets Cache-Control: no-store, and forwards refresh."""
     from unittest.mock import AsyncMock  # noqa: PLC0415
 
-    from mindroom.usage.provider_limits import ProviderLimitAccount, ProviderUsageSnapshot  # noqa: PLC0415
+    from mindroom.usage.provider_limits import _ProviderLimitAccount, _ProviderUsageSnapshot  # noqa: PLC0415
 
-    snapshot = ProviderUsageSnapshot(
+    snapshot = _ProviderUsageSnapshot(
         checked_at="2026-11-23T20:00:00Z",
         partial=False,
         accounts=(
-            ProviderLimitAccount(
+            _ProviderLimitAccount(
                 id="anthropic:default",
                 provider="anthropic",
                 display_name="Anthropic",

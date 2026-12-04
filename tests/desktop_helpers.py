@@ -18,7 +18,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     DesktopApp,
     DesktopRect,
-    filter_accessibility_state,
+    _filter_accessibility_state,
 )
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
@@ -29,7 +29,7 @@ from mindroom.desktop.protocol import (
     DesktopCommand,
     EncryptedDesktopMedia,
 )
-from mindroom.desktop.provider import DesktopProviderError, ScreenCapture
+from mindroom.desktop.provider import DesktopProviderError, _ScreenCapture
 from mindroom.desktop.session import DesktopMatrixSession
 from mindroom.desktop.shell import DesktopShell
 from mindroom.shell.output import SpoolCapture
@@ -62,7 +62,7 @@ ELEMENT = AccessibilityElement(
     actions=("AXPress",),
 )
 STATE = AccessibilityState("state-1", APP_ID, "Editor", WINDOW, (ELEMENT,), False)
-SCREENSHOT = ScreenCapture(
+SCREENSHOT = _ScreenCapture(
     b"\xff\xd8\xffimage",
     "image/jpeg",
     1920,
@@ -183,7 +183,7 @@ def fake_cloudflare_access(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         applications.append(app_url)
         return SimpleNamespace(current_token=lambda: "access-token")
 
-    monkeypatch.setattr("mindroom.desktop.cloudflare_access.CloudflareAccessTokenProvider.create", create)
+    monkeypatch.setattr("mindroom.desktop.cloudflare_access._CloudflareAccessTokenProvider.create", create)
     return applications
 
 
@@ -266,14 +266,14 @@ class FakeProvider:
             elements=STATE.elements if include_elements else (),
             window_id=window_id,
         )
-        return filter_accessibility_state(
+        return _filter_accessibility_state(
             base,
             interactive_only=interactive_only,
             query=query,
             root_index=root_element_index,
         )
 
-    def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
+    def screenshot(self, *, app_id: str, state_id: str) -> _ScreenCapture:
         """Record the exact window crop."""
         self.calls.append(("screenshot", (app_id, state_id)))
         if self.screenshot_error:

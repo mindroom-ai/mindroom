@@ -29,7 +29,7 @@ from mindroom.shell import policy as shell_policy
 from mindroom.tool_jobs.approvals import ToolJobApproval
 from mindroom.tool_jobs.background_after import background_after_schema
 from mindroom.tool_jobs.control import JobControl, job_control_context
-from mindroom.tool_jobs.execution import approval_can_run_as_job, offered_definitions, project_definitions, wait_mode
+from mindroom.tool_jobs.execution import _project_definitions, _wait_mode, approval_can_run_as_job, offered_definitions
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.results import encode_tool_result
@@ -252,7 +252,7 @@ def test_a_strict_definition_requires_the_wait_budget_and_a_declared_one_stays()
         strict=None,
     )
 
-    projected = project_definitions((strict, declared), {"strict": None, "declared": None})
+    projected = _project_definitions((strict, declared), {"strict": None, "declared": None})
 
     assert projected[0].parameters == {
         "type": "object",
@@ -624,7 +624,7 @@ def test_wait_mode_and_approval_eligibility(tmp_path: Path, case: str, mode: str
     ):
         depth = int(case in {"nested", "job_in_child"})
         assert approval_can_run_as_job(tool.function, tool.toolkit) is approval
-        assert wait_mode(tool, depth=depth, context=context, inline_only=case == "inline_only") == mode
+        assert _wait_mode(tool, depth=depth, context=context, inline_only=case == "inline_only") == mode
 
 
 @pytest.mark.asyncio
@@ -707,7 +707,7 @@ async def test_offer_background_after_false_hides_schema_while_keeping_job_gate_
         async with execution_resources():
             with tool_runtime_context(context):
                 projected = {defn.name: defn for defn in offered_definitions(actor, raw_defs)}
-                assert wait_mode(gated_add, depth=0, context=context) == "managed"
+                assert _wait_mode(gated_add, depth=0, context=context) == "managed"
         for hidden in ("calculate", "write_file", "read_file", "tool_search", "view_file"):
             assert "background_after" not in projected[hidden].parameters["properties"]
         for shown in ("grep", "find_files", "call_tool", "attachment", "run_shell_command"):

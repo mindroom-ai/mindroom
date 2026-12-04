@@ -27,7 +27,7 @@ class KnowledgeChunk:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
-def collapse_whitespace(text: str) -> str:
+def _collapse_whitespace(text: str) -> str:
     """Collapse each whitespace run, line breaks included, to one space."""
     return re.sub(r"\s+", " ", text)
 
@@ -59,7 +59,7 @@ def chunk_fixed(
 ) -> list[KnowledgeChunk]:
     """Split text into fixed-size character chunks aligned to whitespace when possible."""
     _validate_fixed_params(chunk_size, overlap, min_chunk_fill_ratio)
-    content = collapse_whitespace(text)
+    content = _collapse_whitespace(text)
     content_length = len(content)
     min_chunk_size = max(1, int(chunk_size * min_chunk_fill_ratio)) if min_chunk_fill_ratio is not None else 0
     chunks: list[KnowledgeChunk] = []
@@ -131,7 +131,7 @@ def chunk_paragraphs(
     current_size = 0
 
     for raw_para in text.split("\n\n"):
-        para = collapse_whitespace(raw_para).strip()
+        para = _collapse_whitespace(raw_para).strip()
         if not para:
             continue
         para_size = len(para)
@@ -169,7 +169,7 @@ def chunk_rows(
     ]
 
 
-def chunk_memory_entries(
+def _chunk_memory_entries(
     text: str,
     *,
     name: str | None = None,
@@ -183,7 +183,7 @@ def chunk_memory_entries(
     if not entries:
         return chunk_fixed(text, name=name, metadata=metadata, chunk_size=chunk_size, overlap=overlap)
     return [
-        _numbered_chunk(collapse_whitespace(entry), number, name, metadata)
+        _numbered_chunk(_collapse_whitespace(entry), number, name, metadata)
         for number, entry in enumerate(entries, start=1)
     ]
 
@@ -199,16 +199,14 @@ def chunk_text(
 ) -> list[KnowledgeChunk]:
     """Chunk plain text using the configured fixed-size or memory-entry strategy."""
     if strategy == "memory_entries":
-        return chunk_memory_entries(text, name=name, metadata=metadata, chunk_size=chunk_size, overlap=overlap)
+        return _chunk_memory_entries(text, name=name, metadata=metadata, chunk_size=chunk_size, overlap=overlap)
     return chunk_fixed(text, name=name, metadata=metadata, chunk_size=chunk_size, overlap=overlap)
 
 
 __all__ = [
     "KnowledgeChunk",
     "chunk_fixed",
-    "chunk_memory_entries",
     "chunk_paragraphs",
     "chunk_rows",
     "chunk_text",
-    "collapse_whitespace",
 ]

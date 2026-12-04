@@ -10,7 +10,6 @@ __all__ = [
     "CliBashWindowRequiredError",
     "CliCallConflictError",
     "CliCatalogReloadedError",
-    "CliGrant",
     "CliOperationError",
     "CliOperationOwner",
     "CliTurnOwner",
@@ -162,7 +161,7 @@ class CliAuthenticationError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
-class CliGrant:
+class _CliGrant:
     """One raw bearer returned to the response's shell setup exactly once."""
 
     raw_token: str = field(repr=False)
@@ -183,7 +182,7 @@ class TurnToolBridge:
         self._grant: _GrantRecord | None = None
         self._revoked = False
 
-    def issue(self, *, now_ns: int, expires_at_ns: int) -> CliGrant:
+    def issue(self, *, now_ns: int, expires_at_ns: int) -> _CliGrant:
         """Mint a non-extendable grant whose raw token is never retained."""
         if now_ns < 0 or expires_at_ns <= now_ns:
             msg = "CLI grant expiry must be later than issuance"
@@ -194,7 +193,7 @@ class TurnToolBridge:
         expiry = min(expires_at_ns, now_ns + MAX_CLI_GRANT_LIFETIME_NS)
         raw_token = f"mrcli_{secrets.token_urlsafe(32)}"
         self._grant = _GrantRecord(hashlib.sha256(raw_token.encode()).digest(), expiry)
-        return CliGrant(raw_token=raw_token, expires_at_ns=expiry)
+        return _CliGrant(raw_token=raw_token, expires_at_ns=expiry)
 
     def authenticate(self, raw_token: str, *, now_ns: int) -> CliTurnOwner:
         """Resolve bearer authority; possession does not authenticate the caller's host."""

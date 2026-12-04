@@ -41,7 +41,7 @@ from mindroom.event_journal import (
     approval_arguments_digest,
 )
 from mindroom.event_journal.offloading import ThreadOffload
-from mindroom.event_journal.opening import event_journal_sqlite_path
+from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import RunFinished
@@ -160,7 +160,7 @@ class NewerMessageWaits:
 
 def tool_job_journal(storage_root: Path) -> EventJournalStore:
     """Open the event journal of one storage root, as one process does; another open is another process."""
-    return EventJournalStore.open_sqlite(event_journal_sqlite_path(storage_root))
+    return EventJournalStore.open_sqlite(_event_journal_sqlite_path(storage_root))
 
 
 class ProcessRuntime(ToolJobRuntime):

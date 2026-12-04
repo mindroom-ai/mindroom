@@ -217,7 +217,7 @@ def test_the_plugin_snapshot_carries_the_automations_plugins_register() -> None:
     assert definition is not None
     assert definition.check is digest
     assert registry.automations.get("dreaming") is None
-    assert registry.automations.is_provided("dreaming")
+    assert registry.automations._is_provided("dreaming")
     assert resolve_automation_definition("dreaming", registry.automations) is not None
     assert HookRegistry.empty().automations.get("weekly_digest") is None
 

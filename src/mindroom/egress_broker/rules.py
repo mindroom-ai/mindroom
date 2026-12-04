@@ -25,11 +25,7 @@ __all__ = [
     "Route",
     "RuleMatch",
     "config_covers_rule",
-    "host_has_rules",
     "inject_credentials",
-    "is_ambiguous_path",
-    "match_rule",
-    "path_matches",
     "read_only_allows",
     "route_request",
     "strip_hop_by_hop",
@@ -148,7 +144,7 @@ def _rule_applies(rule: EgressRule, host: str, port: int) -> bool:
     return _host_matches(rule.host, host)
 
 
-def path_matches(prefix: str, path: str) -> bool:
+def _path_matches(prefix: str, path: str) -> bool:
     """Return whether `path` falls under `prefix`, comparing whole path segments.
 
     A prefix ending in ``/`` matches by plain prefix, so ``/`` matches every path. Any other prefix matches
@@ -172,7 +168,7 @@ def _has_dot_segment(path: str) -> bool:
     )
 
 
-def is_ambiguous_path(path: str) -> bool:
+def _is_ambiguous_path(path: str) -> bool:
     """Return whether an upstream could resolve `path` above or beside the segments it appears to name.
 
     Raw backslashes and empty segments (``//``) are refused outright. Then the raw path and every
@@ -224,12 +220,12 @@ def read_only_allows(read_only: EgressReadOnly | None, request: SecretRequest) -
         return True
     return (
         method == "POST"
-        and not is_ambiguous_path(request.path)
-        and any(path_matches(prefix, request.path) for prefix in read_only.post_paths)
+        and not _is_ambiguous_path(request.path)
+        and any(_path_matches(prefix, request.path) for prefix in read_only.post_paths)
     )
 
 
-def host_has_rules(config: EgressBrokerConfig, host: str, port: int) -> bool:
+def _host_has_rules(config: EgressBrokerConfig, host: str, port: int) -> bool:
     """Check if any rule matches the given host and port."""
     host = host.lower()
     return any(_rule_applies(rule, host, port) for service in config.services.values() for rule in service.rules)
@@ -277,12 +273,12 @@ class EgressRules:
 
     def intercepts(self, host: str, port: int) -> bool:
         """Return whether a rule applies on `host`:`port`; under `deny` only where an operator rule names it."""
-        if self.operator.unmatched_hosts == "deny" and not host_has_rules(self.operator, host, port):
+        if self.operator.unmatched_hosts == "deny" and not _host_has_rules(self.operator, host, port):
             return False
-        return host_has_rules(self.effective, host, port)
+        return _host_has_rules(self.effective, host, port)
 
 
-def match_rule(
+def _match_rule(
     config: EgressBrokerConfig,
     host: str,
     port: int,
@@ -327,7 +323,7 @@ def _best_match(
         (service_name, rule)
         for service_name, service in services.items()
         for rule in service.rules
-        if _rule_applies(rule, host, port) and path_matches(rule.path_prefix, path)
+        if _rule_applies(rule, host, port) and _path_matches(rule.path_prefix, path)
     ]
     if not candidates:
         return None
@@ -427,7 +423,7 @@ def route_request(  # noqa: PLR0911 - one return per row of the table
     host = host.lower()
     if not rules.intercepts(host, port):
         return Route(host_has_rules=False)
-    if is_ambiguous_path(path):
+    if _is_ambiguous_path(path):
         return Route(host_has_rules=True, refusal="bad_request")
     operator = rules.operator.services
     # A user service never takes an operator service's name, so the names tell the parties apart.
@@ -439,7 +435,7 @@ def route_request(  # noqa: PLR0911 - one return per row of the table
     if user_refusal is not None:
         return user_refusal
     if requested is None:
-        match = match_rule(rules.effective, host, port, path, preferred=operator, agent_name=agent_name)
+        match = _match_rule(rules.effective, host, port, path, preferred=operator, agent_name=agent_name)
         return Route(host_has_rules=True, match=match)
     named = user.get(requested)
     match = None if named is None or named.restrict_only else _best_match({requested: named}, host, port, path)

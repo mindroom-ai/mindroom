@@ -42,7 +42,7 @@ from mindroom.constants import resolve_runtime_paths  # noqa: E402
 from mindroom.llm.messages import Message  # noqa: E402
 from mindroom.llm.provider import DeferredTools, ModelRequest, ModelTurn, ToolSpec, complete  # noqa: E402
 from mindroom.model_defaults import CONFIG_INIT_MODEL_PRESETS  # noqa: E402
-from mindroom.providers.anthropic.messages import ClaudeProvider, build_provider  # noqa: E402
+from mindroom.providers.anthropic.messages import _ClaudeProvider, build_provider  # noqa: E402
 from mindroom.providers.model_http_client import closing_model_connections  # noqa: E402
 
 DEFAULT_MODEL_ID = CONFIG_INIT_MODEL_PRESETS["anthropic"].id
@@ -91,7 +91,7 @@ PROBE_TOOLS = (
 )
 
 
-def build_probe_provider(args: argparse.Namespace, http_client: httpx.AsyncClient | None = None) -> ClaudeProvider:
+def build_probe_provider(args: argparse.Namespace, http_client: httpx.AsyncClient | None = None) -> _ClaudeProvider:
     """Build the Claude adapter with the production cache and tool-search defaults.
 
     ``--provider vertexai`` builds the Vertex AI route, authenticated via GCP application-default
@@ -129,7 +129,7 @@ def _request(messages: list[Message]) -> ModelRequest:
     )
 
 
-def _send(provider: ClaudeProvider, messages: list[Message]) -> ModelTurn:
+def _send(provider: _ClaudeProvider, messages: list[Message]) -> ModelTurn:
     return asyncio.run(closing_model_connections(complete(provider, _request(messages))))
 
 
@@ -217,7 +217,7 @@ def _run_tool(call: dict[str, Any]) -> Message:
     )
 
 
-def _answer(provider: ClaudeProvider, messages: list[Message]) -> tuple[ModelTurn, list[str]]:
+def _answer(provider: _ClaudeProvider, messages: list[Message]) -> tuple[ModelTurn, list[str]]:
     """Send the conversation and run the tools the model calls until it answers; return the answer and calls."""
     called: list[str] = []
     for _ in range(_MAX_TOOL_ROUNDS):

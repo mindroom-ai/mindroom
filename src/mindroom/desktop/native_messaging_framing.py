@@ -18,28 +18,28 @@ from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
 
 MINDROOM_BROWSER_EXTENSION_ID = "jihdpbhkelcipolllkdcioljjlipmjfo"
-MINDROOM_CHROME_WEB_STORE_EXTENSION_ID: str | None = "fhemaejefdfpeohidegklmbpbnbbinij"
+_MINDROOM_CHROME_WEB_STORE_EXTENSION_ID: str | None = "fhemaejefdfpeohidegklmbpbnbbinij"
 NATIVE_MESSAGING_HOST_NAME = "chat.mindroom.browser"
 MAX_FRAME_BYTES = 64 * 1024 * 1024
-CHUNK_THRESHOLD_BYTES = 512 * 1024
-RAW_CHUNK_BYTES = 360 * 1024
-MAX_CONCURRENT_CHUNK_STREAMS = 16
-CHUNK_STALE_SECONDS = 30.0
+_CHUNK_THRESHOLD_BYTES = 512 * 1024
+_RAW_CHUNK_BYTES = 360 * 1024
+_MAX_CONCURRENT_CHUNK_STREAMS = 16
+_CHUNK_STALE_SECONDS = 30.0
 _MAX_UNIX_SOCKET_PATH_BYTES = 100
 _MAX_CHUNK_COUNT = 256
 
 
-def is_valid_extension_id(value: str) -> bool:
+def _is_valid_extension_id(value: str) -> bool:
     """Check the exact Chromium extension ID format."""
     return isinstance(value, str) and len(value) == 32 and all("a" <= char <= "p" for char in value)
 
 
-def allowed_browser_extension_ids() -> tuple[str, ...]:
+def _allowed_browser_extension_ids() -> tuple[str, ...]:
     """Return trusted extension IDs, with the store ID first once published."""
-    store_id = MINDROOM_CHROME_WEB_STORE_EXTENSION_ID
+    store_id = _MINDROOM_CHROME_WEB_STORE_EXTENSION_ID
     ids = (() if store_id is None else (store_id,)) + (MINDROOM_BROWSER_EXTENSION_ID,)
     for ext_id in ids:
-        if not is_valid_extension_id(ext_id):
+        if not _is_valid_extension_id(ext_id):
             msg = f"Invalid Chromium extension ID: {ext_id!r}"
             raise ValueError(msg)
     return tuple(dict.fromkeys(ids))
@@ -47,7 +47,7 @@ def allowed_browser_extension_ids() -> tuple[str, ...]:
 
 def allowed_browser_extension_origins() -> tuple[str, ...]:
     """Return exact Native Messaging origins for the trusted IDs."""
-    return tuple(f"chrome-extension://{ext_id}/" for ext_id in allowed_browser_extension_ids())
+    return tuple(f"chrome-extension://{ext_id}/" for ext_id in _allowed_browser_extension_ids())
 
 
 def compute_extension_id(public_key_b64: str) -> str:
@@ -160,7 +160,7 @@ def verify_peer_uid(sock: _PeerCredSocket) -> bool:
     return False
 
 
-def read_exact(source: BinaryIO | socket.socket, size: int, *, allow_eof_at_start: bool) -> bytes | None:
+def _read_exact(source: BinaryIO | socket.socket, size: int, *, allow_eof_at_start: bool) -> bytes | None:
     """Read exactly ``size`` bytes from a stream or socket, optionally returning None on clean start EOF."""
     chunks: list[bytes] = []
     remaining = size
@@ -179,14 +179,14 @@ def read_exact(source: BinaryIO | socket.socket, size: int, *, allow_eof_at_star
 
 def read_frame(source: BinaryIO | socket.socket, *, max_bytes: int = MAX_FRAME_BYTES) -> bytes | None:
     """Read one 4-byte little-endian length-prefixed frame, or return None on clean EOF."""
-    header = read_exact(source, 4, allow_eof_at_start=True)
+    header = _read_exact(source, 4, allow_eof_at_start=True)
     if header is None:
         return None
     (length,) = struct.unpack("<I", header)
     if length == 0 or length > max_bytes:
         msg = f"Native Messaging frame length {length} exceeds allowed bounds (1..{max_bytes})."
         raise ValueError(msg)
-    payload = read_exact(source, length, allow_eof_at_start=False)
+    payload = _read_exact(source, length, allow_eof_at_start=False)
     assert payload is not None
     return payload
 
@@ -207,8 +207,8 @@ def write_frame(dest: BinaryIO | socket.socket, payload: bytes, *, max_bytes: in
 def encode_chunked_frames(
     payload: bytes,
     *,
-    chunk_threshold: int = CHUNK_THRESHOLD_BYTES,
-    raw_chunk_size: int = RAW_CHUNK_BYTES,
+    chunk_threshold: int = _CHUNK_THRESHOLD_BYTES,
+    raw_chunk_size: int = _RAW_CHUNK_BYTES,
 ) -> list[bytes]:
     """Split a JSON payload exceeding ``chunk_threshold`` into base64-encoded chunk envelopes."""
     if len(payload) <= chunk_threshold:
@@ -248,8 +248,8 @@ class ChunkReassembler:
         self,
         *,
         max_bytes: int = MAX_FRAME_BYTES,
-        max_streams: int = MAX_CONCURRENT_CHUNK_STREAMS,
-        stale_seconds: float = CHUNK_STALE_SECONDS,
+        max_streams: int = _MAX_CONCURRENT_CHUNK_STREAMS,
+        stale_seconds: float = _CHUNK_STALE_SECONDS,
     ) -> None:
         self._max_bytes = max_bytes
         self._max_streams = max_streams
@@ -262,7 +262,7 @@ class ChunkReassembler:
         self._streams.clear()
         self._buffered_bytes = 0
 
-    def evict_stale(self, *, now: float | None = None) -> int:
+    def _evict_stale(self, *, now: float | None = None) -> int:
         """Evict incomplete chunk streams older than ``stale_seconds`` and return evicted count."""
         current = time.monotonic() if now is None else now
         stale_ids = [
@@ -278,7 +278,7 @@ class ChunkReassembler:
     def feed(self, message: dict[str, Any], *, now: float | None = None) -> dict[str, Any] | None:
         """Pass through normal messages or reassemble chunk frames into one complete JSON object."""
         current = time.monotonic() if now is None else now
-        self.evict_stale(now=current)
+        self._evict_stale(now=current)
         if message.get("t") != "chunk":
             return message
 
@@ -346,22 +346,14 @@ def _parse_chunk_envelope(message: dict[str, Any]) -> tuple[str, int, int, bytes
 
 
 __all__ = [
-    "CHUNK_STALE_SECONDS",
-    "CHUNK_THRESHOLD_BYTES",
-    "MAX_CONCURRENT_CHUNK_STREAMS",
     "MAX_FRAME_BYTES",
     "MINDROOM_BROWSER_EXTENSION_ID",
-    "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID",
     "NATIVE_MESSAGING_HOST_NAME",
-    "RAW_CHUNK_BYTES",
     "ChunkReassembler",
-    "allowed_browser_extension_ids",
     "allowed_browser_extension_origins",
     "compute_extension_id",
     "encode_chunked_frames",
     "ensure_secure_socket_dir",
-    "is_valid_extension_id",
-    "read_exact",
     "read_frame",
     "resolve_browser_relay_socket_path",
     "verify_peer_uid",

@@ -32,7 +32,7 @@ from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.policy import shell_call_timeout, shell_job_wait_seconds
 from mindroom.tool_jobs.control import JobControl, current_job_id, job_control_context
-from mindroom.tool_jobs.execution import _default_wait, project_definitions
+from mindroom.tool_jobs.execution import _default_wait, _project_definitions
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -183,7 +183,7 @@ def test_shell_job_wait_seconds_covers_both_shell_and_desktop_shell() -> None:
         parameters=registered_fn.parameters,
         strict=False,
     )
-    projected = project_definitions((spec,), {registered_fn.name: wait})[0]
+    projected = _project_definitions((spec,), {registered_fn.name: wait})[0]
     assert "background_after" in projected.parameters["properties"]
 
 

@@ -20,8 +20,8 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     AttachedSheetCapture,
     DesktopRect,
-    ElementActionTarget,
     KeyboardTarget,
+    _ElementActionTarget,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
 from mindroom.desktop.gui_actions import execute_batch_step
@@ -241,7 +241,7 @@ class FakeAccessibilityBackend:
         app_id: str,
         state_id: str,
         element_index: int,
-    ) -> ElementActionTarget:
+    ) -> _ElementActionTarget:
         """Record validation and return one element at the configured bounds and its process."""
         self.calls.append(("element_for_action", (app_id, state_id, element_index)))
         element = AccessibilityElement(
@@ -257,7 +257,7 @@ class FakeAccessibilityBackend:
             bounds=self.element_bounds,
             actions=(),
         )
-        return ElementActionTarget(
+        return _ElementActionTarget(
             element,
             self.process_id,
             window_id=self.window_id,
@@ -266,7 +266,7 @@ class FakeAccessibilityBackend:
             allow_xpc_panel=self.allow_xpc_panel,
         )
 
-    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
+    def click_element(self, app_id: str, state_id: str, element_index: int) -> _ElementActionTarget | None:
         """Record semantic click and return ``None`` unless overridden."""
         self.calls.append(("click_element", (app_id, state_id, element_index)))
         return None
@@ -1438,7 +1438,7 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
         bounds=DesktopRect(150, 120, 80, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
+    fallback_target = _ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
     monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: fallback_target)
 
     bg_calls: list[tuple[int, int, int, str, int, int]] = []
@@ -1469,7 +1469,7 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
     monkeypatch.setattr(
         accessibility,
         "click_element",
-        lambda _app, _sid, _idx: ElementActionTarget(outside, 42, window=accessibility.window, window_id=3),
+        lambda _app, _sid, _idx: _ElementActionTarget(outside, 42, window=accessibility.window, window_id=3),
     )
     with pytest.raises(DesktopProviderError, match="no clickable bounds"):
         provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
@@ -1479,7 +1479,7 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
     monkeypatch.setattr(
         accessibility,
         "click_element",
-        lambda _app, _sid, _idx: ElementActionTarget(button, None, window=accessibility.window, window_id=3),
+        lambda _app, _sid, _idx: _ElementActionTarget(button, None, window=accessibility.window, window_id=3),
     )
     with pytest.raises(DesktopProviderError, match="without an application process"):
         provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
@@ -1835,7 +1835,7 @@ def test_macos_embedded_xpc_sheet_uses_sheet_bounds_and_catches_bounds_drift(
         bounds=DesktopRect(260, 180, 120, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(
+    fallback_target = _ElementActionTarget(
         button,
         42,
         window=parent_rect,
@@ -1985,7 +1985,7 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
         bounds=DesktopRect(260, 180, 120, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(
+    fallback_target = _ElementActionTarget(
         button,
         42,
         window=parent_rect,

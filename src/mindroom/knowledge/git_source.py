@@ -63,7 +63,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-__all__ = ["GitKnowledgeSource", "GitSyncResult"]
+__all__ = ["GitKnowledgeSource"]
 
 _REFRESH_SUBPROCESS_ENV = "MINDROOM_KNOWLEDGE_REFRESH_SUBPROCESS"
 _OwnedTaskResult = TypeVar("_OwnedTaskResult")
@@ -404,7 +404,7 @@ def _persistable_remote_url(repo_url: str, base_id: str) -> str:
 
 
 @dataclass(frozen=True)
-class GitSyncResult:
+class _GitSyncResult:
     """Outcome of one Git source synchronization.
 
     Deliberately only what callers act on. The changed and removed path sets a
@@ -511,7 +511,7 @@ class GitKnowledgeSource:
             return None
         return frozenset(path for path in changed_paths if self._include_relative_path(path))
 
-    async def sync(self) -> GitSyncResult:
+    async def sync(self) -> _GitSyncResult:
         """Fetch and force-align one configured Git repository checkout.
 
         An existing index lock is recoverable only while this task holds the
@@ -521,7 +521,7 @@ class GitKnowledgeSource:
         """
         git_config = self._git_config()
         if git_config is None:
-            return GitSyncResult(head=None, updated=False)
+            return _GitSyncResult(head=None, updated=False)
 
         async with self._sync_lock:
             self._clear_orphaned_index_lock()
@@ -538,7 +538,7 @@ class GitKnowledgeSource:
                 removed_count=len(removed_files),
                 commit=current_head,
             )
-        return GitSyncResult(head=current_head, updated=updated)
+        return _GitSyncResult(head=current_head, updated=updated)
 
     def _git_config(self) -> KnowledgeGitConfig | None:
         return self.config.get_knowledge_base_config(self.base_id).git

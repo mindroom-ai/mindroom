@@ -2071,7 +2071,7 @@ async def test_dialog_action_answers_only_the_next_dialog(
         dismiss=AsyncMock(),
     )
     clock.return_value = 10.5 if expired else 10.499
-    await pc.handle_dialog(tab, first)
+    await pc._handle_dialog(tab, first)
     if expired:
         first.accept.assert_not_awaited()
         first.dismiss.assert_not_awaited()
@@ -2079,7 +2079,7 @@ async def test_dialog_action_answers_only_the_next_dialog(
         assert tab.active_dialog.dialog is first
         assert tab.pending_dialog is None
         return
-    await pc.handle_dialog(tab, later)
+    await pc._handle_dialog(tab, later)
     if accept:
         first.accept.assert_awaited_once_with("yes")
         first.dismiss.assert_not_awaited()

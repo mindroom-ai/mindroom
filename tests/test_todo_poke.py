@@ -20,10 +20,10 @@ from mindroom.custom_tools.todo_poke import (
     ThreadHumanActivity,
     TodoPokeDeliveryUnavailableError,
     TodoPokeDeps,
-    TodoPokePolicy,
     TodoPokeRequesterKind,
     TodoPokeWorker,
-    scan_todo_pokes,
+    _scan_todo_pokes,
+    _TodoPokePolicy,
     todo_poke_policy,
 )
 from mindroom.entity_resolution import current_entity_id
@@ -188,7 +188,7 @@ async def test_scan_skips_malformed_unassigned_and_unconfigured_items(tmp_path: 
 
     deps, queried_rooms, sent = _deps(todo_root, idle_check=idle_check)
 
-    delivered = await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps)
+    delivered = await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps)
 
     assert delivered == 1
     assert queried_rooms == ["!room:localhost"]
@@ -217,7 +217,7 @@ async def test_poke_message_lists_actionable_items_by_priority_then_id(tmp_path:
     sent_metadata: list[dict[str, Any]] = []
     deps, _queried_rooms, sent = _deps(todo_root, sent_metadata=sent_metadata)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
 
     assert sent[0][1].splitlines() == [
         f"@code **4 todos ready** — continue with these actionable items {_POKE_HINT}",
@@ -281,7 +281,7 @@ async def test_scan_routes_room_io_through_assigned_candidates(tmp_path: Path) -
         clock=lambda: _NOW,
     )
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 2
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 2
     assert schedule_calls == [("!room:localhost", ("code", "reviewer"))]
     assert [(agent, room, thread) for agent, room, _body, thread in send_calls] == [
         ("code", "!room:localhost", "$thread"),
@@ -333,7 +333,7 @@ async def test_scan_skips_only_room_without_joined_candidate(tmp_path: Path) -> 
         clock=lambda: _NOW,
     )
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
     assert send_calls == [("reviewer", "!ready:localhost")]
 
 
@@ -377,7 +377,7 @@ async def test_unavailable_delivery_does_not_consume_attempt_or_cooldown(tmp_pat
         clock=lambda: _NOW,
     )
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0, max_pokes_per_scan=1), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0, max_pokes_per_scan=1), deps) == 1
     assert sender_calls == ["code", "reviewer"]
     poke_state = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
     assert len(poke_state["scopes"]) == 1
@@ -410,7 +410,7 @@ async def test_scan_skips_duplicate_or_invalid_timestamp_items(
     _write_thread(todo_root, "scope", items=[valid_item, invalid_item])
     deps, _queried_rooms, sent = _deps(todo_root)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
     assert "- Valid item — Medium · `ready`" in sent[0][1]
     assert "Duplicate item" not in sent[0][1]
     assert "Naive item" not in sent[0][1]
@@ -440,7 +440,7 @@ async def test_scan_never_pokes_items_without_a_recorded_requester(tmp_path: Pat
     deps, _queried_rooms, sent = _deps(todo_root, sent_requesters=sent_requesters)
 
     with capture_logs() as logs:
-        assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+        assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
     assert sent_requesters == [None]
     assert sent[0][2] == "$thread"
     assert "Agent work" in sent[0][1]
@@ -458,7 +458,7 @@ async def test_scan_rotates_requester_pokes_without_starvation(tmp_path: Path) -
     current_time = [_NOW]
     sent_requesters: list[str | None] = []
     deps, _queried_rooms, sent = _deps(todo_root, clock=lambda: current_time[0], sent_requesters=sent_requesters)
-    policy = TodoPokePolicy(interval_seconds=120, quiet_seconds=0, cooldown_seconds=300)
+    policy = _TodoPokePolicy(interval_seconds=120, quiet_seconds=0, cooldown_seconds=300)
     remembered_pokes = {}
     poke_times: dict[str | None, list[datetime]] = {}
 
@@ -467,7 +467,7 @@ async def test_scan_rotates_requester_pokes_without_starvation(tmp_path: Path) -
         alice_item["updated_at"] = (current_time[0] - timedelta(seconds=1)).isoformat()
         _write_thread(todo_root, "scope", items=items)
         before = len(sent_requesters)
-        assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) <= 1
+        assert await _scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) <= 1
         poke_times.setdefault(sent_requesters[-1] if len(sent_requesters) > before else "none", []).append(
             current_time[0],
         )
@@ -500,7 +500,7 @@ async def _poke_history_with_thread_churn(
     current_time = [_NOW]
     sent_requesters: list[str | None] = []
     deps, _queried_rooms, sent = _deps(todo_root, clock=lambda: current_time[0], sent_requesters=sent_requesters)
-    policy = TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
+    policy = _TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
     remembered_pokes = {}
     seen_warning_keys: set[tuple[str, str]] = set()
     history: list[tuple[datetime, str | None]] = []
@@ -509,7 +509,7 @@ async def _poke_history_with_thread_churn(
         done_items = [_item(f"done-{done}", status="done", assigned_agent="") for done in range(index)]
         _write_thread(todo_root, "scope", items=[*items, *done_items])
         before = len(sent_requesters)
-        await scan_todo_pokes(
+        await _scan_todo_pokes(
             policy,
             deps,
             session_poke_records=remembered_pokes,
@@ -555,7 +555,7 @@ async def test_scan_skips_when_requesters_cannot_be_classified(tmp_path: Path) -
 
     deps = replace(base_deps, requester_kind=unavailable)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 0
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 0
     assert sent == []
     assert json.loads(poke_state_path.read_text(encoding="utf-8")) == {"scopes": {"stale": {}}}
 
@@ -577,7 +577,7 @@ async def test_dependency_on_skipped_malformed_item_stays_blocked(tmp_path: Path
     )
     deps, _queried_rooms, sent = _deps(todo_root)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
     assert "`healthy`" in sent[0][1]
     assert "dependent" not in sent[0][1]
 
@@ -589,13 +589,13 @@ async def test_waiting_items_do_not_poke_and_keep_dependents_blocked(tmp_path: P
     items = [waiting, _item("ship", depends_on=["approval"])]
     _write_thread(tmp_path, "scope", items=items)
     deps, rooms, sent = _deps(tmp_path)
-    policy = TodoPokePolicy()
+    policy = _TodoPokePolicy()
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert rooms == []
     waiting["status"] = "cancelled"
     _write_thread(tmp_path, "scope", items=items)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     assert "`ship`" in sent[0][1]
     assert "`approval`" not in sent[0][1]
 
@@ -623,7 +623,7 @@ async def test_scan_rejects_unsafe_assignee_identifiers_before_idle_check(tmp_pa
         idle_check=idle_check,
     )
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
     assert idle_checks == ["code", "code"]
     assert "@code **1 todo ready**" in sent[0][1]
     assert "unsafe" not in sent[0][1]
@@ -662,7 +662,7 @@ async def test_poke_titles_cannot_inject_agent_team_or_matrix_mentions(tmp_path:
     sent_metadata: list[dict[str, Any]] = []
     deps, _queried_rooms, sent = _deps(todo_root, sent_metadata=sent_metadata)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
 
     body = sent[0][1]
     _plain_text, mentioned_user_ids, _markdown_text = parse_mentions_in_text(body, config, runtime_paths)
@@ -718,7 +718,7 @@ async def test_poke_overflow_formats_singular_and_plural_and_caps_metadata(
     sent_metadata: list[dict[str, Any]] = []
     deps, _queried_rooms, sent = _deps(todo_root, sent_metadata=sent_metadata)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
 
     # MindRoom Chat's Markdown fallback accepts only item and overflow bullets after the header.
     assert sent[0][1].splitlines() == [
@@ -742,7 +742,7 @@ async def test_poke_escapes_markdown_prose_while_keeping_metadata_plain(tmp_path
     sent_metadata: list[dict[str, Any]] = []
     deps, _queried_rooms, sent = _deps(todo_root, sent_metadata=sent_metadata)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
 
     expected_prose = (
         "Check \\`code\\` \\*em\\* \\_sub\\_ \\[link\\](https://example.test) "
@@ -799,7 +799,7 @@ async def test_poke_escapes_leading_markdown_block_markers_without_mangling_pros
     sent_metadata: list[dict[str, Any]] = []
     deps, _queried_rooms, sent = _deps(todo_root, sent_metadata=sent_metadata)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
 
     body = sent[0][1]
     assert body.splitlines() == [
@@ -837,18 +837,18 @@ async def test_scan_applies_quiet_and_idle_gates(tmp_path: Path) -> None:
     _write_thread(todo_root, "recent", items=[_item("recent", updated_at=_NOW - timedelta(seconds=10))])
     quiet_deps, quiet_queries, quiet_sends = _deps(todo_root)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=300), quiet_deps) == 0
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=300), quiet_deps) == 0
     assert quiet_queries == []
     assert quiet_sends == []
 
     busy_deps, busy_queries, busy_sends = _deps(todo_root, idle_check=lambda _agent_name: False)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), busy_deps) == 0
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), busy_deps) == 0
     assert busy_queries == []
     assert busy_sends == []
 
     late_busy = replace(quiet_deps, idle_check=Mock(side_effect=[True, False]))
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), late_busy) == 0
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), late_busy) == 0
     assert quiet_queries == ["!room:localhost"]
     assert quiet_sends == []
 
@@ -861,12 +861,12 @@ async def test_unavailable_activity_skips_all_requesters_and_preserves_cancellat
     activity_query = AsyncMock(side_effect=[None, RuntimeError("journal unavailable"), asyncio.CancelledError()])
     deps = replace(deps, thread_activity_query=activity_query)
 
-    assert await scan_todo_pokes(TodoPokePolicy(), deps) == 0
-    assert await scan_todo_pokes(TodoPokePolicy(), deps) == 0
+    assert await _scan_todo_pokes(_TodoPokePolicy(), deps) == 0
+    assert await _scan_todo_pokes(_TodoPokePolicy(), deps) == 0
     assert activity_query.await_count == 2
     assert not (tmp_path / "poke_state.json").exists()
     with pytest.raises(asyncio.CancelledError):
-        await scan_todo_pokes(TodoPokePolicy(), deps)
+        await _scan_todo_pokes(_TodoPokePolicy(), deps)
     assert not rooms
     assert not sent
 
@@ -882,7 +882,7 @@ async def test_future_updated_at_cannot_indefinitely_suppress_scope(tmp_path: Pa
     )
     deps, queried_rooms, sent = _deps(todo_root)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=300), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=300), deps) == 1
     assert queried_rooms == ["!room:localhost"]
     assert len(sent) == 1
 
@@ -901,7 +901,7 @@ async def test_quiet_gate_allows_immediate_handoff_for_freshly_unblocked_old_ite
     )
     deps, queried_rooms, sent = _deps(todo_root)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=300), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=300), deps) == 1
     assert queried_rooms == ["!room:localhost"]
     assert "`ready`" in sent[0][1]
 
@@ -930,7 +930,7 @@ async def test_scan_room_state_suppression_and_failure(
         room_state_error=room_state_error,
     )
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 0
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 0
     assert queried_rooms == ["!room:localhost"]
     assert sent == []
 
@@ -943,7 +943,7 @@ async def test_scan_normalizes_main_and_queries_each_room_once(tmp_path: Path) -
     _write_thread(todo_root, "b-thread", thread_id="$other")
     deps, queried_rooms, sent = _deps(todo_root, suppressed_threads=frozenset({None}))
 
-    delivered = await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps)
+    delivered = await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps)
 
     assert delivered == 1
     assert queried_rooms == ["!room:localhost"]
@@ -957,12 +957,12 @@ async def test_scan_delivers_at_most_one_scope_per_agent(tmp_path: Path) -> None
     _write_thread(todo_root, "a", room_id="!a:localhost")
     _write_thread(todo_root, "b", room_id="!b:localhost")
     deps, queried_rooms, sent = _deps(todo_root)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     assert [room_id for room_id, _body, _thread_id in sent] == ["!a:localhost"]
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     assert [room_id for room_id, _body, _thread_id in sent] == [
         "!a:localhost",
         "!b:localhost",
@@ -977,12 +977,12 @@ async def test_fingerprint_includes_hidden_items_and_cooldown_precedes_repoke(tm
     path = _write_thread(todo_root, "scope", items=[_item(f"task-{index}") for index in range(6)])
     current_time = [_NOW]
     deps, queried_rooms, sent = _deps(todo_root, clock=lambda: current_time[0])
-    policy = TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
+    policy = _TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     assert "Task task-5" not in sent[0][1]
     assert "…and 1 more" in sent[0][1]
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert queried_rooms == ["!room:localhost"]
 
     state = json.loads(path.read_text(encoding="utf-8"))
@@ -991,11 +991,11 @@ async def test_fingerprint_includes_hidden_items_and_cooldown_precedes_repoke(tm
     path.write_text(json.dumps(state), encoding="utf-8")
     current_time[0] = _NOW + timedelta(seconds=299)
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert queried_rooms == ["!room:localhost"]
 
     current_time[0] = _NOW + timedelta(seconds=300)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     assert queried_rooms == ["!room:localhost", "!room:localhost"]
     assert len(sent) == 2
 
@@ -1031,9 +1031,9 @@ async def test_delivery_outcome_time_owns_cooldown(tmp_path: Path) -> None:
         suppressed_threads_query=delayed_suppressed_threads_query,
         sender=delayed_sender,
     )
-    policy = TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
+    policy = _TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     first_delivery_time = current_time[0]
     poke_state_path = todo_root / "poke_state.json"
     poke_state = json.loads(poke_state_path.read_text(encoding="utf-8"))
@@ -1045,11 +1045,11 @@ async def test_delivery_outcome_time_owns_cooldown(tmp_path: Path) -> None:
     source_path.write_text(json.dumps(thread_state), encoding="utf-8")
 
     current_time[0] = first_delivery_time + timedelta(seconds=299)
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
 
     current_time[0] = first_delivery_time + timedelta(seconds=300)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     second_delivery_time = current_time[0]
     poke_state = json.loads(poke_state_path.read_text(encoding="utf-8"))
     record = next(iter(poke_state["scopes"].values()))
@@ -1066,9 +1066,9 @@ async def test_future_dedup_timestamp_cannot_indefinitely_suppress_changed_work(
     todo_root = tmp_path / "todo"
     source_path = _write_thread(todo_root, "scope")
     deps, queried_rooms, sent = _deps(todo_root)
-    policy = TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
+    policy = _TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     poke_state_path = todo_root / "poke_state.json"
     poke_state = json.loads(poke_state_path.read_text(encoding="utf-8"))
     record = next(iter(poke_state["scopes"].values()))
@@ -1079,7 +1079,7 @@ async def test_future_dedup_timestamp_cannot_indefinitely_suppress_changed_work(
     thread_state["items"][0]["title"] = "Changed work"
     source_path.write_text(json.dumps(thread_state), encoding="utf-8")
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     assert queried_rooms == ["!room:localhost", "!room:localhost"]
     assert len(sent) == 2
 
@@ -1093,8 +1093,8 @@ async def test_unchanged_work_resumes_only_after_a_new_human_message(tmp_path: P
     deps, queried_rooms, sent = _deps(todo_root, clock=lambda: now)
     activity_query = AsyncMock(return_value=ThreadHumanActivity(None))
     deps = replace(deps, thread_activity_query=activity_query)
-    policy = TodoPokePolicy()
-    assert await scan_todo_pokes(policy, deps) == 1
+    policy = _TodoPokePolicy()
+    assert await _scan_todo_pokes(policy, deps) == 1
     state_path = todo_root / "poke_state.json"
     first_record = state_path.read_bytes()
 
@@ -1105,23 +1105,23 @@ async def test_unchanged_work_resumes_only_after_a_new_human_message(tmp_path: P
         now += timedelta(hours=2)
         unrelated["status"] = status
         path.write_text(json.dumps(source), encoding="utf-8")
-        assert await scan_todo_pokes(policy, deps) == 0
+        assert await _scan_todo_pokes(policy, deps) == 0
     snoozed = replace(deps, suppressed_threads_query=AsyncMock(return_value=frozenset({"$thread"})))
-    assert await scan_todo_pokes(policy, snoozed) == 0
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, snoozed) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert state_path.read_bytes() == first_record
     assert queried_rooms == ["!room:localhost"]
 
     human = (int(now.timestamp() * 1000), "$human")
     activity_query.return_value = ThreadHumanActivity(human)
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     now += timedelta(seconds=policy.quiet_seconds)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     record = next(iter(json.loads(state_path.read_bytes())["scopes"].values()))
     assert record["last_human_cursor"] == list(human)
     assert record["last_fingerprint"] == next(iter(json.loads(first_record)["scopes"].values()))["last_fingerprint"]
     now += timedelta(hours=6)
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 2
 
 
@@ -1132,8 +1132,8 @@ async def test_suppressed_threads_keep_their_poke_records(tmp_path: Path) -> Non
     deps, _, sent = _deps(tmp_path, clock=lambda: now)
     _write_thread(tmp_path, "snoozed", thread_id="$snoozed")
     _write_thread(tmp_path, "resolved", thread_id="$resolved", items=[_item("review", assigned_agent="reviewer")])
-    policy = TodoPokePolicy()
-    assert await scan_todo_pokes(policy, deps) == 2
+    policy = _TodoPokePolicy()
+    assert await _scan_todo_pokes(policy, deps) == 2
     state_path = tmp_path / "poke_state.json"
     first_record = state_path.read_bytes()
     now += timedelta(hours=1)
@@ -1144,9 +1144,9 @@ async def test_suppressed_threads_keep_their_poke_records(tmp_path: Path) -> Non
         thread_activity_query=AsyncMock(return_value=activity),
         suppressed_threads_query=AsyncMock(return_value=frozenset({"$snoozed", "$resolved"})),
     )
-    assert await scan_todo_pokes(policy, suppressed) == 0
+    assert await _scan_todo_pokes(policy, suppressed) == 0
     assert state_path.read_bytes() == first_record
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 2
 
 
@@ -1158,8 +1158,8 @@ async def test_cursor_ignores_hydrated_history_and_redacted_messages(tmp_path: P
     deps, rooms, _ = _deps(tmp_path, clock=lambda: now)
     query = AsyncMock(return_value=ThreadHumanActivity(None))
     deps = replace(deps, thread_activity_query=query)
-    policy = TodoPokePolicy(quiet_seconds=0)
-    assert await scan_todo_pokes(policy, deps) == 1
+    policy = _TodoPokePolicy(quiet_seconds=0)
+    assert await _scan_todo_pokes(policy, deps) == 1
 
     now += timedelta(hours=1)
     # Matrix timestamps are ahead of the local delivery clock, but the older message still precedes the poke.
@@ -1167,14 +1167,14 @@ async def test_cursor_ignores_hydrated_history_and_redacted_messages(tmp_path: P
     poke_cursor = (ts, "$event-1")
     hydrated = (ts - 1, "$older")
     query.return_value = ThreadHumanActivity(hydrated, poke_cursor)
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     query.assert_awaited_with("code", "!room:localhost", "$thread", "$event-1", int(_NOW.timestamp() * 1000))
     # In the same millisecond, compare logical event IDs for a strict ordering.
     query.return_value = ThreadHumanActivity((ts, "$newer"), poke_cursor)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     now += timedelta(hours=1)
     query.return_value = ThreadHumanActivity(hydrated)  # The new human message was redacted; the poke is out of view.
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     query.assert_awaited_with("code", "!room:localhost", "$thread", "$event-2", ts)
     assert rooms == ["!room:localhost"] * 2
 
@@ -1203,16 +1203,16 @@ async def test_invalid_persisted_record_field_is_treated_as_absent(
     todo_root = tmp_path / "todo"
     _write_thread(todo_root, "scope")
     deps, _queried_rooms, sent = _deps(todo_root)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     poke_state_path = todo_root / "poke_state.json"
     poke_state = json.loads(poke_state_path.read_text(encoding="utf-8"))
     record = next(iter(poke_state["scopes"].values()))
     record[field] = bad_value
     poke_state_path.write_text(json.dumps(poke_state), encoding="utf-8")
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     repaired_record = next(iter(json.loads(poke_state_path.read_text(encoding="utf-8"))["scopes"].values()))
     assert repaired_record["last_poke_event_id"] == "$event-2"
     assert repaired_record["last_poked_at"] == _NOW.timestamp()
@@ -1252,13 +1252,13 @@ async def test_persist_failure_keeps_session_dedup_and_later_scopes_continue(
 
     monkeypatch.setattr(todo_poke_module, "_persist_poke", fail_first_persist)
     remembered_pokes = {}
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
 
-    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 2
+    assert await _scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 2
     assert len(sent) == 2
     assert len(remembered_pokes) == 2
 
-    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
+    assert await _scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
     assert len(sent) == 2
     poke_state = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
     assert list(poke_state["scopes"]) == ['["agent_b","!b:localhost","$thread"]']
@@ -1281,23 +1281,23 @@ async def test_delivery_cap_counts_attempts_and_failed_send_waits_cooldown(tmp_p
         clock=lambda: current_time[0],
         send_results=[None],
     )
-    policy = TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300, max_pokes_per_scan=3)
+    policy = _TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300, max_pokes_per_scan=3)
 
-    assert await scan_todo_pokes(policy, deps) == 2
+    assert await _scan_todo_pokes(policy, deps) == 2
     assert len(sent) == 3
     poke_state = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
     assert len(poke_state["scopes"]) == 3
     failed_record = next(record for key, record in poke_state["scopes"].items() if "!room-0:localhost" in key)
     assert failed_record["last_fingerprint"] == ""
 
-    assert await scan_todo_pokes(policy, deps) == 2
+    assert await _scan_todo_pokes(policy, deps) == 2
     assert [room_id for room_id, _body, _thread_id in sent[3:]] == [
         "!room-3:localhost",
         "!room-4:localhost",
     ]
 
     current_time[0] = _NOW + timedelta(seconds=300)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     assert sent[-1][0] == "!room-0:localhost"
 
 
@@ -1312,19 +1312,19 @@ async def test_first_failed_send_retries_after_cooldown(tmp_path: Path) -> None:
         clock=lambda: current_time[0],
         send_results=[None, "$event-recovered"],
     )
-    policy = TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
+    policy = _TodoPokePolicy(quiet_seconds=0, cooldown_seconds=300)
     poke_state_path = todo_root / "poke_state.json"
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
     record = next(iter(json.loads(poke_state_path.read_text(encoding="utf-8"))["scopes"].values()))
     assert record["last_fingerprint"] == ""
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
 
     current_time[0] = _NOW + timedelta(seconds=300)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     record = next(iter(json.loads(poke_state_path.read_text(encoding="utf-8"))["scopes"].values()))
     assert record["last_poke_event_id"] == "$event-recovered"
     assert record["last_fingerprint"] != ""
@@ -1340,19 +1340,19 @@ async def test_failed_attempt_preserves_delivered_fingerprint_lineage(tmp_path: 
     first_human = (int(now.timestamp() * 1000) - 1000, "$human-1")
     activity_query = AsyncMock(return_value=ThreadHumanActivity(first_human))
     deps = replace(deps, thread_activity_query=activity_query)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
     state_path = tmp_path / "poke_state.json"
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     delivered = next(iter(json.loads(state_path.read_bytes())["scopes"].values()))
     assert delivered["last_human_cursor"] == list(first_human)
     now += timedelta(hours=1)
     new_human = (int(now.timestamp() * 1000), "$human-2")
     activity_query.return_value = ThreadHumanActivity(new_human)
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     failed = next(iter(json.loads(state_path.read_bytes())["scopes"].values()))
     assert failed == {**delivered, "last_poked_at": now.timestamp()}
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 2
 
     now += timedelta(seconds=policy.cooldown_seconds)
@@ -1363,11 +1363,11 @@ async def test_failed_attempt_preserves_delivered_fingerprint_lineage(tmp_path: 
         return "$event-2"
 
     in_flight = replace(deps, sender=AsyncMock(side_effect=deliver_with_concurrent_message))
-    assert await scan_todo_pokes(policy, in_flight) == 1
+    assert await _scan_todo_pokes(policy, in_flight) == 1
     retried = next(iter(json.loads(state_path.read_bytes())["scopes"].values()))
     assert retried["last_human_cursor"] == list(new_human)
     now += timedelta(seconds=policy.cooldown_seconds)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
 
 
 @pytest.mark.asyncio
@@ -1380,7 +1380,7 @@ async def test_corrupt_poke_state_is_treated_as_empty(tmp_path: Path, bad_state:
     (todo_root / "poke_state.json").write_text(json.dumps(bad_state), encoding="utf-8")
     deps, queried_rooms, sent = _deps(todo_root)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
     assert queried_rooms == ["!room:localhost"]
     assert len(sent) == 1
     repaired = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
@@ -1397,7 +1397,7 @@ async def test_non_utf8_poke_state_is_treated_as_empty(tmp_path: Path) -> None:
     (todo_root / "poke_state.json").write_bytes(b"\xff\xfe")
     deps, queried_rooms, sent = _deps(todo_root)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
     assert queried_rooms == ["!room:localhost"]
     assert len(sent) == 1
     repaired = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
@@ -1421,14 +1421,14 @@ async def test_scan_prunes_poke_records_without_current_actionable_scope(tmp_pat
         items=[_item("b", assigned_agent="agent_b")],
     )
     deps, queried_rooms, _sent = _deps(todo_root)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
 
-    assert await scan_todo_pokes(policy, deps) == 2
+    assert await _scan_todo_pokes(policy, deps) == 2
     completed = json.loads(completed_path.read_text(encoding="utf-8"))
     completed["items"][0]["status"] = "done"
     completed_path.write_text(json.dumps(completed), encoding="utf-8")
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert queried_rooms == ["!a:localhost", "!b:localhost"]
     poke_state = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
     assert list(poke_state["scopes"]) == ['["agent_b","!b:localhost","$thread"]']
@@ -1440,19 +1440,19 @@ async def test_unreadable_threads_directory_preserves_poke_records(tmp_path: Pat
     todo_root = tmp_path / "todo"
     _write_thread(todo_root, "scope")
     deps, _queried_rooms, sent = _deps(todo_root)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     threads_root = todo_root / "threads"
     threads_root.chmod(0o000)
     try:
-        assert await scan_todo_pokes(policy, deps) == 0
+        assert await _scan_todo_pokes(policy, deps) == 0
     finally:
         threads_root.chmod(0o755)
     poke_state = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
     assert len(poke_state["scopes"]) == 1
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
 
 
@@ -1465,9 +1465,9 @@ async def test_transient_source_read_failure_preserves_poke_record(
     todo_root = tmp_path / "todo"
     source_path = _write_thread(todo_root, "scope")
     deps, _queried_rooms, sent = _deps(todo_root)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     real_read_json = todo_poke_module.read_json
     fail_source_read = True
 
@@ -1479,12 +1479,12 @@ async def test_transient_source_read_failure_preserves_poke_record(
 
     monkeypatch.setattr(todo_poke_module, "read_json", read_with_transient_failure)
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     poke_state = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
     assert len(poke_state["scopes"]) == 1
 
     fail_source_read = False
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
 
 
@@ -1497,9 +1497,9 @@ async def test_transient_poke_state_read_failure_skips_tick(
     todo_root = tmp_path / "todo"
     _write_thread(todo_root, "scope")
     deps, queried_rooms, sent = _deps(todo_root)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     real_read_json = todo_poke_module.read_json
     poke_state_path = todo_root / "poke_state.json"
     fail_poke_state_read = True
@@ -1512,12 +1512,12 @@ async def test_transient_poke_state_read_failure_skips_tick(
 
     monkeypatch.setattr(todo_poke_module, "read_json", read_with_transient_failure)
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
     assert queried_rooms == ["!room:localhost"]
 
     fail_poke_state_read = False
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
 
 
@@ -1527,12 +1527,12 @@ async def test_parse_invalid_source_still_prunes_poke_record(tmp_path: Path) -> 
     todo_root = tmp_path / "todo"
     source_path = _write_thread(todo_root, "scope")
     deps, _queried_rooms, _sent = _deps(todo_root)
-    policy = TodoPokePolicy(quiet_seconds=0)
+    policy = _TodoPokePolicy(quiet_seconds=0)
 
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     source_path.write_text("{bad json", encoding="utf-8")
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     poke_state = json.loads((todo_root / "poke_state.json").read_text(encoding="utf-8"))
     assert poke_state["scopes"] == {}
 
@@ -1560,16 +1560,16 @@ async def test_worker_warning_memory_suppresses_repeated_persistent_state_warnin
 
     with capture_logs() as logs:
         assert (
-            await scan_todo_pokes(
-                TodoPokePolicy(quiet_seconds=0),
+            await _scan_todo_pokes(
+                _TodoPokePolicy(quiet_seconds=0),
                 deps,
                 seen_warning_keys=seen_warning_keys,
             )
             == 1
         )
         assert (
-            await scan_todo_pokes(
-                TodoPokePolicy(quiet_seconds=0),
+            await _scan_todo_pokes(
+                _TodoPokePolicy(quiet_seconds=0),
                 deps,
                 seen_warning_keys=seen_warning_keys,
             )
@@ -1601,7 +1601,7 @@ async def test_scan_offloads_all_blocking_storage_phases(
 
     monkeypatch.setattr("mindroom.custom_tools.todo_poke.asyncio.to_thread", track_to_thread)
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 1
     assert offloaded == [
         "_read_thread_snapshots",
         "_prune_poke_state",
@@ -1681,9 +1681,9 @@ async def test_worker_sleeps_first_continues_after_failure_and_stops(
         scan_continued.set()
 
     scan = AsyncMock(side_effect=scan_side_effect)
-    monkeypatch.setattr("mindroom.custom_tools.todo_poke.scan_todo_pokes", scan)
+    monkeypatch.setattr("mindroom.custom_tools.todo_poke._scan_todo_pokes", scan)
     deps, _queries, _sent = _deps(tmp_path / "todo")
-    worker = TodoPokeWorker(policy=TodoPokePolicy(interval_seconds=0.01), deps=deps)
+    worker = TodoPokeWorker(policy=_TodoPokePolicy(interval_seconds=0.01), deps=deps)
 
     task = asyncio.create_task(worker.run())
     await asyncio.sleep(0)
@@ -1727,9 +1727,9 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
     ts = int(_NOW.timestamp() * 1000)
     activity_query = AsyncMock(return_value=ThreadHumanActivity((ts - 2000, "$old")))
     deps = replace(deps, thread_activity_query=activity_query)
-    policy = TodoPokePolicy()
+    policy = _TodoPokePolicy()
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert rooms == []
     if first_scan_busy:
         activity_query.assert_not_awaited()
@@ -1750,15 +1750,15 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
     for status in ("open", "cancelled"):
         unrelated["status"] = status
         _write_thread(tmp_path, "scope", items=items)
-        assert await scan_todo_pokes(policy, deps) == 0
+        assert await _scan_todo_pokes(policy, deps) == 0
 
     activity_query.return_value = ThreadHumanActivity((ts - 1000, "$repaired"))
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert rooms == []
     assert json.loads(state_path.read_bytes()) == {"scopes": {key: upgraded}}
 
     activity_query.return_value = ThreadHumanActivity((ts + 1, "$new"))
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     scopes = json.loads(state_path.read_bytes())["scopes"]
     assert list(scopes) == [key]
     assert scopes[key] == {
@@ -1769,7 +1769,7 @@ async def test_legacy_poke_adopts_current_work_and_keeps_delivery_boundary(
         "last_human_cursor": [ts + 1, "$new"],
     }
     now += timedelta(hours=3)
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert len(sent) == 1
 
 
@@ -1789,7 +1789,7 @@ async def test_legacy_failed_send_keeps_undelivered_work_eligible(tmp_path: Path
     state = {"scopes": {key: record}}
     state_path.write_text(json.dumps(state), encoding="utf-8")
 
-    policy = TodoPokePolicy()
+    policy = _TodoPokePolicy()
     added_at = _NOW + timedelta(minutes=1)
     _write_thread(tmp_path, "scope", items=[a, _item("b", updated_at=added_at)])
     failed_at = added_at + timedelta(seconds=policy.quiet_seconds)
@@ -1798,11 +1798,11 @@ async def test_legacy_failed_send_keeps_undelivered_work_eligible(tmp_path: Path
 
     now = failed_at + timedelta(seconds=policy.cooldown_seconds - 1)
     deps, _, sent = _deps(tmp_path, clock=lambda: now)
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert json.loads(state_path.read_bytes()) == state
 
     now += timedelta(seconds=1)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     body = sent[0][1]
     assert "`a`" in body
     assert "`b`" in body
@@ -1820,17 +1820,17 @@ async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path)
     state_path = tmp_path / "poke_state.json"
     legacy = {"last_poked_at": _NOW.timestamp(), "last_fingerprint": "old-hash", "unchanged_repoke_count": 3}
     state_path.write_text(json.dumps({"scopes": {key: legacy}}), encoding="utf-8")
-    policy = TodoPokePolicy(quiet_seconds=300, cooldown_seconds=300)
+    policy = _TodoPokePolicy(quiet_seconds=300, cooldown_seconds=300)
     now = _NOW + timedelta(seconds=policy.cooldown_seconds)
     deps, rooms, sent = _deps(tmp_path, clock=lambda: now, send_results=[None, "$event-recovered"])
     remembered_pokes: dict[str, todo_poke_module._PokeRecord] = {}
 
-    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
+    assert await _scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
     assert rooms == []
     assert json.loads(state_path.read_bytes()) == {"scopes": {key: legacy}}
 
     now = updated_at + timedelta(seconds=policy.quiet_seconds)
-    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
+    assert await _scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
     assert len(sent) == 1
     failed = json.loads(state_path.read_bytes())["scopes"][key]
     assert failed["last_poked_at"] == now.timestamp()
@@ -1838,10 +1838,10 @@ async def test_legacy_poke_leaves_newer_actionable_work_eligible(tmp_path: Path)
     assert failed["last_fingerprint"] == legacy["last_fingerprint"]
     assert not remembered_pokes[key].is_legacy
 
-    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
+    assert await _scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 0
     assert len(sent) == 1
     now += timedelta(seconds=policy.cooldown_seconds)
-    assert await scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 1
+    assert await _scan_todo_pokes(policy, deps, session_poke_records=remembered_pokes) == 1
     assert len(sent) == 2
     assert "`revised`" in sent[-1][1]
     delivered = json.loads(state_path.read_bytes())["scopes"][key]
@@ -1867,6 +1867,6 @@ async def test_legacy_poke_leaves_newly_unblocked_work_eligible(tmp_path: Path) 
     _write_thread(tmp_path, "scope", items=[prerequisite, dependent])
     deps, _, sent = _deps(tmp_path, clock=lambda: now)
 
-    assert await scan_todo_pokes(TodoPokePolicy(), deps) == 1
+    assert await _scan_todo_pokes(_TodoPokePolicy(), deps) == 1
     assert "`dependent`" in sent[0][1]
     assert "`prerequisite`" not in sent[0][1]

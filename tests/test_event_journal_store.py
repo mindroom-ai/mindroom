@@ -99,8 +99,8 @@ from mindroom.response_sources import ResponseSources
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     UNRESTRICTED,
     GitHubPRScope,
@@ -7099,7 +7099,7 @@ class TestApprovalContinuations:
             await self.store_context(principal, stored)
         elif codec == "malformed":
             stored["origin"]["restrictions"] = []
-            expected = MALFORMED_TURN_RESTRICTIONS
+            expected = _MALFORMED_TURN_RESTRICTIONS
             await self.store_context(principal, stored)
         restored = await journal_database().principal("agent@alice").approvals.approval_continuation(pause.approval_id)
         assert restored is not None

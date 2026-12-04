@@ -39,12 +39,12 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
-OAUTH_CONNECT_TOKEN_TTL_MINUTES = 10
+_OAUTH_CONNECT_TOKEN_TTL_MINUTES = 10
 OAUTH_ACCESS_REJECTED_REASON = "access_rejected"
 OAUTH_REFRESH_REJECTED_REASON = "refresh_rejected"
 OAUTH_MISSING_WRITE_SCOPE_REASON = "missing_write_scope"
 OAUTH_RESET_REQUIRED_REASON = "reset_required"
-_OAUTH_CONNECT_TOKEN_TTL_SECONDS = OAUTH_CONNECT_TOKEN_TTL_MINUTES * 60
+_OAUTH_CONNECT_TOKEN_TTL_SECONDS = _OAUTH_CONNECT_TOKEN_TTL_MINUTES * 60
 _OAUTH_CONNECT_TOKEN_KIND = "conversation_oauth_connect"  # noqa: S105
 _GOOGLE_SERVICE_ACCOUNT_PROVIDER_IDS = frozenset(
     {
@@ -59,13 +59,11 @@ _GOOGLE_SERVICE_ACCOUNT_PROVIDER_IDS = frozenset(
 )
 __all__ = [
     "OAUTH_ACCESS_REJECTED_REASON",
-    "OAUTH_CONNECT_TOKEN_TTL_MINUTES",
     "OAUTH_MISSING_WRITE_SCOPE_REASON",
     "OAUTH_REFRESH_REJECTED_REASON",
     "OAUTH_RESET_REQUIRED_REASON",
     "OAuthConnectTarget",
     "build_oauth_connect_instruction",
-    "build_oauth_reconnect_instruction",
     "consume_oauth_connect_token",
     "current_oauth_access_token",
     "lookup_oauth_connect_token",
@@ -279,7 +277,7 @@ def build_oauth_connect_instruction(
     )
 
 
-def build_oauth_reconnect_instruction(
+def _build_oauth_reconnect_instruction(
     provider: OAuthProvider,
     connect_url: str,
     *,
@@ -294,7 +292,7 @@ def build_oauth_reconnect_instruction(
         )
         expiry_guidance = "request a fresh reconnect link without repeating the original operation"
     link_guidance = (
-        f"This link is valid for {OAUTH_CONNECT_TOKEN_TTL_MINUTES} minutes; if it expires, "
+        f"This link is valid for {_OAUTH_CONNECT_TOKEN_TTL_MINUTES} minutes; if it expires, "
         f"{expiry_guidance}: {connect_url}"
         if "connect_token" in parse_qs(urlparse(connect_url).query)
         else f"Reconnect here: {connect_url}"
@@ -368,7 +366,7 @@ def oauth_connection_required(
         include_optional_scopes=include_optional_scopes,
     )
     if reason in {OAUTH_ACCESS_REJECTED_REASON, OAUTH_REFRESH_REJECTED_REASON}:
-        instruction = build_oauth_reconnect_instruction(context.provider, connect_url, retry_safe=retry_safe)
+        instruction = _build_oauth_reconnect_instruction(context.provider, connect_url, retry_safe=retry_safe)
     elif reason == OAUTH_MISSING_WRITE_SCOPE_REASON and missing_capabilities:
         instruction = (
             f"{context.provider.display_name} reconnect required to enable {', '.join(missing_capabilities)}. "

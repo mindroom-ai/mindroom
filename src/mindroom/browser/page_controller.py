@@ -122,7 +122,7 @@ def _observe_dialogs(tab: BrowserTabState) -> None:
     tab.page.on("dialogclosed", lambda dialog: _on_page_dialog_closed(tab, dialog))
 
 
-class TabRegistryState(Protocol):
+class _TabRegistryState(Protocol):
     """Minimal state shape shared by profile states and desktop tab registries."""
 
     tabs: dict[str, BrowserTabState]
@@ -212,7 +212,7 @@ class BrowserTabRegistry:
         self.active_target_id = None
 
 
-async def tab_title(page: Page, *, timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS) -> str | None:
+async def _tab_title(page: Page, *, timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS) -> str | None:
     """Return a tab's title, or None when its page cannot answer, such as one a script froze or whose renderer crashed."""
     try:
         return await within_seconds(timeout_seconds, page.title())
@@ -283,7 +283,7 @@ def _next_target_id(existing: Mapping[str, object], retired: set[str] | None) ->
 
 
 def register_tab(  # noqa: C901 - one registry transition for passive and already-bound Pages
-    state: TabRegistryState,
+    state: _TabRegistryState,
     page: Page,
     *,
     on_download: Callable[[Download], Awaitable[None]] | None = None,
@@ -333,7 +333,7 @@ def register_tab(  # noqa: C901 - one registry transition for passive and alread
     return target_id
 
 
-def remove_tab(state: TabRegistryState, target_id: str, *, fallback_active: bool = True) -> None:
+def remove_tab(state: _TabRegistryState, target_id: str, *, fallback_active: bool = True) -> None:
     """Remove one tab, safely release dialogs and CDP sessions, clean up staged uploads, and update active_target_id."""
     tab = state.tabs.pop(target_id, None)
     if tab is not None:
@@ -361,7 +361,7 @@ def _is_tab_live(tab: BrowserTabState, live_pages: Collection[Page] | None) -> b
 
 
 def find_existing_tab(
-    state: TabRegistryState,
+    state: _TabRegistryState,
     target_id: str | None,
     *,
     fallback_to_any: bool = True,
@@ -384,7 +384,7 @@ def find_existing_tab(
 
 
 async def list_tabs(
-    state: TabRegistryState,
+    state: _TabRegistryState,
     *,
     title_timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS,
     fallback_active_on_close: bool = True,
@@ -405,7 +405,7 @@ async def list_tabs(
             entry["dialog"] = active.to_payload()
             entry["title"] = cached_tab_title(tab)
         else:
-            title = await tab_title(tab.page, timeout_seconds=title_timeout_seconds)
+            title = await _tab_title(tab.page, timeout_seconds=title_timeout_seconds)
             entry["title"] = title
             if title is None:
                 entry["unresponsive"] = True
@@ -416,7 +416,7 @@ async def list_tabs(
     return payload_tabs
 
 
-async def handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
+async def _handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
     """Answer one browser dialog if pre-armed; otherwise record it passively as ``tab.active_dialog``."""
     if (behavior := _take_pending_dialog(tab)) is None:
         record_active_dialog(tab, dialog)
@@ -470,7 +470,6 @@ __all__ = [
     "BrowserTabState",
     "PendingDialog",
     "ResolvedRef",
-    "TabRegistryState",
     "arm_dialog",
     "attach_staged_upload",
     "cached_tab_title",
@@ -493,7 +492,6 @@ __all__ = [
     "friendly_playwright_browser_error_message",
     "give_chromium_a_short_tmpdir",
     "goto_page",
-    "handle_dialog",
     "is_playwright_error",
     "is_session_detach_error",
     "list_tabs",
@@ -512,7 +510,6 @@ __all__ = [
     "resolve_snapshot_max_chars",
     "run_interruptible_by_dialog",
     "stage_upload_files",
-    "tab_title",
     "validate_act_request",
     "wait_for_browser_settle",
     "within_seconds",

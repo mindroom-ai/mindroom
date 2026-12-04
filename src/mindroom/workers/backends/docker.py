@@ -275,11 +275,9 @@ _DOCKER_DEPENDENCIES = ["docker"]
 _DOCKER_EXTRA = "docker"
 
 __all__ = [
-    "DockerWorkerBackend",
     "check_docker_workers_absent_for_storage_upgrade",
     "configure_docker_worker_backend",
     "container_config_labels",
-    "ensure_docker_dependencies",
     "list_docker_worker_containers",
 ]
 
@@ -324,7 +322,7 @@ def _launch_hash(image: str, arguments: Mapping[str, object]) -> str:
     return stable_json_digest({"image": image, **arguments})
 
 
-def ensure_docker_dependencies(runtime_paths: RuntimePaths) -> None:
+def _ensure_docker_dependencies(runtime_paths: RuntimePaths) -> None:
     """Install the optional Docker SDK runtime when needed."""
     try:
         ensure_optional_deps(_DOCKER_DEPENDENCIES, _DOCKER_EXTRA, runtime_paths)
@@ -339,7 +337,7 @@ def _load_docker_client_and_errors(
     ensure_dependencies: bool = True,
 ) -> tuple[_DockerClient, _DockerErrors]:
     if ensure_dependencies:
-        ensure_docker_dependencies(runtime_paths)
+        _ensure_docker_dependencies(runtime_paths)
     try:
         with optional_dependency_environment():
             docker_module = importlib.import_module("docker")
@@ -475,7 +473,7 @@ def configure_docker_worker_backend(
     return ConfiguredWorkerBackend(
         signature=docker_backend_config_signature(config, primary_runtime_paths, auth_token=auth_token),
         cleanup_signature=docker_backend_cleanup_signature(config, primary_runtime_paths),
-        build=lambda current_launch: DockerWorkerBackend(
+        build=lambda current_launch: _DockerWorkerBackend(
             config=config,
             auth_token=auth_token,
             current_launch=current_launch,
@@ -533,7 +531,7 @@ def _require_unsandboxed_docker_spec(spec: WorkerSpec) -> None:
         raise WorkerBackendError(msg)
 
 
-class DockerWorkerBackend(WorkerBackendDefaults):
+class _DockerWorkerBackend(WorkerBackendDefaults):
     """Docker-backed worker provider for dedicated local sandbox-runner containers."""
 
     backend_name = WorkerBackendKind.DOCKER.value

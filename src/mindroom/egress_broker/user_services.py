@@ -47,18 +47,14 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = [
-    "MAX_DOCUMENT_BYTES",
     "MAX_RULES_PER_SERVICE",
     "MAX_SERVICE_BYTES",
-    "MAX_USER_SERVICES",
     "PLACEHOLDER_NAME",
     "PLACEHOLDER_NAME_WORDS",
     "PLACEHOLDER_REFUSED_PREFIX",
     "PLACEHOLDER_REFUSED_WORDS",
     "PLACEHOLDER_VALUE",
     "PLACEHOLDER_VALUE_MAX_LENGTH",
-    "USER_SERVICES_CREDENTIAL_SERVICE",
-    "InactiveReason",
     "InactiveUserService",
     "ServiceSource",
     "UserServiceConflictError",
@@ -73,17 +69,16 @@ __all__ = [
     "services_for_agent",
     "stored_user_service_names",
     "user_service_hosts_error",
-    "user_service_hosts_not_allowed",
 ]
 
 logger = get_logger(__name__)
 
-USER_SERVICES_CREDENTIAL_SERVICE = "egress__services"
-MAX_USER_SERVICES = 50
+_USER_SERVICES_CREDENTIAL_SERVICE = "egress__services"
+_MAX_USER_SERVICES = 50
 MAX_RULES_PER_SERVICE = 50
 # Serialized authored JSON: one service, and the whole stored document.
 MAX_SERVICE_BYTES = 16 * 1024
-MAX_DOCUMENT_BYTES = 256 * 1024
+_MAX_DOCUMENT_BYTES = 256 * 1024
 
 # User placeholder names: one underscore-separated word must be a credential word, so names such as LD_PRELOAD,
 # NODE_OPTIONS, BASH_ENV, or PYTHONPATH (which only contains PAT inside a word) never qualify. No word may name a
@@ -100,7 +95,7 @@ PLACEHOLDER_VALUE = re.compile(rf"[A-Za-z0-9._:-]{{1,{PLACEHOLDER_VALUE_MAX_LENG
 
 type _ScopeKey = tuple[object, ...]
 type ServiceSource = Literal["config", "user"]
-type InactiveReason = Literal["shadowed", "invalid"]
+type _InactiveReason = Literal["shadowed", "invalid"]
 
 
 @dataclass(frozen=True)
@@ -108,7 +103,7 @@ class InactiveUserService:
     """A stored entry of a scope that the broker ignores: `shadowed` by a config service or `invalid` on load."""
 
     name: str
-    reason: InactiveReason
+    reason: _InactiveReason
     oauth_provider: str | None = None  # The login it names, its own or its preset's, read without validating it.
 
 
@@ -170,7 +165,7 @@ def inactive_user_services(
     """
     inactive = []
     for name, authored in sorted(_stored_services(manager, target).items()):
-        reason: InactiveReason
+        reason: _InactiveReason
         if name in config.services:
             reason = "shadowed"
         else:
@@ -226,19 +221,19 @@ def save_user_service(
         if only_new and not new:
             msg = f"service name '{name}' is already used by a service of your own"
             raise ValueError(msg)
-        if new and len(stored) >= MAX_USER_SERVICES:
-            msg = f"a scope can have at most {MAX_USER_SERVICES} services of its own; delete one before adding another"
+        if new and len(stored) >= _MAX_USER_SERVICES:
+            msg = f"a scope can have at most {_MAX_USER_SERVICES} services of its own; delete one before adding another"
             raise ValueError(msg)
         stored[name] = service.authored_model_dump()
-        if _json_size({"services": stored}) > MAX_DOCUMENT_BYTES:
-            msg = f"a scope's own services can take at most {MAX_DOCUMENT_BYTES // 1024} KiB together"
+        if _json_size({"services": stored}) > _MAX_DOCUMENT_BYTES:
+            msg = f"a scope's own services can take at most {_MAX_DOCUMENT_BYTES // 1024} KiB together"
             raise ValueError(msg)
         if not write:
             return
         try:
             if new or service.restrict_only or service.oauth_separate_account:
                 delete_secret(manager, target, name)
-            save_egress_document(manager, target, USER_SERVICES_CREDENTIAL_SERVICE, {"services": stored})
+            save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, {"services": stored})
         finally:
             # Dropped even when the write fails: it may have replaced the document before failing.
             _cache.invalidate()
@@ -264,9 +259,9 @@ def delete_user_service(
         del stored[name]
         try:
             if stored:
-                save_egress_document(manager, target, USER_SERVICES_CREDENTIAL_SERVICE, {"services": stored})
+                save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, {"services": stored})
             else:
-                delete_egress_document(manager, target, USER_SERVICES_CREDENTIAL_SERVICE)
+                delete_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
             if name not in config_services:
                 # Only an entry written outside `save_user_service` can have a name the store rejects, and such a
                 # name never had a key.
@@ -363,7 +358,7 @@ def service_source(config: EgressBrokerConfig, name: str) -> ServiceSource:
     return "config" if name in config.services else "user"
 
 
-def user_service_hosts_not_allowed(config: EgressBrokerConfig, service: EgressService) -> list[str]:
+def _user_service_hosts_not_allowed(config: EgressBrokerConfig, service: EgressService) -> list[str]:
     """Return the hosts of `service`'s rules that could reach past the operator's `config`, for a save to refuse.
 
     Under `unmatched_hosts: deny` the broker applies a user rule only on hosts and ports a config rule names. This
@@ -379,7 +374,7 @@ def user_service_hosts_not_allowed(config: EgressBrokerConfig, service: EgressSe
 
 def user_service_hosts_error(config: EgressBrokerConfig, service: EgressService) -> str | None:
     """Return why a save refuses `service`'s hosts (`user_service_hosts_not_allowed`), or None when it does not."""
-    hosts = user_service_hosts_not_allowed(config, service)
+    hosts = _user_service_hosts_not_allowed(config, service)
     if not hosts:
         return None
     return (
@@ -477,7 +472,7 @@ def _json_size(value: object) -> int:
 
 def _stored_services(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> dict[str, object]:
     """Return the scope's stored entries as authored, unvalidated; a malformed document reads as none."""
-    document = load_egress_document(manager, target, USER_SERVICES_CREDENTIAL_SERVICE)
+    document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
     if document is None:
         return {}
     services = document.get("services")

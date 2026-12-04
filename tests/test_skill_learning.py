@@ -20,7 +20,7 @@ import structlog
 
 import mindroom.skill_learning.reviewer as reviewer_module
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, LoopState, SendRequest
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agents import create_agent
@@ -55,7 +55,7 @@ from mindroom.matrix.large_messages import calculate_event_size
 from mindroom.media_inputs import MediaInputs
 from mindroom.path_confinement import open_directory_within_root
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.openai.build import build_provider
 from mindroom.providers.openai.chat import ChatAdapter
@@ -77,7 +77,7 @@ from mindroom.skill_learning.tools import ReviewFile, ReviewProgress, SkillTools
 from mindroom.skill_learning.transcript import conversation_messages, count_model_replies, render_transcript
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import openai_model_counter
-from mindroom.tool_jobs.execution import project_definitions
+from mindroom.tool_jobs.execution import _project_definitions
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
@@ -177,7 +177,7 @@ class _ScriptedModel(PlainRequestSizing):
         yield UsageReported(usage)
         if not self.script:
             done = Message(role="assistant", content="Done.", metrics=usage)
-            stamp_model(done, self.identity)
+            _stamp_model(done, self.identity)
             yield TurnCompleted(message=done, stop_reason="end")
             return
         step = self.script.pop(0)
@@ -190,7 +190,7 @@ class _ScriptedModel(PlainRequestSizing):
             for index, (name, arguments) in enumerate(step if isinstance(step, list) else [step])
         ]
         message = Message(role="assistant", content="", tool_calls=calls, metrics=usage)
-        stamp_model(message, self.identity)
+        _stamp_model(message, self.identity)
         cut_off = len(self.requests) in self.cut_off_requests
         yield TurnCompleted(message=message, stop_reason="output_limit" if cut_off else "tool_use")
 
@@ -240,7 +240,7 @@ def _answered(
 ) -> Message:
     """Return an assistant message a model answered, stamped with its model as an adapter stamps every turn."""
     message = Message(role="assistant", content=content, tool_calls=tool_calls, from_history=from_history)
-    stamp_model(message, _SCRIPTED)
+    _stamp_model(message, _SCRIPTED)
     return message
 
 
@@ -1173,7 +1173,7 @@ async def test_a_review_never_runs_a_call_the_output_limit_cut_off(
             captured=None,
             progress=progress,
         )
-    assert model.requests[1][-1] == CUT_OFF_TOOL_CALL_RESULT
+    assert model.requests[1][-1] == _CUT_OFF_TOOL_CALL_RESULT
     assert progress.changes == {"deploy-checks": "created"}
     assert (_skills_root(config, paths) / "deploy-checks/SKILL.md").read_text() == LEARNED
 
@@ -1652,7 +1652,7 @@ async def _answer(
     """
 
     async def offer_wait_budget(state: LoopState) -> SendRequest:
-        state.tools = project_definitions(state.tools, dict.fromkeys(managed))
+        state.tools = _project_definitions(state.tools, dict.fromkeys(managed))
         return SendRequest()
 
     agent = AgentSpec(

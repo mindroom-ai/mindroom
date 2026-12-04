@@ -39,14 +39,14 @@ from mindroom.response_turn import (
     CompletedAttempt,
     HandledAttempt,
     ResponseTurnContext,
-    SkippedAttempt,
-    StreamAttemptResolution,
     TurnAdapter,
     TurnContinuationRunState,
     TurnPartialSnapshot,
     TurnResume,
     TurnRunState,
     TurnSinks,
+    _SkippedAttempt,
+    _StreamAttemptResolution,
     is_empty_reply,
     replays_as_turn,
     stream_response_turn,
@@ -445,7 +445,7 @@ def _run_turn(attempt: _RunAttempt, **options: object) -> list[str | FailedReply
 
 
 def _streamed(
-    attempt: Callable[[TurnRunState, TurnContinuationRunState], Awaitable[StreamAttemptResolution]],
+    attempt: Callable[[TurnRunState, TurnContinuationRunState], Awaitable[_StreamAttemptResolution]],
 ) -> _RunAttempt:
     """Run ``attempt`` as an attempt that streams nothing before it resolves."""
 
@@ -1700,9 +1700,9 @@ def test_fresh_continuation_saves_count_before_first_approval() -> None:
 
 @pytest.mark.parametrize(
     "resolution",
-    [HandledAttempt(FailedReply("failed", RuntimeError("failed"))), SkippedAttempt()],
+    [HandledAttempt(FailedReply("failed", RuntimeError("failed"))), _SkippedAttempt()],
 )
-def test_noncompletion_does_not_publish_completed_attempt(resolution: StreamAttemptResolution) -> None:
+def test_noncompletion_does_not_publish_completed_attempt(resolution: _StreamAttemptResolution) -> None:
     """Handled errors and quiet turns cannot report typed success."""
     completed: list[CompletedAttempt] = []
 
@@ -1886,10 +1886,10 @@ def test_declined_participation_settles_once_without_retry() -> None:
     gate = ParticipationGate()
     gate.decline("Already answered.")
 
-    async def attempt(_run: TurnRunState, _c: TurnContinuationRunState) -> SkippedAttempt:
+    async def attempt(_run: TurnRunState, _c: TurnContinuationRunState) -> _SkippedAttempt:
         nonlocal attempts
         attempts += 1
-        return SkippedAttempt()
+        return _SkippedAttempt()
 
     chunks = _run_turn(_streamed(attempt), ctx=_ctx(participation=gate), sinks=TurnSinks(turn_recorder=recorder))
 
@@ -2040,7 +2040,7 @@ async def test_settle_failure_uses_runtime_paths_for_missing_api_key_dashboard_u
 
     missing_error = missing_api_key_error("OPENROUTER_API_KEY", provider="OpenRouter")
 
-    async def attempt(_run: TurnRunState, _continuation: TurnContinuationRunState) -> StreamAttemptResolution:
+    async def attempt(_run: TurnRunState, _continuation: TurnContinuationRunState) -> _StreamAttemptResolution:
         raise missing_error
 
     chunks = await _collect_turn(

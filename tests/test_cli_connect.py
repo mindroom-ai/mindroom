@@ -62,7 +62,7 @@ _OWNER_PLACEHOLDER_CONFIG = f"administrators:\n  - {OWNER_MATRIX_USER_ID_PLACEHO
 def test_run_device_pairing_polls_until_connected() -> None:
     """The flow announces the link, polls at the server interval, and returns credentials."""
     calls: list[tuple[str, dict[str, object]]] = []
-    announced: list[cli_connect.DevicePairSession] = []
+    announced: list[cli_connect._DevicePairSession] = []
     sleeps: list[float] = []
     post = _fake_transport(
         [
@@ -73,7 +73,7 @@ def test_run_device_pairing_polls_until_connected() -> None:
         calls,
     )
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example/",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -98,7 +98,7 @@ def test_run_device_pairing_polls_until_connected() -> None:
 def test_run_device_pairing_starts_a_new_code_after_expiry() -> None:
     """Unattended runs keep waiting: an expired code is replaced and announced again."""
     calls: list[tuple[str, dict[str, object]]] = []
-    announced: list[cli_connect.DevicePairSession] = []
+    announced: list[cli_connect._DevicePairSession] = []
     post = _fake_transport(
         [
             httpx.Response(200, json=_START),
@@ -109,7 +109,7 @@ def test_run_device_pairing_starts_a_new_code_after_expiry() -> None:
         calls,
     )
 
-    cli_connect.run_device_pairing(
+    cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -128,7 +128,7 @@ def test_run_device_pairing_reports_service_errors() -> None:
     post = _fake_transport([httpx.Response(429, json={"detail": "Rate limit exceeded"})], [])
 
     with pytest.raises(ValueError, match=r"Pairing failed \(429\): Rate limit exceeded"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -161,7 +161,7 @@ def test_run_device_pairing_retries_transient_start_failures_when_renewing() -> 
             raise httpx.ConnectError(msg)
         return responses.pop(0)
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -183,7 +183,7 @@ def test_run_device_pairing_does_not_retry_permanent_start_failures() -> None:
     post = _fake_transport([httpx.Response(400, json={"detail": "Bad request"})], [])
 
     with pytest.raises(ValueError, match=r"Pairing failed \(400\): Bad request"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -201,7 +201,7 @@ def test_run_device_pairing_fails_fast_on_unreachable_service_without_renewal() 
         raise httpx.ConnectError(msg)
 
     with pytest.raises(ValueError, match="Could not reach provisioning service"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -226,7 +226,7 @@ def test_run_device_pairing_stops_when_another_process_paired() -> None:
         # Checked before the start, then before each poll: stop before the second poll.
         return len(checks) > 2
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -243,7 +243,7 @@ def test_run_device_pairing_stops_when_another_process_paired() -> None:
 
 def test_run_device_pairing_does_not_announce_a_new_code_after_another_process_paired() -> None:
     """An expired code is not renewed once credentials appeared from elsewhere."""
-    announced: list[cli_connect.DevicePairSession] = []
+    announced: list[cli_connect._DevicePairSession] = []
     paired_elsewhere: list[bool] = [False]
     responses = [httpx.Response(200, json=_START), httpx.Response(200, json={"status": "expired"})]
 
@@ -252,7 +252,7 @@ def test_run_device_pairing_does_not_announce_a_new_code_after_another_process_p
         paired_elsewhere[0] = url.endswith("/poll")
         return responses.pop(0)
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -272,7 +272,7 @@ def test_run_device_pairing_stops_retrying_start_after_another_process_paired() 
     sleeps: list[float] = []
     post = _fake_transport([httpx.Response(503, json={"detail": "Service unavailable"})], calls)
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -294,7 +294,7 @@ def test_run_device_pairing_flags_malformed_owner_user_id() -> None:
         [],
     )
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -307,8 +307,8 @@ def test_run_device_pairing_flags_malformed_owner_user_id() -> None:
     assert result.rejected_owner_user_id == "alice"
 
 
-def _pair_once(responses: list[httpx.Response]) -> cli_connect.PairCompleteResult | None:
-    return cli_connect.run_device_pairing(
+def _pair_once(responses: list[httpx.Response]) -> cli_connect._PairCompleteResult | None:
+    return cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -343,7 +343,7 @@ def test_owner_user_id_outside_the_matrix_grammar_never_reaches_config(tmp_path:
     original = _OWNER_PLACEHOLDER_CONFIG
     config_path.write_text(original, encoding="utf-8")
     assert (
-        cli_connect.replace_owner_placeholders_in_config(config_path=config_path, owner_user_id=owner_user_id) is False
+        cli_connect._replace_owner_placeholders_in_config(config_path=config_path, owner_user_id=owner_user_id) is False
     )
     assert config_path.read_text(encoding="utf-8") == original
 
@@ -412,8 +412,8 @@ def test_pairing_refuses_approve_urls_a_browser_should_not_open(approve_url: str
 )
 def test_pairing_accepts_http_and_https_approve_urls(approve_url: str) -> None:
     """Hosted approval pages and self-hosted provisioning services on a LAN, tailnet, or loopback keep working."""
-    announced: list[cli_connect.DevicePairSession] = []
-    cli_connect.run_device_pairing(
+    announced: list[cli_connect._DevicePairSession] = []
+    cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -430,7 +430,7 @@ def test_pairing_accepts_http_and_https_approve_urls(approve_url: str) -> None:
 
 def test_render_qr_draws_the_link_with_block_characters() -> None:
     """The QR code is text so it works over SSH and in logs."""
-    qr = cli_connect.render_qr("https://chat.example/connect?code=ABCD-EFGH")
+    qr = cli_connect._render_qr("https://chat.example/connect?code=ABCD-EFGH")
 
     assert qr.count("\n") > 10
     assert set(qr) <= {"█", "▀", "▄", " ", "\n"}
@@ -441,7 +441,7 @@ def test_persist_local_provisioning_env_writes_credentials_only(tmp_path: Path) 
     config_path = tmp_path / "config.yaml"
     config_path.write_text("models: {}\nagents: {}\nrouter:\n  model: default\n")
 
-    env_path = cli_connect.persist_local_provisioning_env(
+    env_path = cli_connect._persist_local_provisioning_env(
         provisioning_url="https://provisioning.example",
         client_id="client-123",
         client_secret="secret-123",  # noqa: S106
@@ -464,7 +464,7 @@ def test_persist_local_provisioning_env_writes_owner_when_available(tmp_path: Pa
     config_path = tmp_path / "config.yaml"
     config_path.write_text("models: {}\nagents: {}\nrouter:\n  model: default\n")
 
-    env_path = cli_connect.persist_local_provisioning_env(
+    env_path = cli_connect._persist_local_provisioning_env(
         provisioning_url="https://provisioning.example",
         client_id="client-123",
         client_secret="secret-123",  # noqa: S106
@@ -482,7 +482,7 @@ def test_replace_owner_placeholders_in_config_accepts_server_port(tmp_path: Path
     config_path = tmp_path / "config.yaml"
     config_path.write_text(_OWNER_PLACEHOLDER_CONFIG)
 
-    replaced = cli_connect.replace_owner_placeholders_in_config(
+    replaced = cli_connect._replace_owner_placeholders_in_config(
         config_path=config_path,
         owner_user_id="@alice:mindroom.chat:8448",
     )
@@ -508,7 +508,7 @@ def test_replace_owner_placeholders_reaches_included_files(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
-    replaced = cli_connect.replace_owner_placeholders_in_config(
+    replaced = cli_connect._replace_owner_placeholders_in_config(
         config_path=config_path,
         owner_user_id="@alice:mindroom.chat",
     )
@@ -523,7 +523,7 @@ def test_replace_owner_placeholders_reaches_included_files(tmp_path: Path) -> No
 def test_run_device_pairing_renews_after_404_from_poll() -> None:
     """A 404 from poll (pruned session) triggers renewal like explicit expired status."""
     calls: list[tuple[str, dict[str, object]]] = []
-    announced: list[cli_connect.DevicePairSession] = []
+    announced: list[cli_connect._DevicePairSession] = []
     post = _fake_transport(
         [
             httpx.Response(200, json=_START),
@@ -534,7 +534,7 @@ def test_run_device_pairing_renews_after_404_from_poll() -> None:
         calls,
     )
 
-    cli_connect.run_device_pairing(
+    cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -559,7 +559,7 @@ def test_run_device_pairing_retries_transient_poll_failures() -> None:
         calls,
     )
 
-    cli_connect.run_device_pairing(
+    cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -585,7 +585,7 @@ def test_run_device_pairing_retries_network_errors_during_polling() -> None:
             raise httpx.ConnectError(msg)
         return httpx.Response(200, json=_CONNECTED)
 
-    cli_connect.run_device_pairing(
+    cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -609,7 +609,7 @@ def test_run_device_pairing_fails_on_non_transient_poll_errors() -> None:
     )
 
     with pytest.raises(ValueError, match=r"Pairing failed \(400\): Bad request"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -627,7 +627,7 @@ def test_run_device_pairing_validates_poll_interval() -> None:
             [httpx.Response(200, json=started), httpx.Response(200, json=_CONNECTED)],
             [],
         )
-        result = cli_connect.run_device_pairing(
+        result = cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -647,7 +647,7 @@ def test_run_device_pairing_requires_a_valid_expires_at(expires_at: str | None, 
     post = _fake_transport([httpx.Response(200, json={**_START, "expires_at": expires_at})], [])
 
     with pytest.raises(ValueError, match=error):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -668,7 +668,7 @@ def test_run_device_pairing_fails_on_unknown_poll_status() -> None:
     )
 
     with pytest.raises(ValueError, match=r"Unexpected poll status: unknown"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -689,7 +689,7 @@ def test_run_device_pairing_fails_on_missing_poll_status() -> None:
     )
 
     with pytest.raises(ValueError, match=r"Poll response missing status"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -707,7 +707,7 @@ def test_run_device_pairing_rejects_invalid_json() -> None:
     )
 
     with pytest.raises(ValueError, match="invalid JSON"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -725,7 +725,7 @@ def test_run_device_pairing_rejects_non_object_json() -> None:
     )
 
     with pytest.raises(TypeError, match="unexpected response"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -744,7 +744,7 @@ def test_run_device_pairing_uses_empty_namespace_when_missing() -> None:
         [],
     )
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -766,7 +766,7 @@ def test_run_device_pairing_uses_empty_namespace_when_non_string(namespace: obje
         [],
     )
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -875,7 +875,7 @@ def test_terminal_qr_code_has_fixed_colors_without_a_strip_below(monkeypatch: py
     """White-on-black modules scan in light themes too, and the last half-block row keeps the terminal background."""
     monkeypatch.delenv("NO_COLOR", raising=False)
     console = Console(file=io.StringIO(), color_system="truecolor", width=120)
-    session = cli_connect.DevicePairSession(
+    session = cli_connect._DevicePairSession(
         pair_code="ABCD-EFGH",
         device_secret="device-secret",  # noqa: S106
         approve_url="https://chat.example/connect?code=ABCD-EFGH",
@@ -943,7 +943,7 @@ def test_run_device_pairing_raises_on_expired_when_no_renew() -> None:
     )
 
     with pytest.raises(ValueError, match=r"Approval timed out\. Run the command again to get a new link\."):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -965,7 +965,7 @@ def test_run_device_pairing_raises_on_404_when_no_renew() -> None:
     )
 
     with pytest.raises(ValueError, match=r"Approval timed out\. Run the command again to get a new link\."):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -978,7 +978,7 @@ def test_run_device_pairing_raises_on_404_when_no_renew() -> None:
 
 def test_run_device_pairing_renews_when_allowed() -> None:
     """With renew_expired=True (default), expired sessions renew."""
-    announced: list[cli_connect.DevicePairSession] = []
+    announced: list[cli_connect._DevicePairSession] = []
     post = _fake_transport(
         [
             httpx.Response(200, json=_START),
@@ -989,7 +989,7 @@ def test_run_device_pairing_renews_when_allowed() -> None:
         [],
     )
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -1326,7 +1326,7 @@ _CLAIMED = httpx.Response(410, json={"detail": "Pair session already claimed"})
 
 def test_run_device_pairing_starts_over_when_the_approval_was_lost() -> None:
     """A lost `connected` response leaves the session claimed, so an unattended run warns and pairs again."""
-    announced: list[cli_connect.DevicePairSession] = []
+    announced: list[cli_connect._DevicePairSession] = []
     warnings: list[str] = []
     post = _fake_transport(
         [
@@ -1338,7 +1338,7 @@ def test_run_device_pairing_starts_over_when_the_approval_was_lost() -> None:
         [],
     )
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -1361,7 +1361,7 @@ def test_run_device_pairing_explains_a_lost_approval_without_renewal() -> None:
     post = _fake_transport([httpx.Response(200, json=_START), _CLAIMED], [])
 
     with pytest.raises(ValueError, match="approval could not be received") as exc_info:
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -1391,7 +1391,7 @@ def test_run_device_pairing_backs_off_while_rate_limited() -> None:
         [],
     )
 
-    result = cli_connect.run_device_pairing(
+    result = cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
         client_fingerprint="sha256:test",
@@ -1421,7 +1421,7 @@ def test_run_device_pairing_times_out_at_expiry_while_the_service_is_unreachable
         raise httpx.ConnectError(msg)
 
     with pytest.raises(ValueError, match=r"Approval timed out\. Run the command again to get a new link\."):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",
@@ -1473,7 +1473,7 @@ def test_run_device_pairing_treats_other_410s_as_permanent_errors() -> None:
     )
 
     with pytest.raises(ValueError, match=r"Pairing failed \(410\): Gone"):
-        cli_connect.run_device_pairing(
+        cli_connect._run_device_pairing(
             provisioning_url="https://provisioning.example",
             client_name="devbox",
             client_fingerprint="sha256:test",

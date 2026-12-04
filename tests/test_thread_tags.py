@@ -27,12 +27,12 @@ from mindroom.matrix.room_thread_reads import _MAX_THREAD_ENUMERATION_PAGES
 from mindroom.thread_tags import (
     COERCED_TAG_MAX_LENGTH,
     THREAD_TAGS_EVENT_TYPE,
-    SetThreadTagsIfEmptyResult,
     ThreadTagRecord,
     ThreadTagsError,
     ThreadTagsListing,
     ThreadTagsPermissionError,
     ThreadTagsState,
+    _SetThreadTagsIfEmptyResult,
     coerce_tag_name,
     get_thread_tag_content,
     get_thread_tags,
@@ -338,7 +338,7 @@ async def test_manual_tag_started_first_prevents_automatic_tag_batch() -> None:
     release_manual_put = asyncio.Event()
     automatic_started = asyncio.Event()
     manual_task: asyncio.Task[ThreadTagsState] | None = None
-    automatic_task: asyncio.Task[SetThreadTagsIfEmptyResult] | None = None
+    automatic_task: asyncio.Task[_SetThreadTagsIfEmptyResult] | None = None
 
     async def blocked_manual_put(**kwargs: object) -> object:
         manual_put_entered.set()
@@ -349,7 +349,7 @@ async def test_manual_tag_started_first_prevents_automatic_tag_batch() -> None:
             room_id="!room:localhost",
         )
 
-    async def run_automatic_batch() -> SetThreadTagsIfEmptyResult:
+    async def run_automatic_batch() -> _SetThreadTagsIfEmptyResult:
         automatic_started.set()
         return await set_thread_tags_if_empty(
             automatic_client,
@@ -386,7 +386,7 @@ async def test_manual_tag_started_first_prevents_automatic_tag_batch() -> None:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
 
     result = automatic_task.result()
-    assert result == SetThreadTagsIfEmptyResult(
+    assert result == _SetThreadTagsIfEmptyResult(
         had_existing_tags=True,
         applied_tags=(),
     )
@@ -407,7 +407,7 @@ async def test_manual_remove_started_first_prevents_automatic_tag_batch() -> Non
     release_manual_remove = asyncio.Event()
     automatic_started = asyncio.Event()
     manual_task: asyncio.Task[ThreadTagsState] | None = None
-    automatic_task: asyncio.Task[SetThreadTagsIfEmptyResult] | None = None
+    automatic_task: asyncio.Task[_SetThreadTagsIfEmptyResult] | None = None
 
     async def blocked_manual_remove(**kwargs: object) -> object:
         manual_remove_entered.set()
@@ -418,7 +418,7 @@ async def test_manual_remove_started_first_prevents_automatic_tag_batch() -> Non
             room_id="!room:localhost",
         )
 
-    async def run_automatic_batch() -> SetThreadTagsIfEmptyResult:
+    async def run_automatic_batch() -> _SetThreadTagsIfEmptyResult:
         automatic_started.set()
         return await set_thread_tags_if_empty(
             automatic_client,
@@ -455,7 +455,7 @@ async def test_manual_remove_started_first_prevents_automatic_tag_batch() -> Non
             await asyncio.gather(*pending_tasks, return_exceptions=True)
 
     assert manual_task.result().tags == {}
-    assert automatic_task.result() == SetThreadTagsIfEmptyResult(
+    assert automatic_task.result() == _SetThreadTagsIfEmptyResult(
         had_existing_tags=False,
         applied_tags=(),
         skipped_due_to_prior_mutation=True,
@@ -492,7 +492,7 @@ async def test_completed_manual_removal_survives_the_model_inference_gap() -> No
     )
 
     assert removed_state.tags == {}
-    assert result == SetThreadTagsIfEmptyResult(
+    assert result == _SetThreadTagsIfEmptyResult(
         had_existing_tags=False,
         applied_tags=(),
         skipped_due_to_prior_mutation=True,
@@ -511,7 +511,7 @@ async def test_automatic_batch_serializes_manual_write_until_all_tags_finish() -
     release_automatic_put = asyncio.Event()
     manual_started = asyncio.Event()
     write_order: list[str] = []
-    automatic_task: asyncio.Task[SetThreadTagsIfEmptyResult] | None = None
+    automatic_task: asyncio.Task[_SetThreadTagsIfEmptyResult] | None = None
     manual_task: asyncio.Task[ThreadTagsState] | None = None
 
     async def automatic_put(**kwargs: object) -> object:
@@ -577,7 +577,7 @@ async def test_automatic_batch_serializes_manual_write_until_all_tags_finish() -
             await asyncio.gather(*pending_tasks, return_exceptions=True)
 
     result = automatic_task.result()
-    assert result == SetThreadTagsIfEmptyResult(
+    assert result == _SetThreadTagsIfEmptyResult(
         had_existing_tags=False,
         applied_tags=("auto-one", "auto-two"),
     )
@@ -704,7 +704,7 @@ async def test_automatic_batch_continues_after_one_tag_write_fails() -> None:
     assert [(log["event"], log["thread_root_id"], log["tags"]) for log in errors] == [
         ("Failed to write automatic thread tags", "$partial-auto-root:localhost", ["first", "third"]),
     ]
-    assert result == SetThreadTagsIfEmptyResult(
+    assert result == _SetThreadTagsIfEmptyResult(
         had_existing_tags=False,
         applied_tags=("second",),
     )

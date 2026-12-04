@@ -12,9 +12,9 @@ from unittest.mock import AsyncMock, MagicMock
 import nio
 import pytest
 
-from mindroom.approval.inbound import parse_approval_response_event
+from mindroom.approval.inbound import _parse_approval_response_event
 from mindroom.approval.manager import ApprovalManager
-from mindroom.approval.receipt import build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.response import plan_approval_calls, publish_generation, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
 from mindroom.approval.transport import ApprovalMatrixTransport, _approval_delivery_content
@@ -344,7 +344,7 @@ async def test_policy_pause_receipt_accepts_timed_authorization_without_claiming
                 stored = await responder.approvals.approval_continuation(name)
                 assert stored is not None
                 assert stored.state == "ready"
-                receipt = build_approval_receipt(stored.calls)
+                receipt = _build_approval_receipt(stored.calls)
                 assert "human approval was required and granted" in receipt
                 assert "matching timed approval window" in receipt
                 assert "card was shown" not in receipt
@@ -1946,7 +1946,7 @@ def test_timed_wire_round_trip_keeps_original_card(seconds: int) -> None:
             },
         },
     )
-    payload = parse_approval_response_event(event)
+    payload = _parse_approval_response_event(event)
     assert payload.status == "approved"
     assert payload.auto_approve_seconds == seconds
     assert payload.card_event_id == "$card"
@@ -1972,7 +1972,7 @@ def test_revoke_wire_parses_without_ordinary_approval_status() -> None:
             },
         },
     )
-    payload = parse_approval_response_event(event)
+    payload = _parse_approval_response_event(event)
     assert payload.status is None
     assert payload.action == "revoke_auto_approval"
     assert payload.grant_id == "grant-1"
@@ -2573,7 +2573,7 @@ def test_invalid_timed_intent_never_becomes_an_ordinary_approval(fields: dict) -
             },
         },
     )
-    payload = parse_approval_response_event(event)
+    payload = _parse_approval_response_event(event)
     assert payload.status is None
 
 

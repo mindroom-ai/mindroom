@@ -167,7 +167,7 @@ def _is_background_job_excluded(tool: JobTool, context: ToolRuntimeContext) -> b
     )
 
 
-def wait_mode(
+def _wait_mode(
     tool: JobTool,
     *,
     depth: int,
@@ -217,7 +217,7 @@ def _job_scope() -> _JobScope | None:
     return _JobScope(context, runtime, resources)
 
 
-def project_definitions(
+def _project_definitions(
     definitions: Sequence[ToolSpec],
     managed: Mapping[str, float | None],
     *,
@@ -283,7 +283,7 @@ def _definition_projector(actor: JobActor) -> DefinitionProjector:
     managed = {
         name: _default_wait(tool.function)
         for name, tool in actor.tools.items()
-        if wait_mode(tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only) == "managed"
+        if _wait_mode(tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only) == "managed"
         and tool.function.offer_background_after
     }
     descriptions = {
@@ -291,7 +291,7 @@ def _definition_projector(actor: JobActor) -> DefinitionProjector:
         for name in managed
         if (description := actor.tools[name].function.managed_description) is not None
     }
-    return partial(project_definitions, managed=managed, managed_descriptions=descriptions)
+    return partial(_project_definitions, managed=managed, managed_descriptions=descriptions)
 
 
 def _default_wait(function: ToolFunction, *, job_kind: str | None = None) -> float | None:
@@ -347,7 +347,7 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         job_checkpoint()
         check_current_execution_authority()
         return await _run_here(call_next, call.arguments, unassembled=job_call is None)
-    mode = wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
+    mode = _wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)
@@ -711,7 +711,5 @@ __all__ = [
     "assembled_job_tools",
     "job_definitions_hook",
     "offered_definitions",
-    "project_definitions",
-    "wait_mode",
     "with_job_admission",
 ]

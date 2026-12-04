@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 # memory for far fewer of them. It is deliberately smaller than the prompt
 # window: export is the caller that reads whole threads, and a page that big
 # would make the paging loop untested in practice.
-EXPORT_PAGE_MESSAGES = 500
+_EXPORT_PAGE_MESSAGES = 500
 
 # What an export is willing to walk, as distinct from what a prompt is willing
 # to read. A prompt stops at the window because a model cannot use more; an
@@ -66,12 +66,12 @@ EXPORT_PAGE_MESSAGES = 500
 # are deliberately far above the prompt bounds rather than unbounded: a runaway
 # guard that never fires is not a guard, and an export that hangs is worse than
 # one that says the thread is too large to write honestly.
-EXPORT_WINDOW_MESSAGES = 1_000_000
-EXPORT_MAX_FETCHED_EVENTS = 2_000_000
-EXPORT_MAX_MESSAGES_REQUESTS = 20_000
+_EXPORT_WINDOW_MESSAGES = 1_000_000
+_EXPORT_MAX_FETCHED_EVENTS = 2_000_000
+_EXPORT_MAX_MESSAGES_REQUESTS = 20_000
 
 
-class ThreadExportIncompleteError(RuntimeError):
+class _ThreadExportIncompleteError(RuntimeError):
     """A thread could not be read whole within the export's ceilings."""
 
 
@@ -128,9 +128,9 @@ def export_conversation_reader(
                 # its numbers instead could not tell two policies apart that
                 # differ only on one of the others.
                 policy=HydrationPolicy.EXPORT,
-                prompt_window_messages=EXPORT_WINDOW_MESSAGES,
-                max_fetched_events=EXPORT_MAX_FETCHED_EVENTS,
-                max_requests=EXPORT_MAX_MESSAGES_REQUESTS,
+                prompt_window_messages=_EXPORT_WINDOW_MESSAGES,
+                max_fetched_events=_EXPORT_MAX_FETCHED_EVENTS,
+                max_requests=_EXPORT_MAX_MESSAGES_REQUESTS,
                 require_complete=True,
             ),
         ),
@@ -143,7 +143,7 @@ async def fetch_projected_thread_history(
     *,
     room_id: str,
     thread_id: str,
-    page_messages: int = EXPORT_PAGE_MESSAGES,
+    page_messages: int = _EXPORT_PAGE_MESSAGES,
 ) -> list[ResolvedVisibleMessage]:
     """Return one thread's complete current history, oldest first.
 
@@ -186,7 +186,7 @@ async def fetch_projected_thread_history(
             f"Thread {thread_id} in {room_id} was hydrated up to a ceiling rather than to its "
             f"start, so exporting it would write a suffix as if it were the whole thread"
         )
-        raise ThreadExportIncompleteError(msg)
+        raise _ThreadExportIncompleteError(msg)
 
     messages: list[ResolvedVisibleMessage] = []
     # A memory guard; storage separately refuses a thread file past twice the read cap. JSON at most doubles what
@@ -203,7 +203,7 @@ async def fetch_projected_thread_history(
             retained_bytes += len(json.dumps(message.to_dict(), ensure_ascii=False).encode("utf-8"))
         if retained_bytes > max_retained_bytes:
             msg = f"Thread {thread_id} in {room_id} is too large to export: its messages pass {max_retained_bytes >> 20} MiB"
-            raise ThreadExportIncompleteError(msg)
+            raise _ThreadExportIncompleteError(msg)
         messages[:0] = visible
         if page.next_cursor is None:
             return messages
@@ -216,12 +216,7 @@ async def fetch_projected_thread_history(
 
 
 __all__ = [
-    "EXPORT_MAX_FETCHED_EVENTS",
-    "EXPORT_MAX_MESSAGES_REQUESTS",
-    "EXPORT_PAGE_MESSAGES",
-    "EXPORT_WINDOW_MESSAGES",
     "ProjectedThreadReader",
-    "ThreadExportIncompleteError",
     "export_conversation_reader",
     "fetch_projected_thread_history",
 ]

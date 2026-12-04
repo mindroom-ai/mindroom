@@ -14,7 +14,7 @@ from nio.durable import open_durable_sync
 
 from mindroom.event_journal import DeliveryProjectionPendingError, EventKind
 from mindroom.event_journal import journal as journal_ops
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.state import MatrixState
 from tests.access_schema_support import refresh_memberships
 from tests.conftest import make_matrix_client_mock
@@ -142,7 +142,7 @@ async def test_real_member_state_and_timeline_preserve_tenure_and_hooks(  # noqa
         async with asyncio.timeout(3):
             while completed < target:
                 try:
-                    facts = await consume_one_ingestion_batch(
+                    facts = await _consume_one_ingestion_batch(
                         session,
                         principal,
                         account_id=account,
@@ -255,7 +255,7 @@ async def test_real_local_echoes_do_not_hide_later_departure(  # noqa: C901, PLR
         if batch is None:
             await session.wait_for_work()
             return False
-        await consume_one_ingestion_batch(session, principal, account_id=account, after_admission=after)
+        await _consume_one_ingestion_batch(session, principal, account_id=account, after_admission=after)
         return batch.completes_sync
 
     async def sync(cursor: str, events: list[dict[str, object]], *, leave: bool = False) -> None:

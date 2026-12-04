@@ -109,8 +109,6 @@ __all__ = [
     "PausedAttempt",
     "ResponsePausedForApproval",
     "ResponseTurnContext",
-    "SkippedAttempt",
-    "StreamAttemptResolution",
     "TurnAdapter",
     "TurnContinuationRunState",
     "TurnPartialSnapshot",
@@ -316,7 +314,7 @@ class TurnContinuationRunState:
     def advance(self, *, continuation_prompt: str, active_model_name: str | None) -> TurnContinuationRunState:
         """Return a fresh same-turn attempt with a new prompt and the model it should use."""
         return replace(
-            self.next_attempt(),
+            self._next_attempt(),
             active_prompt=continuation_prompt,
             active_model_prompt=self.continuation_model_prompt_tail or None,
             active_current_timestamp_ms=None,
@@ -325,7 +323,7 @@ class TurnContinuationRunState:
             active_model_name=active_model_name,
         )
 
-    def after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
+    def _after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
         """Use a neutral retry prompt without changing the attempt's history boundary."""
         if not prompt_folded or self.active_prompt != self.original_prompt:
             return self
@@ -337,7 +335,7 @@ class TurnContinuationRunState:
             active_model_prompt=self.continuation_model_prompt_tail or None,
         )
 
-    def next_attempt(self) -> TurnContinuationRunState:
+    def _next_attempt(self) -> TurnContinuationRunState:
         """Return the state for one more attempt at the active prompt, which runs under a run id of its own.
 
         A save under a stored run's id replaces that run's record and usage, which only the run itself may do, as when
@@ -575,7 +573,7 @@ class TurnRunState:
     empty_response_retried: bool = False
     attempt: _LiveAttempt | None = None
 
-    def partial_snapshot(self) -> TurnPartialSnapshot:
+    def _partial_snapshot(self) -> TurnPartialSnapshot:
         """Return the running attempt's partial output, empty while no attempt runs."""
         return self.attempt.partial_snapshot() if self.attempt is not None else TurnPartialSnapshot()
 
@@ -804,18 +802,18 @@ class HandledAttempt:
 
 
 @dataclass(frozen=True)
-class SkippedAttempt:
+class _SkippedAttempt:
     """One unapproved response attempt with no answer or successful-run effects; its run is no turn."""
 
 
-StreamAttemptResolution = CompletedAttempt | PausedAttempt | HandledAttempt | SkippedAttempt
+_StreamAttemptResolution = CompletedAttempt | PausedAttempt | HandledAttempt | _SkippedAttempt
 
 
 @dataclass(frozen=True)
 class AttemptResolved:
     """Sentinel a streaming attempt yields last to report its resolution."""
 
-    resolution: StreamAttemptResolution
+    resolution: _StreamAttemptResolution
 
 
 @dataclass(frozen=True)
@@ -880,7 +878,7 @@ async def _record_interrupted(
     """
     if run.record.outcome != "pending" or current_task_is_process_shutdown():
         return
-    snapshot = run.partial_snapshot()
+    snapshot = run._partial_snapshot()
     run.record.record_interrupted(
         # Between two attempts, such as a continuation's or an empty run's retry, the attempt about to start names the
         # turn, so the record does not replace a run an earlier attempt stored.
@@ -1058,11 +1056,11 @@ async def _load_scope_session(
     return scope_context
 
 
-def skip_unapproved_attempt(participation: ParticipationGate | None, *, reason: str) -> SkippedAttempt | None:
+def skip_unapproved_attempt(participation: ParticipationGate | None, *, reason: str) -> _SkippedAttempt | None:
     """Resolve an unapproved completion or failure; its run, if any, was stored as no turn (``replays_as_turn``)."""
     if participation is None or not participation.decline(reason):
         return None
-    return SkippedAttempt()
+    return _SkippedAttempt()
 
 
 def is_empty_reply(record: AnyRunRecord) -> bool:
@@ -1152,7 +1150,7 @@ def _settle_completed_attempt(
         if ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up():
             return _CompletionSettle(keep_going=False, continuation=continuation)
         if _settle_empty_run(ctx, run, resolution, continuation_count=continuation_count):
-            return _CompletionSettle(keep_going=True, continuation=continuation.next_attempt())
+            return _CompletionSettle(keep_going=True, continuation=continuation._next_attempt())
         # The notice falls through: run metadata and recorder completion
         # still apply to this notice-only turn.
         return _CompletionSettle(
@@ -1277,14 +1275,14 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         scope_context = await _load_scope_session(ctx, adapter, run)
         for continuation_count in range(resume.continuation_count, TURN_CONTINUATION_LIMIT + 1):
             cli_lifetime.continuation_count = continuation_count
-            resolution: StreamAttemptResolution | None = None
+            resolution: _StreamAttemptResolution | None = None
             keep_going = False
             try:
                 if resumed_attempt is not None:
                     resolution = resumed_attempt
                     resumed_attempt = None
                 else:
-                    active = continuation.after_wake_fold(prompt_folded=run.record.prompt_folded)
+                    active = continuation._after_wake_fold(prompt_folded=run.record.prompt_folded)
                     attempt_stream = context_bound_async_stream(
                         context_factory=lambda: helper_usage_context(scope_context),
                         stream_factory=partial(adapter.run_attempt, run, active),
@@ -1299,7 +1297,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
                 await finalize_consumption()
                 if resolution is None:
                     _raise_missing_stream_resolution(ctx.entity_label)
-                if isinstance(resolution, SkippedAttempt):
+                if isinstance(resolution, _SkippedAttempt):
                     run.record.mark_skipped()
                     return
                 if isinstance(resolution, PausedAttempt):

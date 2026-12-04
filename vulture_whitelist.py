@@ -499,7 +499,7 @@ _.set_cdata_mode  # HTMLParser override preventing raw-text mode for disallowed 
 _.is_conditional  # LEGACY_COMPAT Pydantic field preserving byte-identical workflow serialization (src/mindroom/scheduling/tasks.py)
 _.remaining_percent  # PassiveWindow dataclass field serialized via fields(self) (src/mindroom/usage/limit_store.py)
 _.get_firing  # Public store inspection method exercised by tests (src/mindroom/reactive_triggers/store.py)
-_.pending_responses  # Public journal inspection method exercised by tests (src/mindroom/desktop/command_journal.py)
+_._pending_responses  # Internal journal inspection method exercised by tests (src/mindroom/desktop/command_journal.py)
 post_external_event_source  # FastAPI route (src/mindroom/api/external_triggers.py)
 _.validate_tool_spellings_across_layers  # Pydantic model validator (src/mindroom/config/main.py)
 _.validate_secret_env  # Pydantic field validator (src/mindroom/config/triggers.py)
@@ -556,3 +556,13 @@ discover_voice_agents  # FastAPI endpoint (src/mindroom/voice_calls.py)
 stream_voice_call  # FastAPI WebSocket endpoint (src/mindroom/voice_calls.py)
 _.voice_available  # Pydantic API response field (src/mindroom/voice_calls.py)
 _.calls_enabled  # Pydantic API response field (src/mindroom/voice_calls.py)
+
+# Module-local helpers called by tests or repository scripts, not runtime callers.
+_reset_reported_blocks  # Reset the blocked AI policy report cache between tests.
+_handle_dialog  # Exercise the standalone dialog adapter in browser tests.
+_build_chrome_web_store_zip  # Test deterministic Chrome extension packaging.
+_is_available  # Probe the macOS SkyLight backend in tests.
+_clear_fork_frames  # Reset the compaction fork cache between tests.
+_wait_for_request_log_maintenance  # Wait for request log cleanup in tests.
+_stored_usage  # Read projected session usage in storage tests.
+_clear_cache  # Reset the provider limits cache between tests.

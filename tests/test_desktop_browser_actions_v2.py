@@ -23,8 +23,8 @@ from playwright.async_api import async_playwright
 
 from mindroom.browser import page_controller as pc
 from mindroom.browser.browser_settle import (
+    _MAX_SETTLE_MS,
     DEFAULT_SETTLE_MAX_WAIT_MS,
-    MAX_SETTLE_MS,
     _settle_after_action,
     browser_settle_scope,
     normalize_settle_ms,
@@ -38,7 +38,7 @@ from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.desktop.browser_contract import PlaywrightActionOutcomeUnknownError, PlaywrightBrowserError
 from mindroom.desktop.client import desktop_response_router
-from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 from mindroom.desktop.protocol import (
     DESKTOP_RESPONSE_EVENT_TYPE,
     DesktopCommand,
@@ -93,8 +93,8 @@ async def _loopback_app(routes: dict[str, Any]) -> AsyncIterator[str]:
 
 
 @asynccontextmanager
-async def _local_browser(tmp_path: Path) -> AsyncIterator[LocalPlaywrightDesktopBrowser]:
-    provider = LocalPlaywrightDesktopBrowser(
+async def _local_browser(tmp_path: Path) -> AsyncIterator[_LocalPlaywrightDesktopBrowser]:
+    provider = _LocalPlaywrightDesktopBrowser(
         mode="profile",
         output_dir=tmp_path / "browser-out",
         executable_path=_chromium_executable(),
@@ -115,7 +115,7 @@ def _ref_for_name(snapshot_text: str, name_fragment: str) -> str:
     raise AssertionError(msg)
 
 
-def _set_tab_timeout(provider: LocalPlaywrightDesktopBrowser, target_id: str, timeout_ms: int) -> None:
+def _set_tab_timeout(provider: _LocalPlaywrightDesktopBrowser, target_id: str, timeout_ms: int) -> None:
     tab = provider.registry.tabs[target_id]
     tab.page.set_default_timeout(timeout_ms)
 
@@ -888,7 +888,7 @@ async def test_browser_settle_tracks_requests_cleans_up_listeners_and_caps_settl
     """browser_settle_scope tracks in-flight page requests, removes listeners cleanly, and caps settle_ms."""
     assert normalize_settle_ms(None) == DEFAULT_SETTLE_MAX_WAIT_MS
     assert normalize_settle_ms(0) == 0
-    assert normalize_settle_ms(5_000) == MAX_SETTLE_MS
+    assert normalize_settle_ms(5_000) == _MAX_SETTLE_MS
     with pytest.raises(ValueError, match="non-negative integer"):
         normalize_settle_ms(-1)
     with pytest.raises(ValueError, match="non-negative integer"):
@@ -1530,7 +1530,7 @@ def _install_hidden_tab_raf_guards(
 
 
 async def _assert_hidden_tab_error_guards(
-    provider: LocalPlaywrightDesktopBrowser,
+    provider: _LocalPlaywrightDesktopBrowser,
     page: Any,  # noqa: ANN401
     tab_id: str,
 ) -> None:

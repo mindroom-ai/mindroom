@@ -73,7 +73,7 @@ from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import native_checkpoint_state
 from mindroom.prompts import COMPACTION_SUMMARY_PROMPT
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -797,7 +797,7 @@ class ToolLoopModel(PlainRequestSizing):
         for call in message.tool_calls or []:
             yield ToolCallReady(call)
         yield UsageReported(message.metrics)
-        stamp_model(message, self.identity)
+        _stamp_model(message, self.identity)
         yield TurnCompleted(message=message, stop_reason="tool_use" if message.tool_calls else "end")
 
 

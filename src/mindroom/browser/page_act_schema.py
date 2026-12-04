@@ -39,9 +39,9 @@ ACT_REQUEST_KINDS = (
     "close",
 )
 BATCH_STEP_KINDS = ("click", "fill", "type", "press", "select", "scroll", "wait", "hover")
-CLICK_BUTTONS = frozenset({"left", "right", "middle"})
-SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
-MAX_SCROLL_PAGES = 10.0
+_CLICK_BUTTONS = frozenset({"left", "right", "middle"})
+_SCROLL_DIRECTIONS = frozenset({"up", "down", "left", "right"})
+_MAX_SCROLL_PAGES = 10.0
 MAX_BATCH_STEPS = 10
 _NO_AUTO_OBSERVATION_ACT_KINDS = frozenset({"close", "evaluate"})
 _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS = 5.0
@@ -299,8 +299,8 @@ def _validate_batch_steps(tab: BrowserTabState, request: Mapping[str, Any]) -> N
 def _validate_click_button(raw_button: object) -> None:
     if raw_button is None:
         return
-    if not isinstance(raw_button, str) or raw_button.strip() not in CLICK_BUTTONS:
-        msg = f"Unsupported click button {raw_button!r}; supported: {', '.join(sorted(CLICK_BUTTONS))}"
+    if not isinstance(raw_button, str) or raw_button.strip() not in _CLICK_BUTTONS:
+        msg = f"Unsupported click button {raw_button!r}; supported: {', '.join(sorted(_CLICK_BUTTONS))}"
         raise ValueError(msg)
 
 
@@ -343,7 +343,7 @@ def _validate_resize(width: object, height: object) -> None:
 
 def _validate_scroll(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
     direction = clean_str(request.get("direction"))
-    if direction not in SCROLL_DIRECTIONS:
+    if direction not in _SCROLL_DIRECTIONS:
         msg = "scroll requires request.direction ('up', 'down', 'left', or 'right')"
         raise ValueError(msg)
     pages = request.get("pages")
@@ -352,9 +352,9 @@ def _validate_scroll(tab: BrowserTabState, request: Mapping[str, Any]) -> None:
         or not isinstance(pages, int | float)
         or not math.isfinite(pages)
         or pages <= 0
-        or pages > MAX_SCROLL_PAGES
+        or pages > _MAX_SCROLL_PAGES
     ):
-        msg = f"scroll request.pages must be a number with 0 < pages <= {int(MAX_SCROLL_PAGES)}"
+        msg = f"scroll request.pages must be a number with 0 < pages <= {int(_MAX_SCROLL_PAGES)}"
         raise ValueError(msg)
     if request.get("ref") is not None:
         _require_targetable_ref(
@@ -433,10 +433,7 @@ def validate_act_request(  # noqa: C901, PLR0912
 __all__ = [
     "ACT_REQUEST_KINDS",
     "BATCH_STEP_KINDS",
-    "CLICK_BUTTONS",
     "MAX_BATCH_STEPS",
-    "MAX_SCROLL_PAGES",
-    "SCROLL_DIRECTIONS",
     "BrowserRefError",
     "best_effort_snapshot",
     "capture_observation_snapshot",

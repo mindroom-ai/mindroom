@@ -60,7 +60,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = [
-    "SharedWorkerOAuth",
     "broker_credential_context",
     "oauth_connection_for_display",
     "oauth_status",
@@ -86,7 +85,7 @@ _connect_urls_lock = threading.Lock()
 _TRANSIENT_FAILURE_BACKOFF_SECONDS = 30.0
 
 
-type SharedWorkerOAuth = Literal["refused", "allowed"]
+type _SharedWorkerOAuth = Literal["refused", "allowed"]
 
 
 @dataclass
@@ -249,7 +248,7 @@ def shared_worker_oauth(
     *,
     opted_in: bool,
     runtime_paths: RuntimePaths,
-) -> SharedWorkerOAuth | None:
+) -> _SharedWorkerOAuth | None:
     """Return whether the broker uses a requester's own account in a sandbox that several requesters share.
 
     A requester-scoped provider (GitHub, built-in Atlassian) supplies the calling requester's own token. Its sandbox belongs

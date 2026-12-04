@@ -28,7 +28,6 @@ __all__ = [
     "cache_route_stamp",
     "finished_turn",
     "stamp_finished_turn",
-    "stamp_model",
     "turn_end",
 ]
 
@@ -48,7 +47,7 @@ def cache_route_stamp(static: str, dispatched: str, *, warm_only: bool) -> str |
     return dispatched
 
 
-def stamp_model(message: Message, identity: ModelIdentity) -> None:
+def _stamp_model(message: Message, identity: ModelIdentity) -> None:
     """Record on ``message`` which model answered it (``ModelProvenance``), keeping the rest of its metadata."""
     message.meta = replace(message.meta, model=ModelProvenance(identity.id, identity.provider))
 
@@ -83,7 +82,7 @@ class TurnTimer:
 
 def stamp_finished_turn(message: Message, identity: ModelIdentity, timer: TurnTimer) -> None:
     """Record which model answered ``message`` and how long the request took."""
-    stamp_model(message, identity)
+    _stamp_model(message, identity)
     message.metrics.duration = time.monotonic() - timer.started
     if timer.first_output_at is not None:
         message.metrics.time_to_first_token = timer.first_output_at - timer.started

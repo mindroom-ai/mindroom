@@ -96,7 +96,7 @@ from mindroom.approval.transport import ApprovalMatrixTransport
 from mindroom.authorization import _ReplyAuthorizationDecision
 from mindroom.bot import AgentBot
 from mindroom.coalescing.batch import PendingEvent
-from mindroom.coalescing.gate import CoalescingDrainResult
+from mindroom.coalescing.gate import _CoalescingDrainResult
 from mindroom.command_turn_executor import CommandTurnExecutor
 from mindroom.config import runtime as config_runtime
 from mindroom.config.ai_policy import AIPurpose
@@ -263,7 +263,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.orchestrator import _MultiAgentOrchestrator
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.streaming import StreamingResponse
+    from mindroom.streaming import _StreamingResponse
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -1544,7 +1544,7 @@ def _outcome(
     )
 
 
-async def push_stream_chunk(streaming: "StreamingResponse", chunk: str, client: object) -> None:
+async def push_stream_chunk(streaming: "_StreamingResponse", chunk: str, client: object) -> None:
     """Apply one visible chunk to a stream and let its throttle decide whether to deliver it."""
     prior_delta_at = streaming.last_delta_at
     streaming.apply_chunk(chunk)
@@ -3553,7 +3553,7 @@ def install_personal_room_shutdown_mock(bot: AgentBot) -> None:
 def install_shutdown_drain_mocks(
     bot: RuntimeBot,
     *,
-    coalescing_drain_result: CoalescingDrainResult,
+    coalescing_drain_result: _CoalescingDrainResult,
     responses_drained: bool,
     response_recovery_complete: bool,
 ) -> None:

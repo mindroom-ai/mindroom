@@ -19,9 +19,9 @@ from mindroom.response_turn import PausedAttempt
 from mindroom.teams.attempt import TeamAttempt
 from mindroom.teams.presentation import (
     TeamStreamPresentation,
+    _render_team_member_slots,
     apply_team_event,
     format_team_header,
-    render_team_member_slots,
     strip_team_display,
 )
 from mindroom.teams.resume import continued_team_pause
@@ -80,7 +80,7 @@ def test_a_member_run_that_names_no_member_has_no_slot() -> None:
 )
 def test_member_content_that_opens_a_block_starts_its_own_paragraph(content: str) -> None:
     """A table or other block right after the member's name would not render, so it gets its own paragraph."""
-    [part] = render_team_member_slots(
+    [part] = _render_team_member_slots(
         ["ledger"],
         display_names_by_id={"ledger": "ledger"},
         per_member={"ledger": content},
@@ -93,7 +93,7 @@ def test_member_content_that_opens_a_block_starts_its_own_paragraph(content: str
 @pytest.mark.parametrize("content", ["2026 pricing: seat | usage, three vendors in four.", "[1]: https://example.com"])
 def test_member_prose_stays_on_the_name_line(content: str) -> None:
     """Prose with a pipe or a number, and a link definition that renders nothing, stay right after the name."""
-    [part] = render_team_member_slots(
+    [part] = _render_team_member_slots(
         ["scout"],
         display_names_by_id={"scout": "scout"},
         per_member={"scout": content},
@@ -110,14 +110,14 @@ def test_members_without_a_consensus_get_the_no_consensus_note_once_finished_and
 ) -> None:
     """Only a finished reply whose leader said nothing ends with the no-consensus note; one still running does not."""
     note = ["\n*No team consensus - showing individual responses only*"] if finished else []
-    assert render_team_member_slots(
+    assert _render_team_member_slots(
         ["a"],
         display_names_by_id={"a": "agent1"},
         per_member={"a": "Response 1"},
         consensus="",
         finished=finished,
     ) == ["**agent1**: Response 1", *note]
-    assert render_team_member_slots(
+    assert _render_team_member_slots(
         ["a"],
         display_names_by_id={"a": "agent1"},
         per_member={"a": ""},
@@ -593,7 +593,7 @@ def test_the_recorded_text_is_the_document_without_tool_markers(show_tool_calls:
 )
 def test_colliding_team_member_footnotes_keep_both_sources_visible(alice_text: str, bob_text: str) -> None:
     """When two members define ``[^1]`` (top-level or inside lists), both definitions stay visible without mutation."""
-    parts = render_team_member_slots(
+    parts = _render_team_member_slots(
         ["alice", "bob"],
         display_names_by_id={"alice": "Alice", "bob": "Bob"},
         per_member={"alice": alice_text, "bob": bob_text},
@@ -611,7 +611,7 @@ def test_colliding_team_member_footnotes_keep_both_sources_visible(alice_text: s
 
 def test_team_member_footnote_preserves_four_space_indented_code_block() -> None:
     """A 4-space indented code block containing ``[^1]`` is never treated as a footnote or mutated."""
-    parts = render_team_member_slots(
+    parts = _render_team_member_slots(
         ["alice", "bob"],
         display_names_by_id={"alice": "Alice", "bob": "Bob"},
         per_member={
@@ -633,7 +633,7 @@ def test_team_member_footnote_preserves_four_space_indented_code_block() -> None
 
 def test_disjoint_team_member_footnotes_render_as_html_footnotes() -> None:
     """Team members with distinct footnote labels render full interactive HTML footnotes."""
-    parts = render_team_member_slots(
+    parts = _render_team_member_slots(
         ["alice", "bob"],
         display_names_by_id={"alice": "Alice", "bob": "Bob"},
         per_member={

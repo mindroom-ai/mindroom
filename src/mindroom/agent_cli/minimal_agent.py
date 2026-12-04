@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
 __all__ = [
-    "MinimalTurn",
     "bind_minimal_owner",
     "minimal_attempt",
     "minimal_context_documents",
@@ -60,7 +59,7 @@ __all__ = [
 
 
 @dataclass(frozen=True)
-class MinimalTurn:
+class _MinimalTurn:
     """One minimal turn's prompt: the system messages, the transient context, and the documents Bash can read."""
 
     system_messages: tuple[Message, ...]
@@ -124,7 +123,7 @@ def minimal_turn(
     system_enrichment: Sequence[EnrichmentItem],
     transient_enrichment: Sequence[EnrichmentItem],
     owner_enrichment: Sequence[EnrichmentItem] = (),
-) -> MinimalTurn:
+) -> _MinimalTurn:
     """Keep optional current context discoverable and trusted runtime assignments inline.
 
     Only enrichment marked ``minimal_required`` reaches the model directly: system items in the turn part after the
@@ -143,7 +142,7 @@ def minimal_turn(
             subagent_context=surface.subagent_context,
         )
         turn = join_sections((build.prompt.turn_context, render_system_enrichment_block(owner_enrichment)))
-        return MinimalTurn(
+        return _MinimalTurn(
             system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
             transient_context="",
             context_documents={},
@@ -167,7 +166,7 @@ def minimal_turn(
     if memory := render_transient_context((session_preamble, transient_memory)):
         documents["memory"] = memory
     documents["enrichment"] = render_enrichment_block([*system_enrichment, *transient_enrichment])
-    return MinimalTurn(
+    return _MinimalTurn(
         system_messages=tuple(Message(role="system", content=text) for text in (bootstrap, turn) if text),
         transient_context=render_transient_context(
             (render_enrichment_block([item for item in transient_enrichment if item.minimal_required]),),

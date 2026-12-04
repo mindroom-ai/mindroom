@@ -93,7 +93,7 @@ from mindroom.knowledge.file_memory_knowledge import (
     resolve_agent_file_memory_knowledge,
     resolve_file_memory_knowledge,
 )
-from mindroom.knowledge.git_source import GitKnowledgeSource, GitSyncResult
+from mindroom.knowledge.git_source import GitKnowledgeSource, _GitSyncResult
 from mindroom.knowledge.index_metadata import (
     Publication,
     RefreshStatus,
@@ -831,9 +831,9 @@ async def test_narrowed_agent_knowledge_searches_only_the_named_bases(
 
 def _record_git_sync(
     source: GitKnowledgeSource,
-    result: GitSyncResult,
+    result: _GitSyncResult,
     *relative_paths: str,
-) -> GitSyncResult:
+) -> _GitSyncResult:
     """Record a faked sync's outcome the way a real one would, then return it."""
     source._tracked_relative_paths = set(relative_paths)
     return result
@@ -1202,9 +1202,9 @@ async def test_file_mode_git_refresh_marks_same_source_semantic_alias_stale(
     )
     publish(semantic_key, collection=semantic_collection, source_signature="old-source-signature")
 
-    async def _sync_updated(self: GitKnowledgeSource) -> GitSyncResult:
+    async def _sync_updated(self: GitKnowledgeSource) -> _GitSyncResult:
         assert self.base_id == "file_docs"
-        return _record_git_sync(self, GitSyncResult(head="rev-updated", updated=True), "guide.md")
+        return _record_git_sync(self, _GitSyncResult(head="rev-updated", updated=True), "guide.md")
 
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync_updated)
 
@@ -3801,8 +3801,8 @@ async def test_git_ready_index_schedules_refresh_after_poll_interval(
     )
     runtime_paths = runtime_paths_for(config)
 
-    async def _sync_success(self: GitKnowledgeSource) -> GitSyncResult:
-        return _record_git_sync(self, GitSyncResult(head="rev-a", updated=False), "doc.md")
+    async def _sync_success(self: GitKnowledgeSource) -> _GitSyncResult:
+        return _record_git_sync(self, _GitSyncResult(head="rev-a", updated=False), "doc.md")
 
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync_success)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
@@ -3856,8 +3856,8 @@ async def test_private_git_schedule_refresh_on_access_honors_poll_interval(
     knowledge_path.mkdir(parents=True, exist_ok=True)
     (knowledge_path / "note.md").write_text("alice private git note", encoding="utf-8")
 
-    async def _sync_success(self: GitKnowledgeSource) -> GitSyncResult:
-        return _record_git_sync(self, GitSyncResult(head="rev-a", updated=False), "note.md")
+    async def _sync_success(self: GitKnowledgeSource) -> _GitSyncResult:
+        return _record_git_sync(self, _GitSyncResult(head="rev-a", updated=False), "note.md")
 
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync_success)
     await refresh_knowledge_binding(base_id, config=config, runtime_paths=runtime_paths, execution_identity=identity)
@@ -3926,8 +3926,8 @@ async def test_private_git_updated_refresh_preserves_execution_identity(
     knowledge_path.mkdir(parents=True, exist_ok=True)
     (knowledge_path / "note.md").write_text("alice private git updated", encoding="utf-8")
 
-    async def _sync_updated(self: GitKnowledgeSource) -> GitSyncResult:
-        return _record_git_sync(self, GitSyncResult(head="rev-private", updated=True), "note.md")
+    async def _sync_updated(self: GitKnowledgeSource) -> _GitSyncResult:
+        return _record_git_sync(self, _GitSyncResult(head="rev-private", updated=True), "note.md")
 
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync_updated)
 
@@ -5039,8 +5039,8 @@ async def test_corpus_changing_config_mismatch_returns_no_index(
     )
     runtime_paths = runtime_paths_for(config)
 
-    async def _sync_success(self: GitKnowledgeSource) -> GitSyncResult:
-        return _record_git_sync(self, GitSyncResult(head="rev-a", updated=True), "doc.md")
+    async def _sync_success(self: GitKnowledgeSource) -> _GitSyncResult:
+        return _record_git_sync(self, _GitSyncResult(head="rev-a", updated=True), "doc.md")
 
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync_success)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
@@ -8151,9 +8151,9 @@ async def test_git_refresh_syncs_before_reindex_and_publishes_revision_without_s
     order: list[str] = []
     original_reindex = KnowledgeManager.reindex_all
 
-    async def _sync_success(self: GitKnowledgeSource) -> GitSyncResult:
+    async def _sync_success(self: GitKnowledgeSource) -> _GitSyncResult:
         order.append("sync")
-        return _record_git_sync(self, GitSyncResult(head="rev-git", updated=True), "doc.md")
+        return _record_git_sync(self, _GitSyncResult(head="rev-git", updated=True), "doc.md")
 
     async def _track_reindex(
         self: KnowledgeManager,
@@ -8204,13 +8204,13 @@ def _git_noop_config(tmp_path: Path, *, files: tuple[str, ...] = ("doc.md",)) ->
 
 def _install_git_sync_results(
     monkeypatch: pytest.MonkeyPatch,
-    results: list[GitSyncResult],
+    results: list[_GitSyncResult],
     *,
     tracked: tuple[str, ...] = ("doc.md",),
 ) -> None:
     """Drive Git source sync through a fixed sequence of poll outcomes."""
 
-    async def _sync(self: GitKnowledgeSource) -> GitSyncResult:
+    async def _sync(self: GitKnowledgeSource) -> _GitSyncResult:
         return _record_git_sync(self, results.pop(0), *tracked)
 
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync)
@@ -8237,8 +8237,8 @@ async def test_git_noop_refresh_skips_full_reindex_when_index_is_complete(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-b", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-b", updated=False),
         ],
     )
     reindex_count = 0
@@ -8287,8 +8287,8 @@ async def test_git_noop_refresh_skips_corpus_hash_when_revision_is_unchanged(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-a", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-a", updated=False),
         ],
     )
     _install_git_revisions(monkeypatch, ["rev-a"])
@@ -8314,8 +8314,8 @@ async def test_git_noop_refresh_hashes_corpus_when_revision_moved(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-b", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-b", updated=False),
         ],
     )
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
@@ -8338,8 +8338,8 @@ async def test_git_noop_refresh_hashes_corpus_when_index_predates_revision_track
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-a", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-a", updated=False),
         ],
     )
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
@@ -8375,8 +8375,8 @@ async def test_git_update_uses_reliable_delta_for_file_signature_scan(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-b", updated=True),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-b", updated=True),
         ],
         tracked=names,
     )
@@ -8421,9 +8421,9 @@ async def test_git_candidate_cancelled_before_reconciliation_rescans_on_resume(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-b", updated=True),
-            GitSyncResult(head="rev-b", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-b", updated=True),
+            _GitSyncResult(head="rev-b", updated=False),
         ],
     )
     _install_git_revisions(monkeypatch, ["rev-a", "rev-a", "rev-b", "rev-b"])
@@ -8465,8 +8465,8 @@ async def test_git_delta_targets_the_revision_verified_by_the_refresh_round(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-b", updated=True),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-b", updated=True),
         ],
         tracked=names,
     )
@@ -8502,9 +8502,9 @@ async def test_git_publish_records_verified_revision_before_later_rollback(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-b", updated=True),
-            GitSyncResult(head="rev-b", updated=True),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-b", updated=True),
+            _GitSyncResult(head="rev-b", updated=True),
         ],
     )
     _install_git_revisions(monkeypatch, ["rev-a", "rev-a", "rev-c", "rev-c", "rev-b", "rev-b"])
@@ -8552,7 +8552,7 @@ async def test_reindex_skips_live_corpus_hash_when_revision_is_stable(
     config, runtime_paths = _git_noop_config(tmp_path)
     _install_git_sync_results(
         monkeypatch,
-        [GitSyncResult(head="rev-a", updated=True)],
+        [_GitSyncResult(head="rev-a", updated=True)],
     )
     _install_git_revisions(monkeypatch, ["rev-a"])
 
@@ -8579,7 +8579,7 @@ async def test_reindex_does_not_publish_a_corpus_truncated_by_a_transient_error(
     config, runtime_paths = _git_noop_config(tmp_path, files=("keep.md", "flaky.md"))
     _install_git_sync_results(
         monkeypatch,
-        [GitSyncResult(head="rev-a", updated=True)],
+        [_GitSyncResult(head="rev-a", updated=True)],
         tracked=("keep.md", "flaky.md"),
     )
     _install_git_revisions(monkeypatch, ["rev-a"])
@@ -8612,7 +8612,7 @@ async def test_reindex_reconciles_when_revision_moves_mid_pass(
     config, runtime_paths = _git_noop_config(tmp_path)
     _install_git_sync_results(
         monkeypatch,
-        [GitSyncResult(head="rev-a", updated=True)],
+        [_GitSyncResult(head="rev-a", updated=True)],
     )
     # Round one starts at rev-a and finds rev-b after indexing; round two is stable.
     _install_git_revisions(monkeypatch, ["rev-a", "rev-b", "rev-b"])
@@ -8688,8 +8688,8 @@ async def test_git_noop_refresh_ignores_untracked_indexable_file_changes(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-b", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-b", updated=False),
         ],
     )
     reindex_count = 0
@@ -8740,8 +8740,8 @@ async def test_git_noop_refresh_rebuilds_when_collection_is_missing(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-a", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-a", updated=False),
         ],
     )
     reindex_count = 0
@@ -8841,8 +8841,8 @@ async def test_git_noop_refresh_rebuilds_after_chunking_config_change(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-a", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-a", updated=False),
         ],
     )
     reindex_count = 0
@@ -8894,8 +8894,8 @@ async def test_force_git_reindex_bypasses_noop_fast_path(
     _install_git_sync_results(
         monkeypatch,
         [
-            GitSyncResult(head="rev-a", updated=True),
-            GitSyncResult(head="rev-a", updated=False),
+            _GitSyncResult(head="rev-a", updated=True),
+            _GitSyncResult(head="rev-a", updated=False),
         ],
     )
     reindex_count = 0
@@ -9015,13 +9015,13 @@ async def test_git_sync_failure_preserves_last_good_index_and_redacts_error(
     )
     runtime_paths = runtime_paths_for(config)
 
-    async def _sync_success(self: GitKnowledgeSource) -> GitSyncResult:
-        return _record_git_sync(self, GitSyncResult(head="rev-ok", updated=True), "doc.md")
+    async def _sync_success(self: GitKnowledgeSource) -> _GitSyncResult:
+        return _record_git_sync(self, _GitSyncResult(head="rev-ok", updated=True), "doc.md")
 
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync_success)
     await refresh_knowledge_binding("docs", config=config, runtime_paths=runtime_paths)
 
-    async def _sync_failure(self: GitKnowledgeSource) -> GitSyncResult:
+    async def _sync_failure(self: GitKnowledgeSource) -> _GitSyncResult:
         _ = self
         msg = "fetch failed https://ghp_secret:x-oauth-basic@example.com/org/repo.git"
         raise RuntimeError(msg)
@@ -9068,7 +9068,7 @@ async def test_cold_git_sync_failure_records_failed_availability_and_redacted_er
     )
     runtime_paths = runtime_paths_for(config)
 
-    async def _sync_failure(self: GitKnowledgeSource) -> GitSyncResult:
+    async def _sync_failure(self: GitKnowledgeSource) -> _GitSyncResult:
         _ = self
         msg = "clone failed https://ghp_secret:x-oauth-basic@example.com/org/repo.git"
         raise RuntimeError(msg)
@@ -9188,8 +9188,8 @@ async def test_git_refresh_marks_duplicate_source_sibling_stale(
     )
     runtime_paths = runtime_paths_for(config)
 
-    async def _sync_updated(self: GitKnowledgeSource) -> GitSyncResult:
-        return _record_git_sync(self, GitSyncResult(head=f"rev-{self.base_id}", updated=True), "doc.md")
+    async def _sync_updated(self: GitKnowledgeSource) -> _GitSyncResult:
+        return _record_git_sync(self, _GitSyncResult(head=f"rev-{self.base_id}", updated=True), "doc.md")
 
     monkeypatch.setattr(GitKnowledgeSource, "sync", _sync_updated)
 
@@ -9389,8 +9389,8 @@ async def test_git_updated_stale_registry_mark_uses_async_registry_path(
     event_loop_thread = get_ident()
     mark_threads: list[int] = []
 
-    async def _sync_updated(self: GitKnowledgeSource) -> GitSyncResult:
-        return _record_git_sync(self, GitSyncResult(head="rev-updated", updated=True), "doc.md")
+    async def _sync_updated(self: GitKnowledgeSource) -> _GitSyncResult:
+        return _record_git_sync(self, _GitSyncResult(head="rev-updated", updated=True), "doc.md")
 
     async def _record_mark_thread(*_args: object, **_kwargs: object) -> tuple[str, ...]:
         mark_threads.append(get_ident())

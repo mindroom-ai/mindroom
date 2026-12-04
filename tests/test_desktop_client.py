@@ -18,7 +18,7 @@ from mindroom.desktop.client import (
     DesktopRequestError,
     DesktopResponseRouter,
     DeviceCapabilities,
-    DeviceCapabilitiesCache,
+    _DeviceCapabilitiesCache,
     desktop_response_router,
 )
 from mindroom.desktop.protocol import DESKTOP_RESPONSE_EVENT_TYPE, DesktopCommand, DesktopResponse
@@ -659,16 +659,16 @@ async def test_kill_shell_request_id_scoping_in_router(monkeypatch: pytest.Monke
 def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> None:
     """Capability cache parses current/legacy status, merges skew observations, expires by TTL, and bounds size."""
     now = [100.0]
-    cache = DeviceCapabilitiesCache(ttl_seconds=60.0, max_entries=2, clock=lambda: now[0])
+    cache = _DeviceCapabilitiesCache(ttl_seconds=60.0, max_entries=2, clock=lambda: now[0])
     d1 = PinnedMatrixDevice("@d1:example.org", "DEV1", "ed1")
     d2 = PinnedMatrixDevice("@d2:example.org", "DEV2", "ed2")
     d3 = PinnedMatrixDevice("@d3:example.org", "DEV3", "ed3")
 
-    assert cache.update_from_status(d1, {"online": True}) is None
+    assert cache._update_from_status(d1, {"online": True}) is None
     assert cache.get(d1) is None
 
     # Pre-#4478 helper status omits "none", max_settle_ms, and version.
-    legacy = cache.update_from_status(
+    legacy = cache._update_from_status(
         d1,
         {
             "bridge": {
@@ -686,7 +686,7 @@ def test_capabilities_cache_ttl_lru_status_parsing_and_unsupported_merging() -> 
     )
 
     # Very old helper omitting observation_modes defaults to {"both"} and max_settle_ms=0.
-    ancient = cache.update_from_status(d2, {"bridge": {"gui_mode": "observe_only", "version": "2026.9.1"}})
+    ancient = cache._update_from_status(d2, {"bridge": {"gui_mode": "observe_only", "version": "2026.9.1"}})
     assert ancient == DeviceCapabilities(
         observation_modes=frozenset({"both"}),
         max_settle_ms=0,
@@ -723,7 +723,7 @@ def test_browser_and_native_capability_evidence_age_independently(monkeypatch: p
     client = FakeClient()
     router = DesktopResponseRouter(client)
     monkeypatch.setattr("mindroom.desktop.client.time", SimpleNamespace(monotonic=lambda: now))
-    router.capabilities = cache = DeviceCapabilitiesCache(clock=lambda: now)
+    router.capabilities = cache = _DeviceCapabilitiesCache(clock=lambda: now)
     cache.record_unsupported(TARGET, max_settle_ms=0, unsupported_parameters=frozenset({"include_bounds"}))
     now = 8.0
     command = replace(_command(action="browser_observe"), parameters={"browser_action": "tabs"})

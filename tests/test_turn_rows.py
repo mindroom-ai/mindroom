@@ -11,7 +11,7 @@ import pytest
 
 from mindroom.event_journal import EventJournalStore, journal, turn_rows
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.turn_rows import Answered, PendingTurn, Refused
+from mindroom.event_journal.turn_rows import PendingTurn, Refused, _Answered
 from mindroom.history.types import HistoryScope
 from mindroom.message_target import MessageTarget
 from mindroom.turn_record import (
@@ -83,7 +83,7 @@ async def read(store: EventJournalStore, operation: Callable[..., Any], *args: o
     return await store.backend.read(lambda transaction: operation(transaction, AGENT, *args, **kwargs))
 
 
-async def pending(store: EventJournalStore, record: TurnRecord, room_id: str = ROOM) -> turn_rows.ReshapeResult:
+async def pending(store: EventJournalStore, record: TurnRecord, room_id: str = ROOM) -> turn_rows._ReshapeResult:
     """Record one pending turn in ``room_id``, requiring what it returns to be what a read of its rows finds."""
     return await write(store, checked_pending_write, record, room_id=room_id)
 
@@ -306,10 +306,10 @@ class TestReshape:
         assert await pending(store, turn(["$done", "$fresh"])) == Refused()
         assert await pending(store, turn(["$fresh", "$bound"])) == Refused()
         answered = await pending(store, turn(["$done"]))
-        assert isinstance(answered, Answered)
+        assert isinstance(answered, _Answered)
         # A bound turn is frozen: its own tuple is answered without a context change.
         frozen = await pending(store, turn(["$bound"], target=MessageTarget.resolve(ROOM, None, None)))
-        assert isinstance(frozen, Answered)
+        assert isinstance(frozen, _Answered)
         assert (await read(store, turn_rows.load_turn, bound.turn_key)).conversation_target == TARGET
         assert await lookup(store, "$fresh") is None
 
@@ -816,7 +816,7 @@ class TestRetention:
         *,
         unsettled: Sequence[str] = (),
         max_turns: int = 100,
-    ) -> turn_rows.RetentionResult:
+    ) -> turn_rows._RetentionResult:
         return await turn_rows.TurnRecordStore(store.backend, AGENT).retain(
             now=1_000_000.0,
             max_age_seconds=1000.0,
@@ -907,7 +907,7 @@ class TestRetention:
         assert await lookup(store, "$old") is None
         assert await lookup(store, "$touched") is not None
         assert await read(store, turn_rows.prepared_voice, "$voice") == VOICE
-        assert result == turn_rows.RetentionResult(dropped_turn_count=1, cleared_voice_turn_count=0)
+        assert result == turn_rows._RetentionResult(dropped_turn_count=1, cleared_voice_turn_count=0)
 
     async def test_a_settled_checkpoint_loses_its_plaintext_but_keeps_its_echo(self, store: EventJournalStore) -> None:
         """A settled checkpoint loses its plaintext but keeps its echo."""

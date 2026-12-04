@@ -19,9 +19,9 @@ from mindroom.error_handling import (
     with_error_fallback,
 )
 from mindroom.llm.errors import (
+    _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
     CONNECTION_ERROR,
     MISSING_API_KEY,
-    MODEL_SAFEGUARD_REFUSAL_MESSAGE,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     STREAM_STALLED,
@@ -107,9 +107,9 @@ def test_model_safeguard_refusal_includes_provider_code_when_present() -> None:
 
 def test_only_the_typed_refusal_gets_the_refusal_reply() -> None:
     """An error that merely carries the refusal's text is no refusal, since every refusal reaches the reply typed."""
-    error = RuntimeError(MODEL_SAFEGUARD_REFUSAL_MESSAGE)
+    error = RuntimeError(_MODEL_SAFEGUARD_REFUSAL_MESSAGE)
 
-    assert describe_reply_error(error).plain_text == f"⚠️ {MODEL_SAFEGUARD_REFUSAL_MESSAGE}"
+    assert describe_reply_error(error).plain_text == f"⚠️ {_MODEL_SAFEGUARD_REFUSAL_MESSAGE}"
 
 
 _NETWORK_ERROR_MESSAGE = (

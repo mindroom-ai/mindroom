@@ -34,7 +34,7 @@ from mindroom.script_runs.manager import (
     ScriptRunLimits,
     ScriptRunManager,
     ScriptRunManagerError,
-    ScriptRunStatus,
+    _ScriptRunStatus,
 )
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState, ScriptToolGrant
 from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
@@ -63,7 +63,7 @@ from mindroom.workers.models import (
     WorkerHandle,
     WorkerSpec,
 )
-from mindroom.workers.runtime import build_worker_launch_config
+from mindroom.workers.runtime import _build_worker_launch_config
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
@@ -540,7 +540,7 @@ async def test_a_launch_admitted_after_a_reload_binds_the_reloaded_authority(
     def derive_launch(_paths: object) -> object:
         # Deriving a launch can build the tool validation snapshot, which must not hold up the event loop.
         derived_on.append(threading.get_ident())
-        return build_worker_launch_config(applied["config"], tool_validation_snapshot={})
+        return _build_worker_launch_config(applied["config"], tool_validation_snapshot={})
 
     monkeypatch.setattr(manager_module.ScriptRunManager, "_admit_launch", admit_after_a_reload)
     monkeypatch.setattr(manager_module, "current_worker_launch_config", derive_launch)
@@ -3063,8 +3063,8 @@ async def _settled_status(
     context: ToolRuntimeContext,
     run_id: str,
     *,
-    until: Callable[[ScriptRunStatus], bool],
-) -> ScriptRunStatus:
+    until: Callable[[_ScriptRunStatus], bool],
+) -> _ScriptRunStatus:
     deadline = asyncio.get_running_loop().time() + SETTLE_TIMEOUT_SECONDS
     while True:
         status = await manager.status(context, run_id=run_id)

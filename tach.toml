@@ -40,6 +40,11 @@ visibility = [
 path = "mindroom.knowledge.readers"
 depends_on = ["mindroom.knowledge.chunking"]
 
+# The indexer surfaces the exception's class name in its knowledge status diagnostic.
+[[interfaces]]
+from = ["mindroom.knowledge.readers"]
+expose = ["KnowledgeReadError", "ensure_reader_available", "read_knowledge_file"]
+
 [[modules]]
 path = "mindroom.knowledge.chunking"
 depends_on = ["mindroom.knowledge.memory_entries"]
@@ -3329,6 +3334,11 @@ depends_on = [
     "mindroom.external_triggers.store",
     "mindroom.requester_identity",
 ]
+
+# Keep the nested script check response component name stable in OpenAPI.
+[[interfaces]]
+from = ["mindroom.api.room_triggers"]
+expose = ["ScriptCheckSummary", "client_router", "router"]
 
 [[modules]]
 path = "mindroom.voice_calls"
@@ -11118,7 +11128,6 @@ from = ["mindroom.scheduling.executor"]
 [[interfaces]]
 expose = [
     "KnowledgeAccessSupport",
-    "KnowledgeBaseAccessResolution",
     "KnowledgeManager",
     "KnowledgeRefreshScheduler",
     "format_knowledge_availability_notice",

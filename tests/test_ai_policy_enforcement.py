@@ -16,7 +16,7 @@ import mindroom.knowledge.rerank as rerank_module
 import mindroom.memory._file_backend as file_memory_module
 import mindroom.memory.config as memory_module
 from mindroom.ai import ai_response
-from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope, narrow_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
 from mindroom.avatar_generation import _generate_missing_avatars
 from mindroom.budgets.monitor import budget_model
 from mindroom.call_transcripts.transcriber import SpeechTranscriber
@@ -171,7 +171,7 @@ async def test_outage_skips_blocked_fallback_before_build(
         return {"default": failed, "allowed": permitted}[model.id]
 
     monkeypatch.setattr(registry, "_build_adapter", build)
-    with narrow_ai_policy_scope(["local"], label="agents.helper") if scoped else nullcontext():
+    with _narrow_ai_policy_scope(["local"], label="agents.helper") if scoped else nullcontext():
         provider = registry.build_model_provider(config, runtime_paths)
     request = ModelRequest(messages=(Message(role="user", content="test"),))
     events = await drain(provider, request)
@@ -182,7 +182,7 @@ async def test_outage_skips_blocked_fallback_before_build(
     assert len(failed.requests) == 1
     if scoped:
         with (
-            narrow_ai_policy_scope([], label="agents.restricted"),
+            _narrow_ai_policy_scope([], label="agents.restricted"),
             pytest.raises(AIPolicyError, match=r"models\.default"),
         ):
             await drain(provider, request)
@@ -234,7 +234,7 @@ async def test_embedder_probe_build_gate_and_mem0(
     assert policy is not None
     signature = embedder_client_signature(config, runtime_paths)
     collection = memory_module.mem0_collection_name(config)
-    with narrow_ai_policy_scope([], label="agents.helper"):
+    with _narrow_ai_policy_scope([], label="agents.helper"):
         assert embedder_client_signature(config, runtime_paths) == signature
         with pytest.raises(AIPolicyError, match=r"memory\.embedder"):
             create_configured_embedder(config, runtime_paths)
@@ -319,7 +319,7 @@ async def test_judgment_abstains_before_network(
         },
     )
     settings = config.judgments["judge"]
-    with narrow_ai_policy_scope([], label="agents.restricted") if denial == "creation-zone" else nullcontext():
+    with _narrow_ai_policy_scope([], label="agents.restricted") if denial == "creation-zone" else nullcontext():
         evaluate = create_judgment_evaluator(
             settings,
             config,
@@ -329,7 +329,7 @@ async def test_judgment_abstains_before_network(
             question_id="q",
         )
     assert evaluate is not None
-    with narrow_ai_policy_scope([], label="agents.restricted") if denial == "execution-zone" else nullcontext():
+    with _narrow_ai_policy_scope([], label="agents.restricted") if denial == "execution-zone" else nullcontext():
         result = await evaluate(_judgment_request())
     assert result.decision is None
     assert result.failure == "policy_blocked"
@@ -968,7 +968,7 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
     context = _retained_tool_context(config, runtime_paths, lambda: live)
     candidates = [Candidate("first", "first document", 0.8), Candidate("second", "second document", 0.7)]
 
-    scope = narrow_ai_policy_scope(["trusted"], label="agents.helper") if change == "scoped-tags" else nullcontext()
+    scope = _narrow_ai_policy_scope(["trusted"], label="agents.helper") if change == "scoped-tags" else nullcontext()
     with tool_runtime_context(context), scope:
         with pytest.raises(AIPolicyError, match="reranker is blocked for rerank"):
             await reranker.ascore("query", [candidate.text for candidate in candidates])

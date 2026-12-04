@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, MATRIX_MARKDOWN_OUTPUT_FORMAT, MATRIX_TOOL_FOLDING_FORMAT
+from mindroom.agent_loop.prompt import (
+    _MATRIX_MARKDOWN_OUTPUT_FORMAT,
+    _MATRIX_TOOL_FOLDING_FORMAT,
+    MARKDOWN_OUTPUT_FORMAT,
+)
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
@@ -75,8 +79,8 @@ def test_the_leader_prompt_keeps_its_roster_stable_and_its_date_in_the_turn_part
 @pytest.mark.parametrize(
     ("outside_matrix", "markdown", "expected", "absent"),
     [
-        (False, True, MATRIX_MARKDOWN_OUTPUT_FORMAT, None),
-        (True, True, MARKDOWN_OUTPUT_FORMAT, MATRIX_MARKDOWN_OUTPUT_FORMAT),
+        (False, True, _MATRIX_MARKDOWN_OUTPUT_FORMAT, None),
+        (True, True, MARKDOWN_OUTPUT_FORMAT, _MATRIX_MARKDOWN_OUTPUT_FORMAT),
         (False, False, None, MARKDOWN_OUTPUT_FORMAT),
     ],
 )
@@ -135,5 +139,5 @@ def test_team_leader_and_members_use_matrix_markdown_format_only_inside_matrix(
             assert expected in text
         if absent is not None:
             assert absent not in text
-    assert (MATRIX_TOOL_FOLDING_FORMAT in leader_prompt) is (markdown and not outside_matrix)
-    assert MATRIX_TOOL_FOLDING_FORMAT not in member_prompt
+    assert (_MATRIX_TOOL_FOLDING_FORMAT in leader_prompt) is (markdown and not outside_matrix)
+    assert _MATRIX_TOOL_FOLDING_FORMAT not in member_prompt

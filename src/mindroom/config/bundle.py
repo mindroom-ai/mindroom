@@ -24,7 +24,7 @@ from mindroom.file_locks import advisory_file_lock
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-__all__ = ["BundleChange", "BundleInstallResult", "classify_bundle_change", "install_config_bundle"]
+__all__ = ["BundleInstallResult", "classify_bundle_change", "install_config_bundle"]
 
 _METADATA = ".mindroom-bundle.json"
 _MAX_REVISION_LENGTH = 128
@@ -323,7 +323,7 @@ def _validate_source(source: Path, target: Path) -> Path:
 
 
 @dataclass(frozen=True)
-class BundleChange:
+class _BundleChange:
     """Changed tree paths, split by whether native YAML/include loading reads them."""
 
     sources: tuple[str, ...]
@@ -348,7 +348,7 @@ def _source_files(root: Path, configs: Sequence[Path]) -> set[str]:
     return files
 
 
-def classify_bundle_change(old: Path, new: Path, configs: Sequence[Path]) -> BundleChange:
+def classify_bundle_change(old: Path, new: Path, configs: Sequence[Path]) -> _BundleChange:
     """Split the differences between two trees into YAML/include sources and everything else.
 
     Sources are the files that loading each entrypoint reads in either tree,
@@ -378,7 +378,7 @@ def classify_bundle_change(old: Path, new: Path, configs: Sequence[Path]) -> Bun
             changed_sources.append(name)
         else:
             other.append(name)
-    return BundleChange(tuple(changed_sources), tuple(other))
+    return _BundleChange(tuple(changed_sources), tuple(other))
 
 
 def _require_source_only(target: Path, stage: Path, config: Path) -> None:

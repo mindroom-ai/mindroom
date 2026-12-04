@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "PROVIDER_KEY_CHECKS",
-    "ProviderKeyCheck",
     "authored_gemini_upload_endpoint",
     "authored_gemini_vertexai",
     "authored_model_endpoint",
@@ -47,7 +46,7 @@ _GEMINI_REQUEST_LAYERS = ("generative_model_kwargs", "generation_config")  # Hig
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ProviderKeyCheck:
+class _ProviderKeyCheck:
     """One provider's key check: where it is sent and the header that carries the key after ``header_prefix``."""
 
     base_url: str
@@ -62,14 +61,14 @@ class ProviderKeyCheck:
         return f"{self.base_url}{self.path}", headers
 
 
-def _bearer(base_url: str, path: str) -> ProviderKeyCheck:
-    return ProviderKeyCheck(base_url=base_url, path=path, header_name="Authorization", header_prefix="Bearer ")
+def _bearer(base_url: str, path: str) -> _ProviderKeyCheck:
+    return _ProviderKeyCheck(base_url=base_url, path=path, header_name="Authorization", header_prefix="Bearer ")
 
 
 # By route, as ``provider_route`` names it. No ``zai`` entry: Z.ai's paas/v4 API exposes no read a key check could
 # use, so a probe would misreport valid keys as broken.
-PROVIDER_KEY_CHECKS: dict[str, ProviderKeyCheck] = {
-    "anthropic": ProviderKeyCheck(
+PROVIDER_KEY_CHECKS: dict[str, _ProviderKeyCheck] = {
+    "anthropic": _ProviderKeyCheck(
         base_url=ANTHROPIC_BASE_URL_DEFAULT,
         path="/v1/models",
         header_name="x-api-key",
@@ -77,7 +76,7 @@ PROVIDER_KEY_CHECKS: dict[str, ProviderKeyCheck] = {
     ),
     "openai": _bearer(OPENAI_BASE_URL_DEFAULT, "/models"),
     # The key goes in the header the Gemini SDK uses, so proxy and HTTP logs never record it in the URL.
-    "google": ProviderKeyCheck(
+    "google": _ProviderKeyCheck(
         base_url="https://generativelanguage.googleapis.com",
         path="/v1beta/models",
         header_name="x-goog-api-key",

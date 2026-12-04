@@ -24,7 +24,7 @@ from mindroom.credentials.manager import (
 from mindroom.custom_tools.desktop import DesktopTools, _AppArguments, _LocalArguments, desktop_configuration_for_scope
 from mindroom.delegation.state import SubagentPersona
 from mindroom.desktop import DESKTOP_REQUESTER_REPAIR_GUIDANCE
-from mindroom.desktop.client import DesktopRequestError, DeviceCapabilitiesCache
+from mindroom.desktop.client import DesktopRequestError, _DeviceCapabilitiesCache
 from mindroom.desktop.configuration import DesktopConfigurationStatus, desktop_configuration_state
 from mindroom.desktop.credentials import (
     delete_desktop_credentials,
@@ -810,12 +810,12 @@ async def test_timeout_returns_identity_for_request_status_recovery(monkeypatch:
 
 def _fake_router(request: AsyncMock) -> SimpleNamespace:
     """Wrap a mocked request callable with a DeviceCapabilitiesCache matching DesktopResponseRouter."""
-    capabilities = DeviceCapabilitiesCache()
+    capabilities = _DeviceCapabilitiesCache()
 
     async def _request(target: object, command: object, *, timeout_seconds: float) -> DesktopResponse:
         response: DesktopResponse = await request(target, command, timeout_seconds=timeout_seconds)
         if getattr(command, "action", None) == "status" and response.ok:
-            capabilities.update_from_status(target, response.result)  # type: ignore[arg-type]
+            capabilities._update_from_status(target, response.result)  # type: ignore[arg-type]
         return response
 
     return SimpleNamespace(request=_request, capabilities=capabilities)

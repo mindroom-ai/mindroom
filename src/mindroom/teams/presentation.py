@@ -78,7 +78,7 @@ def _with_consensus(contributions: list[str], consensus: str, *, finished: bool)
     return [*contributions, _NO_CONSENSUS_NOTE] if contributions and finished else contributions
 
 
-def render_team_member_slots(
+def _render_team_member_slots(
     member_ids: Sequence[str],
     *,
     display_names_by_id: Mapping[str, str],
@@ -342,7 +342,7 @@ class TeamStreamPresentation:
             per_member = {member_id: strip_visible_tool_markers(text) for member_id, text in per_member.items()}
             consensus = strip_visible_tool_markers(consensus)
         return "\n\n".join(
-            render_team_member_slots(
+            _render_team_member_slots(
                 self.member_ids,
                 display_names_by_id=self.display_names_by_id,
                 per_member=per_member,
@@ -356,7 +356,7 @@ class TeamStreamPresentation:
 
         Only a finished reply whose leader said nothing ends with the no-consensus note.
         """
-        parts = render_team_member_slots(
+        parts = _render_team_member_slots(
             self.member_ids,
             display_names_by_id=self.display_names_by_id,
             per_member=self.per_member,
@@ -403,6 +403,5 @@ __all__ = [
     "apply_team_event",
     "format_team_header",
     "publish_team_presentation",
-    "render_team_member_slots",
     "strip_team_display",
 ]

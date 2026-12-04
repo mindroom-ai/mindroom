@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.model_loop import EndRun, LoopHooks, LoopState, RequestDecision, SendRequest
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
 from mindroom.agent_loop.run import own_model_messages, run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agents import create_agent
@@ -324,7 +324,7 @@ def classify_failure(
     unknown = (deferred.portable and raw_name in deferred.names) or result_text == MISSING_TOOL_ERROR_TEXT
     if unknown or (failed and function is None):
         return "unknown_tool"
-    if raw_name == "call_tool" and resolved_name == "call_tool" and result_text != CUT_OFF_TOOL_CALL_RESULT:
+    if raw_name == "call_tool" and resolved_name == "call_tool" and result_text != _CUT_OFF_TOOL_CALL_RESULT:
         target, nested = args.get("name"), args.get("arguments")
         ok_nested = (
             nested in (None, "")

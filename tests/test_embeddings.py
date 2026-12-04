@@ -23,7 +23,7 @@ from mindroom.embeddings.signatures import (
     effective_knowledge_embedder_signature,
     effective_mem0_embedder_signature,
 )
-from mindroom.model_defaults import OPENAI_EMBEDDING_LARGE, SENTENCE_TRANSFORMERS_DEFAULT
+from mindroom.model_defaults import _OPENAI_EMBEDDING_LARGE, SENTENCE_TRANSFORMERS_DEFAULT
 
 TEST_RUNTIME_PATHS = resolve_primary_runtime_paths(config_path=Path("config.yaml"))
 
@@ -298,15 +298,15 @@ def test_sentence_transformers_embedder_reports_model_failures_as_classified_err
 
 def test_mem0_and_knowledge_signatures_use_openai_model_defaults() -> None:
     """Memory and knowledge signatures should match known OpenAI model defaults."""
-    assert effective_mem0_embedder_signature("openai", OPENAI_EMBEDDING_LARGE) == (
+    assert effective_mem0_embedder_signature("openai", _OPENAI_EMBEDDING_LARGE) == (
         "openai",
-        OPENAI_EMBEDDING_LARGE,
+        _OPENAI_EMBEDDING_LARGE,
         "",
         "3072",
     )
-    assert effective_knowledge_embedder_signature("openai", OPENAI_EMBEDDING_LARGE) == (
+    assert effective_knowledge_embedder_signature("openai", _OPENAI_EMBEDDING_LARGE) == (
         "openai",
-        OPENAI_EMBEDDING_LARGE,
+        _OPENAI_EMBEDDING_LARGE,
         "",
         "3072",
     )
@@ -360,9 +360,9 @@ def test_openai_prefixes_name_new_vectors_and_leave_unprefixed_signatures_unchan
 
 def test_mem0_openai_signature_separates_implicit_and_explicit_dimensions() -> None:
     """Implicit OpenAI dimensions and explicit shortened dimensions should not share collections."""
-    assert effective_mem0_embedder_signature("openai", OPENAI_EMBEDDING_LARGE) != effective_mem0_embedder_signature(
+    assert effective_mem0_embedder_signature("openai", _OPENAI_EMBEDDING_LARGE) != effective_mem0_embedder_signature(
         "openai",
-        OPENAI_EMBEDDING_LARGE,
+        _OPENAI_EMBEDDING_LARGE,
         dimensions=1536,
     )
 

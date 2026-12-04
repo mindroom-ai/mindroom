@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.llm.usage import MessageMetrics, ProviderCall, RunMetrics
 
 type MediaKind = Literal["audio", "image", "file", "video"]
-type PromptCacheTtl = Literal["5m", "1h"]
+type _PromptCacheTtl = Literal["5m", "1h"]
 type StopReason = Literal["end", "tool_use", "output_limit", "refusal", "content_filter", "incomplete", "compaction"]
 type ToolChoice = Literal["none"]
 # How a route enforces an output schema: natively, by a JSON-schema response format, by a forced call of the
@@ -142,7 +142,7 @@ def structured_output_tools(
     )
 
 
-type TransientRetries = Literal["pipeline", "caller", "fallback"]
+type _TransientRetries = Literal["pipeline", "caller", "fallback"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -163,9 +163,9 @@ class RequestOverrides:
     """
 
     temperature: float | None = None
-    transient_retries: TransientRetries = "pipeline"
+    transient_retries: _TransientRetries = "pipeline"
     prompt_cache: bool = True
-    prompt_cache_ttl: PromptCacheTtl | None = None
+    prompt_cache_ttl: _PromptCacheTtl | None = None
     omit_thinking_setting: bool = False
     wait_for_connectivity: bool = False
     warm_cache_only: bool = False
@@ -589,7 +589,6 @@ __all__ = [
     "ModelTurn",
     "NativeCompactionReplay",
     "NativeHistoryRoute",
-    "PromptCacheTtl",
     "ProviderCallSink",
     "ReasoningDelta",
     "ReportedUsage",
@@ -604,7 +603,6 @@ __all__ = [
     "ToolCallReady",
     "ToolChoice",
     "ToolSpec",
-    "TransientRetries",
     "TurnCompleted",
     "UsageReported",
     "answering_identity",

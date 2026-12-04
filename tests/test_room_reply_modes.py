@@ -1640,7 +1640,7 @@ async def _queued(bot: AgentBot, event_id: str) -> None:
         while not any(  # noqa: ASYNC110
             pending.event.event_id == event_id
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
         ):
             await asyncio.sleep(0.001)
 
@@ -1736,7 +1736,7 @@ async def test_edit_keeps_original_queued_mode_when_notice_is_renewed(tmp_path: 
             (pending,) = [
                 pending
                 for key in keys
-                for pending in bot._coalescing_gate.queued_pending_events(key)
+                for pending in bot._coalescing_gate._queued_pending_events(key)
                 if pending.event.event_id == "$follow-up"
             ]
             assert pending.event.source["content"][MID_TURN_MODE_KEY] == "queue"
@@ -1809,7 +1809,7 @@ async def test_editing_a_waiting_message_handed_to_a_later_turn_asks_the_running
         (pending,) = [
             pending
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
             if pending.event.event_id == "$follow-up"
         ]
         assert pending.notice is not None
@@ -1832,7 +1832,7 @@ async def test_waiting_badges_follow_admission_order_across_hold_back_and_edits(
         running.add_waiting_human_message("$first-lock-waiter")
         await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$held", "look here", "general"))
         await _queued(bot, "$held")
-        (held,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        (held,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert held.notice is not None
         held.notice.disarm()
 
@@ -1894,7 +1894,7 @@ async def test_a_routed_waiting_message_shows_live_under_its_visible_sources(tmp
         assert snapshot() == ({"event_id": "$human", "state": "steering"}, visible[1])
         running.consume_waiting_human_message("$human")
 
-        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert pending.notice is not None
         pending.notice.disarm()
         assert running.pending_message_snapshot() == ()
@@ -1918,7 +1918,7 @@ async def test_editing_a_waiting_message_away_from_general_and_back_does_not_rea
         running.bind_active_requester(SENDER)
         await bot._turn_ingress.handle_text_event(room, _in_thread(paths, "$follow-up", "look at this", "general"))
         await _queued(bot, "$follow-up")
-        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         notice = pending.notice
         assert notice is not None
         if disarmed_by_split:
@@ -2033,7 +2033,7 @@ async def test_a_voice_message_waits_for_generals_running_response_once_transcri
         expected = () if mentions_nobody else ({"event_id": "$voice", "state": "queued"},)
         assert snapshot() == expected
 
-        (pending,) = bot._coalescing_gate.queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
+        (pending,) = bot._coalescing_gate._queued_pending_events(active_follow_up_coalescing_key(ROOM_ID, THREAD_ID))
         assert pending.notice is not None
         pending.notice.disarm()
         running.bind_active_requester(ADMIN)
@@ -2059,7 +2059,7 @@ async def test_editing_a_waiting_answer_to_a_question_asks_for_no_wrap_up(tmp_pa
         (pending,) = [
             pending
             for key in keys
-            for pending in bot._coalescing_gate.queued_pending_events(key)
+            for pending in bot._coalescing_gate._queued_pending_events(key)
             if pending.event.event_id == "$answer"
         ]
         pending.selection = MagicMock()

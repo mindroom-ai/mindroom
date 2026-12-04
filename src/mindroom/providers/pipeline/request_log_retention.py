@@ -28,10 +28,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "acquire_active_log_path",
-    "maintain_request_logs",
     "release_active_log_path",
     "schedule_request_log_maintenance",
-    "wait_for_request_log_maintenance",
 ]
 
 logger = get_logger(__name__)
@@ -185,7 +183,7 @@ def _compress(path: Path) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
-def maintain_request_logs(log_dir: Path, *, today: date, retention_days: int) -> None:
+def _maintain_request_logs(log_dir: Path, *, today: date, retention_days: int) -> None:
     """Prune expired logs and compress closed days without waiting on another maintenance process."""
     if not log_dir.is_dir() or not _has_maintenance_work(log_dir, today=today, retention_days=retention_days):
         return
@@ -214,7 +212,7 @@ def _run_maintenance(log_dir: Path, state: _MaintenanceState, key: tuple[date, i
     while True:
         today, retention_days = key
         try:
-            maintain_request_logs(log_dir, today=today, retention_days=retention_days)
+            _maintain_request_logs(log_dir, today=today, retention_days=retention_days)
         except Exception:
             logger.exception("Failed to maintain LLM request logs", directory=str(log_dir))
         with _maintenance:
@@ -267,7 +265,7 @@ def schedule_request_log_maintenance(
         _enqueue(log_dir, state, (today, state.retention_days))
 
 
-def wait_for_request_log_maintenance(log_dir: Path | None = None, timeout: float = 10.0) -> bool:
+def _wait_for_request_log_maintenance(log_dir: Path | None = None, timeout: float = 10.0) -> bool:
     """Wait until the selected directory (or all directories) has no worker, without polling."""
     resolved = log_dir.resolve() if log_dir is not None else None
     with _maintenance:

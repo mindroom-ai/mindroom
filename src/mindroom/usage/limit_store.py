@@ -15,12 +15,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 __all__ = [
-    "PassiveLimitReading",
     "PassiveWindow",
     "WindowKind",
     "build_window",
     "claude_window_metadata",
-    "clear",
     "codex_window_metadata",
     "finite_float",
     "format_utc_iso",
@@ -63,7 +61,7 @@ class PassiveWindow:
 
 
 @dataclass(frozen=True, slots=True)
-class PassiveLimitReading:
+class _PassiveLimitReading:
     """Latest passively observed windows for one provider account scope."""
 
     windows: tuple[PassiveWindow, ...]
@@ -218,7 +216,7 @@ def record_claude_rate_limit(
     _merge("claude_code", scope_key, [window], observed_at=_utc(now))
 
 
-def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | None:
+def get_passive_windows(provider: str, scope_key: str) -> _PassiveLimitReading | None:
     """Return the latest passively observed windows for ``(provider, scope_key)``, or None."""
     key = (provider, scope_key)
     with _LOCK:
@@ -226,10 +224,10 @@ def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | 
         if state is None or not state[0]:
             return None
         _STORE.move_to_end(key)
-        return PassiveLimitReading(windows=sort_windows(list(state[0].values())), observed_at=state[1])
+        return _PassiveLimitReading(windows=sort_windows(list(state[0].values())), observed_at=state[1])
 
 
-def clear() -> None:
+def _clear() -> None:
     """Remove all passively observed rate-limit readings (intended for tests)."""
     with _LOCK:
         _STORE.clear()

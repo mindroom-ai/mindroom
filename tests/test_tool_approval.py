@@ -17,7 +17,7 @@ import yaml
 from pydantic import ValidationError
 
 from mindroom import redaction
-from mindroom.agents import _generated_function_visible, apply_tool_approval_capability
+from mindroom.agents import _apply_tool_approval_capability, _generated_function_visible
 from mindroom.approval import manager as approval_manager
 from mindroom.approval import transport as approval_transport
 from mindroom.approval.events import card_approvable
@@ -2649,7 +2649,7 @@ async def test_static_approval_checks_scope_agents_arguments_timeouts_and_approv
 
     toolkit = _DemoTools()
     adapted = adapt_toolkit(toolkit, key="demo")
-    guarded = apply_tool_approval_capability(
+    guarded = _apply_tool_approval_capability(
         adapted,
         toolkit,
         config,
@@ -2659,7 +2659,7 @@ async def test_static_approval_checks_scope_agents_arguments_timeouts_and_approv
         approvals_as_jobs=False,
         agent_name="guarded",
     )
-    free = apply_tool_approval_capability(
+    free = _apply_tool_approval_capability(
         adapted,
         toolkit,
         config,

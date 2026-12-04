@@ -80,14 +80,14 @@ class TeamAttempt:
         tracker = self.presentation.tool_tracker
         record = self.records.record
         return TurnPartialSnapshot(
-            assistant_text=self.interrupted_text(),
+            assistant_text=self._interrupted_text(),
             completed_tools=tuple(tracker.completed_tools),
             interrupted_tools=tuple(pending.trace_entry for pending in tracker.pending_tools),
             attempt_run_id=self.run_id,
             turn_input=stored_turn_input(record.messages) if record is not None else None,
         )
 
-    def interrupted_text(self) -> str:
+    def _interrupted_text(self) -> str:
         """Return the text the turn records when this attempt is stopped or fails: its document without tool markers.
 
         A stopped leader that wrote nothing contributes nothing; a failed one contributes the reason its run recorded,

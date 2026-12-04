@@ -2010,7 +2010,7 @@ async def test_active_follow_ups_from_two_senders_run_tools_as_their_own_sender(
             for event in events:
                 await bot._turn_ingress.handle_text_event(room, event)
             follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
-            await _wait_for(lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(events))
+            await _wait_for(lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(events))
             assert runs == []
 
             queued_signal.finish_response_turn()
@@ -2116,12 +2116,12 @@ async def test_follow_up_run_is_superseded_only_when_no_other_requester_waits(
                 )
             follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
             await _wait_for(
-                lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(dispatched_messages),
+                lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(dispatched_messages),
             )
 
             queued_signal.finish_response_turn()
             lifecycle_lock.release()
-            await _wait_for(lambda: not bot._coalescing_gate.queued_pending_events(follow_up_key))
+            await _wait_for(lambda: not bot._coalescing_gate._queued_pending_events(follow_up_key))
             await bot._coalescing_gate.drain_all()
             await response_runner.inbox.drain_inbox_responses()
     finally:
@@ -2192,11 +2192,11 @@ async def test_follow_up_run_waits_for_an_agent_reply_written_for_the_same_reque
                         event.source["content"][ACTING_REQUESTER_KEY] = "@alice:localhost"
                 await bot._turn_ingress.handle_text_event(room, event)
             follow_up_key = active_follow_up_coalescing_key(room.room_id, "$thread")
-            await _wait_for(lambda: len(bot._coalescing_gate.queued_pending_events(follow_up_key)) == len(messages))
+            await _wait_for(lambda: len(bot._coalescing_gate._queued_pending_events(follow_up_key)) == len(messages))
 
             queued_signal.finish_response_turn()
             lifecycle_lock.release()
-            await _wait_for(lambda: not bot._coalescing_gate.queued_pending_events(follow_up_key))
+            await _wait_for(lambda: not bot._coalescing_gate._queued_pending_events(follow_up_key))
             await bot._coalescing_gate.drain_all()
             await response_runner.inbox.drain_inbox_responses()
     finally:

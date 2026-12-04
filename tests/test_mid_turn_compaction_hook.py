@@ -20,7 +20,7 @@ from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.providers.openai.responses_wire import ResponsesWire, responses_replay, responses_request_kwargs
+from mindroom.providers.openai.responses_wire import ResponsesWire, _responses_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from tests.agent_loop.helpers import collect, context, spec, toolkit
@@ -268,7 +268,7 @@ async def test_gauge_rearms_only_when_a_responses_checkpoint_replaces_the_old_no
     old = first.messages[-1]
     assert 'key="context_budget"' in old.get_content_string()
     assert second.messages[: len(first.messages)] == first.messages
-    replay = responses_replay(
+    replay = _responses_replay(
         second.messages,
         store=False,
         portable_replay=True,

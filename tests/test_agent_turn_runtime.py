@@ -20,7 +20,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import ai, loop_hooks, response_turn
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
 from mindroom.ai import ai_response, stream_agent_response
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.receipt_readers import approval_receipt_context
@@ -48,7 +48,7 @@ from mindroom.hooks import (
     ToolBeforeCallContext,
     hook,
 )
-from mindroom.llm.errors import MODEL_SAFEGUARD_REFUSAL_MESSAGE, ModelSafeguardRefusal, RateLimited
+from mindroom.llm.errors import _MODEL_SAFEGUARD_REFUSAL_MESSAGE, ModelSafeguardRefusal, RateLimited
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, is_queued_notice_message, system_text
 from mindroom.llm.provider import (
@@ -1814,7 +1814,7 @@ async def test_a_cut_off_response_answers_its_calls_without_running_them(
     assert "".join(streamed_text(chunks)) == "Split into parts."
     answered = [message for message in reply.model.requests[1].messages if message.role == "tool"]
     assert [(message.tool_call_id, message.content, message.tool_call_error) for message in answered] == [
-        ("call_1", CUT_OFF_TOOL_CALL_RESULT, True),
+        ("call_1", _CUT_OFF_TOOL_CALL_RESULT, True),
     ]
 
 
@@ -1861,7 +1861,7 @@ async def test_a_safeguard_refusal_is_stored_and_reported_as_an_error(
     assert streamed_text(chunks)
     [failed] = replaced
     assert failed.status is RunStatus.error
-    assert (failed.content, failed.error) == (None, MODEL_SAFEGUARD_REFUSAL_MESSAGE)
+    assert (failed.content, failed.error) == (None, _MODEL_SAFEGUARD_REFUSAL_MESSAGE)
 
 
 @pytest.mark.asyncio

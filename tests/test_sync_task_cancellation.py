@@ -30,8 +30,8 @@ from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.cancellation import (
     SYNC_RESTART_CANCEL_MSG,
     USER_STOP_CANCEL_MSG,
+    _cancel_message_for_source,
     cancel_failure_reason,
-    cancel_message_for_source,
 )
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
@@ -60,12 +60,12 @@ from mindroom.orchestration import runtime as runtime_helpers
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
 from mindroom.orchestration.entity_fleet import EntityFleet, EntityFleetHooks, EntityStartResults
 from mindroom.orchestration.runtime import (
+    _is_sync_restart_cancel,
+    _log_cancelled_response_source,
     _MatrixSyncStalledError,
     _SyncIteration,
     classify_cancel_source,
-    is_sync_restart_cancel,
     log_cancelled_response,
-    log_cancelled_response_source,
     matrix_ingestion_grace_seconds,
     matrix_sync_startup_timeout_seconds,
     run_shutdown_step,
@@ -277,7 +277,7 @@ class _ResponseOwningBot(_FakeBot):
         shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
     ) -> None:
         await super().prepare_for_sync_shutdown(shutdown_intent=shutdown_intent)
-        cancel_message = cancel_message_for_source(shutdown_intent.cancel_source)
+        cancel_message = _cancel_message_for_source(shutdown_intent.cancel_source)
         active_responses = [task for task in self.response_tasks if not task.done()]
         for task in active_responses:
             if cancel_message is None:
@@ -1270,8 +1270,8 @@ async def test_sync_iteration_wait_does_not_block_on_unrelated_sync_cancellation
 @pytest.mark.asyncio
 async def test_is_sync_restart_cancel_checks_cancel_message() -> None:
     """The restart helper should only match the dedicated cancel message."""
-    assert is_sync_restart_cancel(asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)) is True
-    assert is_sync_restart_cancel(asyncio.CancelledError()) is False
+    assert _is_sync_restart_cancel(asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)) is True
+    assert _is_sync_restart_cancel(asyncio.CancelledError()) is False
 
 
 @pytest.mark.asyncio
@@ -1302,9 +1302,9 @@ async def test_cancel_failure_reason_matches_cancel_source() -> None:
 
 def test_cancel_message_for_source() -> None:
     """Task-cancel sources should map to canonical asyncio cancel messages."""
-    assert cancel_message_for_source("sync_restart") == SYNC_RESTART_CANCEL_MSG
-    assert cancel_message_for_source("user_stop") == USER_STOP_CANCEL_MSG
-    assert cancel_message_for_source(None) is None
+    assert _cancel_message_for_source("sync_restart") == SYNC_RESTART_CANCEL_MSG
+    assert _cancel_message_for_source("user_stop") == USER_STOP_CANCEL_MSG
+    assert _cancel_message_for_source(None) is None
 
 
 def test_restart_shutdown_carries_sync_restart_provenance() -> None:
@@ -1373,7 +1373,7 @@ def test_log_cancelled_response_source_logs_user_stop_without_traceback() -> Non
     """Resolved user-stop provenance should remain an expected info-level cancellation."""
     logger = MagicMock()
 
-    log_cancelled_response_source(
+    _log_cancelled_response_source(
         logger,
         cancel_source="user_stop",
         message_id="$event",
@@ -1393,7 +1393,7 @@ def test_log_cancelled_response_source_logs_interrupted_with_traceback() -> None
     cancel_error = asyncio.CancelledError("other")
     exc_info = (type(cancel_error), cancel_error, cancel_error.__traceback__)
 
-    log_cancelled_response_source(
+    _log_cancelled_response_source(
         logger,
         cancel_source="interrupted",
         message_id="$event",

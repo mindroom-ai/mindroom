@@ -9,11 +9,9 @@ from typing import Literal, NotRequired, TypedDict, TypeGuard, cast
 
 __all__ = [
     "MODEL_SELECTION_CONTENT_KEY",
-    "MODEL_SELECTION_RESULT_CONTENT_KEY",
     "THREAD_MODEL_CONTENT_KEY",
     "CommandResultContent",
     "ModelSelectionRequest",
-    "ModelSelectionResult",
     "ThreadModelChoice",
     "command_result_content_to_dict",
     "freeze_command_result_content",
@@ -25,7 +23,7 @@ __all__ = [
 ]
 
 MODEL_SELECTION_CONTENT_KEY = "io.mindroom.model_selection"
-MODEL_SELECTION_RESULT_CONTENT_KEY = "io.mindroom.model_selection_result"
+_MODEL_SELECTION_RESULT_CONTENT_KEY = "io.mindroom.model_selection_result"
 
 THREAD_MODEL_CONTENT_KEY = "io.mindroom.thread_model"
 
@@ -43,7 +41,7 @@ class ModelSelectionRequest:
     version: Literal[1] = 1
 
 
-class ModelSelectionResult(TypedDict):
+class _ModelSelectionResult(TypedDict):
     """New acknowledgement wire fields, distinct from permissive recovered metadata."""
 
     version: Literal[1]
@@ -155,9 +153,9 @@ def model_selection_result(
     room_id: str,
     thread_id: str | None,
     error: str | None = None,
-) -> dict[str, ModelSelectionResult]:
+) -> dict[str, _ModelSelectionResult]:
     """Build a correlated result only after validation and the persistence outcome."""
-    result: ModelSelectionResult = {
+    result: _ModelSelectionResult = {
         "version": 1,
         "command_event_id": command_event_id,
         "room_id": room_id,
@@ -173,7 +171,7 @@ def model_selection_result(
         result["override"] = request.model if request.operation == "set" else None
     else:
         result["error"] = error
-    return {MODEL_SELECTION_RESULT_CONTENT_KEY: result}
+    return {_MODEL_SELECTION_RESULT_CONTENT_KEY: result}
 
 
 def freeze_command_result_content(raw: object) -> CommandResultContent | None:
@@ -181,7 +179,7 @@ def freeze_command_result_content(raw: object) -> CommandResultContent | None:
     if not isinstance(raw, Mapping):
         return None
     raw = cast("Mapping[str, object]", raw)
-    result = raw.get(MODEL_SELECTION_RESULT_CONTENT_KEY)
+    result = raw.get(_MODEL_SELECTION_RESULT_CONTENT_KEY)
     if not isinstance(result, Mapping):
         return None
     result = cast("Mapping[str, object]", result)
@@ -202,7 +200,7 @@ def freeze_command_result_content(raw: object) -> CommandResultContent | None:
         key: value for key, value in result.items() if key in allowed and (value is None or type(value) in (str, int))
     }
     return MappingProxyType(
-        {MODEL_SELECTION_RESULT_CONTENT_KEY: MappingProxyType(cast("dict[str, str | int | None]", copied))},
+        {_MODEL_SELECTION_RESULT_CONTENT_KEY: MappingProxyType(cast("dict[str, str | int | None]", copied))},
     )
 
 

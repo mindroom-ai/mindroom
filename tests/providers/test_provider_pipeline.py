@@ -22,8 +22,8 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.config.models import DebugConfig
 from mindroom.llm.errors import (
+    _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
     MALFORMED_TOOL_CALL,
-    MODEL_SAFEGUARD_REFUSAL_MESSAGE,
     QUOTA_EXHAUSTED,
     SAFEGUARD_REFUSAL,
     ContextWindowExceeded,
@@ -61,10 +61,10 @@ from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
-from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE, guidance_retry_stream
+from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE, guidance_retry_stream
 from mindroom.providers.pipeline.media import (
-    ANSWERED_AUDIO_MARKER,
-    FALLBACK_MARKER,
+    _ANSWERED_AUDIO_MARKER,
+    _FALLBACK_MARKER,
     media_fallback_projection,
     media_fallback_stream,
 )
@@ -515,7 +515,7 @@ async def test_media_the_route_omits_is_replaced_by_the_fallback_note() -> None:
     sent = inner.requests[0].messages[0]
     assert sent.audio is None
     assert sent.images == [_image()]
-    assert sent.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
+    assert sent.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -530,7 +530,7 @@ async def test_rejected_media_is_removed_for_one_retry_and_remembered_for_the_ro
     events = await drain(provider, request)
 
     retried = inner.requests[1].messages[0]
-    assert (retried.images, retried.content) == (None, f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")
+    assert (retried.images, retried.content) == (None, f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")
     finished = events[-1]
     assert isinstance(finished, TurnCompleted)
     assert finished.message.metrics.tokens.input_tokens == 5
@@ -601,7 +601,7 @@ async def test_a_learned_media_limit_changes_the_size_and_identity_of_a_request(
     assert provider.context_key(request) != key
     assert provider.request_tokens(request) < size
     assert provider.request_tokens(request) == inner.request_tokens(
-        ModelRequest(messages=[_user(f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")]),
+        ModelRequest(messages=[_user(f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")]),
     )
 
 
@@ -644,7 +644,7 @@ async def test_audio_rejection_preserves_viewed_image_and_learns_only_audio() ->
     assert len(inner.requests) == 3
     for attempt in inner.requests[1:]:
         assert attempt.messages[0].audio is None
-        assert FALLBACK_MARKER in attempt.messages[0].content
+        assert _FALLBACK_MARKER in attempt.messages[0].content
         assert attempt.messages[1].content == receipt
         assert attempt.messages[2].images == [viewed]
         assert attempt.messages[2].content == "Viewed image follows."
@@ -724,7 +724,7 @@ async def test_coordinated_media_rejection_preserves_images_and_learns_all_rejec
         assert message.audio is None
         assert message.videos is None
         assert message.files == (None if rejects_files else [_REPORT])
-        assert message.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
+        assert message.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -963,7 +963,7 @@ def _sent(messages: list[Message]) -> list[tuple[object, ...]]:
 # What the media-free retry sends for ``_media_request``, as the stage sent it before rejections named media.
 _MEDIA_FREE = [
     ("user", "Earlier", None, None, None, None),
-    ("user", f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}", None, None, None, None),
+    ("user", f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}", None, None, None, None),
 ]
 
 
@@ -981,7 +981,7 @@ async def test_a_rejection_that_names_some_media_retries_without_only_those_and_
     assert _sent([earlier]) == _MEDIA_FREE[:1]
     assert (retried.images, retried.files, retried.audio) == ([_image("att_scan")], None, [_CLIP])
     named = "Not sent: image (att_photo), report.pdf (att_report)."
-    assert retried.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
+    assert retried.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
     assert len(inner.requests) == 2
 
 
@@ -1127,11 +1127,11 @@ async def test_a_named_retry_leaves_the_media_the_route_omits_out_and_names_it_t
     await drain(_fallback_stage(inner), _media_request())
 
     sent = inner.requests[0].messages[1]
-    assert (sent.audio, sent.content) == (None, f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")
+    assert (sent.audio, sent.content) == (None, f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}")
     retried = inner.requests[1].messages[1]
     assert (retried.audio, retried.images, retried.files) == (None, [_image("att_scan")], [_REPORT])
     named = "Not sent: image (att_photo), audio (att_clip)."
-    assert retried.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
+    assert retried.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -1157,7 +1157,7 @@ async def test_a_named_viewed_image_removes_every_image_and_marks_the_receipts()
     assert json.loads(retried[1].content)["view_status"] == "unsupported"
     assert (retried[2].images, retried[2].files) == (None, [_REPORT])
     named = "Not sent: image, image (att_photo)."
-    assert retried[2].content == f"Viewed image follows.\n\n{FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
+    assert retried[2].content == f"Viewed image follows.\n\n{_FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
 
 
 @pytest.mark.asyncio
@@ -1172,7 +1172,7 @@ async def test_the_note_names_each_removed_item_by_its_file_name_or_kind() -> No
 
     retried = inner.requests[1].messages[0]
     named = "Not sent: audio, report.pdf (att_report), file."
-    assert retried.content == f"{_PROMPT}\n\n{FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
+    assert retried.content == f"{_PROMPT}\n\n{_FALLBACK_MARKER}\n{named}\n{_FALLBACK_PROMPT}"
     assert (retried.images, retried.files, retried.audio) == ([_image("att_photo")], None, [_CLIP])
 
 
@@ -1217,9 +1217,9 @@ async def test_answered_audio_drops_after_an_assistant_message_and_stays_byte_st
     )
     assert (second.audio, second.images, second.files) == (None, [_image("att_photo")], [_REPORT])
     assert isinstance(second.content, str)
-    assert second.content.startswith(f"Voice transcript\n\n{ANSWERED_AUDIO_MARKER}\nNot sent: audio (att_clip).\n")
+    assert second.content.startswith(f"Voice transcript\n\n{_ANSWERED_AUDIO_MARKER}\nNot sent: audio (att_clip).\n")
     assert 'attachment(action="get", attachment_id=..., view=True)' in second.content
-    assert FALLBACK_MARKER not in second.content
+    assert _FALLBACK_MARKER not in second.content
     assert (third.audio, third.content, third.images, third.files) == (
         second.audio,
         second.content,
@@ -1273,7 +1273,7 @@ async def test_audio_omitting_and_learned_routes_keep_one_unchanged_fallback_not
     await drain(omitted, ModelRequest(messages=[voice]))
     await drain(omitted, follow_up)
 
-    expected = f"Voice transcript\n\n{FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
+    expected = f"Voice transcript\n\n{_FALLBACK_MARKER}\n{_FALLBACK_PROMPT}"
     assert omitted_inner.requests[0].messages[0].content == expected
     assert omitted_inner.requests[1].messages[0].content == expected
 
@@ -1307,10 +1307,10 @@ async def test_answered_audio_never_causes_a_spurious_retry_or_resends_on_later_
     )
     retried_voice, _, _, retried_look = later_bad_image.requests[1].messages
     assert retried_voice.audio is None
-    assert ANSWERED_AUDIO_MARKER in str(retried_voice.content)
-    assert FALLBACK_MARKER not in str(retried_voice.content)
+    assert _ANSWERED_AUDIO_MARKER in str(retried_voice.content)
+    assert _FALLBACK_MARKER not in str(retried_voice.content)
     assert retried_look.images is None
-    assert FALLBACK_MARKER in str(retried_look.content)
+    assert _FALLBACK_MARKER in str(retried_look.content)
 
 
 def _first_image(message: Message) -> Image:
@@ -1373,7 +1373,7 @@ def test_webp_transcode_handles_opaque_rgba_filepath_animated_resize_bounds_and_
     remote = Image(id="att_url", url="https://media.test/pic.webp")
     original = _user("Look", images=[opaque, rgba, from_disk, animated, oversized, remote])
 
-    rewritten = webp_stage.transcode_webp_messages([original])
+    rewritten = webp_stage._transcode_webp_messages([original])
     assert rewritten is not None
     assert original.images == [opaque, rgba, from_disk, animated, oversized, remote]
     out_opaque, out_rgba, out_disk, out_anim, out_big, out_remote = rewritten[0].images or ()
@@ -1404,7 +1404,7 @@ def test_webp_transcode_handles_opaque_rgba_filepath_animated_resize_bounds_and_
         mime_type="image/webp",
     )
     monkeypatch.setattr(webp_stage, "_MAX_WEBP_OUTPUT_BYTES", 10_000)
-    bounded = webp_stage.transcode_webp_messages([_user("Bounded", images=[noisy_opaque, noisy_rgba])])
+    bounded = webp_stage._transcode_webp_messages([_user("Bounded", images=[noisy_opaque, noisy_rgba])])
     assert bounded is not None
     bounded_opaque, bounded_rgba = bounded[0].images or ()
     assert (bounded_opaque.mime_type, image_format(bounded_opaque.content or b"")) == ("image/jpeg", "jpeg")
@@ -1774,7 +1774,7 @@ async def test_a_refused_turn_raises_the_typed_refusal_after_its_usage(stop_reas
 
     refusal = raised.value
     assert (str(refusal), refusal.code, refusal.provider, refusal.retryable) == (
-        MODEL_SAFEGUARD_REFUSAL_MESSAGE,
+        _MODEL_SAFEGUARD_REFUSAL_MESSAGE,
         SAFEGUARD_REFUSAL,
         "Scripted",
         False,
@@ -1838,7 +1838,7 @@ async def test_a_malformed_tool_call_is_retried_with_guidance_on_the_retried_req
     *resent, guidance = retried.messages
     assert first is request
     assert resent == [message]
-    assert (guidance.role, guidance.content) == ("user", MALFORMED_FUNCTION_CALL_GUIDANCE)
+    assert (guidance.role, guidance.content) == ("user", _MALFORMED_FUNCTION_CALL_GUIDANCE)
     assert conversation == [message]
     finished = events[-1]
     assert isinstance(finished, TurnCompleted)
@@ -2328,7 +2328,7 @@ async def test_a_guidance_retry_after_a_media_fallback_does_not_resend_the_rejec
 
     assert (turn.content, len(inner.requests)) == ("done", 3)
     assert [request.messages[0].images for request in inner.requests] == [[_image()], None, None]
-    assert inner.requests[2].messages[-1].content == MALFORMED_FUNCTION_CALL_GUIDANCE
+    assert inner.requests[2].messages[-1].content == _MALFORMED_FUNCTION_CALL_GUIDANCE
 
 
 @pytest.mark.asyncio

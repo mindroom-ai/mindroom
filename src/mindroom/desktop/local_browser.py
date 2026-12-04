@@ -73,7 +73,7 @@ def _preserve_unarmed_dialog(_dialog: Dialog) -> None:
     """Keep Playwright from auto-dismissing JS dialogs or auto-accepting beforeunload on pre-existing user tabs."""
 
 
-class LocalPlaywrightDesktopBrowser:
+class _LocalPlaywrightDesktopBrowser:
     """Stable-identity desktop browser provider backed by MindRoom's MV3 extension, profile, or CDP.
 
     Every page-bound operation resolves a bridge-owned immutable ``target_id -> Page`` handle
@@ -556,7 +556,7 @@ class LocalPlaywrightDesktopBrowser:
     def _live_pages(self) -> tuple[Page, ...]:
         return tuple(page for context in self._contexts() for page in context.pages)
 
-    async def install_page_route(self, page: Page) -> None:
+    async def _install_page_route(self, page: Page) -> None:
         """Install the private-network and loopback fetch/WebSocket guards on one bridge-owned page."""
         if page in self._guarded_pages:
             return
@@ -624,7 +624,7 @@ class LocalPlaywrightDesktopBrowser:
                 return
             self.registry.register(page, attach_dialog_handler=True)
             self.owned_pages.add(page)
-            await self.install_page_route(page)
+            await self._install_page_route(page)
 
     async def _attach_cdp_context(self, context: BrowserContext) -> None:
         first = id(context) not in self._watched_context_ids
@@ -687,7 +687,7 @@ class LocalPlaywrightDesktopBrowser:
             return bcid if isinstance(bcid, str) and bcid else None
         return None
 
-    async def open_background_page(self, context: BrowserContext, check_session: Callable[[], None]) -> Page:
+    async def _open_background_page(self, context: BrowserContext, check_session: Callable[[], None]) -> Page:
         """Open a new tab without stealing foreground focus in ``profile``/``cdp`` modes."""
         existing_page = next((p for p in context.pages if not p.is_closed()), None)
         expect_event = getattr(context, "expect_event", None)
@@ -760,10 +760,12 @@ class LocalPlaywrightDesktopBrowser:
                 await self._ensure_started_locked()
                 owner, relay = self._browser or self._context, extension.relay if extension is not None else None
                 dispatches = guard.dispatches if guard is not None else 0
-                context = await self.primary_context()
+                context = await self._primary_context()
             check_session()
             page = await (
-                dispatch_browser_input(context.new_page) if focus else self.open_background_page(context, check_session)
+                dispatch_browser_input(context.new_page)
+                if focus
+                else self._open_background_page(context, check_session)
             )
             if extension is not None:
                 assert relay is not None  # The session check before creation required a live relay.
@@ -777,7 +779,7 @@ class LocalPlaywrightDesktopBrowser:
                     raise PlaywrightActionOutcomeUnknownError(msg)  # noqa: TRY301 - retire incomplete setup
             else:
                 if self._mode == "cdp" and current():
-                    await self.install_page_route(page)
+                    await self._install_page_route(page)
                 check_session()
                 target_id = self.registry.register(page)
                 self.owned_pages.add(page)
@@ -792,7 +794,7 @@ class LocalPlaywrightDesktopBrowser:
             guard.target_is_current = lambda: current() and (extension is None or extension.is_bound(target_id, page))
         return tab
 
-    async def primary_context(self) -> BrowserContext:
+    async def _primary_context(self) -> BrowserContext:
         """Return the primary context for opening a new bridge-owned tab."""
         contexts = self._contexts()
         if contexts:
@@ -825,7 +827,7 @@ class LocalPlaywrightDesktopBrowser:
             self.owned_pages.add(tab.page)
             tab.owns_tab = True
             # Reattachment creates a fresh Page; do not dispatch until its guards are installed.
-            await self.install_page_route(tab.page)
+            await self._install_page_route(tab.page)
 
     async def _require_running(self, action: str) -> None:
         if not self.running and self._extension is not None and self._extension.should_auto_connect():
@@ -913,7 +915,7 @@ def build_desktop_browser_provider(
     filesystem: DesktopFilesystem | None = None,
 ) -> BrowserProvider:
     """Build the configured stable-targeted desktop browser provider for extension, profile, or CDP mode."""
-    return LocalPlaywrightDesktopBrowser(
+    return _LocalPlaywrightDesktopBrowser(
         mode=config.mode,
         output_dir=output_dir,
         profile_dir=config.profile_dir,
@@ -930,6 +932,5 @@ def build_desktop_browser_provider(
 
 __all__ = [
     "LocalBrowserMode",
-    "LocalPlaywrightDesktopBrowser",
     "build_desktop_browser_provider",
 ]

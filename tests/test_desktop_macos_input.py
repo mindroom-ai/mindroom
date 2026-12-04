@@ -19,7 +19,7 @@ from mindroom.desktop.macos_input import (
     scroll_background,
     type_text_background,
 )
-from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA
+from mindroom.desktop.os_safety import _MINDROOM_SYNTHETIC_EVENT_USER_DATA
 
 WINDOW_RECT = DesktopRect(100, 200, 800, 600)
 
@@ -389,6 +389,6 @@ def test_keypress_background_brackets_chord_with_pid_local_modifier_transitions(
     keypress_background(42, None, ("enter",))
     assert [(pid, ev["keycode"], ev["down"]) for pid, ev in quartz.pid_posted] == [(42, 36, True), (42, 36, False)]
     assert all(
-        "sl_fields" not in ev and ev["fields"] == {42: MINDROOM_SYNTHETIC_EVENT_USER_DATA}
+        "sl_fields" not in ev and ev["fields"] == {42: _MINDROOM_SYNTHETIC_EVENT_USER_DATA}
         for _, ev in quartz.pid_posted
     )

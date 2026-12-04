@@ -888,7 +888,7 @@ def _wrap_non_resumable_alias_entrypoint(
     return replace(function, entrypoint=guarded)
 
 
-def apply_tool_approval_capability(
+def _apply_tool_approval_capability(
     adapted: AdaptedToolkit,
     toolkit: Toolkit,
     config: Config,
@@ -1398,7 +1398,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
             return None
         # What survives the caller's filters; the approval policy below may still hide gated calls.
         filtered = frozenset(function.name for function in adapted.functions)
-        adapted = apply_tool_approval_capability(
+        adapted = _apply_tool_approval_capability(
             adapted,
             toolkit,
             config,
@@ -1518,7 +1518,7 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         peer_adapted = adapt_toolkit(peer_tools, key=peer_tools.name)
         if tool_function_filter is not None:
             peer_adapted = _keep_functions(peer_adapted, tool_function_filter)
-        peer_adapted = apply_tool_approval_capability(
+        peer_adapted = _apply_tool_approval_capability(
             peer_adapted,
             peer_tools,
             config,
@@ -1981,7 +1981,7 @@ def _job_controls_entry(controls: Toolkit) -> _ToolkitEntry:
 
 
 @dataclass(frozen=True)
-class LeaderJobs:
+class _LeaderJobs:
     """A team leader's job controls as the agent loop offers them, the tool-call policy they run under, and the team.
 
     ``middleware`` runs outermost first, job admission before the hook bridge, which only the job controls' calls
@@ -1998,7 +1998,7 @@ def team_background_jobs(
     runtime_paths: constants.RuntimePaths,
     owner: ToolExecutionIdentity | None,
     plugins: ConfigPlugins,
-) -> LeaderJobs | None:
+) -> _LeaderJobs | None:
     """Return a team leader's job controls while the instance runs managed jobs for a Matrix owner.
 
     The team owns the jobs its members start for it: its leader collects them through these controls; their tool
@@ -2026,7 +2026,7 @@ def team_background_jobs(
         # A team has no execution scope of its own, so its calls run under the grants of the work around them.
         tools=assembled_job_tools(((controls, function) for function in entry.adapted.functions), {}),
     )
-    return LeaderJobs(controls=entry.adapted, middleware=with_job_admission(actor, (control_hooks,)), actor=actor)
+    return _LeaderJobs(controls=entry.adapted, middleware=with_job_admission(actor, (control_hooks,)), actor=actor)
 
 
 _MEMORY_SEARCH_TOOL_NAME = "memory"
@@ -2669,9 +2669,7 @@ def create_agent(
 
 
 __all__ = [
-    "LeaderJobs",
     "agent_build_can_overlap_file_memory",
-    "apply_tool_approval_capability",
     "create_agent",
     "ensure_default_agent_workspaces",
     "non_resumable_alias_refusal_message",

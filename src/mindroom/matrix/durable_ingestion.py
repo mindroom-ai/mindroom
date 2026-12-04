@@ -14,7 +14,7 @@ from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.room_membership import invalidate_membership_lookups
 from mindroom.matrix.transport_progress import is_transport_progress_source
 
-__all__ = ["consume_one_ingestion_batch", "run_ingestion_pump", "validate_ingestion_batch"]
+__all__ = ["run_ingestion_pump"]
 
 # The longest a batch that admits nothing new may wait to wake the dispatcher,
 # counted from the last wake, so a busy agent scans at most this often for such
@@ -106,7 +106,7 @@ def _record_disposition(
     return ej.IngestionRecordAdmission(ej.IngestionRecordDisposition.COMPATIBILITY_ONLY)
 
 
-def validate_ingestion_batch(
+def _validate_ingestion_batch(
     batch: SyncBatch,
     *,
     account_id: str,
@@ -122,7 +122,7 @@ def validate_ingestion_batch(
     return admission
 
 
-async def consume_one_ingestion_batch(
+async def _consume_one_ingestion_batch(
     session: _OwnedIngestionSession,
     admission: IngestionBatchAdmissionView,
     *,
@@ -139,7 +139,7 @@ async def consume_one_ingestion_batch(
     batch = await session.next_batch()
     if batch is None:
         return None
-    converted = validate_ingestion_batch(
+    converted = _validate_ingestion_batch(
         batch,
         account_id=account_id,
         sender_is_managed=sender_is_managed,
@@ -233,7 +233,7 @@ async def run_ingestion_pump(
     while True:
         await asyncio.sleep(0)
         try:
-            facts = await consume_one_ingestion_batch(
+            facts = await _consume_one_ingestion_batch(
                 session,
                 admission,
                 account_id=account_id,

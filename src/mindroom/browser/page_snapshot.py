@@ -37,15 +37,15 @@ if TYPE_CHECKING:
     from playwright.async_api import ConsoleMessage, Dialog, Frame, Page
 
 DEFAULT_SCREENSHOT_MAX_WIDTH = 1568
-DEFAULT_SNAPSHOT_LIMIT = 200
+_DEFAULT_SNAPSHOT_LIMIT = 200
 DEFAULT_AI_SNAPSHOT_MAX_CHARS = 12_000
 DEFAULT_TIMEOUT_MS = 30_000
-MAX_CONSOLE_ENTRIES = 200
+_MAX_CONSOLE_ENTRIES = 200
 # Upload snapshots stay on disk until their tab closes, so bound what one browser holds at once.
 MAX_STAGED_UPLOAD_BYTES = 256 * 1024 * 1024
 VIEWPORT_WIDTH = 1280
 VIEWPORT_HEIGHT = 720
-PLAYWRIGHT_INSTALL_COMMAND = "uv run playwright install chromium"
+_PLAYWRIGHT_INSTALL_COMMAND = "uv run playwright install chromium"
 # Chromium binds its SingletonSocket in a new directory under TMPDIR, and a Unix
 # socket path holds at most 107 bytes. Under a long inherited TMPDIR, Chromium aborts
 # at startup with "Socket path too long".
@@ -57,7 +57,7 @@ class BrowserDialogOpenError(ValueError):
     """A native JavaScript dialog blocked an operation before it was sent."""
 
 
-class UploadSource(Protocol):
+class _UploadSource(Protocol):
     """Authorized file source that opens without following untrusted symlinks."""
 
     @property
@@ -75,7 +75,7 @@ class UploadSource(Protocol):
         ...
 
 
-INTERRUPTED_TASK_DRAIN_SECONDS = 0.5
+_INTERRUPTED_TASK_DRAIN_SECONDS = 0.5
 _DIALOG_TEARDOWN_TIMEOUT_SECONDS = 1.0
 # Keep dialog helpers and parked actions alive until their done callback consumes any failure.
 _PARKED_DIALOG_TASKS: set[asyncio.Task[Any]] = set()
@@ -180,7 +180,7 @@ async def _drain_interrupted_task(
     task: asyncio.Task[Any] | None,
     *,
     tab: BrowserTabState,
-    timeout_s: float = INTERRUPTED_TASK_DRAIN_SECONDS,
+    timeout_s: float = _INTERRUPTED_TASK_DRAIN_SECONDS,
 ) -> None:
     if task is None or task.done():
         if task is not None and not task.cancelled():
@@ -347,7 +347,7 @@ def clean_str(value: object) -> str | None:
     return cleaned or None
 
 
-def playwright_error_types() -> tuple[type[Exception], ...]:
+def _playwright_error_types() -> tuple[type[Exception], ...]:
     """Return ``(playwright.async_api.Error,)`` lazily when Playwright is installed, else ``()``."""
     if "playwright" in sys.modules and sys.modules["playwright"] is None:
         return ()
@@ -360,7 +360,7 @@ def playwright_error_types() -> tuple[type[Exception], ...]:
 
 def is_playwright_error(exc: BaseException) -> bool:
     """Return whether ``exc`` is an instance of Playwright's runtime error class."""
-    error_types = playwright_error_types()
+    error_types = _playwright_error_types()
     return bool(error_types) and isinstance(exc, error_types)
 
 
@@ -442,7 +442,7 @@ def friendly_playwright_browser_error_message(
         else " No cached Chromium runtime for that revision was found."
     )
     return (
-        f"{expected_text}{cache_text}.{installed_text} Run `{PLAYWRIGHT_INSTALL_COMMAND}` from the MindRoom checkout."
+        f"{expected_text}{cache_text}.{installed_text} Run `{_PLAYWRIGHT_INSTALL_COMMAND}` from the MindRoom checkout."
     )
 
 
@@ -470,21 +470,21 @@ def resolve_selector(tab: BrowserTabState, ref_or_selector: str | None) -> str |
 
 def record_console(tab: BrowserTabState, message: ConsoleMessage) -> None:
     """Record one Playwright console message onto its tab."""
-    append_console(tab, {"level": message.type, "location": message.location, "text": message.text})
+    _append_console(tab, {"level": message.type, "location": message.location, "text": message.text})
 
 
 def record_page_error(tab: BrowserTabState, error: Exception) -> None:
     """Record an uncaught page error onto its tab's console log."""
     name = getattr(error, "name", None) or "Error"
     message = getattr(error, "message", None) or str(error)
-    append_console(tab, {"level": "error", "text": f"Uncaught {name}: {message}"})
+    _append_console(tab, {"level": "error", "text": f"Uncaught {name}: {message}"})
 
 
-def append_console(tab: BrowserTabState, entry: dict[str, Any]) -> None:
+def _append_console(tab: BrowserTabState, entry: dict[str, Any]) -> None:
     """Append a bounded console entry to one tab."""
     tab.console.append(entry)
-    if len(tab.console) > MAX_CONSOLE_ENTRIES:
-        del tab.console[:-MAX_CONSOLE_ENTRIES]
+    if len(tab.console) > _MAX_CONSOLE_ENTRIES:
+        del tab.console[:-_MAX_CONSOLE_ENTRIES]
 
 
 def collect_console(
@@ -504,7 +504,7 @@ def collect_console(
         entries = [entry for tab in tabs.values() for entry in tab.console]
     if level is not None:
         entries = [entry for entry in entries if entry.get("level") == level]
-    return entries[-MAX_CONSOLE_ENTRIES:]
+    return entries[-_MAX_CONSOLE_ENTRIES:]
 
 
 def resolve_snapshot_max_chars(*, max_chars: int | None, mode: str | None) -> int | None:
@@ -644,7 +644,7 @@ async def capture_snapshot(
     """Capture a CDP AX + DOMSnapshot (or DOM fallback) snapshot and refresh tab ref targets."""
     fmt = "aria" if snapshot_format == "aria" else "ai"
     interactive_only = interactive if interactive is not None else True
-    resolved_limit = limit if limit is not None and limit > 0 else DEFAULT_SNAPSHOT_LIMIT
+    resolved_limit = limit if limit is not None and limit > 0 else _DEFAULT_SNAPSHOT_LIMIT
     resolved_depth = depth if depth is not None and depth > 0 else 12
 
     captured = (
@@ -835,7 +835,7 @@ def copy_within_limit(source: BinaryIO, output: BinaryIO, max_bytes: int) -> int
 
 
 def stage_upload_files(
-    sources: Sequence[UploadSource],
+    sources: Sequence[_UploadSource],
     staging_dir: Path,
     max_bytes: int,
     *,
@@ -891,12 +891,8 @@ async def attach_staged_upload(
 __all__ = [
     "DEFAULT_AI_SNAPSHOT_MAX_CHARS",
     "DEFAULT_SCREENSHOT_MAX_WIDTH",
-    "DEFAULT_SNAPSHOT_LIMIT",
     "DEFAULT_TIMEOUT_MS",
-    "INTERRUPTED_TASK_DRAIN_SECONDS",
-    "MAX_CONSOLE_ENTRIES",
     "MAX_STAGED_UPLOAD_BYTES",
-    "PLAYWRIGHT_INSTALL_COMMAND",
     "SNAPSHOT_JS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
@@ -905,8 +901,6 @@ __all__ = [
     "BrowserTabState",
     "PendingDialog",
     "ResolvedRef",
-    "UploadSource",
-    "append_console",
     "attach_staged_upload",
     "cached_tab_title",
     "capture_pdf",
@@ -925,7 +919,6 @@ __all__ = [
     "give_chromium_a_short_tmpdir",
     "is_playwright_error",
     "is_session_detach_error",
-    "playwright_error_types",
     "record_active_dialog",
     "record_console",
     "record_page_error",

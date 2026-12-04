@@ -56,7 +56,7 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
-from mindroom.event_journal.opening import record_opened_event_journal
+from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import start_heap_tasks
 from mindroom.hooks import (
@@ -5363,7 +5363,7 @@ class TestMultiAgentOrchestrator:
             database_url="postgresql://journal.invalid/moved",
         )
         orchestrator = _MultiAgentOrchestrator(runtime_paths=runtime_paths, config=current_config)
-        record_opened_event_journal(current_config.event_journal, runtime_paths=runtime_paths)
+        _record_opened_event_journal(current_config.event_journal, runtime_paths=runtime_paths)
         plan = ConfigUpdatePlan(new_config=new_config, reply_authorization_changed=True)
         # The test records the configured journal without opening it.
         orchestrator._approval_cards = MagicMock(return_value=journal_store.principal("router"))

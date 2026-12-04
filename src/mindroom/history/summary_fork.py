@@ -30,13 +30,13 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
 
-type WarmFrameKey = tuple[Path, str, str]
+type _WarmFrameKey = tuple[Path, str, str]
 
 _MAX_WARM_FRAMES = 256
 _DEFAULT_ON_SEND = ModelRequest(messages=()).on_send
 
 _WARM_FRAMES_LOCK = threading.Lock()
-_WARM_FRAMES: OrderedDict[WarmFrameKey, tuple[ModelRequest, tuple[Message, ...]]] = OrderedDict()
+_WARM_FRAMES: OrderedDict[_WarmFrameKey, tuple[ModelRequest, tuple[Message, ...]]] = OrderedDict()
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,13 +57,13 @@ class SummaryFork:
         return fork_input_limit_tokens(self.context_window, self.reserve_tokens)
 
 
-def warm_frame_key(storage_path: Path, scope: HistoryScope, session_id: str) -> WarmFrameKey:
+def warm_frame_key(storage_path: Path, scope: HistoryScope, session_id: str) -> _WarmFrameKey:
     """Return the warm-frame lookup key for one scope session."""
     return (storage_path, scope.key, session_id)
 
 
 def remember_fork_frame(
-    key: WarmFrameKey,
+    key: _WarmFrameKey,
     request: ModelRequest,
     system_messages: Sequence[Message] | None = None,
 ) -> None:
@@ -91,13 +91,13 @@ def remember_fork_frame(
             _WARM_FRAMES.popitem(last=False)
 
 
-def has_fork_frame(key: WarmFrameKey) -> bool:
+def has_fork_frame(key: _WarmFrameKey) -> bool:
     """Check whether a frame exists without refreshing its eviction order."""
     with _WARM_FRAMES_LOCK:
         return key in _WARM_FRAMES
 
 
-def lookup_fork_frame(key: WarmFrameKey) -> tuple[ModelRequest, tuple[Message, ...]] | None:
+def lookup_fork_frame(key: _WarmFrameKey) -> tuple[ModelRequest, tuple[Message, ...]] | None:
     """Return ``(template, system_messages)`` for ``key`` when present."""
     with _WARM_FRAMES_LOCK:
         entry = _WARM_FRAMES.get(key)
@@ -107,7 +107,7 @@ def lookup_fork_frame(key: WarmFrameKey) -> tuple[ModelRequest, tuple[Message, .
         return entry
 
 
-def clear_fork_frames() -> None:
+def _clear_fork_frames() -> None:
     """Drop all remembered fork frames."""
     with _WARM_FRAMES_LOCK:
         _WARM_FRAMES.clear()
@@ -182,7 +182,7 @@ def holds_fold_basis(
     )
 
 
-def build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt_kept: bool = True) -> str:
+def _build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt_kept: bool = True) -> str:
     """Wrap ``summary_prompt`` verbatim with no-tool-call, no-reply fork compaction framing."""
     if mid_turn and not prompt_kept:
         scope_note = (
@@ -258,7 +258,7 @@ def prepare_fork_request(
     prompt_message = Message(
         role="user",
         content=render_transient_context(
-            [build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn, prompt_kept=fork.prompt_kept)],
+            [_build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn, prompt_kept=fork.prompt_kept)],
         ),
     )
     fork_request = compaction_fork_request(
@@ -368,10 +368,7 @@ def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
 
 __all__ = [
     "SummaryFork",
-    "WarmFrameKey",
-    "build_fork_compaction_prompt",
     "build_scope_fork",
-    "clear_fork_frames",
     "compaction_fork_request",
     "has_fork_frame",
     "holds_fold_basis",

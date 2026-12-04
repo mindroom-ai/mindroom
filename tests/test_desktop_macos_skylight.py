@@ -29,7 +29,7 @@ def _install_fake_libs(monkeypatch: pytest.MonkeyPatch, libs: dict[str, object])
 def test_fail_soft_when_libraries_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every SkyLight helper returns False/None cleanly when macOS frameworks are unavailable."""
     _install_fake_libs(monkeypatch, {})
-    assert macos_skylight.is_available() is False
+    assert macos_skylight._is_available() is False
     assert macos_skylight.ax_window_id(object()) is None
     assert macos_skylight.set_window_location(object(), 10.0, 20.0) is False
     assert macos_skylight.set_integer_field(object(), 40, 123) is False
@@ -81,7 +81,7 @@ def test_ax_window_id_and_event_field_helpers(monkeypatch: pytest.MonkeyPatch) -
     )
     monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(pyobjc_id=lambda _obj: 0x1000))
 
-    assert macos_skylight.is_available() is True
+    assert macos_skylight._is_available() is True
     assert macos_skylight.ax_window_id("ax-win") == 777
     assert macos_skylight.set_window_location("ev", 12.5, 34.5) is True
     assert macos_skylight.set_integer_field("ev", 51, 777) is True

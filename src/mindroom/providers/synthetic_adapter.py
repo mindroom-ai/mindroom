@@ -37,7 +37,7 @@ _LOREM = (
     "nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim "
     "id est laborum. "
 )
-SHELL_TOOL = "run_shell_command"
+_SHELL_TOOL = "run_shell_command"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -96,11 +96,11 @@ def _plan_response(settings: SyntheticSettings, user_history: Sequence[str], *, 
 def _shell_call(tool_call_id: str) -> dict[str, Any]:
     """Return the stored-shape tool call that runs ``echo hi`` through the shell tool."""
     arguments = json.dumps({"args": ["echo", "hi"]}, separators=(",", ":"))
-    return stored_tool_call(tool_call_id, SHELL_TOOL, arguments)
+    return stored_tool_call(tool_call_id, _SHELL_TOOL, arguments)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class SyntheticProvider:
+class _SyntheticProvider:
     """A model that needs no network: the reply depends only on the seed and the user messages."""
 
     identity: ModelIdentity
@@ -150,7 +150,7 @@ class SyntheticProvider:
         After the shell call's result, the next request streams the rest of the same response.
         """
         settings = self.settings
-        shell_available = request.tool_choice != "none" and any(tool.name == SHELL_TOOL for tool in request.tools)
+        shell_available = request.tool_choice != "none" and any(tool.name == _SHELL_TOOL for tool in request.tools)
         user_history = [message.get_content_string() for message in request.messages if message.role == "user"]
         plan = _plan_response(settings, user_history, shell_available=shell_available)
         last_message = request.messages[-1]
@@ -180,10 +180,10 @@ class SyntheticProvider:
             yield event
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> SyntheticProvider:
+def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _SyntheticProvider:
     """Build the adapter for a ``synthetic`` model config; a configured API key is ignored."""
     del runtime_paths
-    return SyntheticProvider(
+    return _SyntheticProvider(
         identity=model_identity(model_config),
         capabilities=Capabilities(prompt_cache=configured_prompt_cache_policy(model_config)),
         settings=settings_from_extra_kwargs(
@@ -194,4 +194,4 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Sy
     )
 
 
-__all__ = ["SHELL_TOOL", "SyntheticProvider", "SyntheticSettings", "build_provider"]
+__all__ = ["SyntheticSettings", "build_provider"]

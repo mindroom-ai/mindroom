@@ -26,7 +26,7 @@ from tests.providers.claude_code.support import call, fake_cli, lookup, tagged_j
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.agent_loop.model_loop import LoopEvent
+    from mindroom.agent_loop.model_loop import _LoopEvent
     from mindroom.llm.runs import AnyRunRecord
     from tests.providers.claude_code.support import FakeCli
 
@@ -42,7 +42,7 @@ _TOOL_TURN = [
 ]
 
 
-async def _run(cli: FakeCli, hooks: LoopHooks = NO_HOOKS) -> tuple[list[LoopEvent], AnyRunRecord, list[Message]]:
+async def _run(cli: FakeCli, hooks: LoopHooks = NO_HOOKS) -> tuple[list[_LoopEvent], AnyRunRecord, list[Message]]:
     model = {"provider": "claude_code", "id": "claude-invented-1", "extra_kwargs": {"cli_path": str(cli.path)}}
     config = Config.model_validate({"models": {"default": model}})
     agent = spec(build_model_provider(config, cli.runtime_paths), toolkit(lookup))

@@ -27,7 +27,6 @@ __all__ = [
     "EgressServiceStatus",
     "OAuthAccess",
     "OAuthStatus",
-    "OAuthStatusReader",
     "Secret",
     "SecretGitHubAppUnavailable",
     "SecretMissing",
@@ -373,7 +372,7 @@ class OAuthStatus:
     reuse_access: OAuthAccess | None = None
 
 
-type OAuthStatusReader = Callable[[str, ResolvedWorkerTarget | None], OAuthStatus | None]
+type _OAuthStatusReader = Callable[[str, ResolvedWorkerTarget | None], OAuthStatus | None]
 
 
 @dataclass(frozen=True)
@@ -396,7 +395,7 @@ def service_status(
     service: EgressService,
     name: str,
     *,
-    oauth_status: OAuthStatusReader,
+    oauth_status: _OAuthStatusReader,
 ) -> EgressServiceStatus:
     """Return both secret sources of an egress service for a worker target or the global store.
 

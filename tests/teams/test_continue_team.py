@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.agent_loop.tools import NO_OUTPUT_TEXT
+from mindroom.agent_loop.tools import _NO_OUTPUT_TEXT
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ProviderError
@@ -24,7 +24,7 @@ from mindroom.llm.runs import RunStatus, TeamRunRecord, ToolExecution
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.schema import TableNames
 from mindroom.teams import delegate_tools
-from mindroom.teams.delegate_tools import MEMBER_PAUSED_RESULT, NO_MEMBER_RESPONSE
+from mindroom.teams.delegate_tools import _MEMBER_PAUSED_RESULT, _NO_MEMBER_RESPONSE
 from mindroom.teams.runtime import MemberEvent
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.invocation import current_tool_call
@@ -202,7 +202,7 @@ async def test_a_resumed_member_without_any_text_reaches_the_leader_as_a_success
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A resumed member whose result has no text answers the leader's call as any empty success does."""
-    monkeypatch.setattr(delegate_tools, "member_result_text", lambda _run: "")
+    monkeypatch.setattr(delegate_tools, "_member_result_text", lambda _run: "")
     paused = _paused_team_approved()
     leader = scripted("leader-model", answer("The checker said nothing.", usage(1, 1)))
     checker = scripted("checker-model", answer("", usage(1, 1)))
@@ -220,7 +220,7 @@ async def test_a_resumed_member_without_any_text_reaches_the_leader_as_a_success
     )
 
     [request] = leader.requests
-    assert request.messages[-1].content == NO_OUTPUT_TEXT
+    assert request.messages[-1].content == _NO_OUTPUT_TEXT
 
 
 async def test_a_member_that_pauses_again_keeps_the_team_paused_without_a_leader_request() -> None:
@@ -255,7 +255,7 @@ async def test_a_member_that_pauses_again_keeps_the_team_paused_without_a_leader
     assert (record.content, member.content) == (None, None)
     # The delegation still reports the pause: the member results reach the leader once every member is done.
     assert record.tools is not None
-    assert record.tools[0].result == MEMBER_PAUSED_RESULT.format(name="Checker")
+    assert record.tools[0].result == _MEMBER_PAUSED_RESULT.format(name="Checker")
     assert store.statuses == [("checker", "PAUSED"), ("squad", "PAUSED")]
 
 
@@ -314,7 +314,7 @@ async def test_a_resumed_leader_reads_a_new_delegation_by_the_one_result_rule() 
 
     assert record.status is RunStatus.completed
     delegated = leader.requests[1].messages[-1]
-    assert (delegated.role, delegated.tool_call_id, delegated.content) == ("tool", "call-w2", NO_MEMBER_RESPONSE)
+    assert (delegated.role, delegated.tool_call_id, delegated.content) == ("tool", "call-w2", _NO_MEMBER_RESPONSE)
 
 
 async def test_a_collaborate_resume_keeps_the_text_of_the_member_that_finished_before_the_pause() -> None:
@@ -793,10 +793,10 @@ async def test_a_coordinate_resume_answers_each_waiting_delegation_with_its_memb
     assert [(tool.tool_call_id, tool.result, tool.child_run_id) for tool in paused.tools] == [
         (
             "call-w",
-            MEMBER_PAUSED_RESULT.format(name="Writer") if both_pause else "Writer: 42",
+            _MEMBER_PAUSED_RESULT.format(name="Writer") if both_pause else "Writer: 42",
             paused_runs.get("writer"),
         ),
-        ("call-c", MEMBER_PAUSED_RESULT.format(name="Checker"), paused_runs["checker"]),
+        ("call-c", _MEMBER_PAUSED_RESULT.format(name="Checker"), paused_runs["checker"]),
     ]
     approved = {("checker", "call-mul"): approval("call-mul", "multiply", {"a": 7, "b": 6}, agent="checker")}
     if both_pause:
@@ -931,7 +931,7 @@ async def test_a_waiting_delegation_under_a_call_id_an_earlier_request_used_is_a
     assert paused.tools is not None
     assert [(tool.result, tool.child_run_id) for tool in paused.tools] == [
         ("Drafted.", None),
-        (MEMBER_PAUSED_RESULT.format(name="Checker"), paused.member_responses[0].run_id),
+        (_MEMBER_PAUSED_RESULT.format(name="Checker"), paused.member_responses[0].run_id),
     ]
 
     _, record = await collect(
@@ -1220,7 +1220,7 @@ async def test_a_member_approval_that_shares_an_id_with_a_leader_call_resumes_th
     assert paused.tools is not None
     assert [(tool.tool_call_id, tool.result) for tool in paused.tools] == [
         ("call-w", "Writer: 42"),
-        ("call-c", MEMBER_PAUSED_RESULT.format(name="Checker")),
+        ("call-c", _MEMBER_PAUSED_RESULT.format(name="Checker")),
     ]
 
     store = Store()

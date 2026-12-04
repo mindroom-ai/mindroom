@@ -38,7 +38,7 @@ from mindroom.egress_broker.env import (
     apply_runner_ca_bundle,
     egress_broker_enabled,
 )
-from mindroom.egress_broker.github_app import GITHUB_APP_PERMISSIONS
+from mindroom.egress_broker.github_app import _GITHUB_APP_PERMISSIONS
 from mindroom.egress_broker.secrets import (
     Secret,
     SecretMissing,
@@ -57,7 +57,7 @@ from mindroom.egress_broker.service import (
 )
 from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
 from mindroom.egress_broker.user_services import (
-    USER_SERVICES_CREDENTIAL_SERVICE,
+    _USER_SERVICES_CREDENTIAL_SERVICE,
     delete_user_service,
     save_user_service,
 )
@@ -2028,7 +2028,7 @@ async def test_a_stored_user_service_off_its_providers_hosts_never_gets_the_acco
     runtime_paths = _oauth_runtime(tmp_runtime_paths)
     config = _config()
     target = _routable_target()
-    save_egress_document(manager, target, USER_SERVICES_CREDENTIAL_SERVICE, {"services": {"mine": _GITHUB_OAUTH}})
+    save_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE, {"services": {"mine": _GITHUB_OAUTH}})
     connect_account(manager, account_store("@alice:example.org"), "alice-oauth")
     async with serve_egress_broker(runtime_paths, config_provider=lambda: config, credentials_manager=manager):
         env = execution_env_for_worker(runtime_paths, config=config, worker_target=target)
@@ -2145,7 +2145,7 @@ async def test_a_github_app_service_injects_its_minted_token_and_never_a_stored_
     assert mints == [
         {
             "repositories": ["api"],
-            "permissions": dict(GITHUB_APP_PERMISSIONS["read"]),
+            "permissions": dict(_GITHUB_APP_PERMISSIONS["read"]),
         },
     ]
 

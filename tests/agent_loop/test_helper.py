@@ -26,7 +26,7 @@ from mindroom.llm.provider import (
     UsageReported,
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from tests.agno_parity.golden_files import turn_message
@@ -82,7 +82,7 @@ class _RecordingProvider(PlainRequestSizing):
         if self.sums_attempts:
             # The retrying stage marks a finished turn whose usage adds up failed attempts.
             message.meta = MessageMeta(aggregate_usage=True)
-        stamp_model(message, self.identity)
+        _stamp_model(message, self.identity)
         yield TurnCompleted(message=message, stop_reason="end")
 
 

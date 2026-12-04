@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.ai_policy import AIPolicyScope, current_ai_policy_scope, reset_reported_blocks
+from mindroom.ai_policy import AIPolicyScope, _reset_reported_blocks, current_ai_policy_scope
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
@@ -398,7 +398,7 @@ async def test_finalize_binds_incoming_agent_zone_for_mem0_eligibility_and_extra
 
     add_memory = AsyncMock()
     monkeypatch.setattr(transcript_module, "add_agent_memory", add_memory)
-    reset_reported_blocks()
+    _reset_reported_blocks()
     try:
         with capture_logs() as logs:
             transcript = _transcript(tmp_path, config)
@@ -410,7 +410,7 @@ async def test_finalize_binds_incoming_agent_zone_for_mem0_eligibility_and_extra
             )
             assert transcript.path.read_text(encoding="utf-8").endswith("**user**: Ping\n")
     finally:
-        reset_reported_blocks()
+        _reset_reported_blocks()
 
     add_memory.assert_not_awaited()
     blocked = [log for log in logs if log["event"] == "ai_policy_blocked"]

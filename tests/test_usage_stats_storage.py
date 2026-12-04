@@ -679,7 +679,7 @@ def test_a_writer_commits_between_usage_chunks_without_lock_contention(
 ) -> None:
     """A writer in DELETE journal mode commits between usage chunks while a scan is in progress."""
     storage = create_agent_state_storage("code", tmp_path)
-    total_rows = usage_reader.USAGE_CHUNK_SIZE + 5
+    total_rows = usage_reader._USAGE_CHUNK_SIZE + 5
     _seed_usage_rows(
         storage.path,
         session_id="session-1",
@@ -694,7 +694,7 @@ def test_a_writer_commits_between_usage_chunks_without_lock_contention(
 
     result = list(iter_usage_storage_rows(source))
 
-    assert usage_chunks == [(usage_reader.USAGE_CHUNK_SIZE, usage_reader.USAGE_CHUNK_SIZE), (5, 5)]
+    assert usage_chunks == [(usage_reader._USAGE_CHUNK_SIZE, usage_reader._USAGE_CHUNK_SIZE), (5, 5)]
     assert committed == [True]
     (row,) = result
     assert isinstance(row, UsageSessionRow)
@@ -715,7 +715,7 @@ def test_dated_read_pages_raw_rows_and_lets_writers_commit_across_non_matching_c
     old_ts = datetime(2026, 8, 1, tzinfo=UTC).timestamp()
     since_ts = datetime(2026, 9, 30, tzinfo=UTC).timestamp()
     recent_ts = datetime(2026, 10, 2, tzinfo=UTC).timestamp()
-    old_count = usage_reader.USAGE_CHUNK_SIZE * 2 + 10
+    old_count = usage_reader._USAGE_CHUNK_SIZE * 2 + 10
     _seed_usage_rows(
         storage.path,
         session_id="session-1",
@@ -730,7 +730,7 @@ def test_dated_read_pages_raw_rows_and_lets_writers_commit_across_non_matching_c
 
     result = list(iter_usage_storage_rows(source, since=since_ts))
 
-    assert usage_chunks == [(usage_reader.USAGE_CHUNK_SIZE, 0), (usage_reader.USAGE_CHUNK_SIZE, 0), (11, 1)]
+    assert usage_chunks == [(usage_reader._USAGE_CHUNK_SIZE, 0), (usage_reader._USAGE_CHUNK_SIZE, 0), (11, 1)]
     assert committed == [True]
     (row,) = result
     assert isinstance(row, UsageSessionRow)

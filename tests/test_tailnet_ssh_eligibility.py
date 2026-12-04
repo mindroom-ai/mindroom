@@ -16,7 +16,7 @@ from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.registry import ToolRegistry, builtin_tool_registry, plugin_module_registrations
 from mindroom.workers.backends._dedicated_worker_common import tailnet_ssh_marked
-from mindroom.workers.runtime import build_worker_launch_config
+from mindroom.workers.runtime import _build_worker_launch_config
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -231,10 +231,10 @@ def test_opt_in_marks_workers_of_any_scope(tmp_path: Path, scope: str | None, ke
     data = _data()
     data["agents"]["mine_"] = {"display_name": "Mine", "worker_scope": scope, "tailnet_ssh": True}
     paths = test_runtime_paths(tmp_path)
-    assert tailnet_ssh_marked(key, build_worker_launch_config(_load(paths, data), tool_validation_snapshot={}), None)
+    assert tailnet_ssh_marked(key, _build_worker_launch_config(_load(paths, data), tool_validation_snapshot={}), None)
     data["agents"]["mine_"]["tailnet_ssh"] = False
     assert not tailnet_ssh_marked(
         key,
-        build_worker_launch_config(_load(paths, data), tool_validation_snapshot={}),
+        _build_worker_launch_config(_load(paths, data), tool_validation_snapshot={}),
         None,
     )

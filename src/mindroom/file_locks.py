@@ -60,7 +60,6 @@ else:
 
 
 __all__ = [
-    "InheritedFileLockCapability",
     "acquire_shared_file_lock",
     "advisory_file_lock",
     "async_exclusive_file_lock",
@@ -74,7 +73,7 @@ __all__ = [
 
 
 @dataclass
-class InheritedFileLockCapability:
+class _InheritedFileLockCapability:
     """A task-local authority to pass one still-owned lock into a subprocess."""
 
     scope: Path
@@ -88,7 +87,7 @@ class InheritedFileLockCapability:
         return self.lock_file.fileno()
 
 
-_inherited_file_lock: ContextVar[InheritedFileLockCapability | None] = ContextVar(
+_inherited_file_lock: ContextVar[_InheritedFileLockCapability | None] = ContextVar(
     "inherited_file_lock",
     default=None,
 )
@@ -99,9 +98,9 @@ def expose_inherited_file_lock(
     lock_file: TextIO,
     *,
     scope: Path,
-) -> Iterator[InheritedFileLockCapability]:
+) -> Iterator[_InheritedFileLockCapability]:
     """Expose an owned lock to subprocess launchers in this task context."""
-    capability = InheritedFileLockCapability(scope=scope.resolve(), lock_file=lock_file)
+    capability = _InheritedFileLockCapability(scope=scope.resolve(), lock_file=lock_file)
     token = _inherited_file_lock.set(capability)
     try:
         yield capability
@@ -110,7 +109,7 @@ def expose_inherited_file_lock(
         _inherited_file_lock.reset(token)
 
 
-def current_inherited_file_lock() -> InheritedFileLockCapability | None:
+def current_inherited_file_lock() -> _InheritedFileLockCapability | None:
     """Return the task-local capability; callers must validate it at point of use."""
     return _inherited_file_lock.get()
 

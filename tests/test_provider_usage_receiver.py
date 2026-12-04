@@ -18,8 +18,8 @@ from mindroom.config.models import ModelConfig
 from mindroom.usage.limits_receiver import register_provider_usage_receiver
 from mindroom.usage.provider_limits import (
     DailyAccountUsage,
-    ProviderLimitAccount,
-    ProviderUsageSnapshot,
+    _ProviderLimitAccount,
+    _ProviderUsageSnapshot,
 )
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 
@@ -49,13 +49,13 @@ def _request(
     )
 
 
-def _sample_snapshot(*, large: bool = False) -> ProviderUsageSnapshot:
+def _sample_snapshot(*, large: bool = False) -> _ProviderUsageSnapshot:
     keys = tuple(f"model-key-{i:04d}" for i in range(4000)) if large else ("haiku",)
-    return ProviderUsageSnapshot(
+    return _ProviderUsageSnapshot(
         checked_at="2026-11-23T20:00:00Z",
         partial=False,
         accounts=(
-            ProviderLimitAccount(
+            _ProviderLimitAccount(
                 id="anthropic:default",
                 provider="anthropic",
                 display_name="Anthropic",
@@ -170,7 +170,7 @@ async def test_admin_revocation_and_device_key_rotation_block_reply(
     gate = asyncio.Event()
     started = asyncio.Event()
 
-    async def _slow_probe(**_kw: object) -> ProviderUsageSnapshot:
+    async def _slow_probe(**_kw: object) -> _ProviderUsageSnapshot:
         started.set()
         await gate.wait()
         return _sample_snapshot()

@@ -36,13 +36,13 @@ class DisplayGeometry:
             raise DisplayMappingError(msg)
 
     @property
-    def scale(self) -> float:
+    def _scale(self) -> float:
         """Return pixels per global logical point."""
         return self.pixel_width / self.bounds.width
 
     def to_result(self) -> dict[str, object]:
         """Describe the display without exposing other applications."""
-        return {"id": self.display_id, "bounds": self.bounds.to_result(), "scale": self.scale}
+        return {"id": self.display_id, "bounds": self.bounds.to_result(), "scale": self._scale}
 
 
 def display_for_region(displays: tuple[DisplayGeometry, ...], region: DesktopRect) -> DisplayGeometry:
