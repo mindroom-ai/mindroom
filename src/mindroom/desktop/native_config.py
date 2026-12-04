@@ -15,7 +15,6 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from mindroom.desktop.input import is_mindroom_app
-from mindroom.desktop.os_safety import is_protected_app
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -698,6 +697,9 @@ def _text_tuple(raw: object, label: str, *, allow_empty: bool = False) -> tuple[
 
 
 def _allowed_app_ids(raw: object) -> tuple[str, ...]:
+    # The CLI imports this module for option bounds, without using the desktop runtime.
+    from mindroom.desktop.os_safety import is_protected_app  # noqa: PLC0415
+
     app_ids = _text_tuple(raw, "allowed application", allow_empty=True)
     if reserved := sorted(app_id for app_id in app_ids if is_mindroom_app(app_id)):
         raise NativeConfigError(
