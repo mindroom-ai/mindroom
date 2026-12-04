@@ -5901,7 +5901,6 @@ depends_on = [
     "mindroom.room_tree.note",
     "mindroom.runtime_resolution",
     "mindroom.skill_learning.capture",
-    "mindroom.streaming",
     "mindroom.teams",
     "mindroom.teams.spec",
     "mindroom.thread_models",

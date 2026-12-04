@@ -41,7 +41,6 @@ from mindroom.streaming import (
     _PROGRESS_PLACEHOLDER,
     RESTART_INTERRUPTED_RESPONSE_NOTE,
     PausePresentationError,
-    ReplacementStreamingResponse,
     StreamCompletion,
     StreamingDeliveryError,
     StreamingLifecycleSuspensionError,
@@ -1509,7 +1508,7 @@ async def _run_resumed_stream(
     response_stream: AsyncIterator[object],
     *,
     hooks: ReplyStreamHooks,
-    streaming_cls: type[StreamingResponse] = StreamingResponse,
+    replaces_text: bool = False,
 ) -> StreamCompletion:
     return await send_streaming_response(
         provenance=UNRESTRICTED_OUTPUT,
@@ -1518,7 +1517,7 @@ async def _run_resumed_stream(
         config=config,
         runtime_paths=runtime_paths_for(config),
         response_stream=response_stream,
-        streaming_cls=streaming_cls,
+        replaces_text=replaces_text,
         existing_event_id="$reply",
         adopt_existing_placeholder=True,
         base_presentation=_REPLAY_BASE,
@@ -1573,7 +1572,7 @@ async def test_a_resumed_team_stream_numbers_its_tools_after_the_stopped_ones(co
         await _run_resumed_stream(
             config,
             team_snapshots(),
-            streaming_cls=ReplacementStreamingResponse,
+            replaces_text=True,
             hooks=gateway.hooks(),
         )
 
@@ -1656,7 +1655,7 @@ async def test_a_resumed_team_pause_keeps_its_pending_tool_in_the_reply(config: 
         await _run_resumed_stream(
             config,
             paused_team(),
-            streaming_cls=ReplacementStreamingResponse,
+            replaces_text=True,
             hooks=gateway.hooks(),
         )
 

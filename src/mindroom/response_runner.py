@@ -136,10 +136,6 @@ from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
 from mindroom.skill_learning.capture import SkillReviewCapture
-from mindroom.streaming import (
-    ReplacementStreamingResponse,
-    StreamingResponse,
-)
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.teams.members import allow_direct_private_team_agents
@@ -389,11 +385,16 @@ class _TerminalClaimedSource:
     source_deleted: bool
 
 
-def _reraise_post_placeholder_error(error: Exception, *, has_placeholder: bool) -> NoReturn:
+def _reraise_post_placeholder_error(error: Exception, *, owns_placeholder: bool) -> NoReturn:
     """Wrap post-placeholder preparation errors so the claimed reply shows and settles them."""
-    if not has_placeholder or isinstance(
+    if not owns_placeholder or isinstance(
         error,
-        (ReplyMembershipPendingError, RevisionSnapshotChangedError, _PostLockRequestPreparationError),
+        (
+            ReplyMembershipPendingError,
+            RevisionSnapshotChangedError,
+            ResponseAdmissionRefusedError,
+            _PostLockRequestPreparationError,
+        ),
     ):
         raise error
     raise _PostLockRequestPreparationError from error
@@ -421,7 +422,6 @@ class _LockedTurn:
     execution_identity: ToolExecutionIdentity
     runtime: PreparedResponseRuntime
     run_id: str
-    streaming_cls: type[StreamingResponse]
     # The entity's response stream for one generation, given the runtime the turn delivers with, the room's live
     # replies, its compaction lifecycle, and what the turn writes back.
     stream: Callable[
@@ -429,6 +429,7 @@ class _LockedTurn:
         AsyncIterator[StreamInputChunk],
     ]
     post_response_deps: Callable[[], PostResponseEffectsDeps]
+    replaces_text: bool = False
     team_member_names: tuple[str, ...] = ()
     team_mode: str | None = None
     collect_only: bool = False
@@ -659,7 +660,7 @@ class ResponseRunner:
                     guarded_room(request.room_id) if request.contact is not None else nullcontext(),
                 ):
                     async with self.deps.replies.span_scope():
-                        fate = await self.lifecycle_coordinator.run_locked_response(
+                        return await self.lifecycle_coordinator.run_locked_response(
                             target=request.response_envelope.target,
                             response_envelope=request.response_envelope,
                             pipeline_timing=request.pipeline_timing,
@@ -685,17 +686,6 @@ class ResponseRunner:
                             notify_response_finished=request.contact is None
                             and (response_kind != "team" or self.deps.agent_name in self.deps.runtime.config.teams),
                         )
-                        handle = current_span()
-                        if handle is not None and not handle.exited:
-                            # Every exit path is meant to end its span; one that did not is a bug,
-                            # and releasing keeps the reply's sources for a retry.
-                            self.deps.logger.error(
-                                "reply_span_left_unended",
-                                span_id=handle.span_id,
-                                reply_id=handle.reply_id,
-                            )
-                            await self.deps.delivery_gateway.end_reply_span(handle, release_decision(handle))
-                        return fate
             finally:
                 gate.response_identities.remove(identity)
                 self._in_flight_response_count -= 1
@@ -712,13 +702,28 @@ class ResponseRunner:
         """
         target = request.response_envelope.target
         try:
-            return await self._run_owned_or_locked_response(request, locked_operation=locked_operation)
+            fate = await self._run_owned_or_locked_response(request, locked_operation=locked_operation)
         except BaseException as error:
             handle = current_span()
-            await self._exit_unended_span(handle, error, target=target, contact_turn=request.contact is not None)
+            # A process stop leaves the span live for the next bot to take over.
+            if handle is not None and not handle.exited and not current_task_is_process_shutdown():
+                await run_coroutine_until_complete(
+                    self._exit_span_on_error(handle, error, target=target, contact_turn=request.contact is not None),
+                )
             if isinstance(error, _PostLockRequestPreparationError) and handle is not None and handle.exited:
                 return Owned()
             raise
+
+        handle = current_span()
+        if handle is None or handle.exited:
+            return fate
+        if not current_task_is_process_shutdown():
+            self.deps.logger.error("reply_span_left_unended", span_id=handle.span_id, reply_id=handle.reply_id)
+            await run_coroutine_until_complete(
+                self.deps.delivery_gateway.end_reply_span(handle, release_decision(handle)),
+            )
+        # The caller must not settle the span's sources: they are pending for retry or takeover.
+        return Owned()
 
     async def _run_owned_or_locked_response(
         self,
@@ -739,24 +744,6 @@ class ResponseRunner:
                 return fate
         await self.approvals.run_owned_approvals(owned, request=request, target=request.response_envelope.target)
         return Owned()
-
-    async def _exit_unended_span(
-        self,
-        handle: SpanHandle | None,
-        error: BaseException,
-        *,
-        target: MessageTarget,
-        contact_turn: bool,
-    ) -> None:
-        """End a claimed span the error left running.
-
-        A process stop leaves the span exactly as a crash would; the next bot
-        instance ends it as lost and replays its sources.
-        """
-        if handle is not None and not handle.exited and not current_task_is_process_shutdown():
-            await run_coroutine_until_complete(
-                self._exit_span_on_error(handle, error, target=target, contact_turn=contact_turn),
-            )
 
     async def _exit_span_on_error(
         self,
@@ -1233,7 +1220,7 @@ class ResponseRunner:
             if request.payload_preparation is None:
                 return request
             return await self.deps.request_preparer.prepare(request)
-        except (ReplyMembershipPendingError, RevisionSnapshotChangedError):
+        except (ReplyMembershipPendingError, RevisionSnapshotChangedError, ResponseAdmissionRefusedError):
             raise
         except Exception as exc:
             raise _PostLockRequestPreparationError from exc
@@ -2020,7 +2007,7 @@ class ResponseRunner:
             else None,
         )
         activate_run(participation)
-        placeholder_event_id = await self._send_placeholder(
+        new_placeholder_event_id = await self._send_placeholder(
             request,
             history_scope=history_scope,
             execution_identity=execution_identity,
@@ -2032,13 +2019,13 @@ class ResponseRunner:
                 else TEAM_PLACEHOLDER
             ),
         )
-        self.locked.start_stop_button(request, placeholder_event_id or existing_event_id(request))
+        self.locked.start_stop_button(request, new_placeholder_event_id or existing_event_id(request))
 
         async def prepare_turn() -> _LockedTurn | SourceFate | _TerminalClaimedSource:
             try:
                 prepared = await self._prepare_claimed_request(
                     request,
-                    placeholder_event_id=placeholder_event_id,
+                    placeholder_event_id=new_placeholder_event_id,
                     history_scope=history_scope,
                     execution_identity=execution_identity,
                     route_refreshed=route_refreshed,
@@ -2066,7 +2053,17 @@ class ResponseRunner:
                     history_scope=history_scope,
                 )
             except Exception as error:
-                _reraise_post_placeholder_error(error, has_placeholder=placeholder_event_id is not None)
+                _reraise_post_placeholder_error(
+                    error,
+                    owns_placeholder=new_placeholder_event_id is not None
+                    or (
+                        handle is not None
+                        and request.interactive_span_id == handle.span_id
+                        and handle.reply.event_id is not None
+                        and handle.reply.confirmed
+                        and handle.reply.placeholder_only
+                    ),
+                )
 
         return await self._run_cancellable_preparation(
             request,
@@ -2263,7 +2260,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             runtime=runtime,
             run_id=run_id,
-            streaming_cls=ReplacementStreamingResponse,
+            replaces_text=True,
             stream=stream,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
@@ -2541,7 +2538,7 @@ class ResponseRunner:
                             merge_response_extra_content(None, request.attachment_ids) or {},
                             run_metadata_content,
                         ),
-                        streaming_cls=turn.streaming_cls,
+                        replaces_text=turn.replaces_text,
                         pipeline_timing=request.pipeline_timing,
                         visible_event_id_callback=progress.note_delivery_started,
                         visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(
@@ -2610,7 +2607,7 @@ class ResponseRunner:
             presentation = CollectedStreamPresentation(
                 show_tool_calls=runtime.show_tool_calls,
                 track_hidden_tools=True,
-                replaces_text=turn.streaming_cls.replaces_text,
+                replaces_text=turn.replaces_text,
                 preview_limits=runtime.tool_context.config.defaults.tool_trace_preview.to_limits(),
             )
             # A compaction sits where the collected reply stands; the one final message carries the entries.
@@ -2950,7 +2947,6 @@ class ResponseRunner:
             execution_identity=execution_identity,
             runtime=runtime,
             run_id=run_id,
-            streaming_cls=StreamingResponse,
             stream=stream
             if selection is None
             else partial(

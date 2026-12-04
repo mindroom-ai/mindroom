@@ -154,7 +154,10 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
         await asyncio.sleep(0.02)
         yield "x" * 300
 
-    with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
+    with (
+        patch("mindroom.streaming.StreamingResponse", new=FastProgressStreamingResponse),
+        patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
+    ):
         await send_streaming_response(
             provenance=UNRESTRICTED_OUTPUT,
             client=client,
@@ -163,7 +166,6 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
             runtime_paths=runtime_paths_for(runtime_config),
             response_stream=stream(),
             show_tool_calls=False,
-            streaming_cls=FastProgressStreamingResponse,
             **FakeReplyRecords(send=record_send).hooks(),
         )
 
