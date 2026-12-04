@@ -78,8 +78,8 @@ __all__ = [
     "ProviderRuntime",
     "accepted_extra_kwargs",
     "build_provider",
+    "check_extra_kwargs_values",
     "configured_openai_local_tokenizer",
-    "validate_extra_kwargs",
 ]
 
 logger = get_logger(__name__)
@@ -444,7 +444,7 @@ def _sends_system_updates(route_key: str, model_id: str, base_url: str, settings
     )
 
 
-def validate_extra_kwargs(extra_kwargs: Mapping[str, object]) -> None:
+def check_extra_kwargs_values(extra_kwargs: Mapping[str, object]) -> None:
     """Validate OpenAI-family wire controls after unsupported keys have been rejected."""
     value = extra_kwargs.get("replay_reasoning_content")
     if value is not None and not isinstance(value, bool):
@@ -466,7 +466,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         provider=model_config.provider,
         accepted=route.accepted,
     )
-    validate_extra_kwargs(extra_kwargs)
+    check_extra_kwargs_values(extra_kwargs)
     api_key = _configured_key(route_key, model_config, runtime)
     if route_key in {"openrouter", "zai"} and not api_key:
         logger.warning("No API key found in environment or CredentialsManager", provider=route_key)
