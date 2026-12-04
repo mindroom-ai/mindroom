@@ -164,10 +164,10 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
             response_stream=stream(),
             show_tool_calls=False,
             streaming_cls=FastProgressStreamingResponse,
-            **FakeReplyRecords(send=record_send, edit=record_edit).hooks(),
+            **FakeReplyRecords(send=record_send).hooks(),
         )
 
-    assert len(deliveries) == 6
+    assert len(deliveries) == 5
     assert deliveries[0][0] == "send"
     assert "Thinking..." in deliveries[0][1]
     assert "Preparing isolated worker" not in deliveries[0][1]
@@ -185,8 +185,6 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
     assert deliveries[4][0] == "edit"
     assert "Preparing isolated worker" not in deliveries[4][1]
     assert "x" * 300 in deliveries[4][1]
-    assert deliveries[5][0] == "edit"
-    assert "Preparing isolated worker" not in deliveries[5][1]
 
 
 @pytest.mark.asyncio

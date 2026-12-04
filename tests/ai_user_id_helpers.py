@@ -26,7 +26,6 @@ from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, Send
 from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.final_delivery import StreamTransportOutcome
 from mindroom.history.session_context import resolve_bound_team_scope
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import (
@@ -40,6 +39,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport
+from mindroom.reply_presentation import Segment
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.locked_turn import ReplyTurnDeps
 from mindroom.reply_turn.request import ResponseRequest
@@ -47,6 +47,7 @@ from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.response_lifecycle import ResponseHookService
 from mindroom.response_payload_preparation import ResponsePayloadPreparer
 from mindroom.response_sources import ResponseSources
+from mindroom.streaming import StreamCompletion
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeSupport,
 )
@@ -310,10 +311,11 @@ def _build_response_runner(
         delivery_gateway,
         "deliver_stream",
         AsyncMock(
-            return_value=StreamTransportOutcome(
-                last_physical_stream_event_id="$msg_id",
-                rendered_body="Hello!",
-                visible_body_state="visible_body",
+            return_value=StreamCompletion(
+                span=Segment(kind="answer", text="Hello!"),
+                event_id="$msg_id",
+                acknowledged_body="Hello!",
+                acknowledged_visible_state="visible_body",
             ),
         ),
     )

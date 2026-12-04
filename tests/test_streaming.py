@@ -26,12 +26,10 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import (
-    STREAM_STATUS_COMPLETED,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.final_delivery import StreamTransportOutcome
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix import message_builder
@@ -44,6 +42,7 @@ from mindroom.streaming import (
     RESTART_INTERRUPTED_RESPONSE_NOTE,
     PausePresentationError,
     ReplacementStreamingResponse,
+    StreamCompletion,
     StreamingDeliveryError,
     StreamingLifecycleSuspensionError,
     StreamingPresentation,
@@ -118,7 +117,7 @@ class _FakeGateway:
 
     def hooks(self) -> ReplyStreamHooks:
         """Return reply hooks whose create and terminal update reach this seam too."""
-        return FakeReplyRecords(send=self.send, edit=self.edit).hooks()
+        return FakeReplyRecords(send=self.send).hooks()
 
     async def wait_for_ops(self, count: int) -> None:
         """Wait until the streaming machine has delivered `count` calls."""
@@ -158,7 +157,7 @@ async def _run_stream(
     hooks: ReplyStreamHooks | None = None,
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
-) -> StreamTransportOutcome:
+) -> StreamCompletion:
     return await send_streaming_response(
         provenance=UNRESTRICTED_OUTPUT,
         client=make_matrix_client_mock(user_id="@mindroom_helper:localhost"),
@@ -256,11 +255,9 @@ async def test_a_progress_edit_that_fails_while_the_stream_stops_leaves_the_endi
         assert [op.kind for op in gateway.ops] == ["send"]
         assert suspension.presentation is None
         return
-    assert [op.kind for op in gateway.ops] == ["send", "edit"]
-    assert gateway.ops[-1].display_text == "I checked the input. Then more."
-    assert gateway.ops[-1].content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
-    assert outcome.rendered_body == "I checked the input. Then more."
-    assert not outcome.failed
+    assert [op.kind for op in gateway.ops] == ["send"]
+    assert outcome.span.text == "I checked the input. Then more."
+    assert outcome.acknowledged_body == "I checked the input."
 
 
 @pytest.mark.asyncio
@@ -413,9 +410,9 @@ async def test_placeholder_progressive_edits_and_final_tool_trace(config: Config
         outcome = await _run_stream(config, scripted_stream(), hooks=gateway.hooks())
 
     kinds = [op.kind for op in gateway.ops]
-    assert kinds == ["send", "edit", "edit", "edit", "edit", "edit"]
+    assert kinds == ["send", "edit", "edit", "edit", "edit"]
 
-    placeholder, first_text, tool_started, tool_completed, more_text, final = gateway.ops
+    placeholder, first_text, tool_started, tool_completed, more_text = gateway.ops
     assert placeholder.content["body"] == _PROGRESS_PLACEHOLDER
     assert placeholder.content["msgtype"] == "m.notice"
     assert placeholder.content[STREAM_STATUS_KEY] == STREAM_STATUS_PENDING
@@ -437,15 +434,10 @@ async def test_placeholder_progressive_edits_and_final_tool_trace(config: Config
 
     assert more_text.display_text.endswith("Done.")
     assert more_text.content["msgtype"] == "m.notice"
-    assert final.display_text == more_text.display_text
-    assert final.content["msgtype"] == "m.text"
-    assert final.content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
-    assert final.content[_TOOL_TRACE_KEY]["events"] == completed_trace
-
-    assert outcome.failed is False
-    assert outcome.visible_body_state == "visible_body"
-    assert outcome.visible_event_id == "$stream_1"
-    assert outcome.visible_body_text == final.display_text
+    assert more_text.content[_TOOL_TRACE_KEY]["events"] == completed_trace
+    assert outcome.acknowledged_visible_state == "visible_body"
+    assert outcome.event_id == "$stream_1"
+    assert outcome.span.text == more_text.display_text
 
 
 @pytest.mark.asyncio
@@ -474,7 +466,7 @@ async def test_deferred_placeholder_appears_once_approved(config: Config, *, app
 
     if not approved:
         assert gateway.ops == []
-        assert outcome.visible_event_id is None
+        assert outcome.event_id is None
         return
     placeholder, *edits = gateway.ops
     assert placeholder.kind == "send"
@@ -482,8 +474,8 @@ async def test_deferred_placeholder_appears_once_approved(config: Config, *, app
     assert placeholder.content[STREAM_STATUS_KEY] == STREAM_STATUS_PENDING
     assert [op.kind for op in edits] == ["edit"] * len(edits)
     assert edits[-1].display_text == "Hello"
-    assert edits[-1].content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
-    assert outcome.visible_event_id == "$stream_1"
+    assert edits[-1].content[STREAM_STATUS_KEY] == STREAM_STATUS_STREAMING
+    assert outcome.event_id == "$stream_1"
 
 
 @pytest.mark.asyncio
@@ -723,14 +715,12 @@ async def test_stream_reuses_markdown_without_reusing_delivery_metadata(config: 
                 await streaming._send_or_edit_message(client)
                 streaming.tool_trace.append(ToolTraceEntry(type="tool_call_started", tool_name="search"))
                 await streaming._send_or_edit_message(client)
-                outcome = await streaming.finalize(client)
 
-            assert outcome.failed is False
-            assert [op.content[STREAM_STATUS_KEY] for op in gateway.ops] == ["pending", "streaming", "completed"]
-            assert [op.content["msgtype"] for op in gateway.ops] == ["m.notice", "m.notice", "m.text"]
+            assert [op.content[STREAM_STATUS_KEY] for op in gateway.ops] == ["pending", "streaming"]
+            assert [op.content["msgtype"] for op in gateway.ops] == ["m.notice", "m.notice"]
             assert all(op.content["formatted_body"] == "<p>Hello <strong>world</strong></p>\n" for op in gateway.ops)
             assert _TOOL_TRACE_KEY not in gateway.ops[0].content
-            assert gateway.ops[1].content[_TOOL_TRACE_KEY] == gateway.ops[2].content[_TOOL_TRACE_KEY]
+            assert gateway.ops[1].content[_TOOL_TRACE_KEY]["events"][0]["tool_name"] == "search"
 
     assert render.call_count == 2
 
@@ -747,7 +737,7 @@ async def test_stream_rerenders_changed_markdown(config: Config, change: str) ->
         **reply_hooks(),
     )
     streaming.accumulated_text = "Hello @helper "
-    initial = await streaming._prepare_delivery_async(is_final=False, allow_empty_progress=False)
+    initial = await streaming._prepare_delivery_async(allow_empty_progress=False)
     assert initial is not None
     assert "@HelperAgent</a>" in initial.content["formatted_body"]
 
@@ -757,11 +747,11 @@ async def test_stream_rerenders_changed_markdown(config: Config, change: str) ->
     else:
         config.agents["helper"].display_name = "UpdatedHelper"
         expected_html = '<p>Hello <a href="https://matrix.to/#/@mindroom_helper:localhost">@UpdatedHelper</a></p>\n'
-    final = await streaming._prepare_delivery_async(is_final=True, allow_empty_progress=False)
+    final = await streaming._prepare_delivery_async(allow_empty_progress=False)
     assert final is not None
     assert final.content["formatted_body"] == expected_html
     assert initial.content[STREAM_STATUS_KEY] == "pending"
-    assert final.content[STREAM_STATUS_KEY] == "completed"
+    assert final.content[STREAM_STATUS_KEY] == "pending"
 
 
 @pytest.mark.asyncio
@@ -796,7 +786,7 @@ async def test_placeholder_ack_waits_for_answer_ack_before_marking_substantive(c
         config=config,
         runtime_paths=runtime_paths_for(config),
         pipeline_timing=timing,
-        **FakeReplyRecords(send=fake_send, edit=fake_edit).hooks(),
+        **FakeReplyRecords(send=fake_send).hooks(),
     )
     with patch("mindroom.streaming.edit_message_result", new=fake_edit):
         placeholder_sent = await streaming._send_or_edit_message(
@@ -836,7 +826,6 @@ def test_delivery_snapshot_isolates_tool_trace(config: Config) -> None:
     streaming.tool_trace = [ToolTraceEntry(type="tool_call_started", tool_name="search")]
 
     snapshot = streaming._delivery_snapshot(
-        is_final=False,
         allow_empty_progress=False,
     )
 
@@ -863,14 +852,12 @@ def test_delivery_preparation_builds_thread_relation_only_for_initial_send(confi
     streaming.accumulated_text = "Hello"
     streaming.latest_thread_event_id = "$latest"
     initial_snapshot = streaming._delivery_snapshot(
-        is_final=False,
         allow_empty_progress=False,
     )
     assert initial_snapshot is not None
 
     streaming.event_id = "$stream"
     edit_snapshot = streaming._delivery_snapshot(
-        is_final=False,
         allow_empty_progress=False,
     )
     assert edit_snapshot is not None
@@ -910,7 +897,7 @@ def test_streaming_edits_hide_an_interactive_block_until_it_closes(config: Confi
     )
 
     def display_text() -> str:
-        snapshot = streaming._delivery_snapshot(is_final=False, allow_empty_progress=False)
+        snapshot = streaming._delivery_snapshot(allow_empty_progress=False)
         assert snapshot is not None
         return streaming_mod._prepare_delivery_from_snapshot(snapshot).display_text
 
@@ -923,8 +910,8 @@ def test_streaming_edits_hide_an_interactive_block_until_it_closes(config: Confi
     assert "```" not in shown
 
 
-def test_only_in_progress_edits_hide_an_unfinished_interactive_block(config: Config) -> None:
-    """A reply that is only an unfinished block shows the placeholder; a final edit shows the text as written."""
+def test_progress_with_only_an_unfinished_interactive_block_shows_placeholder(config: Config) -> None:
+    """An unfinished block without any preceding text shows the placeholder without a warning."""
     streaming = StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", "$thread", "$reply"),
@@ -933,61 +920,26 @@ def test_only_in_progress_edits_hide_an_unfinished_interactive_block(config: Con
         **reply_hooks(),
     )
     streaming.accumulated_text = '```interactive\n{"question": "What next?"'
-    progress = streaming._delivery_snapshot(is_final=False, allow_empty_progress=False)
-    final = streaming._delivery_snapshot(
-        is_final=True,
-        allow_empty_progress=False,
-    )
+    progress = streaming._delivery_snapshot(allow_empty_progress=False)
     assert progress is not None
-    assert final is not None
-
-    in_progress = streaming_mod._prepare_delivery_from_snapshot(progress)
+    with patch.object(interactive.logger, "warning") as warning:
+        in_progress = streaming_mod._prepare_delivery_from_snapshot(progress)
+    warning.assert_not_called()
     assert in_progress.display_text == "Thinking..."
     assert in_progress.committed_state.visible_body_state == "placeholder_only"
-    assert "```interactive" in streaming_mod._prepare_delivery_from_snapshot(final).display_text
-
-
-def test_only_a_final_edit_warns_about_an_unfinished_interactive_block(config: Config) -> None:
-    """A block still arriving is not malformed yet; only a final reply that never closes it logs a warning."""
-    streaming = StreamingResponse(
-        provenance=UNRESTRICTED_OUTPUT,
-        target=MessageTarget.resolve("!test:localhost", "$thread", "$reply"),
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        **reply_hooks(),
-    )
-    streaming.accumulated_text = 'Here is the plan.\n\n```interactive\n{"question": "Which step first?", "options": ['
-    progress = streaming._delivery_snapshot(is_final=False, allow_empty_progress=False)
-    final = streaming._delivery_snapshot(
-        is_final=True,
-        allow_empty_progress=False,
-    )
-    assert progress is not None
-    assert final is not None
-
-    with patch.object(interactive.logger, "warning") as mock_warning:
-        assert streaming_mod._prepare_delivery_from_snapshot(progress).display_text == "Here is the plan."
-    mock_warning.assert_not_called()
-
-    with patch.object(interactive.logger, "warning") as mock_warning:
-        streaming_mod._prepare_delivery_from_snapshot(final)
-    mock_warning.assert_called_once()
-    assert mock_warning.call_args.args == ("Interactive block not parsed",)
 
 
 @pytest.mark.parametrize(
-    ("streamed", "is_final", "shown_user_id"),
+    ("streamed", "shown_user_id"),
     [
         # Still arriving: the cut ID would pill a different user, @grace:matrix.
-        ("Next item, @grace:matrix.", False, None),
-        ("Next item, @grace:matrix.localhost", True, "@grace:matrix.localhost"),
-        ("Next item, @grace:matrix.localhost ", False, "@grace:matrix.localhost"),
+        ("Next item, @grace:matrix.", None),
+        ("Next item, @grace:matrix.localhost ", "@grace:matrix.localhost"),
     ],
 )
 def test_streaming_edits_hide_a_mention_still_arriving(
     config: Config,
     streamed: str,
-    is_final: bool,
     shown_user_id: str | None,
 ) -> None:
     """An edit leaves out a trailing mention until it is complete, so it never pills a prefix of the ID."""
@@ -999,7 +951,7 @@ def test_streaming_edits_hide_a_mention_still_arriving(
         **reply_hooks(),
     )
     streaming.accumulated_text = streamed
-    snapshot = streaming._delivery_snapshot(is_final=is_final, allow_empty_progress=False)
+    snapshot = streaming._delivery_snapshot(allow_empty_progress=False)
     assert snapshot is not None
 
     content = streaming_mod._prepare_delivery_from_snapshot(snapshot).content
@@ -1034,7 +986,7 @@ def test_in_progress_edits_render_every_complete_interactive_block(config: Confi
         **reply_hooks(),
     )
     streaming.accumulated_text = streamed
-    snapshot = streaming._delivery_snapshot(is_final=False, allow_empty_progress=False)
+    snapshot = streaming._delivery_snapshot(allow_empty_progress=False)
     assert snapshot is not None
 
     shown = streaming_mod._prepare_delivery_from_snapshot(snapshot).display_text
@@ -1047,11 +999,10 @@ def test_in_progress_edits_render_every_complete_interactive_block(config: Confi
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fake_clock")
 @pytest.mark.parametrize("terminal", ["restart", "user_stop", "error"])
-@pytest.mark.parametrize(("allowed", "existing"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("existing", [False, True])
 async def test_a_stream_cut_short_writes_no_ending_of_its_own(
     config: Config,
     terminal: str,
-    allowed: bool,
     existing: bool,
 ) -> None:
     """A stopped or failed stream writes nothing, whether or not it may create a response: its span exit ends it."""
@@ -1077,7 +1028,6 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
             response_stream=interrupted_stream(),
             existing_event_id="$existing" if existing else None,
             adopt_existing_placeholder=existing,
-            allow_new_terminal_message=lambda: allowed,
             **gateway.hooks(),
         )
 
@@ -1408,16 +1358,6 @@ async def test_a_stream_ends_only_after_a_progress_edit_past_the_drain_deadline_
     gateway = _FakeGateway()
     suspension = StreamingLifecycleSuspensionError("paused")
 
-    async def terminal_edit(
-        client: object,
-        room_id: str,
-        event_id: str,
-        new_content: dict[str, Any],
-        new_text: str,
-    ) -> DeliveredMatrixEvent:
-        blocking.landed.append("terminal")
-        return await gateway.edit(client, room_id, event_id, new_content, new_text)
-
     async def stream() -> AsyncIterator[object]:
         yield TextDelta("Before.")
         await gateway.wait_for_ops(1)
@@ -1431,7 +1371,7 @@ async def test_a_stream_ends_only_after_a_progress_edit_past_the_drain_deadline_
         if ending == "cancelled":
             await asyncio.Event().wait()
 
-    hooks = FakeReplyRecords(send=gateway.send, edit=terminal_edit).hooks()
+    hooks = FakeReplyRecords(send=gateway.send).hooks()
     with patch("mindroom.streaming.edit_message_result", new=blocking.edit):
         stream_task = asyncio.create_task(_run_stream(config, stream(), hooks=hooks))
         try:
@@ -1449,9 +1389,9 @@ async def test_a_stream_ends_only_after_a_progress_edit_past_the_drain_deadline_
             blocking.release.set()
         [outcome] = await asyncio.gather(stream_task, return_exceptions=True)
 
-    assert blocking.landed == (["progress", "terminal"] if ending == "finished" else ["progress"])
+    assert blocking.landed == ["progress"]
     expected = {
-        "finished": StreamTransportOutcome,
+        "finished": StreamCompletion,
         "failed": StreamingDeliveryError,
         "paused": StreamingLifecycleSuspensionError,
         "cancelled": asyncio.CancelledError,
@@ -1549,7 +1489,7 @@ async def _run_resumed_stream(
     *,
     hooks: ReplyStreamHooks,
     streaming_cls: type[StreamingResponse] = StreamingResponse,
-) -> StreamTransportOutcome:
+) -> StreamCompletion:
     return await send_streaming_response(
         provenance=UNRESTRICTED_OUTPUT,
         client=make_matrix_client_mock(user_id="@mindroom_helper:localhost"),
@@ -1588,7 +1528,7 @@ async def test_a_resumed_stream_continues_below_the_stopped_text(config: Config)
     assert {op.kind for op in gateway.ops} == {"edit"}
     assert all(op.display_text.startswith(_RESUMED_PREFIX) for op in gateway.ops)
     final = gateway.ops[-1]
-    assert final.content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
+    assert final.content[STREAM_STATUS_KEY] == STREAM_STATUS_STREAMING
     assert final.display_text.startswith(f"{_RESUMED_PREFIX}The second half.")
     assert "🔧 `search_web` [2]" in final.display_text
     assert _trace_names(final.content) == ["counter", "search_web"]
@@ -1722,11 +1662,10 @@ async def test_a_resumed_stream_that_adds_nothing_shows_the_stopped_text_once(co
             yield None
 
     with patch("mindroom.streaming.edit_message_result", new=gateway.edit):
-        await _run_resumed_stream(config, nothing(), hooks=gateway.hooks())
+        outcome = await _run_resumed_stream(config, nothing(), hooks=gateway.hooks())
 
-    final = gateway.ops[-1]
-    assert final.content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
-    assert final.display_text.rstrip() == _RESUMED_PREFIX.rstrip()
+    assert outcome.span.text == ""
+    assert outcome.acknowledged_body == _RESUMED_PREFIX.rstrip()
 
 
 @pytest.mark.asyncio
@@ -1741,7 +1680,7 @@ async def test_a_resumed_final_event_only_answer_lands_below_the_stopped_text(co
     with patch("mindroom.streaming.edit_message_result", new=gateway.edit):
         outcome = await _run_resumed_stream(config, final_only(), hooks=gateway.hooks())
 
-    final = gateway.ops[-1]
-    assert final.content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
-    assert final.display_text == f"{_RESUMED_PREFIX}The second half."
-    assert outcome.visible_body_state == "visible_body"
+    assert outcome.span.text == ""
+    assert outcome.canonical_final_body_candidate == "The second half."
+    assert outcome.acknowledged_body == _RESUMED_PREFIX.rstrip()
+    assert outcome.acknowledged_visible_state == "visible_body"

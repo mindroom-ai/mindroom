@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -12,24 +11,19 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol
 
 from mindroom import interactive
-from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, streaming_ai_run_content
+from mindroom.ai_run_metadata import streaming_ai_run_content
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     COMPACTIONS_CONTENT_KEY,
     REASONING_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
-    STREAM_STATUS_COMPLETED,
-    STREAM_STATUS_ERROR,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
     STREAM_VISIBLE_BODY_KEY,
     STREAM_WARMUP_SUFFIX_KEY,
-    SUPPRESS_PUSH_KEY,
     runtime_matrix_homeserver,
 )
-from mindroom.error_handling import describe_reply_error, model_error_labels
-from mindroom.final_delivery import StreamTransportOutcome
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_job_handle
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
@@ -66,6 +60,7 @@ from mindroom.reply_presentation import (
     format_stream_error_note,
     is_interrupted_partial_reply,
     render_body,
+    render_stream_body,
     with_answer,
     with_display_body,
 )
@@ -86,7 +81,7 @@ from mindroom.tool_system.events import tool_traces_match as _tool_traces_match
 from mindroom.tool_system.runtime_context import worker_progress_pump_scope
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
     import nio
 
@@ -112,7 +107,7 @@ __all__ = [
     "TEAM_PROGRESS_PLACEHOLDER",
     "USER_STOP_CANCEL_MSG",
     "CancelSource",
-    "FinalTextTransform",
+    "InitialSend",
     "PausePresentationError",
     "ProgressDelivered",
     "ProgressPermission",
@@ -121,18 +116,15 @@ __all__ = [
     "ProgressStream",
     "ProgressWriteAhead",
     "ReplacementStreamingResponse",
+    "StreamCompletion",
     "StreamingDeliveryError",
     "StreamingLifecycleSuspensionError",
     "StreamingPresentation",
     "StreamingResponse",
-    "TerminalEdit",
-    "TerminalSend",
     "build_restart_interrupted_body",
     "clean_partial_reply_text",
     "current_task_is_process_shutdown",
     "format_stream_error_note",
-    "interactive_response_for_visible_body",
-    "is_error_ai_run",
     "is_interrupted_partial_reply",
     "send_streaming_response",
     "stream_progress_edits",
@@ -142,7 +134,6 @@ __all__ = [
 _PROGRESS_PLACEHOLDER = PROGRESS_PLACEHOLDER
 _INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
 _STREAM_ERROR_RESPONSE_NOTE = STREAM_ERROR_RESPONSE_NOTE
-_IN_PROGRESS_STREAM_STATUSES = frozenset({STREAM_STATUS_PENDING, STREAM_STATUS_STREAMING})
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +156,23 @@ class StreamingLifecycleSuspensionError(Exception):
     def capture_presentation(self, presentation: StreamingPresentation) -> None:
         """Attach the last transport-committed presentation before handoff."""
         self.presentation = presentation
+
+
+@dataclass(frozen=True, slots=True)
+class StreamCompletion:
+    """A drained stream's answer and the progress that reached Matrix, before any terminal write."""
+
+    span: Segment
+    event_id: str | None = None
+    canonical_final_body_candidate: str | None = None
+    acknowledged_body: str | None = None
+    acknowledged_visible_state: Literal["none", "placeholder_only", "visible_body"] = "none"
+    acknowledged_interactive_metadata: interactive.InteractiveMetadata | None = None
+    reasoning_content: dict[str, Any] | None = None
+    live_checkpoint: dict[str, Any] | None = None
+    failed_reply_error: Exception | None = None
+    failed_reply_text: str | None = None
+    record_live_presentation: Callable[[], Awaitable[None]] | None = None
 
 
 # How long queued and in-flight progress edits get to land before stopping the stream cancels them.
@@ -241,36 +249,9 @@ class _LiveStateKey:
     pending_mid_turn: tuple[dict[str, str], ...]
 
 
-def interactive_response_for_visible_body(
-    visible_body: str,
-    *,
-    canonical_body_candidate: str | None,
-    stream_interactive_metadata: interactive.InteractiveMetadata | None = None,
-) -> interactive._InteractiveResponse:
-    """Return interactive metadata only when it belongs to the visible body."""
-    if stream_interactive_metadata is not None:
-        return interactive._InteractiveResponse(visible_body, stream_interactive_metadata)
-
-    visible_response = interactive.parse_and_format_interactive(visible_body, extract_mapping=True)
-    if visible_response.interactive_metadata is not None:
-        return visible_response
-
-    if canonical_body_candidate is None or canonical_body_candidate == visible_body:
-        return visible_response
-
-    canonical_response = interactive.parse_and_format_interactive(
-        canonical_body_candidate,
-        extract_mapping=True,
-    )
-    if canonical_response.interactive_metadata is not None and canonical_response.formatted_text == visible_body:
-        return canonical_response
-
-    return visible_response
-
-
 @dataclass(frozen=True, slots=True)
 class _PreparedStreamingDelivery:
-    """One frozen delivery attempt, non-terminal or terminal."""
+    """One frozen streaming progress delivery attempt."""
 
     content: dict[str, Any]
     display_text: str
@@ -280,7 +261,6 @@ class _PreparedStreamingDelivery:
     had_warmup_suffix: bool
     # The stream's pending-character count when this delivery's state was captured.
     chars_since_last_update: int
-    transformed_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,13 +281,9 @@ class _StreamingDeliverySnapshot:
     extra_content: Mapping[str, Any] | None
     warmup_suffix_lines: tuple[RenderedWarmupLine, ...]
     stream_status: str
-    interactive_creator_agent: str | None
-    interactive_source_event_id: str | None
     markdown_renderer: Callable[[str], str]
     allowed_entity_names: frozenset[str] | None
     chars_since_last_update: int
-    transformed_text: str | None = None
-    suppress_push: bool = False
     tool_trace_version: int = 0
     ai_run_version: tuple[int, str | None] | None = None
 
@@ -316,14 +292,12 @@ def _progress_state(prepared: _PreparedStreamingDelivery) -> ProgressState:
     return ProgressState(
         presentation=prepared.presentation,
         placeholder_only=prepared.committed_state.visible_body_state == "placeholder_only",
-        transformed_text=prepared.transformed_text,
     )
 
 
 def _visible_text(
     accumulated_text: str,
     *,
-    in_progress: bool,
     check_cutoff_mention: bool,
 ) -> tuple[str, interactive.InteractiveMetadata | None]:
     """Return the text a reply shows for its accumulated text, and the interactive question it carries.
@@ -331,40 +305,24 @@ def _visible_text(
     Progress edits and live frames both show this text, so they never disagree about what is visible.
     """
     text_to_send = accumulated_text if accumulated_text.strip() else _PROGRESS_PLACEHOLDER
-    # A block still arriving is unfinished, not malformed, so only the final text warns about unparsed blocks.
-    response = interactive.parse_and_format_interactive(
-        text_to_send,
-        extract_mapping=True,
-        warn_unparsed=not in_progress,
-    )
+    response = interactive.parse_and_format_interactive(text_to_send, extract_mapping=True, warn_unparsed=False)
     display_text = response.formatted_text
-    if in_progress:
-        # A cut-off mention can be another valid user ID (@grace:matrix of @grace:matrix.localhost), so it waits.
-        last_word = display_text.rsplit(maxsplit=1)[-1] if display_text[-1:].strip() else ""
-        if check_cutoff_mention and "@" in last_word:
-            display_text = display_text.removesuffix(last_word).rstrip()
-        # An interactive block still arriving is raw JSON; its question renders once the block closes.
-        display_text = interactive.hide_unfinished_interactive(display_text) or _PROGRESS_PLACEHOLDER
-    return display_text, response.interactive_metadata
-
-
-def is_error_ai_run(extra_content: Mapping[str, Any] | None) -> bool:
-    """Return whether reply metadata marks a handled failed run."""
-    ai_run = extra_content.get(AI_RUN_METADATA_KEY) if extra_content is not None else None
-    return isinstance(ai_run, Mapping) and ai_run.get("status") == STREAM_STATUS_ERROR
+    # A cut-off mention can be another valid user ID, so it waits.
+    last_word = display_text.rsplit(maxsplit=1)[-1] if display_text[-1:].strip() else ""
+    if check_cutoff_mention and "@" in last_word:
+        display_text = display_text.removesuffix(last_word).rstrip()
+    return interactive.hide_unfinished_interactive(display_text) or _PROGRESS_PLACEHOLDER, response.interactive_metadata
 
 
 def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _PreparedStreamingDelivery:
     """Format one outbound payload from immutable stream state."""
-    in_progress = snapshot.stream_status in _IN_PROGRESS_STREAM_STATUSES
     display_text, interactive_metadata = _visible_text(
-        snapshot.transformed_text or snapshot.body,
-        in_progress=in_progress,
+        snapshot.body,
         # Rendering segments trims text; only a word at the raw span's open end might be cut off.
         check_cutoff_mention=bool(snapshot.span.text[-1:].strip()),
     )
     presentation = snapshot.presentation
-    if in_progress and display_text != snapshot.body:
+    if display_text != snapshot.body:
         # The journal is also the source for Stop/restart notes. Record what could
         # actually have been shown, not a withheld interactive block or mention.
         presentation = with_display_body(presentation, display_text, render_body(presentation)[1])
@@ -374,22 +332,6 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
     )
     extra_content = dict(snapshot.extra_content or {})
     extra_content[STREAM_STATUS_KEY] = snapshot.stream_status
-    if (
-        snapshot.stream_status == STREAM_STATUS_COMPLETED
-        and interactive_metadata is not None
-        and snapshot.interactive_creator_agent is not None
-        and snapshot.interactive_source_event_id is not None
-    ):
-        extra_content.update(
-            interactive.build_prompt_content(
-                interactive_metadata,
-                creator_agent=snapshot.interactive_creator_agent,
-                source_event_id=snapshot.interactive_source_event_id,
-            ),
-        )
-    if snapshot.stream_status == STREAM_STATUS_COMPLETED and snapshot.suppress_push and interactive_metadata is None:
-        extra_content[SUPPRESS_PUSH_KEY] = True
-
     content = format_message_with_mentions(
         config=snapshot.config,
         runtime_paths=snapshot.runtime_paths,
@@ -402,11 +344,8 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         markdown_renderer=snapshot.markdown_renderer,
         allowed_entity_names=snapshot.allowed_entity_names,
     )
-    if in_progress:
-        # Matrix suppresses m.notice before evaluating mention rules. Streaming
-        # updates may already contain mentions, so using m.text here would make
-        # every progressive edit eligible for a push notification.
-        content["msgtype"] = "m.notice"
+    # Matrix suppresses progress notices before evaluating mention push rules.
+    content["msgtype"] = "m.notice"
     canonical_visible_body = content["body"]
     if snapshot.warmup_suffix_lines:
         content[STREAM_VISIBLE_BODY_KEY] = canonical_visible_body
@@ -435,17 +374,15 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
         ),
         had_warmup_suffix=bool(snapshot.warmup_suffix_lines),
         chars_since_last_update=snapshot.chars_since_last_update,
-        transformed_text=snapshot.transformed_text,
     )
 
 
 @dataclass(frozen=True, slots=True)
 class ProgressState:
-    """The canonical reply captured for a streaming write, with any final display override."""
+    """What a streaming progress write can show."""
 
     presentation: Presentation
     placeholder_only: bool
-    transformed_text: str | None = None
 
 
 class ProgressWriteAhead(Protocol):
@@ -458,12 +395,25 @@ class ProgressWriteAhead(Protocol):
 
 # Reports the progress edit that landed on the reply's event.
 type ProgressDelivered = Callable[[ProgressState, str], None]
-type TerminalEdit = Callable[..., Awaitable[DeliveredMatrixEvent | None]]
-# The same contract for a stream whose answer is its first visible event: no
-# placeholder was sent, so the terminal update is a send rather than an edit.
-type TerminalSend = Callable[..., Awaitable[DeliveredMatrixEvent | None]]
-# The answer text once the stream has ended, in and transformed out.
-type FinalTextTransform = Callable[[str], Awaitable[str]]
+
+
+class InitialSend(Protocol):
+    """Write the stream's first visible event through the reply's records."""
+
+    def __call__(
+        self,
+        client: nio.AsyncClient,
+        room_id: str,
+        content: dict[str, Any],
+        display_text: str,
+        /,
+        *,
+        progress: ProgressState,
+    ) -> Awaitable[DeliveredMatrixEvent | None]:
+        """Return the event created for this stream, if delivery succeeds."""
+        ...
+
+
 # One complete presentation of a response whose terminal delivery has another owner.
 type ProgressPublisher = Callable[[StructuredStreamChunk], Awaitable[None]]
 
@@ -508,8 +458,6 @@ class StreamingResponse:
     _presentation: CollectedStreamPresentation = field(init=False, repr=False)
     provenance: TurnOutput = field(kw_only=True)
     extra_content: Mapping[str, Any] | None = None
-    interactive_creator_agent: str | None = None
-    interactive_source_event_id: str | None = None
     stream_started_at: float | None = None
     chars_since_last_update: int = 0
     last_delta_at: float | None = None
@@ -526,22 +474,8 @@ class StreamingResponse:
     # edit that landed.
     progress_write_ahead: ProgressWriteAhead = field(kw_only=True)
     progress_delivered: ProgressDelivered = field(kw_only=True)
-    # The first visible create and the terminal update are the reply's rows.
-    # A progress-only stream edits an existing reply whose terminal update its
-    # caller owns, so it has none of these.
-    initial_send: TerminalSend | None = None
-    terminal_send: TerminalSend | None = None
-    terminal_edit: TerminalEdit | None = None
-    # A caller may still be deciding whether this turn should become visible.
-    # Terminal cleanup can finish an owned event, but must not invent a reply.
-    allow_new_terminal_message: Callable[[], bool] | None = None
-    # Applied to the answer text once, before the terminal payload is built.
-    # Run afterwards it would need a second edit, outside the outbox and after
-    # the durable row was acknowledged, leaving the row holding one body while
-    # the room shows another. Formatted text, mentions, the canonical visible
-    # body and the warmup suffix all derive from this one string, so
-    # transforming it here keeps them consistent with nothing to rebuild.
-    final_text_transform: FinalTextTransform | None = None
+    # A progress-only stream edits an existing event, so it cannot create one.
+    initial_send: InitialSend | None = None
     # Whether direct transport still speaks for a membership the bot is in.
     # Progressive edits are not a turn's answer, so they never reach the
     # outbox and nothing else would stop them writing into a conversation the
@@ -557,8 +491,6 @@ class StreamingResponse:
     active_model: Callable[[], Mapping[str, str] | None] | None = None
     # Live provisional, status-less io.mindroom.ai_run progress for this reply span.
     ai_run_progress: ReplyAiRunProgress | None = None
-    # Returns whether the finalized reply should suppress push while background work continues.
-    suppress_final_push: Callable[[], Awaitable[bool]] | None = None
     # Returns whether the current turn resolved its target thread, so creates/edits never auto-reopen it.
     resolved_in_turn: Callable[[], bool] | None = None
     _warmup_state: WorkerWarmupState = field(default_factory=WorkerWarmupState, init=False, repr=False)
@@ -598,10 +530,6 @@ class StreamingResponse:
     # Set when the stream yields a handled FailedReply, so final ai_run reports status="error" and error details.
     _failed_reply_error: Exception | None = field(default=None, init=False, repr=False)
     _failed_reply_text: str | None = field(default=None, init=False, repr=False)
-
-    @property
-    def _saw_failed_reply(self) -> bool:
-        return self._failed_reply_error is not None
 
     def __post_init__(self) -> None:
         """Derive Matrix delivery fields from the canonical target."""
@@ -696,20 +624,8 @@ class StreamingResponse:
         return tuple(entry for segment in presentation.segments for entry in segment.tool_trace)
 
     def _body_and_trace(self, presentation: Presentation, span: Segment) -> tuple[str, tuple[ToolTraceEntry, ...]]:
-        body = span.text
-        if self.base_presentation.segments:
-            body = render_body(presentation)[0]
-            # Keep the rendered tool numbering but restore whitespace at the active span's open end.
-            stripped = span.text.rstrip()
-            if (
-                presentation.trailing_note is None
-                and presentation.segments
-                and presentation.segments[-1] is span
-                and stripped
-                and stripped != presentation.placeholder
-            ):
-                body += span.text[len(stripped) :]
-        return body, self._visible_trace(presentation)
+        body, trace = render_stream_body(presentation, span, has_base=bool(self.base_presentation.segments))
+        return body, trace if self.show_tool_calls else ()
 
     def _update(self, new_chunk: str) -> None:
         """Apply a text update without reattaching pending marker suffixes."""
@@ -872,7 +788,6 @@ class StreamingResponse:
             else:
                 display_text, _ = _visible_text(
                     body,
-                    in_progress=True,
                     check_cutoff_mention=bool(span.text[-1:].strip()),
                 )
                 md = (
@@ -890,7 +805,7 @@ class StreamingResponse:
             md=md,
             reasoning=self.reasoning_text,
             tools=tools,
-            status=self._resolve_stream_status(is_final=False),
+            status=self._resolve_stream_status(),
             activity=(
                 cached[1].activity
                 if cached is not None and cached[0].activity_key == key.activity_key
@@ -1056,99 +971,6 @@ class StreamingResponse:
                 capture_completions=capture_completions,
             )
 
-    async def finalize(self, client: nio.AsyncClient) -> StreamTransportOutcome:
-        """Send a finished stream's terminal update and return immutable transport facts.
-
-        Only a stream that ran to its end finalizes; a cancelled or failed one writes nothing, and its reply's span
-        exit ends the reply.
-        """
-        self._warmup_state.clear_for_terminal_transition()
-        self.end_reasoning_segment()
-        canonical_final_body_candidate = self.canonical_final_body_candidate
-        if canonical_final_body_candidate is None and self.accumulated_text.strip():
-            canonical_final_body_candidate = self.accumulated_text
-        if (
-            self.event_id is None
-            and self.allow_new_terminal_message is not None
-            and not self.allow_new_terminal_message()
-        ):
-            return StreamTransportOutcome(
-                last_physical_stream_event_id=None,
-                rendered_body=None,
-                visible_body_state="none",
-            )
-        # When a placeholder message exists but no real text arrived,
-        # still edit the message to finalize the stream status.
-        has_placeholder = (
-            self.event_id is not None and self.placeholder_progress_sent and not self.accumulated_text.strip()
-        )
-        if (
-            canonical_final_body_candidate is not None
-            and self.base_presentation.segments
-            and not self.accumulated_text.strip()
-        ):
-            self.accumulated_text = canonical_final_body_candidate
-        ack = self._acknowledged_progress
-        if (
-            not self.accumulated_text.strip()
-            and canonical_final_body_candidate is not None
-            and (ack is None or ack.visible_body_state != "visible_body")
-        ):
-            return self._committed_outcome(canonical_final_body_candidate)
-        if not self.accumulated_text.strip() and not self.base_presentation.segments and not has_placeholder:
-            # Nothing to send: no text arrived and no placeholder waits for an ending.
-            return StreamTransportOutcome(
-                last_physical_stream_event_id=self.event_id,
-                rendered_body=None,
-                visible_body_state="none",
-                canonical_final_body_candidate=canonical_final_body_candidate,
-            )
-        try:
-            final_delivery = await self._prepare_delivery_async(
-                client=client,
-                is_final=True,
-                allow_empty_progress=has_placeholder,
-            )
-            # A stream with text, or a placeholder it may end with nothing, always has a final payload.
-            assert final_delivery is not None
-            send_succeeded = await self._send_prepared_delivery(
-                client,
-                prepared_delivery=final_delivery,
-                is_final=True,
-                retry_on_failure=True,
-            )
-        except asyncio.CancelledError:
-            logger.warning(
-                "Terminal streaming update was cancelled before it landed",
-                event_id=self.event_id,
-                room_id=self.room_id,
-                exc_info=not current_task_is_process_shutdown(),
-            )
-            # The span exit notes the cancellation; whatever this update did is in the reply's records.
-            await self.record_live_presentation()
-            raise
-        except Exception as exc:
-            logger.warning(
-                "Terminal streaming update raised after retries",
-                event_id=self.event_id,
-                room_id=self.room_id,
-                reason=str(exc),
-                exc_info=True,
-            )
-            return self._committed_outcome(canonical_final_body_candidate, failed=True)
-        if not send_succeeded:
-            logger.warning("Failed to persist terminal stream status", event_id=self.event_id, room_id=self.room_id)
-            return self._committed_outcome(canonical_final_body_candidate, failed=True)
-        # What the room shows is the payload that landed, which the final text transform may have reshaped.
-        shown = final_delivery.committed_state
-        return StreamTransportOutcome(
-            last_physical_stream_event_id=self.event_id,
-            rendered_body=shown.rendered_body,
-            visible_body_state=shown.visible_body_state,
-            canonical_final_body_candidate=canonical_final_body_candidate,
-            interactive_metadata=shown.interactive_metadata,
-        )
-
     async def _send_or_edit_message(
         self,
         client: nio.AsyncClient,
@@ -1158,10 +980,9 @@ class StreamingResponse:
         force_nonterminal_delivery: bool = False,
         capture_completions: tuple[asyncio.Future[None], ...] = (),
     ) -> bool:
-        """Send one progress update: the stream's first message, or an edit of it; ``finalize`` sends the terminal one."""
+        """Send one progress update: the stream's first message, or an edit of it."""
         prepared_delivery = await self._prepare_delivery_async(
             client=client,
-            is_final=False,
             allow_empty_progress=allow_empty_progress,
         )
         if prepared_delivery is None:
@@ -1171,7 +992,6 @@ class StreamingResponse:
         return await self._send_prepared_delivery(
             client,
             prepared_delivery=prepared_delivery,
-            is_final=False,
             boundary_refresh=boundary_refresh,
             force_nonterminal_delivery=force_nonterminal_delivery,
             capture_completions=capture_completions,
@@ -1182,27 +1002,24 @@ class StreamingResponse:
         client: nio.AsyncClient,
         *,
         prepared_delivery: _PreparedStreamingDelivery,
-        is_final: bool,
         boundary_refresh: bool = False,
         force_nonterminal_delivery: bool = False,
         capture_completions: tuple[asyncio.Future[None], ...] = (),
-        retry_on_failure: bool = False,
     ) -> bool:
-        """Send one already-prepared non-terminal or terminal payload, and return whether it landed.
+        """Send one prepared progress payload and return whether it landed.
 
         A failed initial send raises, failing the stream. A failed progress edit of an existing event returns ``False``
-        and commits nothing, so the next edit resends the whole reply. A failed terminal update returns ``False``.
+        and commits nothing, so the next edit resends the whole reply.
         """
         is_initial_send = self.event_id is None
         if (
-            not is_final
-            and not is_initial_send
+            not is_initial_send
             and not force_nonterminal_delivery
             and not self._should_send_prepared_nonterminal_edit(prepared_delivery)
         ):
             _complete_capture_completions(capture_completions)
             return True
-        if not is_final and not await self._direct_transport_allowed():
+        if not await self._direct_transport_allowed():
             # Nothing owed and nothing failed. The room this stream is writing
             # into is not one this bot is in any more, so there is no delivery
             # left to make and no failure to report about not making it --
@@ -1212,53 +1029,38 @@ class StreamingResponse:
             # one the homeserver may already hold.
             _complete_capture_completions(capture_completions)
             return True
-        if (
-            not is_final
-            and not is_initial_send
-            and not await self._progress_permitted(
-                prepared_delivery,
-                capture_completions,
-            )
-        ):
+        if not is_initial_send and not await self._progress_permitted(prepared_delivery, capture_completions):
             return True
-        capture = None
-        if not is_final:
-            capture = asyncio.get_running_loop().create_future()
-            self._inflight_nonterminal_capture = capture
-            self._inflight_nonterminal_capture_state = prepared_delivery.committed_state
-            capture.set_result(None)
-            _complete_capture_completions(capture_completions)
+        capture = asyncio.get_running_loop().create_future()
+        self._inflight_nonterminal_capture = capture
+        self._inflight_nonterminal_capture_state = prepared_delivery.committed_state
+        capture.set_result(None)
+        _complete_capture_completions(capture_completions)
+        progress = _progress_state(prepared_delivery)
         try:
-            send_succeeded = await self._send_content(
+            send = self._send_initial_content if is_initial_send else self._edit_existing_content
+            send_succeeded = await send(
                 client,
                 content=prepared_delivery.content,
                 display_text=prepared_delivery.display_text,
-                retry_on_failure=retry_on_failure,
-                is_final=is_final,
-                progress=_progress_state(prepared_delivery),
+                progress=progress,
             )
         finally:
             if self._inflight_nonterminal_capture is capture:
                 self._inflight_nonterminal_capture = None
                 self._inflight_nonterminal_capture_state = None
         if not send_succeeded:
-            if not is_final:
-                self._nonterminal_send_failed(is_initial_send=is_initial_send)
+            self._nonterminal_send_failed(is_initial_send=is_initial_send)
             return False
 
         self._mark_first_visible_reply_if_needed(prepared_delivery.committed_state)
-        if not is_final:
-            self._shows_stream = True
-            if not is_initial_send and self.event_id is not None:
-                self.progress_delivered(_progress_state(prepared_delivery), self.event_id)
-            self._warmup_state.note_nonterminal_delivery(
-                had_warmup_suffix=prepared_delivery.had_warmup_suffix,
-            )
-            self._mark_delivery_committed(prepared_delivery)
-            self._committed_live_seq = prepared_delivery.content.get(LIVE_CHECKPOINT_KEY, {}).get("seq", -1)
-            self._mark_nonterminal_delivery(prepared_delivery, boundary_refresh=boundary_refresh)
-        else:
-            self.placeholder_progress_sent = False
+        self._shows_stream = True
+        if not is_initial_send and self.event_id is not None:
+            self.progress_delivered(progress, self.event_id)
+        self._warmup_state.note_nonterminal_delivery(had_warmup_suffix=prepared_delivery.had_warmup_suffix)
+        self._mark_delivery_committed(prepared_delivery)
+        self._committed_live_seq = prepared_delivery.content.get(LIVE_CHECKPOINT_KEY, {}).get("seq", -1)
+        self._mark_nonterminal_delivery(prepared_delivery, boundary_refresh=boundary_refresh)
         return True
 
     def _nonterminal_send_failed(self, *, is_initial_send: bool) -> None:
@@ -1321,7 +1123,6 @@ class StreamingResponse:
         self,
         *,
         client: nio.AsyncClient | None = None,
-        is_final: bool,
         allow_empty_progress: bool,
     ) -> _StreamingDeliverySnapshot | None:
         """Freeze all mutable stream state needed for one formatting pass."""
@@ -1350,11 +1151,9 @@ class StreamingResponse:
             reply_to_event_id=self.target.reply_to_event_id,
             latest_thread_event_id=self.latest_thread_event_id,
             room_mode=self.room_mode,
-            extra_content=self._delivery_extra_content(is_final=is_final),
+            extra_content=self._delivery_extra_content(),
             warmup_suffix_lines=tuple(warmup_suffix_lines),
-            stream_status=self._resolve_stream_status(is_final=is_final),
-            interactive_creator_agent=self.interactive_creator_agent,
-            interactive_source_event_id=self.interactive_source_event_id,
+            stream_status=self._resolve_stream_status(),
             markdown_renderer=self._render_markdown,
             allowed_entity_names=self._joined_mention_names(client),
             chars_since_last_update=self.chars_since_last_update,
@@ -1368,22 +1167,6 @@ class StreamingResponse:
             return None
         model = self.active_model()
         return dict(model) if model is not None else None
-
-    def _failed_reply_error_info(
-        self,
-        model: Mapping[str, str] | None,
-        ai_run: Mapping[str, Any] | None,
-    ) -> dict[str, Any] | None:
-        if self._failed_reply_error is None or (ai_run is not None and "error" in ai_run):
-            return None
-        error_model = model if model is not None else (ai_run.get("model") if ai_run is not None else None)
-        model_label, provider = model_error_labels(error_model if isinstance(error_model, Mapping) else None)
-        return describe_reply_error(
-            self._failed_reply_error,
-            runtime_paths=self.runtime_paths,
-            model_label=model_label,
-            provider=provider,
-        ).to_wire(fallback=self._failed_reply_text)
 
     def _provisional_ai_run_payload(self, fallback_model: Mapping[str, str] | None) -> dict[str, Any] | None:
         if self.ai_run_progress is None:
@@ -1406,56 +1189,15 @@ class StreamingResponse:
         elif ai_run is not None and "status" in ai_run:
             del extra_content[AI_RUN_METADATA_KEY]
 
-    def _apply_ai_run_metadata(self, extra_content: dict[str, Any], *, is_final: bool) -> None:
-        """Attach ``io.mindroom.ai_run`` metadata: provisional on a progress write, terminal on the final one.
-
-        A progress write emits only the status-less provisional projection (model plus live usage, cost, context, and
-        tool count), even once the turn has settled its run metadata into the caller's content, so terminal fields
-        reach the room only with the final write, which keeps settled run metadata whole.
-        """
-        settled = extra_content.get(AI_RUN_METADATA_KEY)
-        ai_run = dict(settled) if isinstance(settled, dict) else None
-        model = self._active_model_payload()
-        if not is_final:
-            self._apply_provisional_ai_run_metadata(extra_content, ai_run, model)
-            return
-        terminal_status: Literal["completed", "error"] = "error" if self._saw_failed_reply else "completed"
-        error_info = self._failed_reply_error_info(model, ai_run)
-        provisional = self._provisional_ai_run_payload(model)
-        if ai_run is None:
-            if provisional is not None or model is not None or self._saw_failed_reply:
-                extra_content.update(
-                    build_terminal_note_ai_run_metadata_content(
-                        terminal_status,
-                        model=None if provisional is not None and "model" in provisional else model,
-                        error_info=error_info,
-                        provisional=provisional,
-                    ),
-                )
-            return
-        if "status" not in ai_run:
-            if provisional is not None:
-                ai_run = {
-                    **provisional,
-                    **ai_run,
-                    **({"model": provisional["model"]} if "model" in provisional else {}),
-                }
-            elif model is not None and "model" not in ai_run:
-                ai_run["model"] = model
-            ai_run["status"] = terminal_status
-        if error_info is not None and ai_run["status"] == "error":
-            ai_run["error"] = error_info
-        extra_content[AI_RUN_METADATA_KEY] = ai_run
-
-    def _delivery_extra_content(self, *, is_final: bool) -> dict[str, Any]:
-        """Return the extra content of one durable write: the caller's, active model, live watermark, compactions, and reasoning.
-
-        Reasoning rides the terminal write, and every edit made while live frames do not carry the reply's progress
-        (no relay, frames switched off, or frames stopped), so the reply keeps showing its reasoning. The first send
-        leaves it to frames or the next edit. A still-open segment counts its time so far.
-        """
+    def _delivery_extra_content(self) -> dict[str, Any]:
+        """Project provisional metadata onto a streaming progress write."""
         extra_content = deepcopy(dict(self.extra_content)) if self.extra_content is not None else {}
-        self._apply_ai_run_metadata(extra_content, is_final=is_final)
+        settled = extra_content.get(AI_RUN_METADATA_KEY)
+        self._apply_provisional_ai_run_metadata(
+            extra_content,
+            settled if isinstance(settled, dict) else None,
+            self._active_model_payload(),
+        )
         checkpoint = self.live.checkpoint() if self.live is not None else None
         if checkpoint is not None:
             extra_content[LIVE_CHECKPOINT_KEY] = checkpoint
@@ -1465,54 +1207,58 @@ class StreamingResponse:
             extra_content[COMPACTIONS_CONTENT_KEY] = compactions
         if self.resolved_in_turn is not None and self.resolved_in_turn():
             extra_content[RESOLVED_IN_TURN_KEY] = True
-        durable_reasoning = is_final or (self.event_id is not None and not self.live_active)
-        if durable_reasoning and self.reasoning_text.strip():
-            reasoning_seconds = self._reasoning_seconds
-            if self._reasoning_segment_started_at is not None:
-                reasoning_seconds += time.monotonic() - self._reasoning_segment_started_at
-            extra_content[REASONING_CONTENT_KEY] = {
-                "text": self.reasoning_text,
-                "duration_ms": round(reasoning_seconds * 1000),
-                "segments": [dict(segment) for segment in self._reasoning_segments],
-            }
+        if self.event_id is not None and not self.live_active and (reasoning := self._reasoning_content()) is not None:
+            extra_content[REASONING_CONTENT_KEY] = reasoning
         return extra_content
+
+    def _reasoning_content(self) -> dict[str, Any] | None:
+        if not self.reasoning_text.strip():
+            return None
+        seconds = self._reasoning_seconds
+        if self._reasoning_segment_started_at is not None:
+            seconds += time.monotonic() - self._reasoning_segment_started_at
+        return {
+            "text": self.reasoning_text,
+            "duration_ms": round(seconds * 1000),
+            "segments": [dict(segment) for segment in self._reasoning_segments],
+        }
+
+    def completion(self) -> StreamCompletion:
+        """Capture the drained stream without performing any I/O."""
+        ack = self._acknowledged_progress
+        state: Literal["none", "placeholder_only", "visible_body"] = "none"
+        body = None
+        if ack is not None:
+            state, body = ack.visible_body_state, ack.rendered_body
+        elif self.event_id is not None and self.placeholder_progress_sent:
+            state, body = "placeholder_only", _PROGRESS_PLACEHOLDER
+        return StreamCompletion(
+            span=deepcopy(self._span_answer()),
+            event_id=self.event_id,
+            canonical_final_body_candidate=self.canonical_final_body_candidate,
+            acknowledged_body=body,
+            acknowledged_visible_state=state,
+            acknowledged_interactive_metadata=ack.interactive_metadata if ack is not None else None,
+            reasoning_content=self._reasoning_content(),
+            live_checkpoint=self.live.checkpoint() if self.live is not None else None,
+            failed_reply_error=self._failed_reply_error,
+            failed_reply_text=self._failed_reply_text,
+            record_live_presentation=self.record_live_presentation if self.live is not None else None,
+        )
 
     async def _prepare_delivery_async(
         self,
         *,
         client: nio.AsyncClient | None = None,
-        is_final: bool,
         allow_empty_progress: bool,
     ) -> _PreparedStreamingDelivery | None:
         """Prepare one outbound payload without blocking the event loop on formatting."""
         snapshot = self._delivery_snapshot(
             client=client,
-            is_final=is_final,
             allow_empty_progress=allow_empty_progress,
         )
         if snapshot is None:
             return None
-        if is_final and self.final_text_transform is not None and snapshot.body.strip():
-            # A transform that fails must not cost the answer. The streamed text
-            # is already correct and already visible; shaping it is an
-            # improvement, not a precondition, so a failure here degrades to
-            # delivering what the stream produced rather than delivering
-            # nothing. Cancellation is left alone: that is the turn ending.
-            try:
-                transformed = await self.final_text_transform(snapshot.body)
-            except Exception:
-                logger.exception("final_response_transform_failed_preserving_streamed_text")
-            else:
-                if transformed.strip() and transformed != snapshot.body:
-                    snapshot = replace(snapshot, transformed_text=transformed)
-        if (
-            is_final
-            and not self._saw_failed_reply
-            and not is_error_ai_run(snapshot.extra_content)
-            and self.suppress_final_push is not None
-            and await self.suppress_final_push()
-        ):
-            snapshot = replace(snapshot, suppress_push=True)
         return await asyncio.to_thread(_prepare_delivery_from_snapshot, snapshot)
 
     def _mark_delivery_committed(self, prepared: _PreparedStreamingDelivery) -> None:
@@ -1523,29 +1269,6 @@ class StreamingResponse:
         self.placeholder_progress_sent = committed_state.placeholder_progress_sent
         if self.visible_progress_callback is not None:
             self.visible_progress_callback(committed_state.rendered_body, prepared.visible_trace)
-
-    def _committed_outcome(
-        self,
-        canonical_final_body_candidate: str | None,
-        *,
-        failed: bool = False,
-    ) -> StreamTransportOutcome:
-        """Report what definitely reached Matrix, for a terminal update that was skipped or did not land."""
-        ack = self._acknowledged_progress
-        rendered_body: str | None = None
-        visible_body_state: Literal["none", "placeholder_only", "visible_body"] = "none"
-        if ack is not None:
-            rendered_body, visible_body_state = ack.rendered_body, ack.visible_body_state
-        elif self.event_id is not None and self.placeholder_progress_sent:
-            rendered_body, visible_body_state = _PROGRESS_PLACEHOLDER, "placeholder_only"
-        return StreamTransportOutcome(
-            last_physical_stream_event_id=self.event_id,
-            rendered_body=rendered_body,
-            visible_body_state=visible_body_state,
-            canonical_final_body_candidate=canonical_final_body_candidate,
-            failed=failed,
-            interactive_metadata=ack.interactive_metadata if ack is not None else None,
-        )
 
     def restore_last_delivered_state(self) -> None:
         """Discard buffered state that never reached Matrix after a delivery failure."""
@@ -1602,7 +1325,7 @@ class StreamingResponse:
         if self.live is None or self._committed_live_seq >= self.live.seq or not self.has_uncommitted_presentation():
             return
         try:
-            prepared = await self._prepare_delivery_async(is_final=False, allow_empty_progress=False)
+            prepared = await self._prepare_delivery_async(allow_empty_progress=False)
             if prepared is not None:
                 await self.progress_write_ahead(_progress_state(prepared), shown_live=True)
         except Exception:
@@ -1637,10 +1360,8 @@ class StreamingResponse:
     def _committed_team_state(ack: _CommittedDeliveryState) -> dict[str, object] | None:
         return deepcopy(dict(ack.span.team_state)) if ack.span.team_state is not None else None
 
-    def _resolve_stream_status(self, *, is_final: bool) -> str:
-        """Return the content status for the current send or edit: only a stream that finished writes a final one."""
-        if is_final:
-            return STREAM_STATUS_COMPLETED
+    def _resolve_stream_status(self) -> str:
+        """Return the progress status for a create or edit."""
         if self.event_id is None:
             return STREAM_STATUS_PENDING
         return STREAM_STATUS_STREAMING
@@ -1660,19 +1381,11 @@ class StreamingResponse:
         *,
         content: dict[str, Any],
         display_text: str,
-        is_final: bool,
         progress: ProgressState,
     ) -> bool:
-        """Send the initial streaming event.
-
-        This is the terminal update too when no placeholder was ever sent --
-        a suppressed one, or one whose own send failed. The answer is then the
-        stream's first visible event, and it has to become durable here or it
-        never does.
-        """
-        send = self.terminal_send if is_final else self.initial_send
-        assert send is not None, "only a stream that owns its reply's create and terminal update sends a new event"
-        delivered = await send(client, self.room_id, content, display_text, progress=progress)
+        """Send the initial streaming event."""
+        assert self.initial_send is not None, "only a stream that owns its reply's create sends a new event"
+        delivered = await self.initial_send(client, self.room_id, content, display_text, progress=progress)
         if delivered is None:
             return False
         self.event_id = delivered.event_id
@@ -1687,33 +1400,21 @@ class StreamingResponse:
         *,
         content: dict[str, Any],
         display_text: str,
-        is_final: bool,
         progress: ProgressState,
     ) -> bool:
         """Send one streaming edit event for the existing message."""
         assert self.event_id is not None
-        if is_final:
-            assert self.terminal_edit is not None, "only a stream that owns its reply's terminal update finalizes it"
-            delivered = await self.terminal_edit(
-                client,
-                self.room_id,
-                self.event_id,
-                content,
-                display_text,
-                progress=progress,
-            )
-        else:
-            delivered = await edit_message_result(
-                client,
-                self.room_id,
-                self.event_id,
-                content,
-                display_text,
-                provenance=self.provenance,
-                transient_failure_recoverable=True,
-            )
-            if delivered is not None and self.compactions is not None and not progress.placeholder_only:
-                await self.compactions.mark_delivered(delivered.content_sent.get(COMPACTIONS_CONTENT_KEY))
+        delivered = await edit_message_result(
+            client,
+            self.room_id,
+            self.event_id,
+            content,
+            display_text,
+            provenance=self.provenance,
+            transient_failure_recoverable=True,
+        )
+        if delivered is not None and self.compactions is not None and not progress.placeholder_only:
+            await self.compactions.mark_delivered(delivered.content_sent.get(COMPACTIONS_CONTENT_KEY))
         return delivered is not None
 
     async def _direct_transport_allowed(self) -> bool:
@@ -1728,66 +1429,6 @@ class StreamingResponse:
             room_id=self.room_id,
             event_id=self.event_id,
         )
-        return False
-
-    async def _send_content(
-        self,
-        client: nio.AsyncClient,
-        *,
-        content: dict[str, Any],
-        display_text: str,
-        is_final: bool,
-        progress: ProgressState,
-        retry_on_failure: bool = False,
-    ) -> bool:
-        """Send a new event or edit the existing one.
-
-        ``is_final`` selects the terminal update, the turn's answer; every
-        other edit is a direct progress edit.
-        """
-        total_attempts = 2 if retry_on_failure else 1
-        for attempt in range(1, total_attempts + 1):
-            try:
-                if self.event_id is None:
-                    logger.debug("Sending initial streaming message", attempt=attempt)
-                    if await self._send_initial_content(
-                        client,
-                        content=content,
-                        display_text=display_text,
-                        is_final=is_final,
-                        progress=progress,
-                    ):
-                        return True
-                    logger.error("Failed to send initial streaming message", attempt=attempt)
-                else:
-                    logger.debug("Editing streaming message", event_id=self.event_id, attempt=attempt)
-                    if await self._edit_existing_content(
-                        client,
-                        content=content,
-                        display_text=display_text,
-                        is_final=is_final,
-                        progress=progress,
-                    ):
-                        return True
-                    log = logger.error if is_final else logger.warning
-                    log("Failed to edit streaming message", attempt=attempt)
-            except Exception:
-                logger.warning(
-                    "Streaming update attempt raised an exception",
-                    attempt=attempt,
-                    event_id=self.event_id,
-                    room_id=self.room_id,
-                    exc_info=True,
-                )
-                if attempt == total_attempts:
-                    raise
-            if attempt < total_attempts:
-                logger.warning(
-                    "Retrying failed terminal streaming update immediately",
-                    attempt=attempt,
-                    event_id=self.event_id,
-                    room_id=self.room_id,
-                )
         return False
 
 
@@ -2406,9 +2047,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     runtime_paths: RuntimePaths,
     response_stream: AsyncIterator[StreamInputChunk],
     *,
-    initial_send: TerminalSend,
-    terminal_send: TerminalSend,
-    terminal_edit: TerminalEdit,
+    initial_send: InitialSend,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
     streaming_cls: type[StreamingResponse] = StreamingResponse,
@@ -2417,7 +2056,6 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     show_tool_calls: bool = True,
     provenance: TurnOutput,
     extra_content: Mapping[str, Any] | None = None,
-    tool_trace_collector: list[ToolTraceEntry] | None = None,
     compactions: ReplyCompactions | None = None,
     active_model: Callable[[], Mapping[str, str] | None] | None = None,
     ai_run_progress: ReplyAiRunProgress | None = None,
@@ -2426,18 +2064,13 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None,
     pending_mid_turn_callback: Callable[[], tuple[dict[str, str], ...]] | None = None,
     latest_thread_event_id: str | None = None,
-    final_text_transform: FinalTextTransform | None = None,
     transport_is_current: Callable[[], Awaitable[bool]] | None = None,
-    interactive_creator_agent: str | None = None,
-    interactive_source_event_id: str | None = None,
-    allow_new_terminal_message: Callable[[], bool] | None = None,
     base_presentation: Presentation | None = None,
     span_id: str | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
-    suppress_final_push: Callable[[], Awaitable[bool]] | None = None,
     resolved_in_turn: Callable[[], bool] | None = None,
-) -> StreamTransportOutcome:
-    """Stream chunks to a Matrix room and return the canonical transport outcome.
+) -> StreamCompletion:
+    """Stream chunks to a Matrix room and return the drained presentation for terminal delivery.
 
     ``base_presentation`` is what earlier spans left on the reply. ``placeholder_ready``
     resolves ``True`` once a reply that started without a placeholder may show one.
@@ -2445,7 +2078,6 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     """
     sc = config.defaults.streaming
     streaming = streaming_cls(
-        final_text_transform=final_text_transform,
         target=target,
         config=config,
         runtime_paths=runtime_paths,
@@ -2461,18 +2093,12 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
         visible_event_id_callback=visible_event_id_callback,
         visible_progress_callback=visible_progress_callback,
         pending_mid_turn_callback=pending_mid_turn_callback,
-        terminal_edit=terminal_edit,
-        terminal_send=terminal_send,
         transport_is_current=transport_is_current,
-        interactive_creator_agent=interactive_creator_agent,
-        interactive_source_event_id=interactive_source_event_id,
-        allow_new_terminal_message=allow_new_terminal_message,
         base_presentation=base_presentation if base_presentation is not None else Presentation(),
         span_id=span_id,
         compactions=compactions,
         active_model=active_model,
         ai_run_progress=ai_run_progress,
-        suppress_final_push=suppress_final_push,
         resolved_in_turn=resolved_in_turn,
         initial_send=initial_send,
         progress_write_ahead=progress_write_ahead,
@@ -2567,15 +2193,13 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             # The stream writes no ending of its own: the reply's span exit notes the failure.
             await streaming.record_live_presentation()
             raise StreamingDeliveryError(error) from error
-        else:
-            transport_outcome = await streaming.finalize(client)
         finally:
-            if tool_trace_collector is not None:
-                tool_trace_collector[:] = streaming.visible_tool_trace()
             if compactions is not None:
                 compactions.unbind()
 
-    return transport_outcome
+    streaming.end_reasoning_segment()
+    streaming._warmup_state.clear_for_terminal_transition()
+    return streaming.completion()
 
 
 async def _publish_progress_chunk(

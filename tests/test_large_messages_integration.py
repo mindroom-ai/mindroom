@@ -404,47 +404,14 @@ async def test_streaming_initial_message_over_limit() -> None:
     streaming.accumulated_text = large_text
     streaming.last_update = float("-inf")  # Force immediate send
 
-    await streaming.finalize(client)
+    await streaming._send_or_edit_message(client)
 
     # Should have sent with large message handling
     assert len(client.messages_sent) == 1
     sent_content = client.messages_sent[0][2]
-    assert sent_content["msgtype"] == "m.file"
+    assert sent_content["msgtype"] == "m.notice"
     assert len(sent_content["body"]) < 60000
     assert "io.mindroom.long_text" in sent_content
-
-
-@pytest.mark.asyncio
-async def test_streaming_edit_grows_over_limit() -> None:
-    """Test streaming where edit grows beyond limit."""
-    client = MockClient()
-    streaming = _streaming_response()
-
-    # Start with small message
-    streaming.accumulated_text = "Small start"
-    streaming.last_update = float("-inf")
-    await streaming._send_or_edit_message(client)
-
-    # Should have an event ID now
-    assert streaming.event_id is not None
-    assert len(client.messages_sent) == 1
-
-    # Now grow to large message (35KB - over edit limit)
-    large_text = "b" * 35000
-    streaming.accumulated_text = large_text
-
-    # This should trigger edit with large message handling
-    await streaming.finalize(client)
-
-    # Should have sent an edit
-    assert len(client.messages_sent) == 2
-    edit_content = client.messages_sent[1][2]
-
-    # Edit should have large message handling
-    assert "m.new_content" in edit_content
-    assert edit_content["m.new_content"]["msgtype"] == "m.file"
-    assert "io.mindroom.long_text" in edit_content["m.new_content"]
-    assert len(edit_content["m.new_content"]["body"]) < 35000
 
 
 @pytest.mark.asyncio
@@ -477,10 +444,7 @@ async def test_streaming_multiple_edits_with_growth(monkeypatch: pytest.MonkeyPa
     for label, size in sizes:
         streaming.accumulated_text = "x" * size
         streaming.last_update = float("-inf")
-        if label == "Larger":
-            await streaming.finalize(client)
-        else:
-            await streaming._send_or_edit_message(client)
+        await streaming._send_or_edit_message(client)
         if cadence_edits:
             # Wait out the interval the latest in-progress edit reserved; every
             # oversized edit exceeds 27 KB, so it always outlasts the 5 s floor.
@@ -502,9 +466,7 @@ async def test_streaming_multiple_edits_with_growth(monkeypatch: pytest.MonkeyPa
     assert nonterminal_large_edit["m.new_content"]["io.mindroom.long_text"]["version"] == 2
     assert nonterminal_large_edit["m.new_content"]["io.mindroom.long_text"]["encoding"] == "matrix_event_content_json"
 
-    terminal_large_edit = client.messages_sent[-1][2]
-    assert terminal_large_edit["m.new_content"]["msgtype"] == "m.file"
-    assert "io.mindroom.long_text" in terminal_large_edit["m.new_content"]
+    assert client.messages_sent[-1][2]["m.new_content"][STREAM_STATUS_KEY] == STREAM_STATUS_STREAMING
 
 
 @pytest.mark.asyncio
@@ -518,7 +480,7 @@ async def test_streaming_with_thread_context() -> None:
     streaming.accumulated_text = large_text
     streaming.last_update = float("-inf")
 
-    await streaming.finalize(client)
+    await streaming._send_or_edit_message(client)
 
     sent_content = client.messages_sent[0][2]
 
@@ -529,7 +491,7 @@ async def test_streaming_with_thread_context() -> None:
     assert relates_to.get("event_id") == "$thread_root" or relates_to.get("rel_type") == "m.thread"
 
     # Should have large message handling
-    assert sent_content["msgtype"] == "m.file"
+    assert sent_content["msgtype"] == "m.notice"
     assert "io.mindroom.long_text" in sent_content
 
 
@@ -653,27 +615,6 @@ async def test_large_message_preview_uses_generic_truncation_with_plain_markers(
 
 
 @pytest.mark.asyncio
-async def test_streaming_finalize() -> None:
-    """Test that streaming finalize properly handles large messages."""
-    client = MockClient()
-    streaming = _streaming_response()
-
-    # Large content
-    streaming.accumulated_text = "g" * 60000
-
-    # Use finalize which should remove the in-progress marker
-    await streaming.finalize(client)
-
-    sent_content = client.messages_sent[0][2]
-
-    # Should have large message handling
-    assert sent_content["msgtype"] == "m.file"
-    assert "io.mindroom.long_text" in sent_content
-    # Should not have in-progress marker in final
-    assert "⋯" not in sent_content["body"]
-
-
-@pytest.mark.asyncio
 async def test_structured_stream_chunk_adds_tool_trace_metadata() -> None:
     """Structured streaming chunks should preserve tool trace metadata in sent content."""
     client = MockClient()
@@ -694,7 +635,7 @@ async def test_structured_stream_chunk_adds_tool_trace_metadata() -> None:
         **reply_hooks(),
     )
 
-    event_id = outcome.last_physical_stream_event_id
+    event_id = outcome.event_id
     assert event_id is not None
     assert len(client.messages_sent) >= 1
     last_content = client.messages_sent[-1][2]
@@ -705,14 +646,14 @@ async def test_structured_stream_chunk_adds_tool_trace_metadata() -> None:
 
 @pytest.mark.asyncio
 async def test_streaming_with_extra_content_metadata() -> None:
-    """Streaming sender should merge custom metadata into final event content."""
+    """Streaming sender carries custom metadata on its progress events."""
     client = MockClient()
     config = MockConfig()
     extra_content: dict[str, object] = {}
 
     async def stream() -> AsyncIterator[StreamInputChunk]:
-        yield "hello"
         extra_content[AI_RUN_METADATA_KEY] = {"version": 1, "usage": {"total_tokens": 10}}
+        yield "hello"
 
     outcome = await send_streaming_response(
         provenance=UNRESTRICTED_OUTPUT,
@@ -726,7 +667,7 @@ async def test_streaming_with_extra_content_metadata() -> None:
         **reply_hooks(),
     )
 
-    event_id = outcome.last_physical_stream_event_id
+    event_id = outcome.event_id
     assert event_id is not None
     target_content = client.messages_sent[-1][2].get("m.new_content", client.messages_sent[-1][2])
     assert target_content[AI_RUN_METADATA_KEY]["usage"]["total_tokens"] == 10
@@ -759,7 +700,7 @@ async def test_structured_stream_chunk_does_not_drop_trace_on_stale_snapshot() -
         **reply_hooks(),
     )
 
-    event_id = outcome.last_physical_stream_event_id
+    event_id = outcome.event_id
     assert event_id is not None
     target_content = client.messages_sent[-1][2].get("m.new_content", client.messages_sent[-1][2])
     assert _TOOL_TRACE_KEY in target_content
@@ -791,11 +732,10 @@ async def test_replacement_streaming_preserves_text_on_tool_completion() -> None
         **reply_hooks(),
     )
 
-    event_id = outcome.last_physical_stream_event_id
-    accumulated = outcome.rendered_body
+    event_id = outcome.event_id
+    accumulated = outcome.span.text
     assert event_id is not None
     # The accumulated text must still contain the tool marker, not be empty
-    assert accumulated is not None
     assert "save_file" in accumulated
     assert accumulated.strip() != ""
 
@@ -822,9 +762,9 @@ async def test_replacement_streaming_tool_start_preserves_prior_visible_text() -
         streaming_cls=ReplacementStreamingResponse,
         **reply_hooks(),
     )
-    accumulated = outcome.canonical_final_body_candidate or outcome.rendered_body or ""
+    accumulated = outcome.span.text
 
-    assert outcome.last_physical_stream_event_id is not None
+    assert outcome.event_id is not None
     assert accumulated.startswith("hello")
     assert "save_file" in accumulated
 
@@ -859,18 +799,12 @@ async def test_replacement_streaming_preserves_visible_tool_marker_across_snapsh
         streaming_cls=ReplacementStreamingResponse,
         **reply_hooks(),
     )
-    accumulated = outcome.canonical_final_body_candidate or outcome.rendered_body or ""
+    accumulated = outcome.span.text
 
-    assert outcome.last_physical_stream_event_id is not None
+    assert outcome.event_id is not None
     assert accumulated.startswith("hello world")
     assert "save_file" in accumulated
     assert "⏳" not in accumulated
-
-    target_content = client.messages_sent[-1][2].get("m.new_content", client.messages_sent[-1][2])
-    assert target_content["body"].startswith("hello world")
-    shown = tool_markers_in_text(target_content)["body"]
-    assert "save_file" in shown
-    assert "⏳" not in shown
 
 
 @pytest.mark.asyncio
@@ -899,10 +833,10 @@ async def test_hidden_tool_calls_coalesce_placeholder_spacing() -> None:
         **reply_hooks(),
     )
 
-    event_id = outcome.last_physical_stream_event_id
-    accumulated = outcome.rendered_body
+    event_id = outcome.event_id
+    accumulated = outcome.span.text
     assert event_id is not None
-    assert accumulated is not None
     assert accumulated == "Done"
     bodies = [content.get("m.new_content", content)["body"] for _, _, content in client.messages_sent]
-    assert bodies == ["Thinking...", "Done"]
+    assert bodies[0] == "Thinking..."
+    assert all(body in {"Thinking...", "Done"} for body in bodies)

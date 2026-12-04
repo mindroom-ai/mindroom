@@ -29,7 +29,7 @@ from mindroom.constants import (
     STREAM_VISIBLE_BODY_KEY,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.final_delivery import Completed, FinalDeliveryOutcome, StreamTransportOutcome
+from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.interrupted_replay import (
     InterruptedReplaySnapshot,
     _render_interrupted_replay_content,
@@ -47,7 +47,7 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
-from mindroom.reply_presentation import render_body
+from mindroom.reply_presentation import Segment, render_body
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
@@ -62,6 +62,7 @@ from mindroom.streaming import (
     PausePresentationError,
     ProgressPermission,
     ReplacementStreamingResponse,
+    StreamCompletion,
     StreamingDeliveryError,
     StreamingPresentation,
     StreamingResponse,
@@ -682,11 +683,6 @@ class TestStreamingBehavior:
         # NOW it should send an edit
         assert mock_client.room_send.call_count == 2
 
-        # Force finalize
-        await streaming.finalize(mock_client)
-        # Should send final edit
-        assert mock_client.room_send.call_count >= 2
-
         # Check the final content
         assert streaming.accumulated_text == "Hello world!"
 
@@ -722,7 +718,7 @@ class TestStreamingBehavior:
             target=MessageTarget.resolve("!test:localhost", "$thread_123", "$original_123"),
             config=self.config,
             runtime_paths=runtime_paths_for(self.config),
-            **FakeReplyRecords(edit=mock_edit).hooks(),
+            **FakeReplyRecords().hooks(),
         )
         streaming.event_id = "$stream_123"
         streaming.accumulated_text = "x" * 40000
@@ -750,10 +746,6 @@ class TestStreamingBehavior:
             assert await streaming._send_or_edit_message(mock_client)
             assert mock_edit.await_count == 2
 
-            streaming.accumulated_text += " final"
-            await streaming.finalize(mock_client)
-            assert mock_edit.await_count == 3
-
     @pytest.mark.asyncio
     async def test_rate_limited_oversized_nonterminal_edit_resolves_capture_completion(self) -> None:
         """Skipping an oversized in-progress edit should still unblock capture waiters."""
@@ -767,7 +759,7 @@ class TestStreamingBehavior:
         )
         streaming.event_id = "$stream_123"
         streaming.accumulated_text = "x" * 40000
-        streaming._send_content = AsyncMock(return_value=True)
+        streaming._edit_existing_content = AsyncMock(return_value=True)
         capture_completion = asyncio.get_running_loop().create_future()
 
         with patch("mindroom.matrix.large_messages.monotonic", side_effect=[100.0, 101.0]):
@@ -779,7 +771,7 @@ class TestStreamingBehavior:
                 capture_completions=(capture_completion,),
             )
 
-        assert streaming._send_content.await_count == 1
+        assert streaming._edit_existing_content.await_count == 1
         assert capture_completion.done()
         assert capture_completion.result() is None
 
@@ -1025,20 +1017,15 @@ class TestStreamingBehavior:
 
             with patch("mindroom.streaming.time.time", side_effect=[100.0, 100.0, 100.0, 100.0, 100.0]):
                 await _consume_streaming_chunks_for_test(mock_client, response_stream(), streaming)
-            await streaming.finalize(mock_client)
-
-            assert mock_client.room_send.call_count == 2
+            assert mock_client.room_send.call_count == 1
             return [_shown_body(call.kwargs["content"]) for call in mock_client.room_send.call_args_list]
 
         visible_bodies = await run_case(show_tool_calls=True)
         assert visible_bodies[0].startswith("Hello, this is a partial wo")
         assert "search_web" in visible_bodies[0]
-        assert visible_bodies[1].startswith("Hello, this is a partial wo")
-        assert "search_web" in visible_bodies[1]
 
         hidden_bodies = await run_case(show_tool_calls=False)
         assert hidden_bodies[0] == "Hello, this is a partial wo"
-        assert hidden_bodies[1] == "Hello, this is a partial wo"
 
     @pytest.mark.asyncio
     async def test_pre_tool_flush_does_not_double_emit_after_idle_gap(self) -> None:
@@ -1079,13 +1066,10 @@ class TestStreamingBehavior:
 
         with patch("mindroom.streaming.time.time", side_effect=[100.0, 100.0, 105.0, 105.0, 105.0]):
             await _consume_streaming_chunks_for_test(mock_client, response_stream(), streaming)
-        await streaming.finalize(mock_client)
-
-        assert mock_client.room_send.call_count == 2
+        assert mock_client.room_send.call_count == 1
         bodies = [_shown_body(call.kwargs["content"]) for call in mock_client.room_send.call_args_list]
         assert bodies[0].startswith("x" * 40)
         assert "search_web" in bodies[0]
-        assert "search_web" in bodies[1]
 
     @pytest.mark.asyncio
     async def test_visible_tool_start_does_not_block_subsequent_stream_events_on_matrix_send(self) -> None:
@@ -1613,17 +1597,17 @@ class TestStreamingBehavior:
         streaming.event_id = "$existing_event"
         streaming.stream_started_at = 100.0
         streaming.last_update = 100.0
-        streaming._send_content = AsyncMock(return_value=True)
+        streaming._edit_existing_content = AsyncMock(return_value=True)
 
         with patch("mindroom.streaming.time.time", side_effect=[100.0, 100.0]):
             await push_stream_chunk(streaming, "first", mock_client)
 
-        assert streaming._send_content.await_count == 0
+        assert streaming._edit_existing_content.await_count == 0
 
         with patch("mindroom.streaming.time.time", side_effect=[105.0, 105.0, 105.0]):
             await push_stream_chunk(streaming, " second", mock_client)
 
-        assert streaming._send_content.await_count == 1
+        assert streaming._edit_existing_content.await_count == 1
         assert streaming.last_delta_at == 105.0
         assert streaming.chars_since_last_update == 0
 
@@ -1980,7 +1964,7 @@ class TestStreamingBehavior:
         streaming.event_id = "$existing_event"
         streaming.stream_started_at = 100.0
         streaming.last_update = 100.0
-        streaming._send_content = AsyncMock(return_value=True)
+        streaming._edit_existing_content = AsyncMock(return_value=True)
 
         with patch("mindroom.streaming.time.time", side_effect=[100.0, 100.0]):
             await push_stream_chunk(streaming, "partial", mock_client)
@@ -1988,12 +1972,12 @@ class TestStreamingBehavior:
         with patch("mindroom.streaming.time.time", return_value=100.3):
             await streaming._throttled_send(mock_client)
 
-        assert streaming._send_content.await_count == 1
+        assert streaming._edit_existing_content.await_count == 1
 
         with patch("mindroom.streaming.time.time", side_effect=[100.35, 100.35, 100.35]):
             await push_stream_chunk(streaming, "!", mock_client)
 
-        assert streaming._send_content.await_count == 1
+        assert streaming._edit_existing_content.await_count == 1
 
     @pytest.mark.asyncio
     async def test_idle_flush_does_not_fire_during_steady_streaming(self) -> None:
@@ -2016,14 +2000,14 @@ class TestStreamingBehavior:
         streaming.event_id = "$existing_event"
         streaming.stream_started_at = 100.0
         streaming.last_update = 100.0
-        streaming._send_content = AsyncMock(return_value=True)
+        streaming._edit_existing_content = AsyncMock(return_value=True)
 
         clock = iter(100.0 + 0.03 * step for step in range(1, 80))
         with patch("mindroom.streaming.time.time", side_effect=lambda: next(clock)):
             for _ in range(20):
                 await push_stream_chunk(streaming, "a", mock_client)
 
-        assert streaming._send_content.await_count == 2
+        assert streaming._edit_existing_content.await_count == 2
 
     @pytest.mark.asyncio
     async def test_idle_flush_triggers_after_delta_gap(self) -> None:
@@ -2046,18 +2030,18 @@ class TestStreamingBehavior:
         streaming.event_id = "$existing_event"
         streaming.stream_started_at = 100.0
         streaming.last_update = 100.0
-        streaming._send_content = AsyncMock(return_value=True)
+        streaming._edit_existing_content = AsyncMock(return_value=True)
 
         with patch("mindroom.streaming.time.time", side_effect=[100.0, 100.05]):
             await push_stream_chunk(streaming, "partial", mock_client)
 
-        assert streaming._send_content.await_count == 0
+        assert streaming._edit_existing_content.await_count == 0
         assert streaming.last_delta_at == 100.0
 
         with patch("mindroom.streaming.time.time", return_value=100.3):
             await streaming._throttled_send(mock_client)
 
-        assert streaming._send_content.await_count == 1
+        assert streaming._edit_existing_content.await_count == 1
         assert streaming.chars_since_last_update == 0
 
     @pytest.mark.asyncio
@@ -2107,15 +2091,14 @@ class TestStreamingBehavior:
 
         with patch("mindroom.streaming.time.time", side_effect=[100.0, 100.0, 100.1, 100.1, 100.1]):
             await _consume_streaming_chunks_for_test(mock_client, response_stream(), streaming)
-        outcome = await streaming.finalize(mock_client)
+        completion = streaming.completion()
 
         assert streaming._send_or_edit_message.await_count == 1
         assert sent_bodies[0].startswith("x" * 40)
         assert "search_web" in sent_bodies[0]
-        # The terminal update the failed flush left owed still shows the marker.
-        assert outcome.rendered_body is not None
-        assert outcome.rendered_body.startswith("x" * 40)
-        assert "search_web" in outcome.rendered_body
+        # The failed flush leaves the raw marker in the completion, not in the acknowledged progress.
+        assert completion.span.text.startswith("x" * 40)
+        assert "search_web" in completion.span.text
 
     @pytest.mark.asyncio
     async def test_idle_does_not_fire_below_min_char_interval(self) -> None:
@@ -2138,7 +2121,7 @@ class TestStreamingBehavior:
         streaming.event_id = "$existing_event"
         streaming.stream_started_at = 100.0
         streaming.last_update = 100.0
-        streaming._send_content = AsyncMock(return_value=True)
+        streaming._edit_existing_content = AsyncMock(return_value=True)
 
         with patch("mindroom.streaming.time.time", side_effect=[100.0, 100.0]):
             await push_stream_chunk(streaming, "first", mock_client)
@@ -2146,7 +2129,7 @@ class TestStreamingBehavior:
         with patch("mindroom.streaming.time.time", side_effect=[100.3, 100.3, 100.3]):
             await push_stream_chunk(streaming, " second", mock_client)
 
-        assert streaming._send_content.await_count == 0
+        assert streaming._edit_existing_content.await_count == 0
 
     @pytest.mark.asyncio
     async def test_progress_hint_uses_shorter_interval(self) -> None:
@@ -2276,127 +2259,6 @@ class TestStreamingBehavior:
             await streaming._throttled_send(mock_client, progress_hint=True)
 
         assert mock_client.room_send.call_count == 1
-
-    @pytest.mark.asyncio
-    async def test_finalize_strips_marker_from_placeholder_only_stream(self) -> None:
-        """Finalize should edit out the in-progress marker even when no text was ever emitted."""
-        mock_client = _make_matrix_client_mock()
-        mock_response = MagicMock()
-        mock_response.__class__ = nio.RoomSendResponse
-        mock_response.event_id = "$placeholder_msg"
-        mock_client.room_send.return_value = mock_response
-        mock_edit = AsyncMock(
-            return_value=DeliveredMatrixEvent(
-                event_id="$placeholder_msg",
-                content_sent={"body": _PROGRESS_PLACEHOLDER},
-            ),
-        )
-
-        streaming = StreamingResponse(
-            provenance=UNRESTRICTED_OUTPUT,
-            target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
-            config=self.config,
-            runtime_paths=runtime_paths_for(self.config),
-            update_interval=5.0,
-            progress_update_interval=0.2,
-            **FakeReplyRecords(edit=mock_edit).hooks(),
-        )
-        # Simulate cold-start: progress hint created the initial placeholder
-        streaming.stream_started_at = 100.0
-        streaming.last_update = 100.0
-
-        with patch("mindroom.streaming.time.time", return_value=100.25):
-            await streaming._throttled_send(mock_client, progress_hint=True)
-
-        assert streaming.event_id == "$placeholder_msg"
-        assert mock_client.room_send.call_count == 1
-
-        # Verify the initial message has no in-progress marker (frontend shows animated indicator via stream_status)
-        initial_content = mock_client.room_send.call_args[1]["content"]
-        assert IN_PROGRESS_MARKER not in initial_content["body"]
-
-        # Now finalize with no text ever emitted
-        with patch("mindroom.streaming.edit_message_result", new=mock_edit):
-            await streaming.finalize(mock_client)
-
-        assert mock_edit.await_count == 1
-        final_body = mock_edit.await_args.args[3]["body"]
-        assert final_body == _PROGRESS_PLACEHOLDER
-        assert IN_PROGRESS_MARKER not in final_body
-
-    @pytest.mark.asyncio
-    async def test_finalize_does_not_overwrite_existing_message_without_placeholder(self) -> None:
-        """Finalize should not force a placeholder onto arbitrary existing messages."""
-        mock_client = _make_matrix_client_mock()
-        mock_edit = AsyncMock(
-            return_value=DeliveredMatrixEvent(
-                event_id="$existing_msg",
-                content_sent={"body": _PROGRESS_PLACEHOLDER},
-            ),
-        )
-        records = FakeReplyRecords(edit=mock_edit)
-
-        streaming = StreamingResponse(
-            provenance=UNRESTRICTED_OUTPUT,
-            target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
-            config=self.config,
-            runtime_paths=runtime_paths_for(self.config),
-            **records.hooks(),
-        )
-        # Existing event from edit/ack flows, but no placeholder progress was sent.
-        streaming.event_id = "$existing_msg"
-
-        with patch("mindroom.streaming.edit_message_result", new=mock_edit):
-            await streaming.finalize(mock_client)
-
-        assert mock_edit.await_count == 0
-        assert records.writes == []
-
-    @pytest.mark.asyncio
-    async def test_send_streaming_response_finalizes_adopted_placeholder_without_chunks(self) -> None:
-        """Adopted thinking placeholders should still get a terminal edit when no text arrives."""
-        mock_client = _make_matrix_client_mock()
-        edited_contents: list[tuple[dict[str, object], str]] = []
-
-        async def record_edit(
-            _client: object,
-            _room_id: str,
-            _event_id: str,
-            new_content: dict[str, object],
-            new_text: str,
-            **_kwargs: object,
-        ) -> DeliveredMatrixEvent:
-            edited_contents.append((new_content, new_text))
-            return DeliveredMatrixEvent(event_id="$edit", content_sent=dict(new_content))
-
-        async def empty_stream() -> AsyncIterator[str]:
-            if False:
-                yield ""
-            return
-
-        with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
-            outcome = await send_streaming_response(
-                provenance=UNRESTRICTED_OUTPUT,
-                client=mock_client,
-                target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
-                config=self.config,
-                runtime_paths=runtime_paths_for(self.config),
-                response_stream=empty_stream(),
-                existing_event_id="$thinking_123",
-                adopt_existing_placeholder=True,
-                **FakeReplyRecords(edit=record_edit).hooks(),
-            )
-
-        event_id = outcome.last_physical_stream_event_id
-        accumulated = outcome.rendered_body
-        assert event_id == "$thinking_123"
-        assert accumulated is not None
-        assert len(edited_contents) == 1
-        final_content, final_text = edited_contents[0]
-        assert final_text == _PROGRESS_PLACEHOLDER
-        assert final_content["body"] == _PROGRESS_PLACEHOLDER
-        assert final_content[STREAM_STATUS_KEY] == STREAM_STATUS_COMPLETED
-        assert "m.relates_to" not in final_content
 
     @pytest.mark.asyncio
     async def test_streaming_first_send_uses_resolved_thread_root(
@@ -2547,14 +2409,15 @@ class TestStreamingBehavior:
             )
             yield "stream chunk"
 
-        async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+        async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamCompletion:
             response_stream = args[4]
             chunks = [str(chunk) async for chunk in response_stream]
             body = "".join(chunks)
-            return StreamTransportOutcome(
-                last_physical_stream_event_id="$response",
-                rendered_body=body,
-                visible_body_state="visible_body",
+            return StreamCompletion(
+                span=Segment(kind="answer", text=body),
+                event_id="$response",
+                acknowledged_body=body,
+                acknowledged_visible_state="visible_body",
             )
 
         with (
@@ -2694,14 +2557,7 @@ class TestStreamingBehavior:
         assert IN_PROGRESS_MARKER not in content["body"]
         assert "Hello world" in content["body"]
 
-        # Finalize the message
-        await streaming.finalize(mock_client)
-
-        # Check the final message has no in-progress marker
-        final_call = mock_client.room_send.call_args_list[-1]
-        final_content = final_call[1]["content"]
-        assert IN_PROGRESS_MARKER not in final_content["body"]
-        assert "Hello world" in final_content["body"]
+        assert streaming.completion().span.text == "Hello world"
 
     @pytest.mark.asyncio
     async def test_process_shutdown_does_not_start_terminal_stream_edit(self) -> None:
@@ -2735,7 +2591,7 @@ class TestStreamingBehavior:
                 runtime_paths=runtime_paths_for(self.config),
                 response_stream=blocked_stream(),
                 existing_event_id="$thinking_123",
-                **FakeReplyRecords(edit=record_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         inbox = InboxResponses(
@@ -2816,7 +2672,7 @@ class TestStreamingBehavior:
                 runtime_paths=runtime_paths_for(self.config),
                 response_stream=cancelling_stream(),
                 visible_event_id_callback=visible_event_ids.append,
-                **FakeReplyRecords(send=send, edit=edit).hooks(),
+                **FakeReplyRecords(send=send).hooks(),
             )
 
         assert visible_event_ids == ["$stream-123"]
@@ -2869,7 +2725,7 @@ class TestStreamingBehavior:
                 runtime_paths=runtime_paths_for(self.config),
                 response_stream=failing_stream(),
                 existing_event_id="$thinking_123",
-                **FakeReplyRecords(edit=record_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         assert isinstance(exc_info.value.error, RuntimeError)
@@ -2925,7 +2781,7 @@ class TestStreamingBehavior:
                 response_stream=stream(),
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
-                **FakeReplyRecords(edit=record_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         assert isinstance(exc_info.value.error, RuntimeError)
@@ -2985,7 +2841,7 @@ class TestStreamingBehavior:
                 response_stream=stream(),
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
-                **FakeReplyRecords(edit=record_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         assert later_chunk_reached is False
@@ -3031,12 +2887,11 @@ class TestStreamingBehavior:
                 config=self.config,
                 runtime_paths=runtime_paths_for(self.config),
                 response_stream=stream(),
-                **FakeReplyRecords(send=record_send, edit=edit).hooks(),
+                **FakeReplyRecords(send=record_send).hooks(),
             )
 
-        assert outcome.last_physical_stream_event_id == "$event123"
-        assert outcome.failed is False
-        assert outcome.rendered_body == "hello"
+        assert outcome.event_id == "$event123"
+        assert outcome.acknowledged_body == "hello"
 
     @pytest.mark.asyncio
     async def test_worker_progress_delivery_failure_writes_no_undelivered_buffered_text(self) -> None:
@@ -3094,7 +2949,7 @@ class TestStreamingBehavior:
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
                 streaming_cls=_ImmediateStreamingResponse,
-                **FakeReplyRecords(edit=record_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         assert str(exc_info.value.error) == "edit blew up"
@@ -3142,14 +2997,14 @@ class TestStreamingBehavior:
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
                 streaming_cls=_ImmediateStreamingResponse,
-                **FakeReplyRecords(edit=record_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         assert str(exc_info.value.error) == "late edit blew up"
         assert edited_statuses == [STREAM_STATUS_STREAMING]
 
     @pytest.mark.asyncio
-    async def test_streaming_progress_edit_returning_none_is_not_committed_and_the_terminal_update_lands(self) -> None:
+    async def test_failed_progress_edit_is_not_acknowledged_in_the_completion(self) -> None:
         """A progress edit Matrix fails is not a success, yet the stream goes on and its terminal update lands."""
         mock_client = _make_matrix_client_mock()
 
@@ -3170,7 +3025,7 @@ class TestStreamingBehavior:
         async def stream() -> AsyncIterator[str]:
             yield "hello"
 
-        records = FakeReplyRecords(edit=record_edit)
+        records = FakeReplyRecords()
         with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
             outcome = await send_streaming_response(
                 provenance=UNRESTRICTED_OUTPUT,
@@ -3185,12 +3040,12 @@ class TestStreamingBehavior:
                 **records.hooks(),
             )
 
-        assert edited == [("hello", STREAM_STATUS_STREAMING), ("hello", STREAM_STATUS_COMPLETED)]
+        assert edited == [("hello", STREAM_STATUS_STREAMING)]
         # The failed edit never counts as delivered progress.
-        assert [write.kind for write in records.writes] == ["progress", "terminal"]
-        assert outcome.rendered_body == "hello"
-        assert outcome.visible_body_state == "visible_body"
-        assert not outcome.failed
+        assert [write.kind for write in records.writes] == ["progress"]
+        assert outcome.span.text == "hello"
+        assert outcome.acknowledged_body == _PROGRESS_PLACEHOLDER
+        assert outcome.acknowledged_visible_state == "placeholder_only"
 
     @pytest.mark.asyncio
     async def test_a_homeserver_blip_on_one_progress_edit_does_not_end_the_stream(self) -> None:
@@ -3229,7 +3084,7 @@ class TestStreamingBehavior:
             yield " now."
             await wait_for_edits(3)
 
-        records = FakeReplyRecords(edit=record_edit)
+        records = FakeReplyRecords()
         with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
             outcome = await send_streaming_response(
                 provenance=UNRESTRICTED_OUTPUT,
@@ -3249,13 +3104,11 @@ class TestStreamingBehavior:
             # The next edit carries the whole reply again, so the failed one's text is not lost.
             ("Checking the logs", STREAM_STATUS_STREAMING),
             ("Checking the logs now.", STREAM_STATUS_STREAMING),
-            ("Checking the logs now.", STREAM_STATUS_COMPLETED),
         ]
         delivered = [write.progress for write in records.writes if write.kind == "progress_delivered"]
         assert len(delivered) == 2
-        assert outcome.rendered_body == "Checking the logs now."
-        assert outcome.visible_body_state == "visible_body"
-        assert not outcome.failed
+        assert outcome.acknowledged_body == "Checking the logs now."
+        assert outcome.acknowledged_visible_state == "visible_body"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("accepted", [True, False], ids=["landed", "failed"])
@@ -3318,9 +3171,9 @@ class TestStreamingBehavior:
                 landed = await delivery
 
         assert landed is accepted
-        outcome = streaming._committed_outcome(None)
-        assert outcome.rendered_body == ("A" if accepted else "Thinking...")
-        assert outcome.visible_body_state == ("visible_body" if accepted else "placeholder_only")
+        outcome = streaming.completion()
+        assert outcome.acknowledged_body == ("A" if accepted else "Thinking...")
+        assert outcome.acknowledged_visible_state == ("visible_body" if accepted else "placeholder_only")
         assert streaming._committed_live_seq == (7 if accepted else -1)
         assert visible == (["A"] if accepted else [])
         assert streaming.accumulated_text == "A then B"
@@ -3379,7 +3232,7 @@ class TestStreamingBehavior:
         streaming.last_delta_at = 105.0
         streaming.accumulated_text = "first second"
         streaming.chars_since_last_update = len(streaming.accumulated_text)
-        streaming._send_content = AsyncMock(return_value=True)
+        streaming._edit_existing_content = AsyncMock(return_value=True)
 
         delivery_queue: asyncio.Queue[_DeliveryRequest | None] = asyncio.Queue()
         delivery_task = asyncio.create_task(_drive_stream_delivery(mock_client, streaming, delivery_queue))
@@ -3389,7 +3242,7 @@ class TestStreamingBehavior:
         with patch("mindroom.streaming.time.time", return_value=105.02):
             await _finish_delivery(delivery_queue, delivery_task)
 
-        assert streaming._send_content.await_count == 1
+        assert streaming._edit_existing_content.await_count == 1
         assert streaming.chars_since_last_update == 0
 
     @pytest.mark.asyncio
@@ -3488,7 +3341,7 @@ class TestStreamingBehavior:
                 existing_event_id="$stream",
                 adopt_existing_placeholder=True,
                 streaming_cls=RecordingStreamingResponse,
-                **FakeReplyRecords(edit=edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         with (
@@ -3561,7 +3414,7 @@ class TestStreamingBehavior:
                 existing_event_id="$stream",
                 adopt_existing_placeholder=True,
                 show_tool_calls=True,
-                **FakeReplyRecords(edit=edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         assert raised_pause.value is pause
@@ -3628,7 +3481,7 @@ class TestStreamingBehavior:
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
                 streaming_cls=_ImmediateStreamingResponse,
-                **FakeReplyRecords(edit=record_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         assert max_in_flight == 1
@@ -3690,7 +3543,7 @@ class TestStreamingBehavior:
                 runtime_paths=runtime_paths_for(self.config),
                 response_stream=stream(),
                 show_tool_calls=False,
-                **FakeReplyRecords(send=record_send, edit=record_edit).hooks(),
+                **FakeReplyRecords(send=record_send).hooks(),
             )
 
         assert notice_shown.is_set()
@@ -3807,9 +3660,9 @@ class TestStreamingBehavior:
             **reply_hooks(),
         )
 
-        assert outcome.last_physical_stream_event_id == "$warmup_stream_123"
-        assert outcome.rendered_body == "x" * 300
-        assert "Preparing isolated worker" not in outcome.rendered_body
+        assert outcome.event_id == "$warmup_stream_123"
+        assert outcome.acknowledged_body == "x" * 300
+        assert "Preparing isolated worker" not in outcome.span.text
 
     @pytest.mark.asyncio
     async def test_hidden_tool_mode_worker_warmup_uses_generic_copy(self) -> None:
@@ -3931,7 +3784,7 @@ class TestStreamingBehavior:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("terminal_kind", "expected_texts_after_warmup"),
-        [("cancel", []), ("complete", [_PROGRESS_PLACEHOLDER])],
+        [("cancel", []), ("complete", [])],
     )
     async def test_send_streaming_response_terminal_update_ignores_late_progress(
         self,
@@ -3940,7 +3793,7 @@ class TestStreamingBehavior:
     ) -> None:
         """Late worker progress after terminal shutdown must not re-add the warmup suffix.
 
-        A completed stream's terminal update drops the suffix; a cancelled stream writes nothing after it.
+        Neither a completed nor a cancelled stream writes after its tasks drain.
         """
         mock_client = _make_matrix_client_mock()
         captured_texts: list[str] = []
@@ -4021,7 +3874,7 @@ class TestStreamingBehavior:
                         response_stream=stream(),
                         existing_event_id="$thinking_123",
                         adopt_existing_placeholder=True,
-                        **FakeReplyRecords(edit=record_edit).hooks(),
+                        **FakeReplyRecords().hooks(),
                     )
             else:
                 await send_streaming_response(
@@ -4033,7 +3886,7 @@ class TestStreamingBehavior:
                     response_stream=stream(),
                     existing_event_id="$thinking_123",
                     adopt_existing_placeholder=True,
-                    **FakeReplyRecords(edit=record_edit).hooks(),
+                    **FakeReplyRecords().hooks(),
                 )
 
         assert late_event_thread is not None
@@ -4126,7 +3979,7 @@ class TestStreamingBehavior:
                 response_stream=failing_stream(),
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
-                **FakeReplyRecords(edit=record_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         assert late_event_thread is not None
@@ -4340,9 +4193,7 @@ class TestStreamingBehavior:
             )
 
         await _consume_streaming_chunks_for_test(mock_client, response_stream(), streaming)
-        await streaming.finalize(mock_client)
-
-        assert mock_client.room_send.call_count == 2
+        assert mock_client.room_send.call_count == 1
         first_body = _shown_body(mock_client.room_send.call_args_list[0].kwargs["content"])
         assert "save_file" in first_body
         assert "Worker startup failed" not in first_body
@@ -4392,9 +4243,7 @@ class TestStreamingBehavior:
 
         with patch("mindroom.streaming.time.time", return_value=100.25):
             await _consume_streaming_chunks_for_test(mock_client, response_stream(), streaming)
-        await streaming.finalize(mock_client)
-
-        assert mock_client.room_send.call_count == 2
+        assert mock_client.room_send.call_count == 1
         first_body = _shown_body(mock_client.room_send.call_args_list[0].kwargs["content"])
         assert first_body == "Thinking..."
 
@@ -4533,8 +4382,8 @@ class TestStreamingConfig:
             **reply_hooks(),
         )
 
-        event_id = outcome.last_physical_stream_event_id
-        text = outcome.rendered_body
+        event_id = outcome.event_id
+        text = outcome.acknowledged_body
         assert event_id == "$cfg_test"
         assert text is not None
         assert text == "hello"
@@ -4578,39 +4427,6 @@ class TestStreamingConfig:
         # interval_ramp_seconds=0 should be valid (disables ramp)
         sc = StreamingConfig(interval_ramp_seconds=0)
         assert sc.interval_ramp_seconds == 0
-
-
-class TestTerminalEditDurability:
-    """The edit that carries a streamed answer goes through the reply's records."""
-
-    @pytest.mark.asyncio
-    async def test_a_completed_stream_edits_through_the_durable_sender(self, tmp_path: Path) -> None:
-        """The last edit of a finished stream is what made the answer visible.
-
-        Nothing else delivers it, so if this edit is not recorded the answer
-        has no durable existence and a crash loses it silently.
-        """
-        delivered = DeliveredMatrixEvent(event_id="$visible", content_sent={"body": "the answer"})
-        records = FakeReplyRecords(edit=AsyncMock(return_value=delivered))
-        config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-        streaming = StreamingResponse(
-            provenance=UNRESTRICTED_OUTPUT,
-            target=MessageTarget.resolve("!test:localhost", None, "$root"),
-            config=config,
-            runtime_paths=runtime_paths_for(config),
-            **records.hooks(),
-        )
-        streaming.event_id = "$visible"
-        streaming.accumulated_text = "the answer"
-
-        with patch("mindroom.streaming.edit_message_result", AsyncMock(return_value=delivered)) as direct:
-            await streaming.finalize(AsyncMock())
-
-        [terminal] = records.writes
-        assert (terminal.kind, terminal.event_id) == ("terminal", "$visible"), (
-            "a completed stream's terminal edit bypassed the durable sender"
-        )
-        direct.assert_not_awaited()
 
 
 class TestStreamTransportStopsWithItsMembership:
@@ -4683,131 +4499,6 @@ class TestStreamTransportStopsWithItsMembership:
 
         assert sent
         direct.assert_awaited()
-
-    @pytest.mark.asyncio
-    async def test_a_terminal_edit_is_not_gated_by_the_membership(self, tmp_path: Path) -> None:
-        """The answer's own edit is the outbox's to refuse, not this gate's.
-
-        The outbox knows the difference between refusing an answer and
-        stranding one the homeserver may already hold; this gate does not, and
-        blocking an attempted row's retry here would leave that answer visible
-        and permanently unacknowledged.
-        """
-        delivered = DeliveredMatrixEvent(event_id="$visible", content_sent={"body": "the answer"})
-        records = FakeReplyRecords(edit=AsyncMock(return_value=delivered))
-        streaming = self._streaming(tmp_path, membership_is_current=False, records=records)
-        streaming.event_id = "$visible"
-        streaming.accumulated_text = "the answer"
-
-        with patch("mindroom.streaming.edit_message_result", AsyncMock()) as direct:
-            await streaming.finalize(AsyncMock())
-
-        assert [write.kind for write in records.writes] == ["terminal"]
-        direct.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_the_final_transform_shapes_the_terminal_payload_not_a_later_edit(tmp_path: Path) -> None:
-    """The transform runs before the terminal payload, so no second edit is owed.
-
-    Applying it afterwards meant editing the message again, outside the outbox
-    and after the durable row was acknowledged: the row held the raw answer
-    while the room showed the transformed one, and a crash between the two left
-    the room raw for good. Running it here makes the frozen payload and the
-    visible body the same text by construction.
-    """
-    transformed: list[str] = []
-
-    async def transform(response_text: str) -> str:
-        transformed.append(response_text)
-        return f"{response_text} (transformed)"
-
-    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    streaming = StreamingResponse(
-        provenance=UNRESTRICTED_OUTPUT,
-        target=MessageTarget.resolve("!room:localhost", None, "$src"),
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        final_text_transform=transform,
-        **reply_hooks(),
-    )
-    streaming.accumulated_text = "raw answer"
-
-    prepared = await streaming._prepare_delivery_async(
-        is_final=True,
-        allow_empty_progress=False,
-    )
-
-    assert transformed == ["raw answer"]
-    assert prepared is not None
-    # Every derived field follows the transformed text, with nothing rebuilt.
-    assert "transformed" in prepared.content["body"]
-    assert "transformed" in prepared.display_text
-
-
-@pytest.mark.asyncio
-async def test_a_progressive_payload_is_never_transformed(tmp_path: Path) -> None:
-    """Only the answer is transformed; in-flight frames are transport."""
-    calls: list[str] = []
-
-    async def transform(response_text: str) -> str:
-        calls.append(response_text)
-        return "should not be used"
-
-    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    streaming = StreamingResponse(
-        provenance=UNRESTRICTED_OUTPUT,
-        target=MessageTarget.resolve("!room:localhost", None, "$src"),
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        final_text_transform=transform,
-        **reply_hooks(),
-    )
-    streaming.accumulated_text = "partial"
-
-    prepared = await streaming._prepare_delivery_async(
-        is_final=False,
-        allow_empty_progress=True,
-    )
-
-    assert calls == []
-    assert prepared is not None
-    assert "should not be used" not in prepared.content["body"]
-
-
-@pytest.mark.asyncio
-async def test_a_failing_final_transform_still_delivers_the_streamed_answer(tmp_path: Path) -> None:
-    """Shaping the answer is an improvement, not a precondition for sending it.
-
-    The streamed text is already correct and already on screen by this point. A
-    transform that raises must therefore cost nothing but the shaping -- the
-    terminal payload falls back to what the stream produced, rather than the
-    turn delivering nothing at all.
-    """
-
-    async def failing_transform(response_text: str) -> str:
-        del response_text
-        msg = "hook exploded"
-        raise RuntimeError(msg)
-
-    config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    streaming = StreamingResponse(
-        provenance=UNRESTRICTED_OUTPUT,
-        target=MessageTarget.resolve("!room:localhost", None, "$src"),
-        config=config,
-        runtime_paths=runtime_paths_for(config),
-        final_text_transform=failing_transform,
-        **reply_hooks(),
-    )
-    streaming.accumulated_text = "the streamed answer"
-
-    prepared = await streaming._prepare_delivery_async(
-        is_final=True,
-        allow_empty_progress=False,
-    )
-
-    assert prepared is not None
-    assert "the streamed answer" in prepared.content["body"]
 
 
 def _sending_client_mock() -> AsyncMock:
@@ -4978,7 +4669,7 @@ async def test_tool_markers_strip_to_clean_wire_body_without_blank_lines(
         **reply_hooks(),
     )
     await _consume_streaming_chunks_for_test(mock_client, stream(), streaming)
-    prepared = await streaming._prepare_delivery_async(is_final=True, allow_empty_progress=False)
+    prepared = await streaming._prepare_delivery_async(allow_empty_progress=False)
     assert prepared is not None
     streamed_wire = tool_markers_out_of_text(prepared.content)
     assert streamed_wire["body"] == expected_body
@@ -5094,7 +4785,7 @@ async def test_tool_marker_edge_cases_hidden_progress_replacement_and_teams(tmp_
         replacement,
     )
     assert replacement.accumulated_text == f"{inline_sentence}\n\n🔧 `read` [1]"
-    prepared_rep = await replacement._prepare_delivery_async(is_final=True, allow_empty_progress=False)
+    prepared_rep = await replacement._prepare_delivery_async(allow_empty_progress=False)
     assert prepared_rep is not None
     rep_wire = tool_markers_out_of_text(prepared_rep.content)
     assert rep_wire["body"] == inline_sentence
@@ -5272,7 +4963,7 @@ async def test_streaming_tool_calls_only_progress_edit_sends_thinking_placeholde
         _aiter(*_tool_pair("call-1", "read_file"), ToolStarted(pending_call)),
         streaming,
     )
-    prepared = await streaming._prepare_delivery_async(is_final=False, allow_empty_progress=False)
+    prepared = await streaming._prepare_delivery_async(allow_empty_progress=False)
     assert prepared is not None
     assert prepared.content["body"] == "🔧 `read_file` [1]\n\n🔧 `shell` [2] ⏳"
 

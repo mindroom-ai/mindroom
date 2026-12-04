@@ -1427,7 +1427,7 @@ class TestStreamingResponseRoomMode:
         sr.accumulated_text = "Hello!"
 
         client = AsyncMock()
-        await sr.finalize(client)
+        await sr._send_or_edit_message(client)
 
         assert captured["m.relates_to"] == {"io.mindroom.in_reply_to": {"event_id": "$event123"}}
 
@@ -1452,7 +1452,7 @@ class TestStreamingResponseRoomMode:
         sr.accumulated_text = "Hello!"
 
         client = AsyncMock()
-        await sr.finalize(client)
+        await sr._send_or_edit_message(client)
 
         assert "m.relates_to" in captured
         assert captured["m.relates_to"]["rel_type"] == "m.thread"
@@ -1504,7 +1504,7 @@ class TestSendStreamingResponseRoomMode:
                 runtime_paths_for(config),
                 empty_stream(),
                 provenance=UNRESTRICTED_OUTPUT,
-                **FakeReplyRecords(send=mock_send, edit=mock_edit).hooks(),
+                **FakeReplyRecords(send=mock_send).hooks(),
             )
 
         assert captured["m.relates_to"] == {

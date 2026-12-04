@@ -21,7 +21,6 @@ from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
     FinalDeliveryRequest,
-    FinalizeStreamedResponseRequest,
     ResponseIdentity,
 )
 from mindroom.dispatch_source import EDIT_SOURCE_KIND, MESSAGE_SOURCE_KIND
@@ -32,7 +31,6 @@ from mindroom.final_delivery import (
     FailureCause,
     FinalDeliveryOutcome,
     Owed,
-    StreamTransportOutcome,
     Suppressed,
     Suppression,
 )
@@ -57,9 +55,11 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
+from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import ResponseHookService, ResponseLifecycle, ResponseLifecycleDeps
 from mindroom.response_sources import Owned, ResponseSources
+from mindroom.streaming import StreamCompletion
 from mindroom.turn_record import TurnRecord
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import _hook_plugin as _plugin
@@ -990,16 +990,16 @@ async def test_final_only_provider_runs_before_response_then_after_response_once
     object.__setattr__(gateway, "edit_text", AsyncMock(return_value=True))
 
     async with _code_span(principal, placeholder_event_id="$thinking"):
-        outcome = await gateway.finalize_streamed_response(
-            FinalizeStreamedResponseRequest(
+        outcome = await gateway.deliver_final(
+            FinalDeliveryRequest(
                 target=MessageTarget.resolve("!room:localhost", None, "$event"),
-                stream_transport_outcome=StreamTransportOutcome(
-                    last_physical_stream_event_id="$thinking",
-                    rendered_body="Thinking...",
-                    visible_body_state="placeholder_only",
+                stream_completion=StreamCompletion(
+                    span=Segment(kind="answer", text=""),
+                    event_id="$thinking",
+                    acknowledged_body="Thinking...",
+                    acknowledged_visible_state="placeholder_only",
                     canonical_final_body_candidate="final body",
                 ),
-                initial_delivery_kind="sent",
                 identity=ResponseIdentity(
                     response_kind="ai",
                     response_envelope=_envelope(),
@@ -1010,7 +1010,6 @@ async def test_final_only_provider_runs_before_response_then_after_response_once
                 tool_trace=None,
                 extra_content=None,
                 existing_event_id="$thinking",
-                existing_event_is_placeholder=True,
             ),
         )
 

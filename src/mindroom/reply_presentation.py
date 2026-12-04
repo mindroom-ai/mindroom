@@ -244,6 +244,28 @@ def with_display_body(presentation: Presentation, body: str, trace: tuple[ToolTr
     return replace(presentation, segments=(Segment(kind="answer", text=body, tool_trace=trace),), trailing_note=None)
 
 
+def render_stream_body(
+    presentation: Presentation,
+    span: Segment,
+    *,
+    has_base: bool,
+) -> tuple[str, tuple[ToolTraceEntry, ...]]:
+    """Render the entire streamed answer without trimming the active span's open end."""
+    if not has_base:
+        return span.text, span.tool_trace
+    body, trace = render_body(presentation)
+    stripped = span.text.rstrip()
+    if (
+        presentation.trailing_note is None
+        and presentation.segments
+        and presentation.segments[-1] is span
+        and stripped
+        and stripped != presentation.placeholder
+    ):
+        body += span.text[len(stripped) :]
+    return body, trace
+
+
 def _terminal_status(state: str) -> Literal["completed", "cancelled", "error"]:
     if state == "completed":
         return "completed"

@@ -4663,8 +4663,6 @@ depends_on = [
 path = "mindroom.delivery_gateway"
 depends_on = [
     "mindroom.ai_run_metadata",
-    "mindroom.cancellation",
-    "mindroom.failure_text",
     "mindroom.live_frames.frames",
     "mindroom.matrix.provenance",
     "mindroom.response_lifecycle",
@@ -9859,8 +9857,6 @@ depends_on = [
     "mindroom.live_frames.frames",
     "mindroom.live_frames.publisher",
     "mindroom.live_frames.transport",
-    "mindroom.error_handling",
-    "mindroom.final_delivery",
     "mindroom.logging_config",
     "mindroom.timing",
 ]

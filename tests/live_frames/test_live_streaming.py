@@ -37,6 +37,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import Presentation, Segment, after_restart, render_body
 from mindroom.streaming import (
     PROGRESS_PLACEHOLDER,
+    StreamCompletion,
     StreamingLifecycleSuspensionError,
     StreamingResponse,
     send_streaming_response,
@@ -55,12 +56,15 @@ from tests.test_reply_endings_characterization import (  # noqa: F401 - echo_too
     _turn,
     echo_tool,
 )
+from tests.test_streaming_finalize import _delivery_gateway, _reply_span, _stream_request
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
     from pathlib import Path
 
     import nio
+
+    from mindroom.event_journal import EventJournalStore
 
 _ROOM_ID = "!room:localhost"
 
@@ -137,17 +141,7 @@ def _records() -> FakeReplyRecords:
     async def send(_client: object, _room_id: str, content: dict[str, Any]) -> DeliveredMatrixEvent:
         return await _deliver(content)
 
-    async def edit(
-        _client: object,
-        _room_id: str,
-        _event_id: str,
-        content: dict[str, Any],
-        _text: str,
-        **_kwargs: object,
-    ) -> DeliveredMatrixEvent:
-        return await _deliver(content)
-
-    return FakeReplyRecords(send=send, edit=edit)
+    return FakeReplyRecords(send=send)
 
 
 async def _stream(
@@ -177,11 +171,10 @@ async def _run(
     compactions: ReplyCompactions | None = None,
     base_presentation: Presentation | None = None,
     placeholder_ready: Callable[[], Awaitable[bool]] | None = None,
-    allow_new_terminal_message: Callable[[], bool] | None = None,
     client: nio.AsyncClient | None = None,
-) -> None:
+) -> StreamCompletion:
     with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=edits.edit)):
-        await send_streaming_response(
+        return await send_streaming_response(
             client or make_matrix_client_mock(user_id="@mindroom_code:localhost"),
             MessageTarget.resolve(_ROOM_ID, None, "$question"),
             config,
@@ -194,16 +187,8 @@ async def _run(
             compactions=compactions,
             base_presentation=base_presentation,
             placeholder_ready=placeholder_ready,
-            allow_new_terminal_message=allow_new_terminal_message,
             **records.hooks(),
         )
-
-
-def _terminal(records: FakeReplyRecords) -> dict[str, Any]:
-    terminal = [write for write in records.writes if write.kind == "terminal"]
-    assert len(terminal) == 1
-    assert terminal[0].content is not None
-    return terminal[0].content
 
 
 @pytest.mark.asyncio
@@ -212,7 +197,7 @@ async def test_frames_carry_progress_and_durable_edits_wait_for_the_checkpoint(t
     records, edits = _records(), _Edits()
     # Without frames, this ramp would edit the message after every chunk.
     config = _config(tmp_path, min_update_interval=0.01, interval_ramp_seconds=60)
-    await _run(config, _stream("Hello", 0.05, " world", 0.05, "!", 0.05), records, edits)
+    completion = await _run(config, _stream("Hello", 0.05, " world", 0.05, "!", 0.05), records, edits)
 
     assert edits.contents == []
     assert frames.sent[0]["seq"] == 0
@@ -225,9 +210,8 @@ async def test_frames_carry_progress_and_durable_edits_wait_for_the_checkpoint(t
         splice = frame["delta"]["md"]
         final_md = final_md[: splice["at"]] + splice["ins"] + final_md[splice["at"] + splice["del"] :]
     assert final_md == "Hello world!"
-    terminal = _terminal(records)
-    assert terminal["body"] == "Hello world!"
-    assert terminal["io.mindroom.live_checkpoint"] == {"sid": frames.sent[-1]["sid"], "seq": frames.sent[-1]["seq"]}
+    assert completion.span.text == "Hello world!"
+    assert completion.live_checkpoint == {"sid": frames.sent[-1]["sid"], "seq": frames.sent[-1]["seq"]}
 
 
 @pytest.mark.asyncio
@@ -235,20 +219,17 @@ async def test_reasoning_streams_live_and_the_final_event_keeps_it(tmp_path: Pat
     """Reasoning never enters the answer text; frames show it, and the terminal update keeps it with its duration."""
     records, edits = _records(), _Edits()
     stream = _stream("Answer", 0.03, ReasoningDelta("Checking the cache"), 0.05, " is ready.", 0.05)
-    await _run(_config(tmp_path), stream, records, edits)
+    completion = await _run(_config(tmp_path), stream, records, edits)
 
-    terminal = _terminal(records)
-    assert terminal["body"] == "Answer is ready."
-    assert terminal["io.mindroom.reasoning"]["text"] == "Checking the cache"
-    assert terminal["io.mindroom.reasoning"]["duration_ms"] >= 40
+    assert completion.span.text == "Answer is ready."
+    assert (completion.reasoning_content or {})["text"] == "Checking the cache"
+    assert (completion.reasoning_content or {})["duration_ms"] >= 40
     shown = [
         frame.get("snapshot", {}).get("reasoning") or frame.get("delta", {}).get("reasoning") for frame in frames.sent
     ]
     assert any(shown)
     assert all("io.mindroom.reasoning" not in content for content in edits.contents)
-    assert all(
-        "io.mindroom.reasoning" not in (write.content or {}) for write in records.writes if write.kind != "terminal"
-    )
+    assert all("io.mindroom.reasoning" not in (write.content or {}) for write in records.writes)
 
 
 def _reasoning_segment_stream() -> AsyncIterator[Any]:
@@ -280,9 +261,15 @@ def _live_list(sent: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
 async def test_reasoning_segments_record_where_each_began(tmp_path: Path, frames: _Frames) -> None:
     """Each reasoning segment keeps its UTF-16 start, the tool calls before it, and its own duration."""
     records, edits = _records(), _Edits()
-    await _run(_config(tmp_path), _reasoning_segment_stream(), records, edits, placeholder_event_id="$placeholder")
+    completion = await _run(
+        _config(tmp_path),
+        _reasoning_segment_stream(),
+        records,
+        edits,
+        placeholder_event_id="$placeholder",
+    )
 
-    reasoning = _terminal(records)["io.mindroom.reasoning"]
+    reasoning = completion.reasoning_content or {}
     assert reasoning["text"] == "🙂 first\n\nsecond"
     segments = reasoning["segments"]
     assert [(segment["start"], segment["after_tool"]) for segment in segments] == [
@@ -301,7 +288,7 @@ async def test_reasoning_segments_record_where_each_began(tmp_path: Path, frames
 async def test_reasoning_segments_anchor_to_the_top_when_tool_calls_are_hidden(tmp_path: Path, frames: _Frames) -> None:
     """Without tool-call markers in the body, every segment sits at the top of the reply."""
     records, edits = _records(), _Edits()
-    await _run(
+    completion = await _run(
         _config(tmp_path),
         _reasoning_segment_stream(),
         records,
@@ -310,7 +297,7 @@ async def test_reasoning_segments_anchor_to_the_top_when_tool_calls_are_hidden(t
         show_tool_calls=False,
     )
 
-    segments = _terminal(records)["io.mindroom.reasoning"]["segments"]
+    segments = (completion.reasoning_content or {})["segments"]
     assert len(segments) == 2
     assert all(segment["after_tool"] == 0 for segment in segments)
     assert all(segment["after_tool"] == 0 for segment in _live_list(frames.sent, "segments"))
@@ -342,9 +329,9 @@ async def test_empty_reasoning_deltas_open_no_segment(tmp_path: Path, frames: _F
         " ready.",
         0.03,
     )
-    await _run(_config(tmp_path), stream, records, edits, placeholder_event_id="$placeholder")
+    completion = await _run(_config(tmp_path), stream, records, edits, placeholder_event_id="$placeholder")
 
-    reasoning = _terminal(records)["io.mindroom.reasoning"]
+    reasoning = completion.reasoning_content or {}
     assert reasoning["text"] == "a\n\nb"
     assert [(segment["start"], segment["after_tool"]) for segment in reasoning["segments"]] == [(0, 1), (3, 1)]
     assert _live_list(frames.sent, "segments") == [{"start": 0, "after_tool": 1}, {"start": 3, "after_tool": 1}]
@@ -374,9 +361,9 @@ async def test_reasoning_after_two_tool_calls_anchors_after_the_second(tmp_path:
         "Answer.",
         0.03,
     )
-    await _run(_config(tmp_path), stream, records, edits, placeholder_event_id="$placeholder")
+    completion = await _run(_config(tmp_path), stream, records, edits, placeholder_event_id="$placeholder")
 
-    (segment,) = _terminal(records)["io.mindroom.reasoning"]["segments"]
+    (segment,) = (completion.reasoning_content or {})["segments"]
     assert (segment["start"], segment["after_tool"]) == (0, 2)
     assert _live_list(frames.sent, "segments") == [{"start": 0, "after_tool": 2}]
 
@@ -385,10 +372,11 @@ async def test_reasoning_after_two_tool_calls_anchors_after_the_second(tmp_path:
 async def test_a_reasoning_segment_open_at_the_end_gets_its_duration(tmp_path: Path, frames: _Frames) -> None:
     """A stream that ends while reasoning closes that segment before the terminal update records it."""
     records, edits = _records(), _Edits()
-    await _run(_config(tmp_path), _stream("Answer", 0.03, ReasoningDelta("Still thinking"), 0.05), records, edits)
+    stream = _stream("Answer", 0.03, ReasoningDelta("Still thinking"), 0.05)
+    completion = await _run(_config(tmp_path), stream, records, edits)
 
     assert frames.sent
-    (segment,) = _terminal(records)["io.mindroom.reasoning"]["segments"]
+    (segment,) = (completion.reasoning_content or {})["segments"]
     assert isinstance(segment["duration_ms"], int)
     assert segment["duration_ms"] >= 40
 
@@ -398,7 +386,7 @@ async def test_reasoning_time_starts_when_the_provider_says_reasoning_began(tmp_
     """A provider that sends reasoning only after the model finished it says when it began, and the duration counts it."""
     records, edits = _records(), _Edits()
     began = time.monotonic() - 3.0
-    await _run(
+    completion = await _run(
         _config(tmp_path),
         _stream(ReasoningDelta("Planned", started_at=began), 0.02, "Done.", 0.02),
         records,
@@ -406,7 +394,7 @@ async def test_reasoning_time_starts_when_the_provider_says_reasoning_began(tmp_
     )
 
     assert frames.sent
-    assert _terminal(records)["io.mindroom.reasoning"]["duration_ms"] >= 3000
+    assert (completion.reasoning_content or {})["duration_ms"] >= 3000
 
 
 class _Compaction:
@@ -481,7 +469,9 @@ async def test_compaction_after_two_tool_calls_anchors_after_the_shown_ones(
         compactions=recorder,
     )
 
-    [entry] = _terminal(records)[COMPACTIONS_CONTENT_KEY]
+    compactions = recorder.content()
+    assert compactions is not None
+    [entry] = compactions
     [live_entry] = _live_list(frames.sent, "compactions")
     assert live_entry["status"] == "success"
     assert entry["after_tool"] == live_entry["after_tool"] == after_tool
@@ -520,7 +510,7 @@ async def test_compaction_in_a_resumed_reply_anchors_after_the_resumed_tools(
         "Hello @alice:matrix.org ",
         0.05,
     )
-    await _run(
+    completion = await _run(
         _config(tmp_path),
         stream,
         records,
@@ -531,9 +521,10 @@ async def test_compaction_in_a_resumed_reply_anchors_after_the_resumed_tools(
         base_presentation=base_presentation,
     )
 
-    terminal = _terminal(records)
-    [entry] = terminal[COMPACTIONS_CONTENT_KEY]
-    [reasoning] = terminal["io.mindroom.reasoning"]["segments"]
+    compactions = recorder.content()
+    assert compactions is not None
+    [entry] = compactions
+    [reasoning] = (completion.reasoning_content or {})["segments"]
     assert reasoning["after_tool"] == after_tool
     assert _live_list(frames.sent, "segments") == [{"start": 0, "after_tool": after_tool}]
     # The raw span's trailing space makes this a complete mention, even though segment rendering trims it.
@@ -581,7 +572,9 @@ async def test_a_compaction_is_mid_turn_once_the_reply_produced_something(
         compactions=recorder,
     )
 
-    [entry] = _terminal(records)[COMPACTIONS_CONTENT_KEY]
+    compactions = recorder.content()
+    assert compactions is not None
+    [entry] = compactions
     assert entry["phase"] == phase
     assert entry["after_tool"] == 0
 
@@ -615,14 +608,12 @@ async def test_compaction_before_the_participation_decision_creates_no_reply(tmp
         edits,
         compactions=recorder,
         placeholder_ready=placeholder_ready,
-        allow_new_terminal_message=lambda: approved,
     )
 
     assert creates_before_decision == [0]
     creates = [write for write in records.writes if write.kind == "create"]
     if not approved:
         assert creates == []
-        assert [write for write in records.writes if write.kind == "terminal"] == []
         assert edits.contents == []
         return
     [create] = creates
@@ -662,7 +653,9 @@ async def test_a_regenerations_compaction_never_blanks_the_answer_it_replaces(
         assert [live["status"] for live in _live_list(frames.sent, "compactions")] == ["success"]
     else:
         assert not frames.sent
-    [entry] = _terminal(records)[COMPACTIONS_CONTENT_KEY]
+    compactions = recorder.content()
+    assert compactions is not None
+    [entry] = compactions
     assert entry["status"] == "success"
 
 
@@ -685,7 +678,7 @@ async def test_without_frames_a_compaction_rides_on_the_next_durable_write(tmp_p
     assert PROGRESS_PLACEHOLDER not in [content["body"] for content in edits.contents]
     assert [entry["status"] for entry in edits.contents[0][COMPACTIONS_CONTENT_KEY]] == ["running"]
     assert edits.contents[0]["body"] == "Partial"
-    assert [entry["status"] for entry in _terminal(records)[COMPACTIONS_CONTENT_KEY]] == ["success"]
+    assert [entry["status"] for entry in (recorder.content() or [])] == ["success"]
 
 
 @pytest.mark.asyncio
@@ -763,20 +756,49 @@ async def test_an_approval_pause_with_a_finished_compaction_pending_survives_ref
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("frames")
-async def test_final_event_keeps_success_entry(tmp_path: Path) -> None:
-    """The final event keeps the finished compaction, without the running-only remaining-runs count."""
-    records, edits, recorder = _records(), _Edits(), ReplyCompactions()
-    compaction = _Compaction(recorder)
-    stream = _stream(compaction.start, 0.03, compaction.progress, 0.03, compaction.succeed, "Answer.", 0.03)
-    await _run(_config(tmp_path), stream, records, edits, placeholder_event_id="$placeholder", compactions=recorder)
+async def test_final_event_keeps_settled_compaction_and_reasoning(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    frames: _Frames,
+) -> None:
+    """The gateway freezes the settled metadata and the drained frame watermark in FINAL."""
+    records, edits = _records(), _Edits()
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal)
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$edit", {}))
+    with patch("mindroom.delivery_gateway.send_frozen_outcome", send):
+        async with _reply_span(principal, placeholder_event_id="$placeholder") as handle:
+            compaction = _Compaction(handle.compactions)
+            stream = _stream(
+                compaction.start,
+                0.03,
+                compaction.progress,
+                0.03,
+                compaction.succeed,
+                ReasoningDelta("Planned"),
+                0.03,
+                "Answer.",
+                0.03,
+            )
+            completion = await _run(
+                _config(tmp_path),
+                stream,
+                records,
+                edits,
+                placeholder_event_id="$placeholder",
+                compactions=handle.compactions,
+            )
+            await gateway.deliver_final(_stream_request(completion))
 
-    [entry] = _terminal(records)[COMPACTIONS_CONTENT_KEY]
+    final = send.await_args.args[2]["m.new_content"]
+    [entry] = final[COMPACTIONS_CONTENT_KEY]
     assert entry["status"] == "success"
     assert entry["after_tokens"] == 4_000
     assert entry["compacted_run_count"] == 20
     assert "runs_remaining" not in entry
-    assert _terminal(records)["body"] == "Answer."
+    assert final["body"] == "Answer."
+    assert final["io.mindroom.reasoning"]["text"] == "Planned"
+    assert final[LIVE_CHECKPOINT_KEY] == {"sid": frames.sent[-1]["sid"], "seq": frames.sent[-1]["seq"]}
 
 
 @pytest.mark.asyncio
@@ -787,7 +809,9 @@ async def test_failed_compaction_is_terminal_on_final_event(tmp_path: Path, fram
     stream = _stream("Partial", 0.03, compaction.start, 0.03, compaction.progress, compaction.fail, " answer.", 0.03)
     await _run(_config(tmp_path), stream, records, edits, compactions=recorder)
 
-    [entry] = _terminal(records)[COMPACTIONS_CONTENT_KEY]
+    compactions = recorder.content()
+    assert compactions is not None
+    [entry] = compactions
     assert entry["status"] == "failed"
     assert entry["failure_reason"] == "Summary model failed."
     assert "runs_remaining" not in entry
@@ -800,7 +824,7 @@ async def test_reply_without_compactions_carries_no_key(tmp_path: Path, frames: 
     records, edits, recorder = _records(), _Edits(), ReplyCompactions()
     await _run(_config(tmp_path), _stream("Hello", 0.05), records, edits, compactions=recorder)
 
-    assert COMPACTIONS_CONTENT_KEY not in _terminal(records)
+    assert recorder.content() is None
     assert _live_list(frames.sent, "compactions") == []
 
 
@@ -809,20 +833,21 @@ async def test_without_relaying_homeserver_edits_keep_their_ordinary_cadence(tmp
     """A homeserver that does not relay frames gets the usual fast progress edits and no watermark."""
     records, edits = _records(), _Edits()
     config = _config(tmp_path, update_interval=0.01, min_update_interval=0.01, interval_ramp_seconds=0)
-    await _run(config, _stream("Hello", 0.05, " world", 0.05), records, edits)
+    completion = await _run(config, _stream("Hello", 0.05, " world", 0.05), records, edits)
 
     assert edits.contents
-    assert "io.mindroom.live_checkpoint" not in _terminal(records)
+    assert completion.live_checkpoint is None
 
 
 @pytest.mark.asyncio
 async def test_switched_off_frames_are_never_sent(tmp_path: Path, frames: _Frames) -> None:
     """``defaults.streaming.live_frames: false`` keeps every reply on durable edits."""
     records, edits = _records(), _Edits()
-    await _run(_config(tmp_path, live_frames=False), _stream("Hello", 0.05, " world", 0.05), records, edits)
+    stream = _stream("Hello", 0.05, " world", 0.05)
+    completion = await _run(_config(tmp_path, live_frames=False), stream, records, edits)
 
     assert frames.sent == []
-    assert "io.mindroom.live_checkpoint" not in _terminal(records)
+    assert completion.live_checkpoint is None
 
 
 @pytest.mark.asyncio
@@ -843,12 +868,12 @@ async def test_tool_calls_ride_in_frames_until_the_checkpoint(tmp_path: Path, fr
     started = ReportedCall(tool_call_id="call-1", tool_name="web_search", tool_args={"query": "matrix"})
     completed = ReportedCall(tool_call_id="call-1", tool_name="web_search", tool_args={"query": "matrix"}, result="ok")
     stream = _stream("Looking", 0.05, ToolStarted(started), 0.05, ToolCompleted(completed), 0.05, " done", 0.05)
-    await _run(_config(tmp_path), stream, records, edits)
+    completion = await _run(_config(tmp_path), stream, records, edits)
 
     assert edits.contents == []
     tools = [frame["delta"]["tools"] for frame in frames.sent if "tools" in frame.get("delta", {})]
     assert [change["set"][0][1]["type"] for change in tools] == ["tool_call_started", "tool_call_completed"]
-    assert _terminal(records)["io.mindroom.tool_trace"]["events"][0]["type"] == "tool_call_completed"
+    assert completion.span.tool_trace[0].type == "tool_call_completed"
 
 
 @pytest.mark.asyncio
@@ -899,13 +924,14 @@ async def test_live_frames_use_saved_previews_and_keep_job_handles(
 
     completed = ReportedCall(started.tool_call_id, started.tool_name, started.tool_args, result=result)
     stream = _stream("Working", 0.05, ToolStarted(started), 0.05, ToolCompleted(completed), 0.05)
-    await _run(config, stream, records, _Edits())
+    completion = await _run(config, stream, records, _Edits())
 
     entries = [state[0] for state in _tool_states(frames.sent) if state]
     assert entries[0]["type"] == "tool_call_started"
     assert entries[-1]["type"] == "tool_call_completed"
     assert all(entry["args_preview"] == "command=pyt…" and entry["truncated"] is True for entry in entries)
-    (stored,) = _terminal(records)["io.mindroom.tool_trace"]["events"]
+    (stored_entry,) = completion.span.tool_trace
+    stored = serialize_tool_trace_entry(stored_entry, include_internal=True)
     assert stored["tool_call_id"] == entries[-1]["tool_call_id"] == started.tool_call_id
     assert stored["args_preview"] == "command=pyt…"
     expected_result = (
@@ -941,12 +967,12 @@ async def test_a_failed_call_says_so_in_frames_and_the_final_event(tmp_path: Pat
         is_error=True,
     )
     stream = _stream("Scheduling", 0.05, ToolStarted(started), 0.05, ToolCompleted(failed), 0.05, " done", 0.05)
-    await _run(_config(tmp_path), stream, records, edits)
+    completion = await _run(_config(tmp_path), stream, records, edits)
 
     entries = [state[0] for state in _tool_states(frames.sent) if state]
     assert "is_error" not in entries[0]
     assert entries[-1]["is_error"] is True
-    assert _terminal(records)["io.mindroom.tool_trace"]["events"][0]["is_error"] is True
+    assert completion.span.tool_trace[0].is_error is True
 
 
 def _tool_states(sent: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -1080,7 +1106,7 @@ async def test_a_tool_heavy_turn_keeps_its_frames_within_the_size_limit(
     client = _encrypted_client()
     records, edits = _records(), _Edits()
     stream = _stream("Working", *_busy_calls(200), 0.05, " done", 0.05)
-    await _run(_config(tmp_path), stream, records, edits, client=client)
+    completion = await _run(_config(tmp_path), stream, records, edits, client=client)
 
     assert all(frame_fits(client, _ROOM_ID, frame, event_type=LIVE_EVENT_TYPE) for frame in frames.sent)
     assert sum("snapshot" in frame for frame in frames.sent) > 2
@@ -1091,11 +1117,11 @@ async def test_a_tool_heavy_turn_keeps_its_frames_within_the_size_limit(
     assert shown[-1]["result_preview"].endswith("…")
     assert len(shown[-1]["result_preview"]) == 200
     assert all(entry["clipped"] is True for entry in shown)
-    written = [*edits.contents, _terminal(records)]
+    written = edits.contents
     for content in written:
         events = content["io.mindroom.tool_trace"]["events"]
         assert all("clipped" not in event and len(event["result_preview"]) > 200 for event in events)
-    assert len(_terminal(records)["io.mindroom.tool_trace"]["events"]) == 200
+    assert len(completion.span.tool_trace) == 200
 
 
 def _entry(index: int) -> dict[str, object]:
@@ -1202,13 +1228,13 @@ async def test_reasoning_before_the_answer_streams_over_the_placeholder(tmp_path
     """A model that thinks before it answers shows its reasoning live over the reply's Thinking placeholder."""
     records, edits = _records(), _Edits()
     stream = _stream(ReasoningDelta("Comparing the two caches"), 0.1, "Answer", 0.05)
-    await _run(_config(tmp_path), stream, records, edits, placeholder_event_id="$placeholder")
+    completion = await _run(_config(tmp_path), stream, records, edits, placeholder_event_id="$placeholder")
 
     first = frames.sent[0]
     assert first["reply"] == "$placeholder"
     assert first["snapshot"]["md"] == ""
     assert first["snapshot"]["reasoning"] == "Comparing the two caches"
-    assert _terminal(records)["io.mindroom.reasoning"]["text"] == "Comparing the two caches"
+    assert (completion.reasoning_content or {})["text"] == "Comparing the two caches"
 
 
 def _warmup(phase: str) -> WorkerProgressEvent:
@@ -1364,34 +1390,35 @@ async def test_without_frames_progress_edits_carry_reasoning_but_the_first_send_
 async def test_a_terminal_update_cancelled_before_it_is_recorded_keeps_what_frames_showed(
     tmp_path: Path,
     frames: _Frames,
+    journal_store: EventJournalStore,
 ) -> None:
     """A Stop during the final transform leaves the reply's records holding the text frames showed, not the create."""
     records, edits = _records(), _Edits()
     transforming = asyncio.Event()
 
-    async def transform(text: str) -> str:
+    async def transform(**_kwargs: object) -> None:
         transforming.set()
         await asyncio.Event().wait()
-        return text
 
-    with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=edits.edit)):
-        config = _config(tmp_path, update_interval=60)
-        response = asyncio.create_task(
-            send_streaming_response(
-                make_matrix_client_mock(user_id="@mindroom_code:localhost"),
-                MessageTarget.resolve(_ROOM_ID, None, "$question"),
-                config,
-                runtime_paths_for(config),
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal)
+    gateway.deps.response_hooks.apply_final_response_transform.side_effect = transform
+
+    async def respond() -> None:
+        async with _reply_span(principal):
+            completion = await _run(
+                _config(tmp_path, update_interval=60),
                 _stream("Hello", 0.05, " world", 0.05),
-                provenance=UNRESTRICTED_OUTPUT,
-                final_text_transform=transform,
-                **records.hooks(),
-            ),
-        )
-        await asyncio.wait_for(transforming.wait(), timeout=5)
-        response.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await response
+                records,
+                edits,
+            )
+            await gateway.deliver_final(_stream_request(completion))
+
+    response = asyncio.create_task(respond())
+    await asyncio.wait_for(transforming.wait(), timeout=5)
+    response.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await response
 
     assert any("world" in json.dumps(frame) for frame in frames.sent)
     assert [write.kind for write in records.writes] == ["create", "shown_live"]
@@ -1743,7 +1770,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
     )
     initial = ToolTraceEntry(type="tool_call_started", tool_name="bash", tool_call_id="c1", started_at=None)
     streaming.apply_tool_trace_snapshot([initial])
-    prepared = await streaming._prepare_delivery_async(is_final=False, allow_empty_progress=True)
+    prepared = await streaming._prepare_delivery_async(allow_empty_progress=True)
     assert prepared is not None
     streaming._mark_delivery_committed(prepared)
     assert not streaming.has_uncommitted_presentation()

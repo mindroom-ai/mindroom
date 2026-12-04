@@ -49,7 +49,7 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, DeliveryStage, EventClass, EventKind, InboundEvent
-from mindroom.final_delivery import Completed, Owed, Suppressed, Suppression
+from mindroom.final_delivery import Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
@@ -755,9 +755,11 @@ async def test_a_reply_keeps_the_tool_call_visibility_it_was_claimed_with(
     assert turn.homeserver.bodies[-1] == "Looking. \n\n🔧 `echo` [1]\n\nThe answer."
 
 
+@pytest.mark.parametrize("tail", ["", '\n\n```interactive\n{"question": "unfinished"'], ids=["plain", "withheld"])
 async def test_a_user_stop_mid_stream_cancels_the_streamed_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    tail: str,
 ) -> None:
     """Pins a Stop while the streamed model waits after showing text: cancelled reply, stopped history row."""
     running = asyncio.Event()
@@ -765,7 +767,7 @@ async def test_a_user_stop_mid_stream_cancels_the_streamed_reply(
         tmp_path,
         monkeypatch,
         streaming=True,
-        scripts={"default": [_streams_then_blocks("Partial answer", running)]},
+        scripts={"default": [_streams_then_blocks(f"Partial answer{tail}", running)]},
     )
     response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
     await asyncio.wait_for(running.wait(), timeout=10)
@@ -795,9 +797,9 @@ async def test_a_user_stop_mid_stream_cancels_the_streamed_reply(
         ("cancelled", {"event_id": "$sent0", "failure_reason": "cancelled_by_user", "kind": "ai"}),
     ]
     [run] = turn.agent_runs()
-    # The stopped run keeps its own messages: the prompt as the model read it, then what it showed and the stop note.
+    # The stopped run keeps its own messages: the prompt as the model read it, then the raw provider text and the stop note.
     assert is_recovered_run(run)
-    assert _messages(run) == [("user", _MODEL_PROMPT), ("assistant", f"Partial answer\n\n{STOPPED_BY_USER_NOTE}")]
+    assert _messages(run) == [("user", _MODEL_PROMPT), ("assistant", f"Partial answer{tail}\n\n{STOPPED_BY_USER_NOTE}")]
     assert not await turn.pending()
 
 
@@ -1557,23 +1559,15 @@ async def test_a_run_whose_reply_a_hook_suppressed_still_counts_as_succeeded(
     assert outcome.run_succeeded is True
 
 
-@pytest.mark.parametrize(
-    ("streaming", "refusals"),
-    [
-        pytest.param(True, 1, id="streamed-retry-lands"),
-        pytest.param(True, 2, id="streamed-owed"),
-        pytest.param(False, 1, id="whole-owed"),
-    ],
-)
-async def test_a_refused_final_write_retries_before_it_is_owed(
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
+async def test_a_refused_final_write_goes_straight_to_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
-    refusals: int,
 ) -> None:
-    """A stream retries once inline; an unacknowledged final row is owed to recovery in either mode."""
+    """Both modes leave an unacknowledged FINAL to the outbox after one foreground attempt."""
     turn = await _turn(tmp_path, monkeypatch, streaming=streaming, scripts={"default": [answer("Owed answer.")]})
-    turn.homeserver.fail_completed = refusals
+    turn.homeserver.fail_completed = 1
     effects = AsyncMock(return_value=None)
     monkeypatch.setattr("mindroom.response_lifecycle.apply_post_response_effects", effects)
 
@@ -1581,14 +1575,10 @@ async def test_a_refused_final_write_retries_before_it_is_owed(
 
     effects.assert_awaited_once()
     final, outcome, _deps = effects.await_args.args
-    retry_lands = streaming and refusals == 1
-    assert (final.ending, outcome.run_succeeded) == (Completed() if retry_lands else Owed(), True)
+    assert (final.ending, outcome.run_succeeded) == (Owed(), True)
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert not await turn.pending()
-    if retry_lands:
-        assert turn.hooks.names == ["transform", "after"]
-        assert turn.homeserver.bodies[-1] == "Owed answer."
-        return
+    assert turn.homeserver.fail_completed == 0
     # Only the hook that shapes the answer before it is recorded fires: no delivery hook, no cancellation.
     assert turn.hooks.names == (["transform"] if streaming else ["before"])
     assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1

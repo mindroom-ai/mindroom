@@ -14,15 +14,15 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.final_delivery import FinalDeliveryOutcome, StreamTransportOutcome
 from mindroom.hooks import MessageEnvelope
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.runtime import SYNC_RESTART_CANCEL_MSG
+from mindroom.reply_presentation import Segment
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
-from mindroom.streaming import _INTERRUPTED_RESPONSE_NOTE, build_restart_interrupted_body
+from mindroom.streaming import _INTERRUPTED_RESPONSE_NOTE, StreamCompletion, build_restart_interrupted_body
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.teams.envelope import TeamTurnSpec
 
@@ -224,13 +225,14 @@ async def test_team_streaming_has_scheduler_context(tmp_path: Path) -> None:
     """Team streaming flow should expose scheduler context to tool calls."""
     bot = _make_bot(tmp_path)
 
-    async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+    async def fake_send_streaming_response(*args: object, **_kwargs: object) -> StreamCompletion:
         response_stream = args[4]
         chunks = [str(chunk) async for chunk in response_stream]
-        return StreamTransportOutcome(
-            last_physical_stream_event_id="$stream_event",
-            rendered_body="".join(chunks),
-            visible_body_state="visible_body",
+        return StreamCompletion(
+            span=Segment(kind="answer", text="".join(chunks)),
+            event_id="$stream_event",
+            acknowledged_body="".join(chunks),
+            acknowledged_visible_state="visible_body",
         )
 
     turns: list[tuple[bool, ResponseTurnContext]] = []

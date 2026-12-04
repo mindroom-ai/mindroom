@@ -65,7 +65,7 @@ def _streaming(
     target = MessageTarget.resolve(_ROOM, None, "$q")
     runtime_paths = runtime_paths_for(config)
     compactions = ReplyCompactions()
-    hooks = FakeReplyRecords(send=_noop, edit=_noop).hooks()
+    hooks = FakeReplyRecords(send=_noop).hooks()
     streaming = cls(
         target,
         config,
@@ -107,7 +107,7 @@ def _entry(index: int, kind: str = "completed") -> ToolTraceEntry:
 
 
 def _commit(streaming: StreamingResponse) -> None:
-    snapshot = streaming._delivery_snapshot(is_final=False, allow_empty_progress=True)
+    snapshot = streaming._delivery_snapshot(allow_empty_progress=True)
     assert snapshot is not None
     streaming._mark_delivery_committed(streaming_module._prepare_delivery_from_snapshot(snapshot))
 
@@ -203,7 +203,6 @@ def _oracle_docs(streaming: StreamingResponse) -> tuple[str, LiveDocs]:
     assert streaming.event_id is not None
     display, _ = streaming_module._visible_text(
         streaming.accumulated_text,
-        in_progress=True,
         check_cutoff_mention=True,
     )
     md = (
@@ -235,7 +234,7 @@ def _oracle_docs(streaming: StreamingResponse) -> tuple[str, LiveDocs]:
     )
     segments = tuple({"start": seg["start"], "after_tool": seg["after_tool"]} for seg in streaming._reasoning_segments)
     compactions = tuple(streaming.compactions.content() or ()) if streaming.compactions is not None else ()
-    status = streaming._resolve_stream_status(is_final=False)
+    status = streaming._resolve_stream_status()
     return streaming.event_id, LiveDocs(md, streaming.reasoning_text, tools, status, activity, segments, compactions)
 
 
