@@ -42,6 +42,10 @@ if TYPE_CHECKING:
 _WINDOW_BINDING_ERROR = "macOS could not bind the accessibility target to one exact application window."
 
 
+class BackgroundClickEffectUnverifiedError(AccessibilityActionOutcomeUnknownError):
+    """Background click events were posted, but their effect could not be verified."""
+
+
 class DesktopProviderError(RuntimeError):
     """One local desktop operation was rejected or failed."""
 
@@ -170,8 +174,8 @@ class DesktopProvider(Protocol):
         element_index: int,
         click_count: int = 1,
         modifiers: Sequence[str] = (),
-    ) -> str | None:
-        """Press a semantic element; return a receipt warning if its effect is unverified."""
+    ) -> None:
+        """Press a semantic element; raise if its effect is unverified."""
         ...
 
     def set_value(
@@ -220,8 +224,8 @@ class DesktopProvider(Protocol):
         click_count: int = 1,
         modifiers: Sequence[str] = (),
         allow_window_fallback: bool = False,
-    ) -> str | None:
-        """Click normalized app coordinates; return a receipt warning if the effect is unverified."""
+    ) -> None:
+        """Click normalized app coordinates; raise if the effect is unverified."""
         ...
 
     def hover(self, *, app_id: str, state_id: str, x: int, y: int, allow_window_fallback: bool = False) -> None:
@@ -237,8 +241,8 @@ class DesktopProvider(Protocol):
         y: int,
         button: str,
         allow_window_fallback: bool = False,
-    ) -> str | None:
-        """Perform a bounded double click; return a receipt warning if the effect is unverified."""
+    ) -> None:
+        """Perform a bounded double click; raise if the effect is unverified."""
         ...
 
     def drag(
@@ -599,7 +603,7 @@ class PyAutoGuiDesktopProvider:
         element_index: int,
         click_count: int = 1,
         modifiers: Sequence[str] = (),
-    ) -> str | None:
+    ) -> None:
         """Invoke the element's semantic press action, falling back to a validated background center click."""
         count = _validated_click_count(click_count)
         normalized_modifiers = _validated_click_modifiers(modifiers)
@@ -614,7 +618,7 @@ class PyAutoGuiDesktopProvider:
         else:
             fallback_target = self._accessibility.click_element(app_id, state_id, element_index)
         if fallback_target is None:
-            return None
+            return
         if fallback_target.process_id is None:
             msg = f"Accessibility element {element_index} cannot use center-click fallback without an application process."
             raise DesktopProviderError(msg)
@@ -624,7 +628,7 @@ class PyAutoGuiDesktopProvider:
             raise DesktopProviderError(msg)
         x, y = _rect_center(bounds)
         self._mapped_display(DesktopRect(x, y, 1, 1))
-        return self._click_point(
+        self._click_point(
             x,
             y,
             button="left",
@@ -709,7 +713,7 @@ class PyAutoGuiDesktopProvider:
         click_count: int = 1,
         modifiers: Sequence[str] = (),
         allow_window_fallback: bool = False,
-    ) -> str | None:
+    ) -> None:
         """Click normalized coordinates within a freshly validated app window."""
         if button not in {"left", "middle", "right"}:
             msg = "button must be left, middle, or right."
@@ -723,7 +727,7 @@ class PyAutoGuiDesktopProvider:
             y,
             allow_window_fallback=allow_window_fallback,
         )
-        return self._click_input(*point, button=button, count=count, modifiers=normalized_modifiers, target=target)
+        self._click_input(*point, button=button, count=count, modifiers=normalized_modifiers, target=target)
 
     def _type_text_background(
         self,
@@ -949,15 +953,14 @@ class PyAutoGuiDesktopProvider:
                     is_xpc_panel=is_xpc_panel,
                 )
             except AccessibilityMenuShortcutDisabledError as exc:
-                if fmt == "text":
-                    raise
-                format_name = "Markdown" if fmt == "md" else "HTML"
+                format_name = {"text": "plain-text", "md": "Markdown", "html": "HTML"}[fmt]
                 msg = (
                     f"The app's Paste menu item is disabled; no {format_name} paste was sent. "
                     "This can happen if the app hasn't been activated yet. "
-                    "If formatting is optional, use paste with format='text'; otherwise ask the user to bring the app "
-                    "to the front and re-observe before retrying."
+                    "If menu paste is needed, ask the user to bring the app to the front and re-observe."
                 )
+                if fmt != "text":
+                    msg += " Try format='text' only if formatting is optional and the target supports native text insertion."
                 raise AccessibilityError(msg) from exc
             if not sent:
                 macos_input.keypress_background(
@@ -1148,7 +1151,7 @@ class PyAutoGuiDesktopProvider:
         y: int,
         button: str = "left",
         allow_window_fallback: bool = False,
-    ) -> str | None:
+    ) -> None:
         """Perform a bounded double click at one validated app coordinate."""
         if button not in {"left", "middle", "right"}:
             msg = "button must be left, middle, or right."
@@ -1160,7 +1163,7 @@ class PyAutoGuiDesktopProvider:
             y,
             allow_window_fallback=allow_window_fallback,
         )
-        return self._click_input(*point, button=button, count=2, target=target)
+        self._click_input(*point, button=button, count=2, target=target)
 
     def drag(
         self,
@@ -1352,8 +1355,8 @@ class PyAutoGuiDesktopProvider:
         count: int,
         target: AccessibilityCapture,
         modifiers: tuple[str, ...] = (),
-    ) -> str | None:
-        return self._click_point(
+    ) -> None:
+        self._click_point(
             x,
             y,
             button=button,
@@ -1379,7 +1382,7 @@ class PyAutoGuiDesktopProvider:
         modifiers: tuple[str, ...] = (),
         input_window_id: int | None = None,
         allow_xpc_panel: bool = False,
-    ) -> str | None:
+    ) -> None:
         if sys.platform == "darwin":
             modifier_kwargs: dict[str, object] = {"modifiers": modifiers} if modifiers else {}
             if process_id is not None:
@@ -1402,10 +1405,11 @@ class PyAutoGuiDesktopProvider:
                     **modifier_kwargs,  # ty: ignore[invalid-argument-type]
                 )
                 if count > 1 or modifiers:
-                    return "Background click events were posted to the app, but their effect is unverified."
+                    msg = "Background click events were posted to the app, but their effect is unverified."
+                    raise BackgroundClickEffectUnverifiedError(msg)
             else:
                 macos_input.click(x, y, button=button, count=count, **modifier_kwargs)  # ty: ignore[invalid-argument-type]
-            return None
+            return
         held: list[str] = []
         pyautogui_modifiers = {"cmd": "command", "ctrl": "ctrl", "alt": "alt", "shift": "shift"}
         try:
@@ -1422,7 +1426,6 @@ class PyAutoGuiDesktopProvider:
         finally:
             for key_name in reversed(held):
                 self._pyautogui.keyUp(key_name)
-        return None
 
     def _scroll_input(
         self,
@@ -1939,6 +1942,7 @@ def _rect_center(rect: DesktopRect) -> tuple[int, int]:
 
 
 __all__ = [
+    "BackgroundClickEffectUnverifiedError",
     "DesktopProvider",
     "DesktopProviderError",
     "PyAutoGuiDesktopProvider",

@@ -242,7 +242,7 @@ def _post_pid_key(
 
 
 def chunk_utf16(text: str) -> list[str]:
-    """Fit text into Quartz Unicode events by UTF-16 units without splitting a character."""
+    """Fit text into Quartz Unicode events by UTF-16 units without splitting a Unicode code point."""
     chunks: list[str] = []
     chunk: list[str] = []
     utf16_units = 0

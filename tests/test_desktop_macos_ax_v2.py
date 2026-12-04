@@ -1663,7 +1663,7 @@ def test_inactive_editor_markdown_paste_and_undo(
         error_type, message = {
             "disabled": (
                 AccessibilityError,
-                r"Paste menu item is disabled; no Markdown paste was sent.*hasn't been activated.*format='text'",
+                r"no Markdown paste was sent.*format='text' only if formatting is optional and the target supports native text insertion",
             ),
             "focus-drift": (AccessibilityActionOutcomeUnknownError, "exact text-field focus or target changed"),
             "no-edit": (AccessibilityActionOutcomeUnknownError, "Could not verify"),
@@ -1688,17 +1688,41 @@ def test_inactive_editor_markdown_paste_and_undo(
     assert services.frontmost_calls == []
 
 
-def test_inactive_editor_disabled_undo_explains_how_to_recover(
+def test_plain_text_paste_without_native_insertion_explains_disabled_menu(
+    inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+) -> None:
+    """A disabled Paste item also explains recovery after native plain-text insertion is unavailable."""
+    backend, services, _, pb = inactive_editor
+    services.attributes["paste"]["enabled"] = False
+    state = backend.get_app_state(APP_ID)
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+
+    with pytest.raises(
+        AccessibilityError,
+        match=r"no plain-text paste was sent.*bring the app to the front.*re-observe",
+    ):
+        provider.paste(app_id=APP_ID, state_id=state.state_id, text="body", fmt="text", element_index=1)
+
+    assert services.performed_actions == []
+    assert pb.items[0]._data == {"public.utf8-plain-text": b"original clipboard"}
+
+
+def test_disabled_undo_in_frontmost_app_suggests_observation_first(
     inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
 ) -> None:
     """Disabled Undo never falls through to a raw keystroke or activates the editor."""
     backend, services, workspace, _ = inactive_editor
+    workspace.applications[0].active = True
+    workspace.applications[1].active = False
     services.attributes["undo"]["enabled"] = False
     previous = workspace.frontmostApplication()
     state = backend.get_app_state(APP_ID)
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
 
-    with pytest.raises(AccessibilityError, match=r"Cmd\+Z menu item is disabled.*hasn't been activated.*Ask the user"):
+    with pytest.raises(
+        AccessibilityError,
+        match=r"Cmd\+Z menu item is disabled.*Re-observe first.*If the app is inactive and the shortcut is still needed",
+    ):
         provider.keypress(app_id=APP_ID, state_id=state.state_id, keys=["cmd", "z"], element_index=1)
 
     assert services.performed_actions == []

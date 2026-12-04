@@ -2598,6 +2598,27 @@ async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_v
 
 
 @pytest.mark.asyncio
+async def test_unknown_click_with_screenshot_keeps_partial_tool_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fresh screenshot is evidence for inspection, not a completed-action receipt."""
+    result = {
+        "action": "double_click",
+        "action_outcome": "unknown",
+        "warning": "Background click effect is unverified.",
+        "state": {"state_id": "fresh-2", "elements": []},
+    }
+    _route_desktop_requests(monkeypatch, DesktopResponse("r1", "s", True, result=result, screenshot=MEDIA))
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    tool = _configured_tool(monkeypatch)
+
+    receipt = await tool.desktop_control("double_click", app="com.example.Editor", state_id="s1", x=10, y=10)
+
+    payload = json.loads(receipt.content)
+    assert payload["status"] == "partial"
+    assert payload["result"] == result
+    assert receipt.images[0].content == b"jpeg"
+
+
+@pytest.mark.asyncio
 async def test_desktop_tool_wait_for_window_id_diff_filter_guards_and_batch_settle_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

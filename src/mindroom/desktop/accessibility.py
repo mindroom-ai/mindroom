@@ -1886,6 +1886,7 @@ class MacAccessibilityBackend:
                     window,
                     target=target,
                     shortcut=shortcut,
+                    select_all=select_all,
                 )
         # Only a missing binding can fall back to guarded PID input.
         return (
@@ -1906,12 +1907,13 @@ class MacAccessibilityBackend:
         *,
         target: KeyboardTarget | None,
         shortcut: tuple[str, int],
+        select_all: bool,
     ) -> bool:
         if target is not None:
             target()
         self._require_shortcut_window(app_reference, window)
         if item is None or not self._menu_item_enabled(item):
-            if shortcut == ("A", 0) and self._select_all_focused_text_via_ax(app_reference, target=target):
+            if select_all and self._select_all_focused_text_via_ax(app_reference, target=target):
                 return True
             msg = "No enabled accessibility menu item matches the shortcut; no shortcut was invoked."
             key, modifier_mask = shortcut
@@ -1920,7 +1922,8 @@ class MacAccessibilityBackend:
                 msg = (
                     f"The app's {chord} menu item is disabled; no shortcut was sent. "
                     "This can happen if the app hasn't been activated yet. "
-                    "Ask the user to bring the app to the front, then re-observe before retrying."
+                    "Re-observe first. If the app is inactive and the shortcut is still needed, "
+                    "ask the user to bring it to the front, then re-observe before retrying."
                 )
             raise AccessibilityMenuShortcutDisabledError(msg)
         if os_safety.is_macos_screen_locked():

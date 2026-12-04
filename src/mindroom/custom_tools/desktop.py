@@ -423,8 +423,8 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "Never repeat an identical failing or no-op action more than twice—change strategy (e.g. full_state=true) or "
     "stop and ask the user. On interrupted_by_user=true (user pressed Esc), stop immediately and re-observe before "
     "asking to resume. On partial batch completion, inspect the returned fresh state and never auto-repeat completed "
-    "steps. On unknown outcome or timeout, never auto-repeat—recover via "
-    "desktop_read(action='request_status', request_id=...)."
+    "steps. For an unknown-effect receipt, do not auto-repeat: inspect its observation or call get_app_state. "
+    "Only for a missing or timed-out reply, use desktop_read(action='request_status', request_id=...)."
 )
 
 
@@ -1096,7 +1096,7 @@ async def _tool_result_from_response(
             if action == "request_status"
             else _ok_result(action, response.result)
         )
-    is_partial = response.result.get("action_outcome") == "partial"
+    is_partial = response.result.get("action_outcome") in {"partial", "unknown"}
     notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
     content = custom_tool_payload(
         "desktop",

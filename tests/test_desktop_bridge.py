@@ -75,7 +75,7 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     EncryptedDesktopMedia,
 )
-from mindroom.desktop.provider import DesktopProviderError, ScreenCapture
+from mindroom.desktop.provider import BackgroundClickEffectUnverifiedError, DesktopProviderError, ScreenCapture
 from mindroom.desktop.reply_fitting import _WIDEST_METRICS
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
@@ -7394,23 +7394,35 @@ async def test_batch_fails_closed_before_step_zero_on_validation_resolution_or_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("in_batch", [False, True])
+@pytest.mark.parametrize("scenario", ["single", "capture-failed", "single-escape", "batch", "batch-escape"])
 async def test_dispatched_click_with_unverified_effect_is_not_reported_as_completed(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    in_batch: bool,
+    scenario: str,
 ) -> None:
-    """The wire receipt calls for re-observation, and a batch skips steps that depend on the click."""
+    """Unknown single clicks observe where possible, batches stop, and physical Esc wins over either receipt."""
     provider = FakeProvider()
     double_click = provider.double_click
 
-    def post_double_click(**parameters: object) -> str:
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=_ArmedEscapeMonitor,
+    )
+    in_batch = scenario.startswith("batch")
+    escape = scenario.endswith("escape")
+
+    def post_double_click(**parameters: object) -> None:
         double_click(**parameters)
-        return "Background click events were posted to the app, but their effect is unverified."
+        if escape:
+            bridge._on_physical_escape()
+        msg = "Background click events were posted to the app, but their effect is unverified."
+        raise BackgroundClickEffectUnverifiedError(msg)
 
     monkeypatch.setattr(provider, "double_click", post_double_click)
-    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    provider.screenshot_error = scenario == "capture-failed"
     try:
         await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
         state_id = _response(transport).result["state"]["state_id"]
@@ -7432,18 +7444,30 @@ async def test_dispatched_click_with_unverified_effect_is_not_reported_as_comple
             await _send(bridge, "double_click", 2, app=APP_ID, state_id=state_id, **click)
 
         response = _response(transport)
-        assert response.ok
+        assert response.ok is not escape
         assert response.result["action_outcome"] == "unknown"
         assert response.result.get("action_completed") is not True
-        warning = str(response.result["warning"])
-        assert "effect is unverified" in warning
-        assert "do not repeat" in warning
-        assert "get_app_state" in warning
+        assert ("state" in response.result) == (not escape and not in_batch)
+        if escape:
+            assert (response.result["interrupted_by_user"], response.result["requires_requery"]) == (True, True)
+            assert response.screenshot is None
+        else:
+            warning = str(response.result["warning"])
+            assert "effect is unverified" in warning
+            assert "do not repeat" in warning.lower()
+            assert "get_app_state" in warning
         assert [action for action, _ in provider.calls if action in {"double_click", "type_text"}] == ["double_click"]
         if in_batch:
-            assert response.result["completed_steps"] == 1
-            assert response.result["total_steps"] == 3
-            assert response.result["failed_step"] == {"index": 1, "action": "double_click"}
+            assert (response.result["completed_steps"], response.result["total_steps"]) == (1, 3)
+            if not escape:
+                assert response.result["failed_step"] == {"index": 1, "action": "double_click"}
+        elif not escape:
+            assert response.result["state"]["state_id"] != state_id
+            if scenario == "capture-failed":
+                assert response.result["follow_up_screenshot"] == "failed"
+                assert "The desktop action completed" not in warning
+            else:
+                assert response.screenshot is not None
     finally:
         bridge.close()
 

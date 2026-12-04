@@ -27,6 +27,7 @@ from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
 from mindroom.desktop.gui_actions import execute_batch_step
 from mindroom.desktop.protocol import DesktopCommand
 from mindroom.desktop.provider import (
+    BackgroundClickEffectUnverifiedError,
     DesktopProviderError,
     PyAutoGuiDesktopProvider,
     _capture_macos_primary_screen,
@@ -846,7 +847,7 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
     quartz = _install_occluded_background_quartz(monkeypatch, accessibility.window)
     state = quartz.state
 
-    def act() -> str | None:
+    def act() -> None:
         target = {"app_id": "com.example.Editor", "state_id": "state-1"}
         if action == "drag":
             provider.drag(**target, start_x=0, start_y=0, end_x=1000, end_y=0)
@@ -856,7 +857,7 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
             accessibility.element_bounds = DesktopRect(*_normalized_point(accessibility.window, x=1000, y=0), 1, 1)
             provider.scroll_element(**target, element_index=0, direction="down", pages=1)
         elif action in {"click", "shift_click", "multi_click"}:
-            return provider.click(
+            provider.click(
                 **target,
                 x=1000,
                 y=0,
@@ -865,18 +866,16 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
                 modifiers=("shift",) if action == "shift_click" else (),
             )
         elif action == "double_click":
-            return provider.double_click(**target, x=1000, y=0)
+            provider.double_click(**target, x=1000, y=0)
         else:
             provider.hover(**target, x=1000, y=0)
-        return None
 
     # Events are posted to the occluded app, but multi-click and modifier-click effects are unverified.
-    warning = act()
     if action in {"shift_click", "multi_click", "double_click"}:
-        assert warning is not None
-        assert "effect is unverified" in warning
+        with pytest.raises(BackgroundClickEffectUnverifiedError, match="effect is unverified"):
+            act()
     else:
-        assert warning is None
+        act()
     assert state.hid_posted == []
     assert state.pid_posted
     assert all(pid == 42 for pid, _ in state.pid_posted)
@@ -1478,15 +1477,15 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
 
     monkeypatch.setattr("mindroom.desktop.macos_input.click_background", spy_click_bg)
 
-    def click_element(*, modifiers: tuple[str, ...] = ()) -> str | None:
-        return provider.click_element(
+    def click_element(*, modifiers: tuple[str, ...] = ()) -> None:
+        provider.click_element(
             app_id="com.example.Editor",
             state_id="state-1",
             element_index=1,
             modifiers=modifiers,
         )
 
-    assert click_element() is None
+    click_element()
 
     assert bg_calls == [(42, 190, 140, "left", 1, 3)]
     assert state.hid_posted == []
@@ -1494,9 +1493,8 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
 
     bg_calls.clear()
     state.pid_posted.clear()
-    warning = click_element(modifiers=("shift",))
-    assert warning is not None
-    assert "effect is unverified" in warning
+    with pytest.raises(BackgroundClickEffectUnverifiedError, match="effect is unverified"):
+        click_element(modifiers=("shift",))
     assert bg_calls == [(42, 190, 140, "left", 1, 3)]
     assert state.hid_posted == []
     assert state.pid_posted != []
