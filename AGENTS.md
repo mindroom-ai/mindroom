@@ -93,21 +93,15 @@ Design migrations around that assumption rather than adding machinery to coordin
 
 ### Legacy Compatibility Policy
 
-- Isolate substantive historical schemas and representations in `legacy_<subject>.py` beside their current owner.
-  This includes one-time migrations, recurring old-data readers, and diagnostics for retired fields.
-- Keep current-format processing, transactions, locking, validation, authorization, and retries with the current storage or lifecycle owner.
-  Small field defaults can stay with their model when extraction would only add indirection.
-- Each substantive legacy rule must have a nearby source comment whose first line is `# LEGACY_COMPAT: <short description of the legacy format>`.
-  Use one marker per documented rule, including small defaults and compatibility notes kept beside current owners, so `rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'` lists them across the repository.
-  Follow the marker with these fields:
-  - `Legacy format`: the old representation and the condition that selects this rule.
-  - `Last legacy release`: the last stable MindRoom release whose native writer or typed model emitted that representation, plus the replacement release and format.
-  - `Handling`: what the current reader, migration, or rejection does and which guarantees it preserves.
-  - `Coverage`: repository-relative regression test paths, preferably exact test node IDs.
-- Verify release provenance from history and tags.
-  The last release that accepted old data is not the last native writer release.
-  State unreleased, unversioned external input, no tagged native model, or schema-based recovery explicitly when no single release cutoff exists.
-- Source comments own each rule's provenance and test references; `docs/architecture/migrations.md` holds only cross-cutting migration decisions and dependency-owned migrations.
+- All storage migrations run eagerly at startup, not on first use; no manual CLI commands or clicks. Keep readers for immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs.
+- Ship a Convergence Bridge release that eagerly converts the target formats. Once active deployments have booted it, raise the declared upgrade floor to that tag, replace retired converters with compact, non-destructive `PermanentStartupError` refusals naming the bridge, and delete their `legacy_*.py` modules.
+- Isolate historical schemas (migrations, readers, and retired-field diagnostics) in `legacy_<subject>.py` beside their owner. Keep current-format validation, transactions, locking, authorization, and retries in the owner; small defaults can stay in their model.
+- Mark every substantive legacy rule, including small defaults and notes beside their owner, with one nearby comment starting `# LEGACY_COMPAT: <short description>`. Include:
+  - `Legacy format`: the old representation and when it applies.
+  - `Last legacy release`: the last stable native writer or typed model and its replacement release/format. Verify tags and history, not the last reader. Note unreleased, unversioned external input, no tagged model, or schema-based recovery explicitly.
+  - `Handling`: conversion, read, or refusal and its guarantees.
+  - `Coverage`: repo-relative regression tests, preferably node IDs.
+- Source comments own rule provenance; [migration architecture](docs/architecture/migrations.md) owns cross-cutting and dependency rules. Find rules with `rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'`.
 
 ### Security Trust Model
 

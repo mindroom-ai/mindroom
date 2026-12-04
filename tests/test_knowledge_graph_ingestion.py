@@ -1634,3 +1634,54 @@ async def test_tightening_allow_ai_tags_between_episodes_aborts_superseded_pass(
     assert len(conversation_bodies) == 2
     assert "answer r1" in conversation_bodies[0]
     assert "answer r2" in conversation_bodies[1]
+
+
+@pytest.mark.asyncio
+async def test_startup_converges_disabled_graph_progress_but_leaves_unresolvable_files(tmp_path: Path) -> None:
+    """Translate a real log cursor without ingesting anything, and leave unrelated files alone."""
+    config, paths = _config(), _paths(tmp_path)
+    config.agents["mind"].knowledge_graph = False
+    session = "!room:x:$startup"
+    _seed(config, paths, session, ["A", "B"])
+    _save_released_state(config, paths, session, {"conversation": [T0, "A", RUN_DONE]})
+    path = _state_path(config, paths)
+    state = _state(config, paths)
+    state["sessions"].update(
+        {
+            "only-recheck": {"markers": {"conversation": [15, RUN_DONE]}, "recheck_at": 1, "bad_outputs": 2},
+            "already-current": {"markers": {}, "updated_at": 4},
+            "malformed": {"markers": {"conversation": [None, "B", RUN_DONE]}},
+        },
+    )
+    path.write_text(json.dumps(state), encoding="utf-8")
+    orphan = path.with_name("orphan.json")
+    orphan.write_bytes(path.read_bytes())
+    broken = path.with_name("broken.json")
+    broken.write_bytes(b"[]")
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(path.read_bytes())
+    path.with_name("linked.json").symlink_to(outside)
+
+    assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 2
+    migrated = _state(config, paths)["sessions"]
+    assert migrated[session]["markers"] == {"conversation": [1, RUN_DONE], "tool_results": [0, RUN_DONE]}
+    assert "recheck_at" not in migrated[session]
+    assert migrated["only-recheck"] == {
+        "markers": {"conversation": [15, RUN_DONE]},
+        "updated_at": 0,
+        "bad_outputs": 2,
+        "failures": 0,
+        "failing_since": 0,
+        "failing_piece": [],
+        "retry_at": 0,
+    }
+    assert migrated["already-current"] == state["sessions"]["already-current"]
+    assert migrated["malformed"] == state["sessions"]["malformed"]
+    assert json.loads(outside.read_bytes()) == json.loads(orphan.read_bytes()) == state
+    assert broken.read_bytes() == b"[]"
+    del migrated["malformed"]
+    path.write_text(json.dumps({"sessions": migrated}), encoding="utf-8")
+    before = path.stat().st_mtime_ns
+    with patch.object(ingestion, "create_session_storage", side_effect=AssertionError("opened a clean graph")):
+        assert await ingestion.migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
+    assert path.stat().st_mtime_ns == before

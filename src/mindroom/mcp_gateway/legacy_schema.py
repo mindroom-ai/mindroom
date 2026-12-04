@@ -12,6 +12,8 @@ if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Callable
 
+CURRENT_SCHEMA_VERSION = 3
+
 # The allowance covers fixed columns, row/index bookkeeping, and numeric counters.
 # Grants also reserve one requester-counter row and its key, conservatively once per grant.
 _FIELDS = {
@@ -252,7 +254,7 @@ def _migrate_user_authority(connection: sqlite3.Connection) -> None:
     # Last legacy release: v2026.9.74; replacement: v2026.9.75 introduced schema v3 authority with shared agent selection.
     # Handling: retire old authority atomically; preserve registrations and provisioned accounts.
     # Coverage: tests/test_mcp_gateway_selection.py::test_agent_bound_authority_is_retired_once.
-    if connection.execute("PRAGMA user_version").fetchone()[0] >= 3:
+    if connection.execute("PRAGMA user_version").fetchone()[0] >= CURRENT_SCHEMA_VERSION:
         return
     connection.execute("DELETE FROM capabilities")
     connection.execute("DELETE FROM grants")
@@ -266,7 +268,7 @@ def _migrate_user_authority(connection: sqlite3.Connection) -> None:
     connection.execute("""CREATE INDEX grants_owner ON grants(requester_id,
         json_extract(payload, '$.authenticated_user_id'), account_id, json_extract(payload, '$.resource'))""")
     connection.execute("CREATE INDEX pending_owner ON pending(requester_id, authenticated_user_id, account_id)")
-    connection.execute("PRAGMA user_version = 3")
+    connection.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
 
 def migrate_schema(

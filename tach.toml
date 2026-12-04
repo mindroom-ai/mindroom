@@ -2047,6 +2047,7 @@ visibility = [
     "mindroom.oauth.providers",
     "mindroom.oauth.reset",
     "mindroom.oauth.service",
+    "mindroom.oauth.spotify",
     "mindroom.plugin_http",
     "mindroom.providers.credentials",
     "mindroom.reactive_triggers.github_pr",
@@ -2082,6 +2083,11 @@ expose = [
     "update_stored_service_credentials",
     "validate_service_name",
 ]
+
+[[interfaces]]
+from = ["mindroom.credentials.manager"]
+expose = ["primary_runtime_credential_document_path"]
+visibility = ["mindroom.oauth.spotify"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
@@ -2433,14 +2439,25 @@ expose = [
 [[modules]]
 path = "mindroom.oauth.spotify"
 depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.credentials.manager",
+    "mindroom.logging_config",
+    "mindroom.oauth.credential_lifecycle",
+    "mindroom.oauth.credential_store",
+    "mindroom.tool_system.worker_routing",
     "mindroom.oauth.legacy_spotify_credentials",
     "mindroom.oauth.providers",
 ]
-visibility = ["mindroom.custom_tools.spotify", "mindroom.oauth.registry"]
+visibility = ["mindroom.custom_tools.spotify", "mindroom.oauth.registry", "mindroom.orchestration.storage_preparation"]
 
 [[interfaces]]
 from = ["mindroom.oauth.spotify"]
 expose = ["spotify_oauth_provider"]
+
+[[interfaces]]
+from = ["mindroom.oauth.spotify"]
+expose = ["migrate_legacy_spotify_credentials"]
+visibility = ["mindroom.orchestration.storage_preparation"]
 
 [[modules]]
 path = "mindroom.oauth.state"
@@ -2478,7 +2495,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.durable_write",
 ]
-visibility = ["mindroom.oauth.credential_lifecycle"]
+visibility = ["mindroom.oauth.credential_lifecycle", "mindroom.oauth.spotify"]
 
 [[modules]]
 path = "mindroom.oauth.legacy_requester_bindings"
@@ -2520,6 +2537,7 @@ visibility = [
     "mindroom.oauth.reset",
     "mindroom.oauth.reset_execution",
     "mindroom.oauth.service",
+    "mindroom.oauth.spotify",
     "mindroom.plugin_http",
     "mindroom.slack.event_source",
     "mindroom.custom_tools.config_manager",
@@ -5618,6 +5636,9 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.event_journal.legacy_ledger",
+    "mindroom.knowledge_graph.ingestion",
+    "mindroom.memory.auto_flush",
     "mindroom.api.api_socket_holder",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
@@ -6458,6 +6479,8 @@ visibility = ["mindroom.memory.functions"]
 [[modules]]
 path = "mindroom.memory.auto_flush"
 depends_on = [
+    "mindroom.runtime_env_policy",
+    "mindroom.session_storage.store",
     "mindroom.ai_policy",
     "mindroom.constants",
     "mindroom.contacts.turns",
@@ -6466,6 +6489,7 @@ depends_on = [
     "mindroom.history.session_runs",
     "mindroom.llm",
     "mindroom.session_storage.agent_storage",
+    "mindroom.session_storage.preflight",
     "mindroom.memory._prompting",
     "mindroom.memory.functions",
     "mindroom.memory.legacy_auto_flush",
@@ -6727,12 +6751,14 @@ depends_on = []
 [[modules]]
 path = "mindroom.matrix.sync_continuity"
 depends_on = [
+    "mindroom.logging_config",
     "mindroom.matrix.legacy_sync_continuity",
     "mindroom.durable_write",
     "mindroom.file_locks",
 ]
 visibility = [
     "mindroom.bot",
+    "mindroom.orchestration.storage_preparation",
 ]
 
 [[modules]]
@@ -12493,7 +12519,7 @@ depends_on = [
     "mindroom.file_locks",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.session_storage.agent_storage"]
+visibility = ["mindroom.knowledge_graph.ingestion", "mindroom.memory.auto_flush", "mindroom.session_storage.agent_storage"]
 
 [[modules]]
 path = "mindroom.private_storage.legacy_private_storage_aliases"
@@ -13499,8 +13525,8 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.event_journal.legacy_ledger"
-depends_on = ["mindroom.event_journal", "mindroom.logging_config"]
-visibility = ["mindroom.bot", "mindroom.turn_store"]
+depends_on = ["mindroom.background_tasks", "mindroom.event_journal", "mindroom.logging_config"]
+visibility = ["mindroom.bot", "mindroom.orchestrator", "mindroom.turn_store"]
 
 [[modules]]
 path = "mindroom.worker_computer.worker_browser"
@@ -14402,6 +14428,12 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.orchestration.storage_preparation"
 depends_on = [
+    "mindroom.delivery_replay",
+    "mindroom.external_triggers.store",
+    "mindroom.logging_config",
+    "mindroom.matrix.sync_continuity",
+    "mindroom.mcp_gateway.store",
+    "mindroom.oauth.spotify",
     "mindroom.credentials.legacy_tool_credentials",
     "mindroom.delegation.legacy_snapshots",
     "mindroom.knowledge.legacy_index_state",
@@ -15745,6 +15777,7 @@ visibility = [
 [[modules]]
 path = "mindroom.knowledge_graph.ingestion"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.ai_policy",
     "mindroom.automations.threads",
     "mindroom.contacts.turns",
@@ -15758,6 +15791,7 @@ depends_on = [
     "mindroom.knowledge_graph.store",
     "mindroom.knowledge_graph.usage",
     "mindroom.session_storage.agent_storage",
+    "mindroom.session_storage.preflight",
     "mindroom.durable_write",
     "mindroom.logging_config",
 ]

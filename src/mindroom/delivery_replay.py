@@ -277,6 +277,24 @@ class DeliveryReplayStore:
             if path.name.partition(".")[0] not in live_file_stems:
                 path.unlink(missing_ok=True)
 
+    def migrate_legacy_shared_file(self) -> bool:
+        """Split the old shared file before deliveries start; leave absent or linked stores alone."""
+        path = self.legacy_shared_file
+        try:
+            if (
+                path is None
+                or path.parent.is_symlink()
+                or not path.is_file(follow_symlinks=False)
+                or path.with_name(f"{path.name}.lock").is_symlink()
+                or self.root.is_symlink()
+            ):
+                return False
+            self._split_legacy_store()
+        except OSError as exc:
+            msg = "delivery replay store is unavailable"
+            raise DeliveryReplayStoreError(msg) from exc
+        return True
+
     @contextmanager
     def _scope_lock(self, replay_scope: str) -> Iterator[Path]:
         """Hold one scope's lock and yield its file, so no call reads another scope's records."""
@@ -337,6 +355,9 @@ def _read_json(path: Path) -> object:
         raw_text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise
+    except UnicodeDecodeError as exc:
+        msg = "invalid delivery replay store encoding"
+        raise DeliveryReplayStoreError(msg) from exc
     except OSError as exc:
         msg = "delivery replay store is unavailable"
         raise DeliveryReplayStoreError(msg) from exc

@@ -1479,3 +1479,88 @@ async def test_service_runs_one_worker_while_auto_flush_is_enabled(tmp_path: Pat
     [worker] = workers
     assert worker.redacted_event_ids is _no_redactions
     assert not service._loop.running
+
+
+@pytest.mark.asyncio
+async def test_startup_migrates_flush_progress_for_all_locatable_agents(tmp_path: Path) -> None:
+    """A disabled worker and removed agent still get cursors, without treating an unreadable DB as empty."""
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    agents = {name: AgentConfig(display_name=name) for name in ("general", "removed", "broken", "empty")}
+    config = bind_runtime_paths(Config(agents=agents), paths)
+    session = _thread("migrate")
+    _seed(config, session, [_run("first", session, T0), _run("next", session, T0 + 1)], agent="removed")
+    _seed(config, session, [_run("earlier", session, T0), _run("later", session, T0 + 1)])
+    del config.agents["removed"]
+    corrupt = tmp_path / "agents" / "broken" / "sessions" / "broken.db"
+    corrupt.parent.mkdir(parents=True)
+    corrupt.write_bytes(b"not a database")
+    legacy = {"marker": [T0, "first"], "updated_at": T0 + 10, "failures": 2, "recheck_at": 3}
+    unstarted = {"updated_at": 9, "seq": None, "failures": 0, "failing_since": 0, "retry_at": 0}
+    current_cursor = {"seq": 7, "recheck_at": 1}
+    state = {
+        "started_at": T0,
+        "agents": {"general": T0 + 1},
+        "scopes": {
+            "agents/removed": {session: legacy},
+            "agents/general": {session: {"marker": []}, "unstarted": unstarted},
+            "agents/empty": {session: current_cursor},
+            "agents/absent": {session: {"marker": []}},
+            "agents/broken": {session: legacy},
+            "private_instances/unknown/agent": {session: legacy},
+        },
+    }
+    progress = tmp_path / "tracking" / "memory_auto_flush.json"
+    progress.parent.mkdir(exist_ok=True)
+    progress.write_text(json.dumps(state), encoding="utf-8")
+    queues = [tmp_path / name for name in ("memory_flush_state.json", "memory_flush_state.json.tmp")]
+    for path in queues:
+        path.touch()
+
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 4
+    migrated = json.loads(progress.read_bytes())["scopes"]
+    assert migrated["agents/removed"][session] == {
+        "seq": 1,
+        "updated_at": T0 + 10,
+        "failures": 2,
+        "retry_at": 0,
+        "failing_since": 0,
+    }
+    assert migrated["agents/general"][session]["seq"] == 1
+    assert migrated["agents/general"]["unstarted"] == unstarted
+    assert migrated["agents/empty"][session] == {**unstarted, "seq": 7, "updated_at": 0}
+    assert migrated["agents/absent"][session]["seq"] == 0
+    assert migrated["agents/broken"][session] == migrated["private_instances/unknown/agent"][session] == legacy
+    assert not any(path.exists() for path in queues)
+    assert sorted(p.stem for p in tmp_path.rglob("*.db")) == ["broken", "general", "removed"]
+    before = progress.stat().st_mtime_ns
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 0
+    assert progress.stat().st_mtime_ns == before
+
+
+@pytest.mark.asyncio
+async def test_startup_never_guesses_a_removed_agents_custom_session_path(tmp_path: Path) -> None:
+    """An unverifiable cursor stays legacy; current data fast-paths without opening a database."""
+    paths = resolve_runtime_paths(
+        config_path=tmp_path / "config.yaml",
+        storage_path=tmp_path,
+        process_env={"MINDROOM_SESSION_STORAGE_PATH": str(tmp_path / "external-sessions")},
+    )
+    progress = tmp_path / "tracking" / "memory_auto_flush.json"
+    progress.parent.mkdir()
+    state = {"scopes": {"agents/removed": {"old": {"marker": [1, "run"]}}}}
+    progress.write_text(json.dumps(state), encoding="utf-8")
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, Config()) == 0
+    assert json.loads(progress.read_bytes()) == state
+
+    config = Config(agents={"general": AgentConfig(display_name="General")})
+    current = {"scopes": {"agents/general": {"current": {"seq": None}}}}
+    progress.write_text(json.dumps(current), encoding="utf-8")
+    with patch.object(auto_flush, "agent_session_database_path", side_effect=AssertionError("looked up a clean scope")):
+        assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 0
+    assert json.loads(progress.read_bytes()) == current
+    assert not (tmp_path / "external-sessions").exists()
+    outside = tmp_path / "outside.json"
+    progress.rename(outside)
+    progress.symlink_to(outside)
+    assert await auto_flush.migrate_legacy_auto_flush_state(paths, config) == 0
+    assert progress.is_symlink()

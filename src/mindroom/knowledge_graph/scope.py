@@ -77,8 +77,9 @@ def graph_scope(
     )
 
 
-def graph_scopes(config: Config, runtime_paths: RuntimePaths) -> list[GraphScope]:
-    """Return every graph to maintain: each graph-enabled shared agent, and each private instance of a private one."""
+def graph_scopes(config: Config, runtime_paths: RuntimePaths, *, include_disabled: bool = False) -> list[GraphScope]:
+    """List shared and private graphs, optionally including those not currently maintained."""
+    agent_names = list(config.agents) if include_disabled else config.knowledge_graph_agents()
     return [
         graph_scope(
             agent_name,
@@ -92,5 +93,5 @@ def graph_scopes(config: Config, runtime_paths: RuntimePaths) -> list[GraphScope
                 requester_id=requester_id,
             ),
         )
-        for agent_name, requester_id in agent_instances(config, runtime_paths, config.knowledge_graph_agents())
+        for agent_name, requester_id in agent_instances(config, runtime_paths, agent_names)
     ]

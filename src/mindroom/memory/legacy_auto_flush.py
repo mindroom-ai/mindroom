@@ -20,7 +20,7 @@ _RELEASED_TAG_PREFIX = "[auto_flush:"
 # LEGACY_COMPAT: Push-model auto-flush queue file.
 # Legacy format: `memory_flush_state.json`, and the `.tmp` copy a crash mid-write left, in the storage root, where each reply marked its session dirty for the worker.
 # Last legacy release: v2026.10.335; replacement: v2026.10.336 reads stored conversations and keeps per-conversation progress in `tracking/memory_auto_flush.json`.
-# Handling: both files are deleted when the new progress file is first created; turns still queued at the upgrade are not flushed, and no earlier conversation is flushed again.
+# Handling: both files are deleted at startup (or when progress is first created); queued turns are not flushed, and no earlier conversation is flushed again.
 # Coverage: tests/test_memory_auto_flush.py::test_the_first_pass_removes_the_old_queue_and_flushes_only_later_turns.
 def remove_legacy_flush_queue(storage_root: Path) -> None:
     """Delete the old auto-flush queue, which the progress file replaces."""
@@ -33,8 +33,8 @@ def remove_legacy_flush_queue(storage_root: Path) -> None:
 # `[created_at, run_id]` of the last turn flushed or given up in creation order (empty before the first flush), and
 # a `recheck_at` time; the current entry keeps `seq` instead.
 # Last legacy release: v2026.10.725; replacement: the next release keeps the log place of that turn as `seq`.
-# Handling: When auto-flush next reads that conversation, a marker M becomes the place before the first completed
-# turn whose `(created_at, run_id)` is after M, saved in the same progress write as that pass's; an empty marker
+# Handling: At startup (or on the next conversation read), a marker M becomes the place before the first completed
+# turn whose `(created_at, run_id)` is after M, saved in one progress write; an empty marker
 # starts like a conversation first seen. No turn the released code had not flushed is lost. A turn it skipped, one
 # that sorted before a flushed turn created in the same second, is not guaranteed to be recovered, since the marker
 # cannot tell it from one flushed normally. A flushed turn is read once more when an unflushed one precedes it in the

@@ -519,15 +519,8 @@ class CredentialsManager:
 
     def for_primary_runtime_agent_scope(self, agent_name: str) -> CredentialsManager:
         """Return a primary-runtime-only agent-scoped credentials manager."""
-        agent_dir = _scoped_credentials_dir_part(agent_name)
-        scoped_path = (
-            self.storage_root
-            / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME
-            / _PRIMARY_RUNTIME_AGENT_SCOPED_DIRNAME
-            / agent_dir
-        )
         return CredentialsManager(
-            base_path=scoped_path,
+            base_path=_primary_runtime_agent_credentials_dir(self.storage_root, agent_name),
             encryption_key=self._encryption_key_config,
         )
 
@@ -557,7 +550,7 @@ class CredentialsManager:
         return self._credentials_file(normalized_service)
 
     def _credentials_file(self, normalized_service: str) -> Path:
-        return self.base_path / f"{normalized_service}_credentials.json"
+        return _credential_document_path(self.base_path, normalized_service)
 
     def encode_credentials(self, service: str, credentials: dict[str, Any]) -> bytes:
         """Serialize credentials with the same policy used by the file store."""
@@ -761,6 +754,29 @@ class CredentialsManager:
 def _credentials_base_path(storage_root: Path) -> Path:
     """Return the credentials directory under one explicit storage root."""
     return Path(storage_root).expanduser().resolve() / "credentials"
+
+
+def _primary_runtime_agent_credentials_dir(storage_root: Path, agent_name: str) -> Path:
+    return (
+        storage_root
+        / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME
+        / _PRIMARY_RUNTIME_AGENT_SCOPED_DIRNAME
+        / _scoped_credentials_dir_part(agent_name)
+    )
+
+
+def _credential_document_path(directory: Path, normalized_service: str) -> Path:
+    return directory / f"{normalized_service}_credentials.json"
+
+
+def primary_runtime_credential_document_path(storage_root: Path, service: str, *, agent_name: str | None) -> Path:
+    """Locate the primary's unscoped or agent-shared credential document without opening or creating a store."""
+    directory = (
+        _credentials_base_path(storage_root)
+        if agent_name is None
+        else _primary_runtime_agent_credentials_dir(storage_root, agent_name)
+    )
+    return _credential_document_path(directory, validate_service_name(service))
 
 
 def _runtime_shared_credentials_base_path(runtime_paths: RuntimePaths, base_path: Path) -> Path:

@@ -10,16 +10,26 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import sqlite3
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.automations.threads import automation_threads
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.contacts.turns import contact_session_check
 from mindroom.durable_write import write_json_file_durable
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
-from mindroom.history.session_runs import Cursor, back_off, caught_up, due_conversations, start_seq, unredacted
+from mindroom.history.session_runs import (
+    Cursor,
+    back_off,
+    caught_up,
+    due_conversations,
+    matrix_turns,
+    start_seq,
+    unredacted,
+)
 from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.episodes import (
     RUN_DONE,
@@ -34,10 +44,11 @@ from mindroom.knowledge_graph.scope import graph_scopes
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.knowledge_graph.usage import UsageTarget
 from mindroom.logging_config import get_logger
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.agent_storage import agent_session_database_path, create_session_storage
+from mindroom.session_storage.preflight import existing_session_database
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
     from mindroom.config.main import Config
@@ -104,6 +115,74 @@ def _new_session_state() -> _SessionState:
         "failing_piece": [],
         "retry_at": 0,
     }
+
+
+async def migrate_legacy_knowledge_graph_ingestion_state(runtime_paths: RuntimePaths, config: Config) -> int:
+    """Convert progress for every resolvable graph, without starting ingestion or creating databases."""
+    return await run_blocking_until_complete(_migrate_ingestion_state, runtime_paths, config)
+
+
+def _migrate_ingestion_state(runtime_paths: RuntimePaths, config: Config) -> int:
+    directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
+    if directory.parent.is_symlink() or directory.is_symlink() or not directory.is_dir():
+        return 0
+    scopes = {scope.graph_name: scope for scope in graph_scopes(config, runtime_paths, include_disabled=True)}
+    migrated = 0
+    for path in sorted(directory.glob("*.json")):
+        try:
+            if path.is_file(follow_symlinks=False):
+                migrated += _migrate_graph_progress(path, scopes.get(path.stem), config, runtime_paths)
+        except (OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            logger.warning("Knowledge graph migration skipped a file", path=str(path), error_type=type(exc).__name__)
+    return migrated
+
+
+def _legacy_graph_sessions(sessions: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], dict[str, Any], bool]]:
+    for session_id, entry in sessions.items():
+        if not isinstance(entry, dict) or not isinstance(markers := (entry.get("markers") or {}), dict):
+            continue
+        has_old_marker = any(isinstance(marker, list) and len(marker) == 3 for marker in markers.values())
+        if has_old_marker or "recheck_at" in entry:
+            yield session_id, entry, markers, has_old_marker
+
+
+def _migrate_graph_progress(path: Path, scope: GraphScope | None, config: Config, runtime_paths: RuntimePaths) -> int:
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or not isinstance(sessions := state.get("sessions"), dict):
+        msg = "Invalid knowledge graph ingestion progress"
+        raise TypeError(msg)
+    legacy = list(_legacy_graph_sessions(sessions))
+    if not legacy:
+        return 0
+    if scope is None:
+        logger.debug("Knowledge graph migration skipped an orphaned graph", graph=path.stem)
+        return 0
+
+    name, identity = scope.agent_name, scope.execution_identity
+    db_path = agent_session_database_path(name, config, runtime_paths, execution_identity=identity)
+    storage = (
+        create_session_storage(name, config, runtime_paths, identity) if existing_session_database(db_path) else None
+    )
+    migrated = 0
+    for session_id, entry, markers, has_old_marker in legacy:
+        try:
+            turns = matrix_turns(storage, session_id) if storage is not None else []
+            current = released_ingestion_markers(markers, turns, kinds=_EPISODE_KINDS, run_done=RUN_DONE)
+        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+            logger.warning("Knowledge graph migration skipped a session", path=str(path), error_type=type(exc).__name__)
+            continue
+        if current is None and has_old_marker:
+            logger.warning("Knowledge graph migration skipped a session with mixed marker formats", path=str(path))
+            continue
+        sessions[session_id] = {
+            **{k: entry.get(k, v) for k, v in _new_session_state().items()},
+            "markers": current or markers,
+        }
+        migrated += 1
+    if migrated:
+        write_json_file_durable(path, state, strict_atomic_replace=True)
+        logger.info("Migrated knowledge graph ingestion progress", graph=path.stem, migrated_count=migrated)
+    return migrated
 
 
 def _progress(

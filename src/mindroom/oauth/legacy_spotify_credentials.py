@@ -81,7 +81,7 @@ def _remove(context: OAuthCredentialStoreContext) -> None:
     """Drop the converted token fields from the scope's `spotify` document, keeping its tool settings."""
     store = _legacy_store(context)
     document = _legacy_document(store)
-    if store is None or document is None:
+    if store is None or document is None or not (_TOKEN_FIELDS & document.keys()):
         return
     settings = {key: value for key, value in document.items() if key not in _TOKEN_FIELDS}
     try:

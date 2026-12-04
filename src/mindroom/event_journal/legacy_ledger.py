@@ -6,6 +6,7 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
 
+from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.logging_config import get_logger
 
 from . import legacy_turn_rows, turn_rows
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from .backend import Transaction
+    from .store import EventJournalStore
 
 logger = get_logger(__name__)
 
@@ -108,11 +110,41 @@ async def import_legacy_ledger_file(records: turn_rows.TurnRecordStore, *, path:
     """
     if path is None or not path.exists():
         return 0
-    raw = json.loads(path.read_text())
+    raw = await run_blocking_until_complete(_read_ledger, path)
     imported = await records.write(_import_legacy_ledger_rows, raw)
     path.replace(path.with_suffix(f"{path.suffix}.imported"))
     logger.info("handled_turn_ledger_imported", agent=records.agent_name, imported_turn_count=imported)
     return imported
 
 
-__all__ = ["import_legacy_ledger_file", "legacy_responses_file_path", "legacy_summary_sources"]
+def _read_ledger(path: Path) -> object:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+async def import_all_legacy_ledger_files(store: EventJournalStore, *, storage_path: Path) -> int:
+    """Import ledgers for all agents after taking the journal's lease; return the number of turns written."""
+    directory = storage_path / "tracking"
+    if directory.is_symlink() or not directory.is_dir():
+        return 0
+    suffix = "_responded.json"
+    imported = 0
+    for path in sorted(directory.glob(f"*{suffix}")):
+        agent_name = path.name.removesuffix(suffix)
+        try:
+            if agent_name and path.is_file(follow_symlinks=False):
+                imported += await import_legacy_ledger_file(store.turn_records(agent_name), path=path)
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Handled-turn ledger migration skipped a file",
+                path=str(path),
+                error_type=type(exc).__name__,
+            )
+    return imported
+
+
+__all__ = [
+    "import_all_legacy_ledger_files",
+    "import_legacy_ledger_file",
+    "legacy_responses_file_path",
+    "legacy_summary_sources",
+]

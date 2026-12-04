@@ -10,16 +10,17 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import uuid4
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
-from mindroom.background_tasks import SupervisedLoop
+from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.config.resolution import entity_model_name, memory_backend
 from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_session_check
@@ -32,6 +33,7 @@ from mindroom.history.session_runs import (
     back_off,
     caught_up,
     due_conversations,
+    matrix_turns,
     start_seq,
     unredacted,
 )
@@ -48,8 +50,11 @@ from mindroom.memory.legacy_auto_flush import (
 )
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.runtime_resolution import resolve_agent_storage
-from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.agent_storage import agent_session_database_path, create_session_storage
+from mindroom.session_storage.preflight import existing_session_database
+from mindroom.session_storage.store import ConversationStore
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 
 if TYPE_CHECKING:
@@ -128,6 +133,121 @@ def _flush_scopes(config: Config, runtime_paths: RuntimePaths, agent_names: list
 
 def _new_conversation() -> _ConversationState:
     return {"updated_at": 0, "seq": None, "failures": 0, "failing_since": 0, "retry_at": 0}
+
+
+async def migrate_legacy_auto_flush_state(runtime_paths: RuntimePaths, config: Config) -> int:
+    """Convert the old progress cursors before the auto-flush worker starts, even if disabled."""
+    return await run_blocking_until_complete(_migrate_auto_flush_state, runtime_paths, config)
+
+
+def _flush_migration_storage(
+    runtime_paths: RuntimePaths,
+    config: Config,
+    key: str,
+    scope: _FlushScope | None,
+) -> tuple[str, ConversationStore | None]:
+    if scope is not None:
+        name, identity = scope.agent_name, scope.execution_identity
+        path = agent_session_database_path(name, config, runtime_paths, execution_identity=identity)
+        storage = (
+            create_session_storage(name, config, runtime_paths, identity) if existing_session_database(path) else None
+        )
+        return name, storage
+
+    prefix, _, name = key.partition("/")
+    if (
+        prefix == "agents"
+        and name not in {"", ".", ".."}
+        and "/" not in name
+        and "\\" not in name
+        and name not in config.agents
+        and runtime_paths.env_value(SESSION_STORAGE_PATH_ENV) is None
+    ):
+        agents = runtime_paths.storage_root / "agents"
+        root = agents / name
+        path = root / "sessions" / f"{name}.db"
+        if not agents.is_symlink() and not root.is_symlink():
+            return name, ConversationStore(path) if existing_session_database(path) else None
+    msg = "Cannot verify the session database location"
+    raise ValueError(msg)
+
+
+def _read_migration_state(path: Path) -> dict[str, Any] | None:
+    if path.parent.is_symlink() or not path.is_file(follow_symlinks=False):
+        return None
+    state = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or not isinstance(state.get("scopes"), dict):
+        msg = "Invalid memory auto-flush progress"
+        raise TypeError(msg)
+    return state
+
+
+def _migrate_auto_flush_state(runtime_paths: RuntimePaths, config: Config) -> int:
+    try:
+        remove_legacy_flush_queue(runtime_paths.storage_root)
+    except OSError as exc:
+        logger.warning("Could not remove the legacy memory auto-flush queue", error_type=type(exc).__name__)
+
+    path = tracking_dir(runtime_paths) / _STATE_FILENAME
+    try:
+        if (state := _read_migration_state(path)) is None:
+            return 0
+        migrated = _migrate_flush_scopes(state, config, runtime_paths)
+        if migrated:
+            write_json_file_durable(path, state, strict_atomic_replace=True)
+            logger.info("Migrated memory auto-flush progress", migrated_count=migrated)
+    except (OSError, TypeError, ValueError, RuntimeError) as exc:
+        logger.warning("Could not migrate memory auto-flush progress", path=str(path), error_type=type(exc).__name__)
+        return 0
+    return migrated
+
+
+def _flush_migration_seq(entry: dict[str, Any], turns: list[LoggedRun], started_at: int) -> int | None:
+    if "marker" not in entry:
+        return entry.get("seq")
+    seq = released_flush_start(entry, turns)
+    return start_seq(turns, older=lambda run: run.created_at < started_at) if seq is None else seq
+
+
+def _migrate_flush_scopes(state: dict[str, Any], config: Config, runtime_paths: RuntimePaths) -> int:
+    scopes = state["scopes"]
+    legacy = {
+        key: [
+            sid
+            for sid, entry in conversations.items()
+            if isinstance(entry, dict) and ("marker" in entry or "recheck_at" in entry)
+        ]
+        for key, conversations in scopes.items()
+        if isinstance(conversations, dict)
+    }
+    if not any(legacy.values()):
+        return 0
+    configured = {scope.key: scope for scope in _flush_scopes(config, runtime_paths, list(config.agents))}
+    migrated = 0
+    for key, session_ids in legacy.items():
+        if not session_ids:
+            continue
+        try:
+            name, storage = _flush_migration_storage(runtime_paths, config, key, configured.get(key))
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            logger.warning("Memory auto-flush migration skipped a scope", scope=key, error=str(exc))
+            continue
+        for session_id in session_ids:
+            entry = scopes[key][session_id]
+            try:
+                turns = matrix_turns(storage, session_id) if storage is not None else []
+                started_at = state.get("agents", {}).get(name, state.get("started_at", 0))
+                seq = _flush_migration_seq(entry, turns, started_at)
+            except (OSError, ValueError, TypeError, AttributeError, IndexError, RuntimeError, sqlite3.Error) as exc:
+                logger.warning(
+                    "Memory auto-flush migration skipped a session",
+                    scope=key,
+                    error_type=type(exc).__name__,
+                )
+                continue
+            scopes[key][session_id] = {**{k: entry.get(k, v) for k, v in _new_conversation().items()}, "seq": seq}
+            migrated += 1
+    return migrated
 
 
 def _progress(

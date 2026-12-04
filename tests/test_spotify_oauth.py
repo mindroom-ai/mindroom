@@ -16,11 +16,12 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot_sync,
     load_oauth_credentials_status,
     oauth_credentials_usable,
+    reset_oauth_credentials,
     reset_oauth_credentials_blocking,
     resolve_oauth_credential_context,
 )
 from mindroom.oauth.registry import _builtin_oauth_providers
-from mindroom.oauth.spotify import SPOTIFY_SCOPES, spotify_oauth_provider
+from mindroom.oauth.spotify import SPOTIFY_SCOPES, migrate_legacy_spotify_credentials, spotify_oauth_provider
 from mindroom.tool_system.worker_routing import resolve_worker_target
 
 if TYPE_CHECKING:
@@ -145,6 +146,46 @@ def test_a_scope_without_legacy_tokens_is_listed_without_creating_a_store(tmp_pa
 
     assert status.credentials is None
     assert not list(tmp_path.rglob("spotify_oauth_credentials.sqlite3"))
+
+
+@pytest.mark.asyncio
+async def test_startup_adopts_shared_tokens_and_removes_stale_copies_without_overwriting_new_tokens(
+    tmp_path: Path,
+) -> None:
+    """Only the dashboard's scopes with tokens migrate; a current OAuth connection is authoritative."""
+    paths, manager = _runtime(tmp_path)
+    for name in ("assistant", "settings", "broken"):
+        (tmp_path / "agents" / name).mkdir(parents=True)
+    (tmp_path / "agents" / "linked").symlink_to(tmp_path / "agents" / "assistant", target_is_directory=True)
+    shared = manager.for_primary_runtime_agent_scope("assistant")
+    settings = manager.for_primary_runtime_agent_scope("settings")
+    linked = manager.for_primary_runtime_agent_scope("linked")
+    broken = manager.for_primary_runtime_agent_scope("broken")
+    shared.save_credentials("spotify", {**_LEGACY_DOCUMENT, "default_market": "GB"})
+    settings.save_credentials("spotify", {"default_market": "NZ"})
+    linked.save_credentials("spotify", _LEGACY_DOCUMENT)
+    broken.save_credentials("spotify", _LEGACY_DOCUMENT)
+    broken.get_credentials_path("spotify_oauth").with_suffix(".sqlite3").write_bytes(b"not a database")
+    manager.save_credentials("spotify", _LEGACY_DOCUMENT)
+    primary = _context(paths, manager, None)
+    original = await load_oauth_credentials_status(primary)
+    manager.save_credentials("spotify", {**_LEGACY_DOCUMENT, "access_token": "stale", "default_market": "US"})
+
+    assert await migrate_legacy_spotify_credentials(paths) == 2
+    assert (await load_oauth_credentials_status(primary)).credentials == original.credentials == _ADOPTED
+    assert (await load_oauth_credentials_status(_context(paths, manager, _shared_target()))).credentials == _ADOPTED
+    assert manager.load_credentials("spotify") == {"default_market": "US", "_source": "ui"}
+    assert shared.load_credentials("spotify") == {"default_market": "GB", "_source": "ui"}
+    assert linked.load_credentials("spotify") == broken.load_credentials("spotify") == _LEGACY_DOCUMENT
+    assert not settings.get_credentials_path("spotify_oauth").with_suffix(".sqlite3").exists()
+    assert not linked.get_credentials_path("spotify_oauth").with_suffix(".sqlite3").exists()
+    assert await migrate_legacy_spotify_credentials(paths) == 0
+
+    assert await reset_oauth_credentials(primary)
+    manager.save_credentials("spotify", _LEGACY_DOCUMENT)
+    assert await migrate_legacy_spotify_credentials(paths) == 0
+    assert (await load_oauth_credentials_status(primary)).credentials is None
+    assert manager.load_credentials("spotify") == _LEGACY_DOCUMENT
 
 
 def test_a_legacy_connection_without_a_known_client_needs_a_reconnect(tmp_path: Path) -> None:
