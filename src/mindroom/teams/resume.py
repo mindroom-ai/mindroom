@@ -578,14 +578,15 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         # Each member run of this team run is a stored row of it, the resume's updated in place; read only when needed.
         member_runs = (row for row in storage.session.runs if row.parent_run_id == run_id)
         quiet_answer = settle_quiet_team_answer(presentation, continued, member_runs) if quiet else None
-        # The document already holds what each run wrote before the pause and handed over since, the leader's included,
-        # so one that stays empty, every run's text blank, shows the no-reply note, as a new team turn's does.
+        ended_for_follow_up = reply_ended_for_follow_up()
+        # Keep the document if it has content. An empty steered resume still needs an acknowledged completion.
+        fallback = (
+            "Tool approval continuation completed"
+            if ended_for_follow_up
+            else format_team_header(members.display_names) + NO_TEAM_RESPONSE
+        )
         response_text = (
-            quiet_answer
-            if quiet_answer is not None
-            else (
-                presentation.render_body(finished=True) or format_team_header(members.display_names) + NO_TEAM_RESPONSE
-            )
+            quiet_answer if quiet_answer is not None else presentation.render_body(finished=True) or fallback
         )
         with receiving_subagent_cost(subagent_cost):
             return CompletedApprovalRun(
@@ -596,7 +597,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     status=continued.status,
                     # The usage of the turn's attempts before the paused run, which its record carries across the pause.
                     prior_usage=tuple(prior_usage_by_run(persisted.metadata).values()),
-                    ended_for_follow_up=reply_ended_for_follow_up(),
+                    ended_for_follow_up=ended_for_follow_up,
                 ),
             )
     finally:

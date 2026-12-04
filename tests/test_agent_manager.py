@@ -13,7 +13,7 @@ import yaml
 from PIL import Image
 
 from mindroom.attachments.storage import register_local_attachment
-from mindroom.config.personal_agents import read_personal_agent_roster_file
+from mindroom.config.personal_agents import GeneratedAgentEdits, read_personal_agent_roster_file
 from mindroom.custom_tools.agent_manager import AgentManagerTools
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -21,11 +21,24 @@ from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup, test_runtime_paths
-from tests.test_generated_agents import CO_OWNER, OWNER, STRANGER, _config, _created, _load, _register
+from tests.test_generated_agents import (
+    CO_OWNER,
+    OWNER,
+    STRANGER,
+    _config,
+    _created,
+    _load,
+    _login,
+    _matrix,
+    _register,
+    _register_with_password,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
+
+    from aioresponses import aioresponses
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -173,6 +186,30 @@ async def test_create_agent_registers_it_for_the_owner_and_requests_a_reload(tmp
 
 
 @pytest.mark.asyncio
+async def test_create_agent_tells_the_owner_about_the_room_it_was_invited_to(
+    tmp_path: Path,
+    aioresponse: aioresponses,
+) -> None:
+    """When the new agent opens its private room, the reply names that room instead of asking for an invite."""
+    config = _config(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    tool = AgentManagerTools("creator", can_create=True, generated=False, created=False)
+    _login(aioresponse)
+    aioresponse.post(_matrix("createRoom"), payload={"room_id": "!agent:localhost"})
+    aioresponse.post(_matrix(r"rooms/!agent:localhost/invite"), payload={})
+
+    with (
+        _as_requester(tool, config, paths, orchestrator=MagicMock()),
+        patch("mindroom.personal_agents.create_agent_user", new=_register_with_password()),
+    ):
+        result = await tool.agent_manager_write("create", name="Research", display_name="Research", role="Finds things")
+
+    assert (
+        result == "Created @mindroom_creator_research:localhost and invited you to its private room !agent:localhost."
+    )
+
+
+@pytest.mark.asyncio
 async def test_create_agent_refusals_come_back_as_errors_without_a_reload(tmp_path: Path) -> None:
     """A tool the creator lacks is refused with the allowed names, nothing is stored and no reload is asked for."""
     config = _config(tmp_path)
@@ -197,19 +234,22 @@ async def test_create_agent_refusals_come_back_as_errors_without_a_reload(tmp_pa
 @pytest.mark.asyncio
 async def test_an_owner_reads_updates_and_deletes_a_created_agent(tmp_path: Path) -> None:
     """The three calls reach the roster for the owner, and each change asks the orchestrator to reload."""
-    config = _load(tmp_path, created=[_created()])
+    config = _load(tmp_path, created=[_created(edits=GeneratedAgentEdits(display_name="Research", tools=["shell"]))])
     paths = test_runtime_paths(tmp_path)
     tool = _created_agent_tool()
     orchestrator = MagicMock()
 
     with _as_requester(tool, config, paths, orchestrator=orchestrator):
         settings = yaml.safe_load(await tool.agent_settings())
-        updated = await tool.agent_manager_write("update", changes={"role": "Mine", "tools": ["calculator"]})
+        updated = await tool.agent_manager_write(
+            "update",
+            changes={"role": "Mine", "add_tools": ["calculator"], "remove_tools": ["shell"]},
+        )
         edits = read_personal_agent_roster_file(paths).created[0].edits
         deleted = await tool.agent_manager_write("delete")
 
     assert (settings["agent_name"], settings["allowed_tools"]) == ("creator_research", ["calculator", "shell"])
-    assert updated == "Updated creator_research: role, tools."
+    assert updated == "Updated creator_research: role, tools +calculator -shell."
     assert (edits.role, edits.tools) == ("Mine", ["calculator"])
     assert deleted == "Deleted creator_research."
     assert read_personal_agent_roster_file(paths).created == []
@@ -248,7 +288,7 @@ async def test_an_empty_change_is_an_error_and_requests_no_reload(tmp_path: Path
 @pytest.mark.asyncio
 async def test_refused_and_invalid_changes_come_back_as_errors_without_a_reload(tmp_path: Path) -> None:
     """Anyone but an owner, an unknown field and a value that does not validate each return an error and store nothing."""
-    config = _load(tmp_path, created=[_created()])
+    config = _load(tmp_path, created=[_created(edits=GeneratedAgentEdits(tools=["calculator"]))])
     paths = test_runtime_paths(tmp_path)
     tool = _created_agent_tool()
     orchestrator = MagicMock()
@@ -266,13 +306,25 @@ async def test_refused_and_invalid_changes_come_back_as_errors_without_a_reload(
             await tool.agent_manager_write("update", changes={"model": "opus"}),
         ]
         results.append(await tool.agent_manager_write("update", changes={"display_name": ["not", "text"]}))
+        results.append(await tool.agent_manager_write("update", changes={"tools": ["shell"]}))
 
     assert all(result.startswith("Error: ") for result in results)
     assert results[3] == f"Error: Only {OWNER} may delete creator_research"
-    assert results[4] == "Error: model cannot be changed; allowed: display_name, role, instructions, tools, co_owners"
+    assert (
+        results[4]
+        == "Error: model cannot be changed; allowed: display_name, role, instructions, tools (null only), add_tools, remove_tools, co_owners"
+    )
     assert results[5] == "Error: edits → display_name: Input should be a valid string"
+    assert "use add_tools or remove_tools" in results[6]
     assert read_personal_agent_roster_file(paths) == stored
     orchestrator.config_reload.request_reload.assert_not_called()
+
+    with _as_requester(tool, config, paths, requester_id=CO_OWNER, orchestrator=orchestrator):
+        reset = await tool.agent_manager_write("update", changes={"tools": None})
+
+    assert reset == "Updated creator_research: tools."
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools is None
+    orchestrator.config_reload.request_reload.assert_called_once_with()
 
 
 @pytest.mark.asyncio

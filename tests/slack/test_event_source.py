@@ -24,6 +24,7 @@ from mindroom.delivery_replay import DeliveryReplayStore, DeliveryReplayStoreErr
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_sources import EventSourceContext, EventSourceEmitter
 from mindroom.integrations import _SLACK_INTEGRATION
+from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.reactive_triggers import dispatch as reactive_dispatch
@@ -41,6 +42,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_w
 from tests.api.test_room_triggers import ROOM_A
 from tests.api.test_room_triggers import _Harness as RoomTriggersHarness
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
+from tests.matrix_state_helpers import save_matrix_state
 from tests.oauth_test_utils import publish_oauth_credentials
 from tests.slack.delivery_fakes import (
     ALICE,
@@ -217,7 +219,11 @@ def _slack_env(
         install_slack_state(paths, app_token=APP_TOKEN)
     if connect:
         connect_alice(paths)
-    agent_id = entity_identity_registry(config, paths).current_id("assistant").full_id
+    agent = entity_identity_registry(config, paths).current_id("assistant")
+    state = MatrixState.load(paths)
+    state.add_account("agent_assistant", agent.username, None, domain=agent.domain)
+    save_matrix_state(state, paths)
+    agent_id = agent.full_id
     store = ReactiveTriggerStore(paths)
     service = ReactiveTriggerService(
         config_provider=lambda: config,
@@ -612,13 +618,13 @@ async def test_triggers_tool_history_and_paused_reason_review_focus_3(tmp_path: 
     assert (admin_hist_scoped["status"], admin_hist_unscoped["count"]) == ("error", 0)
     assert "Secret deal" not in json.dumps(admin_hist_unscoped)
 
-    # Inviting another human surfaces paused_reason in triggers(action="list").
+    # Inviting another person makes the room scoped, hiding the private trigger entirely.
     invited_client = _multi_room_client(
         {WATCH_ROOM: room_state_client((ALICE, env.agent_id), invited=(BOB,), room_id=WATCH_ROOM)},
     )
     listed = await env.call("list", client=invited_client)
-    row = next(r for r in listed["triggers"] if r["trigger_id"] == rule.trigger_id)
-    assert row["paused_reason"] == "another person is in this room"
+    assert listed["triggers"] == []
+    assert listed["event_sources"] == []
 
 
 @pytest.mark.asyncio

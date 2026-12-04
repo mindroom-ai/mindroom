@@ -358,6 +358,7 @@ class DesktopBridge:
     _accepting: bool = field(default=True, init=False)
     _control_grants: dict[str, _ControlGrant] = field(default_factory=dict, init=False)
     _control_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _revoked_computer_controllers: set[str] = field(default_factory=set, init=False, repr=False)
     _user_interrupted_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _interrupted_controllers: dict[str, set[_ControlDomain]] = field(default_factory=dict, init=False, repr=False)
     _retired_interruptions: set[str] = field(default_factory=set, init=False, repr=False)
@@ -903,6 +904,7 @@ class DesktopBridge:
             if not self._clear_interruption(target):
                 msg = "Wait for interrupted desktop control to finish before granting control again."
                 raise ValueError(msg)
+            self._revoked_computer_controllers.discard(target)
             self._control_grants[target] = _ControlGrant(
                 deadline=math.inf if duration_seconds is None else self.monotonic_clock() + duration_seconds,
                 expires_at_ms=None if duration_seconds is None else round((self.clock() + duration_seconds) * 1000),
@@ -926,8 +928,13 @@ class DesktopBridge:
             self._require_controller(controller_key)
         with self._control_lock:
             if controller_key is None:
+                # HUD Stop uses an unscoped revoke; the history only informs later denial wording.
+                self._revoked_computer_controllers.update(
+                    key for key, grant in self._control_grants.items() if grant.computer
+                )
                 self._control_grants.clear()
             else:
+                self._revoked_computer_controllers.discard(controller_key)
                 self._control_grants.pop(controller_key, None)
         return self.local_status()
 
@@ -969,6 +976,7 @@ class DesktopBridge:
         with self._interruption_boundary():
             for key in invalidated_keys:
                 self._control_grants.pop(key, None)
+                self._revoked_computer_controllers.discard(key)
                 # Retire this pairing's Esc latch after settlement, even if Esc hasn't fired yet.
                 self._retired_interruptions.add(key)
                 if self._clear_interruption(key):
@@ -1723,7 +1731,14 @@ class DesktopBridge:
             isinstance(app_id, str)
             and app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))
         ):
-            error = "Desktop command must target an application in the local allowlist."
+            if (
+                isinstance(app_id, str)
+                and self._computer_control_ended(controller_key)
+                and app_targetable(app_id, self.policy.allowed_app_ids, all_apps=True)
+            ):
+                error = "Whole-computer control is no longer active. Ask the user to resume control."
+            else:
+                error = "Desktop command must target an application in the local allowlist."
         elif command.action in DESKTOP_CONTROL_ACTIONS:
             error = self._control_policy_error(controller_key)
         else:
@@ -2809,6 +2824,10 @@ class DesktopBridge:
                 return grant is not None and grant.computer and self._grant_active(grant)
             items = list(self._control_grants.items())
         return any(grant.computer and self._grant_active(grant) for key, grant in items if key in self._controllers)
+
+    def _computer_control_ended(self, controller_key: str) -> bool:
+        with self._control_lock:
+            return controller_key in self._revoked_computer_controllers
 
     def _live_scope(self, controller_key: str) -> bool:
         """Give the provider, which checks every target itself, the scope live control has right now."""

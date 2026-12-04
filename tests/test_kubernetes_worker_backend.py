@@ -42,6 +42,7 @@ from mindroom.constants import (
     startup_manifest_sha256,
     write_startup_manifest,
 )
+from mindroom.orchestration.script_checks import script_check_launch_timeout_seconds
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
 from mindroom.script_runs.models import script_worker_key_for_run
@@ -7401,6 +7402,7 @@ def test_kubernetes_backend_logs_the_outcome_of_a_failed_cold_start(error: Worke
 def test_kubernetes_worker_readiness_timeouts_are_start_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     """A worker that never turns ready or never answers its health check fails with a start timeout."""
     backend, apps_api, _core_api = _backend()
+    assert script_check_launch_timeout_seconds(backend) == 60.0 + 2.0 * backend.config.ready_timeout_seconds
     backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=10.0)
     worker_id = backend._worker_id(_TEST_SCOPED_WORKER_KEY_A)
     monkeypatch.setattr(kubernetes_resources_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)

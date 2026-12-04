@@ -551,3 +551,8 @@ _.request_rerun  # Reaction context method called by plugins (src/mindroom/hooks
 config_ai_policy  # Typer command (src/mindroom/cli/config.py)
 _Mem0NoLLM  # Loaded by string path (src/mindroom/memory/config.py)
 _.window_parent  # Called by evals/code_mode/runners.py (src/mindroom/agent_cli/turn.py)
+
+discover_voice_agents  # FastAPI endpoint (src/mindroom/voice_calls.py)
+stream_voice_call  # FastAPI WebSocket endpoint (src/mindroom/voice_calls.py)
+_.voice_available  # Pydantic API response field (src/mindroom/voice_calls.py)
+_.calls_enabled  # Pydantic API response field (src/mindroom/voice_calls.py)

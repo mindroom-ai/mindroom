@@ -1455,11 +1455,13 @@ async def echo(websocket: WebSocket, room_id: str) -> None:
 ```
 
 The client offers two subprotocols, `mindroom-session` and `mindroom-session.<session_token>`, as in `new WebSocket(url, ["mindroom-session", "mindroom-session." + sessionToken])`, and the server accepts with `mindroom-session`, never echoing the token.
-`client_stream` accepts the websocket only from an origin `MINDROOM_COMPUTER_ALLOWED_ORIGINS` lists, for a live session, and, given `room_id`, for a user joined to that room, checked as `require_room_member` checks it; leave `room_id` out for a stream that serves no room.
+By default, `client_stream` accepts the websocket only from an origin `MINDROOM_COMPUTER_ALLOWED_ORIGINS` lists, for a live session, and, given `room_id`, for a user joined to that room, checked as `require_room_member` checks it; leave `room_id` out for a stream that serves no room.
 It refuses any other handshake with an HTTP answer before accepting, as `require_room_member` answers: 401 for a missing, unknown, or expired session, 403 for an unlisted origin or a non-member, and 503 when membership is unavailable; a browser reports only a failed connection.
+A native-only credential flow is available to routes that pass `allow_native_bearer=True`: a live `Authorization: Bearer <session_token>` header is accepted with no negotiated subprotocol, but never together with an Origin, Cookie, session credential subprotocol, or token query parameter.
 Once accepted, the websocket closes with code 4401 as soon as its session ends: it expires, the client revokes it, or the same user's ninth session replaces it, since MindRoom keeps eight per user; the client then signs in again.
 Each user may hold 16 open streams at once across every route on `client_stream`, MindRoom's own included, whatever their sessions; past that, a handshake that passed every other check and the route's `admit` below is refused with 503 and `This user has too many open streams; close one and try again.` until one of them closes.
 Given `room_id`, it rechecks membership every 60 seconds, closing with 1008 once the user has left the room and with 1013 when membership is unavailable, with the same reason `require_room_member` gives for its 503, which the client may retry.
+Pass `on_invalidation`, a synchronous callback with no arguments, to distinguish these forced closes from a normal hangup: it runs before `client_stream` cancels the block and closes the socket. This option requires plugin API 1.53.
 Closing cancels the `async with` block where it waits, and the route runs on after the block.
 A client that leaves ends the block only once the route reads or sends on the websocket, so a route that only waits to send also reads it in a task beside its sends; otherwise each stream a client left keeps its place among the user's 16 until its next send or the session's end.
 

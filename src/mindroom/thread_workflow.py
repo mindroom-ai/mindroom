@@ -1,18 +1,28 @@
-"""A thread's workflow group as MindRoom Chat's Threads page computes it (`threadWorkflow.ts`, `threadGroups.ts`).
+"""A thread's workflow group as MindRoom Chat's Threads page computes it (`threadWorkflow.ts`).
 
 Both repositories run `tests/fixtures/thread-workflow-cases.json` against their implementation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.constants import ACTING_REQUESTER_KEY
+from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.event_sources import EventSourceContext, delivery_pause_reason
+from mindroom.external_triggers.store import ExternalTriggerStoreError, list_active_external_triggers_readonly
+from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import bundled_replacement_candidates
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
+from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
+from mindroom.matrix.state import resolve_room_id
+from mindroom.reactive_triggers.management import can_view_reactive_trigger
+from mindroom.reactive_triggers.models import ReactiveTriggerRecord
+from mindroom.reactive_triggers.store import ReactiveTriggerStoreError, list_active_reactive_triggers_readonly
 from mindroom.scheduling.tasks import task_records
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
@@ -29,58 +39,69 @@ if TYPE_CHECKING:
 
     import nio
 
+    from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.event_sources import EventSourceRegistry
+    from mindroom.reactive_triggers.management import TriggerRecord
     from mindroom.thread_tags import ThreadTagRecord
+
+logger = get_logger(__name__)
 
 # The client's QUESTION_WAITS_MS: an unanswered question stops counting after seven days.
 QUESTION_WAITS_MS = 7 * 24 * 60 * 60 * 1000
 _JOB_FIELDS = ("job_id", "kind", "tool", "status", "started_at")
 
 
-def _classify_thread_workflow(status: Mapping[str, Any], now: int) -> dict[str, object]:  # noqa: PLR0911
+def _classify_thread_workflow(status: Mapping[str, Any], now: int) -> dict[str, object]:
     """Group a thread by the case file's status keys (absent: false, 0 or unknown), with `why` or known `back_at`."""
-    if status.get("pending_approval") or (status.get("has_background_approval") and not status.get("is_resolved")):
-        return {"workflow": "needs_you", "why": "approval"}
     if status.get("is_resolved"):
         return {"workflow": "done"}
-    if status.get("pending_question"):
-        return {"workflow": "needs_you", "why": "question"}
     if (snoozed_until_ts := status.get("snoozed_until_ts")) is not None and snoozed_until_ts > now:
         return {"workflow": "later", "back_at": snoozed_until_ts}
+    if status.get("has_background_approval"):
+        return {"workflow": "needs_you", "why": "approval"}
     if status.get("is_streaming") or status.get("has_background_job"):
         return {"workflow": "working"}
-    if status.get("scheduled_task_count", 0) > 0:
+    if (
+        not status.get("is_unread")
+        and not status.get("pending_approval")
+        and not status.get("pending_question")
+        and (status.get("scheduled_task_count", 0) > 0 or status.get("active_trigger_count", 0) > 0)
+    ):
         next_ts = status.get("next_scheduled_ts")
         return {"workflow": "later"} if next_ts is None else {"workflow": "later", "back_at": next_ts}
-    return {"workflow": "needs_you", "why": "your_turn"}
+    why = (
+        "approval" if status.get("pending_approval") else "question" if status.get("pending_question") else "your_turn"
+    )
+    return {"workflow": "needs_you", "why": why}
 
 
-def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], tuple[ThreadTagRecord, object]]:
-    """Each thread's tags and their event's server time; per-tag events override or (`{}`) remove legacy tags."""
-    legacy: dict[tuple[str, str], tuple[ThreadTagRecord, object]] = {}
-    per_tag: dict[tuple[str, str], tuple[ThreadTagRecord | None, object]] = {}
+def _lifecycle_tags(events: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], ThreadTagRecord]:
+    """Read thread tags; per-tag events override or (`{}`) remove legacy tags."""
+    legacy: dict[tuple[str, str], ThreadTagRecord] = {}
+    per_tag: dict[tuple[str, str], ThreadTagRecord | None] = {}
     for event in events:
         if not isinstance(event, Mapping):
             continue
-        content, state_key, ts = event.get("content"), event.get("state_key"), event.get("origin_server_ts")
+        content, state_key = event.get("content"), event.get("state_key")
         if event.get("type") != THREAD_TAGS_EVENT_TYPE or not isinstance(content, dict):
             continue
         if (key := parse_thread_tag_state_key(state_key)) is not None:
             record = parse_thread_tag_record(key[1], content) if content else None
             if record is not None or not content:
-                per_tag[key] = (record, ts)
+                per_tag[key] = record
         elif isinstance(state_key, str) and isinstance(tags := content.get("tags"), dict):
             for tag, value in tags.items():
                 if isinstance(tag, str) and (record := parse_thread_tag_record(tag, value)) is not None:
-                    legacy[state_key, tag] = (record, ts)
-    return {key: (record, ts) for key, (record, ts) in (legacy | per_tag).items() if record is not None}
+                    legacy[state_key, tag] = record
+    return {key: record for key, record in (legacy | per_tag).items() if record is not None}
 
 
 def suppressed_lifecycle_thread_ids(events: Sequence[Mapping[str, Any]], now: datetime) -> frozenset[str]:
     """Suppress automated wakes in resolved or still-snoozed threads, even when pinned."""
     return frozenset(
         thread_id
-        for (thread_id, tag), (record, _) in _lifecycle_tags(events).items()
+        for (thread_id, tag), record in _lifecycle_tags(events).items()
         if tag == RESOLVED_THREAD_TAG
         or (tag == SNOOZED_THREAD_TAG and (until := snooze_until(record)) is not None and until > now)
     )
@@ -113,14 +134,100 @@ def _published_jobs(events: list[dict[str, Any]], bot_ids: Collection[str]) -> l
     ]
 
 
+def _visible_active_room_triggers(
+    room_id: str,
+    runtime_paths: RuntimePaths,
+    now: int,
+    *,
+    requester_ids: Collection[str] = (),
+    event_sources: EventSourceRegistry | None = None,
+) -> list[tuple[str, TriggerRecord]]:
+    """Find visible, active delivery targets, not the threads a trigger watches."""
+    # Reactive deadlines can be fractional seconds; external ones are always integers.
+    try:
+        reactive = list_active_reactive_triggers_readonly(runtime_paths, now=now / 1000.0)
+    except (ReactiveTriggerStoreError, OSError):
+        logger.warning("thread_workflow_reactive_triggers_unreadable", room_id=room_id, exc_info=True)
+        reactive = []
+    try:
+        external = list_active_external_triggers_readonly(runtime_paths, now=now // 1000)
+    except (ExternalTriggerStoreError, OSError):
+        logger.warning("thread_workflow_external_triggers_unreadable", room_id=room_id, exc_info=True)
+        external = []
+    records: list[TriggerRecord] = [
+        record for record in reactive if can_view_reactive_trigger(record, requester_ids, event_sources=event_sources)
+    ]
+    records.extend(external)
+    return [
+        (thread_id, record)
+        for record in records
+        if not (target := record.target).new_thread
+        and isinstance(thread_id := target.thread_id, str)
+        and thread_id
+        and thread_id != "origin"
+        and resolve_room_id(target.room_id, runtime_paths) == room_id
+    ]
+
+
+async def active_room_thread_trigger_counts(
+    room_id: str,
+    state: nio.RoomGetStateResponse,
+    config: Config,
+    runtime_paths: RuntimePaths,
+    now: int,
+    *,
+    requester_ids: Collection[str] = (),
+    event_sources: EventSourceRegistry | None = None,
+) -> Counter[str]:
+    """Count visible triggers, checking registered sources for pauses only for their owners."""
+    triggers = await asyncio.to_thread(
+        _visible_active_room_triggers,
+        room_id,
+        runtime_paths,
+        now,
+        requester_ids=requester_ids,
+        event_sources=event_sources,
+    )
+    if event_sources is None:
+        return Counter(thread_id for thread_id, _record in triggers)
+
+    counts: Counter[str] = Counter()
+    credentials_manager = None
+    target_room_state = None
+    for thread_id, record in triggers:
+        if (
+            isinstance(record, ReactiveTriggerRecord)
+            and record.owner_user_id in requester_ids
+            and (registered := event_sources.for_rule(record)) is not None
+        ):
+            if credentials_manager is None:
+                target_room_state = room_state_snapshot_from_events(room_id, state.events)
+                credentials_manager = await asyncio.to_thread(get_runtime_credentials_manager, runtime_paths)
+            ctx = EventSourceContext(
+                owner_user_id=record.owner_user_id,
+                config=config,
+                runtime_paths=runtime_paths,
+                target_room_id=room_id,
+                target_agent=record.target.agent,
+                target_room_state=target_room_state,
+                credentials_manager=credentials_manager,
+            )
+            if await delivery_pause_reason(registered, ctx, record) is not None:
+                continue
+        counts[thread_id] += 1
+    return counts
+
+
 def room_thread_facts(
     room_id: str,
     state: nio.RoomGetStateResponse,
     runtime_paths: RuntimePaths,
     bot_ids: Collection[str],
     now: int,
+    *,
+    active_trigger_counts: Mapping[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Read each thread's classifier inputs, and `resolved_ts`, from one room-state response; bad records are skipped."""
+    """Read room-state facts and apply any precomputed active trigger counts."""
     events = [event for event in state.events if isinstance(event, dict)]
     facts: defaultdict[str, dict[str, Any]] = defaultdict(dict)
     # As the client: a pinned root is not resolved, whatever its tag says.
@@ -134,9 +241,9 @@ def room_thread_facts(
         for root in roots
         if isinstance(root, str)
     }
-    for (thread_id, tag), (record, ts) in _lifecycle_tags(events).items():
+    for (thread_id, tag), record in _lifecycle_tags(events).items():
         if tag == RESOLVED_THREAD_TAG and thread_id not in pinned:
-            facts[thread_id]["resolved_ts"] = ts if isinstance(ts, int) else 0
+            facts[thread_id]["is_resolved"] = True
         elif tag == SNOOZED_THREAD_TAG and (until := snooze_until(record)) is not None:
             facts[thread_id]["snoozed_until_ts"] = int(until.timestamp() * 1000)
     for job in _published_jobs(events, bot_ids):
@@ -152,6 +259,9 @@ def room_thread_facts(
         facts[thread_id]["scheduled_task_count"] = len(times)
         if None not in times:
             facts[thread_id]["next_scheduled_ts"] = min(time for time in times if time is not None)
+    counts = ((thread_id, count) for thread_id, count in (active_trigger_counts or {}).items() if count > 0)
+    for thread_id, count in counts:
+        facts[thread_id]["active_trigger_count"] = count
     return dict(facts)
 
 
@@ -160,20 +270,14 @@ def thread_workflow(
     *,
     now: int,
     replying: bool,
-    approval_ts: int | None = None,
+    pending_approval: bool = False,
     question_ts: int | None = None,
 ) -> dict[str, object]:
-    """Label one thread from its `room_thread_facts` entry.
-
-    In a resolved thread, questions count as answered and only approvals newer than the resolve can still wait.
-    """
-    resolved_ts = facts.get("resolved_ts")
-    cutoff = float("-inf") if resolved_ts is None else resolved_ts
+    """Label one thread from its `room_thread_facts` entry."""
     status = {
         **facts,
-        "is_resolved": resolved_ts is not None,
         "is_streaming": replying,
-        "pending_approval": approval_ts is not None and approval_ts > cutoff,
+        "pending_approval": pending_approval,
         "pending_question": question_ts is not None and question_ts > now - QUESTION_WAITS_MS,
     }
     return _classify_thread_workflow(status, now)

@@ -183,10 +183,16 @@ Every call that creates, changes, or deletes an agent waits for the person askin
 Ask the agent to change itself, for example to answer more briefly or to drop a tool.
 It calls `agent_settings` to read its current values and the tool names it may choose from, then `agent_manager_write(action="update", changes=...)` with only the fields to change.
 
-- Each value replaces the whole field, so send a changed `instructions` list in full.
-- `null` restores the template's value, or for a created agent its creator's value.
-- `tools` are toolkit names such as `calculator`, never function names, chosen from the `allowed_tools` that `agent_settings` returns, which are the tools of the template or creator.
-  A chosen tool keeps the settings it has there, and so does each tool it brings along, such as `attachments` with `matrix_message`; any other tool that was not chosen is left out, even one from `defaults.tools`.
+- Send a changed `instructions` list in full.
+- Change the current tool list with `add_tools` and `remove_tools` in `changes`, not a full `tools` list.
+  A delta starts from the current list, which includes any inherited `defaults.tools`; removing one keeps it off.
+  After a tool delta, the owner controls the list: use `add_tools` to pick up tools the template or creator adds later, or `tools: null` to restore the base list.
+  Use toolkit names such as `calculator`, never function names, and choose additions from the `allowed_tools` returned by `agent_settings`.
+  The update rejects adding a tool already present, removing one that is absent, or doing both to the same tool.
+  After an `already present` or `not present` error, call `agent_settings` again.
+  An added tool keeps its settings from the template or creator, as do tools it brings along.
+  To remove a tool like `attachments`, also remove any tool that brings it along, such as `matrix_message`.
+- `null` restores the base value for a field, including `tools: null` to restore the template's or creator's tool list instead of applying a delta.
 - A change that the next config load would reject is refused with `The agent would not load with this change, so nothing was stored: <reason>`, and so is a new agent from `agent_manager_write(action="create", ...)`.
 - A field with no edit follows its template or creator, so a later change to either reaches it.
 
@@ -215,7 +221,7 @@ agents:
 The person asks `mind` for a helper, and `mind` calls `agent_manager_write(action="create", ...)` with a `name`, a `display_name`, a `role`, and optionally `instructions` and `tools`.
 
 - The new agent's ID is the creator's name, an underscore, and the `name` lowercased with other characters turned into underscores, trimmed of leading and trailing underscores, and cut to 30 characters, so `Research Helper` from `mind` gives `mind_research_helper`.
-  The tool replies with its Matrix ID.
+  The tool replies with its Matrix ID and the private room it invited the person to.
 - `tools` come from the creator's tools, with the creator's settings for each, and omitting `tools` gives the new agent all of them.
   Asking for a tool the creator lacks is refused with the list of names it may use.
 - `instructions` replace the creator's, and omitting them keeps the creator's.
@@ -226,8 +232,10 @@ The person asks `mind` for a helper, and `mind` calls `agent_manager_write(actio
 - If the creator lists itself in `delegate_to`, the created agent can run fresh copies of itself as [subagents](tools/agent-orchestration.md#agent-delegation), even if its tool list was narrowed.
   It never inherits the creator's other delegation targets, and its subagents can use dedicated workers only if the creator also has `dedicated_subagent_workers` enabled.
 
-The new agent joins no room by itself.
-The owner invites its Matrix ID to a room to talk to it, and the agent accepts because the invitation comes from an owner.
+Right after it is created, the new agent opens a private, invite-only room named after its `display_name`, makes the person who asked a room admin, and invites them.
+It signs in for this on a temporary Matrix device that it signs out right after, so its own device is created when it first starts.
+If that room cannot be opened, the agent is still created, and the tool reply asks the owner to invite it.
+Owners can also invite its Matrix ID to any other room, and the agent accepts because the invitation comes from an owner.
 Authored config cannot reference a created agent, so a `delegate_to` list or a team that names one fails to load.
 A change to a created agent through `self_config` or `config_manager` is refused with `agents.<name> was created by another agent; its owners change it with agent_manager_write(action="update", ...)`, because saving it to `config.yaml` would lose it.
 
@@ -266,6 +274,7 @@ A created agent is built again from its creator at every config load, so changin
 
 - A tool removed from the creator leaves the created agents that chose it, and the load logs `generated_agent_tool_dropped`.
   The choice stays stored, so the tool returns if the creator gets it back.
+  But a tool change rewrites the saved list, dropping names no longer offered or saved under an old alias so they do not come back if the template or creator offers them again.
 - Lowering `created_agents_per_owner` keeps each person's oldest agents up to the new cap and stops the rest with `created_agent_skipped` and `reason=over_cap`.
   Setting it to 0 stops them all and removes the `create` action from `agent_manager_write`.
 - Removing the creator stops its agents with `reason=creator_missing`.

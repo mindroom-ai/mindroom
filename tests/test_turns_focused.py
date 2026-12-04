@@ -62,6 +62,7 @@ from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, up
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps, MessageContext
 from mindroom.conversation_state_writer import ConversationStateWriter, ConversationStateWriterDeps
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.credentials import load_desktop_credentials, save_desktop_credentials
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
@@ -7230,7 +7231,7 @@ async def test_normal_desktop_agent_owns_desktop_command(tmp_path: Path) -> None
     harness = _build_harness(config, tmp_path, agent_name="computer")
     room = _room_with_members(config, "computer")
     room.members_synced = True
-    event = _text_event("!desktop status", event_id="$desktop-command:localhost")
+    event = _text_event("/desktop status", event_id="$desktop-command:localhost")
 
     await harness.deliver(room, event)
 
@@ -7239,6 +7240,7 @@ async def test_normal_desktop_agent_owns_desktop_command(tmp_path: Path) -> None
     assert harness.gate_batches == []
     assert len(harness.gateway.sent) == 1
     assert "Desktop setup is required" in harness.gateway.sent[0].response_text
+    assert DESKTOP_PAIRING_GUIDANCE in harness.gateway.sent[0].response_text
     assert await harness.turn_store.is_handled(_ROOM_ID, event.event_id) is True
 
 

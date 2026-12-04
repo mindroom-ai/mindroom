@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from aioresponses import CallbackResult
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
@@ -35,6 +36,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.slack import slack_answering_agents
 from mindroom.delegation.lifecycle import authorize_delegation
 from mindroom.delegation.workers import dedicated_worker_refusal
+from mindroom.matrix.invited_rooms_store import read_invited_rooms
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.personal_agents import (
@@ -62,6 +64,8 @@ from tests.test_plugins import _publish, _write_broken_tool_plugin
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+
+    from aioresponses import aioresponses
 
     from mindroom.constants import RuntimePaths
 
@@ -675,7 +679,7 @@ async def _create(
     name: str = "Research",
     requester: str = OWNER,
     tools: list[str] | None = None,
-) -> str:
+) -> tuple[str, str | None]:
     with patch("mindroom.personal_agents.create_agent_user", new=register):
         return await provision_created_agent(
             config,
@@ -732,18 +736,143 @@ def test_only_owners_may_change_a_created_agent(tmp_path: Path) -> None:
     assert read_personal_agent_roster_file(paths).created == [_created()]
 
 
-def test_a_new_tool_choice_takes_filesystem_by_an_old_name_and_a_saved_one_is_kept(tmp_path: Path) -> None:
-    """An owner's change may say coding or file; an unrelated change leaves a saved old name as it was written."""
+def test_a_tool_delta_canonicalizes_only_requested_names(tmp_path: Path) -> None:
+    """A dormant alias does not grant a tool until it is explicitly added."""
     data = deepcopy(BASE)
     data["agents"]["creator"]["tools"].append("coding")
     saved = _created(edits=GeneratedAgentEdits(display_name="Research", tools=["coding"]))
     config = _load(tmp_path, data, created=[saved])
     paths = test_runtime_paths(tmp_path)
 
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == []
     _update(config, paths, {"role": "Scout"})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["coding"]
-    _update(config, paths, {"tools": ["coding", "shell", "file"]})
+    _update(config, paths, {"add_tools": ["shell"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["shell"]
+    _update(config, paths, {"add_tools": ["file"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["shell", "filesystem"]
+
+
+def test_tool_deltas_compose_without_reloading_and_null_restores_base(tmp_path: Path) -> None:
+    """Two writes against one config use the roster, including an empty edit and a reset."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"].append("filesystem")
+    config = _load(tmp_path, data, created=[_created(edits=GeneratedAgentEdits(tools=[]))])
+    paths = test_runtime_paths(tmp_path)
+
+    with pytest.raises(_GeneratedAgentError, match=r"Tools not present: shell; current: \(none\)$"):
+        _update(config, paths, {"remove_tools": ["shell"]})
+    _update(config, paths, {"add_tools": ["file"]})
+    _update(config, paths, {"add_tools": ["shell"]})
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == ["filesystem", "shell"]
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["filesystem", "shell"]
+    _update(config, paths, {"tools": None})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools is None
+    _update(config, paths, {"remove_tools": ["coding"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "shell"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"tools": ["calculator"]}, "use add_tools or remove_tools"),
+        ({"tools": None, "add_tools": ["shell"]}, "cannot be combined"),
+        ({"add_tools": ["coding"], "remove_tools": ["file"]}, "both add and remove: filesystem"),
+        ({"add_tools": ["calculator"]}, "already present: calculator"),
+        ({"remove_tools": ["browser"]}, "not present: browser; current: calculator, shell"),
+        ({"add_tools": "shell"}, "add_tools must be a list of tool names"),
+        ({"remove_tools": [1]}, "remove_tools must be a list of tool names"),
+        ({"add_tools": []}, "no tool names given"),
+    ],
+)
+def test_invalid_tool_deltas_leave_the_roster_unchanged(
+    tmp_path: Path,
+    changes: dict[str, object],
+    error: str,
+) -> None:
+    """Refuse invalid or contradictory requests before storing any edits."""
+    saved = _created()
+    config = _load(tmp_path, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+    with pytest.raises(ValueError, match=error):
+        _update(config, paths, changes | {"role": "Scout"})
+    assert read_personal_agent_roster_file(paths).created == [saved]
+
+
+def test_delta_drops_tools_the_base_no_longer_offers(tmp_path: Path) -> None:
+    """A stale roster choice neither shows in settings nor blocks an allowed addition."""
+    saved = _created(edits=GeneratedAgentEdits(tools=["calculator", "browser"]))
+    config = _load(tmp_path, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    settings = generated_agent_settings(config, paths, "creator_research", requester_id=OWNER)
+    assert settings["edits"]["tools"] == ["calculator"]
+    _update(config, paths, {"add_tools": ["shell"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "shell"]
+
+
+def test_delta_refuses_to_remove_a_tool_that_would_be_brought_back(tmp_path: Path) -> None:
+    """Removing an implied tool requires removing the toolkit that brings it along."""
+    data = deepcopy(BASE)
+    tools = ["calculator", "matrix_message", "attachments"]
+    data["agents"]["creator"]["tools"] = tools
+    saved = _created(edits=GeneratedAgentEdits(tools=["calculator", "matrix_message"]))
+    config = _load(tmp_path, data, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments is brought in by matrix_message; remove matrix_message too",
+    ):
+        _update(config, paths, {"remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created == [saved]
+    _update(config, paths, {"remove_tools": ["attachments", "matrix_message"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator"]
+
+    _update(config, paths, {"add_tools": ["attachments"]})
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments would be brought back by matrix_message, which this change adds",
+    ):
+        _update(config, paths, {"add_tools": ["matrix_message"], "remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator", "attachments"]
+
+
+def test_delta_explains_removal_of_a_tool_implied_by_the_base(tmp_path: Path) -> None:
+    """An implied tool outside the authored list still has a source the owner can remove."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"] = ["calculator", "matrix_message"]
+    saved = _created()
+    config = _load(tmp_path, data, created=[saved])
+    paths = test_runtime_paths(tmp_path)
+
+    with pytest.raises(
+        _GeneratedAgentError,
+        match="attachments is brought in by matrix_message; remove matrix_message instead",
+    ):
+        _update(config, paths, {"remove_tools": ["attachments"]})
+    assert read_personal_agent_roster_file(paths).created == [saved]
+
+
+def test_settings_match_loaded_tools_after_a_delta_and_reset(tmp_path: Path) -> None:
+    """Settings and the loader agree on implied tools and restored defaults."""
+    data = deepcopy(BASE)
+    data["agents"]["creator"]["tools"] = ["calculator", "matrix_message", "attachments"]
+    config = _load(tmp_path, data, created=[_created(edits=GeneratedAgentEdits(tools=["calculator"]))])
+    paths = test_runtime_paths(tmp_path)
+    name = "creator_research"
+
+    for changes, expected in (
+        ({"add_tools": ["matrix_message"], "remove_tools": ["calculator"]}, ["matrix_message", "attachments"]),
+        ({"tools": None}, ["calculator", "matrix_message", "attachments", "shell"]),
+    ):
+        _update(config, paths, changes)
+        reloaded = validate_config_with_runtime(deepcopy(data), paths)
+        settings = generated_agent_settings(reloaded, paths, name, requester_id=OWNER)
+        assert settings["edits"]["tools"] == [tool.name for tool in authored_tool_entries(reloaded, name)]
+        assert settings["edits"]["tools"] == expected
 
 
 def test_co_owners_cannot_change_co_owners(tmp_path: Path) -> None:
@@ -786,8 +915,8 @@ def test_update_refuses_tools_outside_the_ceiling_with_the_allowed_names(tmp_pat
     config = _load(tmp_path, created=[_created()])
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(_GeneratedAgentError, match=ALLOWED):
-        _update(config, paths, {"tools": ["calculator", "browser"]})
-    _update(config, paths, {"tools": ["calculator"]})
+        _update(config, paths, {"add_tools": ["browser"]})
+    _update(config, paths, {"remove_tools": ["shell"]})
     assert read_personal_agent_roster_file(paths).created[0].edits.tools == ["calculator"]
 
 
@@ -799,7 +928,7 @@ async def test_a_tool_that_cannot_be_deferred_can_be_chosen(tmp_path: Path, tool
     data["agents"]["creator"]["tools"] = ["calculator", tool]
     config = _load(tmp_path, data, created=[_created()])
     paths = test_runtime_paths(tmp_path)
-    _update(config, paths, {"tools": ["calculator", tool]})
+    _update(config, paths, {"remove_tools": ["calculator"]})
     await _create(config, paths, _register(), name="writer", tools=[tool])
     with capture_logs() as logs:
         reloaded = validate_config_with_runtime(deepcopy(data), paths)
@@ -843,7 +972,7 @@ def test_update_refuses_fields_that_are_not_editable(tmp_path: Path) -> None:
     paths = test_runtime_paths(tmp_path)
     with pytest.raises(
         _GeneratedAgentError,
-        match="model cannot be changed; allowed: display_name, role, instructions, tools, co_owners",
+        match=r"model cannot be changed; allowed: display_name, role, instructions, tools \(null only\), add_tools, remove_tools, co_owners",
     ):
         _update(config, paths, {"model": "opus"})
     with pytest.raises(_GeneratedAgentError, match="co_owners cannot be changed"):
@@ -888,7 +1017,7 @@ def test_personal_agent_owner_may_update_but_not_delete(tmp_path: Path) -> None:
     """The owner of a personal agent edits it within its template, and nobody else does."""
     config = _load(tmp_path, _with_template(), entries=[_personal()])
     paths = test_runtime_paths(tmp_path)
-    _update(config, paths, {"display_name": "Scout", "tools": ["shell"]}, agent_name="mind_alice")
+    _update(config, paths, {"display_name": "Scout", "remove_tools": ["calculator"]}, agent_name="mind_alice")
     with pytest.raises(_GeneratedAgentError, match=re.escape(OWNER)):
         _update(config, paths, {"role": "Spy"}, requester=CO_OWNER, agent_name="mind_alice")
     with pytest.raises(_GeneratedAgentError, match="mind_alice is a personal agent and cannot be deleted"):
@@ -906,7 +1035,7 @@ async def test_create_names_the_agent_after_its_creator_and_registers_it(tmp_pat
     pending: list[bool] = []
     register = _register(pending)
 
-    user_id = await _create(config, paths, register, name=" Research! ", tools=["shell"])
+    user_id, _room_id = await _create(config, paths, register, name=" Research! ", tools=["shell"])
 
     assert user_id == "@mindroom_creator_research:localhost"
     register.assert_awaited_once_with("http://localhost:8008", "creator_research", "Research", paths)
@@ -924,6 +1053,103 @@ async def test_create_names_the_agent_after_its_creator_and_registers_it(tmp_pat
     assert [entry.name for entry in authored_tool_entries(reloaded, "creator_research")] == ["shell"]
 
 
+def _matrix(path: str) -> re.Pattern[str]:
+    return re.compile(rf"^http://localhost:8008/_matrix/client/v3/{path}(\?|$)")
+
+
+def _register_with_password() -> AsyncMock:
+    def register(_homeserver: str, agent_name: str, display_name: str, _paths: RuntimePaths) -> AgentMatrixUser:
+        return AgentMatrixUser(
+            agent_name=agent_name,
+            user_id=f"@mindroom_{agent_name}:localhost",
+            display_name=display_name,
+            password="registered-password",  # noqa: S106
+        )
+
+    return AsyncMock(side_effect=register)
+
+
+def _requests(aioresponse: aioresponses, method: str, path: str) -> list[Any]:
+    pattern = _matrix(path)
+    return [
+        call
+        for (seen, url), calls in aioresponse.requests.items()
+        if seen == method and pattern.match(str(url))
+        for call in calls
+    ]
+
+
+def _login(aioresponse: aioresponses) -> None:
+    aioresponse.post(
+        _matrix("login"),
+        payload={
+            "user_id": "@mindroom_creator_research:localhost",
+            "device_id": "THROWAWAY",
+            "access_token": "throwaway-token",
+        },
+    )
+    aioresponse.get(_matrix("capabilities"), payload={"capabilities": {}})
+    aioresponse.post(_matrix("logout"), payload={})
+
+
+@pytest.mark.asyncio
+async def test_create_invites_the_owner_to_a_private_room_the_new_agent_keeps(
+    tmp_path: Path,
+    aioresponse: aioresponses,
+) -> None:
+    """The new account opens a private room on a throwaway device, keeps the room for its bot, and invites the owner."""
+    config = _config(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    _login(aioresponse)
+    pending: list[bool] = []
+
+    def open_room(*_args: object, **_kwargs: object) -> CallbackResult:
+        pending.extend(entry.pending for entry in read_personal_agent_roster_file(paths).created)
+        return CallbackResult(payload={"room_id": "!agent:localhost"})
+
+    aioresponse.post(_matrix("createRoom"), callback=open_room)
+    aioresponse.post(_matrix(r"rooms/!agent:localhost/invite"), payload={})
+
+    created = await _create(config, paths, _register_with_password())
+
+    assert created == ("@mindroom_creator_research:localhost", "!agent:localhost")
+    # No reload starts the bot, which would leave the room, until the room is kept for it.
+    assert pending == [True]
+    assert not read_personal_agent_roster_file(paths).created[0].pending
+    (create_call,) = _requests(aioresponse, "POST", "createRoom")
+    room = json.loads(create_call.kwargs["data"])
+    assert room["name"] == "Research"
+    assert {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}} in room["initial_state"]
+    (invite_call,) = _requests(aioresponse, "POST", r"rooms/!agent:localhost/invite")
+    assert json.loads(invite_call.kwargs["data"]) == {"user_id": OWNER}
+    assert len(_requests(aioresponse, "POST", "logout")) == 1
+    # The bot starts on a device of its own, so the throwaway session is never saved for it.
+    assert MatrixState.load(runtime_paths=paths).get_account("agent_creator_research") is None
+    reloaded = validate_config_with_runtime(deepcopy(BASE), paths)
+    assert read_invited_rooms(paths, reloaded, "creator_research") == {"!agent:localhost"}
+
+
+@pytest.mark.asyncio
+async def test_a_room_that_cannot_be_opened_still_leaves_the_agent_created(
+    tmp_path: Path,
+    aioresponse: aioresponses,
+) -> None:
+    """A refused invite keeps the agent, reports no room, keeps none for the bot, and still signs the device out."""
+    config = _config(tmp_path)
+    paths = test_runtime_paths(tmp_path)
+    _login(aioresponse)
+    aioresponse.post(_matrix("createRoom"), payload={"room_id": "!agent:localhost"})
+    aioresponse.post(_matrix(r"rooms/!agent:localhost/invite"), status=403, payload={"errcode": "M_FORBIDDEN"})
+
+    created = await _create(config, paths, _register_with_password())
+
+    assert created == ("@mindroom_creator_research:localhost", None)
+    assert [entry.agent_name for entry in read_personal_agent_roster_file(paths).created] == ["creator_research"]
+    assert len(_requests(aioresponse, "POST", "logout")) == 1
+    # The bot leaves a room its owner was never invited to when it starts.
+    assert read_invited_rooms(paths, validate_config_with_runtime(deepcopy(BASE), paths), "creator_research") == set()
+
+
 @pytest.mark.asyncio
 async def test_a_personal_creator_provisions_an_agent_with_dedicated_self_delegation(tmp_path: Path) -> None:
     """The template's self target resolves first, then provisioning and reload grant only the created agent's self target."""
@@ -937,7 +1163,14 @@ async def test_a_personal_creator_provisions_an_agent_with_dedicated_self_delega
     paths = test_runtime_paths(tmp_path)
     assert config.agents["mind_alice"].delegate_to == ["mind_alice"]
 
-    user_id = await _create(config, paths, _register(), creator="mind_alice", name="dev", tools=["calculator"])
+    user_id, _room_id = await _create(
+        config,
+        paths,
+        _register(),
+        creator="mind_alice",
+        name="dev",
+        tools=["calculator"],
+    )
 
     assert user_id == "@mindroom_mind_alice_dev:localhost"
     reloaded = validate_config_with_runtime(data, paths)

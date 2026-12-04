@@ -16,6 +16,7 @@ from mindroom.matrix_rtc.voice_agent import (
     LiveVoiceAgentOptions,
     LiveVoiceUsage,
     RealtimeVoiceBridge,
+    VoiceSession,
 )
 from mindroom.model_defaults import OPENAI_BASE_URL_DEFAULT
 from mindroom.timing import elapsed_ms_since
@@ -268,6 +269,8 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
             self._voice_started_at = time.time()
             self._voice_usage: dict[str, LiveVoiceUsage] = {}
             self._usage_tasks: set[asyncio.Task[None]] = set()
+            self._usage_lock = asyncio.Lock()
+            self._saved_voice_usage: dict[str, LiveVoiceUsage] = {}
             self._speaking_rate: float | None = None
 
         def set_speaking_rate(self, rate: float) -> None:
@@ -430,10 +433,22 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 finalized=event["type"] == "session.closed" or (previous is not None and previous.finalized),
             )
             self._voice_usage[session_id] = usage
-            # The call audio process only forwards usage to MindRoom, which retries failed saves.
-            task = asyncio.ensure_future(options.record_usage(usage))
+            task = asyncio.create_task(self._save_usage(session_id))
             self._usage_tasks.add(task)
             task.add_done_callback(self._usage_tasks.discard)
+
+        async def _save_usage(self, session_id: str) -> None:
+            # Read the newest cumulative total once admitted to the writer; a slow save cannot overtake it.
+            async with self._usage_lock:
+                usage = self._voice_usage[session_id]
+                if self._saved_voice_usage.get(session_id) == usage or options.record_usage is None:
+                    return
+                try:
+                    await options.record_usage(usage)
+                except Exception as error:
+                    logger.warning("call_live_usage_save_failed", error_type=type(error).__name__)
+                else:
+                    self._saved_voice_usage[session_id] = usage
 
         async def on_exit(self) -> None:
             self._exiting = True
@@ -458,26 +473,21 @@ def _build_live_agent(  # noqa: C901 - SDK class is defined lazily
                 await asyncio.gather(self._provider_close_task, return_exceptions=True)
             if self._usage_tasks:
                 await asyncio.gather(*self._usage_tasks)
+            # Retry the latest totals (including the provider's final duration) before releasing the call.
+            for session_id in self._voice_usage:
+                await self._save_usage(session_id)
+                if self._saved_voice_usage.get(session_id) != self._voice_usage[session_id]:
+                    logger.error("call_live_usage_unpersisted")
 
     agent = LiveCallAgent()
     return agent, agent.set_speaking_rate
 
 
-class LiveVoiceBridge(RealtimeVoiceBridge):
-    """MatrixRTC media and GPT-Live speech with client-side delegation."""
+class LiveVoiceSession(VoiceSession):
+    """GPT-Live speech with client-side delegation, regardless of audio transport."""
 
-    def __init__(self, *, local_identity: str, e2ee_enabled: bool) -> None:
-        super().__init__(local_identity=local_identity, e2ee_enabled=e2ee_enabled)
-        self._live_agent: Agent | None = None
-        self._set_live_speaking_rate: Callable[[float], None] | None = None
-        self._suppress_wrapped_error = False
-
-    def set_speaking_rate(self, rate: float) -> None:
-        """Adjust GPT-Live speaking pace via standing session instructions."""
-        if self._set_live_speaking_rate is not None:
-            self._set_live_speaking_rate(rate)
-        else:
-            self._pending_speaking_rate = rate
+    _live_agent: Agent | None = None
+    _suppress_wrapped_error = False
 
     def _mark_moderation_error(self) -> None:
         # The SDK emits the wrapped error synchronously after the raw event and drops its code.
@@ -493,18 +503,10 @@ class LiveVoiceBridge(RealtimeVoiceBridge):
             return None
         return super()._describe_session_error(event)
 
-    async def start_agent(self, options: CallVoiceAgentOptions) -> None:
-        """Start GPT-Live with the same authorized media path as other calls."""
-        from livekit import rtc  # noqa: PLC0415
-        from livekit.agents import AgentSession, APIConnectOptions, room_io  # noqa: PLC0415
+    async def _start_live_agent(self, options: LiveVoiceAgentOptions) -> None:
+        from livekit.agents import AgentSession, APIConnectOptions  # noqa: PLC0415
         from livekit.plugins.openai.realtime import GPTLiveModel  # noqa: PLC0415
 
-        if self._room is None:
-            msg = "connect() must succeed before start_agent()"
-            raise RuntimeError(msg)
-        if not isinstance(options, LiveVoiceAgentOptions):
-            msg = "LiveVoiceBridge requires live agent options"
-            raise TypeError(msg)
         if options.close_responder is not None:
             self._owned_speech_resource_closers += (options.close_responder,)
         instructions = await options.get_instructions()
@@ -523,23 +525,33 @@ class LiveVoiceBridge(RealtimeVoiceBridge):
             conn_options=APIConnectOptions(max_retry=0),
         )
         self._owned_speech_resource_closers += (model.aclose,)
-        session = AgentSession(llm=model)
-        self._live_agent, self._set_live_speaking_rate = _build_live_agent(
+        session: AgentSession = AgentSession(llm=model)
+        self._live_agent, self._set_model_speaking_rate = _build_live_agent(
             options,
             instructions,
             self._mark_moderation_error,
             startup_speed=startup_speed,
         )
-        await self._start_session(session, self._live_agent, options, rtc_module=rtc, room_io_module=room_io)
+        await self._start_session(session, self._live_agent, options)
         if options.greeting_instructions:
             session.generate_reply(instructions=options.greeting_instructions)
 
     async def aclose(self) -> None:
         """Settle delegates before the parent closes the normal agent cache."""
         agent, self._live_agent = self._live_agent, None
-        self._set_live_speaking_rate = None
         try:
             if agent is not None:
                 await agent.on_exit()
         finally:
             await super().aclose()
+
+
+class LiveVoiceBridge(LiveVoiceSession, RealtimeVoiceBridge):
+    """MatrixRTC media with GPT-Live speech."""
+
+    async def start_agent(self, options: CallVoiceAgentOptions) -> None:
+        """Start GPT-Live on the connected room."""
+        if not isinstance(options, LiveVoiceAgentOptions):
+            msg = "LiveVoiceBridge requires live agent options"
+            raise TypeError(msg)
+        await self._start_live_agent(options)

@@ -412,6 +412,14 @@ class _Conversation:
     def has_active_response_turn(self) -> bool:
         return self._active_response_turns > 0
 
+    async def wait_for_requester_steer(self) -> None:
+        """Wait for the reply's requester to steer, without acknowledging or judging the queue."""
+        while True:
+            changed = self._changed
+            if self.requester_steer_snapshot():
+                return
+            await changed.wait()
+
     async def wait(self) -> None:
         """Return once a queued message needs the reply's attention; the mid-turn judge can let messages wait.
 

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import gc
 import importlib.util
+import json
 import os
 import sys
 import threading
@@ -13,6 +14,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from functools import partial
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,14 +23,19 @@ import aiohttp
 import httpx
 import nio
 import pytest
+from fastapi import FastAPI
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from nio.crypto import DeviceStore, OlmDevice
 from pydantic import ValidationError
+from starlette.websockets import WebSocket
 from structlog.testing import capture_logs
 
+from mindroom import voice_calls
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.ai_policy import AIPolicyError
+from mindroom.api import client_sessions, config_lifecycle
+from mindroom.api.app_state import ensure_app_state
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.access import ResponderAccessConfig
@@ -47,7 +54,8 @@ from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.event_journal import IngestionRecordAdmission, IngestionRecordDisposition
+from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.event_journal import ConversationPage, IngestionRecordAdmission, IngestionRecordDisposition
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
 from mindroom.llm.usage import TokenCounts
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
@@ -65,7 +73,11 @@ from mindroom.matrix_rtc.call_manager import (
     _MAX_PENDING_KEYS_PER_ROOM,
     _PENDING_KEY_TTL_MS,
     _VOICE_STYLE_ADDENDUM,
+    CallBusyError,
     CallManager,
+    CallUnauthorizedError,
+    CallUnavailableError,
+    WsCallEnd,
     _build_call_instructions,
     _build_live_instructions,
     _LogicalCallState,
@@ -81,6 +93,7 @@ from mindroom.matrix_rtc.call_origin import (
     CallOrigin,
     CallOriginContext,
     _CallBriefMessage,
+    resolve_direct_call_origin_context,
 )
 from mindroom.matrix_rtc.call_session import CallJoinError, CallSession, CallSessionDeps, CallStartRevokedError
 from mindroom.matrix_rtc.call_tools import CallAgentTooling
@@ -111,6 +124,7 @@ from mindroom.matrix_rtc.voice_agent import (
     VoiceAgentOptions,
     _RealtimeResponseUsage,
 )
+from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
 from mindroom.orchestration.call_transcripts_runtime import CallTranscriptsRuntimeCoordinator
 from mindroom.orchestration.config_updates import ConfigUpdatePlan
@@ -122,16 +136,20 @@ from mindroom.token_counting.counts import count
 from mindroom.token_counting.families import openai_model_counter
 from mindroom.tool_system.plugins import PluginGeneration, dispose_plugins
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
+from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
-from tests.access_schema_support import refresh_memberships
+from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.conftest import TEST_PASSWORD, test_runtime_paths
 from tests.fakes.token_counter import fake_token_counter
+from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
 from tests.providers.bare_adapter import bare_adapter
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
     from pathlib import Path
+
+    from starlette.types import Message
 
     from mindroom.constants import RuntimePaths
 
@@ -4509,7 +4527,7 @@ async def test_writeback_failure_does_not_break_teardown(
     assert bridge.closed is True
     assert _call_state(manager).session is None
     failures = [log for log in logs if log["event"] == "call_writeback_failed"]
-    assert [failure["error"] for failure in failures] == ["homeserver exploded"]
+    assert [failure["error_type"] for failure in failures] == ["RuntimeError"]
     assert not any(log["event"] == "call_session_stop_failed" for log in logs)
     await manager.shutdown()
 
@@ -8251,3 +8269,438 @@ async def test_manager_reconnect_preserves_mid_call_speaking_rate(
     assert bridges[1].agent_options.speed == 0.8
     assert tool_calls[1]["initial_speaking_rate"] == 0.8
     await manager.shutdown()
+
+
+@pytest.fixture
+def direct_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[CallManager, nio.MatrixRoom, AsyncMock]:
+    """Reuse real call admission, transcript and options against the fake Matrix transport."""
+    caller = "@alice:example.org"
+    room = _room()
+    room.add_member(caller, "Alice", None)
+    client = _client()
+    client.rooms[room.room_id] = room
+    client.joined_members.return_value = joined_members_response(room.room_id, caller, BOT_USER)
+    conversation = SimpleNamespace(
+        client=client,
+        conversation_reader=SimpleNamespace(latest_thread_event_id=AsyncMock(return_value="$root")),
+        turn_restrictions=TurnRestrictions(),
+    )
+
+    async def snapshot(origin: CallOrigin, *, context: object) -> CallOriginContext:
+        assert context is conversation
+        return CallOriginContext(origin, caller, "Lobby", None, ())
+
+    monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_direct_call_origin_context", snapshot)
+    support = SimpleNamespace(build_context=MagicMock(return_value=conversation))
+    return _manager(client, FakeBridge(), tmp_path, tool_support=support), room, client
+
+
+def _record_contact_room(paths: RuntimePaths, room_id: str, owner: str) -> None:
+    record = ContactRecord(
+        id="contact-room",
+        status="active",
+        requester=ContactParty(kind="agent", id="mind_alice", owner=owner),
+        target=ContactParty(kind="person", id="@bob:example.org", owner="@bob:example.org"),
+        reason="Plan the trip",
+        requester_side=ContactSide(),
+        target_side=ContactSide(),
+        origin_room_id="!personal:example.org",
+        origin_thread_id=None,
+        room_id=room_id,
+    )
+    update_contacts(paths, lambda book: book.contacts.append(record))
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", ["leave", "policy", "reload", "shutdown"])
+async def test_direct_call_reserves_slot_and_releases_it_on_revocation(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    revoke: str,
+) -> None:
+    """Room departure, policy loss, profile reload and shutdown share one teardown."""
+    manager, room, _ = direct_call
+    caller = "@alice:example.org"
+    bridge = AsyncMock(spec=WebSocketVoiceBridge)
+    end = WsCallEnd()
+    call = partial(
+        manager.open_ws_call,
+        room_id=room.room_id,
+        requester_id=caller,
+        thread_id=None,
+        bridge=bridge,
+        end=end,
+    )
+    async with call() as active:
+        assert manager.active_call_requesters == (caller,)
+        live = manager.live_call(room.room_id)
+        assert live is not None
+        assert live.id == active.call_id
+        with pytest.raises(CallBusyError):
+            async with call():
+                pytest.fail("A second call started")
+        if revoke == "leave":
+            await manager.on_sync_room_membership(joined_room_ids=set(), left_room_ids={room.room_id})
+        elif revoke == "policy":
+            _set_helper_access(manager._config, users=["@other:example.org"])
+            await manager.revoke_reply_authorization()
+        elif revoke == "reload":
+            manager.update_config(_live_config())
+            await _drain_background_tasks(manager)
+        else:
+            await manager.shutdown()
+        assert end.reason == ("shutdown" if revoke == "shutdown" else "revoked")
+        assert manager.live_call(room.room_id) is None
+        assert not manager.active_call_requesters
+    bridge.aclose.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+async def test_direct_and_rtc_conflicts_span_agent_managers(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    tmp_path: Path,
+) -> None:
+    """A room or requester reserved on one transport cannot start on the other, even on a peer bot."""
+    manager, room, _ = direct_call
+    caller = "@alice:example.org"
+    rtc_client = _client()
+    rtc_room = _room(room_id="!rtc:example.org")
+    rtc_config = _config()
+    rtc_config.agents["helper"].rooms = [rtc_room.room_id]
+    rtc = _manager(
+        rtc_client,
+        FakeBridge(),
+        tmp_path,
+        rtc_config,
+        response_admission_gate=manager._response_admission_gate,
+    )
+    rtc_client.room_get_state.return_value = _state_response(_remote_member_event())
+    call = partial(
+        manager.open_ws_call,
+        room_id=room.room_id,
+        requester_id=caller,
+        thread_id=None,
+        bridge=AsyncMock(spec=WebSocketVoiceBridge),
+        end=WsCallEnd(),
+    )
+    async with call():
+        await rtc._reconcile(rtc_room)
+        assert not rtc.active_call_requesters
+        assert rtc.is_busy_for("@other:example.org", room.room_id)
+        assert rtc.is_busy_for(caller, rtc_room.room_id)
+    await rtc._reconcile(rtc_room, retrying=True)
+    assert rtc.active_call_requesters == (caller,)
+    with pytest.raises(CallBusyError):
+        async with call():
+            pytest.fail("Direct call displaced an RTC call")
+    await rtc.shutdown()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["gate", "shutdown", "paused", "authorization", "departed", "contact", "backend"])
+async def test_direct_admission_does_not_start_a_rejected_provider(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    refusal: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recheck runtime and agent policy before materializing or opening the voice provider."""
+    manager, room, matrix = direct_call
+    bridge = AsyncMock(spec=WebSocketVoiceBridge)
+    if refusal == "gate":
+        manager._response_admission_gate.close()
+    elif refusal == "shutdown":
+        await manager.shutdown()
+    elif refusal == "paused":
+        manager._is_accepting_work = lambda: False
+    elif refusal == "authorization":
+        _set_helper_access(manager._config, users=["@other:example.org"])
+    elif refusal == "departed":
+        # The caller was admitted at the handshake but left before sending start; the bot's sync still has them.
+        matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
+    elif refusal == "contact":
+        _record_contact_room(manager._runtime_paths, room.room_id, "@alice:example.org")
+    else:
+        monkeypatch.setattr("mindroom.matrix_rtc.call_manager.resolve_voice_backend", lambda *_, **__: None)
+    denied = {"authorization", "departed", "contact"}
+    with pytest.raises(CallUnauthorizedError if refusal in denied else CallUnavailableError):
+        async with manager.open_ws_call(
+            room_id=room.room_id,
+            requester_id="@alice:example.org",
+            thread_id=None,
+            bridge=bridge,
+            end=WsCallEnd(),
+        ):
+            pytest.fail("An unavailable call started")
+    bridge.start_agent.assert_not_awaited()
+    assert not manager.active_call_requesters
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "left_roster", "policy_changed", "became_contact", "signed_out"])
+async def test_direct_thread_writeback_checks_same_room_membership_at_send(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finalize locally, but recheck access and the terminal reason before publishing."""
+    manager, room, matrix = direct_call
+    caller = "@alice:example.org"
+    end = WsCallEnd()
+    send = AsyncMock(return_value=object())
+    monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
+
+    async def record_contact(_: str) -> nio.JoinedMembersResponse:
+        _record_contact_room(manager._runtime_paths, room.room_id, caller)
+        return joined_members_response(room.room_id, caller, BOT_USER)
+
+    async def revoke_session(_: str) -> nio.JoinedMembersResponse:
+        end.finish("revoked")
+        return joined_members_response(room.room_id, caller, BOT_USER)
+
+    async with manager.open_ws_call(
+        room_id=room.room_id,
+        requester_id=caller,
+        thread_id="$root",
+        bridge=AsyncMock(spec=WebSocketVoiceBridge),
+        end=end,
+    ) as active:
+        active.transcript._started_monotonic -= 11
+        active.transcript.record("user", "Book the train", active.transcript.started_at.timestamp())
+        if change == "left_roster":
+            # Local sync is stale, but the authoritative membership read no longer has the caller.
+            matrix.joined_members.return_value = joined_members_response(room.room_id, BOT_USER)
+        elif change == "policy_changed":
+            _set_helper_access(manager._config, users=["@other:example.org"])
+        elif change == "became_contact":
+            # The change arrives after teardown scheduled the write and during the last membership lookup.
+            matrix.joined_members.side_effect = record_contact
+        elif change == "signed_out":
+            # The terminal reason must still veto the send after a write was already scheduled.
+            matrix.joined_members.side_effect = revoke_session
+    await _drain_background_tasks(manager)
+    assert "Book the train" in active.transcript.path.read_text()
+    if change == "none":
+        assert active.will_writeback
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        _, posted_room, content = send.await_args.args
+        assert posted_room == room.room_id
+        assert content["body"].startswith("📞 Voice call · 1 min")
+        assert content["m.relates_to"]["event_id"] == "$root"
+    else:
+        if change in {"became_contact", "signed_out"}:
+            assert active.will_writeback
+        send.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+async def test_direct_call_uses_joined_roster_instead_of_lazy_sliding_sync_members(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller absent from the bot's projection can still start, read context, and write back."""
+    manager, room, matrix = direct_call
+    caller = "@alice:example.org"
+    room.remove_member(caller)
+    assert caller not in room.users
+    entity_ids(manager._config, manager._runtime_paths)
+    history = AsyncMock(return_value=ConversationPage(messages=(), refresh_pending=(), next_cursor=None))
+    reader = SimpleNamespace(read_strict=history, latest_thread_event_id=AsyncMock(return_value=None))
+    context = SimpleNamespace(
+        client=matrix,
+        room_id=room.room_id,
+        requester_id=caller,
+        config=manager._config,
+        runtime_paths=manager._runtime_paths,
+        conversation_reader=reader,
+        turn_restrictions=TurnRestrictions(),
+    )
+    monkeypatch.setattr(manager._tool_support, "build_context", MagicMock(return_value=context))
+    monkeypatch.setattr(
+        "mindroom.matrix_rtc.call_manager.resolve_direct_call_origin_context",
+        resolve_direct_call_origin_context,
+    )
+    send = AsyncMock(return_value=object())
+    monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
+    async with manager.open_ws_call(
+        room_id=room.room_id,
+        requester_id=caller,
+        thread_id=None,
+        bridge=AsyncMock(spec=WebSocketVoiceBridge),
+        end=WsCallEnd(),
+    ) as active:
+        history.assert_awaited_once()
+        active.transcript._started_monotonic -= 11
+        active.transcript.record("user", "Book the train", active.transcript.started_at.timestamp())
+    await _drain_background_tasks(manager)
+    send.assert_awaited_once()
+    assert caller not in room.users
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_code", [1000, 1012, 4401])
+async def test_direct_call_only_writes_back_on_normal_disconnect(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    close_code: int,
+) -> None:
+    """Sign-out and Uvicorn restarting must close media without writing the transcript back."""
+    manager, room, matrix = direct_call
+    caller = "@alice:example.org"
+    config, paths = manager._config, manager._runtime_paths
+    agent_user_id = entity_ids(config, paths)["helper"].full_id
+    app = FastAPI()
+    state = ensure_app_state(app)
+    state.api_state = config_lifecycle.ApiState(
+        threading.Lock(),
+        config_lifecycle.ApiSnapshot(1, paths, runtime_config=config),
+    )
+    read_roster = AsyncMock(return_value={caller: "Alice", agent_user_id: "Helper"})
+    state.room_members = read_roster
+    monkeypatch.setattr(
+        state,
+        "room_bots",
+        {"helper": SimpleNamespace(running=True, config=config, call_manager=manager)},
+    )
+    monkeypatch.setattr(
+        state,
+        "embedded",
+        SimpleNamespace(
+            agent_reply_memberships=manager._agent_reply_memberships,
+            refresh_agent_reply_memberships_when_needed=AsyncMock(),
+        ),
+    )
+    sessions = client_sessions.client_session_store(app)
+    token = sessions.create(caller).token
+    bridge = AsyncMock(spec=WebSocketVoiceBridge)
+    monkeypatch.setattr(voice_calls, "WebSocketVoiceBridge", lambda **_: bridge)
+    writeback = AsyncMock(return_value=object())
+    monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", writeback)
+    frames: asyncio.Queue[Message] = asyncio.Queue()
+    frames.put_nowait({"type": "websocket.connect"})
+    start = {"type": "start", "version": 1, "sample_rate": 16_000, "channels": 1, "frame_ms": 20}
+    frames.put_nowait({"type": "websocket.receive", "text": json.dumps(start)})
+    transcripts: list[CallTranscript] = []
+    server_closes: list[int] = []
+
+    async def send(message: Message) -> None:
+        if message["type"] == "websocket.send" and json.loads(message["text"])["type"] == "ready":
+            _, transcript = manager._live_transcripts[room.room_id]
+            transcript._started_monotonic -= 11
+            transcript.record("user", "Book the train", transcript.started_at.timestamp())
+            transcripts.append(transcript)
+            if close_code == 4401:
+                sessions.revoke(token)
+            else:
+                frames.put_nowait({"type": "websocket.disconnect", "code": close_code})
+        elif message["type"] == "websocket.close":
+            server_closes.append(message["code"])
+
+    socket = WebSocket(
+        {
+            "type": "websocket",
+            "app": app,
+            "headers": [(b"authorization", f"Bearer {token}".encode())],
+            "query_string": b"",
+        },
+        frames.get,
+        send,
+    )
+    async with asyncio.timeout(5):
+        await voice_calls.stream_voice_call(socket, room.room_id, agent_user_id)
+        await _drain_background_tasks(manager)
+    assert server_closes == ([4401] if close_code == 4401 else [])
+    bridge.aclose.assert_awaited_once()
+    assert not manager.active_call_requesters
+    assert len(transcripts) == 1
+    assert "Book the train" in transcripts[0].path.read_text()
+    assert writeback.await_count == (close_code == 1000)
+    read_roster.assert_awaited_once_with(room.room_id)
+    # The handshake roster does not replace the checks immediately before history and writeback.
+    assert matrix.joined_members.await_count == (2 if close_code == 1000 else 1)
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["shutdown", "revocation"])
+async def test_direct_teardown_failure_does_not_abort_rtc_cleanup(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+) -> None:
+    """Shared lifecycle operations still drain RTC calls when a direct call cannot finish its transcript."""
+    manager, room, matrix = direct_call
+    rtc_bridge = FakeBridge()
+    session = _plain_session(matrix, rtc_bridge)
+    session.room_id = "!other:example.org"
+    session.requester_id = "@bob:example.org"
+    manager._rooms[session.room_id] = _RoomCall(_room(room_id=session.room_id), session=session)
+    monkeypatch.setattr(manager, "_finish_call", AsyncMock(side_effect=OSError("disk full")))
+
+    async def stop_calls() -> None:
+        async with manager.open_ws_call(
+            room_id=room.room_id,
+            requester_id="@alice:example.org",
+            thread_id=None,
+            bridge=AsyncMock(spec=WebSocketVoiceBridge),
+            end=WsCallEnd(),
+        ):
+            if stop == "shutdown":
+                await manager.shutdown()
+            else:
+                _set_helper_access(manager._config, users=["@other:example.org"])
+                await manager.revoke_reply_authorization()
+            assert rtc_bridge.closed
+            assert not manager._ws_calls
+
+    with capture_logs() as logs, pytest.raises(OSError, match="disk full"):
+        await stop_calls()  # The owning context also observes the direct call teardown failure.
+    event = "call_ws_shutdown_failed" if stop == "shutdown" else "call_reply_revocation_failed"
+    assert any(log["event"] == event for log in logs)
+
+
+@pytest.mark.usefixtures("enforce_turn_authorization")
+@pytest.mark.asyncio
+async def test_direct_startup_is_cancelled_before_the_slot_is_released(
+    direct_call: tuple[CallManager, nio.MatrixRoom, AsyncMock],
+) -> None:
+    """Revoking a call during provider startup can't publish a live call or leave work running."""
+    manager, room, _ = direct_call
+    bridge = AsyncMock(spec=WebSocketVoiceBridge)
+    starting, released = asyncio.Event(), asyncio.Event()
+    end = WsCallEnd()
+
+    async def start(_: CallVoiceAgentOptions) -> None:
+        starting.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released.set()
+
+    async def call() -> None:
+        async with manager.open_ws_call(
+            room_id=room.room_id,
+            requester_id="@alice:example.org",
+            thread_id=None,
+            bridge=bridge,
+            end=end,
+        ):
+            pytest.fail("A revoked call started")
+
+    bridge.start_agent.side_effect = start
+    opening = asyncio.create_task(call())
+    await starting.wait()
+    assert manager.is_busy_for("@alice:example.org", room.room_id)
+    await manager.shutdown()
+    with pytest.raises(CallUnavailableError):
+        await opening
+    assert released.is_set()
+    assert end.reason == "shutdown"
+    assert manager.live_call(room.room_id) is None
+    assert not manager.active_call_requesters
+    bridge.aclose.assert_awaited_once()

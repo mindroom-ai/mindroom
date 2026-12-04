@@ -1876,3 +1876,36 @@ async def test_review_comment_updated_cursor_draft_id_pagination_cap_and_full_ti
     fake.calls.clear()
     assert await poller.poll_due_once(now=t0 + 30_000) == 0
     assert any(p == s4 and inm == '"rc-s4"' for p, inm, _ in fake.calls)
+
+
+@pytest.mark.asyncio
+async def test_shared_room_pr_watch_omits_webhook_fallback_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A named webhook fallback hint must not act as a source catalog in a shared room."""
+    config, paths = _config(
+        tmp_path,
+        event_sources={"example-feed": _gh_source(["org/repo"], allowed_events=["pull_request"])},
+        github_pr_polling_enabled=False,
+    )
+    config.agents["dev"].worker_scope = "shared"
+    fake = _FakeGitHub()
+    fake.seed_open("org/repo", 1)
+    _patch_github(monkeypatch, fake)
+    tool = TriggersTools()
+    with tool_runtime_context(_tool_ctx(config, paths)):
+        refused = await _watch(tool, repo="org/repo", number=1, events=["ci"])
+        assert refused["message"] == "GitHub PR polling is disabled and no webhook source covers org/repo."
+        assert fake.calls == []
+        bound = await _watch(tool, repo="org/repo", number=1, events=["merge"])
+        assert (bound["status"], bound["delivery_mode"], bound["webhook_source_id"]) == (
+            "ok",
+            "webhook",
+            "example-feed",
+        )
+    config.triggers.github_pr_polling_enabled = True
+    with tool_runtime_context(_tool_ctx(config, paths)):
+        polled = await _watch(tool, repo="org/repo", number=1, events=["ci"])
+        assert (polled["status"], polled["delivery_mode"]) == ("ok", "poll")
+        assert "webhook_fallback_hint" not in polled

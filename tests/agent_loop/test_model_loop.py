@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from anyio import CancelScope
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
@@ -19,6 +20,7 @@ from mindroom.agent_loop.model_loop import (
     LoopHooks,
     LoopState,
     SendRequest,
+    StreamSteerHook,
 )
 from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
 from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
@@ -41,7 +43,15 @@ from mindroom.llm.errors import (
 from mindroom.llm.events import ReasoningDelta, ToolCompleted, ToolStarted
 from mindroom.llm.media import Image
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
-from mindroom.llm.provider import DeferredTools, ModelRequest, TextDelta, TurnCompleted, UsageReported
+from mindroom.llm.provider import (
+    DeferredTools,
+    ModelRequest,
+    StreamProgress,
+    TextDelta,
+    ToolCallReady,
+    TurnCompleted,
+    UsageReported,
+)
 from mindroom.llm.provider import ReasoningDelta as ReasoningEvent
 from mindroom.llm.request_identity import request_prefixes, v2_digest
 from mindroom.llm.runs import FailingTool, RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
@@ -68,12 +78,15 @@ from tests.agent_loop.helpers import (
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, answer, calls, raw_tool_call, tool_call, usage
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncIterator, Callable, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopEvent
     from mindroom.agent_loop.tools import NestedToolHost, PlannedCall
+    from mindroom.llm.provider import StreamEvent
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.tool_system.tool_function import ToolkitClose
+    from tests.fakes.scripted_model import ScriptStep
 
 pytestmark = pytest.mark.asyncio
 
@@ -84,6 +97,166 @@ def _prompt() -> list[Message]:
 
 def _names(events: Sequence[LoopEvent]) -> list[str]:
     return [type(event).__name__ for event in events]
+
+
+def _steer_hook(ready: asyncio.Event, confirm: Callable[[], bool]) -> StreamSteerHook:
+    async def wait() -> None:
+        await ready.wait()
+
+    def unexpected_usage(_record: AnyRunRecord, _messages: Sequence[Message]) -> None:
+        pytest.fail("A losing steer must not settle usage")
+
+    return StreamSteerHook(wait, confirm, unexpected_usage)
+
+
+@pytest.mark.parametrize("tie", [False, True], ids=["steer after commit", "simultaneous"])
+@pytest.mark.parametrize(
+    "barrier",
+    [
+        pytest.param(TextDelta("A start."), id="text"),
+        pytest.param(ReasoningDelta("Consider it."), id="reasoning"),
+        pytest.param(ToolCallReady(tool_call("echo", "one", text="hi")), id="tool call"),
+        pytest.param(StreamProgress(commits=True), id="hosted work"),
+        pytest.param(TurnCompleted(message=Message(role="assistant", content="Finished.")), id="completed turn"),
+    ],
+)
+async def test_commit_barrier_beats_steer(barrier: StreamEvent, *, tie: bool) -> None:
+    ready = asyncio.Event()
+
+    async def before_barrier() -> None:
+        if tie:
+            ready.set()
+
+    async def after_barrier() -> None:
+        ready.set()
+        await asyncio.sleep(0)
+
+    def confirm() -> bool:
+        pytest.fail("Steer must not be confirmed once the stream commits")
+
+    async def finish_batch(_messages: list[Message], _results: Sequence[Message]) -> bool:
+        return ready.is_set()
+
+    final: list[ScriptStep] = []
+    if isinstance(barrier, ToolCallReady):
+        final = [event for event in calls(barrier.call, content="Finished.") if not isinstance(event, ToolCallReady)]
+    elif not isinstance(barrier, TurnCompleted):
+        final = answer("Finished.")
+    model = ScriptedModel([[Await(before_barrier), barrier, Await(after_barrier), *final]])
+    hooks = LoopHooks(stream_steer=lambda: _steer_hook(ready, confirm), after_tool_batch=(finish_batch,))
+    events, record = await run_loop(spec(model, toolkit(echo)), _prompt(), hooks=hooks)
+
+    assert events[-1] == LoopEnded(paused=False)
+    assert record.content == "Finished."
+    if isinstance(barrier, ToolCallReady):
+        assert any(isinstance(event, ToolCompleted) for event in events)
+
+
+async def test_a_steer_withdrawn_before_confirmation_leaves_the_pull_running() -> None:
+    ready, checked = asyncio.Event(), asyncio.Event()
+
+    def confirm() -> bool:
+        ready.clear()
+        checked.set()
+        return False
+
+    async def in_flight() -> None:
+        ready.set()
+        await checked.wait()
+
+    model = ScriptedModel([[UsageReported(usage(7, 1), final=False), Await(in_flight), *answer("Done.", usage(7, 2))]])
+    messages = _prompt()
+    _, record = await run_loop(spec(model), messages, hooks=LoopHooks(stream_steer=lambda: _steer_hook(ready, confirm)))
+
+    assert [message.role for message in messages] == ["system", "user", "assistant"]
+    assert record.metrics is not None
+    assert (record.metrics.tokens.input_tokens, record.metrics.tokens.output_tokens) == (7, 2)
+
+
+@pytest.mark.parametrize("ending", ["stop", "error", "eof"])
+async def test_steer_armed_stream_still_propagates_stop_error_or_eof(ending: str) -> None:
+    entered, ready = asyncio.Event(), asyncio.Event()
+    failure = ProviderError("Invented provider error", provider=SYNTHETIC.provider)
+
+    def confirm() -> bool:
+        pytest.fail("Steer must not replace cancellation, a ready provider error, or EOF")
+
+    async def finish() -> None:
+        entered.set()
+        if ending == "stop":
+            await asyncio.Future[None]()
+        ready.set()
+        if ending == "error":
+            raise failure
+
+    model = ScriptedModel([[UsageReported(usage(9, 2), final=False), Await(finish)]])
+    messages, record = _prompt(), run_record()
+    hooks = LoopHooks(stream_steer=lambda: _steer_hook(ready, confirm))
+    async with asyncio.timeout(5):
+        if ending == "stop":
+            run = asyncio.create_task(run_loop(spec(model), messages, hooks=hooks, record=record))
+            await entered.wait()
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        else:
+            detail = "Invented provider error" if ending == "error" else "without completing the turn"
+            with pytest.raises(ProviderError, match=detail) as exc:
+                await run_loop(spec(model), messages, hooks=hooks, record=record)
+            if ending == "error":
+                assert exc.value is failure
+    assert record.metrics is not None
+    assert (record.metrics.tokens.input_tokens, record.metrics.tokens.output_tokens) == (9, 2)
+    assert [message.role for message in messages] == ["system", "user", "assistant"]
+
+
+@pytest.mark.parametrize("ending", ["steer", "complete", "cancel", "unarmed"])
+async def test_provider_stream_is_pulled_and_closed_on_one_task(ending: str) -> None:
+    ready, entered = asyncio.Event(), asyncio.Event()
+    pulls: list[asyncio.Task[Any] | None] = []
+    closes: list[asyncio.Task[Any] | None] = []
+
+    class _ScopedModel(ScriptedModel):
+        async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
+            self.requests.append(request)
+            with CancelScope():
+                try:
+                    pulls.append(asyncio.current_task())
+                    yield StreamProgress()
+                    pulls.append(asyncio.current_task())
+                    if ending == "cancel":
+                        entered.set()
+                        await asyncio.Future[None]()
+                    if ending == "steer":
+                        # Win after a noncommitting tie, while the provider is suspended at a yield and needs aclose.
+                        ready.set()
+                    yield StreamProgress()
+                    pulls.append(asyncio.current_task())
+                    yield TextDelta("Done.")
+                    pulls.append(asyncio.current_task())
+                    yield TurnCompleted(message=Message(role="assistant", content="Done."))
+                    pulls.append(asyncio.current_task())
+                finally:
+                    closes.append(asyncio.current_task())
+
+    hooks = NO_HOOKS if ending == "unarmed" else LoopHooks(stream_steer=lambda: _steer_hook(ready, ready.is_set))
+    async with asyncio.timeout(5):
+        run = asyncio.create_task(run_loop(spec(_ScopedModel([])), _prompt(), hooks=hooks))
+        if ending == "cancel":
+            await entered.wait()
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        else:
+            events, record = await run
+            assert events[-1] == LoopEnded(paused=False)
+            assert record.content == (None if ending == "steer" else "Done.")
+
+    assert len(pulls) == (2 if ending in {"steer", "cancel"} else 5)
+    [owner] = closes
+    assert owner is not None
+    assert all(task is owner for task in pulls)
+    assert (owner is run) == (ending == "unarmed")
 
 
 # --- plain requests --------------------------------------------------------------------------------------------------

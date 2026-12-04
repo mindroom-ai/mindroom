@@ -131,6 +131,8 @@ Computer access uses the Desktop Helper bundled with the app and does not need t
 The **Computer access** section has a summary and four steps: **Connect**, **Access**, **Permissions**, and **Start**.
 The summary shows **Not connected**, **Connection saved · Access off**, or **Connected**, and always names the next required action.
 
+In MindRoom Chat for macOS, the **Give Mac Access** button in the room header pairs your Mac without importing JSON setup data.
+
 1. In a private chat with your Desktop-enabled agent, send `!desktop setup` and copy its JSON setup data.
 2. In **Connect**, paste it into **Setup data** and select **Import Setup**.
 3. Check the homeserver, Matrix account, controller fingerprint, requester, and agent before signing in, because the setup data chooses which server receives your sign-in.

@@ -313,6 +313,8 @@ def test_config_reads_of_a_personal_agent_point_to_its_template(tmp_path: Path) 
     assert "role: Personal helper" in info
     assert "## Configuration for 'mind_alice'" not in info
     assert note in inspected
+    assert "add_tools" in inspected
+    assert "remove_tools" in inspected
     assert "- JSON Pointer: `/personal_agents/mind`" in inspected
     assert "role: Personal helper" in inspected
     assert note in role

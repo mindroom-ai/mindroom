@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 
 import aiohttp
 import httpx
@@ -28,11 +28,14 @@ import nio
 from nio import AuthenticatedToDeviceEvent
 
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
+from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.config.calls import LiveCustomVoice
+from mindroom.contacts.store import contact_room_ids, is_contact_room
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
 from mindroom.entity_resolution import configured_call_agent_name_for_room
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import send_room_event_result
+from mindroom.matrix.joined_members import read_joined_members
 from mindroom.matrix.olm_to_device import authenticated_sender_is_current
 from mindroom.matrix.personal_room_store import personal_room_ids
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
@@ -42,12 +45,14 @@ from mindroom.matrix_rtc.call_backends import fetch_sfu_grant, resolve_livekit_s
 from mindroom.matrix_rtc.call_origin import (
     AGENT_CALL_STATE_EVENT_TYPE,
     CALL_BRIEF_TOKEN_BUDGET,
+    CallOrigin,
     CallOriginContext,
     build_call_brief,
     build_call_handoff_note,
     member_label,
     parse_call_origin,
     resolve_call_origin_context,
+    resolve_direct_call_origin_context,
 )
 from mindroom.matrix_rtc.call_session import (
     CallJoinError,
@@ -63,7 +68,7 @@ from mindroom.matrix_rtc.call_tools import (
     record_call_token_usage,
     record_call_voice_usage,
 )
-from mindroom.matrix_rtc.call_writeback import format_call_writeback, post_call_writeback
+from mindroom.matrix_rtc.call_writeback import call_writeback_eligible, format_call_writeback, post_call_writeback
 from mindroom.matrix_rtc.events import (
     CALL_ENCRYPTION_KEYS_EVENT_TYPE,
     CALL_MEMBER_EVENT_TYPE,
@@ -95,7 +100,7 @@ from mindroom.token_counting.families import load_o200k, openai_model_counter
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
     from collections.abc import Set as AbstractSet
 
     from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -104,13 +109,15 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import TokenCounter
     from mindroom.matrix_rtc.call_backends import ResolvedVoiceBackend
-    from mindroom.matrix_rtc.call_origin import CallOrigin
     from mindroom.matrix_rtc.call_session import VoiceBridgeLike
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
+    from mindroom.matrix_rtc.ws_bridge import WebSocketVoiceBridge
     from mindroom.tool_system.runtime_context import ToolRuntimeContext, ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 logger = get_logger(__name__)
+# The admission gate is shared by a runtime's bots. Weak registries do not keep a stopped runtime alive.
+_call_peers: WeakValueDictionary[int, WeakSet[CallManager]] = WeakValueDictionary()
 
 
 def _default_bridge_factory(local_identity: str, e2ee_enabled: bool) -> RealtimeVoiceBridge:
@@ -144,6 +151,7 @@ _STATE_FETCH_TIMEOUT_S = 10.0
 # Origin context is optional enrichment; never let a slow homeserver delay call pick-up beyond this.
 _ORIGIN_RESOLUTION_TIMEOUT_S = 5.0
 _CALL_WRITEBACK_TIMEOUT_S = 30.0
+_WS_PROVIDER_START_TIMEOUT_S = 30.0
 _MATRIX_NETWORK_ERRORS = (nio.exceptions.ProtocolError, OSError, aiohttp.ClientError)
 _CALL_NETWORK_ERRORS = (httpx.HTTPError, *_MATRIX_NETWORK_ERRORS)
 
@@ -295,6 +303,7 @@ class _PreparedCallAgent:
     config: Config
     execution_identity: ToolExecutionIdentity
     origin_context: CallOriginContext | None
+    close_tooling: Callable[[], Awaitable[None]] | None
 
 
 @dataclass(frozen=True)
@@ -312,6 +321,82 @@ class _LiveAgentCall:
 
 class _CallAgentUnavailableError(Exception):
     """The call's agent could not be materialized; the join is skipped, not retried."""
+
+
+class CallBusyError(Exception):
+    """The requester or room already has a call."""
+
+
+class CallUnavailableError(Exception):
+    """The agent cannot currently start a direct call."""
+
+
+class CallUnauthorizedError(Exception):
+    """The caller no longer has access to the agent or selected conversation."""
+
+
+def direct_call_room_allowed(config: Config, paths: RuntimePaths, room_id: str, agent_name: str) -> bool:
+    """Exclude contact rooms, whose messages must go through contact policy."""
+    try:
+        # An unaccepted inbound invite can name any room; only its own prospective party treats it as a contact.
+        if is_contact_room(paths, room_id, include_unaccepted_inbound=False):
+            return False
+        return room_id not in contact_room_ids(config, paths, agent_name, any_status=True)
+    except (OSError, ValueError):
+        return False  # A room whose contact status cannot be verified cannot host a direct call.
+
+
+type _WsEndReason = Literal["hangup", "provider_closed", "revoked", "shutdown", "error"]
+
+
+class WsCallEnd:
+    """One terminal reason shared by the socket and its reserved call."""
+
+    def __init__(self) -> None:
+        self.reason: _WsEndReason | None = None
+        self._ready = asyncio.Event()
+
+    def finish(self, reason: _WsEndReason) -> None:
+        """Signal termination; revocation or shutdown can still veto a pending hangup writeback."""
+        if self.reason is None or reason == "shutdown" or (reason == "revoked" and self.reason != "shutdown"):
+            self.reason = reason
+            self._ready.set()
+
+    @property
+    def permits_writeback(self) -> bool:
+        """Return whether the terminal reason still permits publishing the transcript."""
+        return self.reason not in {"revoked", "shutdown"}
+
+    async def wait(self) -> None:
+        """Wait for either the transport or manager to end the call."""
+        await self._ready.wait()
+
+
+@dataclass
+class ActiveWsCall:
+    """A direct call once its voice agent is ready."""
+
+    call_id: str
+    agent_display_name: str
+    transcript: CallTranscript
+    will_writeback: bool = False
+
+
+@dataclass
+class _WsCall:
+    logical: _LogicalCallState
+    bridge: WebSocketVoiceBridge
+    end: WsCallEnd
+    profile: CallProfile
+    prepared: _PreparedCallAgent | None = None
+    bridge_started: bool = False
+    active: ActiveWsCall | None = None
+    starting: asyncio.Task[ActiveWsCall] | None = None
+    closing: asyncio.Task[None] | None = None
+
+    @property
+    def requester_id(self) -> str:
+        return self.logical.requester_id
 
 
 @dataclass(frozen=True)
@@ -525,10 +610,13 @@ class CallManager:
         self._clock_ms = clock_ms
         self._agent_reply_memberships = agent_reply_memberships
         self._response_admission_gate = response_admission_gate
+        self._peers = _call_peers.setdefault(id(response_admission_gate), WeakSet())
+        self._peers.add(self)
         self._admission_fence = admission_fence
         self._is_accepting_work = is_accepting_work
         self._key_transport = ToDeviceFrameKeyTransport(client)
         self._rooms: dict[str, _RoomCall] = {}
+        self._ws_calls: dict[str, _WsCall] = {}
         # Rooms the bot left, which fence late events until it rejoins.
         self._departed_rooms: set[str] = set()
         # Locks outlive records: a leave discards a room's record while holding the room's lock.
@@ -544,9 +632,160 @@ class CallManager:
     @property
     def active_call_requesters(self) -> tuple[str, ...]:
         """Return the requester of each call this agent has joined or is joining."""
-        return tuple(
-            requester_id for room_call in self._rooms.values() if (requester_id := room_call.requester_id) is not None
+        return (
+            *(requester_id for room in self._rooms.values() if (requester_id := room.requester_id) is not None),
+            *(call.requester_id for call in self._ws_calls.values()),
         )
+
+    def is_busy_for(self, requester_id: str, room_id: str) -> bool:
+        """Check direct and MatrixRTC reservations across this runtime's agents."""
+        return (
+            self._has_ws_conflict(requester_id, room_id)
+            or any(
+                (owner := call.requester_id) is not None and (owner == requester_id or call_room_id == room_id)
+                for peer in self._peers
+                for call_room_id, call in peer._rooms.items()
+            )
+            or any(
+                owner == requester_id or call_room_id == room_id
+                for peer in self._peers
+                for call_room_id, (owner, _) in peer._live_transcripts.items()
+            )
+        )
+
+    def _has_ws_conflict(self, requester_id: str, room_id: str) -> bool:
+        return any(
+            call.requester_id == requester_id or call_room_id == room_id
+            for peer in self._peers
+            for call_room_id, call in peer._ws_calls.items()
+        )
+
+    @asynccontextmanager
+    async def open_ws_call(
+        self,
+        *,
+        room_id: str,
+        requester_id: str,
+        thread_id: str | None,
+        bridge: WebSocketVoiceBridge,
+        end: WsCallEnd,
+    ) -> AsyncIterator[ActiveWsCall]:
+        """Reserve and run a direct call, releasing its slot only after its voice agent has stopped."""
+        self._require_ws_admission()
+        if self.is_busy_for(requester_id, room_id):
+            raise CallBusyError
+        session_id = f"{create_session_id(room_id, thread_id)}:call:{uuid4().hex}"
+        logical = _LogicalCallState(requester_id, session_id)
+        call = self._ws_calls[room_id] = _WsCall(logical, bridge, end, self._call_config)
+        call.starting = asyncio.create_task(self._start_ws_call(room_id, thread_id, call))
+        try:
+            try:
+                active = await asyncio.shield(call.starting)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if call.end.reason is not None and task is not None and not task.cancelling():
+                    raise CallUnavailableError from None
+                raise
+            yield active
+        finally:
+            await self._close_ws_call(room_id, call)
+
+    def _require_ws_admission(self) -> None:
+        if (
+            self._shutting_down
+            or not self._is_accepting_work()
+            or self._response_admission_gate.closed
+            or not self._config.calls.enabled
+            or self._agent_name not in self._config.calls.agents
+        ):
+            raise CallUnavailableError
+
+    async def _start_ws_call(self, room_id: str, thread_id: str | None, call: _WsCall) -> ActiveWsCall:
+        requester_id = call.requester_id
+        try:
+            async with self._admission_fence():
+                self._require_ws_admission()
+                room = self._client.rooms.get(room_id)
+                if room is None or not self._direct_call_policy_allows(requester_id, room_id):
+                    raise CallUnauthorizedError
+                backend = self._resolve_voice_backend(room_id)
+                if backend is None:
+                    raise CallUnavailableError
+                context = self._call_room_context(room_id, requester_id, thread_id)
+                if context is None:
+                    raise CallUnavailableError
+                async with asyncio.timeout(_ORIGIN_RESOLUTION_TIMEOUT_S):
+                    if not await self._recheck_direct_member(requester_id, room_id):
+                        raise CallUnauthorizedError
+                    origin = await resolve_direct_call_origin_context(CallOrigin(room_id, thread_id), context=context)
+                if origin is None or not self._direct_call_policy_allows(requester_id, room_id):
+                    raise CallUnauthorizedError
+                call.prepared = await self._materialize_call_agent(
+                    room,
+                    call.logical,
+                    backend=backend,
+                    call_config=call.profile,
+                    origin_context=origin,
+                    set_speaking_rate=call.bridge.set_speaking_rate,
+                    on_session_terminated=lambda _: call.end.finish("provider_closed"),
+                    on_session_error=call.bridge.report_error,
+                )
+                self._require_ws_admission()
+                if not self._direct_call_policy_allows(requester_id, room_id):
+                    raise CallUnauthorizedError
+                call.bridge_started = True  # The bridge now owns the tooling, including on a failed start.
+                async with asyncio.timeout(_WS_PROVIDER_START_TIMEOUT_S):
+                    await call.bridge.start_agent(call.prepared.options)
+                self._require_ws_admission()
+                if call.profile != self._call_config:
+                    raise CallUnavailableError
+                if not self._direct_call_policy_allows(requester_id, room_id):
+                    raise CallUnauthorizedError
+                transcript = call.prepared.transcript
+                self._start_call_clock(room_id, requester_id, transcript)
+                call.active = ActiveWsCall(
+                    transcript.id,
+                    self._config.agents[self._agent_name].display_name,
+                    transcript,
+                )
+                return call.active
+        except (ResponseAdmissionRefusedError, _CallAgentUnavailableError, *_MATRIX_NETWORK_ERRORS) as error:
+            raise CallUnavailableError from error
+
+    async def _close_ws_call(self, room_id: str, call: _WsCall, *, reason: _WsEndReason | None = None) -> None:
+        if reason is not None:
+            call.end.finish(reason)
+        if call.closing is None:
+            call.closing = asyncio.create_task(self._drain_ws_call(room_id, call))
+        await wait_for_future_until_complete(call.closing)
+
+    async def _drain_ws_call(self, room_id: str, call: _WsCall) -> None:
+        duration_seconds = call.active.transcript.elapsed_seconds() if call.active is not None else None
+        try:
+            if call.starting is not None:
+                call.starting.cancel()
+                await asyncio.gather(call.starting, return_exceptions=True)
+            try:
+                await call.bridge.aclose()
+                if not call.bridge_started and call.prepared is not None and call.prepared.close_tooling is not None:
+                    await call.prepared.close_tooling()
+            except Exception as error:
+                logger.warning("call_ws_bridge_close_failed", room_id=room_id, error_type=type(error).__name__)
+            finally:
+                if call.prepared is not None:
+                    allowed = call.active is not None and self._direct_call_policy_allows(call.requester_id, room_id)
+                    will_writeback = await self._finish_call(
+                        call.prepared,
+                        room_id=room_id,
+                        requester_id=call.requester_id,
+                        allow_writeback=allowed,
+                        duration_seconds=duration_seconds,
+                        ws_end=call.end,
+                    )
+                    if call.active is not None:
+                        call.active.will_writeback = will_writeback
+        finally:
+            del self._ws_calls[room_id]
 
     def watches(self, room_id: str) -> bool:
         """Return whether this agent watches the room for calls, as it does every room it answers calls in."""
@@ -576,7 +815,8 @@ class CallManager:
     def update_config(self, config: Config) -> None:
         """Adopt a reloaded config for authorization checks and for calls started after this point."""
         self._config = config
-        self._call_config = config.calls.resolve_agent_config(self._agent_name)
+        if self._agent_name in config.calls.agents:
+            self._call_config = config.calls.resolve_agent_config(self._agent_name)
         if self._shutting_down:
             return
         task = asyncio.create_task(self._reconcile_after_config_update())
@@ -676,6 +916,9 @@ class CallManager:
             or event.membership == event.prev_membership
         ):
             return
+        direct = self._ws_calls.get(room.room_id)
+        if direct is not None and event.state_key == direct.requester_id and event.membership != "join":
+            await self._close_ws_call(room.room_id, direct, reason="revoked")
         if not self._is_configured_call_room(room):
             if room.room_id in self._rooms:
                 self._schedule_unowned_eviction(room)
@@ -693,6 +936,9 @@ class CallManager:
             return
         self._departed_rooms.difference_update(joined_room_ids)
         for room_id in left_room_ids:
+            if (call := self._ws_calls.get(room_id)) is not None:
+                self._departed_rooms.add(room_id)
+                await self._close_ws_call(room_id, call, reason="revoked")
             room = self._known_room(room_id)
             if room is not None and self._is_configured_call_room(room):
                 self._departed_rooms.add(room_id)
@@ -741,7 +987,7 @@ class CallManager:
                 reason="unknown_call_room",
             )
             return
-        if not self._is_authorized_call_member(received.user_id, room_id):
+        if not self.is_authorized_call_member(received.user_id, room_id):
             logger.warning(
                 "call_frame_key_rejected",
                 room_id=room_id,
@@ -799,7 +1045,20 @@ class CallManager:
         """End tracked calls whose requester no longer passes current reply access."""
         if self._shutting_down:
             return
-        await asyncio.gather(*(self._reconcile_room_reply_authorization(room_id) for room_id in list(self._rooms)))
+        results = await asyncio.gather(
+            *(self._reconcile_room_reply_authorization(room_id) for room_id in self._rooms),
+            *(
+                self._close_ws_call(room_id, call, reason="revoked")
+                for room_id, call in self._ws_calls.items()
+                if not self._direct_call_policy_allows(call.requester_id, room_id)
+                or call.profile != self._call_config
+                or self._resolve_voice_backend(room_id, warn=False) is None
+            ),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.warning("call_reply_revocation_failed", agent=self._agent_name, exc_info=result)
 
     async def _reconcile_room_reply_authorization(self, room_id: str) -> None:
         """Recheck one tracked call against the current shared reply policy."""
@@ -818,7 +1077,7 @@ class CallManager:
             )
             if requester_id is not None
         }
-        if all(self._is_authorized_call_member(requester_id, room_id) for requester_id in requester_ids):
+        if all(self.is_authorized_call_member(requester_id, room_id) for requester_id in requester_ids):
             return
 
         if logical_call is not None:
@@ -844,6 +1103,13 @@ class CallManager:
     async def shutdown(self) -> None:
         """Leave every active call."""
         self._shutting_down = True
+        results = await asyncio.gather(
+            *(self._close_ws_call(room_id, call, reason="shutdown") for room_id, call in self._ws_calls.items()),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.warning("call_ws_shutdown_failed", agent=self._agent_name, exc_info=result)
         room_calls = list(self._rooms.values())
         self._rooms.clear()
         starting_calls = [room_call.starting_call for room_call in room_calls if room_call.starting_call is not None]
@@ -1013,6 +1279,9 @@ class CallManager:
             # A forced replacement may have planned this agent as idle; join once it publishes its config.
             self._schedule_reconcile_retry(room, room_call)
             return
+        if self._has_ws_conflict(members[0].user_id, room.room_id):
+            self._schedule_reconcile_retry(room, room_call)
+            return
         # Count the call as active before tool materialization captures the current config.
         room_call.joining_requester = members[0].user_id
         try:
@@ -1063,7 +1332,7 @@ class CallManager:
             session is None
             or logical_call is None
             or session.requester_id not in joined_user_ids
-            or not self._is_authorized_call_member(session.requester_id, room.room_id)
+            or not self.is_authorized_call_member(session.requester_id, room.room_id)
             or self._roster_gap_expired(room, room_call)
         ):
             return False
@@ -1168,7 +1437,7 @@ class CallManager:
             )
         room_call.pending_keys = retained
 
-    def _is_authorized_call_member(self, user_id: str, room_id: str) -> bool:
+    def is_authorized_call_member(self, user_id: str, room_id: str) -> bool:
         """Return whether a participant may hear and invoke this voice agent."""
         return is_sender_allowed_for_agent_reply_in_room(
             user_id,
@@ -1179,10 +1448,21 @@ class CallManager:
             self._agent_reply_memberships,
         )
 
+    def _direct_call_policy_allows(self, user_id: str, room_id: str) -> bool:
+        # Sliding Sync only projects some members. Use the bot's room here, not the requester's member entry.
+        return (
+            room_id in self._client.rooms
+            and room_id not in self._departed_rooms
+            and self._config.calls.enabled
+            and self._agent_name in self._config.calls.agents
+            and self.is_authorized_call_member(user_id, room_id)
+            and direct_call_room_allowed(self._config, self._runtime_paths, room_id, self._agent_name)
+        )
+
     def _members_are_authorized(self, members: list[CallMember], room_id: str) -> bool:
         """Require one authorized human identity across all call devices."""
         for member in members:
-            if self._is_authorized_call_member(member.user_id, room_id):
+            if self.is_authorized_call_member(member.user_id, room_id):
                 continue
             logger.warning(
                 "call_join_skipped_unauthorized_member",
@@ -1253,13 +1533,7 @@ class CallManager:
         join_started = time.monotonic()
         call_config = self._call_config
         room_id, requester_id = room.room_id, members[0].user_id
-        backend = resolve_voice_backend(
-            call_config,
-            self._runtime_paths,
-            ai_policy=self._config.ai_policy,
-            agent_name=self._agent_name,
-            room_id=room_id,
-        )
+        backend = self._resolve_voice_backend(room_id)
         if backend is None:
             return "config_skip"
         try:
@@ -1411,10 +1685,39 @@ class CallManager:
             logical_call.speaking_rate = rate
             bridge.set_speaking_rate(rate)
 
+        return await self._materialize_call_agent(
+            room,
+            logical_call,
+            backend=backend,
+            call_config=call_config,
+            origin_context=origin_context,
+            set_speaking_rate=set_speaking_rate,
+            on_session_terminated=lambda retryable: self._schedule_session_termination(
+                room,
+                bridge,
+                retryable=retryable,
+            ),
+            on_session_error=lambda message: self._schedule_call_failure_notice(room_id, logical_call, message),
+        )
+
+    async def _materialize_call_agent(
+        self,
+        room: nio.MatrixRoom,
+        logical_call: _LogicalCallState,
+        *,
+        backend: ResolvedVoiceBackend,
+        call_config: CallProfile,
+        origin_context: CallOriginContext | None,
+        set_speaking_rate: Callable[[float], None],
+        on_session_terminated: Callable[[bool], None],
+        on_session_error: Callable[[str], None],
+    ) -> _PreparedCallAgent:
+        room_id = room.room_id
+        tooling = None
         try:
             tooling = await self._build_tooling(
                 room_id,
-                requester_id=requester_id,
+                requester_id=logical_call.requester_id,
                 session_id=logical_call.agent_session_id,
                 call_config=call_config,
                 origin_context=origin_context,
@@ -1433,19 +1736,24 @@ class CallManager:
             options = await self._build_voice_agent_options(
                 tooling=tooling,
                 transcript=transcript,
-                room=room,
-                bridge=bridge,
                 backend=backend,
                 call_config=call_config,
                 logical_call=logical_call,
                 origin_context=origin_context,
+                on_session_terminated=on_session_terminated,
+                on_session_error=on_session_error,
+                direct=origin_context is not None and origin_context.origin.room_id == room_id,
             )
-        except Exception as error:
+        except (Exception, asyncio.CancelledError) as error:
+            if tooling is not None and tooling.close is not None:
+                await tooling.close()
+            if isinstance(error, asyncio.CancelledError):
+                raise
             logger.warning(
                 "call_join_skipped_agent_materialization_failed",
                 room_id=room_id,
                 agent=self._agent_name,
-                error=str(error),
+                error_type=type(error).__name__,
             )
             raise _CallAgentUnavailableError from error
         return _PreparedCallAgent(
@@ -1454,6 +1762,7 @@ class CallManager:
             config=config,
             execution_identity=tooling.execution_identity,
             origin_context=origin_context,
+            close_tooling=tooling.close,
         )
 
     async def _start_call_session(
@@ -1500,7 +1809,7 @@ class CallManager:
             and room_call is not None
             and room_call.logical_call is logical_call
             and logical_call.join_block is None
-            and self._is_authorized_call_member(requester_id, room_id)
+            and self.is_authorized_call_member(requester_id, room_id)
             and self._is_configured_call_room(self._client.rooms.get(room_id) or room_call.room)
         )
 
@@ -1611,7 +1920,7 @@ class CallManager:
         """Send one call failure notice and return whether Matrix accepted it."""
         try:
             async with self._admission_fence():
-                if not self._is_authorized_call_member(requester_id, room_id):
+                if not self.is_authorized_call_member(requester_id, room_id):
                     return False
                 try:
                     response = await send_room_event_result(
@@ -1701,21 +2010,35 @@ class CallManager:
             return None
         return await resolve_call_origin_context(origin, context=context)
 
-    def _call_room_context(self, room_id: str, requester_id: str) -> ToolRuntimeContext | None:
+    def _call_room_context(
+        self,
+        room_id: str,
+        requester_id: str,
+        thread_id: str | None = None,
+    ) -> ToolRuntimeContext | None:
         """Build the caller's tool context, anchored in the call room rather than the origin."""
         return self._tool_support.build_context(
             MessageTarget(
                 room_id=room_id,
-                source_thread_id=None,
-                resolved_thread_id=None,
+                source_thread_id=thread_id,
+                resolved_thread_id=thread_id,
                 reply_to_event_id=None,
-                session_id=create_session_id(room_id, None),
+                session_id=create_session_id(room_id, thread_id),
             ),
             user_id=requester_id,
             agent_name=self._agent_name,
         )
 
-    async def _finish_call(self, agent: _PreparedCallAgent, *, room_id: str, requester_id: str) -> None:
+    async def _finish_call(
+        self,
+        agent: _PreparedCallAgent,
+        *,
+        room_id: str,
+        requester_id: str,
+        allow_writeback: bool = True,
+        duration_seconds: float | None = None,
+        ws_end: WsCallEnd | None = None,
+    ) -> bool:
         """Finalize the transcript, then hand posting it to the origin to a background task.
 
         Teardown runs under the room lock, sometimes while a config reload keeps
@@ -1724,25 +2047,35 @@ class CallManager:
         transcript, origin_context = agent.transcript, agent.origin_context
         if (live := self._live_transcripts.get(room_id)) is not None and live[1] is transcript:
             del self._live_transcripts[room_id]
-        duration_seconds = transcript.elapsed_seconds()
+        if duration_seconds is None:
+            duration_seconds = transcript.elapsed_seconds()
         with call_helper_usage(agent.execution_identity, config=agent.config, runtime_paths=self._runtime_paths):
             await transcript.finalize(
                 config=agent.config,
                 runtime_paths=self._runtime_paths,
                 policy_config_provider=self._policy_config_provider or (lambda: self._config),
             )
-        if origin_context is None or self._shutting_down:
-            return
+        turns = transcript.spoken_turns
+        if (
+            origin_context is None
+            or self._shutting_down
+            or not allow_writeback
+            or (ws_end is not None and not ws_end.permits_writeback)
+            or not call_writeback_eligible(turns, duration_seconds)
+        ):
+            return False
         task = asyncio.create_task(
             self._post_call_transcript(
-                transcript.spoken_turns,
+                turns,
                 duration_seconds=duration_seconds,
                 room_id=room_id,
                 requester_id=requester_id,
                 origin=origin_context.origin,
+                ws_end=ws_end,
             ),
         )
         self._track_background_task(task, event="call_writeback_failed", room_id=room_id)
+        return True
 
     async def _post_call_transcript(
         self,
@@ -1752,6 +2085,7 @@ class CallManager:
         room_id: str,
         requester_id: str,
         origin: CallOrigin,
+        ws_end: WsCallEnd | None = None,
     ) -> None:
         """Post one finished call's transcript once admitted, if the caller can still access the origin."""
         try:
@@ -1771,17 +2105,29 @@ class CallManager:
                 self._admission_fence(),
                 asyncio.timeout(_CALL_WRITEBACK_TIMEOUT_S),
             ):
-                context = self._call_room_context(room_id, requester_id)
+                direct = origin.room_id == room_id
+                context = (
+                    self._call_room_context(room_id, requester_id, origin.thread_id)
+                    if direct
+                    else self._call_room_context(room_id, requester_id)
+                )
                 if context is None:
                     return
-                if not await room_access_allowed(context, origin.room_id):
+                if direct:
+                    await post_call_writeback(
+                        context=context,
+                        origin=origin,
+                        writeback=writeback,
+                        recheck=partial(self._recheck_direct_member, requester_id, room_id, ws_end=ws_end),
+                    )
+                elif await room_access_allowed(context, origin.room_id):
+                    await post_call_writeback(context=context, origin=origin, writeback=writeback)
+                else:
                     logger.info(
                         "call_writeback_skipped_access_revoked",
                         room_id=origin.room_id,
                         agent=self._agent_name,
                     )
-                    return
-                await post_call_writeback(context=context, origin=origin, writeback=writeback)
         except ResponseAdmissionRefusedError:
             return
         except TimeoutError:
@@ -1792,7 +2138,25 @@ class CallManager:
                 timeout_s=_CALL_WRITEBACK_TIMEOUT_S,
             )
         except Exception as error:
-            logger.warning("call_writeback_failed", room_id=origin.room_id, agent=self._agent_name, error=str(error))
+            logger.warning(
+                "call_writeback_failed",
+                room_id=origin.room_id,
+                agent=self._agent_name,
+                error_type=type(error).__name__,
+            )
+
+    async def _recheck_direct_member(self, requester_id: str, room_id: str, *, ws_end: WsCallEnd | None = None) -> bool:
+        # The handshake and sync state may be stale at snapshot or writeback time; same-room access is not a grant.
+        if self._shutting_down or not self._direct_call_policy_allows(requester_id, room_id):
+            return False
+        members = await read_joined_members(self._client, room_id)
+        return (
+            isinstance(members, nio.JoinedMembersResponse)
+            and any(member.user_id == requester_id for member in members.members)
+            and not self._shutting_down
+            and (ws_end is None or ws_end.permits_writeback)
+            and self._direct_call_policy_allows(requester_id, room_id)
+        )
 
     async def _build_tooling(
         self,
@@ -1813,6 +2177,7 @@ class CallManager:
         elif call_config.backend == "cascaded":
             active_model_name = call_config.model
         origin = origin_context.origin if origin_context else None
+        direct = origin is not None and origin.room_id == room_id
         starting_rate = (
             initial_speaking_rate
             if initial_speaking_rate is not None
@@ -1828,14 +2193,20 @@ class CallManager:
             authorize_operation=lambda: self._admitted_call_requester_operation(
                 room_id,
                 requester_id,
+                ws_session_id=session_id if direct else None,
             ),
             session_id=session_id,
+            thread_id=origin.thread_id if direct and origin is not None else None,
             enable_responder=enable_responder,
             voice_instructions=_VOICE_STYLE_ADDENDUM if enable_responder else None,
             active_model_name=active_model_name,
             reconcile_spoken_response=call_config.backend != "live",
             origin_brief=partial(self._call_context_text, origin_context) if enable_responder else None,
-            handoff_note=build_call_handoff_note(origin, agent_name=self._agent_name) if enable_responder else None,
+            handoff_note=(
+                build_call_handoff_note(origin, agent_name=self._agent_name, direct=direct)
+                if enable_responder
+                else None
+            ),
             instructions_room_id=origin.room_id if origin is not None else None,
             set_speaking_rate=set_speaking_rate,
             speaking_rate_bounds=call_config.speaking_rate_bounds,
@@ -1848,6 +2219,7 @@ class CallManager:
         counter: TokenCounter,
         *,
         matrix_message_available: bool = False,
+        direct: bool = False,
     ) -> str:
         """Return the origin brief, sized for the model that counts with ``counter``, plus where to start longer work.
 
@@ -1860,7 +2232,7 @@ class CallManager:
         ]
         if matrix_message_available:
             origin = origin_context.origin if origin_context else None
-            parts.append(build_call_handoff_note(origin, agent_name=self._agent_name))
+            parts.append(build_call_handoff_note(origin, agent_name=self._agent_name, direct=direct))
         return "\n\n".join(part for part in parts if part)
 
     @asynccontextmanager
@@ -1868,6 +2240,8 @@ class CallManager:
         self,
         room_id: str,
         requester_id: str,
+        *,
+        ws_session_id: str | None = None,
     ) -> AsyncIterator[bool]:
         """Reserve replacement admission and publish current call authorization."""
         admission = self._admission_fence()
@@ -1877,23 +2251,33 @@ class CallManager:
             yield False
             return
         try:
-            yield self._is_authorized_call_member(requester_id, room_id)
+            if ws_session_id is not None:
+                call = self._ws_calls.get(room_id)
+                yield (
+                    call is not None
+                    and call.logical.agent_session_id == ws_session_id
+                    and call.closing is None
+                    and call.end.reason is None
+                    and self._direct_call_policy_allows(requester_id, room_id)
+                )
+            else:
+                yield self.is_authorized_call_member(requester_id, room_id)
         finally:
             await admission.__aexit__(None, None, None)
 
     @property
     def voice_backend_available(self) -> bool:
         """Return whether the configured voice backend is allowed by AI policy and has its runtime credentials."""
-        return (
-            resolve_voice_backend(
-                self._call_config,
-                self._runtime_paths,
-                ai_policy=self._config.ai_policy,
-                agent_name=self._agent_name,
-                room_id=None,
-                warn_if_unavailable=False,
-            )
-            is not None
+        return self._resolve_voice_backend(None, warn=False) is not None
+
+    def _resolve_voice_backend(self, room_id: str | None, *, warn: bool = True) -> ResolvedVoiceBackend | None:
+        return resolve_voice_backend(
+            self._call_config,
+            self._runtime_paths,
+            ai_policy=self._config.ai_policy,
+            agent_name=self._agent_name,
+            room_id=room_id,
+            warn_if_unavailable=warn,
         )
 
     async def _build_voice_agent_options(
@@ -1901,21 +2285,15 @@ class CallManager:
         *,
         tooling: CallAgentTooling,
         transcript: CallTranscript,
-        room: nio.MatrixRoom,
-        bridge: VoiceBridgeLike,
         backend: ResolvedVoiceBackend,
         call_config: CallProfile,
         logical_call: _LogicalCallState,
-        origin_context: CallOriginContext | None = None,
+        origin_context: CallOriginContext | None,
+        on_session_terminated: Callable[[bool], None],
+        on_session_error: Callable[[str], None],
+        direct: bool,
     ) -> CallVoiceAgentOptions:
         """Build selected-backend options with shared transcript hooks."""
-
-        def on_session_terminated(retryable: bool) -> None:
-            self._schedule_session_termination(room, bridge, retryable=retryable)
-
-        def on_session_error(message: str) -> None:
-            self._schedule_call_failure_notice(room.room_id, logical_call, message)
-
         effective_speed = logical_call.speaking_rate if logical_call.speaking_rate is not None else call_config.speed
 
         if call_config.backend == "realtime":
@@ -1930,6 +2308,7 @@ class CallManager:
                         origin_context,
                         openai_model_counter(realtime_config.model),
                         matrix_message_available=tooling.matrix_message_available,
+                        direct=direct,
                     ),
                 ),
                 model=realtime_config.model,

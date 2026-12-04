@@ -284,6 +284,8 @@ class KubernetesWorkerBackend:
         self.auth_token = auth_token
         self.storage_root = storage_root.expanduser().resolve()
         self.idle_timeout_seconds = config.idle_timeout_seconds
+        # A fresh worker waits for pod readiness and then for a health reply through its Service.
+        self.startup_timeout_seconds = 2.0 * config.ready_timeout_seconds
         self.named_workers_max = config.named_workers_max
         self._process_started_at = _PROCESS_STARTED_AT
         self._resources = resources.KubernetesResourceManager(

@@ -13,7 +13,7 @@ from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import TurnOutput
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.matrix_rtc.call_origin import CallOrigin
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -37,6 +37,11 @@ class _CallWriteback:
     transcript: dict[str, object]
 
 
+def call_writeback_eligible(turns: Sequence[tuple[str, str, int]], duration_seconds: float) -> bool:
+    """Post only real conversations lasting at least ten seconds."""
+    return duration_seconds >= _MIN_WRITEBACK_SECONDS and any(role == "user" for role, _, _ in turns)
+
+
 def format_call_writeback(
     *,
     turns: Sequence[tuple[str, str, int]],
@@ -50,7 +55,7 @@ def format_call_writeback(
 
     Labels and spoken text are folded onto one line and HTML-escaped, so neither can start a speaker line or add markup.
     """
-    if duration_seconds < _MIN_WRITEBACK_SECONDS or not any(role == "user" for role, _, _ in turns):
+    if not call_writeback_eligible(turns, duration_seconds):
         return None
     minutes = max(1, round(duration_seconds / 60))
     heading = f"📞 Voice call · {minutes} min"
@@ -72,12 +77,21 @@ def format_call_writeback(
     )
 
 
-async def post_call_writeback(*, context: ToolRuntimeContext, origin: CallOrigin, writeback: _CallWriteback) -> None:
+async def post_call_writeback(
+    *,
+    context: ToolRuntimeContext,
+    origin: CallOrigin,
+    writeback: _CallWriteback,
+    recheck: Callable[[], Awaitable[bool]] | None = None,
+) -> None:
     """Send one transcript message into the origin thread or room."""
     latest_thread_event_id = await context.conversation_reader.latest_thread_event_id(
         room_id=origin.room_id,
         thread_id=origin.thread_id,
     )
+    if recheck is not None and not await recheck():
+        logger.info("call_writeback_skipped_access_revoked", room_id=origin.room_id)
+        return
     content = build_message_content(
         writeback.body,
         formatted_body=writeback.formatted_body,

@@ -8,7 +8,7 @@ The `desktop` tool lets a cloud-hosted MindRoom agent use a local computer witho
 It can inspect and operate explicitly allowlisted applications, read explicitly selected folders, and run shell commands that a person at the computer approves.
 Applications, [read-only folders](#read-only-folders), and [shell commands](#shell-commands) are separate local choices, and each starts disabled.
 The computer runs an outbound Matrix client, and commands and responses are end-to-end encrypted between the paired devices.
-Set up and run the bridge from the [macOS app](../installation/macos-app.md#computer-access) or from the terminal; both use the same saved setup.
+Pair from MindRoom Chat for macOS, the [MindRoom macOS app](../installation/macos-app.md#computer-access), or the terminal. They share the same saved setup.
 
 ## Requirements
 
@@ -60,10 +60,14 @@ To drive the user's signed-in browser, also configure the [`browser`](web-scrapi
 
 ## 2. Pair the Computer
 
+**In MindRoom Chat for macOS**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand. Follow the prompts in the access sheet.
+
+**In a browser or another client**, or if you prefer the terminal, use the manual pairing flow:
+
 1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
    The reply contains setup data for the macOS app, an equivalent `mindroom desktop setup` command, and a short-lived pairing code.
    The pairing code is a secret, so MindRoom refuses `!desktop` when any other member or pending invite is in the room or when it cannot confirm the room's membership.
-2. In the macOS app, paste the reply's JSON setup data into **Computer access** and follow the [Computer Access steps](../installation/macos-app.md#computer-access).
+2. In the MindRoom macOS app, paste the reply's JSON setup data into **Computer access** and follow the [Computer Access steps](../installation/macos-app.md#computer-access).
    In a terminal, run the full `mindroom desktop setup` command from the reply once; it reuses a saved Desktop Matrix session or logs in first, then claims the pairing.
    With a dedicated bridge account, change only the command's `--user-id` to that account; its `--allow-requester` keeps your chat account as the user allowed to drive the agent on this computer.
    Add `--allow-app com.apple.TextEdit` to save an app choice at the same time.
@@ -332,8 +336,9 @@ Locally, the bridge keeps command arguments and outcomes, including shell comman
 On macOS, `get_app_state` returns the app's accessibility tree with roles, names, values, bounds, and available actions, plus a screenshot of the app window.
 The agent normally acts on an element from that state instead of guessing a coordinate, and every completed action returns fresh state for the next step by default.
 On macOS, app screenshots and routine input run in the background without bringing the selected app to the front or moving the physical cursor, including when the window is covered by other windows or on another Space.
-If an inactive app disables a requested Command menu shortcut, some shortcuts and rich-text paste can briefly bring the app forward, perform the shortcut only if it becomes enabled, and restore the previously active app.
-Plain-text paste and Command+A do not use this foreground fallback.
+App-targeted Command shortcuts and paste stay in the background.
+A disabled menu item is not invoked; if the app exposes no matching menu item, a shortcut can use guarded input sent directly to the app. In a separately owned Open or Save panel, Command+A uses guarded keyboard input rather than native Accessibility selection.
+If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 
 `desktop_read(action=...)` provides read-only observation actions: `status` (screen, lease, enabled capabilities, pending shell request, auto-approval time, and the caller's shell handles), `list_apps`, `get_app_state`, `screenshot`, and `request_status` (see [Uncertain Outcomes](#uncertain-outcomes)).
 With `return_attachment=true`, `screenshot` also returns an `att_*` handle that `matrix_message` can send in the same turn.
@@ -499,9 +504,10 @@ Run these commands in a private Matrix room containing only you and one Desktop-
 !desktop disconnect confirm
 ```
 
-`!desktop setup` starts pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
+`!desktop setup` starts manual pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
 `!desktop rotate` starts the same flow while leaving the current pairing active until confirmation.
 `!desktop status`, or `!desktop` alone, reports whether a Desktop target is configured for you and this agent.
+In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status. Subcommands such as `/desktop status` still go to the agent.
 `!desktop disconnect` asks for confirmation, and `!desktop disconnect confirm` removes your pairing for this agent, so its `desktop` calls need setup again.
 The agent can report setup status, but it cannot start, confirm, rotate, or disconnect pairing on your behalf.
 

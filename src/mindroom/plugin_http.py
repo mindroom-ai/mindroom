@@ -21,8 +21,10 @@ from mindroom.api.client_sessions import (
     SESSION_PROTOCOL,
     allowed_client_origin,
     client_session_store,
+    has_any_session_subprotocol,
     offered_session,
     presented_session,
+    presented_ws_session,
 )
 from mindroom.api.config_lifecycle import (
     bind_current_request_snapshot,
@@ -37,6 +39,7 @@ from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.entity_directory import entity_directory
 from mindroom.hooks.types import format_hook_source
+from mindroom.logging_config import get_logger
 from mindroom.matrix.history_visibility import RoomHistory
 from mindroom.matrix.reserved_content import MINDROOM_RESERVED_PREFIXES, reserved_content_keys
 from mindroom.matrix.room_power import ROOM_ADMIN_POWER_LEVEL, send_power_level, user_power_level
@@ -49,7 +52,13 @@ from mindroom.plugin_context import PluginContext, build_plugin_context
 from mindroom.plugin_worker_relay import WorkerRelay, open_worker_relay
 from mindroom.requester_identity import is_access_checked_requester_id, resolve_human_requester_alias
 from mindroom.response_admission import ResponseAdmissionRefusedError
-from mindroom.room_agent_access import AgentWorkspace, room_agent_workspaces, room_execution_identity
+from mindroom.room_agent_access import (
+    AgentWorkspace,
+    admission_room_members,
+    joined_room_members,
+    room_agent_workspaces,
+    room_execution_identity,
+)
 from mindroom.room_settings import (
     REPLY_MODE,
     THREAD_MODE,
@@ -80,6 +89,8 @@ if TYPE_CHECKING:
     from mindroom.event_sources import EventSourceEmitter
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
+
+logger = get_logger(__name__)
 
 # Plugin routes import these from outside src/, so they stay public though no module here imports them.
 __all__ = [
@@ -141,7 +152,7 @@ async def require_room_member(request: Request, room_id: Annotated[str, Path()])
     without a ``{room_id}`` answers 422 rather than check a room the query string names.
     """
     user = await require_client_user(request)
-    await _require_joined(request, user.user_id, room_id)
+    await admission_room_members(request, user.user_id, room_id)
     return user
 
 
@@ -151,24 +162,32 @@ async def client_stream(
     room_id: str | None = None,
     *,
     admit: Callable[[ClientUser], bool | Awaitable[bool]] | None = None,
+    allow_native_bearer: bool = False,
+    on_invalidation: Callable[[], None] | None = None,
 ) -> AsyncIterator[ClientUser]:
     """Sign a websocket's caller in with their client session, accept it, and yield their user while it stays signed in.
 
     The client offers the subprotocols ``mindroom-session`` and ``mindroom-session.<session_token>``, from an origin
-    ``MINDROOM_COMPUTER_ALLOWED_ORIGINS`` lists, and given ``room_id`` its user must be joined to that room. Given
+    ``MINDROOM_COMPUTER_ALLOWED_ORIGINS`` lists. Opted-in routes also accept a native bearer header without any
+    Origin, Cookie, or competing session credential. Given ``room_id`` the user must be joined to that room. Given
     ``admit``, the route's own rule, sync or async, is then asked whether to let the user in. Before accepting, a
     refusal raises ``HTTPException``, which the handshake answers: 401 for no live session, 403 for another origin or a
     non-member, 503 when membership is unavailable, ``admit`` returns false, or the user already holds 16 open streams
-    across every route on ``client_stream``. Once accepted with ``mindroom-session``, the block is cancelled where it
+    across every route on ``client_stream``. Once accepted, the block is cancelled where it
     waits and the websocket closed with 4401 when the session expires or is revoked, and given ``room_id``, with 1008
-    when a recheck finds the user gone or 1013 when one fails; code after the block runs.
+    when a recheck finds the user gone or 1013 when one fails; code after the block runs. The optional synchronous
+    ``on_invalidation`` callback runs before cancellation so the route can distinguish it from a normal hangup.
     """
-    if not allowed_client_origin(websocket):
+    native = allow_native_bearer and "authorization" in websocket.headers
+    if native:
+        _require_native_handshake(websocket)
+    elif not allowed_client_origin(websocket):
         raise HTTPException(403, "Origin is not allowed.")
-    session = offered_session(websocket)
+    read_session = presented_ws_session if native else offered_session
+    session = read_session(websocket)
     user = ClientUser(session.user_id)
     if room_id is not None:
-        await _require_joined(websocket, session.user_id, room_id)
+        await admission_room_members(websocket, session.user_id, room_id)
     if admit is not None:
         answer = admit(user)
         if inspect.isawaitable(answer):
@@ -176,15 +195,16 @@ async def client_stream(
         if not answer:
             raise HTTPException(503, "The route refused this stream; try again later.")
     # The session may have ended while membership was read or the route's check ran.
-    offered_session(websocket)
+    read_session(websocket)
     with _stream_slot(user.user_id):
-        await websocket.accept(subprotocol=SESSION_PROTOCOL)
+        await websocket.accept(subprotocol=None if native else SESSION_PROTOCOL)
         stream = asyncio.timeout(None)
 
         async def watch() -> tuple[int, str]:
             end = await _stream_end(websocket, session, room_id)
-            # Cancels the block where it waits.
+            # Schedule cancellation; notify synchronously before the block can unwind.
             stream.reschedule(asyncio.get_running_loop().time())
+            _notify_stream_invalidation(on_invalidation)
             return end
 
         watcher = asyncio.create_task(watch())
@@ -199,6 +219,24 @@ async def client_stream(
                 await websocket.close(*watcher.result())
         finally:
             watcher.cancel()
+
+
+def _notify_stream_invalidation(callback: Callable[[], None] | None) -> None:
+    if callback is not None:
+        try:
+            callback()
+        except Exception:
+            logger.warning("client_stream_invalidation_callback_failed", exc_info=True)
+
+
+def _require_native_handshake(websocket: WebSocket) -> None:
+    if (
+        "origin" in websocket.headers
+        or "cookie" in websocket.headers
+        or has_any_session_subprotocol(websocket)
+        or any(key in websocket.query_params for key in ("token", "access_token", "session_token"))
+    ):
+        raise HTTPException(403, "Native bearer authentication cannot be combined with browser or URL credentials.")
 
 
 @contextmanager
@@ -242,7 +280,7 @@ async def _membership_end(websocket: WebSocket, user_id: str, room_id: str) -> t
     while True:
         await asyncio.sleep(_MEMBERSHIP_RECHECK_SECONDS)
         try:
-            await _require_joined(websocket, user_id, room_id)
+            await joined_room_members(websocket, user_id, room_id)
         except HTTPException as error:
             gone = error.status_code == status.HTTP_403_FORBIDDEN
             return status.WS_1008_POLICY_VIOLATION if gone else status.WS_1013_TRY_AGAIN_LATER, error.detail
@@ -448,7 +486,7 @@ async def stream_room_reader(websocket: HTTPConnection, user: ClientUser, room_i
 
 
 async def _room_reader(connection: HTTPConnection, user: ClientUser, room_id: str) -> RoomReader:
-    members = await _require_joined(connection, user.user_id, room_id)
+    members = await joined_room_members(connection, user.user_id, room_id)
     state = ensure_app_state(connection.app)
     return RoomReader(
         user,
@@ -653,14 +691,6 @@ def _bound[T](reader: T | None) -> T:
     if reader is None:
         raise HTTPException(503, "Room membership is unavailable.")
     return reader
-
-
-async def _require_joined(connection: HTTPConnection, user_id: str, room_id: str) -> Mapping[str, str | None]:
-    """Return the room's joined users with their display names, once ``user_id`` is one of them."""
-    members = await _bound(ensure_app_state(connection.app).room_members)(room_id)
-    if user_id not in members:
-        raise HTTPException(403, _NOT_A_MEMBER)
-    return members
 
 
 async def require_platform_administrator(request: Request) -> ClientUser:

@@ -1430,6 +1430,10 @@ async def _matrix_runtime(tmp_path: Path, config: Config, agent_name: str) -> To
     client = AsyncMock()
     client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[_ROOM_ID])
     client.joined_members.return_value = joined_members_response(_ROOM_ID, _REQUESTER)
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        events=[{"type": "m.room.member", "state_key": _REQUESTER, "content": {"membership": "join"}}],
+        room_id=_ROOM_ID,
+    )
     memberships = AgentReplyMembershipIndex()
     await refresh_memberships(memberships, config, paths, client, observer_user_id=_OBSERVER)
     return make_test_tool_runtime_context(

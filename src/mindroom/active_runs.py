@@ -151,6 +151,10 @@ class ActiveRunPublisher:
             if activated:
                 self._unregister(lease, immediate=failed)
 
+    def active_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
+        """Return the unpaused threads eligible for the room's Working signal, before the wire size cap."""
+        return frozenset() if self._closing else frozenset(self._unpaused_thread_ids(room_id))
+
     def cancel(self) -> None:
         """Synchronously stop background workers and sweeps without yielding."""
         self._closing = True
@@ -274,18 +278,17 @@ class ActiveRunPublisher:
                 context=Context(),
             )
 
+    def _unpaused_thread_ids(self, room_id: str) -> list[str | None]:
+        return list(dict.fromkeys(lease.thread_id for lease in self._leases.get(room_id, ()) if lease.pauses == 0))
+
     def _desired_threads(self, room_id: str) -> list[str | None]:
         threads: list[str | None] = []
-        seen: set[str | None] = set()
         size = 0
-        for lease in self._leases.get(room_id, ()):
-            if lease.pauses > 0 or lease.thread_id in seen:
-                continue
-            entry_size = len(json.dumps({"thread_id": lease.thread_id}, separators=(",", ":"))) + 1
+        for thread_id in self._unpaused_thread_ids(room_id):
+            entry_size = len(json.dumps({"thread_id": thread_id}, separators=(",", ":"))) + 1
             if size + entry_size > _MAX_LISTED_BYTES:
                 break
-            seen.add(lease.thread_id)
-            threads.append(lease.thread_id)
+            threads.append(thread_id)
             size += entry_size
         return threads
 

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.constants import runtime_matrix_homeserver
 from mindroom.credentials.manager import CredentialsUnreadableError, get_runtime_credentials_manager
+from mindroom.desktop import DESKTOP_PAIRING_GUIDANCE
 from mindroom.desktop.configuration import (
     DesktopConfigurationState,
     DesktopConfigurationStatus,
@@ -217,8 +218,8 @@ def _status_response(scope: DesktopCommandScope) -> str:
     if state.status is DesktopConfigurationStatus.READY:
         return f"✅ Desktop is configured for you and agent `{scope.agent_name}`."
     if state.status is DesktopConfigurationStatus.INVALID:
-        return f"⚠️ Desktop configuration is invalid: {state.error} Run `/desktop setup` to replace it."
-    return f"Desktop setup is required for you and agent `{scope.agent_name}`. Run `/desktop setup`."
+        return f"⚠️ Desktop configuration is invalid: {state.error} Pair again to replace it. {DESKTOP_PAIRING_GUIDANCE}"
+    return f"Desktop setup is required for you and agent `{scope.agent_name}`. {DESKTOP_PAIRING_GUIDANCE}"
 
 
 def _run_command(scope: DesktopCommandScope, controller: DesktopControllerIdentity) -> str:

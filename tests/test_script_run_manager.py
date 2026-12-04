@@ -613,6 +613,7 @@ async def test_worker_launch_sees_durable_intent_and_private_snapshot(tmp_path: 
             state_scope_worker_key="v1:default:user_agent:~@alice:example.test:watcher",
         ),
     ]
+    assert backend.specs[0].wait_for_setup is False
     assert client.launched_run_ids == [run.run_id]
     assert run.max_tool_calls_per_minute == 4
     assert run.max_runtime_seconds == 3600

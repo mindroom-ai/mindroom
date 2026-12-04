@@ -3,23 +3,40 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import nio
 import pytest
+from structlog.testing import capture_logs
 
+from mindroom.config.main import Config
+from mindroom.event_sources import EventSourceRegistry
+from mindroom.external_triggers.store import ExternalTriggerStore
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
+from mindroom.matrix.state import MatrixState
+from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
 from mindroom.scheduling.tasks import CronSchedule, ScheduledWorkflow
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.thread_workflow import (
     _classify_thread_workflow,
+    active_room_thread_trigger_counts,
     latest_reply_question_ts,
     room_thread_facts,
     thread_workflow,
 )
+from tests.event_source_fakes import FakeEventSource, owner_only_room_check
+from tests.matrix_state_helpers import save_matrix_state
 from tests.scheduling_helpers import SCHEDULE_WRITER_ID, schedule_runtime_paths, scheduled_task_state_event
+from tests.trigger_store_helpers import (
+    external_room_trigger,
+    reactive_room_trigger,
+    registered_room_trigger,
+    save_external_triggers,
+)
 
 _CASES = json.loads(
     (Path(__file__).parent / "fixtures" / "thread-workflow-cases.json").read_text(encoding="utf-8"),
@@ -37,29 +54,26 @@ def _ms(year: int, month: int = 1, day: int = 1) -> int:
 
 
 _NOW = _ms(2026, 6, 1)
-_RESOLVED_AT = _ms(2026)
 
 
-def _tag_record(data: dict[str, object] | None = None, set_at: str = "2026-01-01T00:00:00+00:00") -> dict[str, object]:
-    return {"set_by": "@user:server", "set_at": set_at, "data": data or {}}
+def _tag_record(data: dict[str, object] | None = None) -> dict[str, object]:
+    return {"set_by": "@user:server", "set_at": "2026-01-01T00:00:00+00:00", "data": data or {}}
 
 
-def _tag(thread_id: str, tag: str, content: object = None, *, ts: int = _RESOLVED_AT) -> dict[str, Any]:
+def _tag(thread_id: str, tag: str, content: object = None) -> dict[str, Any]:
     return {
         "type": THREAD_TAGS_EVENT_TYPE,
         "state_key": json.dumps([thread_id, tag], separators=(",", ":")),
         "sender": "@user:server",
-        "origin_server_ts": ts,
         "content": _tag_record() if content is None else content,
     }
 
 
-def _legacy_tags(thread_id: str, tags: dict[str, object], *, ts: int) -> dict[str, Any]:
+def _legacy_tags(thread_id: str, tags: dict[str, object]) -> dict[str, Any]:
     return {
         "type": THREAD_TAGS_EVENT_TYPE,
         "state_key": thread_id,
         "sender": "@user:server",
-        "origin_server_ts": ts,
         "content": {"tags": tags},
     }
 
@@ -118,7 +132,7 @@ def test_room_thread_facts_reads_tags_tasks_and_jobs(tmp_path: Path) -> None:
         _jobs([_job("j1", "$job"), _job("j2", "$approval", "awaiting_approval"), _job("j3", None)]),
     ]
     assert _facts(tmp_path, events) == {
-        "$resolved": {"resolved_ts": _RESOLVED_AT},
+        "$resolved": {"is_resolved": True},
         "$snoozed": {"snoozed_until_ts": _ms(2999)},
         "$later": {"scheduled_task_count": 2},
         "$soon": {"scheduled_task_count": 2, "next_scheduled_ts": _ms(2998)},
@@ -127,14 +141,7 @@ def test_room_thread_facts_reads_tags_tasks_and_jobs(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("set_at", ["2999-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"])
-def test_room_thread_facts_resolves_at_the_servers_time(tmp_path: Path, set_at: str) -> None:
-    """A resolve counts from its state event's server time, not from the clock its writer put in `set_at`."""
-    events = [_tag("$t", "resolved", _tag_record(set_at=set_at), ts=_RESOLVED_AT)]
-    assert _facts(tmp_path, events) == {"$t": {"resolved_ts": _RESOLVED_AT}}
-
-
-@pytest.mark.parametrize(("pinned", "expected"), [(["$t"], {}), ([], {"$t": {"resolved_ts": _RESOLVED_AT}})])
+@pytest.mark.parametrize(("pinned", "expected"), [(["$t"], {}), ([], {"$t": {"is_resolved": True}})])
 def test_room_thread_facts_treats_a_pinned_root_as_open(
     tmp_path: Path,
     pinned: list[str],
@@ -142,24 +149,24 @@ def test_room_thread_facts_treats_a_pinned_root_as_open(
 ) -> None:
     """Pinning a resolved root reopens it, as in the client; unpinning resolves it again."""
     pins = {"type": "m.room.pinned_events", "state_key": "", "sender": "@user:server", "content": {"pinned": pinned}}
-    assert _facts(tmp_path, [_tag("$t", "resolved", ts=_RESOLVED_AT), pins]) == expected
+    assert _facts(tmp_path, [_tag("$t", "resolved"), pins]) == expected
 
 
 def test_room_thread_facts_reads_legacy_tags_under_per_tag_events(tmp_path: Path) -> None:
     """A thread's legacy tags event counts unless a per-tag event overrides it or removes the tag."""
     snooze = _tag_record({"until": "2999-01-01T00:00:00+00:00"})
     events = [
-        _legacy_tags("$old", {"resolved": _tag_record(), "snoozed": snooze}, ts=1000),
-        _legacy_tags("$both", {"resolved": _tag_record(), "snoozed": snooze}, ts=1000),
-        _tag("$both", "resolved", ts=2000),
+        _legacy_tags("$old", {"resolved": _tag_record(), "snoozed": snooze}),
+        _legacy_tags("$both", {"resolved": _tag_record(), "snoozed": snooze}),
+        _tag("$both", "resolved"),
         _tag("$both", "snoozed", {}),
         _tag("$broken", "resolved", {"set_by": 5}),
-        _legacy_tags("$broken", {"resolved": _tag_record()}, ts=3000),
+        _legacy_tags("$broken", {"resolved": _tag_record()}),
     ]
     assert _facts(tmp_path, events) == {
-        "$old": {"resolved_ts": 1000, "snoozed_until_ts": _ms(2999)},
-        "$both": {"resolved_ts": 2000},
-        "$broken": {"resolved_ts": 3000},
+        "$old": {"is_resolved": True, "snoozed_until_ts": _ms(2999)},
+        "$both": {"is_resolved": True},
+        "$broken": {"is_resolved": True},
     }
 
 
@@ -191,6 +198,183 @@ def test_room_thread_facts_ignores_state_it_cannot_trust(tmp_path: Path) -> None
     assert facts == {"$healthy": {"scheduled_task_count": 1}, "$job": {"has_background_job": True}}
 
 
+@pytest.mark.asyncio
+async def test_active_trigger_counts_include_only_live_thread_destinations(tmp_path: Path) -> None:
+    """Only live fixed thread destinations count, including persisted room keys and aliases."""
+    room_id = "!test:server"
+    paths = schedule_runtime_paths(tmp_path)
+    matrix_state = MatrixState.load(paths)
+    matrix_state.add_room("study", room_id, "#study:server", "Study")
+    save_matrix_state(matrix_state, paths)
+    store = ReactiveTriggerStore(paths)
+    seconds = _NOW / 1000
+    for record in (
+        reactive_room_trigger("direct", room_id, "$both"),
+        reactive_room_trigger("by_key", "study", "$both", expires_at=seconds + 0.001),
+        reactive_room_trigger("expired", room_id, "$expired", expires_at=seconds - 1),
+        reactive_room_trigger("boundary", room_id, "$at_boundary", expires_at=seconds),
+        reactive_room_trigger("disabled", room_id, "$disabled", enabled=False),
+        reactive_room_trigger("disabled_reason", room_id, "$disabled_reason", disabled_reason="pr_closed"),
+        reactive_room_trigger("watch_only", room_id, None, watch_thread="$watched"),
+        reactive_room_trigger("new_thread", room_id, None, new_thread=True),
+        reactive_room_trigger("origin", room_id, "origin"),
+        reactive_room_trigger("other", "!other:server", "$elsewhere"),
+    ):
+        store.create_trigger(record)
+    save_external_triggers(
+        paths,
+        external_room_trigger("by_alias", "#study:server", "$both"),
+        external_room_trigger("soon", room_id, "$callback", expires_at=_NOW // 1000 + 1),
+        external_room_trigger("boundary", room_id, "$at_boundary", expires_at=_NOW // 1000),
+        external_room_trigger("disabled", room_id, "$disabled", enabled=False),
+        external_room_trigger("room_mode", room_id, None),
+        external_room_trigger("other", "!other:server", "$elsewhere"),
+    )
+    state = nio.RoomGetStateResponse(events=[], room_id=room_id)
+    config = Config()
+    counts = await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW)
+    assert counts == {"$both": 3, "$callback": 1}
+    supplied_counts = {**counts, "$zero": 0, "$negative": -1}
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=supplied_counts) == {
+        "$both": {"active_trigger_count": 3},
+        "$callback": {"active_trigger_count": 1},
+    }
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=None) == {}
+    # A fractional reactive expiry must not be kept alive by flooring the clock as for external triggers.
+    later_counts = await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW + 1)
+    assert later_counts == {"$both": 2, "$callback": 1}
+
+
+@pytest.mark.asyncio
+async def test_active_trigger_counts_do_not_create_missing_stores(tmp_path: Path) -> None:
+    """Neither a primary read nor one without control state initializes any trigger files or locks."""
+    paths = schedule_runtime_paths(tmp_path)
+    root = paths.control_state_root
+    assert root is not None
+    room_id = "!test:server"
+    state = nio.RoomGetStateResponse(events=[], room_id=room_id)
+    config = Config()
+
+    assert await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW) == {}
+    worker_paths = replace(paths, control_state_root=None)
+    assert await active_room_thread_trigger_counts(room_id, state, config, worker_paths, _NOW) == {}
+    assert not reactive_trigger_db_path(root).exists()
+    assert not (root / "external_triggers").exists()
+
+    # Even an existing directory must not acquire a lock file if records are absent.
+    (root / "external_triggers").mkdir(parents=True)
+    assert await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW) == {}
+    assert list((root / "external_triggers").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_active_trigger_counts_hide_private_registered_triggers_from_other_members(tmp_path: Path) -> None:
+    """Persisted and current source privacy both protect the trigger's workflow effect."""
+    room_id, owner, other = "!test:server", "@user:server", "@other:server"
+    state = nio.RoomGetStateResponse(events=[_member(owner), _member(other)], room_id=room_id)
+    paths = schedule_runtime_paths(tmp_path)
+    config = Config()
+    registry = EventSourceRegistry(lambda: config, AsyncMock())
+    registry.register(FakeEventSource("public"))
+    registry.register(FakeEventSource("private", private_room_only=True))
+    store = ReactiveTriggerStore(paths)
+    for trigger_id, source_id, private in (
+        ("public", "public", False),
+        ("stored_private", "public", True),
+        ("registry_private", "private", False),
+    ):
+        store.create_trigger(
+            registered_room_trigger(
+                trigger_id,
+                source_id,
+                room_id,
+                f"${trigger_id}",
+                owner_user_id=owner,
+                private_room_only=private,
+            ),
+        )
+
+    assert await active_room_thread_trigger_counts(room_id, state, config, paths, _NOW) == {}
+    for viewer, visible, expected_label in (
+        (owner, ("$public", "$stored_private", "$registry_private"), {"workflow": "later"}),
+        (other, ("$public",), {"workflow": "needs_you", "why": "your_turn"}),
+    ):
+        counts = await active_room_thread_trigger_counts(
+            room_id,
+            state,
+            config,
+            paths,
+            _NOW,
+            requester_ids={viewer},
+            event_sources=registry,
+        )
+        assert counts == dict.fromkeys(visible, 1)
+        facts = room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts)
+        assert thread_workflow(facts.get("$stored_private", {}), now=_NOW, replying=False) == expected_label
+
+
+@pytest.mark.asyncio
+async def test_paused_registered_trigger_is_not_counted_for_owner(tmp_path: Path) -> None:
+    """An owner-only access check uses the fetched room state and excludes the trigger from workflow facts."""
+    room_id, owner, other = "!test:server", "@user:server", "@other:server"
+    state = nio.RoomGetStateResponse(events=[_member(owner), _member(other)], room_id=room_id)
+    paths = schedule_runtime_paths(tmp_path)
+    config = Config()
+    registry = EventSourceRegistry(lambda: config, AsyncMock())
+    source = FakeEventSource("paused", delivery_check=owner_only_room_check)
+    registry.register(source)
+    rule = registered_room_trigger("paused", "paused", room_id, "$t", owner_user_id=owner)
+    ReactiveTriggerStore(paths).create_trigger(rule)
+
+    counts = await active_room_thread_trigger_counts(
+        room_id,
+        state,
+        config,
+        paths,
+        _NOW,
+        requester_ids={owner},
+        event_sources=registry,
+    )
+    assert counts == {}
+    (ctx,) = source.delivery_contexts
+    assert ctx.target_room_id == room_id
+    assert ctx.target_agent == "general"
+    assert ctx.target_room_state is not None
+    assert ctx.target_room_state.present_user_ids() == {owner, other}
+    assert ctx.credentials_manager is not None
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts) == {}
+
+
+@pytest.mark.parametrize("corrupt_store", ["reactive", "external"])
+@pytest.mark.asyncio
+async def test_active_trigger_counts_skip_a_corrupt_store(tmp_path: Path, corrupt_store: str) -> None:
+    """A broken store logs once without losing state facts or the healthy store's triggers."""
+    paths = schedule_runtime_paths(tmp_path)
+    root = paths.control_state_root
+    assert root is not None
+    room_id = "!test:server"
+    if corrupt_store == "reactive":
+        save_external_triggers(paths, external_room_trigger("healthy", room_id, "$healthy"))
+        file = reactive_trigger_db_path(root)
+    else:
+        ReactiveTriggerStore(paths).create_trigger(reactive_room_trigger("healthy", room_id, "$healthy"))
+        file = ExternalTriggerStore(paths).store_path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("not a trigger store", encoding="utf-8")
+    state = nio.RoomGetStateResponse(events=[_tag("$done", "resolved")], room_id=room_id)
+
+    with capture_logs() as logs:
+        counts = await active_room_thread_trigger_counts(room_id, state, Config(), paths, _NOW)
+    assert counts == {"$healthy": 1}
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts) == {
+        "$done": {"is_resolved": True},
+        "$healthy": {"active_trigger_count": 1},
+    }
+    assert [(log["event"], log["log_level"]) for log in logs] == [
+        (f"thread_workflow_{corrupt_store}_triggers_unreadable", "warning"),
+    ]
+
+
 _QUESTION_WAITS_MS = 7 * 24 * 3600 * 1000
 _NEEDS_APPROVAL = {"workflow": "needs_you", "why": "approval"}
 _NEEDS_ANSWER = {"workflow": "needs_you", "why": "question"}
@@ -199,25 +383,25 @@ _NEEDS_ANSWER = {"workflow": "needs_you", "why": "question"}
 @pytest.mark.parametrize(
     ("facts", "kwargs", "expected"),
     [
-        ({"resolved_ts": 5000}, {"approval_ts": 4000}, {"workflow": "done"}),
-        ({"resolved_ts": 5000}, {"approval_ts": 6000}, _NEEDS_APPROVAL),
-        ({"resolved_ts": 5000}, {"question_ts": 5000}, {"workflow": "done"}),
-        ({"resolved_ts": 5000}, {"question_ts": 6000}, {"workflow": "done"}),
+        ({"is_resolved": True}, {"pending_approval": True}, {"workflow": "done"}),
+        ({"is_resolved": True}, {"question_ts": 6000}, {"workflow": "done"}),
+        ({}, {"pending_approval": True}, _NEEDS_APPROVAL),
         ({}, {"question_ts": 10_000 - _QUESTION_WAITS_MS}, {"workflow": "needs_you", "why": "your_turn"}),
         ({}, {"question_ts": 10_001 - _QUESTION_WAITS_MS}, _NEEDS_ANSWER),
         ({"scheduled_task_count": 2, "next_scheduled_ts": 20_000}, {}, {"workflow": "later", "back_at": 20_000}),
         ({"scheduled_task_count": 2}, {}, {"workflow": "later"}),
         ({"has_background_job": True}, {}, {"workflow": "working"}),
         ({}, {"replying": True}, {"workflow": "working"}),
-        ({"has_background_approval": True, "snoozed_until_ts": 20_000}, {}, _NEEDS_APPROVAL),
+        ({"has_background_approval": True, "snoozed_until_ts": 20_000}, {}, {"workflow": "later", "back_at": 20_000}),
+        ({"has_background_approval": True}, {"replying": True}, _NEEDS_APPROVAL),
     ],
 )
-def test_thread_workflow_uses_status_and_request_timestamps(
+def test_thread_workflow_uses_status_and_question_age(
     facts: dict[str, Any],
     kwargs: dict[str, Any],
     expected: dict[str, object],
 ) -> None:
-    """Thread facts and the age of requests determine the workflow."""
+    """Thread facts, foreground approvals and question age determine the workflow."""
     assert thread_workflow(facts, now=10_000, **{"replying": False, **kwargs}) == expected
 
 

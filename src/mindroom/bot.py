@@ -1093,6 +1093,14 @@ class AgentBot:
         """Return the threads of one room in which this bot holds an active reply."""
         return self._response_runner.lifecycle_coordinator.active_thread_ids_for_room(room_id)
 
+    def active_working_thread_ids_for_room(self, room_id: str) -> frozenset[str | None]:
+        """Use the Working signal, not lifecycle occupancy, which includes durable approval holds.
+
+        Quiet contact and silent-schedule turns don't publish progress; router/contact voice preparation and
+        selection acknowledgements also opt out of publishing a live run.
+        """
+        return self._active_runs.active_thread_ids_for_room(room_id)
+
     def is_conversation_busy(self, room_id: str, thread_id: str | None) -> bool:
         """Return whether a turn, approval or locked operation owns the conversation."""
         return self._response_runner.lifecycle_coordinator.is_conversation_busy(room_id, thread_id)

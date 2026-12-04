@@ -791,7 +791,7 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.plugin_http.RoomReader": "(user, members)",
     "mindroom.plugin_http.client_origins": "(connection)",
     "mindroom.plugin_http.client_rooms": "(request, candidates)",
-    "mindroom.plugin_http.client_stream": "(websocket, room_id, *, admit)",
+    "mindroom.plugin_http.client_stream": "(websocket, room_id, *, admit, allow_native_bearer, on_invalidation)",
     "mindroom.plugin_http.client_user_oauth_access_token": "(request, user, provider_id, agent_name)",
     "mindroom.plugin_http.event_source_emitter": "(request, source_id)",
     "mindroom.plugin_http.plugin_context": "(connection)",
@@ -813,7 +813,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 51), "7d895d992f8c76ad34f51a35f71259c07f361a2b841cc552b203a6edcab4f860")
+_PINNED_VERSION = ((1, 53), "496f464554941b9db27690fb95820c5f12f004fafe586268ea807fd3b94bf860")
 
 
 def _is_enum(obj: object) -> bool:

@@ -34,7 +34,7 @@ from mindroom.reactive_triggers.models import (
 from mindroom.sqlite_utils import begun, ensure_delete_journal
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterator, Sequence
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -366,6 +366,7 @@ class ReactiveTriggerStore:
         record: ReactiveTriggerRecord,
         *,
         expected_rule_uid: str | None = None,
+        authorize: Callable[[ReactiveTriggerRecord], None] | None = None,
         update_enabled: bool = False,
         max_per_owner: int | None = None,
         max_github_pr_per_owner: int | None = None,
@@ -387,7 +388,7 @@ class ReactiveTriggerStore:
             live_uid = str(existing["rule_uid"])
             if expected_rule_uid is not None and live_uid != expected_rule_uid:
                 return None
-            live = _try_record_from_row(existing)
+            live = _authorized_record_from_row(existing, authorize)
             if live is None:
                 return None
             effective_enabled = record.enabled if update_enabled else live.enabled
@@ -468,6 +469,7 @@ class ReactiveTriggerStore:
         enabled: bool,
         *,
         expected_rule_uid: str | None = None,
+        authorize: Callable[[ReactiveTriggerRecord], None] | None = None,
         max_per_owner: int | None = None,
         max_github_pr_per_owner: int | None = None,
         max_script_check_per_owner: int | None = None,
@@ -479,7 +481,7 @@ class ReactiveTriggerStore:
             ex = conn.execute(ex_q, (trigger_id,)).fetchone()
             if ex is None or (expected_rule_uid is not None and str(ex["rule_uid"]) != expected_rule_uid):
                 return None
-            live = _try_record_from_row(ex)
+            live = _authorized_record_from_row(ex, authorize)
             if live is None:
                 return None
             owner = str(ex["owner_user_id"])
@@ -511,9 +513,16 @@ class ReactiveTriggerStore:
         trigger_id: str,
         *,
         expected_rule_uid: str | None = None,
+        authorize: Callable[[ReactiveTriggerRecord], None] | None = None,
     ) -> bool:
         """Delete a reactive trigger and cascade-delete its cursors, checkpoints, firings, and thread keys."""
         with self._write_transaction() as conn:
+            if authorize is not None:
+                row = conn.execute("SELECT * FROM reactive_triggers WHERE trigger_id = ?", (trigger_id,)).fetchone()
+                if row is None or (expected_rule_uid is not None and row["rule_uid"] != expected_rule_uid):
+                    return False
+                if _authorized_record_from_row(row, authorize) is None:
+                    return False
             if expected_rule_uid is not None:
                 cursor = conn.execute(
                     "DELETE FROM reactive_triggers WHERE trigger_id = ? AND rule_uid = ?",
@@ -793,10 +802,21 @@ class ReactiveTriggerStore:
                     break
         return due
 
-    def get_script_check_checkpoint(self, trigger_id: str) -> ScriptCheckCheckpoint | None:
-        """Return the persisted script_check checkpoint for a trigger, or None."""
+    def get_script_check_checkpoint(
+        self,
+        trigger_id: str,
+        *,
+        expected_rule_uid: str | None = None,
+    ) -> ScriptCheckCheckpoint | None:
+        """Return the checkpoint only for the requested rule (if supplied), not a replacement with the same ID."""
         with self._read_connection() as conn:
-            row = conn.execute("SELECT * FROM script_check_checkpoints WHERE trigger_id = ?", (trigger_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT cp.* FROM script_check_checkpoints cp JOIN reactive_triggers rt USING (trigger_id)
+                WHERE cp.trigger_id = ? AND (? IS NULL OR rt.rule_uid = ?)
+                """,
+                (trigger_id, expected_rule_uid, expected_rule_uid),
+            ).fetchone()
         return _script_check_checkpoint_from_row(row) if row is not None else None
 
     def upsert_script_check_checkpoint(
@@ -1666,6 +1686,27 @@ def reactive_trigger_db_path(control_state_root: Path) -> Path:
     return control_state_root / _DB_FILENAME
 
 
+def list_active_reactive_triggers_readonly(runtime_paths: RuntimePaths, *, now: float) -> list[ReactiveTriggerRecord]:
+    """Read active rules without creating or migrating the database."""
+    if runtime_paths.control_state_root is None:
+        return []
+    path = reactive_trigger_db_path(runtime_paths.control_state_root)
+    try:
+        if not path.is_file():
+            return []
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM reactive_triggers "
+                "WHERE enabled = 1 AND disabled_reason IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+                (now,),
+            ).fetchall()
+    except (sqlite3.Error, OSError) as exc:
+        msg = "Could not read active reactive triggers"
+        raise ReactiveTriggerStoreError(msg) from exc
+    return [record for row in rows if (record := _try_record_from_row(row)) is not None]
+
+
 def active_triage_judgments(control_state_root: Path) -> dict[str, tuple[str | None, str | None]] | None:
     """Read active triage aliases and target agents without creating or migrating a database; None means unreadable."""
     path = reactive_trigger_db_path(control_state_root)
@@ -1906,6 +1947,16 @@ def _evaluate_claim_guards(
         return "rate_limited"
 
     return None
+
+
+def _authorized_record_from_row(
+    row: sqlite3.Row,
+    authorize: Callable[[ReactiveTriggerRecord], None] | None,
+) -> ReactiveTriggerRecord | None:
+    record = _try_record_from_row(row)
+    if record is not None and authorize is not None:
+        authorize(record)
+    return record
 
 
 def _try_record_from_row(row: sqlite3.Row) -> ReactiveTriggerRecord | None:

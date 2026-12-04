@@ -619,6 +619,49 @@ async def test_tool_job_runtime_wait_pauses_while_job_awaits_approval(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_working_threads_match_the_publishers_unpaused_leases() -> None:
+    """Deferred leases don't count until activated, and a voice handoff stays visible during its grace period."""
+    room = "!r:localhost"
+    publisher = ActiveRunPublisher(get_client=lambda: None, user_id="@bot:localhost")
+    try:
+        async with publisher.track(room, None):
+            assert publisher.active_thread_ids_for_room(room) == {None}
+            with pause_current_active_run():
+                assert not publisher.active_thread_ids_for_room(room)
+                async with publisher.track(room, "$gap"), publisher.track(room, None, active=False) as running:
+                    assert publisher.active_thread_ids_for_room(room) == {"$gap"}
+                    async with publisher.activate(running):
+                        running.release_delay_seconds = 60
+                        assert publisher.active_thread_ids_for_room(room) == {"$gap", None}
+                    assert publisher.active_thread_ids_for_room(room) == {"$gap", None}
+                assert publisher.active_thread_ids_for_room(room) == {None}
+                assert not publisher.active_thread_ids_for_room("!other:localhost")
+    finally:
+        publisher.cancel()
+    assert not publisher.active_thread_ids_for_room(room)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["shutdown", "cancel"])
+async def test_working_threads_hide_live_leases_while_publisher_is_stopped(stop: str) -> None:
+    """Stopping the Working signal must hide a lease even while its response is still draining."""
+    room = "!r:localhost"
+    publisher = ActiveRunPublisher(get_client=lambda: None, user_id="@bot:localhost")
+    try:
+        async with publisher.track(room, "$running"):
+            assert publisher.active_thread_ids_for_room(room) == {"$running"}
+            if stop == "shutdown":
+                await publisher.shutdown()
+            else:
+                publisher.cancel()
+            assert publisher.active_thread_ids_for_room(room) == frozenset()
+            publisher.reopen()
+            assert publisher.active_thread_ids_for_room(room) == {"$running"}
+    finally:
+        await publisher.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_bot_prepare_for_sync_shutdown_fence_and_restart_clear(tmp_path: Path) -> None:
     """Process shutdown fences transport before yielding; non-fenced shutdown clears active runs."""
     bot = _bot(tmp_path / "process")
@@ -1303,6 +1346,7 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
     async def fake_refresh(_req: ResponseRequest) -> None:
         await _wait_for_puts(client, 1)
         assert _threads_of(client.puts[-1]) == ["$root"]
+        assert publisher.active_thread_ids_for_room(target.room_id) == {"$root"}
         refresh_lease.append(_CURRENT_LEASE.get())
 
     async def fake_settle(request: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> None:

@@ -60,8 +60,7 @@ if TYPE_CHECKING:
 
 
 _STEER_CONTINUATION_LINE = (
-    "Your previous reply was cut short by this message after its last tool calls; carry on with the task, taking "
-    "this message into account."
+    "Your previous reply was cut short by this message; carry on with the task, taking this message into account."
 )
 
 

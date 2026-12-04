@@ -12,7 +12,7 @@ from itertools import count
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from mindroom.desktop import protocol
+from mindroom.desktop import DESKTOP_REQUESTER_PAIRING_GUIDANCE, DESKTOP_REQUESTER_REPAIR_GUIDANCE, protocol
 from mindroom.desktop.client import DesktopRequestError, desktop_response_router
 from mindroom.desktop.configuration import DesktopConfigurationState, DesktopConfigurationStatus
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
@@ -72,10 +72,10 @@ class _DesktopShellError(RuntimeError):
 def desktop_setup_error(error: str | None, *, chat: bool) -> str:
     """Return the setup or invalid-configuration message shared by desktop tools."""
     if error is not None:
-        suffix = " Run `/desktop setup` to replace it." if chat else ""
+        suffix = f" {DESKTOP_REQUESTER_REPAIR_GUIDANCE}" if chat else ""
         return f"Desktop configuration is invalid: {error}{suffix}"
     if chat:
-        return "Desktop setup is required for this requester and agent. Run `/desktop setup` in this Matrix chat."
+        return f"Desktop setup is required for this requester and agent. {DESKTOP_REQUESTER_PAIRING_GUIDANCE}"
     return "Desktop setup requires a live Matrix agent chat."
 
 

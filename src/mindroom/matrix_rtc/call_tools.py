@@ -615,6 +615,7 @@ async def build_call_tools(
     requester_id: str,
     authorize_operation: _CallAuthorizationGuard,
     session_id: str | None = None,
+    thread_id: str | None = None,
     enable_responder: bool = False,
     reconcile_spoken_response: bool = True,
     voice_instructions: str | None = None,
@@ -631,12 +632,12 @@ async def build_call_tools(
     ``origin_brief`` renders the call's origin for the responder, sized as the responder's model counts tokens.
     """
     session_id = session_id or create_session_id(room_id, None)
-    scope = ModelScope(entity=agent_name, room_id=room_id, explicit=active_model_name)
+    scope = ModelScope(entity=agent_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name)
     requested_model_name = (await asyncio.to_thread(resolve_turn_model, config, runtime_paths, scope, None)).model_name
     target = MessageTarget(
         room_id=room_id,
-        source_thread_id=None,
-        resolved_thread_id=None,
+        source_thread_id=thread_id,
+        resolved_thread_id=thread_id,
         reply_to_event_id=None,
         session_id=session_id,
     )
@@ -918,12 +919,13 @@ async def _run_authorized_call_agent(
     from mindroom.response_turn import ResponseTurnContext, TurnSinks  # noqa: PLC0415 - heavy optional call path
 
     config = context.current_config
+    thread_id = context.target.resolved_thread_id
     if active_model_name is not None:
         # Spend can cross the cap during a call, so each reply checks the budget again.
         active_model_name = resolve_turn_model(
             config,
             runtime_paths,
-            ModelScope(entity=context.agent_name, room_id=room_id, explicit=active_model_name),
+            ModelScope(entity=context.agent_name, room_id=room_id, thread_id=thread_id, explicit=active_model_name),
             TurnBudget(monitor=context.budget_monitor, requester_id=requester_id),
         ).model_name
         context = replace(context, active_model_name=active_model_name)
@@ -965,7 +967,7 @@ async def _run_authorized_call_agent(
             correlation_id=uuid4().hex,
             reply_to_event_id=None,
             room_id=room_id,
-            thread_id=None,
+            thread_id=thread_id,
             requester_id=requester_id,
             matrix_run_metadata=None,
             active_model_name=active_model_name,

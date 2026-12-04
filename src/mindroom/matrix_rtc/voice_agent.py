@@ -31,7 +31,6 @@ if TYPE_CHECKING:
     from livekit.agents import Agent as LiveKitAgent
     from livekit.agents import AgentSession, APIConnectOptions, NotGivenOr
     from livekit.agents.llm import LLM, ChatContext, LLMStream, Tool, ToolChoice
-    from livekit.agents.tts import TTS
     from livekit.agents.voice.events import (
         CloseEvent,
         ConversationItemAddedEvent,
@@ -43,8 +42,10 @@ if TYPE_CHECKING:
     )
     from livekit.agents.voice.io import AudioInput, AudioOutput
     from livekit.agents.voice.speech_handle import SpeechHandle
+    from livekit.plugins.openai import TTS
 
     from mindroom.matrix_rtc.focus import SfuGrant
+    from mindroom.matrix_rtc.realtime_tts import RealtimeTTS
 
 logger = get_logger(__name__)
 
@@ -447,16 +448,12 @@ class LiveVoiceAgentOptions:
 type CallVoiceAgentOptions = VoiceAgentOptions | CascadedVoiceAgentOptions | LiveVoiceAgentOptions
 
 
-class RealtimeVoiceBridge:
-    """One LiveKit connection with an OpenAI realtime agent on top."""
+class VoiceSession:
+    """Shared speech providers, SDK listeners and teardown, independent of the audio transport."""
 
-    def __init__(self, *, local_identity: str, e2ee_enabled: bool) -> None:
-        self._local_identity = local_identity
-        self._e2ee_enabled = e2ee_enabled
-        self._room: Any = None
-        self._connect_task: asyncio.Task[None] | None = None
+    def __init__(self) -> None:
         self._session: Any = None
-        self._realtime_model: Any = None
+        self._set_model_speaking_rate: Callable[[float], None] | None = None
         self._pending_speaking_rate: float | None = None
         self._owned_speech_resource_closers: tuple[Callable[[], Awaitable[None]], ...] = ()
         self._session_event_tasks: set[asyncio.Future[None]] = set()
@@ -464,129 +461,13 @@ class RealtimeVoiceBridge:
         self._realtime_usage: RealtimeCallUsage | None = None
         self._saved_realtime_usage: RealtimeCallUsage | None = None
         self._record_realtime_usage: Callable[[RealtimeCallUsage], Awaitable[None]] | None = None
-        self._audio_input: _AuthorizedParticipantAudioInput | None = None
-        self._participant_identities: frozenset[str] = frozenset()
-        self._inbound_key_timers: dict[str, asyncio.Task[None]] = {}
-        self._on_callers_absent: Callable[[], None] | None = None
-        self._caller_presence_listener: Callable[[rtc.RemoteParticipant], None] | None = None
-        self._caller_absent_timer: asyncio.TimerHandle | None = None
-        self._roster_vacated = False
-        self._own_key_index: int | None = None
 
-    def set_participant_identities(self, participant_identities: frozenset[str]) -> None:
-        """Restrict SFU subscriptions and published output to the Matrix roster."""
-        self._participant_identities = participant_identities
-        self._roster_vacated = False
-        # A departed caller's timer must not report on, or block, a later rejoin.
-        for identity in self._inbound_key_timers.keys() - participant_identities:
-            self._inbound_key_timers.pop(identity).cancel()
-        if self._audio_input is not None:
-            self._audio_input.set_participant_identities(participant_identities)
-        self._apply_output_permissions()
-        self._watch_caller_presence(restart=True)
-
-    def vacate_roster(self) -> None:
-        """Keep the last roster's devices after the Matrix roster emptied, but end once none is in the SFU.
-
-        A membership lapses while its media stays connected when the client stops refreshing
-        its delayed leave event (MSC4140) for a while, as an app in the background does; the
-        client publishes a new membership as soon as it runs again.
-        """
-        self._roster_vacated = True
-        self._watch_caller_presence(restart=True)
-
-    async def connect(self, grant: SfuGrant) -> None:
-        """Connect to the SFU, enabling frame encryption when required."""
-        from livekit import rtc  # noqa: PLC0415
-
-        options = rtc.RoomOptions(auto_subscribe=False, connect_timeout=_SFU_CONNECT_TIMEOUT_S)
-        if self._e2ee_enabled:
-            options = rtc.RoomOptions(
-                auto_subscribe=False,
-                connect_timeout=_SFU_CONNECT_TIMEOUT_S,
-                e2ee=rtc.E2EEOptions(
-                    key_provider_options=rtc.KeyProviderOptions(
-                        ratchet_window_size=_RATCHET_WINDOW_SIZE,
-                        key_ring_size=_KEY_RING_SIZE,
-                        key_derivation_function=rtc.KeyDerivationFunction.HKDF,
-                    ),
-                ),
-            )
-        room = rtc.Room()
-        self._room = room
-        if self._e2ee_enabled:
-            # LiveKit starts every new sender (a full reconnect republishes ours) on key index 0 and
-            # enables it before this event reaches Python. Moving it here lets callers decode it;
-            # set_frame_key keeps our slot 0 on the active key, so frames sent before the event
-            # cannot use a retired key that a departed device still holds. A track first published
-            # during a full reconnect gets no publish event, so reconnecting re-applies the index too.
-            room.on("local_track_published", self._apply_own_key_index)
-            room.on("local_track_republished", self._apply_own_key_index)
-            room.on("reconnected", self._apply_own_key_index)
-        connect_task = asyncio.create_task(
-            room.connect(grant.url, grant.jwt, options),
-            name="matrix_rtc_livekit_connect",
-        )
-        self._connect_task = connect_task
-        try:
-            await asyncio.shield(connect_task)
-        finally:
-            if connect_task.done():
-                self._connect_task = None
-        self._apply_output_permissions()
-        logger.info("call_sfu_connected", url=grant.url, identity=self._local_identity)
-
-    def _apply_output_permissions(self) -> None:
-        """Allow only current Matrix call members to subscribe to our tracks."""
-        if self._room is None:
-            return
-        from livekit import rtc  # noqa: PLC0415
-
-        permissions = [
-            rtc.ParticipantTrackPermission(participant_identity=identity, allow_all=True)
-            for identity in sorted(self._participant_identities)
-        ]
-        self._room.local_participant.set_track_subscription_permissions(
-            allow_all_participants=False,
-            participant_permissions=permissions,
-        )
-        logger.info("call_output_permissions_applied", participants=sorted(self._participant_identities))
-
-    def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
-        """Install a media frame key for one participant (or ourselves)."""
-        if self._room is None or not self._e2ee_enabled:
-            return
-        key_provider = self._room.e2ee_manager.key_provider
-        own_key = participant_identity == self._local_identity
-        if own_key and key_index != 0:
-            # New senders start on slot 0: give it the active key, never the retired one.
-            key_provider.set_key(participant_identity, key, 0)
-        key_provider.set_key(participant_identity, key, key_index)
-        if own_key:
-            # set_key only stores the key: our senders keep encrypting with their old index until told.
-            self._own_key_index = key_index
-            self._apply_own_key_index()
-
-    def _apply_own_key_index(self, *_event_args: object) -> None:
-        """Encrypt our outgoing tracks with the own key index the call session last activated."""
-        if self._room is None or self._own_key_index is None:
-            return
-        for cryptor in self._room.e2ee_manager.frame_cryptors():
-            if cryptor.participant_identity == self._local_identity:
-                cryptor.set_key_index(self._own_key_index)
-
-    async def start_agent(self, options: CallVoiceAgentOptions) -> None:
-        """Start the realtime agent session on the connected room."""
-        from livekit import rtc  # noqa: PLC0415
-        from livekit.agents import Agent, AgentSession, room_io  # noqa: PLC0415
+    async def _start_realtime_agent(self, options: VoiceAgentOptions) -> None:
+        from livekit.agents import Agent, AgentSession  # noqa: PLC0415
         from livekit.plugins.openai import realtime  # noqa: PLC0415
 
-        if self._room is None:
-            msg = "connect() must succeed before start_agent()"
-            raise RuntimeError(msg)
-        if not isinstance(options, VoiceAgentOptions):
-            msg = "RealtimeVoiceBridge requires realtime agent options"
-            raise TypeError(msg)
+        if options.close_tools is not None:
+            self._owned_speech_resource_closers += (options.close_tools,)
         speed = self._pending_speaking_rate if self._pending_speaking_rate is not None else options.speed
         self._pending_speaking_rate = None
         model_kwargs: dict[str, Any] = {"model": options.model, "api_key": options.api_key}
@@ -595,199 +476,67 @@ class RealtimeVoiceBridge:
         if speed is not None:
             model_kwargs["speed"] = speed
         model = realtime.RealtimeModel(**model_kwargs)
-        self._realtime_model = model
+        self._set_model_speaking_rate = lambda rate: model.update_options(speed=rate)
         self._owned_speech_resource_closers += (model.aclose,)
-        if options.close_tools is not None:
-            self._owned_speech_resource_closers += (options.close_tools,)
-        session = AgentSession(llm=model)
+        session: AgentSession = AgentSession(llm=model)
         agent = Agent(instructions=options.instructions, tools=list(options.tools))
-        await self._start_session(session, agent, options, rtc_module=rtc, room_io_module=room_io)
+        await self._start_session(session, agent, options)
         if options.greeting_instructions:
             session.generate_reply(instructions=options.greeting_instructions)
 
-    async def _start_session(
-        self,
-        session: AgentSession,
-        agent: LiveKitAgent,
-        options: CallVoiceAgentOptions,
-        *,
-        rtc_module: ModuleType,
-        room_io_module: ModuleType,
-    ) -> None:
-        """Attach authorized audio and start one configured LiveKit session."""
-        if self._room is None:
-            msg = "connect() must succeed before start_agent()"
-            raise RuntimeError(msg)
-        self._session = session
-        if self._e2ee_enabled and options.on_session_error is not None:
-            # Registered before the audio input subscribes to any caller track.
-            self._register_inbound_key_watch(session, rtc_module, options.on_session_error)
-        audio_input = _AuthorizedParticipantAudioInput(
-            self._room,
-            rtc_module,
-            self._participant_identities,
-            continuous_audio=isinstance(options, LiveVoiceAgentOptions),
+    async def _start_cascaded_agent(self, options: CascadedVoiceAgentOptions) -> None:
+        from livekit.agents import Agent, AgentSession, TurnHandlingOptions, inference  # noqa: PLC0415
+        from livekit.plugins import openai  # noqa: PLC0415
+        from openai import AsyncOpenAI  # noqa: PLC0415
+
+        if options.close_responder is not None:
+            self._owned_speech_resource_closers += (options.close_responder,)
+
+        speed = self._pending_speaking_rate if self._pending_speaking_rate is not None else options.speed
+        self._pending_speaking_rate = None
+        stt_client = AsyncOpenAI(
+            api_key=options.stt.api_key,
+            base_url=options.stt.base_url,
+            max_retries=0,
         )
-        self._audio_input = audio_input
-        session.input.audio = cast("AudioInput", audio_input)
-        self._register_session_listeners(session, options)
-        await session.start(
-            agent,
-            room=self._room,
-            room_options=room_io_module.RoomOptions(
-                audio_input=False,
-                text_input=False,
-                text_output=False,
-                close_on_disconnect=False,
+        stt_kwargs = _speech_component_kwargs(options.stt)
+        del stt_kwargs["api_key"]
+        stt_kwargs.pop("base_url", None)
+        try:
+            stt = openai.STT(client=stt_client, **stt_kwargs)
+            tts = _cascaded_tts(options.tts, speed=speed)
+        except BaseException:
+            await stt_client.close()
+            raise
+        self._set_model_speaking_rate = lambda rate: tts.update_options(speed=rate)
+        self._owned_speech_resource_closers += (stt_client.close, tts.aclose)
+        mindroom_llm = _build_mindroom_llm(options.respond, options.on_tools_executed)
+        session: AgentSession = AgentSession(
+            stt=stt,
+            vad=inference.VAD(model="silero"),
+            llm=mindroom_llm,
+            tts=tts,
+            turn_handling=TurnHandlingOptions(
+                turn_detection="vad",
+                endpointing={"min_delay": 1.0},
+                interruption={"enabled": True, "mode": "vad"},
+                preemptive_generation={"enabled": False},
             ),
         )
-        self._log_media_snapshot()
+        agent = Agent(instructions="MindRoom owns this call's model, prompt, history, and tools.")
+        await self._start_session(session, agent, options)
+        if options.greeting_text:
+            session.say(options.greeting_text)
+
+    async def _start_session(self, session: AgentSession, agent: LiveKitAgent, options: CallVoiceAgentOptions) -> None:
+        raise NotImplementedError
+
+    async def _prepare_session_output(self, session: AgentSession, options: CallVoiceAgentOptions) -> None:
         if isinstance(options, CascadedVoiceAgentOptions):
             private_sync_close = await _attach_private_transcript_synchronizer(session)
             self._owned_speech_resource_closers += (private_sync_close,)
         elif isinstance(options, LiveVoiceAgentOptions):
             _drop_live_backlog_on_caller_speech(session)
-        if options.on_session_terminated is not None:
-            self._register_caller_presence_watch(options.on_session_terminated)
-
-    def _register_caller_presence_watch(self, on_terminated: Callable[[bool], None]) -> None:
-        """End the session once no roster participant has been in the SFU room for a while.
-
-        The call roster comes from Matrix call memberships. A client that closes without
-        removing its membership (a page reload, a crash, a lost network) leaves it behind
-        until it expires, hours later, unless the homeserver removes it through delayed
-        events (MSC4140). Without this watch the agent would wait in an empty SFU room,
-        counted as an active call, for that whole time. The end is retryable only when
-        the agent's own SFU connection is down, because the caller may still be in the call.
-        """
-        room = self._room
-
-        def on_absent() -> None:
-            self._caller_absent_timer = None
-            # Losing our own SFU connection also empties the room; a fresh session can rejoin the caller.
-            sfu_connected = room.isconnected()
-            # After the roster emptied this is how an ordinary hang-up ends the call.
-            log = logger.info if self._roster_vacated else logger.warning
-            log(
-                "call_roster_absent_from_sfu",
-                roster=sorted(self._participant_identities),
-                timeout_s=self._caller_absent_timeout_s(),
-                roster_vacated=self._roster_vacated,
-                sfu_connected=sfu_connected,
-            )
-            on_terminated(not sfu_connected)
-
-        def on_participant_change(_participant: rtc.RemoteParticipant) -> None:
-            self._watch_caller_presence()
-
-        self._on_callers_absent = on_absent
-        self._caller_presence_listener = on_participant_change
-        room.on("participant_connected", on_participant_change)
-        room.on("participant_disconnected", on_participant_change)
-        self._watch_caller_presence()
-
-    def _roster_in_sfu(self) -> bool:
-        """Return whether any device in the Matrix call roster is connected to the SFU room."""
-        return any(
-            participant.identity in self._participant_identities
-            for participant in self._room.remote_participants.values()
-        )
-
-    def _watch_caller_presence(self, *, restart: bool = False) -> None:
-        """Run the absence timer only while no roster participant is connected to the SFU room.
-
-        ``restart`` gives the roster a fresh grace: a Matrix roster update may carry a
-        membership the caller just published, even for a device already in the roster.
-        """
-        on_absent = self._on_callers_absent
-        if on_absent is None:
-            return
-        present = self._roster_in_sfu()
-        if (present or restart) and self._caller_absent_timer is not None:
-            self._caller_absent_timer.cancel()
-            self._caller_absent_timer = None
-        if not present and self._caller_absent_timer is None:
-            self._caller_absent_timer = asyncio.get_running_loop().call_later(
-                self._caller_absent_timeout_s(),
-                on_absent,
-            )
-
-    def _caller_absent_timeout_s(self) -> float:
-        return _VACATED_ROSTER_ABSENT_TIMEOUT_S if self._roster_vacated else _CALLER_ABSENT_TIMEOUT_S
-
-    def _stop_caller_presence_watch(self) -> None:
-        """Cancel the absence timer and stop following SFU participants."""
-        self._on_callers_absent = None
-        listener, self._caller_presence_listener = self._caller_presence_listener, None
-        if listener is not None:
-            self._room.off("participant_connected", listener)
-            self._room.off("participant_disconnected", listener)
-        if self._caller_absent_timer is not None:
-            self._caller_absent_timer.cancel()
-            self._caller_absent_timer = None
-
-    def _register_inbound_key_watch(
-        self,
-        session: AgentSession,
-        rtc_module: ModuleType,
-        on_error: Callable[[str], None],
-    ) -> None:
-        """Explain a caller whose audio reaches the agent without a usable frame key.
-
-        LiveKit reports decryption state only for subscribed tracks, so a caller
-        still connecting to the SFU, with nothing published yet, is never
-        mistaken for a key problem.
-        """
-        undecryptable = {rtc_module.EncryptionState.MISSING_KEY, rtc_module.EncryptionState.DECRYPTION_FAILED}
-
-        async def report_after_timeout(identity: str) -> None:
-            # Roster departures and aclose cancel this timer, so no guard is needed after the sleep.
-            await asyncio.sleep(_INBOUND_KEY_TIMEOUT_S)
-            logger.warning("call_inbound_audio_undecryptable", participant=identity)
-            device_id = identity.rpartition(":")[2]
-            on_error(
-                "Encrypted call setup error: MindRoom receives your microphone audio but has no usable media "
-                f"encryption key for it from your Matrix device ({device_id}), so the agent cannot hear you. "
-                "Leave and rejoin the call after the client has fully synced. If it repeats, restart the Matrix "
-                "client and have the server operator inspect encrypted to-device events, the device's Olm "
-                "session, and its signed one-time-key supply.",
-            )
-
-        def on_state_changed(participant: rtc.Participant | None, state: int) -> None:
-            if self._session is not session or participant is None:
-                return
-            identity = participant.identity
-            if identity not in self._participant_identities:
-                return
-            if state not in undecryptable:
-                timer = self._inbound_key_timers.pop(identity, None)
-                if timer is not None:
-                    timer.cancel()
-            elif identity not in self._inbound_key_timers:
-                self._inbound_key_timers[identity] = asyncio.create_task(report_after_timeout(identity))
-
-        self._room.on("e2ee_state_changed", on_state_changed)
-
-    def _log_media_snapshot(self) -> None:
-        """Log local publications and remote subscription state for call diagnostics."""
-        if self._room is None:
-            return
-        local_tracks = [
-            str(publication.sid) for publication in self._room.local_participant.track_publications.values()
-        ]
-        remotes = {
-            participant.identity: [
-                {"sid": str(publication.sid), "subscribed": publication.subscribed, "muted": publication.muted}
-                for publication in participant.track_publications.values()
-            ]
-            for participant in self._room.remote_participants.values()
-        }
-        logger.info(
-            "call_media_snapshot",
-            local_published_tracks=local_tracks,
-            remote_participants=remotes,
-            roster=sorted(self._participant_identities),
-        )
 
     def _register_session_listeners(self, session: AgentSession, options: CallVoiceAgentOptions) -> None:
         self._register_conversation_listener(session, options)
@@ -952,7 +701,7 @@ class RealtimeVoiceBridge:
     def _observe_session_event_task(self, task: asyncio.Future[None]) -> None:
         self._session_event_tasks.discard(task)
         if not task.cancelled() and task.exception() is not None:
-            logger.warning("call_session_event_failed", error=str(task.exception()))
+            logger.warning("call_session_event_failed", error_type=type(task.exception()).__name__)
 
     def _register_termination_listener(self, session: AgentSession, options: CallVoiceAgentOptions) -> None:
         from livekit.agents import APIError, CloseReason  # noqa: PLC0415
@@ -971,33 +720,19 @@ class RealtimeVoiceBridge:
             session.on("close", _on_close)
 
     def set_speaking_rate(self, rate: float) -> None:
-        """Adjust the realtime model speaking rate for subsequent turns."""
-        if self._realtime_model is not None:
-            self._realtime_model.update_options(speed=rate)
+        """Adjust the speech provider's pace for subsequent turns."""
+        if self._set_model_speaking_rate is not None:
+            self._set_model_speaking_rate(rate)
         else:
             self._pending_speaking_rate = rate
 
     async def aclose(self) -> None:
-        """Tear down the agent session and leave the SFU."""
-        session = self._session
-        self._session = None
-        self._realtime_model = None
+        """Drain the SDK session, pending usage saves and tool/speech resources."""
+        session, self._session = self._session, None
+        self._set_model_speaking_rate = None
         self._pending_speaking_rate = None
-        for timer in self._inbound_key_timers.values():
-            timer.cancel()
-        self._inbound_key_timers.clear()
-        self._stop_caller_presence_watch()
-        speech_resource_closers = self._owned_speech_resource_closers
-        self._owned_speech_resource_closers = ()
-        audio_input = self._audio_input
-        self._audio_input = None
-        connect_task = self._connect_task
-        self._connect_task = None
-        room = self._room
-        self._room = None
+        speech_resource_closers, self._owned_speech_resource_closers = self._owned_speech_resource_closers, ()
         try:
-            if connect_task is not None:
-                await self._settle_connect_task(connect_task)
             if session is not None:
                 await session.aclose()
         finally:
@@ -1010,15 +745,331 @@ class RealtimeVoiceBridge:
                     if self._realtime_usage is not self._saved_realtime_usage:
                         logger.error("call_realtime_usage_unpersisted")
             finally:
-                try:
-                    await _close_speech_resources(speech_resource_closers)
-                finally:
-                    try:
-                        if audio_input is not None:
-                            await audio_input.aclose()
-                    finally:
-                        if room is not None:
-                            await room.disconnect()
+                await _close_speech_resources(speech_resource_closers)
+
+
+class RealtimeVoiceBridge(VoiceSession):
+    """One LiveKit connection with an OpenAI realtime agent on top."""
+
+    def __init__(self, *, local_identity: str, e2ee_enabled: bool) -> None:
+        super().__init__()
+        self._local_identity = local_identity
+        self._e2ee_enabled = e2ee_enabled
+        self._room: Any = None
+        self._connect_task: asyncio.Task[None] | None = None
+        self._audio_input: _AuthorizedParticipantAudioInput | None = None
+        self._participant_identities: frozenset[str] = frozenset()
+        self._inbound_key_timers: dict[str, asyncio.Task[None]] = {}
+        self._on_callers_absent: Callable[[], None] | None = None
+        self._caller_presence_listener: Callable[[rtc.RemoteParticipant], None] | None = None
+        self._caller_absent_timer: asyncio.TimerHandle | None = None
+        self._roster_vacated = False
+        self._own_key_index: int | None = None
+
+    def set_participant_identities(self, participant_identities: frozenset[str]) -> None:
+        """Restrict SFU subscriptions and published output to the Matrix roster."""
+        self._participant_identities = participant_identities
+        self._roster_vacated = False
+        # A departed caller's timer must not report on, or block, a later rejoin.
+        for identity in self._inbound_key_timers.keys() - participant_identities:
+            self._inbound_key_timers.pop(identity).cancel()
+        if self._audio_input is not None:
+            self._audio_input.set_participant_identities(participant_identities)
+        self._apply_output_permissions()
+        self._watch_caller_presence(restart=True)
+
+    def vacate_roster(self) -> None:
+        """Keep the last roster's devices after the Matrix roster emptied, but end once none is in the SFU.
+
+        A membership lapses while its media stays connected when the client stops refreshing
+        its delayed leave event (MSC4140) for a while, as an app in the background does; the
+        client publishes a new membership as soon as it runs again.
+        """
+        self._roster_vacated = True
+        self._watch_caller_presence(restart=True)
+
+    async def connect(self, grant: SfuGrant) -> None:
+        """Connect to the SFU, enabling frame encryption when required."""
+        from livekit import rtc  # noqa: PLC0415
+
+        options = rtc.RoomOptions(auto_subscribe=False, connect_timeout=_SFU_CONNECT_TIMEOUT_S)
+        if self._e2ee_enabled:
+            options = rtc.RoomOptions(
+                auto_subscribe=False,
+                connect_timeout=_SFU_CONNECT_TIMEOUT_S,
+                e2ee=rtc.E2EEOptions(
+                    key_provider_options=rtc.KeyProviderOptions(
+                        ratchet_window_size=_RATCHET_WINDOW_SIZE,
+                        key_ring_size=_KEY_RING_SIZE,
+                        key_derivation_function=rtc.KeyDerivationFunction.HKDF,
+                    ),
+                ),
+            )
+        room = rtc.Room()
+        self._room = room
+        if self._e2ee_enabled:
+            # LiveKit starts every new sender (a full reconnect republishes ours) on key index 0 and
+            # enables it before this event reaches Python. Moving it here lets callers decode it;
+            # set_frame_key keeps our slot 0 on the active key, so frames sent before the event
+            # cannot use a retired key that a departed device still holds. A track first published
+            # during a full reconnect gets no publish event, so reconnecting re-applies the index too.
+            room.on("local_track_published", self._apply_own_key_index)
+            room.on("local_track_republished", self._apply_own_key_index)
+            room.on("reconnected", self._apply_own_key_index)
+        connect_task = asyncio.create_task(
+            room.connect(grant.url, grant.jwt, options),
+            name="matrix_rtc_livekit_connect",
+        )
+        self._connect_task = connect_task
+        try:
+            await asyncio.shield(connect_task)
+        finally:
+            if connect_task.done():
+                self._connect_task = None
+        self._apply_output_permissions()
+        logger.info("call_sfu_connected", url=grant.url, identity=self._local_identity)
+
+    def _apply_output_permissions(self) -> None:
+        """Allow only current Matrix call members to subscribe to our tracks."""
+        if self._room is None:
+            return
+        from livekit import rtc  # noqa: PLC0415
+
+        permissions = [
+            rtc.ParticipantTrackPermission(participant_identity=identity, allow_all=True)
+            for identity in sorted(self._participant_identities)
+        ]
+        self._room.local_participant.set_track_subscription_permissions(
+            allow_all_participants=False,
+            participant_permissions=permissions,
+        )
+        logger.info("call_output_permissions_applied", participants=sorted(self._participant_identities))
+
+    def set_frame_key(self, participant_identity: str, key: bytes, key_index: int) -> None:
+        """Install a media frame key for one participant (or ourselves)."""
+        if self._room is None or not self._e2ee_enabled:
+            return
+        key_provider = self._room.e2ee_manager.key_provider
+        own_key = participant_identity == self._local_identity
+        if own_key and key_index != 0:
+            # New senders start on slot 0: give it the active key, never the retired one.
+            key_provider.set_key(participant_identity, key, 0)
+        key_provider.set_key(participant_identity, key, key_index)
+        if own_key:
+            # set_key only stores the key: our senders keep encrypting with their old index until told.
+            self._own_key_index = key_index
+            self._apply_own_key_index()
+
+    def _apply_own_key_index(self, *_event_args: object) -> None:
+        """Encrypt our outgoing tracks with the own key index the call session last activated."""
+        if self._room is None or self._own_key_index is None:
+            return
+        for cryptor in self._room.e2ee_manager.frame_cryptors():
+            if cryptor.participant_identity == self._local_identity:
+                cryptor.set_key_index(self._own_key_index)
+
+    async def start_agent(self, options: CallVoiceAgentOptions) -> None:
+        """Start the realtime agent session on the connected room."""
+        if not isinstance(options, VoiceAgentOptions):
+            msg = "RealtimeVoiceBridge requires realtime agent options"
+            raise TypeError(msg)
+        await self._start_realtime_agent(options)
+
+    async def _start_session(self, session: AgentSession, agent: LiveKitAgent, options: CallVoiceAgentOptions) -> None:
+        """Attach authorized audio and start one configured LiveKit session."""
+        from livekit import rtc  # noqa: PLC0415
+        from livekit.agents import room_io  # noqa: PLC0415
+
+        self._session = session
+        if self._room is None:
+            msg = "connect() must succeed before start_agent()"
+            raise RuntimeError(msg)
+        if self._e2ee_enabled and options.on_session_error is not None:
+            # Registered before the audio input subscribes to any caller track.
+            self._register_inbound_key_watch(session, rtc, options.on_session_error)
+        audio_input = _AuthorizedParticipantAudioInput(
+            self._room,
+            rtc,
+            self._participant_identities,
+            continuous_audio=isinstance(options, LiveVoiceAgentOptions),
+        )
+        self._audio_input = audio_input
+        session.input.audio = cast("AudioInput", audio_input)
+        self._register_session_listeners(session, options)
+        await session.start(
+            agent,
+            room=self._room,
+            room_options=room_io.RoomOptions(
+                audio_input=False,
+                text_input=False,
+                text_output=False,
+                close_on_disconnect=False,
+            ),
+        )
+        self._log_media_snapshot()
+        await self._prepare_session_output(session, options)
+        if options.on_session_terminated is not None:
+            self._register_caller_presence_watch(options.on_session_terminated)
+
+    def _register_caller_presence_watch(self, on_terminated: Callable[[bool], None]) -> None:
+        """End the session once no roster participant has been in the SFU room for a while.
+
+        The call roster comes from Matrix call memberships. A client that closes without
+        removing its membership (a page reload, a crash, a lost network) leaves it behind
+        until it expires, hours later, unless the homeserver removes it through delayed
+        events (MSC4140). Without this watch the agent would wait in an empty SFU room,
+        counted as an active call, for that whole time. The end is retryable only when
+        the agent's own SFU connection is down, because the caller may still be in the call.
+        """
+        room = self._room
+
+        def on_absent() -> None:
+            self._caller_absent_timer = None
+            # Losing our own SFU connection also empties the room; a fresh session can rejoin the caller.
+            sfu_connected = room.isconnected()
+            # After the roster emptied this is how an ordinary hang-up ends the call.
+            log = logger.info if self._roster_vacated else logger.warning
+            log(
+                "call_roster_absent_from_sfu",
+                roster=sorted(self._participant_identities),
+                timeout_s=self._caller_absent_timeout_s(),
+                roster_vacated=self._roster_vacated,
+                sfu_connected=sfu_connected,
+            )
+            on_terminated(not sfu_connected)
+
+        def on_participant_change(_participant: rtc.RemoteParticipant) -> None:
+            self._watch_caller_presence()
+
+        self._on_callers_absent = on_absent
+        self._caller_presence_listener = on_participant_change
+        room.on("participant_connected", on_participant_change)
+        room.on("participant_disconnected", on_participant_change)
+        self._watch_caller_presence()
+
+    def _roster_in_sfu(self) -> bool:
+        """Return whether any device in the Matrix call roster is connected to the SFU room."""
+        return any(
+            participant.identity in self._participant_identities
+            for participant in self._room.remote_participants.values()
+        )
+
+    def _watch_caller_presence(self, *, restart: bool = False) -> None:
+        """Run the absence timer only while no roster participant is connected to the SFU room.
+
+        ``restart`` gives the roster a fresh grace: a Matrix roster update may carry a
+        membership the caller just published, even for a device already in the roster.
+        """
+        on_absent = self._on_callers_absent
+        if on_absent is None:
+            return
+        present = self._roster_in_sfu()
+        if (present or restart) and self._caller_absent_timer is not None:
+            self._caller_absent_timer.cancel()
+            self._caller_absent_timer = None
+        if not present and self._caller_absent_timer is None:
+            self._caller_absent_timer = asyncio.get_running_loop().call_later(
+                self._caller_absent_timeout_s(),
+                on_absent,
+            )
+
+    def _caller_absent_timeout_s(self) -> float:
+        return _VACATED_ROSTER_ABSENT_TIMEOUT_S if self._roster_vacated else _CALLER_ABSENT_TIMEOUT_S
+
+    def _stop_caller_presence_watch(self) -> None:
+        """Cancel the absence timer and stop following SFU participants."""
+        self._on_callers_absent = None
+        listener, self._caller_presence_listener = self._caller_presence_listener, None
+        if listener is not None:
+            self._room.off("participant_connected", listener)
+            self._room.off("participant_disconnected", listener)
+        if self._caller_absent_timer is not None:
+            self._caller_absent_timer.cancel()
+            self._caller_absent_timer = None
+
+    def _register_inbound_key_watch(
+        self,
+        session: AgentSession,
+        rtc_module: ModuleType,
+        on_error: Callable[[str], None],
+    ) -> None:
+        """Explain a caller whose audio reaches the agent without a usable frame key.
+
+        LiveKit reports decryption state only for subscribed tracks, so a caller
+        still connecting to the SFU, with nothing published yet, is never
+        mistaken for a key problem.
+        """
+        undecryptable = {rtc_module.EncryptionState.MISSING_KEY, rtc_module.EncryptionState.DECRYPTION_FAILED}
+
+        async def report_after_timeout(identity: str) -> None:
+            # Roster departures and aclose cancel this timer, so no guard is needed after the sleep.
+            await asyncio.sleep(_INBOUND_KEY_TIMEOUT_S)
+            logger.warning("call_inbound_audio_undecryptable", participant=identity)
+            device_id = identity.rpartition(":")[2]
+            on_error(
+                "Encrypted call setup error: MindRoom receives your microphone audio but has no usable media "
+                f"encryption key for it from your Matrix device ({device_id}), so the agent cannot hear you. "
+                "Leave and rejoin the call after the client has fully synced. If it repeats, restart the Matrix "
+                "client and have the server operator inspect encrypted to-device events, the device's Olm "
+                "session, and its signed one-time-key supply.",
+            )
+
+        def on_state_changed(participant: rtc.Participant | None, state: int) -> None:
+            if self._session is not session or participant is None:
+                return
+            identity = participant.identity
+            if identity not in self._participant_identities:
+                return
+            if state not in undecryptable:
+                timer = self._inbound_key_timers.pop(identity, None)
+                if timer is not None:
+                    timer.cancel()
+            elif identity not in self._inbound_key_timers:
+                self._inbound_key_timers[identity] = asyncio.create_task(report_after_timeout(identity))
+
+        self._room.on("e2ee_state_changed", on_state_changed)
+
+    def _log_media_snapshot(self) -> None:
+        """Log local publications and remote subscription state for call diagnostics."""
+        if self._room is None:
+            return
+        local_tracks = [
+            str(publication.sid) for publication in self._room.local_participant.track_publications.values()
+        ]
+        remotes = {
+            participant.identity: [
+                {"sid": str(publication.sid), "subscribed": publication.subscribed, "muted": publication.muted}
+                for publication in participant.track_publications.values()
+            ]
+            for participant in self._room.remote_participants.values()
+        }
+        logger.info(
+            "call_media_snapshot",
+            local_published_tracks=local_tracks,
+            remote_participants=remotes,
+            roster=sorted(self._participant_identities),
+        )
+
+    async def aclose(self) -> None:
+        """Tear down the agent session and leave the SFU."""
+        for timer in self._inbound_key_timers.values():
+            timer.cancel()
+        self._inbound_key_timers.clear()
+        self._stop_caller_presence_watch()
+        audio_input, self._audio_input = self._audio_input, None
+        connect_task, self._connect_task = self._connect_task, None
+        room, self._room = self._room, None
+        try:
+            if connect_task is not None:
+                await self._settle_connect_task(connect_task)
+            await super().aclose()
+        finally:
+            try:
+                if audio_input is not None:
+                    await audio_input.aclose()
+            finally:
+                if room is not None:
+                    await room.disconnect()
 
     async def _settle_connect_task(self, connect_task: asyncio.Task[None]) -> None:
         """Wait for or cancel an in-flight native SFU connection deterministically."""
@@ -1037,75 +1088,14 @@ class RealtimeVoiceBridge:
 
 
 class CascadedVoiceBridge(RealtimeVoiceBridge):
-    """Existing MatrixRTC media bridge with a cascaded speech session on top."""
-
-    def __init__(self, *, local_identity: str, e2ee_enabled: bool) -> None:
-        super().__init__(local_identity=local_identity, e2ee_enabled=e2ee_enabled)
-        self._tts: Any = None
-
-    def set_speaking_rate(self, rate: float) -> None:
-        """Adjust the cascaded TTS speaking rate for subsequent segments."""
-        if self._tts is not None:
-            self._tts.update_options(speed=rate)
-        else:
-            self._pending_speaking_rate = rate
+    """MatrixRTC media bridge with a cascaded speech session on top."""
 
     async def start_agent(self, options: CallVoiceAgentOptions) -> None:
         """Start STT -> normal MindRoom agent -> TTS on the connected room."""
-        from livekit import rtc  # noqa: PLC0415
-        from livekit.agents import Agent, AgentSession, TurnHandlingOptions, inference, room_io  # noqa: PLC0415
-        from livekit.plugins import openai  # noqa: PLC0415
-        from openai import AsyncOpenAI  # noqa: PLC0415
-
-        if self._room is None:
-            msg = "connect() must succeed before start_agent()"
-            raise RuntimeError(msg)
         if not isinstance(options, CascadedVoiceAgentOptions):
             msg = "CascadedVoiceBridge requires cascaded agent options"
             raise TypeError(msg)
-        if options.close_responder is not None:
-            self._owned_speech_resource_closers += (options.close_responder,)
-
-        speed = self._pending_speaking_rate if self._pending_speaking_rate is not None else options.speed
-        self._pending_speaking_rate = None
-        stt_client = AsyncOpenAI(
-            api_key=options.stt.api_key,
-            base_url=options.stt.base_url,
-            max_retries=0,
-        )
-        stt_kwargs = _speech_component_kwargs(options.stt)
-        del stt_kwargs["api_key"]
-        stt_kwargs.pop("base_url", None)
-        try:
-            stt = openai.STT(client=stt_client, **stt_kwargs)
-            tts = _cascaded_tts(options.tts, speed=speed)
-        except BaseException:
-            await stt_client.close()
-            raise
-        self._tts = tts
-        self._owned_speech_resource_closers += (stt_client.close, tts.aclose)
-        mindroom_llm = _build_mindroom_llm(options.respond, options.on_tools_executed)
-        session = AgentSession(
-            stt=stt,
-            vad=inference.VAD(model="silero"),
-            llm=mindroom_llm,
-            tts=tts,
-            turn_handling=TurnHandlingOptions(
-                turn_detection="vad",
-                endpointing={"min_delay": 1.0},
-                interruption={"enabled": True, "mode": "vad"},
-                preemptive_generation={"enabled": False},
-            ),
-        )
-        agent = Agent(instructions="MindRoom owns this call's model, prompt, history, and tools.")
-        await self._start_session(session, agent, options, rtc_module=rtc, room_io_module=room_io)
-        if options.greeting_text:
-            session.say(options.greeting_text)
-
-    async def aclose(self) -> None:
-        """Clear TTS state before tearing down the cascaded session."""
-        self._tts = None
-        await super().aclose()
+        await self._start_cascaded_agent(options)
 
 
 def _describe_voice_error(event: ErrorEvent) -> str:
@@ -1172,7 +1162,7 @@ def _exception_chain_text(error: object) -> str:
     return " | ".join(parts)
 
 
-def _cascaded_tts(options: SpeechServiceOptions, *, speed: float | None = None) -> TTS:
+def _cascaded_tts(options: SpeechServiceOptions, *, speed: float | None = None) -> TTS | RealtimeTTS:
     """Build a cascaded call's TTS: Realtime for ``gpt-realtime`` models, the speech endpoint otherwise."""
     from livekit.plugins import openai  # noqa: PLC0415
 
@@ -1365,7 +1355,7 @@ async def _close_speech_resources(closers: tuple[Callable[[], Awaitable[None]], 
     results = await asyncio.gather(*(close() for close in closers), return_exceptions=True)
     for result in results:
         if isinstance(result, BaseException):
-            logger.warning("call_speech_model_close_failed", error=str(result))
+            logger.warning("call_speech_model_close_failed", error_type=type(result).__name__)
 
 
 def _consume_task_result(task: asyncio.Task[None]) -> None:

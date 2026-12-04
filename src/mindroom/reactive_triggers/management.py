@@ -147,12 +147,19 @@ def set_trigger_enabled_sync(
     enabled: bool,
     actor_user_id: str,
     authorize_reactive: Callable[[ReactiveTriggerRecord], None],
+    authorize_external: Callable[[ExternalTriggerRecord], None] | None = None,
     refreshed_tag_present: bool | None = None,
 ) -> TriggerRecord:
     """Enable or disable a webhook or reactive trigger across both stores."""
     loaded = _load_trigger_for_mutation(runtime_paths, trigger_id, authorize_reactive)
     if isinstance(loaded, ExternalTriggerStore):
-        return loaded.set_enabled(trigger_id, enabled=enabled, actor_user_id=actor_user_id, config=config)
+        return loaded.set_enabled(
+            trigger_id,
+            enabled=enabled,
+            actor_user_id=actor_user_id,
+            config=config,
+            authorize=authorize_external,
+        )
 
     reactive_store, record = loaded
     now = time.time()
@@ -171,7 +178,13 @@ def set_trigger_enabled_sync(
         "max_github_pr_per_owner": pol.max_github_pr_watches_per_owner,
         "max_script_check_per_owner": pol.max_script_checks_per_owner,
     }
-    updated = reactive_store.set_enabled(trigger_id, enabled, expected_rule_uid=record.rule_uid, **caps)
+    updated = reactive_store.set_enabled(
+        trigger_id,
+        enabled,
+        expected_rule_uid=record.rule_uid,
+        authorize=authorize_reactive,
+        **caps,
+    )
     if updated is None:
         raise _not_found(trigger_id)
     return updated
@@ -184,15 +197,22 @@ def delete_trigger_sync(
     *,
     actor_user_id: str,
     authorize_reactive: Callable[[ReactiveTriggerRecord], None],
+    authorize_external: Callable[[ExternalTriggerRecord], None] | None = None,
     authorize_unreadable_owner: Callable[[str], None] | None = None,
 ) -> None:
     """Delete a webhook or reactive trigger; callers may opt into owner-only metadata for unreadable rows."""
+    authorize: Callable[[ReactiveTriggerRecord], None] | None
     match _get_trigger_with_store(runtime_paths, trigger_id):
         case (ExternalTriggerStore() as external_store, _):
-            external_store.delete_record(trigger_id, actor_user_id=actor_user_id, config=config)
+            external_store.delete_record(
+                trigger_id,
+                actor_user_id=actor_user_id,
+                config=config,
+                authorize=authorize_external,
+            )
             return
         case (ReactiveTriggerStore() as reactive_store, ReactiveTriggerRecord() as record):
-            authorize_reactive(record)
+            authorize = authorize_reactive
             rule_uid = record.rule_uid
         case None:
             if authorize_unreadable_owner is None:
@@ -203,6 +223,7 @@ def delete_trigger_sync(
                 raise _not_found(trigger_id)
             rule_uid, owner_user_id = identity
             authorize_unreadable_owner(owner_user_id)
+            authorize = None
 
-    if not reactive_store.delete_trigger(trigger_id, expected_rule_uid=rule_uid):
+    if not reactive_store.delete_trigger(trigger_id, expected_rule_uid=rule_uid, authorize=authorize):
         raise _not_found(trigger_id)

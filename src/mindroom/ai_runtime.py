@@ -14,7 +14,7 @@ from mindroom.logging_config import get_logger
 from mindroom.mid_turn import MidTurnOutcome
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Sequence
 
     from mindroom.agent_loop.model_loop import AfterToolBatchHook, ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.judgment.state import JudgmentMessage
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "EMPTY_RESPONSE_NOTICE",
+    "accept_pre_output_steer",
     "bind_mid_turn_conversation_context",
     "bind_mid_turn_gate",
     "queued_message_signal_context",
@@ -30,6 +31,7 @@ __all__ = [
     "queued_notice_on_resume_entry",
     "queued_notice_on_text_continuation",
     "reply_ended_for_follow_up",
+    "requester_steer_waiter",
     "told_to_pause",
 ]
 
@@ -49,6 +51,8 @@ class _SupportsQueuedMessageState(Protocol):
     def queued_snapshot(self) -> tuple[QueuedMessage, ...]: ...
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]: ...
+
+    async def wait_for_requester_steer(self) -> None: ...
 
 
 @dataclass
@@ -188,6 +192,23 @@ def _ends_with_completed_tool_batch(
 
 def _requester_steers(context: _QueuedMessageNoticeContext) -> bool:
     return context.state is not None and bool(context.state.requester_steer_snapshot())
+
+
+def requester_steer_waiter() -> Callable[[], Awaitable[None]] | None:
+    """Look up the running reply's side-effect-free Steer waiter, if this run has one bound."""
+    context = _queued_message_notice_context.get()
+    return context.state.wait_for_requester_steer if context is not None and context.state is not None else None
+
+
+def accept_pre_output_steer() -> bool:
+    """End the owning reply for a Steer that still waits at the model stream's arbitration point."""
+    context = _queued_message_notice_context.get()
+    if context is None or not _requester_steers(context):
+        return False
+    if context.mid_turn_gate is not None:
+        context.mid_turn_gate.report_stop()
+    _end_for_follow_up(context)
+    return True
 
 
 type _WaitingDecision = Literal["continue", "pause", "end"]

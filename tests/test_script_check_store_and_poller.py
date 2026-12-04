@@ -221,7 +221,7 @@ def test_validate_source_state_and_normalize_event() -> None:
             validate_script_check_source(bad)
 
     assert validate_script_check_state({"cursor": "abc", "n": 3}) == {"cursor": "abc", "n": 3}
-    for bad_state in ([1, 2], {"x": float("nan")}, {1: "a"}, {"big": "x" * (33 * 1024)}):
+    for bad_state in ([1, 2], {"x": float("nan")}, {1: "a"}, {"x": ({1: "a"},)}, {"big": "x" * (33 * 1024)}):
         with pytest.raises(ValueError, match=r"state|JSON|NaN|string|bytes"):
             validate_script_check_state(bad_state)
 

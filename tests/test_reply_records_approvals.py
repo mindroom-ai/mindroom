@@ -556,20 +556,19 @@ async def test_a_message_in_another_conversation_is_answered_while_an_approval_w
 
 
 async def test_a_restart_keeps_the_conversation_of_a_pending_approval_busy(tmp_path: Path) -> None:
-    """The bot that takes over holds the conversation of every approval still pending, before it replays anything."""
+    """A restarted bot holds pending approvals before replay but doesn't publish them as Working."""
     async with _approval_bot(tmp_path, requires_human=True) as bot:
         await _respond(bot)
+        target = _target()
+        assert target.resolved_thread_id not in bot.active_working_thread_ids_for_room(target.room_id)
         # A restart replaces the bot inside the runtime that owns the journal.
         restarted = make_test_agent_bot(bot.agent_user, orchestrator=cast("ReadyRuntime", bot.orchestrator))
-        assert not restarted._response_runner.lifecycle_coordinator.approval_holds(
-            _target().room_id,
-            _target().resolved_thread_id,
-        )
+        coordinator = restarted._response_runner.lifecycle_coordinator
+        assert not coordinator.approval_holds(target.room_id, target.resolved_thread_id)
         await restarted._take_over_replies()
-        assert restarted._response_runner.lifecycle_coordinator.approval_holds(
-            _target().room_id,
-            _target().resolved_thread_id,
-        )
+        assert coordinator.approval_holds(target.room_id, target.resolved_thread_id)
+        assert target.resolved_thread_id in restarted.active_thread_ids_for_room(target.room_id)
+        assert target.resolved_thread_id not in restarted.active_working_thread_ids_for_room(target.room_id)
 
 
 async def test_a_stopped_bot_holds_no_conversation_for_an_approval_that_pauses_later(tmp_path: Path) -> None:

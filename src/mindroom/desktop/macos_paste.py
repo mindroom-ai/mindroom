@@ -34,6 +34,14 @@ _BLOCK_BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|div|li|h[1-6]|blockquote|pre|tr)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
+class ClipboardChangedError(RuntimeError):
+    """A new clipboard owner was detected before or during paste delivery."""
+
+    def __init__(self, message: str, *, input_sent: bool = False) -> None:
+        super().__init__(message)
+        self.input_sent = input_sent
+
+
 def _render_inline_markdown(raw_text: str) -> str:
     """Convert inline Markdown spans to safe HTML with all untrusted characters escaped."""
     code_tokens: list[str] = []
@@ -233,12 +241,20 @@ def _restore_pasteboard(appkit: Any, pasteboard: Any, saved_items: list[list[tup
         pasteboard.setData_forType_(_ns_data(appkit, raw_bytes), pb_type)
 
 
+def _paste_payload(text: str, fmt: str) -> tuple[str, str | None]:
+    if fmt == "md":
+        return text, markdown_to_html(text)
+    if fmt == "html":
+        return html_to_plain_text(text) or text, text
+    return text, None
+
+
 def paste_with_clipboard(
     *,
     text: str,
     fmt: str = "text",
     before_paste: Callable[[], None] | None = None,
-    send_paste: Callable[[], None],
+    send_paste: Callable[[Callable[[], None]], None],
     restore_delay_seconds: float = DEFAULT_RESTORE_DELAY_SECONDS,
 ) -> None:
     """Write ``text`` (plain, Markdown->HTML, or HTML) to ``NSPasteboard``, paste, and restore safely."""
@@ -251,25 +267,29 @@ def paste_with_clipboard(
 
     import AppKit  # noqa: PLC0415
 
+    plain_text, html_text = _paste_payload(text, fmt)
     pasteboard = AppKit.NSPasteboard.generalPasteboard()  # ty: ignore[missing-attribute]
-    saved_items = _snapshot_pasteboard(pasteboard)
     initial_change_count = int(pasteboard.changeCount())
-
-    if fmt == "text":
-        plain_text, html_text = text, None
-    elif fmt == "md":
-        plain_text, html_text = text, markdown_to_html(text)
-    else:
-        plain_text, html_text = html_to_plain_text(text) or text, text
+    saved_items = _snapshot_pasteboard(pasteboard)
+    if int(pasteboard.changeCount()) != initial_change_count:
+        msg = "The clipboard changed while preparing paste; nothing was pasted."
+        raise ClipboardChangedError(msg)
 
     written_change_count: int | None = None
     paste_sent = False
+
+    def check_clipboard() -> None:
+        if int(pasteboard.changeCount()) != written_change_count:
+            msg = "The clipboard changed before delivery; nothing was pasted."
+            raise ClipboardChangedError(msg)
+
     try:
         _write_paste_payload(AppKit, pasteboard, plain_text=plain_text, html_text=html_text)
         written_change_count = int(pasteboard.changeCount())
         if before_paste is not None:
             before_paste()
-        send_paste()
+        check_clipboard()
+        send_paste(check_clipboard)
         paste_sent = True
     finally:
         if paste_sent and restore_delay_seconds > 0:
@@ -278,10 +298,14 @@ def paste_with_clipboard(
         clipboard_modified = current_change_count != initial_change_count
         if clipboard_modified and (written_change_count is None or current_change_count == written_change_count):
             _restore_pasteboard(AppKit, pasteboard, saved_items)
+    if current_change_count != written_change_count:
+        msg = "The clipboard changed during paste; the outcome is unknown."
+        raise ClipboardChangedError(msg, input_sent=True)
 
 
 __all__ = [
     "DEFAULT_RESTORE_DELAY_SECONDS",
+    "ClipboardChangedError",
     "html_to_plain_text",
     "markdown_to_html",
     "paste_with_clipboard",

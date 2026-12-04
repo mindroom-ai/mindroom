@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.config.access import validate_concrete_matrix_user_ids
 from mindroom.config.agent import AgentConfig
+from mindroom.config.generated_agents import resolve_generated_tool_choices
 from mindroom.config.main import config_validation_summary
 from mindroom.config.personal_agents import (
     CreatedAgentEntry,
@@ -26,21 +27,25 @@ from mindroom.config.personal_agents import (
     read_personal_agent_roster,
     read_personal_agent_roster_file,
 )
-from mindroom.config.resolution import authored_tool_entries
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.tool_aliases import canonical_tool_names
 from mindroom.config.yaml_includes import load_yaml_config_source
 from mindroom.constants import RESERVED_ENTITY_NAMES, runtime_matrix_homeserver
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
+from mindroom.logging_config import get_logger
 from mindroom.managed_avatars import normalized_avatar_png
 from mindroom.matrix.avatar import set_user_avatar_from_png
+from mindroom.matrix.client_room_admin import create_room, invite_to_room
 from mindroom.matrix.identity import MatrixID, managed_account_key, matrix_account_user_id
+from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix.users import (
+    AgentMatrixUser,
     ManagedAccountProvisioningRequest,
     create_agent_user,
     preflight_managed_account_provisioning,
+    throwaway_agent_session,
 )
 from mindroom.matrix_identifiers import agent_username_localpart, namespaced_username_localpart
 from mindroom.requester_identity import resolve_human_requester_alias, runtime_matrix_domain
@@ -57,7 +62,10 @@ if TYPE_CHECKING:
 
 type _RosterEntry = PersonalAgentRosterEntry | CreatedAgentEntry
 
+logger = get_logger(__name__)
+
 _EDIT_FIELDS = tuple(GeneratedAgentEdits.model_fields)
+_TOOL_DELTA_FIELDS = ("add_tools", "remove_tools")
 # Created agents this runtime is registering, changed only under the roster lock.
 # The primary runtime is the roster's only writer, so any other pending created entry was left by a crash.
 _REGISTERING: set[str] = set()
@@ -360,6 +368,62 @@ def _owned_entry(
     return entry, requester
 
 
+def _current_tool_names(config: Config, entry: _RosterEntry, allowed: tuple[str, ...]) -> list[str]:
+    # The roster may be newer than the active config. Its null edit falls back to the pass-one tool ceiling.
+    if entry.edits is not None and entry.edits.tools is not None:
+        names, _ = resolve_generated_tool_choices(config, entry.edits.tools, allowed)
+        return names
+    return list(allowed)
+
+
+def _tool_delta_names(changes: Mapping[str, object], field: str) -> list[str]:
+    value = changes.get(field, [])
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+        msg = f"{field} must be a list of tool names"
+        raise _GeneratedAgentError(msg)
+    return canonical_tool_names(value)
+
+
+def _apply_tool_delta(
+    config: Config,
+    entry: _RosterEntry,
+    allowed: tuple[str, ...],
+    changes: Mapping[str, object],
+) -> tuple[list[str], str]:
+    current = _current_tool_names(config, entry, allowed)
+    added = _tool_delta_names(changes, "add_tools")
+    removed = _tool_delta_names(changes, "remove_tools")
+    if not (added or removed):
+        msg = "no tool names given in add_tools or remove_tools"
+        raise _GeneratedAgentError(msg)
+    for names, reason in (
+        ([name for name in added if name in removed], "Cannot both add and remove"),
+        ([name for name in added if name in current], "Tools already present"),
+    ):
+        if names:
+            msg = f"{reason}: {', '.join(names)}"
+            raise _GeneratedAgentError(msg)
+    remaining = [name for name in current if name not in removed]
+    if missing := [name for name in removed if name not in current]:
+        for name in missing:
+            if source := next((tool for tool in remaining if name in config.expand_tool_names([tool])), None):
+                msg = f"{name} is brought in by {source}; remove {source} instead"
+                raise _GeneratedAgentError(msg)
+        msg = f"Tools not present: {', '.join(missing)}; current: {', '.join(current) or '(none)'}"
+        raise _GeneratedAgentError(msg)
+    _refuse_tools(added, allowed)
+    tools = [*remaining, *added]
+    for name in removed:
+        if source := next((tool for tool in tools if name in config.expand_tool_names([tool])), None):
+            if source in added:
+                msg = f"{name} would be brought back by {source}, which this change adds"
+            else:
+                msg = f"{name} is brought in by {source}; remove {source} too"
+            raise _GeneratedAgentError(msg)
+    summary = " ".join(["tools", *(f"+{name}" for name in added), *(f"-{name}" for name in removed)])
+    return tools, summary
+
+
 def generated_agent_settings(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -370,8 +434,9 @@ def generated_agent_settings(
     """Return the current values an owner may edit, the tools they may choose from and, if created, the owners."""
     entry, _ = _owned_entry(config, runtime_paths, agent_name, requester_id)
     current = config.agents[agent_name].model_dump(include={"display_name", "role", "instructions"})
-    current["tools"] = [tool.name for tool in authored_tool_entries(config, agent_name)]
-    settings = {"agent_name": agent_name, "edits": current, "allowed_tools": list(config.tool_ceiling(agent_name))}
+    allowed = config.tool_ceiling(agent_name)
+    current["tools"] = _current_tool_names(config, entry, allowed)
+    settings = {"agent_name": agent_name, "edits": current, "allowed_tools": list(allowed)}
     if isinstance(entry, CreatedAgentEntry):
         settings |= {"owner": entry.owner, "co_owners": entry.co_owners}
     return settings
@@ -384,33 +449,43 @@ def update_generated_agent(
     agent_name: str,
     requester_id: str,
     changes: Mapping[str, object],
-) -> None:
-    """Store an owner's changes to a generated agent, None restoring the base's value; blocking, under the lock."""
+) -> list[str]:
+    """Store and describe the owner's changes under the roster lock, with None restoring the base's value."""
     with advisory_file_lock(personal_agent_roster_lock_path(runtime_paths)):
         entry, requester = _owned_entry(config, runtime_paths, agent_name, requester_id)
-        editable = [*_EDIT_FIELDS, "co_owners"] if isinstance(entry, CreatedAgentEntry) else list(_EDIT_FIELDS)
+        editable = [*_EDIT_FIELDS, *_TOOL_DELTA_FIELDS]
+        if isinstance(entry, CreatedAgentEntry):
+            editable.append("co_owners")
         if unknown := [field for field in changes if field not in editable]:
-            msg = f"{', '.join(unknown)} cannot be changed; allowed: {', '.join(editable)}"
+            labels = ["tools (null only)" if field == "tools" else field for field in editable]
+            msg = f"{', '.join(unknown)} cannot be changed; allowed: {', '.join(labels)}"
             raise _GeneratedAgentError(msg)
         if isinstance(entry, CreatedAgentEntry) and "co_owners" in changes and requester != entry.owner:
             msg = f"Only {entry.owner} may change co_owners of {agent_name}"
             raise _GeneratedAgentError(msg)
+        if changes.get("tools") is not None:
+            msg = "tools only accepts null to restore the base; use add_tools or remove_tools to change tools"
+            raise _GeneratedAgentError(msg)
+        summary = [field for field in changes if field not in _TOOL_DELTA_FIELDS]
+        if any(field in changes for field in _TOOL_DELTA_FIELDS):
+            if "tools" in changes:
+                msg = "tools: null cannot be combined with add_tools or remove_tools"
+                raise _GeneratedAgentError(msg)
+            tools, tool_summary = _apply_tool_delta(config, entry, config.tool_ceiling(agent_name), changes)
+            changes = {**changes, "tools": tools}
+            summary.append(tool_summary)
         data = entry.model_dump()
-        if isinstance(tools := changes.get("tools"), list):
-            # Only the tools this change names may say file or coding; a saved edit is read as written.
-            changes = {**changes, "tools": canonical_tool_names(tools)}
         data["edits"] = (data["edits"] or {}) | {field: changes[field] for field in _EDIT_FIELDS if field in changes}
         if "co_owners" in changes:
             data["co_owners"] = changes["co_owners"] or []
         updated = type(entry).model_validate(data)
-        if updated.edits is not None and "tools" in changes:
-            _refuse_tools(updated.edits.tools, config.tool_ceiling(agent_name))
         if isinstance(updated, CreatedAgentEntry):
             # A bridge alias is stored as its person, so it matches the resolved requester.
             co_owners = [resolve_human_requester_alias(user_id, config, runtime_paths) for user_id in updated.co_owners]
             updated = updated.model_copy(update={"co_owners": co_owners})
             _refuse_owners(updated.owners, runtime_paths)
         _replace_roster_entry(runtime_paths, entry, updated, config)
+        return summary
 
 
 async def set_generated_agent_avatar(
@@ -467,6 +542,43 @@ def _reserve_created_agent(config: Config, runtime_paths: RuntimePaths, entry: C
         _REGISTERING.add(name)
 
 
+async def _open_owner_room(
+    homeserver: str,
+    user: AgentMatrixUser,
+    owner: str,
+    runtime_paths: RuntimePaths,
+) -> str | None:
+    """Open a private room as the new agent and invite its owner, returning None when the owner must invite it instead."""
+    try:
+        async with throwaway_agent_session(homeserver, user, runtime_paths) as client:
+            room_id = await create_room(
+                client,
+                name=user.display_name,
+                admin_users=[owner],
+                initial_state=[
+                    {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "invite"}},
+                    {
+                        "type": "m.room.history_visibility",
+                        "state_key": "",
+                        "content": {"history_visibility": "invited"},
+                    },
+                ],
+            )
+            if room_id is None or not await invite_to_room(client, room_id, owner):
+                # The agent's bot leaves a room it does not keep when it starts.
+                return None
+            # Kept before the reload that starts the agent's bot, which would otherwise leave the room.
+            await run_blocking_until_complete(
+                remember_invited_room,
+                invited_rooms_path(runtime_paths, user.agent_name),
+                room_id,
+            )
+            return room_id
+    except Exception:
+        logger.warning("created_agent_room_failed", agent_name=user.agent_name, exc_info=True)
+        return None
+
+
 async def provision_created_agent(
     config: Config,
     runtime_paths: RuntimePaths,
@@ -478,8 +590,11 @@ async def provision_created_agent(
     role: str,
     instructions: list[str] | None,
     tools: list[str] | None,
-) -> str:
-    """Create an agent from `creator` for the requester and return its Matrix ID, registering it as personal agents are."""
+) -> tuple[str, str | None]:
+    """Create an agent from `creator` for the requester, registering it as personal agents are.
+
+    Return its Matrix ID and the private room it invited its owner to, or None when that room could not be opened.
+    """
     slug = re.sub(r"[^a-z0-9_]", "_", name.lower()).strip("_")[:30]
     if not slug:
         msg = f"{name!r} has no letters or digits to name the agent by; choose another name"
@@ -501,6 +616,11 @@ async def provision_created_agent(
             msg = f"Registering {entry.agent_name} failed: {exc}"
             raise _GeneratedAgentError(msg) from exc
         raise
-    active = entry.model_copy(update={"pending": False})
-    await run_blocking_until_complete(_settle_roster_entry, runtime_paths, entry, active)
-    return user.user_id
+    # The entry stays pending until the room is kept, so no reload starts the bot before then and it leaves the room.
+    room_id = None
+    try:
+        room_id = await _open_owner_room(homeserver, user, owner, runtime_paths)
+    finally:
+        active = entry.model_copy(update={"pending": False})
+        await run_blocking_until_complete(_settle_roster_entry, runtime_paths, entry, active)
+    return user.user_id, room_id

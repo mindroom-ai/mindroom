@@ -753,3 +753,29 @@ def test_build_call_brief_fits_the_budget_as_its_recipient_counts_tokens() -> No
 
     assert len(brief) <= 1_500
     assert len(brief) < len(build_call_brief(_context(messages), token_budget=1_500, counter=_COUNTER))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.parametrize("thread_id", [None, "$root", "$reply"])
+async def test_direct_origin_snapshots_only_its_own_room_or_thread(thread_id: str | None) -> None:
+    """The direct transport uses the joined conversation and never treats a reply as a root."""
+    context = _resolve_context()
+    origin = CallOrigin(ORIGIN_ROOM, thread_id)
+    rejected = await call_origin.resolve_direct_call_origin_context(origin, context=context)  # type: ignore[arg-type]
+    assert rejected is None
+    context.conversation_reader.read_strict.assert_not_awaited()
+
+    context.room_id = ORIGIN_ROOM
+    event_id = thread_id or "$root"
+    parent = "$root" if thread_id == "$reply" else None
+    context.conversation_reader.read_strict.return_value = _page(
+        (event_id, parent, {"msgtype": "m.text", "body": "Hi"}),
+    )
+    resolved = await call_origin.resolve_direct_call_origin_context(origin, context=context)  # type: ignore[arg-type]
+    if parent is not None:
+        assert resolved is None
+    else:
+        assert resolved is not None
+        assert resolved.origin == origin
+        assert resolved.messages == (_CallBriefMessage(label=f"{CALLER} (Alice)", body="Hi"),)

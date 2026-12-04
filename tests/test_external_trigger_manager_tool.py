@@ -8,13 +8,14 @@ import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+import nio
 import pytest
 
 from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.custom_tools.triggers import TriggersTools
-from mindroom.matrix.state import MatrixState
+from mindroom.matrix.state import MatrixState, resolve_room_id
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.authorization_helpers import (
@@ -31,6 +32,7 @@ from tests.matrix_state_helpers import persist_owner_account, save_matrix_state
 from tests.test_generated_agents import OWNER, _created, _load, _personal, _with_template
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
     from typing import Any
 
@@ -39,6 +41,18 @@ _PUBLIC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 class _Client:
     user_id = "@mindroom_watcher:mindroom.chat"
+
+    def __init__(self, room_id: str, requester_id: str) -> None:
+        self.room_id = room_id
+        self.requester_id = requester_id
+
+    async def room_get_state(self, room_id: str) -> nio.RoomGetStateResponse | nio.RoomGetStateError:
+        if room_id != self.room_id:
+            return nio.RoomGetStateError("not found", "M_NOT_FOUND", room_id=room_id)
+        return nio.RoomGetStateResponse(
+            events=[{"type": "m.room.member", "state_key": self.requester_id, "content": {"membership": "join"}}],
+            room_id=room_id,
+        )
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
@@ -99,6 +113,7 @@ def _context(
     config: Config | None = None,
     agent_name: str = "watcher",
 ) -> ToolRuntimeContext:
+    runtime_paths = _runtime_paths(tmp_path)
     return make_test_tool_runtime_context(
         agent_name=agent_name,
         target=MessageTarget.resolve(
@@ -107,9 +122,9 @@ def _context(
             reply_to_event_id=None,
         ),
         requester_id=requester_id,
-        client=cast("Any", _Client()),
+        client=cast("Any", _Client(resolve_room_id(room_id, runtime_paths), requester_id)),
         config=config or _config(),
-        runtime_paths=_runtime_paths(tmp_path),
+        runtime_paths=runtime_paths,
         relations=make_relation_lookup(),
         conversation_reader=make_conversation_reader_mock(),
     )
@@ -824,3 +839,33 @@ async def test_create_trigger_room_escape_reopen_on_fire_and_room_key_context(tm
         )
         assert conflict["status"] == "error"
         assert "mutually exclusive" in conflict["message"]
+
+
+@pytest.mark.asyncio
+async def test_shared_webhook_creation_cannot_query_global_trigger_ids(tmp_path: Path) -> None:
+    """Constructing a direct webhook cannot disclose whether an ID is already in use."""
+    tool = TriggersTools()
+    write: Callable[..., Awaitable[str]] = tool.triggers_write
+    _record_rooms(tmp_path)
+    with tool_runtime_context(_context(tmp_path)):
+        private = _payload(await tool.triggers_write(action="create", trigger_id="existing", public_key=_PUBLIC_KEY))
+    assert private["status"] == "ok"
+
+    config = _config()
+    config.agents["watcher"].worker_scope = "shared"
+    with tool_runtime_context(_context(tmp_path, config=config)):
+        for trigger_id in ("existing", "unknown"):
+            refused = _payload(
+                await tool.triggers_write(action="create", trigger_id=trigger_id, public_key=_PUBLIC_KEY),
+            )
+            assert refused["message"].startswith("Omit trigger_id")
+        created = _payload(await tool.triggers_write(action="create", public_key=_PUBLIC_KEY))
+        trigger_id = created["trigger"]["trigger_id"]
+        for action, kwargs in (
+            ("update", {"heartbeat_interval_seconds": 60}),
+            ("rotate_key", {"public_key": _PUBLIC_KEY}),
+            ("set_enabled", {"enabled": False}),
+            ("delete", {}),
+        ):
+            changed = _payload(await write(action=action, trigger_id=trigger_id, **kwargs))
+            assert changed["status"] == "ok", changed

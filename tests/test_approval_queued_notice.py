@@ -5,6 +5,7 @@ The team continuation still runs through Agno until the team runtime cutover; it
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -51,6 +52,9 @@ class _QueuedState:
 
     def requester_steer_snapshot(self) -> tuple[QueuedMessage, ...]:
         return ()
+
+    async def wait_for_requester_steer(self) -> None:
+        await asyncio.Event().wait()
 
 
 def _tool_calls() -> list[dict[str, Any]]:

@@ -984,6 +984,8 @@ Computer access uses the Desktop Helper bundled with the app and does not need t
 The **Computer access** section has a summary and four steps: **Connect**, **Access**, **Permissions**, and **Start**.
 The summary shows **Not connected**, **Connection saved · Access off**, or **Connected**, and always names the next required action.
 
+In MindRoom Chat for macOS, the **Give Mac Access** button in the room header pairs your Mac without importing JSON setup data.
+
 1. In a private chat with your Desktop-enabled agent, send `!desktop setup` and copy its JSON setup data.
 2. In **Connect**, paste it into **Setup data** and select **Import Setup**.
 3. Check the homeserver, Matrix account, controller fingerprint, requester, and agent before signing in, because the setup data chooses which server receives your sign-in.
@@ -3871,11 +3873,11 @@ There is no config setting for this; the mode travels on each message.
 ```
 
 **Steer** redirects the running reply, but only from the person that reply answers; a Steer from anyone else is handled as Auto.
-The reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
+If the current model request has not yet emitted text, reasoning, a ready tool call, or committed provider work, it is interrupted immediately; otherwise the reply ends after its current tool batch, with no wrap-up notice and no summary, and its message stays in the thread as completed with its text and tool calls so far.
 The steering message then gets its own new reply below it, which is answered without a participation check and told to carry on with the task, taking the message into account.
 The earlier tool calls and results reach it through normal [history](https://docs.mindroom.chat/configuration/history/), so your configured history limits apply to what it sees.
 That follow-up extends the cut-off reply's last model request, so provider prompt caching still applies.
-A Steer that arrives while the agent is writing its final text simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
+A Steer that arrives after the agent has already started emitting text, reasoning, or tool calls for its final response simply becomes the next turn, still carrying on the task, and a Steer while the agent is idle is an ordinary message.
 A Steer also releases a tool call waiting to move to the background at once; see [When a call becomes a job](https://docs.mindroom.chat/tools/agent-orchestration/#when-a-call-becomes-a-job).
 A steered reply that showed nothing, because it wrote no text and its tool calls are hidden, has its placeholder removed with no failure note.
 The exception is a steered reply resuming after a [tool approval](https://docs.mindroom.chat/tool-approval/), which ends with the usual "Tool approval continuation completed" text.
@@ -5911,6 +5913,8 @@ This page lists every command and covers `/help`, `/hi`, `/config`, and the `/go
 | `/config <operation>` | View and modify configuration (disabled by default, platform administrators only) | [`/config`](#config) |
 | `/reload-plugins` | Force-reload all configured plugins (platform administrators only) | [Plugins](https://docs.mindroom.chat/plugins/#reload-plugins) |
 
+In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status, just like the **Give Mac Access** button (shown as **Mac Access** once connected). Subcommands such as `/desktop status` still go to the agent.
+
 Command names are case-insensitive.
 Other messages starting with `!` (apart from `!goal`) get ``❌ Unknown command. Try `/help` (or `!help`) for available commands.``
 A message starting with `/` that is not a command, such as a file path like `/home/me/notes.txt`, is an ordinary message.
@@ -6338,6 +6342,7 @@ The `openai`, `eleven_labs`, `cartesia`, and `groq` tools generate speech audio;
 # Voice Calls
 
 MindRoom agents can join Element Call voice calls (MatrixRTC, also used by Element X and recent Cinny releases) in their rooms and talk with the caller in real time.
+Compatible clients can also call an agent directly over WebSocket from a Matrix room or thread.
 Use this page to set up calls, choose a voice backend, and find out why an agent did or did not join a call.
 MindRoom can also transcribe calls between people; see [Call transcripts](#call-transcripts).
 Voice messages (recorded audio clips) are covered on [Voice Messages](https://docs.mindroom.chat/voice/).
@@ -6354,8 +6359,9 @@ Each calls-enabled agent uses one of three backends:
 
 1. MindRoom installs the `matrix_calls` extra automatically when a calls-enabled agent starts, including after a config reload, unless `MINDROOM_NO_AUTO_INSTALL_TOOLS=1` is set.
    If auto-install is disabled or fails, install it yourself with `pip install "mindroom[matrix_calls]"` or `uv sync --extra matrix_calls`.
-2. Make sure your Matrix deployment has a MatrixRTC backend; see [Server requirements](#server-requirements).
-3. Define call profiles and assign one to each calls-enabled agent:
+2. Define call profiles, set their speech credentials, and assign one profile to each calls-enabled agent.
+3. For MatrixRTC calls only, set up the MatrixRTC backend; see [Server requirements](#server-requirements).
+   Direct WebSocket calls use the same call profiles and speech dependencies but do not need a LiveKit SFU, a MatrixRTC authorization service, or `calls.livekit_service_url`.
 
 ```yaml
 calls:
@@ -6463,7 +6469,7 @@ See the example in [Setup](#setup).
 Live answers from the agent's full rendered system prompt, including its context files and caller-specific workspace, and delegates requests that need tools, research, more memory, or actions to the normal MindRoom agent, then relays the result conversationally.
 If the agent's prompt plus voice guidance exceeds about 16,000 tokens (a local estimate, not a provider limit), Live instead delegates every substantive request, including questions about identity and preferences, to the normal agent.
 Delegated turns keep their history while the call lasts, and each new call starts a fresh delegate session.
-Each Live call runs its audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
+For MatrixRTC calls, Live runs audio in a separate Python process, so a busy MindRoom process does not interrupt the call's audio; expect one extra process per active call, plus one idle process (about 130 MB) that MindRoom starts ahead of the next call so pickup stays fast.
 
 This example uses GPT-Live for speech and the `chat` model for delegated turns, with a voice credential independent of the agent's model provider:
 
@@ -6757,7 +6763,7 @@ The message carries `io.mindroom.call_transcript` (see [Calling an agent about a
 
 ## Server requirements
 
-Matrix carries only call signaling; audio flows through a LiveKit SFU deployed next to the homeserver.
+For MatrixRTC calls, Matrix carries only call signaling; audio flows through a LiveKit SFU deployed next to the homeserver.
 Your Matrix deployment needs the standard Element Call backend:
 
 - A [LiveKit SFU](https://github.com/livekit/livekit) reachable by call participants.
@@ -8892,10 +8898,16 @@ Every call that creates, changes, or deletes an agent waits for the person askin
 Ask the agent to change itself, for example to answer more briefly or to drop a tool.
 It calls `agent_settings` to read its current values and the tool names it may choose from, then `agent_manager_write(action="update", changes=...)` with only the fields to change.
 
-- Each value replaces the whole field, so send a changed `instructions` list in full.
-- `null` restores the template's value, or for a created agent its creator's value.
-- `tools` are toolkit names such as `calculator`, never function names, chosen from the `allowed_tools` that `agent_settings` returns, which are the tools of the template or creator.
-  A chosen tool keeps the settings it has there, and so does each tool it brings along, such as `attachments` with `matrix_message`; any other tool that was not chosen is left out, even one from `defaults.tools`.
+- Send a changed `instructions` list in full.
+- Change the current tool list with `add_tools` and `remove_tools` in `changes`, not a full `tools` list.
+  A delta starts from the current list, which includes any inherited `defaults.tools`; removing one keeps it off.
+  After a tool delta, the owner controls the list: use `add_tools` to pick up tools the template or creator adds later, or `tools: null` to restore the base list.
+  Use toolkit names such as `calculator`, never function names, and choose additions from the `allowed_tools` returned by `agent_settings`.
+  The update rejects adding a tool already present, removing one that is absent, or doing both to the same tool.
+  After an `already present` or `not present` error, call `agent_settings` again.
+  An added tool keeps its settings from the template or creator, as do tools it brings along.
+  To remove a tool like `attachments`, also remove any tool that brings it along, such as `matrix_message`.
+- `null` restores the base value for a field, including `tools: null` to restore the template's or creator's tool list instead of applying a delta.
 - A change that the next config load would reject is refused with `The agent would not load with this change, so nothing was stored: <reason>`, and so is a new agent from `agent_manager_write(action="create", ...)`.
 - A field with no edit follows its template or creator, so a later change to either reaches it.
 
@@ -8924,7 +8936,7 @@ agents:
 The person asks `mind` for a helper, and `mind` calls `agent_manager_write(action="create", ...)` with a `name`, a `display_name`, a `role`, and optionally `instructions` and `tools`.
 
 - The new agent's ID is the creator's name, an underscore, and the `name` lowercased with other characters turned into underscores, trimmed of leading and trailing underscores, and cut to 30 characters, so `Research Helper` from `mind` gives `mind_research_helper`.
-  The tool replies with its Matrix ID.
+  The tool replies with its Matrix ID and the private room it invited the person to.
 - `tools` come from the creator's tools, with the creator's settings for each, and omitting `tools` gives the new agent all of them.
   Asking for a tool the creator lacks is refused with the list of names it may use.
 - `instructions` replace the creator's, and omitting them keeps the creator's.
@@ -8935,8 +8947,10 @@ The person asks `mind` for a helper, and `mind` calls `agent_manager_write(actio
 - If the creator lists itself in `delegate_to`, the created agent can run fresh copies of itself as [subagents](https://docs.mindroom.chat/tools/agent-orchestration/#agent-delegation), even if its tool list was narrowed.
   It never inherits the creator's other delegation targets, and its subagents can use dedicated workers only if the creator also has `dedicated_subagent_workers` enabled.
 
-The new agent joins no room by itself.
-The owner invites its Matrix ID to a room to talk to it, and the agent accepts because the invitation comes from an owner.
+Right after it is created, the new agent opens a private, invite-only room named after its `display_name`, makes the person who asked a room admin, and invites them.
+It signs in for this on a temporary Matrix device that it signs out right after, so its own device is created when it first starts.
+If that room cannot be opened, the agent is still created, and the tool reply asks the owner to invite it.
+Owners can also invite its Matrix ID to any other room, and the agent accepts because the invitation comes from an owner.
 Authored config cannot reference a created agent, so a `delegate_to` list or a team that names one fails to load.
 A change to a created agent through `self_config` or `config_manager` is refused with `agents.<name> was created by another agent; its owners change it with agent_manager_write(action="update", ...)`, because saving it to `config.yaml` would lose it.
 
@@ -8975,6 +8989,7 @@ A created agent is built again from its creator at every config load, so changin
 
 - A tool removed from the creator leaves the created agents that chose it, and the load logs `generated_agent_tool_dropped`.
   The choice stays stored, so the tool returns if the creator gets it back.
+  But a tool change rewrites the saved list, dropping names no longer offered or saved under an old alias so they do not come back if the template or creator offers them again.
 - Lowering `created_agents_per_owner` keeps each person's oldest agents up to the new cap and stops the rest with `created_agent_skipped` and `reason=over_cap`.
   Setting it to 0 stops them all and removes the `create` action from `agent_manager_write`.
 - Removing the creator stops its agents with `reason=creator_missing`.
@@ -11693,7 +11708,7 @@ The `desktop` tool lets a cloud-hosted MindRoom agent use a local computer witho
 It can inspect and operate explicitly allowlisted applications, read explicitly selected folders, and run shell commands that a person at the computer approves.
 Applications, [read-only folders](#read-only-folders), and [shell commands](#shell-commands) are separate local choices, and each starts disabled.
 The computer runs an outbound Matrix client, and commands and responses are end-to-end encrypted between the paired devices.
-Set up and run the bridge from the [macOS app](https://docs.mindroom.chat/installation/macos-app/#computer-access) or from the terminal; both use the same saved setup.
+Pair from MindRoom Chat for macOS, the [MindRoom macOS app](https://docs.mindroom.chat/installation/macos-app/#computer-access), or the terminal. They share the same saved setup.
 
 ## Requirements
 
@@ -11745,10 +11760,14 @@ To drive the user's signed-in browser, also configure the [`browser`](https://do
 
 ## 2. Pair the Computer
 
+**In MindRoom Chat for macOS**, click the **Give Mac Access** button (shown as **Mac Access** once connected) in the room header, or send `/desktop` with no subcommand. Follow the prompts in the access sheet.
+
+**In a browser or another client**, or if you prefer the terminal, use the manual pairing flow:
+
 1. In a private Matrix room containing only you and one Desktop-enabled agent, plus the owner account if it is in the room, send `!desktop setup`.
    The reply contains setup data for the macOS app, an equivalent `mindroom desktop setup` command, and a short-lived pairing code.
    The pairing code is a secret, so MindRoom refuses `!desktop` when any other member or pending invite is in the room or when it cannot confirm the room's membership.
-2. In the macOS app, paste the reply's JSON setup data into **Computer access** and follow the [Computer Access steps](https://docs.mindroom.chat/installation/macos-app/#computer-access).
+2. In the MindRoom macOS app, paste the reply's JSON setup data into **Computer access** and follow the [Computer Access steps](https://docs.mindroom.chat/installation/macos-app/#computer-access).
    In a terminal, run the full `mindroom desktop setup` command from the reply once; it reuses a saved Desktop Matrix session or logs in first, then claims the pairing.
    With a dedicated bridge account, change only the command's `--user-id` to that account; its `--allow-requester` keeps your chat account as the user allowed to drive the agent on this computer.
    Add `--allow-app com.apple.TextEdit` to save an app choice at the same time.
@@ -12017,8 +12036,9 @@ Locally, the bridge keeps command arguments and outcomes, including shell comman
 On macOS, `get_app_state` returns the app's accessibility tree with roles, names, values, bounds, and available actions, plus a screenshot of the app window.
 The agent normally acts on an element from that state instead of guessing a coordinate, and every completed action returns fresh state for the next step by default.
 On macOS, app screenshots and routine input run in the background without bringing the selected app to the front or moving the physical cursor, including when the window is covered by other windows or on another Space.
-If an inactive app disables a requested Command menu shortcut, some shortcuts and rich-text paste can briefly bring the app forward, perform the shortcut only if it becomes enabled, and restore the previously active app.
-Plain-text paste and Command+A do not use this foreground fallback.
+App-targeted Command shortcuts and paste stay in the background.
+A disabled menu item is not invoked; if the app exposes no matching menu item, a shortcut can use guarded input sent directly to the app. In a separately owned Open or Save panel, Command+A uses guarded keyboard input rather than native Accessibility selection.
+If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 
 `desktop_read(action=...)` provides read-only observation actions: `status` (screen, lease, enabled capabilities, pending shell request, auto-approval time, and the caller's shell handles), `list_apps`, `get_app_state`, `screenshot`, and `request_status` (see [Uncertain Outcomes](#uncertain-outcomes)).
 With `return_attachment=true`, `screenshot` also returns an `att_*` handle that `matrix_message` can send in the same turn.
@@ -12184,9 +12204,10 @@ Run these commands in a private Matrix room containing only you and one Desktop-
 !desktop disconnect confirm
 ```
 
-`!desktop setup` starts pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
+`!desktop setup` starts manual pairing, and `!desktop confirm` completes it with the exact command that local setup prints.
 `!desktop rotate` starts the same flow while leaving the current pairing active until confirmation.
 `!desktop status`, or `!desktop` alone, reports whether a Desktop target is configured for you and this agent.
+In MindRoom Chat for macOS, bare `/desktop` opens the access sheet instead of reporting status. Subcommands such as `/desktop status` still go to the agent.
 `!desktop disconnect` asks for confirmation, and `!desktop disconnect confirm` removes your pairing for this agent, so its `desktop` calls need setup again.
 The agent can report setup status, but it cannot start, confirm, rotate, or disconnect pairing on your behalf.
 
@@ -14767,10 +14788,13 @@ Use `matrix_message` or `matrix_api` for writes.
 | `room_info` | Room name, topic, encryption, member count, join rule, canonical alias, room version, guest access, creator, power-level summary, and the current `thread_id`, `reply_to_event_id`, `requester_id`, and `agent_name` (the thread is omitted when inspecting another room) |
 | `members` | Joined users with display names, avatar URLs, and power levels |
 | `agents` | Agents that can currently answer this requester in the room, each with `name`, `matrix_user_id`, `description`, and `thread_mode` (`thread` or `room`) |
-| `threads` | Thread-root previews with sender, timestamp, reply count, and latest activity; `limit` defaults to 20 (range 1-50), and `next_token` plus `has_more` support paging through `page_token`; `include_summaries=True` adds each thread's current `summary` (or `null`) and `summary_pinned`, at the cost of reading every listed thread; `workflow` (`needs_you`, `working`, `later` or `all`) labels each row with its `workflow` group as MindRoom Chat computes it (`done` for resolved threads, unless a foreground approval asked after the resolve still waits), adds `why` (`approval`, `question` or `your_turn`) to `needs_you` rows and `back_at` (ms) to `later` rows when known, and keeps only the named group, so a filtered page can hold fewer rows than `limit`; `room_id="all"` lists one page of threads from every room the requester is a member of and shares with the agent, each row with its `room_id`, waiting rows first, without `page_token` |
+| `threads` | Thread-root previews with sender, timestamp, reply count, and latest activity; `limit` defaults to 20 (range 1-50), and `next_token` plus `has_more` support paging through `page_token`; `include_summaries=True` adds each thread's current `summary` (or `null`) and `summary_pinned`, at the cost of reading every listed thread; `workflow` (`needs_you`, `working`, `later` or `all`) labels each row with its approximate `workflow` group (`done` for resolved threads, even with pending foreground approvals), adds `why` (`approval`, `question` or `your_turn`) to `needs_you` rows and `back_at` (ms) to `later` rows when known, and keeps only the named group; `room_id="all"` searches across all rooms the requester is a member of and shares with the agent, each row with its `room_id`, waiting rows first, without `page_token` |
 | `state` | Without `event_type`, a summary of up to 100 non-member state events; with `event_type` alone, all matching state events with full `content`; with `event_type` and `state_key` (including `""`), that single state event |
 
-In thread-mode rooms, a `page_token` for the combined thread listing expires after about 10 minutes or a process restart.
+Workflow labels use this runtime's view and do not account for the requester's unread state or active reactive and external triggers.
+Workflow filters search past the first page, but can return fewer than `limit` matches while `has_more` is still true.
+Follow `next_token` with the same `workflow` to continue the search; with `room_id="all"`, name a room to page through its results.
+A filtered or combined thread listing `page_token` expires after about 10 minutes or a process restart.
 If it expires, restart from page 1 without a `page_token`.
 
 Pass an `agents` result's `name` as `recipient` in [`matrix_message`](https://docs.mindroom.chat/tools/matrix-message/#agent-conversations) to address that agent.
@@ -17949,7 +17973,7 @@ Which functions an agent gets depends on what it is:
 
 | Function | Offered to | What it does |
 | --- | --- | --- |
-| `agent_settings()` | Every generated agent | Shows the agent's editable settings, its owners if it was created, and the toolkit names `tools` may use as `allowed_tools` |
+| `agent_settings()` | Every generated agent | Shows the agent's editable settings, its owners if it was created, its current tools, and the toolkit names `add_tools` may use (`allowed_tools`) |
 | `agent_manager_write(action, ...)` | Creators and generated agents (schema narrowed to enabled actions) | Runs an enabled write action: `create` (for agents with `created_agents_per_owner` above 0), `update` and `set_avatar` (for every generated agent), and `delete` (for created agents) |
 
 Only an agent's owners may read or change it, and only a created agent's owner may delete it or change its co-owners.
@@ -17966,11 +17990,11 @@ agent_manager_write(
 )
 agent_manager_write(
     action="update",
-    changes={"role": "Answer in two sentences.", "instructions": None},
+    changes={"role": "Answer in two sentences.", "remove_tools": ["wikipedia"]},
 )
 ```
 
-`tools` are toolkit names such as `duckduckgo`, never function names, and each value in `changes` replaces the whole field, with `None` restoring the base agent's value.
+`create` takes a full `tools` list, while `update` takes `add_tools` and `remove_tools` in `changes`; use toolkit names such as `duckduckgo`, never function names.
 [Created Agents and Self-Updates](https://docs.mindroom.chat/personal-agents/#created-agents-and-self-updates) covers naming, the cap, owners and co-owners, and what happens when the creator changes.
 
 ## [`claude_agent`]
@@ -21995,11 +22019,13 @@ async def echo(websocket: WebSocket, room_id: str) -> None:
 ```
 
 The client offers two subprotocols, `mindroom-session` and `mindroom-session.<session_token>`, as in `new WebSocket(url, ["mindroom-session", "mindroom-session." + sessionToken])`, and the server accepts with `mindroom-session`, never echoing the token.
-`client_stream` accepts the websocket only from an origin `MINDROOM_COMPUTER_ALLOWED_ORIGINS` lists, for a live session, and, given `room_id`, for a user joined to that room, checked as `require_room_member` checks it; leave `room_id` out for a stream that serves no room.
+By default, `client_stream` accepts the websocket only from an origin `MINDROOM_COMPUTER_ALLOWED_ORIGINS` lists, for a live session, and, given `room_id`, for a user joined to that room, checked as `require_room_member` checks it; leave `room_id` out for a stream that serves no room.
 It refuses any other handshake with an HTTP answer before accepting, as `require_room_member` answers: 401 for a missing, unknown, or expired session, 403 for an unlisted origin or a non-member, and 503 when membership is unavailable; a browser reports only a failed connection.
+A native-only credential flow is available to routes that pass `allow_native_bearer=True`: a live `Authorization: Bearer <session_token>` header is accepted with no negotiated subprotocol, but never together with an Origin, Cookie, session credential subprotocol, or token query parameter.
 Once accepted, the websocket closes with code 4401 as soon as its session ends: it expires, the client revokes it, or the same user's ninth session replaces it, since MindRoom keeps eight per user; the client then signs in again.
 Each user may hold 16 open streams at once across every route on `client_stream`, MindRoom's own included, whatever their sessions; past that, a handshake that passed every other check and the route's `admit` below is refused with 503 and `This user has too many open streams; close one and try again.` until one of them closes.
 Given `room_id`, it rechecks membership every 60 seconds, closing with 1008 once the user has left the room and with 1013 when membership is unavailable, with the same reason `require_room_member` gives for its 503, which the client may retry.
+Pass `on_invalidation`, a synchronous callback with no arguments, to distinguish these forced closes from a normal hangup: it runs before `client_stream` cancels the block and closes the socket. This option requires plugin API 1.53.
 Closing cancels the `async with` block where it waits, and the route runs on after the block.
 A client that leaves ends the block only once the route reads or sends on the websocket, so a route that only waits to send also reads it in a task beside its sends; otherwise each stream a client left keeps its place among the user's 16 until its next send or the session's end.
 
@@ -24053,7 +24079,12 @@ Users normally describe what they want in plain language in chat and let the age
 - **Pre-bound globals:**
   - `tool(toolkit_name, function_name, **arguments)` or `tool("toolkit.function", **arguments)` invokes an owner-scoped MindRoom tool through the normal tool policy.
     Calls during module import/load outside `check()` are rejected.
-  - `state` persists a strict finite-JSON object (`<= 32 KiB` UTF-8, string keys) across ticks via `state.get(key, default=None)`, `state.set(key, value)`, `state.delete(key)`, `state.pop(key, default=...)`, `state.clear()`, and `state.keys()`. Mutations during module load outside `check()` are rejected.
+  - `state` is dict-like and persists a strict finite-JSON object (`<= 32 KiB` UTF-8, string keys) across ticks.
+    Inside `check()`, use `state[key] = value`, `state.update(...)`, or `state.setdefault("seen", []).append(item)`; edits to nested lists and dicts also persist.
+    Module-load writes are rejected, and nested values read during module load are copies.
+    Iterate over `state.keys()` in either runtime.
+    In Monty, use `len(state.keys())` for size and `if state.keys():` to check for a non-empty state.
+    Use `state.copy()` instead of `dict(state)`, and `state.pop(key)` or `state.delete(key)` instead of `del state[key]`.
   - `agent(...)` is blocked and raises `RuntimeError`; return a `dict` from `check()` to wake the target agent (or attach optional cheap triage).
 - **Return values:**
   - `None` — quiet tick (**0 LLM tokens**); commits any updated `state`.
@@ -24299,7 +24330,7 @@ For a dedicated single-target watcher that posts directly to `/api/triggers/<tri
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `trigger_id` | required | Endpoint name; ASCII letters, digits, `_`, and `-` only. |
+| `trigger_id` | required outside shared rooms | Endpoint name; ASCII letters, digits, `_`, and `-` only. Omit in shared rooms to let the server generate it. |
 | `public_key` | required | Ed25519 public key as raw base64, an OpenSSH `ssh-ed25519 ...` line, or PEM. |
 | `key_id` | `default` | Key ID the sender must present. |
 | `description` | `""` | Human-readable purpose. |
@@ -24325,9 +24356,13 @@ Triggers never create rooms or make agents join rooms.
 
 ### Managing, inspecting, and testing triggers
 
-`triggers_read(action=...)` and `triggers_write(action=...)` provide lifecycle, observability, and testing actions available to the trigger owner (and administrators where noted below; `update` is owner-only):
+`triggers_read(action=...)` and `triggers_write(action=...)` provide lifecycle, observability, and testing actions available to the trigger owner (and administrators where noted below; `update` is owner-only).
 
-- `triggers_read(action="list", include_disabled=True)` lists the requester's direct and reactive triggers (or every trigger for administrators) along with `event_sources` metadata for configured sources the requester may subscribe to (never exposing secrets or keys).
+Both tools apply shared-room scoping in multi-user rooms. It also applies on shared-scope workers and in public, world-readable, or Space-joinable (`restricted` or `knock_restricted`) rooms, even with only one human present. Callers (including administrators) are limited to their own triggers in the current room and agent. `list` omits the global event-source catalog. Omit `trigger_id` on creation; the server generates it.
+
+Private event watches that pause when their target room stops being private can still be managed by their owner from an unscoped DM or through the room-triggers API (`/api/rooms/{room_id}/triggers`).
+
+- `triggers_read(action="list", include_disabled=True)` lists direct and reactive triggers. Outside scoped contexts, administrators can also list other owners' non-private triggers, but never their saved-private rules. `event_sources` shows metadata for sources the requester may subscribe to (never secrets or keys).
 - `triggers_write(action="update", trigger_id=..., ...)` is **owner-only** and updates a reactive trigger in place (`prompt`, `description`, `pattern`, `senders`, `include_bots`, `match`, `poll_interval_seconds`, `triage_*`, `cooldown_seconds`, `max_fires_per_hour`, `expires_in_hours`, `reopen_on_fire`, `once`, `enabled`) while preserving `rule_uid`, `fire_count`, `last_fired_at`, room cursors, thread checkpoints, and thread-key bindings. For `script_check` triggers, `update` is metadata-only (delete and call `watch_script` to replace code) and bumps the checkpoint revision atomically when `poll_interval_seconds` changes. Administrators can use `set_enabled` or `delete`, not edit another owner's rule. Pass `pattern=""` to clear the pattern, `senders=[]` to clear sender filtering, or omit (`None`) to keep existing values.
   Pass `triage_judgment=""` to use `judgments.default` again, or `triage_instructions=""` by itself to turn off triage.
 - On a direct trigger, its owner can use `triggers_write(action="update", trigger_id=..., heartbeat_interval_seconds=...)` to change the interval or pass `0` to turn off monitoring.
@@ -24347,7 +24382,7 @@ Use `triggers_write(action="watch_pr", repo="owner/repo", number=..., events=...
     On service startup or restart, idle webhook-backed watches make one ETag catch-up check to recover changes from webhooks missed during downtime; config hot reload does not trigger this check.
     Later revocation fails closed without falling back to periodic polling.
   - **`"poll"`:** Selected at creation when no covering webhook source exists and `triggers.github_pr_polling_enabled` is `true` (interval clamped to `min_github_pr_poll_interval_seconds..86400`, default `300s`).
-    If an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
+    Outside shared rooms, if an authorized source covers the repository but lacks required events, the success result includes `webhook_fallback_hint`; when polling is disabled, the error includes the same hint.
 - **CI scope (`"ci"`):** Tracks GitHub Check Runs (fail-fast on failed runs and one all-green notification when every Check Run passes); legacy GitHub Commit Statuses are not tracked.
   Creating a watch returns the seeded baseline in `ci`, plus an actionable `note` when checks already failed, passed, or completed without all passing, when the check list was truncated, or when `head_sha` was unavailable.
   CI notifications fire only for subsequent transitions, not for the seeded baseline.
