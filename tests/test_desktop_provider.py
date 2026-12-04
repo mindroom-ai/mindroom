@@ -116,6 +116,12 @@ class FakePyAutoGui:
         """Record the corresponding external pointer operation."""
         self.calls.append(("up", button))
 
+    def doubleClick(self, *, x: int, y: int, button: str, interval: float) -> None:  # noqa: N802
+        """Simulate both pairs when click delivery is delegated as a single operation."""
+        del interval
+        self.click(x=x, y=y, button=button)
+        self.click(x=x, y=y, button=button)
+
     def hscroll(self, clicks: int, *, x: int, y: int) -> None:
         """Record the corresponding external pointer operation."""
         self.calls.append(("hscroll", (clicks, x, y)))
