@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks import HookRegistry
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -374,11 +375,12 @@ def resolve_tool_batch_hooks(
     runtime_paths: RuntimePaths,
     *,
     identity: ToolExecutionIdentity | None,
+    detached_registry: HookRegistry | None,
 ) -> _ResolvedToolContext | None:
-    """Resolve the active batch hook context only when the turn has registered planners."""
+    """Resolve batch hooks from the conversation or the registry already captured at tool assembly."""
     context = get_tool_runtime_context()
-    registry = context.hooks.registry if context is not None else current_plugins(config, runtime_paths).hooks
-    if not registry.has_hooks(EVENT_TOOL_BEFORE_BATCH):
+    registry = context.hooks.registry if context is not None else detached_registry
+    if registry is None or not registry.has_hooks(EVENT_TOOL_BEFORE_BATCH):
         return None
     return _resolve_tool_context(
         current_execution_identity() or identity,

@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import ResolvedHistorySettings
+    from mindroom.hooks import HookRegistry
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
@@ -324,6 +325,7 @@ class BuiltTeam:
     timezone: str
     leader_middleware: tuple[ToolMiddleware, ...]
     leader_jobs: JobActor | None
+    tool_hook_registry: HookRegistry | None = None
     configured_team_name: str | None = None
 
     def ai_policy_scope(self, config: Config) -> AbstractContextManager[None]:
@@ -447,6 +449,7 @@ def build_team_spec(
         timezone=timezone,
         leader_middleware=() if jobs is None else jobs.middleware,
         leader_jobs=None if jobs is None else jobs.actor,
+        tool_hook_registry=members.plugins.hooks,
         configured_team_name=configured_team_name,
     )
 

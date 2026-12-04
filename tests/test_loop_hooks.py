@@ -236,7 +236,8 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
     record.failing_tools = {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}
     messages = [Message(role="user", content="Work on this.")]
     agent = spec(model, toolkit(echo, boom), gated(add), max_tool_calls_per_turn=3)
-    hooks = leader_loop_hooks(replace(_built_team(model), leader_middleware=middleware), turn)
+    built = replace(_built_team(model), leader_middleware=middleware, tool_hook_registry=plugins.hooks)
+    hooks = leader_loop_hooks(built, turn)
     detached = DetachedRequesterContext(
         requester_id=requester,
         config=config,

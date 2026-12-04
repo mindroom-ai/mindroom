@@ -78,6 +78,7 @@ if TYPE_CHECKING:
         ResolvedHistorySettings,
         ResolvedReplayPlan,
     )
+    from mindroom.hooks import HookRegistry
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason
     from mindroom.participation import ParticipationGate
@@ -168,6 +169,7 @@ def agent_loop_hooks(
             else _offers_compact_context(build.spec)
         ),
         tool_middleware=agent_tool_middleware(build),
+        tool_hook_registry=build.tool_hook_registry,
         participation=participation,
         job_definitions=jobs,
         # A delegated child cannot collect jobs; its caller hears when they end. A team member hears of its
@@ -219,6 +221,7 @@ def leader_loop_hooks(
         deferred_tools=DeferredTools(),
         compact_context_available=_offers_compact_context(built.spec.leader),
         tool_middleware=built.leader_middleware,
+        tool_hook_registry=built.tool_hook_registry,
         participation=None,
         job_definitions=None,
         job_notices_for=jobs.name if jobs is not None else None,
@@ -243,6 +246,7 @@ def _loop_hooks(
     queued_notices: bool,
     steering: bool,
     skill_review_capture: SkillReviewCapture | None,
+    tool_hook_registry: HookRegistry | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LoopHooks:
@@ -335,7 +339,7 @@ def _loop_hooks(
         ),
         answer_tool_calls=_answer_tool_calls(),
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
-        plan_tool_batch=_tool_batch_planner(turn, scope.scope_id),
+        plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry),
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
         tool_middleware=tool_middleware,
         after_tool_batch=(
@@ -354,9 +358,14 @@ def _loop_hooks(
     )
 
 
-def _tool_batch_planner(turn: HookTurn, entity: str) -> PlanToolBatchHook:
+def _tool_batch_planner(turn: HookTurn, entity: str, registry: HookRegistry | None) -> PlanToolBatchHook:
     async def plan(state: LoopState, batch: ToolBatch) -> ToolBatch:
-        resolved = resolve_tool_batch_hooks(turn.config, turn.runtime_paths, identity=turn.execution_identity)
+        resolved = resolve_tool_batch_hooks(
+            turn.config,
+            turn.runtime_paths,
+            identity=turn.execution_identity,
+            detached_registry=registry,
+        )
         if resolved is None:
             return batch
         calls = tuple(
