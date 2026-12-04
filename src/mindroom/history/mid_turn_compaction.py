@@ -463,7 +463,7 @@ async def _prune_before_fold(
         target_tokens=trigger,
         limit_tokens=None,
         pruned_tool_output_version=pruned_tool_output_version,
-        log_message="Tier-1 mid-turn tool output pruning avoided LLM compaction",
+        avoided_log_message="Tier-1 mid-turn tool output pruning avoided LLM compaction",
         storage_error_message="Could not persist mid-turn tool output pruning",
         run_id=state.record.run_id,
     )

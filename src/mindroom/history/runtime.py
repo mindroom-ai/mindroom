@@ -267,7 +267,7 @@ async def try_tier1_prune(
     target_tokens: int,
     limit_tokens: int | None,
     pruned_tool_output_version: int,
-    log_message: str,
+    avoided_log_message: str,
     storage_error_message: str,
     accept: Callable[[RequestSize], bool] | None = None,
     run_id: str | None = None,
@@ -306,7 +306,7 @@ async def try_tier1_prune(
         logger.warning(storage_error_message, **log_kwargs)
         return None
     log_tool_output_pruning(
-        log_message,
+        avoided_log_message,
         owner_scope(session).key,
         len(add_ids),
         before.tokens,
@@ -454,7 +454,7 @@ async def _size_scope_replay(
             target_tokens=target,
             limit_tokens=compaction_decision.limit_tokens,
             pruned_tool_output_version=pruned_tool_output_version,
-            log_message="Tier-1 pre-compaction tool output pruning avoided LLM compaction",
+            avoided_log_message="Tier-1 pre-compaction tool output pruning avoided LLM compaction",
             storage_error_message="Could not persist pre-reply tool output pruning",
             accept=accept_pre_reply,
         )
