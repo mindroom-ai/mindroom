@@ -52,8 +52,11 @@ class _SerializedNonce(TypedDict):
     expires_at: int
 
 
+type _EventState = Literal["in_progress", "delivered"]
+
+
 class _SerializedEvent(TypedDict):
-    state: Literal["in_progress", "delivered"]
+    state: _EventState
     expires_at: int
 
 
@@ -406,6 +409,10 @@ def _is_json_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_event_state(value: object) -> TypeGuard[_EventState]:
+    return isinstance(value, str) and value in {"in_progress", "delivered"}
+
+
 def _normalize_nonces(raw_nonces: Mapping[object, object]) -> dict[str, _SerializedNonce]:
     nonces: dict[str, _SerializedNonce] = {}
     for nonce, record in raw_nonces.items():
@@ -426,12 +433,9 @@ def _normalize_events(raw_events: Mapping[object, object]) -> dict[str, _Seriali
         record_mapping = cast("Mapping[object, object]", record)
         state = record_mapping.get("state")
         expires_at = record_mapping.get("expires_at")
-        if not isinstance(state, str) or state not in {"in_progress", "delivered"} or not _is_json_int(expires_at):
+        if not _is_event_state(state) or not _is_json_int(expires_at):
             raise _invalid_store_structure()
-        events[event_id] = {
-            "state": cast("Literal['in_progress', 'delivered']", state),
-            "expires_at": expires_at,
-        }
+        events[event_id] = {"state": state, "expires_at": expires_at}
     return events
 
 

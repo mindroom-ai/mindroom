@@ -143,7 +143,13 @@ def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: 
 
 
 def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
-    """Read only a current database. Never create, archive or upgrade files as part of the read."""
+    """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
+    # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
+    if path.parent.is_dir(follow_symlinks=False) and any(
+        sibling.suffix == ".db" and sibling.name != path.name for sibling in path.parent.iterdir()
+    ):
+        msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
+        raise ValueError(msg)
     connection = _connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
     if connection is None:
         return None

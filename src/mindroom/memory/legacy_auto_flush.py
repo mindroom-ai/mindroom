@@ -11,6 +11,7 @@ from mindroom.history.session_runs import matrix_turns, start_seq
 from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.session_storage.agent_storage import agent_session_database_path
+from mindroom.session_storage.schema import TableNames
 from mindroom.session_storage.store import open_prepared_conversation_store
 
 if TYPE_CHECKING:
@@ -84,7 +85,7 @@ def _migration_database_path(
         agents = runtime_paths.storage_root / "agents"
         root = agents / name
         if not agents.is_symlink() and not root.is_symlink():
-            return root / "sessions" / f"{name}.db"
+            return TableNames(name).database_path(root)
     msg = "Cannot verify the session database location"
     raise ValueError(msg)
 

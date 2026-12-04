@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -404,7 +405,11 @@ async def test_progress_conversion_isolates_bad_message_rows_and_converts_empty_
     assert graph_entries["empty"]["markers"]["conversation"] == [0, RUN_DONE]
 
 
-async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_markers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("has_sibling", [False, True], ids=["only-agent-db", "with-unrelated-db"])
+async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_markers(
+    tmp_path: Path,
+    has_sibling: bool,
+) -> None:
     """The startup sweep recognizes the DB's exact agent name, not just the normalized state directory name."""
     paths = _paths(tmp_path)
     config = Config(agents={"off_": AgentConfig(display_name="Off", knowledge_graph=False)})
@@ -414,18 +419,24 @@ async def test_bridge_boot_upgrades_normalized_agent_db_before_resolving_legacy_
     assert store.path == directory / "sessions" / "off_.db"
     _seed_turns(store, "healthy", "covered", "later")
     [covered, _later] = matrix_turns(store, "healthy")
-    unrelated = create_agent_state_storage("other", directory)
-    for database in (store, unrelated):
+    sibling = create_agent_state_storage("other", directory) if has_sibling else None
+    for database in (store,) if sibling is None else (store, sibling):
         with database.transaction(write=True) as db:
             db.execute(f"UPDATE {quote_identifier(database.names.log_meta)} SET version = 6")  # noqa: S608
     flush, graph = _legacy_progress_files(paths, config, "off_", healthy="covered")
+    before = (flush.read_bytes(), graph.read_bytes())
 
     await prepare_runtime_storage(paths)
 
     with store.transaction(write=False) as db:
         assert layout_version(db, store.names) == LOG_VERSION
-    with unrelated.transaction(write=False) as db:
-        assert layout_version(db, unrelated.names) == 6
+    if sibling is not None:
+        with sibling.transaction(write=False) as db:
+            assert layout_version(db, sibling.names) == 6  # Not a verified agent DB for this directory.
+        assert await migrate_legacy_auto_flush_state(paths, config) == 0
+        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
+        assert (flush.read_bytes(), graph.read_bytes()) == before
+        return
     assert await migrate_legacy_auto_flush_state(paths, config) == 1
     assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 1
     assert json.loads(flush.read_bytes())["scopes"]["agents/off"]["healthy"]["seq"] == covered.seq
@@ -485,6 +496,37 @@ async def test_progress_keeps_history_markers_when_configured_agent_scopes_colli
     assert "recheck_at" not in graph_entries["independent"]
 
 
+async def test_progress_does_not_guess_the_owner_when_a_removed_agents_database_remains(tmp_path: Path) -> None:
+    """Two on-disk databases still make the legacy cursor ambiguous after one owner is removed from config."""
+    paths = _paths(tmp_path)
+    config = Config(agents={name: AgentConfig(display_name=name) for name in ("demo", "demo_")})
+    active = create_session_storage("demo", config, paths, None)
+    removed = create_session_storage("demo_", config, paths, None)
+    assert active.path.parent == removed.path.parent
+    assert active.path != removed.path
+    _seed_turns(active, "history", "unrelated")
+    _seed_turns(removed, "history", "covered", "later")
+    flush, graph = _legacy_progress_files(paths, config, "demo_", history="covered")
+    before = {path: path.read_bytes() for path in (flush, graph)}
+    del config.agents["demo_"]
+
+    with capture_logs() as logs:
+        assert await migrate_legacy_auto_flush_state(paths, config) == 0
+        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, config) == 0
+
+    warnings = [log for log in logs if log["log_level"] == "warning"]
+    assert [log["event"] for log in warnings] == [
+        "Memory auto-flush migration could not read the session database",
+        "Knowledge graph migration could not read the session database",
+    ]
+    assert all("Ambiguous conversation database" in log["error"] for log in warnings)
+    assert {path: path.read_bytes() for path in (flush, graph)} == before
+
+    del config.agents["demo"]
+    assert await migrate_legacy_auto_flush_state(paths, config) == 0  # The removed-agent fallback is also ambiguous.
+    assert flush.read_bytes() == before[flush]
+
+
 async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_start(tmp_path: Path) -> None:
     """Real journal binding imports ledgers independent of the configured fleet."""
     paths = _paths(tmp_path)
@@ -492,7 +534,14 @@ async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_star
     config = Config(agents={"disabled": AgentConfig(display_name="Disabled")})
     record = {"anchor_event_id": "$event", "source_event_ids": ["$event"], "completed": True, "timestamp": 1}
     payload = {"schema_version": 1, "records": {"$event": record}}
-    files = [_write(root / "tracking" / f"{name}_responded.json", payload) for name in ("removed", "disabled")]
+    non_finite = {**record, "anchor_event_id": "$bad-time", "source_event_ids": ["$bad-time"], "timestamp": math.nan}
+    files = [
+        _write(
+            root / "tracking" / "removed_responded.json",
+            {**payload, "records": {"$event": record, "$bad-time": non_finite}},
+        ),
+        _write(root / "tracking" / "disabled_responded.json", payload),
+    ]
     broken = files[0].with_name("corrupt_responded.json")
     broken.write_text("{", encoding="utf-8")
     linked = files[0].with_name("linked_responded.json")
@@ -507,6 +556,7 @@ async def test_journal_bind_imports_removed_and_disabled_agents_before_bots_star
             assert file.with_suffix(".json.imported").exists()
             name = file.name.removesuffix("_responded.json")
             assert await journal.turn_records(name).read(turn_rows.is_answered, "$event")
+        assert await journal.turn_records("removed").read(turn_rows.get_turn_record, "$bad-time") is None
         assert not await journal.turn_records("linked").read(turn_rows.is_answered, "$event")
         assert linked.is_symlink()
         assert broken.exists()

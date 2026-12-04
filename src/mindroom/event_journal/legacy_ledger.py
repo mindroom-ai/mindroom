@@ -21,17 +21,16 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 _LEDGER_RECORDS_KEY = "records"
+_LEDGER_SUFFIX = "_responded.json"
 
 
 def legacy_responses_file_path(storage_path: Path, agent_name: str) -> Path:
     """Return where a pre-journal MindRoom kept this agent's handled turns.
 
-    Named rather than spelled out at the one call site because it is half of a
-    contract with a version that is no longer in this tree: a reader that
-    drifted off the path would find no file, import nothing, and re-answer the
-    backlog of every installation being upgraded.
+    The path is a contract with the old writer. A reader that drifts off the
+    path imports nothing and can re-answer the backlog after an upgrade.
     """
-    return storage_path / "tracking" / f"{agent_name}_responded.json"
+    return storage_path / "tracking" / f"{agent_name}{_LEDGER_SUFFIX}"
 
 
 def legacy_summary_sources(
@@ -123,18 +122,17 @@ def _read_ledger(path: Path) -> object:
 
 async def import_all_legacy_ledger_files(store: EventJournalStore, *, storage_path: Path) -> int:
     """Import ledgers for all agents after taking the journal's lease; return the number of turns written."""
-    directory = storage_path / "tracking"
-    suffix = "_responded.json"
+    directory = legacy_responses_file_path(storage_path, "x").parent
     try:
         if directory.is_symlink() or not directory.is_dir():
             return 0
-        paths = sorted(path for path in directory.iterdir() if path.name.endswith(suffix))
+        paths = sorted(path for path in directory.iterdir() if path.name.endswith(_LEDGER_SUFFIX))
     except OSError as exc:
         logger.warning("Handled-turn ledger migration could not list files", path=str(directory), error=str(exc))
         return 0
     imported = 0
     for path in paths:
-        agent_name = path.name.removesuffix(suffix)
+        agent_name = path.name.removesuffix(_LEDGER_SUFFIX)
         try:
             if agent_name and path.is_file(follow_symlinks=False):
                 imported += await import_legacy_ledger_file(store.turn_records(agent_name), path=path)

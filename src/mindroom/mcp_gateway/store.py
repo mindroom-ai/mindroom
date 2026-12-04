@@ -21,17 +21,18 @@ _T = TypeVar("_T")
 _REGISTRATION_TTL = 86_400
 
 
+def _store_path(storage_root: Path) -> Path:
+    return storage_root / "mcp_gateway" / "oauth.sqlite3"
+
+
+def _registration_expires_at(clock: Callable[[], float]) -> float:
+    return clock() + _REGISTRATION_TTL
+
+
 def _connect(path: Path, *, timeout: float = 10, existing_only: bool = False) -> sqlite3.Connection:
     # Do not enable WAL: runtime storage may use network filesystems or single-file backups.
-    if existing_only:
-        connection = sqlite3.connect(
-            f"{path.absolute().as_uri()}?mode=rw",
-            uri=True,
-            timeout=timeout,
-            isolation_level=None,
-        )
-    else:
-        connection = sqlite3.connect(path, timeout=timeout, isolation_level=None)
+    database = f"{path.absolute().as_uri()}?mode=rw" if existing_only else path
+    connection = sqlite3.connect(database, uri=existing_only, timeout=timeout, isolation_level=None)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
@@ -61,29 +62,25 @@ def _initialize_schema(connection: sqlite3.Connection, *, clock: Callable[[], fl
         CREATE INDEX IF NOT EXISTS pending_client ON pending(json_extract(payload, '$.client_id'));
         CREATE INDEX IF NOT EXISTS pending_expiry ON pending(expires_at);
     """)
-    migrate_schema(connection, clock=clock, registration_expires_at=lambda: clock() + _REGISTRATION_TTL)
+    migrate_schema(connection, clock=clock, registration_expires_at=lambda: _registration_expires_at(clock))
     initialize_selections(connection)
     connection.execute("COMMIT")
 
 
 def migrate_existing_gateway_oauth_store(storage_root: Path) -> bool:
     """Upgrade an existing gateway store, without creating one for a disabled gateway."""
-    path = storage_root / "mcp_gateway" / "oauth.sqlite3"
+    path = _store_path(storage_root)
     try:
         if path.parent.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
             return False
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return False
-    try:
-        with closing(_connect(path, existing_only=True)) as connection:
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version >= CURRENT_SCHEMA_VERSION and not has_legacy_selections(connection):
-                return False
-            _initialize_schema(connection, clock=time.time)
-            return True
-    finally:
-        os.close(descriptor)
+    with closing(_connect(path, existing_only=True)) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version >= CURRENT_SCHEMA_VERSION and not has_legacy_selections(connection):
+            return False
+        _initialize_schema(connection, clock=time.time)
+        return True
 
 
 class GatewayOAuthCapacityError(Exception):
@@ -102,7 +99,7 @@ class GatewayOAuthStore:
         user_max_bytes: int,
         clock: Callable[[], float],
     ) -> None:
-        self.path = storage_root / "mcp_gateway" / "oauth.sqlite3"
+        self.path = _store_path(storage_root)
         self.onboarding_max_bytes = onboarding_max_bytes
         self.max_bytes = max_bytes
         self.user_max_bytes = user_max_bytes
@@ -119,7 +116,7 @@ class GatewayOAuthStore:
 
     def registration_expires_at(self) -> float:
         """Give new or migrated abandoned registrations one fixed day of retention."""
-        return self._clock() + _REGISTRATION_TTL
+        return _registration_expires_at(self._clock)
 
     def _connect(self, *, timeout: float = 10) -> sqlite3.Connection:
         return _connect(self.path, timeout=timeout)

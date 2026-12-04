@@ -6519,6 +6519,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.runtime_env_policy",
     "mindroom.session_storage.agent_storage",
+    "mindroom.session_storage.schema",
     "mindroom.session_storage.store",
 ]
 visibility = ["mindroom.memory.auto_flush"]

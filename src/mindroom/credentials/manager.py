@@ -776,18 +776,14 @@ def verifiable_primary_runtime_agent_scopes(storage_root: Path) -> list[str]:
         if (
             directory.is_dir(follow_symlinks=False)
             and candidate
-            and directory
-            == _primary_runtime_agent_credentials_dir(
-                storage_root,
-                candidate,
-            )
+            and directory.name == _scoped_credentials_dir_part(candidate)
         ):
             names.append(candidate)
     return names
 
 
 def _credential_document_path(directory: Path, normalized_service: str) -> Path:
-    return directory / f"{normalized_service}_credentials.json"
+    return directory / f"{normalized_service}{_CREDENTIALS_FILE_SUFFIX}"
 
 
 def primary_runtime_credential_document_path(storage_root: Path, service: str, *, agent_name: str | None) -> Path:
@@ -894,7 +890,7 @@ def update_stored_service_credentials(
     rewritten = 0
     unreadable = 0
     for directory in (manager.base_path, *_worker_credential_paths(manager.storage_root).existing):
-        credentials_path = directory / f"{normalized_service}{_CREDENTIALS_FILE_SUFFIX}"
+        credentials_path = _credential_document_path(directory, normalized_service)
         try:
             credentials = manager._read_saved(normalized_service, credentials_path)
         except _UNREADABLE_CREDENTIALS_ERRORS as exc:

@@ -17,6 +17,7 @@ sources no row names at all, for which the blob is the only record.
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -135,6 +136,7 @@ def _decode(raw: object) -> _Decoded | None:
         or not isinstance(completed, bool)
         or not isinstance(timestamp, int | float)
         or isinstance(timestamp, bool)
+        or not math.isfinite(timestamp)
         or (response_event_id is not None and not isinstance(response_event_id, str))
     ):
         return None
