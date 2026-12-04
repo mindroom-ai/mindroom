@@ -213,8 +213,11 @@ async def test_agent_post_delivery_failure_settles_error_outcome(tmp_path: Path)
         effect_response_outcomes.append(response_outcome)
 
     with (
-        patch.object(DeliveryGateway, "deliver_final", new=AsyncMock()) as mock_finalize,
-        patch.object(DeliveryGateway, "deliver_final", new=AsyncMock(side_effect=RuntimeError("delivery pipe burst"))),
+        patch.object(
+            DeliveryGateway,
+            "deliver_final",
+            new=AsyncMock(side_effect=RuntimeError("delivery pipe burst")),
+        ) as mock_finalize,
         patch_response_runner_module(
             stream_agent_response=_turn_stream("The answer", run_id="run-attempt-1"),
             should_use_streaming=AsyncMock(return_value=False),
@@ -231,7 +234,7 @@ async def test_agent_post_delivery_failure_settles_error_outcome(tmp_path: Path)
     assert reply.event_id == "$sent1"
     final = bot.client.room_send.await_args_list[-1].kwargs["content"]["m.new_content"]["body"]
     assert final == "**[Response interrupted by an error: delivery pipe burst]**"
-    mock_finalize.assert_not_awaited()
+    mock_finalize.assert_awaited_once()
     assert len(effect_outcomes) == 1
     assert effect_outcomes[0].ending == Failed(FailureCause.ERROR, "delivery pipe burst")
     # The turn's record keeps the real attempt id on raising paths.

@@ -2571,6 +2571,7 @@ class ResponseRunner:
                         allow_new_terminal_message=None if participation is None else lambda: participation.approved,
                     ),
                 )
+                self._note_final_delivery_timing(request, delivery)
         except asyncio.CancelledError as exc:
             log_cancelled_response(
                 self.deps.logger,
@@ -2582,7 +2583,6 @@ class ResponseRunner:
             )
             raise
 
-        self._note_final_delivery_timing(request, delivery)
         return delivery
 
     async def _deliver_collected(
