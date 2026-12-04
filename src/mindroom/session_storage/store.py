@@ -1324,6 +1324,18 @@ def _rows_by_run(
     return decoded
 
 
+def read_run_messages(
+    connection: sqlite3.Connection,
+    names: TableNames,
+    run_ids: Sequence[str],
+) -> dict[str, list[Message]]:
+    """Decode the unfolded stored messages of ``run_ids`` in ``ord`` order using the store's message codec."""
+    if not run_ids:
+        return {}
+    raw = _rows_by_run(connection, names.log_messages, list(run_ids), "folded_by IS NULL")
+    return {run_id: [Message.from_dict(item) for item in items] for run_id, items in raw.items()}
+
+
 def _loads_sql(alias: str, summaries: str) -> str:
     """Return the SQL condition under which run ``alias`` loads as a top-level run.
 
@@ -1509,6 +1521,7 @@ __all__ = [
     "logged_runs",
     "open_prepared_conversation_store",
     "persist_to",
+    "read_run_messages",
     "report_created_row",
     "runs_without",
     "save_compaction_usage",

@@ -1127,6 +1127,97 @@ async def test_stopping_during_final_append_drains_write_and_replays_as_no_op(
     assert not replacement.client.room_send.await_count
 
 
+@pytest.mark.asyncio
+async def test_shutdown_during_second_chunk_keeps_first_chunk_and_leaves_compact_queued_for_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, paths = _config(tmp_path, context_window=24_000)
+    runtime = ready_runtime(config, paths)
+    _, target = _live_bot(runtime, "docs"), _live_bot(runtime, "code")
+    room = _room_with_members(ALICE, target.matrix_id.full_id, room_id=ROOM)
+    room.members_synced = True
+    target.client.rooms[ROOM] = room
+    scope = _scope(config, "code")
+    session = new_scope_session(session_id=_target().session_id, scope=scope)
+    session.runs = [
+        replace(
+            _completed_run(run_id, agent_id="code"),
+            session_id=session.session_id,
+            model="test-model",
+            model_provider="openai",
+            messages=[
+                Message(role="user", content="alpha " * 3_500),
+                Message(role="assistant", content="beta " * 1_000),
+            ],
+            metadata={MATRIX_EVENT_ID_METADATA_KEY: event_id},
+        )
+        for run_id, event_id in (("chunk-run-1", "$r1"), ("chunk-run-2", "$r2"))
+    ]
+    storage = _storage(config, paths, "code")
+    seed_session(storage, session)
+
+    chunk2_started, release_chunk2 = asyncio.Event(), asyncio.Event()
+
+    async def block_chunk2() -> None:
+        chunk2_started.set()
+        await release_chunk2.wait()
+
+    model = summary_model(
+        "chunk 1 summary",
+        [Await(block_chunk2), *summary_steps("chunk 2 cancelled")],
+        "recovered chunk 2 summary",
+        model_id="test-model",
+        provider="openai",
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    command = _addressed(target, "/compact code", "$command")
+    await _hydrate(target)
+    await _dispatch_message(target, room, command)
+    fold = await _start_fold(target)
+    try:
+        await asyncio.wait_for(chunk2_started.wait(), 30)
+        # Chunk 1 has already committed before shutdown cancels chunk 2's summary generation.
+        assert [row.summary for row in summary_rows_of(storage, "agent:code", _target().session_id)] == [
+            "chunk 1 summary",
+        ]
+        target.begin_process_shutdown()
+        fold.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(fold, 30)
+    finally:
+        release_chunk2.set()
+
+    # Chunk 1 stays persisted, terminal success was not reported, and the queued /compact intent remains pending.
+    assert _queued(config, paths, "code")
+    assert _ROW_ID in await target.journal_principal().unsettled_event_ids()
+    assert [row.summary for row in summary_rows_of(storage, "agent:code", _target().session_id)] == [
+        "chunk 1 summary",
+    ]
+    loaded_mid = storage.load_session(_target().session_id)
+    assert loaded_mid is not None
+    assert [run.run_id for run in loaded_mid.runs] == ["chunk-run-2"]
+    edits = [
+        call.kwargs["content"]["m.new_content"]
+        for call in target.client.room_send.await_args_list
+        if "m.new_content" in call.kwargs["content"]
+    ]
+    assert not any((edit.get("io.mindroom.compaction") or {}).get("status") == "success" for edit in edits)
+
+    # Restart/reload recovery sees the still-queued intent and finishes compacting chunk 2.
+    replacement = _live_bot(target.orchestrator, "code")
+    replacement.client.rooms[ROOM] = room
+    await asyncio.wait_for(await _start_fold(replacement), 30)
+    assert not _queued(config, paths, "code")
+    assert _ROW_ID not in await replacement.journal_principal().unsettled_event_ids()
+    assert _summaries(config, paths, "code") == ["chunk 1 summary", "recovered chunk 2 summary"]
+    loaded_after = storage.load_session(_target().session_id)
+    assert loaded_after is not None
+    assert loaded_after.summary is not None
+    assert loaded_after.summary.text == "recovered chunk 2 summary"
+    assert loaded_after.runs == []
+
+
 @pytest.mark.parametrize(("total", "history"), [(True, 0), (1000, False)])
 def test_manual_summary_cap_skips_boolean_sizing_metadata(total: int, history: int) -> None:
     identity = ModelIdentity(id="test-model", provider="openai")

@@ -1411,6 +1411,7 @@ expose = [
     "is_removed",
     "logged_runs",
     "persist_to",
+    "read_run_messages",
     "report_created_row",
     "runs_without",
     "save_compaction_usage",
@@ -5021,7 +5022,6 @@ visibility = [
 [[modules]]
 path = "mindroom.history.native_checkpoint"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.history.compaction",
     "mindroom.history.native_compaction_hook",
     "mindroom.history.tool_pruning",
@@ -5031,7 +5031,6 @@ depends_on = [
     "mindroom.history.summary_fork",
     "mindroom.history.summary_message",
     "mindroom.history.types",
-    "mindroom.hooks",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.native_compaction",
@@ -5177,7 +5176,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.history.storage",
-    "mindroom.history.mid_turn_compaction",
     "mindroom.history.run_checkpoint",
     "mindroom.history.session_runs",
 ]
@@ -15885,9 +15883,9 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
     "mindroom.history.message_content",
-    "mindroom.session_storage.lanes",
     "mindroom.history.tool_pruning",
     "mindroom.history.compaction",
+    "mindroom.hooks",
     "mindroom.history.conversation_text",
     "mindroom.agent_loop",
     "mindroom.constants",
@@ -15901,9 +15899,7 @@ depends_on = [
     "mindroom.history.summary_fork",
     "mindroom.history.summary_message",
     "mindroom.history.types",
-    "mindroom.hooks",
     "mindroom.llm",
-    "mindroom.session_storage.summary_rows",
     "mindroom.usage.storage",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",

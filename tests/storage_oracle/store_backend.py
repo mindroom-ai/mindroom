@@ -59,7 +59,7 @@ if TYPE_CHECKING:
 
     from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
-    from mindroom.history.storage import ChunkBasis, FoldBasis
+    from mindroom.history.storage import FoldBasis, StoredPrefixProof
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore, SaveOutcome
@@ -324,14 +324,18 @@ class StoreBackend(Driver):
 
     @override
     def chunk_basis(self, session: ConversationSession, run_ids: Sequence[str], previous_summary: str | None) -> object:
-        return read_chunk_basis(self.store, session, run_ids, previous_summary=previous_summary)
+        by_id = {run.run_id: run for run in session.runs}
+        runs = [by_id[run_id] for run_id in run_ids if run_id in by_id]
+        if len(runs) != len(run_ids):
+            return None
+        return read_chunk_basis(self.store, session, runs, previous_summary=previous_summary)
 
     @override
     def append_chunk(self, session: ConversationSession, basis: object, run_ids: Sequence[str], summary: str) -> bool:
         return append_compaction_chunk(
             self.store,
             session=session,
-            basis=cast("ChunkBasis", basis),
+            basis=cast("StoredPrefixProof", basis),
             included_run_ids=run_ids,
             summary=summary,
         )

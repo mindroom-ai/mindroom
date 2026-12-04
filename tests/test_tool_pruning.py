@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.agent_cli.json_io import canonical_json
 from mindroom.config.models import CompactionConfig
@@ -532,6 +534,32 @@ async def test_pre_reply_tier1_commits_only_if_automatic_compaction_is_avoided(
         [fork_request] = scope.model.requests
         assert any(m.id == "a" and m.content == "A" * (2200 if small else 20_000) for m in fork_request.messages)
         assert not read_scope_state(saved).pruned_tool_outputs
+
+
+@pytest.mark.asyncio
+async def test_pre_reply_tier1_pruning_storage_failure_is_non_fatal_and_falls_back_to_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A storage failure persisting pre-reply tier-1 marks declines pruning non-fatally and falls back to compaction."""
+    scope = _scope(tmp_path, size=20_000, trigger=3000)
+    scope.model.turns.append(answer("Fallback summary"))
+    install_model_providers(monkeypatch, {"default": scope.model})
+
+    def fail(*_args: object, **_kwargs: object) -> Never:
+        msg = "Cannot write pruning marks"
+        raise sqlite3.OperationalError(msg)
+
+    monkeypatch.setattr("mindroom.history.runtime.update_pruned_tool_outputs", fail)
+    with capture_logs() as logs:
+        prepared = await scope.prepare()
+
+    saved = scope.reload()
+    assert prepared.compaction_reply_outcome == "success"
+    assert saved.summary is not None
+    assert saved.summary.text == "Fallback summary"
+    assert not read_scope_state(saved).pruned_tool_outputs
+    assert any(log["event"] == "Could not persist pre-reply tool output pruning" for log in logs)
 
 
 @pytest.mark.asyncio

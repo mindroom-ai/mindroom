@@ -17,12 +17,13 @@ from mindroom.approval.resume import ResumeDecisions, ResumeRunner, forward_resu
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import CompactionConfig
+from mindroom.history.replay import scope_visible_runs
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.provider import Capabilities, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
-from mindroom.native_compaction import replay_basis
+from mindroom.native_compaction import replay_basis, request_replay_basis
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -71,22 +72,40 @@ class _Compaction:
 class _RecordingModel(ScriptedModel):
     """A scripted provider that records each response's replay policy on it, as the Responses adapter does."""
 
+    def __init__(
+        self,
+        turns: Sequence[Sequence[ScriptStep]],
+        *,
+        checkpoint_turns: Sequence[int] = (),
+        capabilities: Capabilities,
+        native_history_route: _Compaction,
+    ) -> None:
+        super().__init__(list(turns), capabilities=capabilities, native_history_route=native_history_route)
+        self._checkpoint_turns = frozenset(checkpoint_turns)
+        self._turn_index = 0
+
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Yield the next scripted turn, its completed response carrying the request's native settings."""
+        turn_index = self._turn_index
+        self._turn_index += 1
+        items = [_CHECKPOINT] if turn_index in self._checkpoint_turns else []
         async for event in super().stream(request):
             if isinstance(event, TurnCompleted):
                 event.message.meta = replace(event.message.meta, portable_replay=request.portable_replay)
-                record_native_checkpoint(event.message, [], request.native_compaction)
+                record_native_checkpoint(event.message, items, request.native_compaction)
             yield event
 
 
 def _compacting_model(
     route: str = "route-a",
     turns: Sequence[Sequence[ScriptStep]] = (answer("Ready"),),
+    *,
+    checkpoint_turns: Sequence[int] = (),
 ) -> _RecordingModel:
     """Return a scripted provider whose route compacts natively and records each response's replay policy."""
     return _RecordingModel(
         list(turns),
+        checkpoint_turns=checkpoint_turns,
         capabilities=Capabilities(native_compaction=True),
         native_history_route=_Compaction(route),
     )
@@ -216,10 +235,15 @@ async def test_a_rebuilt_approval_resumes_the_paused_requests_native_policy(
     saved = {"route": "route-a", "threshold": None if disable_before_pause else 1024}
     model = _compacting_model()
 
-    await _resume(tmp_path, monkeypatch, model, _paused_record(saved=saved), history=(_checkpointed_run(),))
+    earlier = _checkpointed_run()
+    await _resume(tmp_path, monkeypatch, model, _paused_record(saved=saved), history=(earlier,))
 
     [request] = model.requests
-    expected = None if disable_before_pause else NativeCompactionReplay(route="route-a", threshold=1024)
+    expected = (
+        None
+        if disable_before_pause
+        else NativeCompactionReplay(route="route-a", threshold=1024, basis=replay_basis(None, [earlier]))
+    )
     assert request.native_compaction == expected
     replay = _responses_input(tmp_path, request)
     assert (_CHECKPOINT in replay) is not disable_before_pause
@@ -318,3 +342,211 @@ async def test_a_team_approval_resumes_the_paused_leader_requests_native_replay(
         replay = _responses_input(tmp_path, request)
         assert _CHECKPOINT in replay
         assert _TRANSCRIPT not in json.dumps(replay)
+
+
+@pytest.mark.parametrize("checkpoint_before_pause", [False, True])
+async def test_agent_resume_derives_basis_with_intervening_turn_or_falls_back_when_paused_has_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    checkpoint_before_pause: bool,
+) -> None:
+    """An intervening turn updates the resumed basis before a checkpoint, or forces canonical resume after one."""
+    earlier = RunRecord(
+        run_id="run-0",
+        agent_id="general",
+        session_id="session-1",
+        status=RunStatus.completed,
+        messages=[Message(role="user", content=_TRANSCRIPT), Message(role="assistant", content="First answer.")],
+    )
+    intervening = RunRecord(
+        run_id="run-intervening",
+        agent_id="general",
+        session_id="session-1",
+        status=RunStatus.completed,
+        messages=[
+            Message(role="user", content="Intervening question"),
+            Message(role="assistant", content="Intervening answer"),
+        ],
+    )
+    old_basis = replay_basis(None, [earlier])
+    saved: dict[str, object] = {"route": "route-a", "threshold": 1024, "basis": old_basis}
+    if checkpoint_before_pause:
+        saved["checkpoint_prefix"] = True
+        saved["items"] = [_CHECKPOINT]
+    paused = replace(_paused_record(saved=saved, portable=True), agent_id="general")
+    # Pause happened after ``earlier``; ``intervening`` completed while approval was pending.
+    model = _compacting_model(checkpoint_turns=() if checkpoint_before_pause else (0,))
+    paths = test_runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "defaults": {"tools": []},
+                "memory": {"backend": "none"},
+                "agents": {"general": {"display_name": "General", "tools": ["calculator"]}},
+                "models": {"default": {"provider": "synthetic", "id": "synthetic"}},
+            },
+        ),
+        paths,
+    )
+    entity_ids(config, paths)
+    identity = ToolExecutionIdentity(
+        channel="matrix",
+        agent_name="general",
+        requester_id="@user:localhost",
+        room_id="!room:localhost",
+        thread_id="$thread",
+        resolved_thread_id="$thread",
+        session_id="session-1",
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    store = create_session_storage("general", config, paths, identity)
+    build = agents.create_agent(
+        "general",
+        config,
+        paths,
+        identity,
+        knowledge=None,
+        model=turn_model(config, paths, "general"),
+        plugins=config_plugins(config, paths),
+    )
+    scope = HistoryScope(kind="agent", scope_id="general")
+    session = new_scope_session(session_id="session-1", scope=scope)
+    for run in (earlier, paused, intervening):
+        store.save_run(session, run, record_usage=False)
+    runner = ResumeRunner(
+        build=build,
+        config=config,
+        runtime_paths=paths,
+        model_name="default",
+        storage=RunStorage(store, session, scope),
+        user_id=identity.requester_id,
+    )
+    await forward_resume(runner.events(paused, ResumeDecisions(denied={"call-1": "Declined"})), None, paused=paused)
+
+    [resumed_request] = model.requests
+    if checkpoint_before_pause:
+        assert resumed_request.native_compaction is None
+        replay = _responses_input(tmp_path, resumed_request)
+        assert _CHECKPOINT not in replay
+        assert "Intervening question" in json.dumps(replay)
+        assert "Intervening answer" in json.dumps(replay)
+        return
+
+    expected_basis = replay_basis(None, [earlier, intervening])
+    assert resumed_request.native_compaction == NativeCompactionReplay(
+        route="route-a",
+        threshold=1024,
+        basis=expected_basis,
+    )
+    reloaded = store.load_session("session-1")
+    assert reloaded is not None
+    visible = scope_visible_runs(reloaded)
+    assert [run.run_id for run in visible] == ["run-0", "run-intervening", "run-1"]
+    next_basis = request_replay_basis(None, visible, "route-a")
+    assert next_basis == replay_basis(None, visible)
+    next_messages = [message for run in visible for message in run.messages] + [
+        Message(role="user", content="Follow-up question"),
+    ]
+    next_request = replace(
+        resumed_request,
+        messages=tuple(next_messages),
+        native_compaction=NativeCompactionReplay(route="route-a", threshold=1024, basis=next_basis),
+    )
+    next_replay = _responses_input(tmp_path, next_request)
+    assert _CHECKPOINT in next_replay
+    assert "Intervening question" not in json.dumps(next_replay)
+
+
+@pytest.mark.usefixtures("squad_probe")
+@pytest.mark.parametrize("checkpoint_before_pause", [False, True])
+async def test_team_resume_derives_basis_with_intervening_turn_or_falls_back_when_paused_has_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    checkpoint_before_pause: bool,
+) -> None:
+    """Team approval resume updates basis across intervening turns, or resumes canonically if a checkpoint predates them."""
+    leader = _compacting_model(
+        turns=[delegate("call-team", "checker", "Touch it"), answer("The checker touched it.")],
+        checkpoint_turns=(0,) if checkpoint_before_pause else (1,),
+    )
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=(),
+        checker=[calls(tool_call("touch", "call-touch", label="dangerous")), answer("Touched.")],
+        approval_rules=[ApprovalRuleConfig(match="touch", action="require_approval")],
+    )
+    team.models["default"] = leader
+    team.config.models["default"].context_window = 200_000
+    team.config.defaults.compaction = CompactionConfig(threshold_tokens=30_000)
+    earlier = TeamRunRecord(
+        run_id="run-0",
+        team_id="squad",
+        status=RunStatus.completed,
+        messages=[Message(role="user", content=_TRANSCRIPT), Message(role="assistant", content="Earlier team reply.")],
+    )
+    seed_session(team.storage, _team_session(SESSION_ID, team_id="squad", runs=[earlier]))
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream(show_tool_calls=False)
+
+    # Another team turn completes while the first run is paused for approval.
+    intervening = TeamRunRecord(
+        run_id="run-intervening",
+        team_id="squad",
+        session_id=SESSION_ID,
+        status=RunStatus.completed,
+        messages=[
+            Message(role="user", content="Intervening team question"),
+            Message(role="assistant", content="Intervening team answer"),
+        ],
+    )
+    stored = team.storage.load_session(SESSION_ID)
+    assert stored is not None
+    assert team.storage.save_run(stored, intervening, record_usage=False) == "written"
+
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(member_approval("call-touch", "dangerous"),),
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    paused_request, resumed_request = leader.requests
+    assert paused_request.native_compaction == NativeCompactionReplay(
+        route="route-a",
+        threshold=30_000,
+        basis=replay_basis(None, [earlier]),
+    )
+    if checkpoint_before_pause:
+        assert resumed_request.native_compaction is None
+        replay = _responses_input(tmp_path, resumed_request)
+        assert _CHECKPOINT not in replay
+        assert "Intervening team question" in json.dumps(replay)
+        assert "Intervening team answer" in json.dumps(replay)
+        return
+
+    expected_basis = replay_basis(None, [earlier, intervening])
+    assert resumed_request.native_compaction == NativeCompactionReplay(
+        route="route-a",
+        threshold=30_000,
+        basis=expected_basis,
+    )
+    reloaded = team.storage.load_session(SESSION_ID)
+    assert reloaded is not None
+    visible = scope_visible_runs(reloaded)
+    assert [run.run_id for run in visible] == ["run-0", "run-intervening", raised.value.paused.run_id]
+    next_basis = request_replay_basis(None, visible, "route-a")
+    assert next_basis == replay_basis(None, visible)
+    next_messages = [message for run in visible for message in run.messages] + [
+        Message(role="user", content="Next team turn"),
+    ]
+    next_request = replace(
+        resumed_request,
+        messages=tuple(next_messages),
+        native_compaction=NativeCompactionReplay(route="route-a", threshold=30_000, basis=next_basis),
+    )
+    next_replay = _responses_input(tmp_path, next_request)
+    assert _CHECKPOINT in next_replay
+    assert "Intervening team question" not in json.dumps(next_replay)

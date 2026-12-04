@@ -51,13 +51,14 @@ def estimate_prompt_visible_history_tokens(
     session: ConversationSession,
     history_settings: ResolvedHistorySettings,
     model: ModelProvider,
+    max_messages: int | None = None,
 ) -> int:
     """Estimate the durable summary plus visible persisted history of the scope owning ``session`` for one run.
 
     The history is the selection a request under ``history_settings`` sends, estimated as ``model``'s route renders
-    it.
+    it, optionally capped to the newest ``max_messages`` conversation messages.
     """
-    history = prompt_visible_history(session, history_settings)
+    history = prompt_visible_history(session, history_settings, max_messages=max_messages)
     return _added_tokens(model, request_layout(summary=session.summary, history=history))
 
 
@@ -75,16 +76,20 @@ def prompt_visible_history(
     history_settings: ResolvedHistorySettings,
     *,
     pruned_tool_outputs: Mapping[str, int] | None = None,
+    max_messages: int | None = None,
 ) -> list[Message]:
     """Return the stored history a request under ``history_settings`` replays for the scope owning ``session``."""
     policy = history_settings.policy
+    num_history_messages = policy.num_history_messages
+    if max_messages is not None:
+        num_history_messages = max_messages if num_history_messages is None else min(num_history_messages, max_messages)
     if pruned_tool_outputs is None:
         pruned_tool_outputs = history_scope_state_from_metadata(session.metadata).pruned_tool_output_map()
     return scope_history_messages(
         session.runs,
         scope=owner_scope(session),
         num_history_runs=policy.num_history_runs,
-        num_history_messages=policy.num_history_messages,
+        num_history_messages=num_history_messages,
         max_tool_calls_from_history=history_settings.max_tool_calls_from_history,
         pruned_tool_outputs=pruned_tool_outputs,
     )

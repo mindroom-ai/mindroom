@@ -11,14 +11,20 @@ import pytest
 
 from mindroom import constants
 from mindroom.history.mid_turn_compaction import _folded_calls
-from mindroom.history.storage import read_chunk_basis
+from mindroom.history.storage import (
+    append_compaction_chunk,
+    append_fold,
+    read_chunk_basis,
+    read_fold_basis,
+    set_force_compaction,
+)
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import watch_session_row
-from mindroom.session_storage.summary_rows import CoveredRun, Fold
+from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, _CoveredRun
 from mindroom.session_storage.types import ConversationSession
 from tests.conftest import delete_runs, seed_session_row
 
@@ -84,19 +90,32 @@ def _latest_id(store: ConversationStore, scope_key: str = _AGENT) -> int | None:
     return latest.id if latest is not None else None
 
 
+def _covered_runs(store: ConversationStore, *, session_id: str, run_ids: Sequence[str]) -> list[_CoveredRun]:
+    with store.transaction(write=False) as connection:
+        return summary_rows._select_covered_runs(
+            connection,
+            store.names,
+            session_id=session_id,
+            run_ids=run_ids,
+            snapshots={},
+        )
+
+
 def _chunk(store: ConversationStore, run_ids: list[str], summary: str, scope_key: str = _AGENT) -> int | None:
     """Append a pre-reply compaction chunk folding ``run_ids`` onto the latest row, as compaction commits one."""
     return summary_rows.append_summary(
         store,
         session_id="s1",
         scope_key=scope_key,
-        based_on=_latest_id(store, scope_key),
-        covered=summary_rows.covered_runs(store, session_id="s1", run_ids=run_ids),
+        proof=StoredPrefixProof(
+            based_on=_latest_id(store, scope_key),
+            covered=tuple(_covered_runs(store, session_id="s1", run_ids=run_ids)),
+        ),
         summary=summary,
     )
 
 
-def _basis(store: ConversationStore, scope_key: str) -> tuple[int | None, list[CoveredRun]]:
+def _basis(store: ConversationStore, scope_key: str) -> tuple[int | None, list[_CoveredRun]]:
     """Read a fold's basis: the latest row and the visible top-level runs a load returns after it."""
     loaded = store.load_session("s1")
     run_ids = [
@@ -104,7 +123,7 @@ def _basis(store: ConversationStore, scope_key: str) -> tuple[int | None, list[C
         for run in (loaded.runs if loaded is not None else [])
         if run.parent_run_id is None and run.status not in _NON_VISIBLE
     ]
-    return _latest_id(store, scope_key), summary_rows.covered_runs(store, session_id="s1", run_ids=run_ids)
+    return _latest_id(store, scope_key), _covered_runs(store, session_id="s1", run_ids=run_ids)
 
 
 def _fold(
@@ -114,7 +133,7 @@ def _fold(
     *,
     folded: Sequence[Message] = (),
     members: Sequence[str] = (),
-    basis: tuple[int | None, list[CoveredRun]] | None = None,
+    basis: tuple[int | None, list[_CoveredRun]] | None = None,
 ) -> int | None:
     """Fold the stored runs a load replays and part of the running ``run``, as a mid-turn fold commits."""
     scope_key = _TEAM if isinstance(run, TeamRunRecord) else _AGENT
@@ -123,8 +142,7 @@ def _fold(
         store,
         session_id="s1",
         scope_key=scope_key,
-        based_on=based_on,
-        covered=covered,
+        proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary=summary,
         fold=Fold(run=run, messages=tuple(folded), member_run_ids=frozenset(members)),
         initial_session=_session("team" if scope_key == _TEAM else "agent"),
@@ -300,15 +318,15 @@ def test_covered_runs_read_seq_and_status_in_log_order(store: ConversationStore)
     """A basis reads where the runs sort and whether they replay, in ``seq`` order, and nothing of another session."""
     _save(store, _run("r0"), _run("p1", RunStatus.paused), _run("r2"))
 
-    covered = summary_rows.covered_runs(store, session_id="s1", run_ids=["r2", "p1", "r0", "missing"])
+    covered = _covered_runs(store, session_id="s1", run_ids=["r2", "p1", "r0", "missing"])
 
     assert covered == [
-        CoveredRun("r0", 1, RunStatus.completed.value),
-        CoveredRun("p1", 2, RunStatus.paused.value),
-        CoveredRun("r2", 3, RunStatus.completed.value),
+        _CoveredRun("r0", 1, RunStatus.completed.value),
+        _CoveredRun("p1", 2, RunStatus.paused.value),
+        _CoveredRun("r2", 3, RunStatus.completed.value),
     ]
     assert [run.visible for run in covered] == [True, False, True]
-    assert summary_rows.covered_runs(store, session_id="s2", run_ids=["r0"]) == []
+    assert _covered_runs(store, session_id="s2", run_ids=["r0"]) == []
 
 
 @pytest.mark.parametrize(
@@ -318,7 +336,7 @@ def test_covered_runs_read_seq_and_status_in_log_order(store: ConversationStore)
 def test_an_append_refuses_input_that_changed_since_it_was_read(store: ConversationStore, change: str) -> None:
     """A summary covers what its basis read; a newer row, a folded run, or a deleted or changed run voids it."""
     _save(store, _run("r0"), _run("r1"), _run("r2"))
-    covered = summary_rows.covered_runs(store, session_id="s1", run_ids=["r1"])
+    covered = _covered_runs(store, session_id="s1", run_ids=["r1"])
     based_on = None
     if change == "stale base":
         assert _chunk(store, ["r0"], "another response's chunk") is not None
@@ -340,8 +358,7 @@ def test_an_append_refuses_input_that_changed_since_it_was_read(store: Conversat
         store,
         session_id="s1",
         scope_key=_AGENT,
-        based_on=based_on,
-        covered=covered,
+        proof=StoredPrefixProof(based_on=based_on, covered=tuple(covered)),
         summary="stale",
     )
 
@@ -364,7 +381,7 @@ def test_a_chunk_refuses_history_that_changed_after_the_session_loaded(store: Co
     else:
         assert store.save_interrupted_record(_session(), _run("r2", RunStatus.cancelled)) == "written"
 
-    assert read_chunk_basis(store, session, ["r1", "r2", "r3"], previous_summary="S1") is None
+    assert read_chunk_basis(store, session, session.runs, previous_summary="S1") is None
 
 
 def test_a_chunk_builds_on_the_summary_it_loaded(store: ConversationStore) -> None:
@@ -373,7 +390,7 @@ def test_a_chunk_builds_on_the_summary_it_loaded(store: ConversationStore) -> No
     assert _chunk(store, ["r0"], "S1") is not None
     session = _loaded(store)
 
-    basis = read_chunk_basis(store, session, ["r1", "r2"], previous_summary="S1")
+    basis = read_chunk_basis(store, session, session.runs, previous_summary="S1")
 
     assert basis is not None
     assert [run.run_id for run in basis.covered] == ["r1", "r2"]
@@ -1180,3 +1197,163 @@ def test_an_edit_keeps_a_legacy_summary_in_force(store: ConversationStore) -> No
     assert _replayed(store) == "legacy summary"
     assert _loaded_ids(store) == ["r0"]
     assert summary_rows.legacy_event_ids(store, session_id="s1", scope_key=_AGENT) == {"$r1"}
+
+
+def test_text_compaction_cas_rejects_same_seq_interrupted_answer_replacement(store: ConversationStore) -> None:
+    """An in-place save_interrupted_record rewrite without moving seq invalidates chunk and fold CAS proofs."""
+    _save(store, _run("r0"), _run("r1"))
+    session = _loaded(store)
+    stale_snapshot = _loaded(store)
+    chunk_basis = read_chunk_basis(store, session, session.runs, previous_summary=None)
+    fold_basis = read_fold_basis(store, session)
+    assert chunk_basis is not None
+    assert fold_basis is not None
+    seq_before = _query(store, "SELECT run_id, seq FROM code_sessions_log_runs ORDER BY seq")
+
+    separate = _loaded(store)
+    rewritten = separate.runs[0]
+    rewritten.messages[0].content = "Edited in place without moving the log sequence."
+    assert store.save_interrupted_record(separate, rewritten) == "written"
+    assert _query(store, "SELECT run_id, seq FROM code_sessions_log_runs ORDER BY seq") == seq_before
+
+    # Both already-captured proofs and a fresh proof carrying the stale snapshot reject publication of the rewritten run.
+    stale_proof = read_chunk_basis(store, stale_snapshot, stale_snapshot.runs, previous_summary=None)
+    assert stale_proof is not None
+    assert not append_compaction_chunk(
+        store,
+        session=stale_snapshot,
+        basis=stale_proof,
+        included_run_ids=("r0",),
+        summary="stale snapshot chunk",
+    )
+    assert not append_compaction_chunk(
+        store,
+        session=session,
+        basis=chunk_basis,
+        included_run_ids=("r0",),
+        summary="stale chunk",
+    )
+    assert not append_fold(
+        store,
+        session=session,
+        basis=fold_basis,
+        summary="stale fold",
+        fold=Fold(run=_run("live"), messages=(), member_run_ids=frozenset()),
+    )
+    assert _query(store, "SELECT id, summary FROM code_sessions_log_summaries") == []
+
+    # Publication compares only the included prefix: rewriting an unincluded suffix run does not block chunk 1.
+    fresh = _loaded(store)
+    stale_remaining = list(fresh.runs)
+    chunk_proof = read_chunk_basis(store, fresh, stale_remaining, previous_summary=None)
+    assert chunk_proof is not None
+    suffix_writer = _loaded(store)
+    suffix_writer.runs[1].messages[0].content = "Suffix rewritten in place."
+    assert store.save_interrupted_record(suffix_writer, suffix_writer.runs[1]) == "written"
+    assert append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=chunk_proof,
+        included_run_ids=("r0",),
+        summary="S0 unaffected by suffix",
+    )
+    # Chunk 1 reloaded fresh.runs with the rewritten r1, while stale_remaining still holds the old snapshot.
+    # A new chunk-2 proof built from stale_remaining must bind to the stale snapshot (not fresh.runs) and reject.
+    assert fresh.runs[0].messages[0].content == "Suffix rewritten in place."
+    assert stale_remaining[1].messages[0].content != "Suffix rewritten in place."
+    stale_chunk2_proof = read_chunk_basis(
+        store,
+        fresh,
+        stale_remaining[1:],
+        previous_summary="S0 unaffected by suffix",
+    )
+    assert stale_chunk2_proof is not None
+    assert not append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=stale_chunk2_proof,
+        included_run_ids=("r1",),
+        summary="S1 stale suffix",
+    )
+    assert _replayed(store) == "S0 unaffected by suffix"
+    assert _loaded(store).runs[0].messages[0].content == "Suffix rewritten in place."
+
+    fresh_chunk2_proof = read_chunk_basis(
+        store,
+        fresh,
+        fresh.runs,
+        previous_summary="S0 unaffected by suffix",
+    )
+    assert fresh_chunk2_proof is not None
+    assert append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=fresh_chunk2_proof,
+        included_run_ids=("r1",),
+        summary="S1 fresh suffix",
+    )
+
+
+def test_ordinary_chunk_permits_unrelated_later_append_while_idle_tail_guard_rejects_paused_or_metadata_change(
+    store: ConversationStore,
+) -> None:
+    """Ordinary chunks permit unrelated later appends; idle tail proofs reject paused runs and scope-state drift."""
+    _save(store, _run("r0"), _run("r1"))
+    session = _loaded(store)
+    ordinary = read_chunk_basis(store, session, session.runs[:1], previous_summary=None)
+    idle_for_paused = read_chunk_basis(
+        store,
+        session,
+        session.runs,
+        previous_summary=None,
+        require_unmodified_tail=True,
+    )
+    assert ordinary is not None
+    assert idle_for_paused is not None
+
+    # A paused member run leaves the top-level tail seq unchanged but must fail the idle proof.
+    separate = _loaded(store)
+    paused_member = _run("paused-member", RunStatus.paused, parent="r1")
+    assert store.save_interrupted_record(separate, paused_member) == "written"
+    assert not append_compaction_chunk(
+        store,
+        session=session,
+        basis=idle_for_paused,
+        included_run_ids=("r0", "r1"),
+        summary="idle with paused member",
+        require_unmodified_tail=True,
+    )
+
+    # An unrelated later top-level run still permits the ordinary chunk covering only r0.
+    _save(store, _run("r2"))
+    assert append_compaction_chunk(
+        store,
+        session=session,
+        basis=ordinary,
+        included_run_ids=("r0",),
+        summary="S0",
+    )
+    assert _replayed(store) == "S0"
+
+    # A concurrent scope-metadata change (e.g. queued manual compaction) rejects an idle tail proof.
+    assert delete_runs(store, ["paused-member"], session_id="s1") == {"paused-member"}
+    fresh = _loaded(store)
+    idle_for_meta = read_chunk_basis(
+        store,
+        fresh,
+        fresh.runs,
+        previous_summary="S0",
+        require_unmodified_tail=True,
+    )
+    assert idle_for_meta is not None
+    other = _loaded(store)
+    set_force_compaction(store, session=other, forced=True, focus="keep decisions")
+    assert not append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=idle_for_meta,
+        included_run_ids=("r1", "r2"),
+        summary="idle after manual flag",
+        require_unmodified_tail=True,
+    )
+    assert _replayed(store) == "S0"

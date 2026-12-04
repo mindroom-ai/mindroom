@@ -2266,8 +2266,7 @@ async def test_a_chained_cli_approval_recovers_the_folded_wake_on_the_new_model(
             store,
             session_id=runtime.session_id,
             scope_key="agent:helper",
-            based_on=None,
-            covered=basis.covered,
+            proof=basis.proof,
             summary="An earlier turn was summarized.",
         )
         is not None

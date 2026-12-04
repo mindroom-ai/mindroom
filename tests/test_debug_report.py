@@ -395,8 +395,7 @@ def test_read_runs_lists_a_folds_messages_in_its_order_when_some_were_stored(tmp
         storage,
         session_id=session.session_id,
         scope_key=HistoryScope(kind="agent", scope_id="general").key,
-        based_on=None,
-        covered=[],
+        proof=summary_rows.StoredPrefixProof(based_on=None, covered=()),
         summary="S",
         fold=summary_rows.Fold(run=run, messages=folded, member_run_ids=frozenset()),
     )

@@ -40,7 +40,7 @@ from mindroom.delegation.records import DelegationRecordLocator, DelegationRecor
 from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
-from mindroom.history.storage import new_scope_session
+from mindroom.history.storage import append_compaction_chunk, new_scope_session, read_chunk_basis
 from mindroom.history.types import HistoryScope
 from mindroom.llm.errors import ModelOutputLimitError, ProviderError
 from mindroom.llm.events import ToolCompleted
@@ -54,7 +54,6 @@ from mindroom.session_storage.agent_storage import create_session_storage, creat
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import TableNames, quote_identifier
 from mindroom.session_storage.store import ConversationStore, persist_to
-from mindroom.session_storage.summary_rows import append_summary, covered_runs
 from mindroom.tool_system.progress import tool_progress_reporter
 from mindroom.tool_system.runtime_context import (
     append_tool_runtime_attachment_id,
@@ -2380,17 +2379,16 @@ def _seed_folded_lookup(store: ConversationStore, session_id: str) -> None:
         status=RunStatus.completed,
         messages=[Message(role="tool", tool_name="probe", tool_call_id="on-disk", content="Earlier raw output")],
     )
-    store.save_run(new_scope_session(session_id=session_id, scope=scope), run, record_usage=False)
-    assert (
-        append_summary(
-            store,
-            session_id=session_id,
-            scope_key=scope.key,
-            based_on=None,
-            covered=covered_runs(store, session_id=session_id, run_ids=[run.run_id]),
-            summary="Earlier work summarized.",
-        )
-        is not None
+    session = new_scope_session(session_id=session_id, scope=scope)
+    store.save_run(session, run, record_usage=False)
+    basis = read_chunk_basis(store, session, [run], previous_summary=None)
+    assert basis is not None
+    assert append_compaction_chunk(
+        store,
+        session=session,
+        basis=basis,
+        included_run_ids=(run.run_id,),
+        summary="Earlier work summarized.",
     )
 
 
