@@ -3323,3 +3323,108 @@ async def test_desktop_control_surfaces_user_escape_interruption_flags(monkeypat
     assert payload["requires_requery"] is True
     assert payload["action_outcome"] == "partial"
     assert "pressing Esc" in payload["message"]
+
+
+@pytest.mark.asyncio
+async def test_desktop_control_accepts_all_published_schema_defaults_on_non_scroll_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Schema-driven callers sending all advertised desktop_control defaults succeed on non-scroll actions."""
+    properties = toolkit_offers(DesktopTools(), "desktop_control").parameters["properties"]
+    schema_defaults = {name: prop["default"] for name, prop in properties.items() if "default" in prop}
+    assert schema_defaults["pages"] == 1
+    assert {"button", "click_count", "duration_ms", "format", "pages"} <= set(schema_defaults)
+
+    req = _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result={"state": {"state_id": "state-2"}}, screenshot=MEDIA),
+        DesktopResponse("r2", "s", True, result={"state": {"state_id": "state-3"}}, screenshot=MEDIA),
+        DesktopResponse("r3", "s", True, result={"state": {"state_id": "state-4"}}, screenshot=MEDIA),
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    desktop_tool = _configured_tool(monkeypatch)
+
+    click_payload = json.loads(
+        (
+            await desktop_tool.desktop_control(
+                "click",
+                app="com.example.Editor",
+                state_id="state-1",
+                x=10,
+                y=20,
+                **schema_defaults,
+            )
+        ).content,
+    )
+    assert click_payload["status"] == "ok"
+    assert req.await_args_list[0].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "state-1",
+        "x": 10,
+        "y": 20,
+        "button": "left",
+    }
+
+    click_element_payload = json.loads(
+        (
+            await desktop_tool.desktop_control(
+                "click_element",
+                app="com.example.Editor",
+                state_id="state-2",
+                element_index=0,
+                **schema_defaults,
+            )
+        ).content,
+    )
+    assert click_element_payload["status"] == "ok"
+    assert req.await_args_list[1].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "state-2",
+        "element_index": 0,
+    }
+
+    scroll_element_payload = json.loads(
+        (
+            await desktop_tool.desktop_control(
+                "scroll_element",
+                app="com.example.Editor",
+                state_id="state-3",
+                element_index=0,
+                direction="down",
+                **schema_defaults,
+            )
+        ).content,
+    )
+    assert scroll_element_payload["status"] == "ok"
+    assert req.await_args_list[2].args[1].parameters == {
+        "app": "com.example.Editor",
+        "state_id": "state-3",
+        "element_index": 0,
+        "direction": "down",
+        "pages": 1,
+    }
+
+    for kwargs, expected_error in (
+        ({"action": "click", "x": 10, "y": 20, "pages": 2}, "Unexpected desktop parameters: pages."),
+        ({"action": "click", "x": 10, "y": 20, "pages": True}, "Unexpected desktop parameters: pages."),
+        (
+            {"action": "batch", "steps": [{"action": "click", "x": 10, "y": 20, "pages": 1}]},
+            "Unexpected parameters in batch step 0 (click): pages.",
+        ),
+        (
+            {"action": "scroll", "element_ref": "ref-0", "pages": 1},
+            "Desktop action scroll pages requires direction.",
+        ),
+    ):
+        payload = json.loads(
+            (
+                await desktop_tool.desktop_control(
+                    app="com.example.Editor",
+                    state_id="state-1",
+                    **kwargs,
+                )
+            ).content,
+        )
+        assert payload["status"] == "error"
+        assert expected_error in payload["message"]
+    assert req.await_count == 3

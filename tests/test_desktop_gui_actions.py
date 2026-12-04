@@ -170,3 +170,71 @@ async def test_app_inputs_reject_unrelated_malformed_or_misrouted_commands(
     with pytest.raises(DesktopProtocolError, match=f"^{re.escape(error)}$"):
         await run(provider, command, app_id=APP_ID, state_id="state-1")
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_helper_boundary_normalizes_defaults_and_rejects_unresolved_element_ref() -> None:
+    """Helper boundary applies shared defaults, strips default click options, and rejects unresolved element_ref."""
+    provider = FakeProvider()
+    await execute_semantic_control(
+        provider,
+        _command(
+            "click_element",
+            parameters={**_TARGET, "element_index": 0, "click_count": 1, "modifiers": []},
+        ),
+        app_id=APP_ID,
+        state_id="state-1",
+    )
+    await execute_semantic_control(
+        provider,
+        _command("scroll_element", parameters={**_TARGET, "element_index": 2, "direction": "down"}),
+        app_id=APP_ID,
+        state_id="state-1",
+    )
+    await execute_fallback_control(
+        provider,
+        _command("click", parameters={**_TARGET, "x": 10, "y": 20, "click_count": 1, "modifiers": []}),
+        app_id=APP_ID,
+        state_id="state-1",
+    )
+    await execute_fallback_control(
+        provider,
+        _command("scroll", parameters={**_TARGET, "element_index": 2}),
+        app_id=APP_ID,
+        state_id="state-1",
+    )
+    await execute_fallback_control(
+        provider,
+        _command("scroll", parameters={**_TARGET, "element_index": 2, "direction": "up"}),
+        app_id=APP_ID,
+        state_id="state-1",
+    )
+    await execute_fallback_control(
+        provider,
+        _command("scroll", parameters={**_TARGET, "direction": "down"}),
+        app_id=APP_ID,
+        state_id="state-1",
+    )
+    assert provider.calls == [
+        ("click_element", (APP_ID, "state-1", 0)),
+        ("scroll_element", (APP_ID, "state-1", 2, "down", 1)),
+        ("click", (APP_ID, "state-1", 10, 20, "left")),
+        ("scroll", (APP_ID, "state-1", None, 1, 2)),
+        ("scroll", (APP_ID, "state-1", "up", 1, 2)),
+        ("scroll", (APP_ID, "state-1", "down", 1, None, None)),
+    ]
+
+    with pytest.raises(DesktopProtocolError, match=r"^Unexpected desktop parameters: element_ref\.$"):
+        await execute_semantic_control(
+            provider,
+            _command("click_element", parameters={**_TARGET, "element_ref": "ref-0"}),
+            app_id=APP_ID,
+            state_id="state-1",
+        )
+    with pytest.raises(DesktopProtocolError, match=r"^Unexpected desktop parameters: element_ref\.$"):
+        await execute_fallback_control(
+            provider,
+            _command("scroll", parameters={**_TARGET, "element_ref": "ref-0"}),
+            app_id=APP_ID,
+            state_id="state-1",
+        )

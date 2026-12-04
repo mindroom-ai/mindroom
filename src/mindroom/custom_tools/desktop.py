@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from itertools import count
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -27,8 +27,6 @@ from mindroom.desktop.input import (
     CLICK_MODIFIERS,
     DESKTOP_SCROLL_DIRECTIONS,
     PASTE_FORMATS,
-    normalize_click_modifiers,
-    normalize_key_chord,
 )
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media, download_encrypted_screenshot
 from mindroom.desktop.protocol import (
@@ -38,6 +36,7 @@ from mindroom.desktop.protocol import (
     DESKTOP_APP_CONTROL_ACTIONS,
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
+    DESKTOP_GUI_CONTROL_ACTIONS,
     DESKTOP_SAFE_KEYS,
     MAX_BATCH_STEP_WAIT_MS,
     MAX_BATCH_STEPS,
@@ -57,6 +56,7 @@ from mindroom.desktop.protocol import (
     desktop_wait_for_timeout_ms,
     desktop_wait_state,
     desktop_window_id,
+    normalize_gui_control_action,
     validate_batch_steps,
 )
 from mindroom.llm.media import Image
@@ -1366,22 +1366,19 @@ def _reject_unexpected_wait_arguments(action: str, arguments: _AppArguments) -> 
             ("role", arguments.role),
             ("state", arguments.state),
             ("timeout_ms", arguments.timeout_ms),
+            ("text", arguments.text),
         ]
-        if action not in {"type_text", "paste", "select_text"}:
-            checks.append(("text", arguments.text))
         rejected.extend(name for name, value in checks if value is not None)
-    if action not in {"click", "click_element"}:
-        if arguments.click_count != 1 or isinstance(arguments.click_count, bool):
-            rejected.append("click_count")
-        if arguments.modifiers is not None:
-            rejected.append("modifiers")
-    if action != "paste" and arguments.paste_format != "text":
+    if arguments.click_count != 1 or isinstance(arguments.click_count, bool):
+        rejected.append("click_count")
+    if arguments.modifiers is not None:
+        rejected.append("modifiers")
+    if arguments.paste_format != "text":
         rejected.append("format")
-    if action != "select_text":
-        if arguments.start is not None:
-            rejected.append("start")
-        if arguments.end is not None:
-            rejected.append("end")
+    if arguments.start is not None:
+        rejected.append("start")
+    if arguments.end is not None:
+        rejected.append("end")
     _reject_supplied(action, rejected)
 
 
@@ -1406,7 +1403,8 @@ def _action_parameters(
     settle_ms: int = 0,
     timeout_seconds: float = 30.0,
 ) -> dict[str, object]:
-    _reject_unexpected_wait_arguments(action, arguments)
+    if action not in DESKTOP_GUI_CONTROL_ACTIONS:
+        _reject_unexpected_wait_arguments(action, arguments)
     _reject_unexpected_app_state_filters(action, arguments)
     resolved_window_id = desktop_window_id(
         action,
@@ -1447,55 +1445,26 @@ def _action_parameters(
     return _stateful_action_parameters(action, app_id, arguments)
 
 
+_GUI_ENVELOPE_FIELDS = frozenset({"app", "state_id", "settle_ms"})
+
+
 def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArguments) -> dict[str, object]:
     current_state_id = _required_argument(arguments.state_id, name="state_id")
-    common: dict[str, object] = {"app": app_id, "state_id": current_state_id}
-    if action == "drag":
-        return {
-            **common,
-            **_drag_parameters(
-                arguments.start_x,
-                arguments.start_y,
-                arguments.end_x,
-                arguments.end_y,
-                arguments.duration_ms,
-            ),
-        }
-    if action in {"type_text", "paste", "keypress", "scroll"}:
-        if arguments.element_ref is not None:
-            common["element_ref"] = _required_argument(arguments.element_ref, name="element_ref")
-        if arguments.element_index is not None:
-            common["element_index"] = _required_index(arguments.element_index)
-    if action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
-        return _semantic_action_parameters(
-            action,
-            common=common,
-            element_index=arguments.element_index,
-            element_ref=arguments.element_ref,
-            value=arguments.value,
-            direction=arguments.direction,
-            pages=arguments.pages,
-            action_name=arguments.action_name,
-            click_count=arguments.click_count,
-            modifiers=arguments.modifiers,
-            text=arguments.text,
-            start=arguments.start,
-            end=arguments.end,
-        )
-    return _fallback_action_parameters(
-        action,
-        common=common,
-        x=arguments.x,
-        y=arguments.y,
-        button=arguments.button,
-        click_count=arguments.click_count,
-        modifiers=arguments.modifiers,
-        text=arguments.text,
-        paste_format=arguments.paste_format,
-        direction=arguments.direction,
-        pages=arguments.pages,
-        keys=arguments.keys,
-    )
+    raw: dict[str, object] = {}
+    for field_info in fields(arguments):
+        name = field_info.name
+        if name in _GUI_ENVELOPE_FIELDS:
+            continue
+        value = getattr(arguments, name)
+        default = _APP_ARGUMENT_DEFAULTS.get(name)
+        if value == default and type(value) is type(default):
+            continue
+        if name == "modifiers" and action in {"click", "click_element"} and isinstance(value, list) and not value:
+            continue
+        if name == "pages" and action not in {"scroll", "scroll_element"} and type(value) is int and value == 1:
+            continue
+        raw["format" if name == "paste_format" else name] = value
+    return {"app": app_id, "state_id": current_state_id, **normalize_gui_control_action(action, raw)}
 
 
 def _wait_for_parameters(
@@ -1575,192 +1544,8 @@ def _app_read_or_launch_parameters(
     return parameters
 
 
-def _validated_click_options(click_count: int, modifiers: list[str] | None) -> dict[str, object]:
-    options: dict[str, object] = {}
-    validated_count = _bounded_integer(click_count, name="click_count", minimum=1, maximum=3)
-    if validated_count != 1:
-        options["click_count"] = validated_count
-    if modifiers is not None:
-        normalized = normalize_click_modifiers(modifiers)
-        if normalized:
-            options["modifiers"] = list(normalized)
-    return options
-
-
-def _semantic_action_parameters(
-    action: str,
-    *,
-    common: dict[str, object],
-    element_index: int | None,
-    element_ref: str | None,
-    value: str | None,
-    direction: str | None,
-    pages: int | None,
-    action_name: str | None,
-    click_count: int = 1,
-    modifiers: list[str] | None = None,
-    text: str | None = None,
-    start: int | None = None,
-    end: int | None = None,
-) -> dict[str, object]:
-    if element_ref is not None:
-        reference: dict[str, object] = {"element_ref": _required_argument(element_ref, name="element_ref")}
-        if element_index is not None:
-            reference["element_index"] = _required_index(element_index)
-    else:
-        reference = {"element_index": _required_index(element_index)}
-    if action == "click_element":
-        return {**common, **reference, **_validated_click_options(click_count, modifiers)}
-    if action == "set_value":
-        return {
-            **common,
-            **reference,
-            "value": _value_argument(value),
-        }
-    if action == "scroll_element":
-        return {
-            **common,
-            **reference,
-            "direction": _required_direction(direction),
-            "pages": _validated_pages(1 if pages is None else pages),
-        }
-    if action == "select_text":
-        has_range = start is not None or end is not None
-        if (text is None) == (not has_range):
-            msg = "select_text requires either text or both start and end."
-            raise ValueError(msg)
-        if text is not None:
-            return {**common, **reference, "text": _required_argument(text, name="text")}
-        if start is None or end is None:
-            msg = "select_text requires both start and end."
-            raise ValueError(msg)
-        validated_start = _bounded_integer(start, name="start", minimum=0)
-        validated_end = _bounded_integer(end, name="end", minimum=validated_start)
-        return {**common, **reference, "start": validated_start, "end": validated_end}
-    return {
-        **common,
-        **reference,
-        "action_name": _required_argument(action_name, name="action_name"),
-    }
-
-
-def _fallback_action_parameters(
-    action: str,
-    *,
-    common: dict[str, object],
-    x: int | None,
-    y: int | None,
-    button: str,
-    click_count: int = 1,
-    modifiers: list[str] | None = None,
-    text: str | None,
-    paste_format: str = "text",
-    direction: str | None,
-    pages: int | None,
-    keys: list[str] | None,
-) -> dict[str, object]:
-    if action in {"click", "double_click", "hover"}:
-        if x is None or y is None:
-            msg = f"{action} requires normalized x and y coordinates."
-            raise ValueError(msg)
-        if button not in {"left", "middle", "right"}:
-            msg = "click button must be left, middle, or right."
-            raise ValueError(msg)
-        return {
-            **common,
-            "x": _normalized_coordinate(x, name="x"),
-            "y": _normalized_coordinate(y, name="y"),
-            **({"button": button} if action != "hover" else {}),
-            **(_validated_click_options(click_count, modifiers) if action == "click" else {}),
-        }
-    if action == "type_text":
-        return {**common, "text": _required_argument(text, name="text")}
-    if action == "paste":
-        if paste_format not in PASTE_FORMATS:
-            msg = "paste format must be text, md, or html."
-            raise ValueError(msg)
-        return {**common, "text": _required_argument(text, name="text"), "format": paste_format}
-    if action == "scroll":
-        return _scroll_fallback_parameters(common=common, direction=direction, pages=pages, x=x, y=y)
-    if action == "keypress":
-        return {**common, "keys": _validated_keys(keys)}
-    msg = f"Unsupported fallback desktop action: {action}."
-    raise ValueError(msg)
-
-
-def _scroll_fallback_parameters(
-    *,
-    common: dict[str, object],
-    direction: str | None,
-    pages: int | None,
-    x: int | None,
-    y: int | None,
-) -> dict[str, object]:
-    if "element_ref" in common or "element_index" in common:
-        if x is not None or y is not None:
-            msg = "scroll cannot combine element_ref/element_index with x or y coordinates."
-            raise ValueError(msg)
-        if direction is None:
-            if pages is not None:
-                msg = "scroll pages requires direction."
-                raise ValueError(msg)
-            return common
-        return {
-            **common,
-            "direction": _required_direction(direction),
-            "pages": _validated_pages(1 if pages is None else pages),
-        }
-    return {**common, **_scroll_parameters(direction=direction, pages=1 if pages is None else pages, x=x, y=y)}
-
-
-def _scroll_parameters(
-    *,
-    direction: str | None,
-    pages: int,
-    x: int | None,
-    y: int | None,
-) -> dict[str, object]:
-    parameters: dict[str, object] = {
-        "direction": _required_direction(direction),
-        "pages": _validated_pages(pages),
-    }
-    if x is None and y is None:
-        return parameters
-    if x is None or y is None:
-        msg = "scroll x and y must be supplied together."
-        raise ValueError(msg)
-    parameters.update(
-        {
-            "x": _normalized_coordinate(x, name="x"),
-            "y": _normalized_coordinate(y, name="y"),
-        },
-    )
-    return parameters
-
-
-def _drag_parameters(
-    start_x: int | None,
-    start_y: int | None,
-    end_x: int | None,
-    end_y: int | None,
-    duration_ms: int,
-) -> dict[str, object]:
-    values = {"start_x": start_x, "start_y": start_y, "end_x": end_x, "end_y": end_y}
-    if any(value is None for value in values.values()):
-        msg = "drag requires start_x, start_y, end_x, and end_y within the same app window."
-        raise ValueError(msg)
-    if type(duration_ms) is not int or not 100 <= duration_ms <= 2000:
-        msg = "drag duration_ms must be between 100 and 2000."
-        raise ValueError(msg)
-    return {
-        **{name: _normalized_coordinate(value, name=name) for name, value in values.items() if value is not None},
-        "duration_ms": duration_ms,
-    }
-
-
 _ARGUMENT_MAX_LENGTHS = {
     "text": 2000,
-    "value": 2000,
     "path": _MAX_LOCAL_PATH_LENGTH,
 }
 
@@ -1774,51 +1559,6 @@ def _required_argument(value: str | None, *, name: str) -> str:
         msg = f"Desktop argument {name} must not exceed {max_length} characters."
         raise ValueError(msg)
     return value
-
-
-def _value_argument(value: str | None) -> str:
-    if value is None:
-        msg = "Desktop action requires value."
-        raise ValueError(msg)
-    if len(value) > 2000:
-        msg = "Desktop argument value must not exceed 2000 characters."
-        raise ValueError(msg)
-    return value
-
-
-def _required_index(element_index: int | None) -> int:
-    if isinstance(element_index, bool) or not isinstance(element_index, int) or element_index < 0:
-        msg = "Desktop action requires a non-negative integer element_index."
-        raise ValueError(msg)
-    return element_index
-
-
-def _required_direction(direction: str | None) -> str:
-    if direction not in DESKTOP_SCROLL_DIRECTIONS:
-        msg = "Desktop action direction must be up, down, left, or right."
-        raise ValueError(msg)
-    return direction
-
-
-def _validated_pages(pages: int) -> int:
-    if isinstance(pages, bool) or not isinstance(pages, int) or not 1 <= pages <= 10:
-        msg = "Desktop action pages must be an integer between 1 and 10."
-        raise ValueError(msg)
-    return pages
-
-
-def _normalized_coordinate(value: int, *, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1000:
-        msg = f"Desktop action {name} must be an integer between 0 and 1000."
-        raise ValueError(msg)
-    return value
-
-
-def _validated_keys(keys: list[str] | None) -> list[str]:
-    if keys is None:
-        msg = "Desktop action keys must contain a safe app-local key chord."
-        raise ValueError(msg)
-    return list(normalize_key_chord(keys))
 
 
 def _error_result(action: str, message: str) -> ToolValue:
