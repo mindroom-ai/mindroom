@@ -195,7 +195,12 @@ class NativeDesktopHost:
             "helper": helper,
             "permissions": permissions,
             "capabilities": list(_CAPABILITIES),
-            "device": {"helper": helper, "permissions": permissions, "extension_peer": extension_summary},
+            "device": {
+                "helper": helper,
+                "permissions": permissions,
+                "extension_peer": extension_summary,
+                "legacy_unclaimed": self._slots.has_unclaimed_legacy(),
+            },
             "accounts": accounts,
         }
 
@@ -228,7 +233,14 @@ class NativeDesktopHost:
                 await self._stop_all(account_key)
                 return {"status": self.status()}
             create = action in {"configure", "upsert_controller"}
-            slot = self._slots.resolve(account_key, create=create)
+            legacy = False
+            if action == "remove_controller" and "legacy" in parameters:
+                legacy = _optional_bool(parameters, "legacy")
+                parameters = {key: value for key, value in parameters.items() if key != "legacy"}
+            if legacy:
+                slot = self._slots.resolve_legacy_for_revocation(account_key)
+            else:
+                slot = self._slots.resolve(account_key, create=create)
             # Only publish a new keyed config after the first save succeeds.
             result = await self._dispatch_account(slot, action, parameters)
             if create and account_key is not None and slot is not self._slots.legacy:

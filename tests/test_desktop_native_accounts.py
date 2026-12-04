@@ -15,7 +15,13 @@ import pytest
 
 from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key, normalize_homeserver_url
-from mindroom.desktop.native_config import load_native_config, native_config_path, save_native_config
+from mindroom.desktop.native_config import (
+    NativeBrowserConfig,
+    NativeDesktopConfig,
+    load_native_config,
+    native_config_path,
+    save_native_config,
+)
 from mindroom.desktop.native_host import (
     NativeBridgeRuntime,
     NativeDesktopHost,
@@ -48,7 +54,7 @@ from tests.test_desktop_shell import wait_pending
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.desktop.native_config import NativeControllerEntry, NativeDesktopConfig
+    from mindroom.desktop.native_config import NativeControllerEntry
 
 _HOME = "https://example.org"
 _ALICE = "@alice:example.org"
@@ -197,6 +203,7 @@ async def test_legacy_account_stays_in_place_and_new_account_is_discovered(tmp_p
         "helper": status["helper"],
         "permissions": status["permissions"],
         "extension_peer": host.extension_hub.status_summary(),
+        "legacy_unclaimed": False,
     }
     with pytest.raises(NativeProtocolError) as caught:
         await restarted.handle(_request("start"))
@@ -368,6 +375,7 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
     host = NativeDesktopHost(_paths(tmp_path), helper_version="1")
     key = desktop_account_key(_HOME, _ALICE)
     assert _accounts(host) == {}
+    assert cast("dict[str, object]", host.status()["device"])["legacy_unclaimed"] is False
     for action in ("status", "dashboard_configuration", "import_setup", "request_permission"):
         with pytest.raises(NativeProtocolError) as invalid:
             await host.handle(_request(action, account_key=key))
@@ -386,6 +394,110 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
         await host.handle(_request("stop", all=True, account_key=key))
     assert combined.value.code == "invalid_request"
     assert _accounts(host) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_session", "corrupt_binding"),
+    [(False, False), (True, True), (False, True)],
+    ids=["missing-session", "corrupt-binding", "both"],
+)
+async def test_remove_unclaimed_legacy_controller_with_a_keyed_sibling(
+    tmp_path: Path,
+    *,
+    has_session: bool,
+    corrupt_binding: bool,
+) -> None:
+    """Full legacy revocation remains available without touching a running keyed sibling."""
+    paths = _paths(tmp_path)
+    bob = desktop_account_key(_HOME, _BOB)
+    session = desktop_session_path(paths)
+    legacy_config = native_config_path(tmp_path)
+    config = _config_payload() | {
+        "browser": {"enabled": True, "executable_path": None, "user_data_dir": None, "timeout_seconds": 81},
+        "files": {"roots": [str(tmp_path)]},
+        "shell": {"enabled": True},
+    }
+    save_native_config(legacy_config, NativeDesktopConfig.from_payload(config), expected_revision=0)
+    binding = session.with_name("legacy_account_key.json")
+    if has_session:
+        save_desktop_session(session, DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
+    if corrupt_binding:
+        binding.write_text("not a valid binding")
+
+    bob_root = session.parent / "accounts" / bob
+    bob_config = native_config_path(bob_root)
+    save_native_config(bob_config, NativeDesktopConfig.from_payload(_config_payload()), expected_revision=0)
+    bob_session = desktop_session_path(_paths(bob_root))
+    save_desktop_session(bob_session, DesktopMatrixSession(_HOME, _BOB, "BOB", "fixture-token"))
+
+    runtime = FakeRuntime()
+    host = NativeDesktopHost(
+        paths,
+        helper_version="1",
+        dependencies=NativeHostDependencies(runtime_factory=lambda *_: runtime),
+    )
+    try:
+        await host.handle(_request("start", account_key=bob))
+        sibling_files = (bob_config.read_bytes(), bob_session.read_bytes())
+        status = cast("dict[str, Any]", host.status())
+        assert status["accounts"].keys() == {bob}
+        assert status["pairing"]["session_state"] == ("invalid" if corrupt_binding else "missing")
+        [controller] = status["config"]["controllers"]
+        params = {"expected_revision": status["config"]["revision"], "controller_key": controller["controller_key"]}
+        for selector in ({}, {"legacy": False}):
+            with pytest.raises(NativeProtocolError) as ambiguous:
+                await host.handle(_request("remove_controller", **params, **selector))
+            assert ambiguous.value.code == "account_key_required"
+
+        revoked = cast(
+            "dict[str, Any]",
+            (await host.handle(_request("remove_controller", legacy=True, **params)))["status"],
+        )
+        assert status["device"]["legacy_unclaimed"] is True
+        assert revoked["config"]["controllers"] == []
+        assert revoked["pairing"]["state"] == "unpaired"
+        assert revoked["bridge"]["state"] == "stopped"
+        assert revoked["bridge"]["last_error"] is None
+        assert not binding.exists()
+        assert revoked["device"]["legacy_unclaimed"] is (not has_session)
+        assert revoked["pairing"]["session_state"] == ("ready" if has_session else "missing")
+        saved = load_native_config(legacy_config)
+        assert not saved.enabled
+        assert not saved.has_local_capability
+        assert saved.browser == NativeBrowserConfig()
+        assert revoked["accounts"][bob] == status["accounts"][bob]
+        assert (bob_config.read_bytes(), bob_session.read_bytes()) == sibling_files
+        assert runtime.stopped == 0
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_remove_controller_validates_the_legacy_selector(tmp_path: Path) -> None:
+    """Only unclaimed legacy storage can use the override, and only for controller removal."""
+    paths = _paths(tmp_path)
+    save_desktop_session(desktop_session_path(paths), DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
+    host = NativeDesktopHost(paths, helper_version="1")
+    alice = desktop_account_key(_HOME, _ALICE)
+    await host.handle(_request("configure", account_key=alice, expected_revision=0, config=_config_payload()))
+    [controller] = _accounts(host)[alice]["config"]["controllers"]
+    params = {"expected_revision": 1, "controller_key": controller["controller_key"]}
+    with pytest.raises(NativeProtocolError, match="when the legacy desktop account has a known identity") as claimed:
+        await host.handle(_request("remove_controller", legacy=True, **params))
+    assert claimed.value.code == "account_key_required"
+    with pytest.raises(NativeProtocolError, match="Specify either account_key or legacy, not both") as mixed:
+        await host.handle(_request("remove_controller", account_key=alice, legacy=True, **params))
+    assert mixed.value.code == "invalid_request"
+    with pytest.raises(NativeProtocolError, match="legacy must be a boolean") as invalid:
+        await host.handle(_request("remove_controller", legacy="true", **params))
+    assert invalid.value.code == "invalid_request"
+    with pytest.raises(NativeProtocolError, match="parameters are missing or unsupported") as unsupported:
+        await host.handle(_request("set_allowed_apps", legacy=True, expected_revision=1, allowed_app_ids=[]))
+    assert unsupported.value.code == "invalid_request"
+
+    await host.handle(_request("remove_controller", account_key=alice, legacy=False, **params))
+    assert _accounts(host)[alice]["config"]["controllers"] == []
 
 
 @pytest.mark.asyncio

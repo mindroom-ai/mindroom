@@ -358,10 +358,15 @@ class DesktopAccountSlots:
         self.legacy.account_key = None
         self.legacy._binding_error = None
 
+    def has_unclaimed_legacy(self) -> bool:
+        """Whether a configured legacy root has no known account key."""
+        slot = self.legacy
+        return slot.account_key is None and (slot.active or slot._has_saved_data)
+
     def configured(self) -> list[DesktopAccountSlot]:
         """Return configured slots in deterministic primary-first order."""
         named = [self.accounts[key] for key in sorted(self.accounts) if self.accounts[key] is not self.legacy]
-        if self.legacy.account_key is not None or self.legacy.active or self.legacy._has_saved_data:
+        if self.legacy.account_key is not None or self.has_unclaimed_legacy():
             return [self.legacy, *named]
         return named
 
@@ -385,6 +390,17 @@ class DesktopAccountSlots:
                 "Specify account_key when multiple desktop accounts are configured.",
             )
         return next(iter(configured), self.legacy)
+
+    def resolve_legacy_for_revocation(self, account_key: str | None) -> DesktopAccountSlot:
+        """Route controller removal to legacy storage even if it has no account key."""
+        if account_key is not None:
+            raise NativeProtocolError("invalid_request", "Specify either account_key or legacy, not both.")
+        if self.legacy.account_key is not None:
+            raise NativeProtocolError(
+                "account_key_required",
+                "Specify account_key when the legacy desktop account has a known identity.",
+            )
+        return self.legacy
 
     def login_target(self, account_key: str, *, scoped: bool, replace_existing: bool) -> DesktopAccountSlot:
         """Select a slot without creating a second account for clients that cannot route to it."""
