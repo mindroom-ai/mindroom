@@ -354,7 +354,8 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         state.record,
         scope_fold,
         request_size.tokens,
-        live_request,
+        # Size the lead request with staged input, but do not let a summary fork read it yet.
+        replace(live_request, messages=tuple(state.history_messages)) if state.staged_message_ids else live_request,
         # The rewritten request replays no checkpoint, which the summary replaced.
         lambda rewritten: compaction.model.request_tokens(
             replace(state.request(rewritten), native_compaction=None),

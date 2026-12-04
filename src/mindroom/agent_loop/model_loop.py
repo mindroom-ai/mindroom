@@ -124,6 +124,15 @@ class LoopState:
     request_template: ModelRequest
     max_tool_calls_per_turn: int | None = None
     model_call_budget: ModelCallBudget | None = None
+    # Input included in request sizing but not yet observed by a lead request.
+    staged_message_ids: set[str] = field(default_factory=set)
+
+    @property
+    def history_messages(self) -> Sequence[Message]:
+        """Messages eligible for summaries or checkpoints, without unsent input."""
+        if not self.staged_message_ids:
+            return self.messages
+        return [message for message in self.messages if message.id not in self.staged_message_ids]
 
     @property
     def can_request(self) -> bool:

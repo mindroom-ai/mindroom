@@ -285,10 +285,11 @@ class _OpenSession:
 @dataclass(slots=True)
 class _TurnControl:
     task: asyncio.Task[Any]
+    send_finished: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
     steering: SteeringMailbox[str] = field(default_factory=SteeringMailbox)
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
     # A note is visible to compaction before it is acknowledged at request start.
-    staged: tuple[list[Message], Message, int] | None = None
+    staged: tuple[LoopState, str, int] | None = None
 
     async def before_compaction(self, state: LoopState) -> SendRequest:
         if notes := self.steering.peek():
@@ -298,19 +299,23 @@ class _TurnControl:
                 content=f"[Steering update]\n{update}",
                 meta=MessageMeta(parent_steering=True),
             )
-            self.staged = state.messages, message, len(notes)
+            self.staged = state, message.id, len(notes)
+            state.staged_message_ids.add(message.id)
             state.messages.append(message)
         return SendRequest()
 
     def request_started(self) -> None:
         if self.staged is not None:
-            self.steering.drain(self.staged[2])
+            state, message_id, count = self.staged
+            state.staged_message_ids.remove(message_id)
+            self.steering.drain(count)
             self.staged = None
 
     def discard_unsent(self) -> None:
         if self.staged is not None:
-            messages, unsent, _count = self.staged
-            messages[:] = [message for message in messages if message.id != unsent.id]
+            state, message_id, _count = self.staged
+            state.messages[:] = [message for message in state.messages if message.id != message_id]
+            state.staged_message_ids.remove(message_id)
             self.staged = None
 
     async def continue_after_text(self, _state: LoopState, _turn: TurnCompleted) -> TextContinuation:
@@ -405,7 +410,7 @@ class HeadlessSession:
             if (active := self._active) is not None and active.task is not asyncio.current_task():
                 active.settle()
                 active.task.cancel()
-                await wait_for_future_until_complete(asyncio.gather(active.task, return_exceptions=True))
+                await wait_for_future_until_complete(active.send_finished)
         finally:
             await run_coroutine_until_complete(opened.stack.aclose())
 
@@ -468,6 +473,7 @@ class HeadlessSession:
         finally:
             undelivered = control.steering.close()
             self._active = None
+            control.send_finished.set_result(None)
         metadata = result.run_metadata
         error = ai_run_error_from_metadata(metadata) or (
             result.failed.error_info if result.failed is not None else None

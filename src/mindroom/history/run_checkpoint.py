@@ -96,7 +96,7 @@ def checkpoint_hooks(
 
     async def checkpoint(state: LoopState) -> None:
         # The run's task waits here, so nothing changes the live record and messages the copy shares.
-        run = replace(state.record, messages=list(state.messages))
+        run = replace(state.record, messages=list(state.history_messages))
         try:
             outcome = await save_run_checkpoint(store, session, run)
         except Exception:

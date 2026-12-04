@@ -15,6 +15,7 @@ from mindroom.agent_cli.lifetime import CliTurnLifetime
 from mindroom.delegation.steering import MAX_PENDING_STEERS, MAX_STEERING_CHARS
 from mindroom.headless import HeadlessConfigError, run_turn
 from mindroom.llm.errors import ProviderUnavailable
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted, UsageReported
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
@@ -561,6 +562,109 @@ async def test_steering_is_sized_with_the_next_request(
             assert len(model.requests) == 3
             assert note in _sent(model.requests[-1], "user")
             assert all(message.role != "tool" for message in model.requests[-1].messages)
+
+
+@pytest.mark.asyncio
+async def test_session_exit_does_not_wait_for_the_send_callers_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The send's caller may depend on the session closing after its send was cancelled."""
+    started, model_closed, session_closed = (asyncio.Event() for _ in range(3))
+
+    async def hold() -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            model_closed.set()
+
+    install_model_providers(monkeypatch, {"default": ScriptedModel([[Await(hold)]])})
+    session = headless.HeadlessSession(_config(tools=[]), agent="coder", storage=tmp_path)
+
+    async def worker() -> None:
+        try:
+            await session.send("Wait")
+        finally:
+            # Bound the wait so a regression surfaces as a failed assertion rather than hanging pytest.
+            async with asyncio.timeout(5):
+                await session_closed.wait()
+
+    task: asyncio.Task[None] | None = None
+    try:
+        async with session:
+            task = asyncio.create_task(worker())
+            await started.wait()
+        assert model_closed.is_set()
+        assert not task.done()
+    finally:
+        session_closed.set()
+        if task is not None:
+            [outcome] = await asyncio.gather(task, return_exceptions=True)
+    assert isinstance(outcome, asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_during_warm_compaction_does_not_commit_unsent_steering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A warm fork summarizes the tool exchange without seeing the steer staged for the next lead request."""
+    drawing, finish_drawing, forking, finish_fork = (asyncio.Event() for _ in range(4))
+    note = "Make the caption rhyme."
+    summary = Message(role="assistant", content="The requested drawing was produced.")
+
+    async def draw() -> str:
+        drawing.set()
+        await finish_drawing.wait()
+        return "picture"
+
+    async def summarize() -> None:
+        # The summary echoes the note if the fork has read it, exposing a durable leak on replay.
+        if note in _sent(model.requests[-1]):
+            summary.content = f"{summary.content} {note}"
+        forking.set()
+        await finish_fork.wait()
+
+    toolkit = Toolkit(name="drawing", tools=[draw])
+    model = ScriptedModel(
+        [
+            calls(tool_call("draw", "drawing")),
+            [Await(summarize), TurnCompleted(message=summary, stop_reason="end")],
+            answer("Continued"),
+        ],
+    )
+    size = model.request_tokens
+
+    def size_for_fold(request: ModelRequest, *, start: int = 0) -> int:
+        if note in _sent(request) and any(message.role == "tool" for message in request.messages):
+            return 32_000
+        return size(request, start=start)
+
+    monkeypatch.setattr(model, "request_tokens", size_for_fold)
+    install_model_providers(monkeypatch, {"default": model, "summary": ScriptedModel([])})
+    config = _config(tools=[toolkit.name])
+    config["models"]["default"]["context_window"] = 32_000
+    config["models"]["summary"] = {"provider": "openai", "id": "summary", "context_window": 100_000}
+    config["defaults"]["compaction"] = {"enabled": True, "model": "summary", "reserve_tokens": 500}
+    async with headless.HeadlessSession(config, agent="coder", storage=tmp_path, toolkits=[toolkit]) as session:
+        send = asyncio.create_task(session.send("Draw a picture"))
+        await drawing.wait()
+        session.steer(note)
+        finish_drawing.set()
+        await asyncio.wait_for(forking.wait(), timeout=10)
+        assert session.interrupt()
+        finish_fork.set()
+        stopped = await send
+        assert (stopped.stop_reason, stopped.model_calls, stopped.undelivered_steers) == ("interrupted", 1, (note,))
+        assert (await session.send("Continue")).text == "Continued"
+
+    _, fork, replay = model.requests
+    [compacted] = [message for message in replay.messages if message.meta.compaction_summary == "scope"]
+    assert "The requested drawing was produced." in compacted.get_content_string()
+    assert note not in compacted.get_content_string()
+    assert note not in _sent(fork)
+    assert note not in _sent(replay)
 
 
 @pytest.mark.asyncio
