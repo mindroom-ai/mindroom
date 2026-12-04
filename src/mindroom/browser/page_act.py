@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from asyncio import sleep
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.browser.browser_settle import browser_settle_scope
@@ -258,7 +259,8 @@ async def _dispatch_type_act(tab: BrowserTabState, request: Mapping[str, Any]) -
 
 async def _dispatch_wait_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
     if "timeMs" in request:
-        await tab.page.wait_for_timeout(request["timeMs"])
+        # Let the caller's deadline bound the delay without overflowing a Chromium timer.
+        await sleep(request["timeMs"] / 1000)
     elif (text := clean_str(request.get("text"))) is not None:
         await tab.page.wait_for_selector(f"text={text}", state="visible", timeout=DEFAULT_TIMEOUT_MS)
     elif (text_gone := clean_str(request.get("textGone"))) is not None:

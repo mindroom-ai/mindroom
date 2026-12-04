@@ -2641,6 +2641,30 @@ async def test_browser_capture_during_prompt_is_a_failed_bridge_call(
 
 
 @pytest.mark.asyncio
+async def test_pdf_write_failure_is_a_definite_bridge_error(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rendering a PDF does not make an output directory failure an unknown mutation."""
+    (tmp_path / "pdfs").touch()
+    page = _FakePage()
+    browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, page)
+    bridge = browser_bridge(browser)
+    started = await browser.execute("start", {})
+
+    await _handle(bridge, _event(_browser_action("pdf", targetId=started.payload["activeTargetId"])))
+
+    response = _response(transport)
+    assert not response.ok
+    assert "Could not save the desktop browser PDF" in (response.error or "")
+    assert ("pdf",) in page.actions
+    assert "action_outcome" not in response.result
+    assert "path" not in response.result
+
+
+@pytest.mark.asyncio
 async def test_disallowed_app_is_rejected_before_provider_access(transport: AsyncMock) -> None:
     """Payload parameters cannot broaden the exact local app allowlist."""
     provider = FakeProvider()

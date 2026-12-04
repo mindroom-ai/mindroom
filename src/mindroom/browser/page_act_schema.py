@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.browser.browser_settle import normalize_settle_ms
 from mindroom.browser.page_snapshot import (
-    DEFAULT_TIMEOUT_MS,
     BrowserTabState,
     capture_snapshot,
     clean_str,
@@ -377,8 +376,8 @@ def _validate_wait(request: Mapping[str, Any]) -> None:
         raise ValueError(msg)
     if "timeMs" in conditions:
         delay = request["timeMs"]
-        if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= DEFAULT_TIMEOUT_MS:
-            msg = f"wait request.timeMs must be an integer from 0 to {DEFAULT_TIMEOUT_MS}"
+        if isinstance(delay, bool) or not isinstance(delay, int) or delay < 0:
+            msg = "wait request.timeMs must be a non-negative integer"
             raise ValueError(msg)
     elif conditions:
         key = next(iter(conditions))

@@ -307,7 +307,8 @@ Enabling the browser extension grants access to every attachable tab and the sig
 In extension mode, `tabs` lists open tabs without attaching the debugger, while tab-level reads such as `snapshot` and `screenshot` attach `chrome.debugger` on demand to the tab identified by its `targetId`.
 An agent does not need you to attach an eligible tab first.
 Mutating browser actions (`browser_control`) require an active local control lease.
-**Pause** in the extension toolbar detaches debugger sessions and blocks agent tab operations, including closing and activating tabs; tab listing and disconnect cleanup still work.
+**Pause** in the extension toolbar detaches debugger sessions and blocks agents from closing or activating tabs, even during disconnect cleanup.
+While paused, agents can list tabs only if the helper already has an active browser connection.
 **Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
 A timeout in the desktop app does not confirm that detachment has completed.
 

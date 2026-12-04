@@ -889,7 +889,6 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     assert ("drag", "#submit", "#email") in page.actions
     assert ("select", "#country", ["NL"]) in page.actions
     assert ("resize", {"width": 1024, "height": 768}) in page.actions
-    assert ("wait_ms", 10) in page.actions
 
     # Conflicting targetIds fail closed before dispatch.
     with pytest.raises(PlaywrightBrowserError, match="Conflicting targetId"):
@@ -961,10 +960,9 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     ("fields", "message"),
     [
         ({"selector": "#missing"}, "unsupported request keys: selector"),
-        ({"timeMs": True}, "timeMs must be an integer"),
-        ({"timeMs": -1}, "timeMs must be an integer"),
-        ({"timeMs": 1.5}, "timeMs must be an integer"),
-        ({"timeMs": 10**9}, "timeMs must be an integer"),
+        ({"timeMs": True}, "timeMs must be a non-negative integer"),
+        ({"timeMs": -1}, "timeMs must be a non-negative integer"),
+        ({"timeMs": 1.5}, "timeMs must be a non-negative integer"),
         ({"text": " "}, "text must be a non-empty string"),
         ({"textGone": None}, "textGone must be a non-empty string"),
         ({"timeMs": 0, "text": "Ready"}, "accepts only one"),
@@ -992,6 +990,28 @@ async def test_wait_validation_rejects_bad_steps_before_batch_dispatch(
                 {"targetId": target_id, "request": {"kind": "batch", "steps": [{"kind": "press", "key": "a"}, wait]}},
             )
         assert not page.actions
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_timed_wait_can_exceed_selector_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plain delay can use the whole browser call budget, not just the selector timeout."""
+    delay = AsyncMock()
+    monkeypatch.setattr("mindroom.browser.page_act.sleep", delay, raising=False)
+    provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    provider._context = _FakeContext([_FakePage()])
+    await provider.sync_contexts()
+    try:
+        result = await provider.execute(
+            "act",
+            {
+                "targetId": next(iter(provider.registry.tabs)),
+                "request": {"kind": "wait", "timeMs": 45_000, "observation": "none"},
+            },
+        )
+        assert result.payload["status"] == "ok"
+        delay.assert_awaited_once_with(45)
     finally:
         await provider.close()
 

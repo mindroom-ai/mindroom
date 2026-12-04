@@ -522,8 +522,8 @@ async function detachTabDebugger(tabId, notifyHub = false) {
 }
 
 async function detachAllTabs(notifyHub = false, { closeAgentTabs: shouldCloseAgentTabs = false } = {}) {
-  const candidates = shouldCloseAgentTabs ? Array.from(agentCreatedTabs) : null;
-  attachmentEpoch += 1;
+  const candidates = shouldCloseAgentTabs && !paused ? Array.from(agentCreatedTabs) : null;
+  const epoch = ++attachmentEpoch;
   for (const pending of pendingAttachments.values()) pending.retired = true;
   const tabIds = Array.from(attachedTabs);
   attachedTabs.clear();
@@ -535,7 +535,7 @@ async function detachAllTabs(notifyHub = false, { closeAgentTabs: shouldCloseAge
       sendMessage({ t: "event", method: "chrome.debugger.onDetach", params: [{ tabId }, "canceled_by_user"] });
     }
   }
-  return candidates ? removeOwnedTabs(candidates) : { removedTabIds: [] };
+  return candidates && !paused && epoch === attachmentEpoch ? removeOwnedTabs(candidates) : { removedTabIds: [] };
 }
 
 async function activateTabAndWindow(tabId) {
@@ -580,9 +580,9 @@ async function handleRpc(method, params = {}) {
     }
     case "tabs.detach": {
       const { tabId } = params;
-      const owner = params.closeAgentTab === true && agentCreatedTabs.get(tabId);
+      const owner = !paused && params.closeAgentTab === true && agentCreatedTabs.get(tabId);
       await detachTabDebugger(tabId);
-      return owner ? removeOwnedTabs([[tabId, owner]]) : {};
+      return owner && !paused && epoch === attachmentEpoch ? removeOwnedTabs([[tabId, owner]]) : {};
     }
     case "tabs.detachAll":
       return detachAllTabs(false, { closeAgentTabs: params?.closeAgentTabs === true });

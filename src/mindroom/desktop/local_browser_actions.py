@@ -432,7 +432,11 @@ async def _run_pdf(host: LocalBrowserActionHost, parameters: dict[str, object]) 
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="pdf")
     pdf_bytes = await host.run_dispatched("pdf", pc.capture_pdf(tab))
-    output_path = await run_blocking_until_complete(write_pdf_artifact, host.output_dir, pdf_bytes)
+    try:
+        output_path = await run_blocking_until_complete(write_pdf_artifact, host.output_dir, pdf_bytes)
+    except OSError as exc:
+        msg = f"Could not save the desktop browser PDF: {exc.strerror or exc}."
+        raise PlaywrightBrowserError(msg) from exc
     return BrowserProviderResult(
         {
             **host.base_payload("pdf", running=True),
