@@ -1854,23 +1854,58 @@ async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decis
         sender_id=_ALICE,
         card_event_id=card.card_event_id,
         status="denied" if decision == "denied" else "approved",
+        reason="Not this time." if decision == "denied" else None,
         authorize_responder=lambda _: True,
     )
     assert resolved.recorded_status == ("denied" if decision == "denied" else "approved")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("decision", ["approved", "denied", "expired", "stale", "scope-changed", "stop", "policy-only"])
-async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR0915 - full review-to-routing flow
+@pytest.mark.parametrize(
+    "decision",
+    [
+        "approved",
+        "denied",
+        "expired",
+        "system-denied",
+        "stale",
+        "scope-changed",
+        "stop",
+        "policy-only",
+        "labels",
+        "restrict",
+    ],
+)
+async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C901, PLR0912, PLR0915 - full review-to-routing flow
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     decision: str,
 ) -> None:
-    """The actual generic card reviews the toggle; approval changes routing but never re-saves the key."""
+    """The generic card reviews the exact edits; approval saves them without touching the key."""
     tool, context = _asking(tmp_path, services={})
     manager = get_runtime_credentials_manager(context.runtime_paths)
     target = worker_target()
-    _save_mine(manager, "github-acme", _GITHUB_ACME, {})
+    started = {**_GITHUB_ACME}
+    patch: dict[str, object] = _EDIT
+    expected_review = {
+        "service": "github-acme",
+        "restrict_to_rules": "true → false",
+        "effect": "Other requests to these hosts may now pass, possibly with another service's key or account; "
+        "this key's destinations do not change.",
+    }
+    if decision == "labels":
+        started.update(display_name=None, description="old")
+        patch = {"display_name": "x", "description": "new"}
+        expected_review = {"service": "github-acme", "display_name": 'null → "x"', "description": '"old" → "new"'}
+    if decision == "restrict":
+        started["restrict_to_rules"] = False
+        patch = {"restrict_to_rules": True}
+        expected_review.update(
+            restrict_to_rules="false → true",
+            effect="Requests to these hosts outside this service's rules will be blocked.",
+        )
+    _save_mine(manager, "github-acme", started, {})
+    should_save = decision in {"approved", "labels", "restrict"}
 
     def stored_entry() -> dict[str, object]:
         document = load_egress_document(manager, target, USER_SERVICES_CREDENTIAL_SERVICE)
@@ -1887,7 +1922,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         broker = effective_config(context.current_config.egress_broker, manager, target)
         return route_request(EgressRules.from_config(broker), "api.github.com", 443, path)
 
-    assert route("/rate_limit").refusal == "path_not_allowed"
+    assert route("/rate_limit").refusal == (None if decision == "restrict" else "path_not_allowed")
     runtime = await tool_job_runtime(tmp_path)
     pin_background_tool_jobs(context.config, context.runtime_paths)
     register_background_runtime(context.runtime_paths, runtime)
@@ -1930,7 +1965,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                 reply = asyncio.create_task(
                     _edit_through_operator_policy(tool, context, runtime, approvals)
                     if decision == "policy-only"
-                    else _edit_turn(tool, "github-acme", _EDIT),
+                    else _edit_turn(tool, "github-acme", patch),
                 )
                 content = (await asyncio.wait_for(initial, JOB_TEST_TIMEOUT)).payload
                 card = await wait_for_pending_card(cards.approvals, room_id=_ROOM, card_event_id="$edit")
@@ -1947,11 +1982,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                     approver_user_id=_ALICE,
                 )
                 assert not sweep
-                assert content["arguments"] == {
-                    "service": "github-acme",
-                    "restrict_to_rules": "true → false",
-                    "effect": "Other traffic on these hosts may now pass; this key's destinations do not change.",
-                }
+                assert content["arguments"] == expected_review
                 assert stored_entry() == before
                 if decision == "stale":
                     before = {**before, "description": "Changed on Agent Keys"}
@@ -1965,10 +1996,23 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                 if decision == "stop":
                     await runtime.cancel(job.job_id, owner=owner, depth=0)
                     await asyncio.wait_for(asyncio.gather(reply, return_exceptions=True), JOB_TEST_TIMEOUT)
+                elif decision == "system-denied":
+                    await cards.approvals.resolve_approval_call(
+                        card.call,
+                        requested_status="denied",
+                        reason="Unavailable.",
+                    )
+                    result = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)
+                    assert result["status"] == "error"
+                    assert "Unavailable. Use the Agent Keys page" in str(result["message"])
                 else:
                     await _settle_edit(approvals, card, "denied" if decision == "policy-only" else decision)
                     result = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)
-                    assert result["status"] == ("saved" if decision == "approved" else "error")
+                    if decision in {"denied", "policy-only", "expired"}:
+                        reason = approval_manager.TIMEOUT_REASON if decision == "expired" else "Not this time."
+                        assert result == {"status": "declined", "message": reason}
+                    else:
+                        assert result["status"] == ("saved" if should_save else "error")
                     if decision == "stale":
                         assert "changed" in str(result["message"])
                     if decision == "scope-changed":
@@ -1977,8 +2021,10 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
         await runtime.shutdown()
         await approvals.shutdown()
 
-    assert stored_entry() == ({**before, **_EDIT} if decision == "approved" else before)
+    assert stored_entry() == ({**before, **patch} if should_save else before)
     assert (key_path.read_bytes(), key_path.stat().st_mtime_ns) == (key_bytes, mtime)
+    if decision == "restrict":
+        assert route("/rate_limit").refusal == "path_not_allowed"
     if decision == "approved":
         public = route("/rate_limit")
         assert (public.refusal, public.match) == (None, None)

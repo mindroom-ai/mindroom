@@ -9302,7 +9302,6 @@ depends_on = [
     "mindroom.secret_requests",
     "mindroom.tool_jobs.approvals",
     "mindroom.tool_jobs.control",
-    "mindroom.tool_jobs.execution_authority",
     "mindroom.tool_system.tool_hooks",
 ]
 
@@ -14466,7 +14465,6 @@ visibility = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_system.tool_hooks",
     "mindroom.tool_jobs.approvals",
-    "mindroom.custom_tools.egress_credentials",
 ]
 
 [[modules]]

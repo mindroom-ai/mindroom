@@ -67,6 +67,7 @@ __all__ = [
     "delete_user_service",
     "effective_config",
     "inactive_user_services",
+    "load_authored_user_service",
     "load_user_services",
     "save_user_service",
     "service_source",

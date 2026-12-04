@@ -725,6 +725,11 @@ agents:
 
 ### Asking in chat
 
+For a personal user-authored API-key service, an agent can call `edit_egress_service(service, edit_service={...})` to propose changing `display_name`, `description`, or `restrict_to_rules`.
+The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged. It never reads or replaces the key or changes its destinations.
+Turning off `restrict_to_rules` can let other traffic to the same hosts pass; operator restrictions still apply.
+Use the Agent Keys page for other edits or when the chat call cannot run as a managed conversation job.
+
 For a missing key, the agent calls `request_secret` with a `service` (a name from `list_egress_credentials`) and a `reason`, and waits for the answer.
 It can also give the `url` of the page where the user gets or creates the key and a `placeholder` for the empty field.
 

@@ -7687,7 +7687,8 @@
       "file_access": "none",
       "function_names": [
         "list_egress_credentials",
-        "request_secret"
+        "request_secret",
+        "edit_egress_service"
       ],
       "helper_text": null,
       "icon": "KeyRound",

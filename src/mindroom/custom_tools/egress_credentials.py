@@ -59,7 +59,6 @@ from mindroom.secret_request_cards import (
 from mindroom.secret_requests import SECRET_REQUEST_TTL_SECONDS, KeyTarget, secret_request_hosts
 from mindroom.tool_jobs.approvals import ask_tool_call_review
 from mindroom.tool_jobs.control import job_checkpoint
-from mindroom.tool_jobs.execution_authority import check_current_execution_authority
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_hooks import run_sync_tool_entrypoint
@@ -211,7 +210,11 @@ def _proposed_service(
 
 
 _EDITABLE = ("restrict_to_rules", "display_name", "description")
-_EDIT_EFFECT = "Other traffic on these hosts may now pass; this key's destinations do not change."
+_EDIT_EFFECTS = {
+    False: "Other requests to these hosts may now pass, possibly with another service's key or account; "
+    "this key's destinations do not change.",
+    True: "Requests to these hosts outside this service's rules will be blocked.",
+}
 
 
 def _is_api_key_service(service: EgressService) -> bool:
@@ -225,8 +228,8 @@ def _review_value(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _edit_target(context: ToolRuntimeContext, config: Config, approver: str) -> ResolvedWorkerTarget:
-    paths, agent = context.runtime_paths, context.agent_name
+def _edit_target(context: ToolRuntimeContext, config: Config, approver: str, agent: str) -> ResolvedWorkerTarget:
+    paths = context.runtime_paths
     if resolve_tool_approval_approver(config, paths, context.requester_id) != approver:
         msg = "The requester changed."
         raise ValueError(msg)
@@ -243,21 +246,20 @@ def _edit_target(context: ToolRuntimeContext, config: Config, approver: str) -> 
 def _prepare_edit(
     context: ToolRuntimeContext,
     approver: str,
+    agent: str,
     name: str,
     patch: dict[str, object],
     *,
     baseline: tuple[Path, str] | None = None,
 ) -> tuple[tuple[Path, str], dict[str, object]]:
     with consistent_read():
-        job_checkpoint(approval=True)
-        check_current_execution_authority()
         config = context.current_config
-        target = _edit_target(context, config, approver)
+        target = _edit_target(context, config, approver, agent)
         manager = get_runtime_credentials_manager(context.runtime_paths)
         broker = config.egress_broker
-        stored = load_authored_user_service(manager, target, name)
-        if stored is None and name in broker.services:
+        if name in broker.services:
             raise UserServiceConflictError(name)
+        stored = load_authored_user_service(manager, target, name)
         slot = egress_key_path(manager, target, name)
         if stored is None or slot is None or not _is_api_key_service(stored[1]):
             msg = "Unknown service or not a personal API-key service."
@@ -278,12 +280,14 @@ def _prepare_edit(
         review.update(
             {key: f"{_review_value(getattr(old, key))} → {_review_value(getattr(candidate, key))}" for key in updates},
         )
-        if old.restrict_to_rules and not candidate.restrict_to_rules:
-            review["effect"] = _EDIT_EFFECT
+        if "restrict_to_rules" in updates:
+            review["effect"] = _EDIT_EFFECTS[candidate.restrict_to_rules]
         if len(review) > 3:
             msg = "The approval card cannot review that many fields. Propose fewer changes at a time."
             raise ValueError(msg)
-        job_checkpoint(approval=True)
+        if baseline is not None:
+            # A Stop can land while this worker waits for the store lock after the approval checkpoint.
+            job_checkpoint(approval=True)
         save_user_service(
             manager,
             target,
@@ -362,39 +366,44 @@ class EgressCredentialsTools(Toolkit):
         """Propose an edit to a personal user-authored API-key service, keeping its key and rules.
 
         Use a service ID from `list_egress_credentials`. `edit_service` may set only `restrict_to_rules` (boolean),
-        `display_name`, and `description`. Propose at most two changes per card; turning off the restriction needs
+        `display_name`, and `description`. Propose at most two changes per card; changing the restriction needs
         its own card so the warning fits. A managed conversation job asks the user to approve the exact changes.
         """
 
         def error(reason: str) -> str:
             return self._request_error(f"{reason} Use the Agent Keys page instead (see `link` if available).")
 
-        context = get_tool_runtime_context()
-        if context is None:
-            return error("This edit needs a managed conversation job.")
-        if not isinstance(service, str) or not isinstance(edit_service, dict) or edit_service.keys() - set(_EDITABLE):
+        context, target = get_tool_runtime_context(), self._worker_target
+        if context is None or target is None or (agent := target.routing_agent_name) is None:
+            return error(_NO_WORKER_NOTE if context is not None else "This edit needs a managed conversation job.")
+        if edit_service.keys() - set(_EDITABLE):
             return error(f"Give a service ID and edit only {', '.join(_EDITABLE)}.")
         if not isinstance(edit_service.get("restrict_to_rules", False), bool):
             return error("`restrict_to_rules` must be a boolean.")
         approver = resolve_tool_approval_approver(context.current_config, context.runtime_paths, context.requester_id)
         if approver is None:
             return error(_NO_PERSON_NOTE)
-        prepare = functools.partial(_prepare_edit, context, approver, service, dict(edit_service))
+        prepare = functools.partial(_prepare_edit, context, approver, agent, service, dict(edit_service))
+        status = "error"
         try:
             baseline, review = await run_sync_tool_entrypoint(prepare)
-            allowed, reason = await ask_tool_call_review(
+            status, reason = await ask_tool_call_review(
                 review,
                 approver=approver,
                 timeout_seconds=SECRET_REQUEST_TTL_SECONDS,
             )
-            if allowed:
+            if status == "approved":
                 await run_sync_tool_entrypoint(functools.partial(prepare, baseline=baseline))
                 return json.dumps({"status": "saved", "service": service})
         except (ValueError, UserServiceConflictError) as exc:
             reason = (
                 "The stored service or requested edits are invalid." if isinstance(exc, ValidationError) else str(exc)
             )
-        return error(reason or "The edit was not approved.")
+        return (
+            json.dumps({"status": "declined", "message": reason})
+            if status == "declined"
+            else error(reason or "The edit was not approved.")
+        )
 
     async def request_secret(
         self,

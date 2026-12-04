@@ -38,6 +38,7 @@ from mindroom.event_journal import (
 )
 from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.reply_scope import ReplyRuntime, SpanHandle, SpanSlot, _current_slot
+from mindroom.scheduling.scheduled_tool_calls import unschedulable_reason
 from mindroom.tool_approval_grants import ApprovalOperation, grant_operation
 from mindroom.tool_jobs import approvals as approvals_module
 from mindroom.tool_jobs.approvals import ask_job_approvals, end_tool_call_approval
@@ -1338,6 +1339,7 @@ def test_service_edit_keeps_separate_operator_policy_approval_in_the_reply(tmp_p
     edit = offered["edit_egress_service"]
     assert edit.direct_only
     assert edit.gate is ToolGate.POLICY
+    assert "cannot run as a scheduled call" in (unschedulable_reason(edit.name, edit) or "")
     assert offered["request_secret"].gate is ToolGate.JOB
 
 
