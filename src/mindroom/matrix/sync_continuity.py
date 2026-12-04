@@ -22,10 +22,15 @@ logger = get_logger(__name__)
 def migrate_legacy_sync_continuity_files(storage_root: Path) -> int:
     """Rewrite old records, including those of agents that no longer start."""
     directory = storage_root / "sync_continuity"
-    if directory.is_symlink() or not directory.is_dir():
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return 0
+        paths = sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
+    except OSError as exc:
+        logger.warning("Sync continuity migration could not list records", path=str(directory), error=str(exc))
         return 0
     migrated = 0
-    for path in sorted(directory.glob("*.json")):
+    for path in paths:
         try:
             if not path.is_file(follow_symlinks=False) or path.with_suffix(".json.lock").is_symlink():
                 continue

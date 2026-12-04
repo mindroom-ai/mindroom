@@ -124,11 +124,16 @@ def _read_ledger(path: Path) -> object:
 async def import_all_legacy_ledger_files(store: EventJournalStore, *, storage_path: Path) -> int:
     """Import ledgers for all agents after taking the journal's lease; return the number of turns written."""
     directory = storage_path / "tracking"
-    if directory.is_symlink() or not directory.is_dir():
-        return 0
     suffix = "_responded.json"
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return 0
+        paths = sorted(path for path in directory.iterdir() if path.name.endswith(suffix))
+    except OSError as exc:
+        logger.warning("Handled-turn ledger migration could not list files", path=str(directory), error=str(exc))
+        return 0
     imported = 0
-    for path in sorted(directory.glob(f"*{suffix}")):
+    for path in paths:
         agent_name = path.name.removesuffix(suffix)
         try:
             if agent_name and path.is_file(follow_symlinks=False):

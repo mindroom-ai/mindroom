@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -31,7 +33,7 @@ from mindroom.session_storage.agent_storage import agent_session_database_path, 
 from mindroom.session_storage.schema import LOG_VERSION, quote_identifier
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
     from mindroom.constants import RuntimePaths
 
@@ -60,6 +62,33 @@ async def test_fresh_storage_migrations_do_not_initialize_stores(tmp_path: Path)
     assert await migrate_legacy_auto_flush_state(paths, Config()) == 0
     assert await migrate_legacy_knowledge_graph_ingestion_state(paths, Config()) == 0
     assert not root.exists()
+
+
+async def test_startup_skips_unreadable_graph_ingestion_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A directory scan failure warns instead of blocking startup or changing progress."""
+    paths = _paths(tmp_path)
+    directory = paths.storage_root / "knowledge_graph" / "ingestion"
+    progress = _write(directory / "legacy.json", {"sessions": {"session": {"recheck_at": 1}}})
+    before = progress.read_bytes()
+    iterdir = Path.iterdir
+
+    def deny_ingestion_scan(path: Path) -> Iterator[Path]:
+        if path == directory:
+            msg = "Permission denied reading ingestion directory"
+            raise PermissionError(msg)
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", deny_ingestion_scan)
+    with capture_logs() as logs:
+        assert await migrate_legacy_knowledge_graph_ingestion_state(paths, Config()) == 0
+
+    [warning] = [log for log in logs if log["log_level"] == "warning"]
+    assert warning["event"] == "Knowledge graph migration could not list ingestion files"
+    assert warning["path"] == str(directory)
+    assert progress.read_bytes() == before
 
 
 async def test_storage_preparation_converges_before_loading_config(tmp_path: Path) -> None:

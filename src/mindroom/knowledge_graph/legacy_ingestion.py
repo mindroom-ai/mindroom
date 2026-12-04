@@ -39,8 +39,6 @@ def migrate_ingestion_progress(
 ) -> int:
     """Convert the legacy progress files, resolving graphs only once a file needs migration."""
     directory = runtime_paths.storage_root / "knowledge_graph" / "ingestion"
-    if directory.parent.is_symlink() or directory.is_symlink() or not directory.is_dir():
-        return 0
     scopes: dict[str, GraphScope] | None = None
     migrated = 0
     for path, state, legacy in _legacy_graphs(directory):
@@ -83,7 +81,15 @@ def _legacy_sessions(sessions: dict[str, Any]) -> Iterator[tuple[str, _LegacySes
 
 
 def _legacy_graphs(directory: Path) -> Iterator[tuple[Path, dict[str, Any], dict[str, _LegacySession]]]:
-    for path in sorted(directory.glob("*.json")):
+    try:
+        if directory.parent.is_symlink() or directory.is_symlink() or not directory.is_dir():
+            return
+        # Path.glob suppresses scan errors, making unreadable directories look empty.
+        paths = sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
+    except OSError as exc:
+        logger.warning("Knowledge graph migration could not list ingestion files", path=str(directory), error=str(exc))
+        return
+    for path in paths:
         try:
             if not path.is_file(follow_symlinks=False):
                 continue
