@@ -852,6 +852,9 @@ class ExtensionCDPRelay:
         opener_id = payload.get("openerTabId")
         opener = self._tab_sessions.get(opener_id) if _is_int(opener_id) else None
         session = self._register_tab_session(tab_id, payload, opener_target_id=opener.target_id if opener else None)
+        if _is_int(opener_id) and opener_id in self._created_tab_ids:
+            # Only inherit creation from this relay; Chrome rechecks ownership at cleanup.
+            self._created_tab_ids.add(tab_id)
         if announce or self._auto_attach:
             self._emit_attached(session)
         return session
