@@ -855,6 +855,13 @@ def list_tool_runtime_attachment_ids(context: ToolRuntimeContext) -> list[str]:
     return unique_attachment_ids((*context.attachment_ids, *context.runtime_attachment_ids))
 
 
+def retained_runtime_attachment_ids(context: ToolRuntimeContext | None) -> tuple[str, ...]:
+    """Snapshot a turn's registered files, excluding in-memory encrypted media handles."""
+    if context is None:
+        return ()
+    return tuple(aid for aid in context.runtime_attachment_ids if aid not in context.runtime_media_attachments)
+
+
 def append_tool_runtime_attachment_id(attachment_id: str) -> ToolRuntimeContext | None:
     """Append an attachment ID to the current tool context, preserving order."""
     context = get_tool_runtime_context()

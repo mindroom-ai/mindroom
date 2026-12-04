@@ -270,6 +270,8 @@ class ApprovalContinuation:
     team_mode: str | None = None
     request_body: str = ""
     attachment_ids: tuple[str, ...] = ()
+    # Files registered by tools this turn, not incoming attachments or Matrix reply metadata.
+    runtime_attachment_ids: tuple[str, ...] = ()
     mentioned_agents: tuple[str, ...] = ()
     hook_source: str | None = None
     message_received_depth: int = 0
@@ -339,6 +341,7 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
         "team_mode": continuation.team_mode,
         "request_body": continuation.request_body,
         "attachment_ids": list(continuation.attachment_ids),
+        "runtime_attachment_ids": list(continuation.runtime_attachment_ids),
         "mentioned_agents": list(continuation.mentioned_agents),
         "hook_source": continuation.hook_source,
         "message_received_depth": continuation.message_received_depth,
@@ -480,6 +483,12 @@ def _from_rows(
         team_mode=cast("str | None", stored["team_mode"]),
         request_body=cast("str", stored["request_body"]),
         attachment_ids=tuple(cast("list[str]", stored["attachment_ids"])),
+        # LEGACY_COMPAT: Approval continuation contexts without runtime attachment IDs.
+        # Legacy format: stored continuations have attachment_ids but no runtime_attachment_ids key.
+        # Last legacy release: v2026.12.142, the newest when written; the first release with this change writes both.
+        # Handling: absence reads as empty, never inferring access from the paused call's arguments.
+        # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_legacy_continuation_has_no_runtime_attachments.
+        runtime_attachment_ids=tuple(cast("list[str]", stored.get("runtime_attachment_ids", []))),
         mentioned_agents=tuple(cast("list[str]", stored["mentioned_agents"])),
         hook_source=cast("str | None", stored["hook_source"]),
         message_received_depth=int(stored["message_received_depth"]),
@@ -691,6 +700,7 @@ class ApprovalAdvance:
     delegation_storage_bindings: dict[str, dict[str, object]] | None = None
     cli_call: dict[str, object] | None = None
     continuation_count: int | None = None
+    runtime_attachment_ids: tuple[str, ...] = ()
 
     def apply(self, transaction: Transaction, principal_id: str) -> ApprovalContinuation | None:
         """Replace the claimed generation with this next exact pause."""
@@ -703,6 +713,7 @@ class ApprovalAdvance:
         # not become executable in the persist-before-ack crash window.
         state: ApprovalContinuationState = "waiting"
         publication_owner = current.runtime_generation
+        runtime_attachment_ids = tuple(dict.fromkeys((*current.runtime_attachment_ids, *self.runtime_attachment_ids)))
         advanced = replace(
             current,
             run_id=self.run_id,
@@ -722,6 +733,7 @@ class ApprovalAdvance:
             failure=None,
             generation=next_generation,
             cli_call=self.cli_call,
+            runtime_attachment_ids=runtime_attachment_ids,
         )
         updated = transaction.fetchone(
             """

@@ -38,6 +38,8 @@ _MAX_JSON_RESPONSE_BYTES = 32 * 1024 * 1024
 _REQUEST_DEADLINE_SECONDS = 60.0
 _MAX_DOWNLOAD_REDIRECTS = 3
 _DOWNLOAD_DEADLINE_SECONDS = 120.0
+_UPLOAD_DEADLINE_SECONDS = 120.0
+_UPLOAD_TIMEOUT = httpx.Timeout(connect=20.0, read=60.0, write=120.0, pool=20.0)
 # Any media type, but no content coding, so the byte limit counts the bytes actually received.
 _DOWNLOAD_HEADERS = {"Accept": "*/*", "Accept-Encoding": "identity"}
 _URL_PATTERN = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -236,6 +238,10 @@ async def _send_json(
         raise _transport_error(exc) from None
     if not httpx.codes.is_success(status_code):
         raise _status_error(status_code, content)
+    return _decode_json_response(content)
+
+
+def _decode_json_response(content: bytes | None) -> object:
     if content is None:
         raise AtlassianError(
             code="response_too_large",
@@ -366,6 +372,57 @@ async def request_json(
     """Call one product REST path on the pinned site and return its decoded JSON."""
     url = f"{_GATEWAY_ORIGIN}{_gateway_prefix(product, site)}{path.lstrip('/')}"
     return await _send_json(method, url, access_token, params=params, json_body=json_body)
+
+
+async def upload_multipart(
+    access_token: str,
+    site: AtlassianSite,
+    product: AtlassianProduct,
+    method: str,
+    path: str,
+    *,
+    files: Mapping[str, tuple[str, bytes, str]],
+    data: Mapping[str, str] | None = None,
+    extra_headers: Mapping[str, str] | None = None,
+) -> object:
+    """Send attachment bytes only to the pinned gateway, with a bounded JSON response and total deadline."""
+    url = f"{_GATEWAY_ORIGIN}{_gateway_prefix(product, site)}{path.lstrip('/')}"
+    headers = httpx.Headers(extra_headers)
+    headers.update(_bearer_headers(access_token))
+    # Confluence needs the comment's charset on the part itself. A None filename makes it a form field.
+    text_parts = {name: (None, value, "text/plain; charset=utf-8") for name, value in (data or {}).items()}
+    try:
+        async with (
+            asyncio.timeout(_UPLOAD_DEADLINE_SECONDS),
+            _new_http_client() as client,
+            client.stream(
+                method,
+                url,
+                headers=headers,
+                files={**text_parts, **files},
+                timeout=_UPLOAD_TIMEOUT,
+                follow_redirects=False,
+            ) as response,
+        ):
+            status_code = response.status_code
+            content = None
+            if response.is_success:
+                content = await _bounded_body(response, _MAX_JSON_RESPONSE_BYTES)
+            elif status_code == 401:
+                content = await _bounded_body(response, _MAX_UNAUTHORIZED_BODY_BYTES)
+    except (TimeoutError, httpx.TimeoutException):
+        raise AtlassianError(
+            code="request_timeout",
+            message=f"The Atlassian upload timed out (at most {_UPLOAD_DEADLINE_SECONDS:.0f} seconds).",
+        ) from None
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc) from None
+    if not httpx.codes.is_success(status_code):
+        # Only inspect the 401 body to distinguish a missing scope; never echo provider upload errors.
+        error = _status_error(status_code, content)
+        error.details.pop("messages", None)
+        raise error
+    return _decode_json_response(content)
 
 
 def _fully_unquoted(segment: str) -> str | None:

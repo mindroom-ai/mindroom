@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 AtlassianProduct = Literal["jira", "confluence"]
 ATLASSIAN_PRODUCTS: tuple[AtlassianProduct, ...] = ("jira", "confluence")
+CONFLUENCE_UPLOAD_SCOPE = "write:confluence-file"
 _ATLASSIAN_CLIENT_CONFIG_SERVICE = "atlassian_oauth_client"
 _CLOUD_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -50,6 +51,7 @@ _ATLASSIAN_FUNCTIONS = (
             "read:space:confluence",
             "write:page:confluence",
             "write:comment:confluence",
+            CONFLUENCE_UPLOAD_SCOPE,
         ),
     ),
 )
@@ -136,12 +138,16 @@ def atlassian_oauth_provider(
     Tokens belong to the requesting user unless ``requester_scoped`` is false; they then follow the agent's
     worker scope, so a shared agent has one connection that its credential managers connect.
     """
+    scopes = _atlassian_oauth_scopes(products, write=write)
     return OAuthProvider(
         id=provider_id,
         display_name=display_name,
         authorization_url="https://auth.atlassian.com/authorize",
         token_url="https://auth.atlassian.com/oauth/token",  # noqa: S106
-        scopes=_atlassian_oauth_scopes(products, write=write),
+        scopes=scopes,
+        optional_scopes=(
+            {CONFLUENCE_UPLOAD_SCOPE: "Confluence attachment uploads"} if CONFLUENCE_UPLOAD_SCOPE in scopes else {}
+        ),
         credential_service=f"{provider_id}_oauth",
         tool_config_service=provider_id,
         # Shared services derive each provider's own callback instead of reusing a stored redirect URI.

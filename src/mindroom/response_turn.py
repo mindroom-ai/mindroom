@@ -63,6 +63,7 @@ from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
+from mindroom.tool_system.runtime_context import get_tool_runtime_context, retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 
 if TYPE_CHECKING:
@@ -643,6 +644,7 @@ class PausedAttempt:
     delegation_storage_bindings: dict[str, dict[str, object]] = field(default_factory=dict)
     cli_call: dict[str, object] | None = None
     continuation_count: int = 0
+    runtime_attachment_ids: tuple[str, ...] = ()
 
     @property
     def tools(self) -> tuple[ToolExecution, ...]:
@@ -781,7 +783,13 @@ def _paused_attempt_from_pause(
         raise RuntimeError(msg)
     if not pending:
         return None
-    return PausedAttempt(session_id=session_id, run_id=run_id, requirements=pending, toolkit_owners=toolkit_owners)
+    return PausedAttempt(
+        session_id=session_id,
+        run_id=run_id,
+        requirements=pending,
+        toolkit_owners=toolkit_owners,
+        runtime_attachment_ids=retained_runtime_attachment_ids(get_tool_runtime_context()),
+    )
 
 
 @dataclass(frozen=True)

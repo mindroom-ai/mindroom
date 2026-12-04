@@ -45,6 +45,7 @@ CONFLUENCE_SCOPES = [
     "write:page:confluence",
     "write:comment:confluence",
     "read:space:confluence",
+    "write:confluence-file",
 ]
 
 type Handler = Callable[[httpx.Request], httpx.Response]

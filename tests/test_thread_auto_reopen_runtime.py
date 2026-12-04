@@ -514,7 +514,7 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
         assert cb()
 
     ctx.resolved_thread_ids.clear()
-    ar = MagicMock(active_runs=None, _resume_fork_attachments=AsyncMock(return_value=((), ())))
+    ar = MagicMock(active_runs=None, _resume_fork_attachments=AsyncMock(return_value=((), (), frozenset())))
     ar.deps.tool_runtime.build_turn_context.return_value = ctx
     ar.deps.request_preparer.with_system_enrichment = AsyncMock(side_effect=lambda req, **_kw: req)
     ar.locked.client.return_value = client
