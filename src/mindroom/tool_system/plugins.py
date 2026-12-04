@@ -635,17 +635,13 @@ def _can_borrow_primary_plugins(config: Config, paths: RuntimePaths, published: 
     raise_if_required_plugin_skipped(config, skipped)
     if any(plugin.root in published.plugins for plugin in skipped):
         return False
-    published_skips = {plugin.root: plugin for plugin in published.skipped if plugin.root is not None}
     for base, entry in bases:
         if (loaded := published.plugins.get(base.root)) is not None:
             if not _loaded_from_current_source(loaded, base) or _with_current_manifest(loaded, base) is not loaded:
                 return False
             continue
-        prior_skip = published_skips.get(base.root)
-        if prior_skip is None or prior_skip.source is None:
-            return False
-        # A candidate import does not execute a Python plugin's package initializers as the primary did.
-        if prior_skip.source != _skipped_plugin_source(plugin_imports._outside_other_plugins(base)):
+        prior_skip = _matching_published_skip(published, base)
+        if prior_skip is None:
             return False
         skipped.append(SkippedPlugin(entry.path, prior_skip.error, base.root))
         raise_if_required_plugin_skipped(config, skipped)
@@ -725,9 +721,9 @@ def candidate_tool_registry(
 ) -> tuple[ToolRegistry, tuple[SkippedPlugin, ...]]:
     """Return the tools a candidate config can build and the plugins that failed to load, changing nothing live.
 
-    A plugin the published generation loaded from unchanged source is not executed again. A new or changed one
-    executes under a separate module namespace, which is removed afterwards with any task it started. The check holds
-    the plugin lock, so no live load publishes plugins or imports their modules meanwhile.
+    Unchanged plugins reuse the published generation's tools or skips. Other plugins execute under a separate module
+    namespace, which is removed afterwards with any task they started. The check holds the plugin lock, so no live load
+    publishes plugins or imports their modules meanwhile.
     """
     import mindroom.tools  # noqa: F401, PLC0415 - built-ins register before any plugin may collide with them.
 
@@ -740,6 +736,12 @@ def candidate_tool_registry(
             loaded = _PUBLISHED.plugins.get(plugin_base.root)
             if loaded is not None and _loaded_from_current_source(loaded, plugin_base):
                 tools: Mapping[str, ToolMetadata] = loaded.tools
+            elif (prior_skip := _matching_published_skip(_PUBLISHED, plugin_base)) is not None:
+                skipped.append(SkippedPlugin(plugin_entry.path, prior_skip.error, plugin_base.root))
+                if plugin_base.tools_module_path is not None:
+                    unresolved.add(plugin_base.name)
+                unavailable.update(_declared_tools(plugin_base))
+                continue
             else:
                 registrations: dict[str, ToolMetadata] = {}
                 completed: list[str] = []
@@ -808,6 +810,21 @@ def _execute_candidate_plugin(
 def _module_within(module: ModuleType, root: Path) -> bool:
     module_file = getattr(module, "__file__", None)
     return isinstance(module_file, str) and Path(module_file).resolve().is_relative_to(root)
+
+
+def _matching_published_skip(
+    published: PluginGeneration,
+    plugin_base: plugin_imports._PluginBase,
+) -> SkippedPlugin | None:
+    """Reuse a load failure only if its source still matches, including package initializers a candidate omits."""
+    prior_skip = next((skip for skip in published.skipped if skip.root == plugin_base.root), None)
+    if (
+        prior_skip is not None
+        and prior_skip.source is not None
+        and prior_skip.source == _skipped_plugin_source(plugin_imports._outside_other_plugins(plugin_base))
+    ):
+        return prior_skip
+    return None
 
 
 def _skipped_plugin_source(plugin: plugin_imports._PluginBase) -> tuple[tuple[Path, bytes | None], ...] | None:

@@ -330,6 +330,50 @@ async def test_headless_borrows_primary_plugins_with_an_optional_import_failure(
     assert plugins._PUBLISHED is generation
 
 
+@pytest.fixture
+def primary_skipped_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Publish a primary generation whose Python package plugin failed before its tools could run."""
+    source = _plugin(tmp_path / "greet")
+    skipped = _plugin(tmp_path / "headless_skipped_package")
+    skipped.with_name("__init__.py").write_text("import missing_sample_dependency\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    data = _config_for(source, skipped.parent.name)
+    data["plugins"].append({"path": f"python:{skipped.parent.name}"})
+    config = validate_config(data, agent="coder", storage=tmp_path)
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    generation = plugins.prepare_plugins(config, paths)
+    assert [skip.root for skip in generation.skipped] == [skipped.parent]
+    plugins.publish_plugins(generation)
+    return data
+
+
+async def test_validate_config_refuses_a_required_primary_skipped_package(
+    tmp_path: Path,
+    primary_skipped_package: dict[str, Any],
+) -> None:
+    """Dry-run validation must report the primary's original import failure."""
+    primary_skipped_package["plugins"][1]["required"] = True
+    with pytest.raises(PluginValidationError, match=r"Required plugin .* failed to load: .*missing_sample_dependency"):
+        validate_config(primary_skipped_package, agent="coder", storage=tmp_path)
+
+
+async def test_headless_ignores_worker_placement_for_a_primary_skipped_package(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    primary_skipped_package: dict[str, Any],
+) -> None:
+    """The skipped package's tools are unavailable and cannot require a worker."""
+    primary_skipped_package["agents"]["coder"]["worker_tools"] = ["headless_skipped_package"]
+    generation = plugins._PUBLISHED
+    provider = ScriptedProvider([[("greet", {})]])
+    provider.install(monkeypatch)
+    result = await run_turn(primary_skipped_package, agent="coder", prompt="go", storage=tmp_path)
+    assert result.completed
+    assert _last_tool_result(provider.requests[1]) == "greet:hello"
+    assert "headless_skipped_package" not in offered_tools(provider.requests[0])
+    assert plugins._PUBLISHED is generation
+
+
 @pytest.mark.parametrize("invalid_manifest", [False, True], ids=["edited", "repaired"])
 async def test_headless_refuses_manifest_changes_for_a_skipped_primary_plugin(
     tmp_path: Path,
