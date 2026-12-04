@@ -1338,7 +1338,15 @@ async def test_stopped_frames_catch_up_at_once(tmp_path: Path, frames: _Frames) 
     """When frames stop, refused or too large to send, the durable reply catches up at once instead of at the checkpoint."""
     frames.outcomes = [LiveSendOutcome.SENT, LiveSendOutcome.STOP]
     records, edits = _records(), _Edits()
-    await _run(_config(tmp_path), _stream("Hello", 0.05, " world", 0.1, " again", 0.05), records, edits)
+
+    async def stream() -> AsyncIterator[TextDelta]:
+        yield TextDelta("Hello")
+        await asyncio.wait_for(_until(lambda: len(frames.sent) == 1), timeout=5)
+        yield TextDelta(" world")
+        await asyncio.wait_for(_until(lambda: len(frames.sent) == 2 and bool(edits.contents)), timeout=5)
+        yield TextDelta(" again")
+
+    await _run(_config(tmp_path, update_interval=60), stream(), records, edits)
 
     assert len(frames.sent) == 2
     assert edits.contents[0]["body"].startswith("Hello world")
@@ -1350,8 +1358,16 @@ async def test_progress_edits_carry_reasoning_once_frames_stop(tmp_path: Path, f
     """Frames that stop for good leave reasoning to the progress edits, so the reply keeps showing it."""
     frames.outcomes = [LiveSendOutcome.SENT, LiveSendOutcome.STOP]
     records, edits = _records(), _Edits()
-    stream = _stream("Hello", 0.05, ReasoningDelta("Checking the cache"), 0.1, " world", 0.1, " again", 0.05)
-    await _run(_config(tmp_path), stream, records, edits)
+
+    async def stream() -> AsyncIterator[TextDelta | ReasoningDelta]:
+        yield TextDelta("Hello")
+        await asyncio.wait_for(_until(lambda: len(frames.sent) == 1), timeout=5)
+        yield ReasoningDelta("Checking the cache")
+        await asyncio.wait_for(_until(lambda: len(frames.sent) == 2 and bool(edits.contents)), timeout=5)
+        yield TextDelta(" world")
+        yield TextDelta(" again")
+
+    await _run(_config(tmp_path), stream(), records, edits)
 
     assert len(frames.sent) == 2
     assert edits.contents
@@ -1366,9 +1382,20 @@ async def test_reasoning_alone_reaches_a_placeholder_once_frames_stop(tmp_path: 
     """Before any answer text, stopped frames still hand the reasoning to the placeholder, and it keeps growing there."""
     frames.outcomes = [LiveSendOutcome.STOP]
     records, edits = _records(), _Edits()
-    config = _config(tmp_path, min_update_interval=0.01, interval_ramp_seconds=60)
-    stream = _stream(ReasoningDelta("Checking"), 0.2, ReasoningDelta(" the cache"), 0.2, "Answer", 0.02)
-    await _run(config, stream, records, edits, placeholder_event_id="$placeholder")
+    config = _config(tmp_path, update_interval=0.01, min_update_interval=0.01, interval_ramp_seconds=0)
+
+    def has_reasoning(text: str) -> bool:
+        return any(content.get("io.mindroom.reasoning", {}).get("text") == text for content in edits.contents)
+
+    async def stream() -> AsyncIterator[TextDelta | ReasoningDelta]:
+        yield ReasoningDelta("Checking")
+        await asyncio.wait_for(_until(lambda: len(frames.sent) == 1 and has_reasoning("Checking")), timeout=5)
+        await asyncio.sleep(0.03)  # Clear the 10 ms edit throttle after the catch-up edit.
+        yield ReasoningDelta(" the cache")
+        await asyncio.wait_for(_until(lambda: has_reasoning("Checking the cache")), timeout=5)
+        yield TextDelta("Answer")
+
+    await _run(config, stream(), records, edits, placeholder_event_id="$placeholder")
 
     shown = [content["io.mindroom.reasoning"]["text"] for content in edits.contents if "Answer" not in content["body"]]
     assert shown[0] == "Checking"
@@ -1379,9 +1406,24 @@ async def test_reasoning_alone_reaches_a_placeholder_once_frames_stop(tmp_path: 
 async def test_without_frames_progress_edits_carry_reasoning_but_the_first_send_does_not(tmp_path: Path) -> None:
     """With frames switched off, edits carry the reasoning so far; the create leaves it to them."""
     records, edits = _records(), _Edits()
-    stream = _stream(ReasoningDelta("Checking the cache"), 0.05, "Hello", 0.1, " world", 0.1, " again", 0.1)
-    config = _config(tmp_path, live_frames=False, min_update_interval=0.01, interval_ramp_seconds=60)
-    await _run(config, stream, records, edits)
+    config = _config(
+        tmp_path,
+        live_frames=False,
+        update_interval=0.01,
+        min_update_interval=0.01,
+        interval_ramp_seconds=0,
+    )
+
+    async def stream() -> AsyncIterator[TextDelta | ReasoningDelta]:
+        yield ReasoningDelta("Checking the cache")
+        yield TextDelta("Hello")
+        await asyncio.wait_for(_until(lambda: any(write.kind == "create" for write in records.writes)), timeout=5)
+        await asyncio.sleep(0.03)  # Clear the 10 ms edit throttle after the create.
+        yield TextDelta(" world")
+        await asyncio.wait_for(_until(lambda: bool(edits.contents)), timeout=5)
+        yield TextDelta(" again")
+
+    await _run(config, stream(), records, edits)
 
     (create,) = [write for write in records.writes if write.kind == "create"]
     assert create.content is not None
