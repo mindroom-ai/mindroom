@@ -940,7 +940,7 @@ class DeliveryGateway:
             failed += 1
             if reason == "busy":
                 busy_reply_debt += 1
-            elif len(stuck) < RecoveryOutcome.STUCK_SAMPLE_LIMIT:
+            else:
                 stuck.append({"reply_id": reply.reply_id, "reason": reason})
         return replace(outcome, failed=failed, busy_reply_debt=busy_reply_debt, stuck=tuple(stuck))
 

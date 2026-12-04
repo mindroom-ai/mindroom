@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar, Protocol
+from typing import TYPE_CHECKING, Protocol
 from weakref import WeakValueDictionary
 
 from mindroom.background_tasks import run_coroutine_until_complete
@@ -51,7 +51,6 @@ type ResolveDelivered = Callable[[MatrixDelivery], Awaitable[str | None]]
 class RecoveryOutcome:
     """What one recovery pass sent, and what it still owes."""
 
-    STUCK_SAMPLE_LIMIT: ClassVar[int] = 10  # Bound the warning; the counts still cover the whole pass.
     recovered: int
     failed: int
     failed_deliveries: frozenset[tuple[str, DeliveryStage]] = field(default_factory=frozenset, compare=False)
@@ -113,7 +112,7 @@ class _DeliveryPass:
 
     def record_stuck(self, delivery_id: str, stage: DeliveryStage, room_id: str | None, reason: str) -> None:
         self.failed_deliveries.add((delivery_id, stage))
-        if self.for_recovery and len(self.stuck) < RecoveryOutcome.STUCK_SAMPLE_LIMIT:
+        if self.for_recovery:
             item = {"delivery_id": delivery_id, "stage": stage.value, "reason": reason}
             if room_id is not None:
                 item["room_id"] = room_id
