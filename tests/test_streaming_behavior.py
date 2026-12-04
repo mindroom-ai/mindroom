@@ -740,13 +740,13 @@ class TestStreamingBehavior:
 
             now["value"] = 100.0 + interval - 1.0
             streaming.accumulated_text += "y"
-            streaming._mark_nonadditive_text_mutation()
+            streaming._count_text_mutation(1)
             assert await streaming._send_or_edit_message(mock_client)
             assert mock_edit.await_count == 1
 
             now["value"] = 100.0 + interval
             streaming.accumulated_text += "z"
-            streaming._mark_nonadditive_text_mutation()
+            streaming._count_text_mutation(1)
             assert await streaming._send_or_edit_message(mock_client)
             assert mock_edit.await_count == 2
 
@@ -773,7 +773,7 @@ class TestStreamingBehavior:
         with patch("mindroom.matrix.large_messages.monotonic", side_effect=[100.0, 101.0]):
             assert await streaming._send_or_edit_message(mock_client)
             streaming.accumulated_text += "y"
-            streaming._mark_nonadditive_text_mutation()
+            streaming._count_text_mutation(1)
             assert await streaming._send_or_edit_message(
                 mock_client,
                 capture_completions=(capture_completion,),

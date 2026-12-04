@@ -625,9 +625,9 @@ async def test_streaming_mentions_fail_closed_without_a_complete_roster(config: 
         target=target,
         config=config,
         runtime_paths=paths,
-        accumulated_text="@helper can ask @hidden now.",
         **gateway.hooks(),
     )
+    stream.accumulated_text = "@helper can ask @hidden now."
     assert await stream._send_or_edit_message(client)
     [op] = gateway.ops
     assert "@hidden" in op.content["body"]
@@ -655,7 +655,6 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
         runtime_paths=runtime_paths_for(config),
         **FakeReplyRecords(send=fake_send).hooks(),
     )
-    streaming.accumulated_text = "Hello **world**"
 
     loop_thread_id = threading.get_ident()
     format_thread_ids: list[int] = []
@@ -688,6 +687,7 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
             allowed_entity_names=allowed_entity_names,
         )
 
+    streaming.accumulated_text = "Hello **world**"
     with patch("mindroom.streaming.format_message_with_mentions", new=recording_format):
         sent = await streaming._send_or_edit_message(
             make_matrix_client_mock(user_id="@mindroom_helper:localhost"),
@@ -715,9 +715,9 @@ async def test_stream_reuses_markdown_without_reusing_delivery_metadata(config: 
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=config,
                 runtime_paths=runtime_paths_for(config),
-                accumulated_text="Hello **world**",
                 **gateway.hooks(),
             )
+            streaming.accumulated_text = "Hello **world**"
             client = make_matrix_client_mock(user_id="@mindroom_helper:localhost")
             with patch("mindroom.streaming.edit_message_result", new=gateway.edit):
                 await streaming._send_or_edit_message(client)
@@ -744,9 +744,9 @@ async def test_stream_rerenders_changed_markdown(config: Config, change: str) ->
         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
         config=config,
         runtime_paths=runtime_paths_for(config),
-        accumulated_text="Hello @helper ",
         **reply_hooks(),
     )
+    streaming.accumulated_text = "Hello @helper "
     initial = await streaming._prepare_delivery_async(is_final=False, allow_empty_progress=False)
     assert initial is not None
     assert "@HelperAgent</a>" in initial.content["formatted_body"]

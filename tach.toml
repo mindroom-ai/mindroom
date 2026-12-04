@@ -9332,7 +9332,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.events"
-depends_on = ["mindroom.constants", "mindroom.redaction"]
+depends_on = ["mindroom.constants", "mindroom.redaction", "mindroom.llm", "mindroom.logging_config"]
 
 [[modules]]
 path = "mindroom.tool_system.approval_exemptions"
@@ -11866,6 +11866,11 @@ expose = [
     "with_stored_calls",
 ]
 from = ["mindroom.tool_system.events"]
+
+[[interfaces]]
+expose = ["tool_entry_live_started_at", "tool_trace_identity", "tool_traces_match"]
+from = ["mindroom.tool_system.events"]
+visibility = ["mindroom.streaming"]
 
 [[interfaces]]
 expose = ["ensure_visible_tool_marker_spacing"]

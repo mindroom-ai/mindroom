@@ -36,10 +36,15 @@ from mindroom.message_target import MessageTarget
 from mindroom.streaming import (
     ReplacementStreamingResponse,
     StreamingResponse,
-    StreamInputChunk,
     send_streaming_response,
 )
-from mindroom.tool_system.events import _TOOL_TRACE_KEY, StructuredStreamChunk, ToolTraceEntry, tool_markers_in_text
+from mindroom.tool_system.events import (
+    _TOOL_TRACE_KEY,
+    StreamInputChunk,
+    StructuredStreamChunk,
+    ToolTraceEntry,
+    tool_markers_in_text,
+)
 from tests.conftest import push_stream_chunk
 from tests.streaming_helpers import reply_hooks
 

@@ -165,12 +165,11 @@ if TYPE_CHECKING:
         ProgressDelivered,
         ProgressStream,
         ProgressWriteAhead,
-        StreamInputChunk,
         TerminalEdit,
         TerminalSend,
     )
     from mindroom.timing import DispatchPipelineTiming
-    from mindroom.tool_system.events import ToolTraceEntry
+    from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.turn_restrictions import TurnRestrictions
 
 logger = get_logger(__name__)

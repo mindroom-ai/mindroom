@@ -509,7 +509,7 @@ def _rand_meta(
         streaming._append_incremental_text(rng.choice(["hello ", "world\n", "🚀 ", "@code "]))
     elif op == 1:
         streaming.accumulated_text = f"rep-{step} " + "x" * rng.randint(0, 60)
-        streaming._mark_nonadditive_text_mutation()
+        streaming._count_text_mutation(1)
     elif op == 2:
         streaming.add_reasoning(f"think-{step} ")
         if rng.random() < 0.5:
@@ -596,7 +596,7 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
             "run_shell",
             tool_index=1,
         )
-        streaming._mark_nonadditive_text_mutation()
+        streaming._count_text_mutation(1)
 
     def _commit_replace() -> None:
         _commit(streaming)
@@ -743,7 +743,7 @@ def test_tool_trace_snapshot_copies_only_changed_entries(tmp_path: Path, monkeyp
     caller_entries = [_entry(i, "started") for i in range(200)]
     streaming.apply_tool_trace_snapshot(caller_entries)
     owned_before = list(streaming.tool_trace)
-    replace_calls = _count(monkeypatch, streaming_module, "replace")
+    replace_calls = _count(monkeypatch, events_module, "replace")
 
     streaming.apply_tool_trace_snapshot(caller_entries)
     assert replace_calls[0] == 0
