@@ -14,6 +14,19 @@ rg -n -F 'LEGACY_COMPAT:' --glob '*.{py,yaml}'
 
 Paths below are relative to `src/mindroom/` unless they start with `scripts/` or `saas-platform/`.
 
+## Supported upgrade floor and retirement workflow
+
+MindRoom migrates storage automatically at startup, without a CLI step or a dashboard action.
+New migrations converge local formats before their runtime owners start, even when those features are disabled.
+Startup eagerly converges `tracking/memory_auto_flush.json`, `knowledge_graph/ingestion/*.json`, `tracking/*_responded.json`, `external_triggers/replay.json`, `mcp_gateway/oauth.sqlite3`, `sync_continuity/*.json`, and legacy Spotify OAuth credentials.
+Corrupt or unresolvable state is not replaced with a guess.
+
+1. Ship a **Convergence Bridge** release that eagerly converts the target formats.
+2. After active deployments have booted that release, declare its tag as the supported upgrade floor. Replace the retired conversions with non-destructive `PermanentStartupError` refusals naming the bridge release, and delete the retired `legacy_*.py` modules.
+
+The bridge hop also applies when restoring a backup older than the floor. This release does not raise the floor.
+Immutable Matrix events, unrecoverable compaction provenance, and multi-GB historical turn blobs stay untouched where rewriting is impossible or impractical. Configuration security guards stay in place and reject unsafe input rather than rewriting it.
+
 ## Dependency-owned migrations
 
 - Nio owns its crypto store schema and preserves crypto and trust records; `matrix/legacy_crypto_upgrade.py` isolates only the pre-durable cutoff.
@@ -42,7 +55,7 @@ Paths below are relative to `src/mindroom/` unless they start with `scripts/` or
   Layout version 6 rewrites the paused runs earlier releases stored, so no reader repairs them: a paused notice stored as a run's content, Agno's summary block inside a paused run's system message, and delegation calls that do not name the member run they wait on; the Agno-layout conversion ends with both rewrites.
   It takes no backup either, because a release at version 4 or 5 reads every rewritten row as the current one does and does not convert the database again.
   Layout version 7 makes the usage ledger the only usage owner, keeping the usage stored session totals held beyond their run rows as one `pre_ledger` row per session, and moves the owner's per-scope history state into one metadata value; it also runs at the end of an Agno-layout conversion, whose meta row records the current version directly, and takes no backup, because a release at version 6 still reads the database: it skips that row, marking the session's run detail unavailable, and finds no force flag or preserved seen ids (see `docs/dev/2026-10-29-persistence-owners.md`).
-  The background readers' progress files, which convert when a reader next reads a conversation, are not readable by that release, so going back restores or deletes them, as the upgrade notes describe.
+  The background readers' progress files also convert at startup and are not readable by that release, so going back restores or deletes them, as the upgrade notes describe.
   Layout version 8 stores each paused call once, as its tool row: every paused run's waiting requirements, the copies of its calls a run row and a paused team row kept beside them, fold into the paused tool rows they repeat, with the decisions and delegation answers that only the copies held, and a delegation call keeps its copy's id, which its child and hooks were kept under; the column is cleared.
   Earlier releases kept a resolved requirement across a resume, and a later call may reuse its call id, so a resolved copy folds into nothing and each waiting one takes the paused row its id already took, else the first one under its call id no other took.
   A paused team run then waits on its paused member rows, so the layout-6 rewrite reads a team's member runs from them too, which the Agno-layout conversion needs once it folds a paused row's copies as it decodes the row.

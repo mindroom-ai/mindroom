@@ -2,25 +2,202 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from typing import TYPE_CHECKING, Any
 
-from mindroom.history.session_runs import start_seq
+from mindroom.durable_write import write_json_file_durable
+from mindroom.history.session_runs import matrix_turns, start_seq
+from mindroom.logging_config import get_logger
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
+from mindroom.session_storage.agent_storage import agent_session_database_path
+from mindroom.session_storage.schema import TableNames
+from mindroom.session_storage.store import open_prepared_conversation_store
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
 
-    from mindroom.session_storage.store import LoggedRun
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+    from mindroom.memory.auto_flush import FlushConversationState, FlushScope
+    from mindroom.session_storage.store import ConversationStore, LoggedRun
 
 _QUEUE_FILENAMES = ("memory_flush_state.json", "memory_flush_state.json.tmp")
 # The released tag's spelling, which stays as released whatever the current tag becomes.
 _RELEASED_TAG_PREFIX = "[auto_flush:"
+logger = get_logger(__name__)
+
+
+def migrate_auto_flush_progress(
+    path: Path,
+    runtime_paths: RuntimePaths,
+    config: Config,
+    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+    new_conversation: Callable[[], FlushConversationState],
+) -> int:
+    """Remove the old queue and atomically convert existing, safely resolvable cursors."""
+    try:
+        remove_legacy_flush_queue(runtime_paths.storage_root)
+    except OSError as exc:
+        logger.warning("Could not remove the legacy memory auto-flush queue", error_type=type(exc).__name__)
+
+    try:
+        if path.parent.is_symlink() or not path.is_file(follow_symlinks=False):
+            return 0
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or not isinstance(state.get("scopes"), dict):
+            logger.warning("Invalid memory auto-flush progress", path=str(path))
+            return 0
+        migrated = _migrate_flush_scopes(state, config, runtime_paths, scopes_for_agents, new_conversation)
+        if migrated:
+            write_json_file_durable(path, state, strict_atomic_replace=True)
+            logger.info("Migrated memory auto-flush progress", migrated_count=migrated)
+    except (OSError, TypeError, ValueError, RuntimeError) as exc:
+        logger.warning("Could not migrate memory auto-flush progress", path=str(path), error_type=type(exc).__name__)
+        return 0
+    return migrated
+
+
+def _needs_session_log(entry: dict[str, Any]) -> bool:
+    marker = entry.get("marker")
+    return isinstance(marker, list) and bool(marker) and entry.get("seq") is None
+
+
+def _migration_database_path(
+    key: str,
+    scope: FlushScope | None,
+    runtime_paths: RuntimePaths,
+    config: Config,
+) -> Path:
+    if scope is not None:
+        return agent_session_database_path(scope.agent_name, config, runtime_paths, scope.execution_identity)
+
+    prefix, _, name = key.partition("/")
+    if (
+        prefix == "agents"
+        and name not in {"", ".", ".."}
+        and "/" not in name
+        and "\\" not in name
+        and name not in config.agents
+        and runtime_paths.env_value(SESSION_STORAGE_PATH_ENV) is None
+    ):
+        agents = runtime_paths.storage_root / "agents"
+        root = agents / name
+        if not agents.is_symlink() and not root.is_symlink():
+            return TableNames(name).database_path(root)
+    msg = "Cannot verify the session database location"
+    raise ValueError(msg)
+
+
+def _flush_migration_storage(
+    key: str,
+    scope: FlushScope | None,
+    runtime_paths: RuntimePaths,
+    config: Config,
+) -> ConversationStore | None:
+    try:
+        path = _migration_database_path(key, scope, runtime_paths, config)
+        storage = open_prepared_conversation_store(path)
+        if storage is not None:
+            return storage
+        logger.warning("Memory auto-flush migration could not find the session database", scope=key)
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        logger.warning("Memory auto-flush migration could not read the session database", scope=key, error=str(exc))
+    return None
+
+
+def _migration_scopes(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+) -> dict[str, FlushScope | None]:
+    configured: dict[str, FlushScope | None] = {}
+    for name in config.agents:
+        try:
+            scopes = scopes_for_agents(config, runtime_paths, [name])
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Memory auto-flush migration skipped an agent scope", agent=name, error=str(exc))
+            continue
+        for scope in scopes:
+            if scope.key not in configured:
+                configured[scope.key] = scope
+            elif (previous := configured[scope.key]) is not None and previous != scope:
+                logger.warning("Memory auto-flush migration found an ambiguous scope", scope=scope.key)
+                configured[scope.key] = None
+    return configured
+
+
+def _migrate_flush_scopes(
+    state: dict[str, Any],
+    config: Config,
+    runtime_paths: RuntimePaths,
+    scopes_for_agents: Callable[[Config, RuntimePaths, list[str]], list[FlushScope]],
+    new_conversation: Callable[[], FlushConversationState],
+) -> int:
+    legacy = {
+        key: {
+            sid: entry
+            for sid, entry in conversations.items()
+            if isinstance(entry, dict) and ("marker" in entry or "recheck_at" in entry)
+        }
+        for key, conversations in state["scopes"].items()
+        if isinstance(conversations, dict)
+    }
+    configured = (
+        _migration_scopes(config, runtime_paths, scopes_for_agents)
+        if any(_needs_session_log(entry) for entries in legacy.values() for entry in entries.values())
+        else {}
+    )
+
+    migrated = 0
+    for key, entries in legacy.items():
+        scope = configured.get(key)
+        # A known but ambiguous scope must not fall back to the removed-agent path.
+        storage = (
+            _flush_migration_storage(key, scope, runtime_paths, config)
+            if (scope is not None or key not in configured) and any(map(_needs_session_log, entries.values()))
+            else None
+        )
+        changed = _convert_flush_entries(entries, storage, new_conversation)
+        state["scopes"][key].update(changed)
+        migrated += len(changed)
+    return migrated
+
+
+def _convert_flush_entries(
+    entries: dict[str, dict[str, Any]],
+    storage: ConversationStore | None,
+    new_conversation: Callable[[], FlushConversationState],
+) -> dict[str, dict[str, Any]]:
+    changed = {}
+    for session_id, entry in entries.items():
+        seq = entry.get("seq")
+        if "marker" in entry and not isinstance(entry["marker"], list):
+            logger.warning("Memory auto-flush migration skipped a malformed marker", session_id=session_id)
+            continue
+        # An empty marker becomes the current unstarted cursor; the worker applies its live start time on first read.
+        if _needs_session_log(entry):
+            if storage is None:
+                continue
+            try:
+                seq = released_flush_start(entry, matrix_turns(storage, session_id))
+            except Exception as exc:
+                # Like the runtime reader, isolate any decode failure to the session whose rows we read.
+                logger.warning(
+                    "Memory auto-flush migration skipped a session",
+                    session_id=session_id,
+                    error_type=type(exc).__name__,
+                )
+                continue
+        changed[session_id] = {**{k: entry.get(k, v) for k, v in new_conversation().items()}, "seq": seq}
+    return changed
 
 
 # LEGACY_COMPAT: Push-model auto-flush queue file.
 # Legacy format: `memory_flush_state.json`, and the `.tmp` copy a crash mid-write left, in the storage root, where each reply marked its session dirty for the worker.
 # Last legacy release: v2026.10.335; replacement: v2026.10.336 reads stored conversations and keeps per-conversation progress in `tracking/memory_auto_flush.json`.
-# Handling: both files are deleted when the new progress file is first created; turns still queued at the upgrade are not flushed, and no earlier conversation is flushed again.
+# Handling: both files are deleted at startup (or when progress is first created); queued turns are not flushed, and no earlier conversation is flushed again.
 # Coverage: tests/test_memory_auto_flush.py::test_the_first_pass_removes_the_old_queue_and_flushes_only_later_turns.
 def remove_legacy_flush_queue(storage_root: Path) -> None:
     """Delete the old auto-flush queue, which the progress file replaces."""
@@ -33,8 +210,8 @@ def remove_legacy_flush_queue(storage_root: Path) -> None:
 # `[created_at, run_id]` of the last turn flushed or given up in creation order (empty before the first flush), and
 # a `recheck_at` time; the current entry keeps `seq` instead.
 # Last legacy release: v2026.10.725; replacement: the next release keeps the log place of that turn as `seq`.
-# Handling: When auto-flush next reads that conversation, a marker M becomes the place before the first completed
-# turn whose `(created_at, run_id)` is after M, saved in the same progress write as that pass's; an empty marker
+# Handling: At startup (or on the next conversation read), a marker M becomes the place before the first completed
+# turn whose `(created_at, run_id)` is after M, saved in one progress write; an empty marker
 # starts like a conversation first seen. No turn the released code had not flushed is lost. A turn it skipped, one
 # that sorted before a flushed turn created in the same second, is not guaranteed to be recovered, since the marker
 # cannot tell it from one flushed normally. A flushed turn is read once more when an unflushed one precedes it in the

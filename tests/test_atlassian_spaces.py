@@ -605,6 +605,7 @@ _OUTSIDE_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
     ("jira_write", {"action": "update", "issue_key": "OPS-1", "summary": "Renamed"}),
     ("jira_write", {"action": "comment", "issue_key": "OPS-1", "comment": "Done."}),
     ("jira_write", {"action": "transition", "issue_key": "OPS-1", "transition": "31"}),
+    ("jira_write", {"action": "upload_attachment", "issue_key": "OPS-1", "attachment_id": "att_123"}),
     ("confluence_read", {"action": "search", "cql": "type = page"}),
     ("confluence_read", {"action": "get", "page_id": "123"}),
     ("confluence_read", {"action": "list_attachments", "page_id": "123"}),
@@ -618,6 +619,7 @@ _OUTSIDE_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
         {"action": "update", "page_id": "123", "title": "T", "body_storage": "<p>x</p>", "version_number": 2},
     ),
     ("confluence_write", {"action": "comment", "page_id": "123", "body_storage": "<p>x</p>"}),
+    ("confluence_write", {"action": "upload_attachment", "page_id": "123", "attachment_id": "att_123"}),
 )
 
 

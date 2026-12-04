@@ -478,7 +478,18 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             owner_tool_offers=owner_effects.owner_tool_offers,
         )
         await _build_paused_members(built.spec, persisted)
-        native = restore_native_history(built.spec.leader.model, persisted_run=persisted, session=scope.session)
+        plan = configured_replay_plan(
+            history_settings=built.history_settings,
+            estimated_tokens=0,
+            add_history_to_context=replay_stored_history,
+        )
+        native = restore_native_history(
+            built.spec.leader.model,
+            persisted_run=persisted,
+            session=scope.session,
+            replay_plan=plan,
+            history_settings=built.history_settings,
+        )
         presentation = TeamStreamPresentation.restore(
             config_names=member_names,
             show_tool_calls=show_tool_calls,
@@ -496,11 +507,6 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
             configured_team_name=team_name,
             runtime_model_name=model_name,
             prepared_history=None,
-        )
-        plan = configured_replay_plan(
-            history_settings=built.history_settings,
-            estimated_tokens=0,
-            add_history_to_context=replay_stored_history,
         )
         # The resumed turn goes on from what its subagents had cost before the pause, and its reply reports it.
         subagent_cost = SubagentCost.from_metadata(persisted.metadata)

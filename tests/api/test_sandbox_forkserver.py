@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import resource
 import signal
 import socket
 import subprocess
@@ -375,30 +377,61 @@ def test_request_stopped_before_dispatch_never_runs_and_keeps_the_template(
     assert len(spawned) == 1
 
 
-def test_child_never_runs_a_request_whose_runner_hung_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A child whose runner hung up while handing the request over never starts it."""
-    # The watcher would end this test process; the check before the payload must refuse on its own.
-    monkeypatch.setattr(sandbox_forkserver_module, "_exit_when_runner_hangs_up", lambda _conn, _answered: None)
+@pytest.fixture(params=["default-fd", "high-fd"])
+def runner_child_sockets(request: pytest.FixtureRequest) -> Iterator[tuple[socket.socket, socket.socket]]:
+    """Provide a socket pair, optionally with a child descriptor too high for select()."""
     runner_end, child_end = socket.socketpair()
-    runner_end.close()
-    ran: list[str] = []
-    try:
-        returncode = sandbox_forkserver_module._run_child_request(
-            child_end,
-            sandbox_forkserver_module._ChildRequest(env=None, cwd=None, envelope="payload", timeout_seconds=1.0),
-            lambda envelope: ran.append(envelope) or (0, "", ""),
-        )
-    finally:
-        signal.alarm(0)
-        child_end.close()
+    with runner_end, child_end:
+        if request.param == "default-fd":
+            yield runner_end, child_end
+            return
 
-    assert returncode == 1
-    assert ran == []
+        min_fd = 1024  # FD_SETSIZE on Linux and macOS.
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft <= min_fd:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (min_fd + 1, hard))
+            except (OSError, ValueError):
+                pytest.skip("Cannot raise RLIMIT_NOFILE above FD_SETSIZE")
+        try:
+            high_fd = fcntl.fcntl(child_end.fileno(), fcntl.F_DUPFD_CLOEXEC, min_fd)
+            with socket.socket(fileno=high_fd) as high_child_end:
+                child_end.close()
+                yield runner_end, high_child_end
+        finally:
+            if soft <= min_fd:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.mark.parametrize("runner_hung_up", [False, True])
+def test_child_checks_for_runner_hang_up_before_running_request(
+    monkeypatch: pytest.MonkeyPatch,
+    runner_child_sockets: tuple[socket.socket, socket.socket],
+    runner_hung_up: bool,
+) -> None:
+    """A child only starts a request if its runner is still connected."""
+    # The watcher would end this test process; exercise only the check before the payload.
+    monkeypatch.setattr(sandbox_forkserver_module, "_exit_when_runner_hangs_up", lambda _conn, _answered: None)
+    runner_end, child_end = runner_child_sockets
+    if runner_hung_up:
+        runner_end.close()
+    ran: list[str] = []
+
+    def run_payload(envelope: str, _report: Callable[[str], None]) -> tuple[int, str, str]:
+        ran.append(envelope)
+        return 0, "", ""
+
+    request = sandbox_forkserver_module._ChildRequest(env=None, cwd=None, envelope="payload", timeout_seconds=None)
+    returncode = sandbox_forkserver_module._run_child_request(child_end, request, run_payload)
+
+    assert returncode == (1 if runner_hung_up else 0)
+    assert ran == ([] if runner_hung_up else ["payload"])
 
 
 @pytest.mark.parametrize(("answered", "group_killed"), [(False, True), (True, False)])
 def test_a_hang_up_kills_the_childs_group_only_before_it_answered(
     monkeypatch: pytest.MonkeyPatch,
+    runner_child_sockets: tuple[socket.socket, socket.socket],
     answered: bool,
     group_killed: bool,
 ) -> None:
@@ -406,15 +439,12 @@ def test_a_hang_up_kills_the_childs_group_only_before_it_answered(
     calls: list[tuple[object, ...]] = []
     monkeypatch.setattr(sandbox_forkserver_module.os, "killpg", lambda pgid, sig: calls.append(("killpg", pgid, sig)))
     monkeypatch.setattr(sandbox_forkserver_module.os, "_exit", lambda code: calls.append(("exit", code)))
-    runner_end, child_end = socket.socketpair()
+    runner_end, child_end = runner_child_sockets
     runner_end.close()
     response_sent = threading.Event()
     if answered:
         response_sent.set()
-    try:
-        sandbox_forkserver_module._exit_when_runner_hangs_up(child_end, response_sent)
-    finally:
-        child_end.close()
+    sandbox_forkserver_module._exit_when_runner_hangs_up(child_end, response_sent)
 
     group_kill = [("killpg", 0, signal.SIGKILL)] if group_killed else []
     assert calls == [*group_kill, ("exit", 1)]

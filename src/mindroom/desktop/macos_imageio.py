@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Any
 
 # PyObjC Quartz/ImageIO/Foundation exposes dynamic runtime symbols.
@@ -113,12 +114,6 @@ def encode_cgimage_to_jpeg(
     if dimensions is None or buffer is None:
         return None
     source_width, source_height = dimensions
-    if source_width > max_width:
-        image_width = max_width
-        image_height = max(1, round(source_height * max_width / source_width))
-    else:
-        image_width, image_height = source_width, source_height
-
     quality_key = getattr(
         imageio,
         "kCGImageDestinationLossyCompressionQuality",
@@ -131,9 +126,17 @@ def encode_cgimage_to_jpeg(
     )
     properties: dict[object, object] = {quality_key: max(0.0, min(1.0, jpeg_quality / 100.0))}
     if source_width > max_width:
-        properties[max_pixel_key] = max(image_width, image_height)
+        properties[max_pixel_key] = max(max_width, round(source_height * max_width / source_width))
     content = _write_jpeg_bytes(imageio, buffer, cg_image, properties)
     if content is None:
+        return None
+    # ImageIO can round either axis down. Only read the JPEG header, not its pixels.
+    from PIL import Image  # noqa: PLC0415
+
+    try:
+        with Image.open(BytesIO(content), formats=("JPEG",)) as encoded:
+            image_width, image_height = encoded.size
+    except (OSError, Image.DecompressionBombError):
         return None
     return EncodedCapture(
         content=content,

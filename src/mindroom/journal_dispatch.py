@@ -510,6 +510,10 @@ def _scheduled_trigger_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFor
         msg = "Schedule trigger body is not a nonempty string"
         raise ValueError(msg)
 
+    relation = content.get("m.relates_to")
+    if isinstance(relation, dict) and relation.get("rel_type") == "m.reference":
+        # Dispatch consumes this in-memory message; the journal and Matrix keep the original reference.
+        content = {**content, "m.relates_to": {**relation, "rel_type": "m.thread"}}
     return _as_message(event, content)
 
 

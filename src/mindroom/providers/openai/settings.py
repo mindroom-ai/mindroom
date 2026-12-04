@@ -158,6 +158,7 @@ class ChatSettings(_WireSettings):
 
     store: bool | None = None
     reasoning_effort: str | None = None
+    replay_reasoning_content: bool | None = None
     verbosity: str | None = None
     frequency_penalty: float | None = None
     logit_bias: Any = None

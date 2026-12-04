@@ -228,7 +228,7 @@ def responses_replay(
         history=history,
         sent_from=0 if chained is None else chained[0] + 1,
         previous_response_id=None if chained is None else chained[2],
-        native_route=route,
+        native_route=projected.route,
         encrypted_from=encrypted_from,
     )
 

@@ -20,7 +20,7 @@ from mindroom.model_defaults import (
 from mindroom.native_compaction import (
     checkpoint_items,
     native_checkpoint_state,
-    native_replay_messages,
+    native_replay,
     native_replay_route_matches,
 )
 from mindroom.providers.anthropic.legacy_stored_turns import current_claude_turn
@@ -143,14 +143,18 @@ def native_replay_messages_for_route(
     Unsigned thinking never replays. Each change is to a turn's stored blocks, the only part of a stored Claude turn
     that replays. The input messages are not mutated.
     """
-    prepared = [current_claude_turn(message) for message in native_replay_messages(messages, route)]
-    replays_checkpoint = route is not None and any(checkpoint_items(message, route) for message in prepared)
-    thinking_route = route if replays_checkpoint else None
+    projected = native_replay(messages, route)
+    active_route = projected.route
+    prepared = [current_claude_turn(message) for message in projected.messages]
+    replays_checkpoint = active_route is not None and any(
+        checkpoint_items(message, active_route) for message in prepared
+    )
+    thinking_route = active_route if replays_checkpoint else None
     result: list[Message] = []
     stale_thinking = False
     for message in prepared:
         data = message.provider_data or {}
-        items = checkpoint_items(message, route)
+        items = checkpoint_items(message, active_route)
         blocks = data.get(CLAUDE_BLOCKS_KEY)
         if items:
             stale_thinking = False

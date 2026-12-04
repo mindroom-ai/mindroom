@@ -26,7 +26,7 @@ from itertools import count
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.background_tasks import run_blocking_until_complete
-from mindroom.constants import resolve_session_state_root
+from mindroom.constants import AGENT_NAME_PATTERN, normalize_worker_dir_part, resolve_session_state_root
 from mindroom.history.legacy_stored_tool_calls import repair_legacy_tool_calls
 from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.llm.messages import Message
@@ -172,21 +172,23 @@ async def migrate_conversation_storage(runtime_paths: RuntimePaths) -> None:
 
 def _migrate_databases(runtime_paths: RuntimePaths) -> None:
     root = resolve_session_state_root(runtime_paths.storage_root, runtime_paths)
-    # Each agent's directory, shared or in a private instance, is named after its agent, its database's owner.
-    agents = _directories(root / "agents")
-    for scope in _directories(root / "private_instances"):
-        agents.extend(_directories(scope))
-    stores: list[tuple[Path, HistoryScope | None]] = [
-        (directory, HistoryScope(kind="agent", scope_id=directory.name)) for directory in agents
+    stores: list[tuple[Path, TableNames, HistoryScope | None]] = [
+        (directory, names, HistoryScope(kind="agent", scope_id=names.storage_name))
+        for directory in _directories(root / "agents")
+        for names in _shared_agent_databases(directory)
     ]
+    for scope in _directories(root / "private_instances"):
+        stores.extend(
+            (directory, TableNames(directory.name), HistoryScope(kind="agent", scope_id=directory.name))
+            for directory in _directories(scope)
+        )
     # A team scope's directory is named after a digest of its scope, so its rows name the owner.
-    stores.extend((directory, None) for directory in _directories(root / "teams"))
+    stores.extend((directory, TableNames(directory.name), None) for directory in _directories(root / "teams"))
     # The system usage store, which records internal provider calls, is a conversation database of its own.
     system = root / SYSTEM_USAGE_STORAGE_NAME
     if not system.is_symlink() and system.is_dir():
-        stores.append((system, SYSTEM_USAGE_OWNER))
-    for directory, owner in stores:
-        names = TableNames(directory.name)
+        stores.append((system, TableNames(system.name), SYSTEM_USAGE_OWNER))
+    for directory, names, owner in stores:
         path = names.database_path(directory)
         try:
             # A store that never wrote has no database to convert; its first open creates one.
@@ -196,6 +198,23 @@ def _migrate_databases(runtime_paths: RuntimePaths) -> None:
             # Worker code can write session databases, so one that is linked, unreadable, locked, or malformed must not
             # stop startup. Its owner converts it with the full lock timeout when it next opens it, or fails alone.
             logger.warning("conversation_conversion_skipped_store", path=str(path), error=str(error))
+
+
+def _shared_agent_databases(directory: Path) -> list[TableNames]:
+    """Shared state directories normalize agent names, but their database names keep the original spelling."""
+    names = {directory.name}
+    sessions = TableNames(directory.name).database_path(directory).parent
+    try:
+        if not sessions.is_symlink() and sessions.is_dir():
+            for candidate in sessions.iterdir():
+                if not (candidate.suffix == ".db" and candidate.is_file(follow_symlinks=False)):
+                    continue
+                name = TableNames.of_database(candidate).storage_name
+                if AGENT_NAME_PATTERN.fullmatch(name) and normalize_worker_dir_part(name) == directory.name:
+                    names.add(name)
+    except OSError as error:
+        logger.warning("Could not list shared agent session databases", path=str(sessions), error=str(error))
+    return [TableNames(name) for name in sorted(names)]
 
 
 def _convert_at_startup(path: Path, names: TableNames, owner: HistoryScope | None) -> None:

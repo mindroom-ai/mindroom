@@ -78,6 +78,7 @@ __all__ = [
     "ProviderRuntime",
     "accepted_extra_kwargs",
     "build_provider",
+    "check_extra_kwargs_values",
     "configured_openai_local_tokenizer",
 ]
 
@@ -113,7 +114,7 @@ class _ChatRoute:
 
 _CHAT_ROUTES: dict[str, _ChatRoute] = {
     "openai": _ChatRoute(
-        accepted=CHAT_FIELDS | {"prompt_cache_retention", "prompt_cache_options"},
+        accepted=CHAT_FIELDS | {"prompt_cache_retention", "prompt_cache_options", "replay_reasoning_content"},
         base_url=OPENAI_BASE_URL_DEFAULT,
         api_key_env=PROVIDER_ENV_KEYS["openai"],
         base_url_variable="OPENAI_BASE_URL",
@@ -139,6 +140,7 @@ _CHAT_ROUTES: dict[str, _ChatRoute] = {
     "llama_cpp": _ChatRoute(
         api_key_env=None,
         base_url="http://127.0.0.1:8080/v1",
+        accepted=CHAT_FIELDS | {"replay_reasoning_content"},
     ),
     "kimi": _ChatRoute(
         api_key_env=None,
@@ -442,6 +444,14 @@ def _sends_system_updates(route_key: str, model_id: str, base_url: str, settings
     )
 
 
+def check_extra_kwargs_values(extra_kwargs: Mapping[str, object]) -> None:
+    """Validate OpenAI-family wire controls after unsupported keys have been rejected."""
+    value = extra_kwargs.get("replay_reasoning_content")
+    if value is not None and not isinstance(value, bool):
+        msg = f"extra_kwargs.replay_reasoning_content must be a boolean or null, not {type(value).__name__}"
+        raise ValueError(msg)
+
+
 def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> ChatAdapter:
     route = _CHAT_ROUTES[route_key]
     extra_kwargs = dict(model_config.extra_kwargs or {})
@@ -456,6 +466,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         provider=model_config.provider,
         accepted=route.accepted,
     )
+    check_extra_kwargs_values(extra_kwargs)
     api_key = _configured_key(route_key, model_config, runtime)
     if route_key in {"openrouter", "zai"} and not api_key:
         logger.warning("No API key found in environment or CredentialsManager", provider=route_key)
@@ -485,6 +496,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         wire=ChatWire(
             route=route_key,
             system_role="developer" if identity.endpoint == OPENAI_BASE_URL_DEFAULT else "system",
+            replay_reasoning_content=settings.replay_reasoning_content,
         ),
         settings=settings,
         clients=SDKClients(

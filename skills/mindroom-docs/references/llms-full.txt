@@ -2910,8 +2910,9 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 
 | Provider | Accepted keys |
 |----------|---------------|
-| `zai`, `llama_cpp` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
-| `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_options`, `prompt_cache_retention` |
+| `zai` (standard Chat Completions keys) | `api_key`, `base_url`, `cache_system_prompt`, `client_params`, `default_headers`, `default_query`, `extra_body`, `extra_headers`, `extra_query`, `frequency_penalty`, `logit_bias`, `logprobs`, `max_completion_tokens`, `max_tokens`, `metadata`, `organization`, `presence_penalty`, `reasoning_effort`, `request_params`, `seed`, `service_tier`, `stop`, `store`, `strict_output`, `temperature`, `timeout`, `top_logprobs`, `top_p`, `user`, `verbosity` |
+| `llama_cpp` | The Chat Completions keys, plus `replay_reasoning_content` |
+| `openai` with Chat Completions | The Chat Completions keys, plus `prompt_cache_options`, `prompt_cache_retention`, `replay_reasoning_content` |
 | `azure` | The Chat Completions keys, plus `api_version`, `azure_endpoint`, `azure_deployment`, and `azure_ad_token` |
 | `openrouter` with Chat Completions | The Chat Completions keys, plus `models` and `extended_cache_time` |
 | `deepseek` | The Chat Completions keys, plus `use_thinking` |
@@ -2929,6 +2930,8 @@ A null, empty, or whitespace-only `base_url`, `project_id`, `region`, `location`
 | `ollama` | `api_key`, `client_params`, `format`, `keep_alive`, `options`, `request_params`, `think`, `timeout` |
 | `synthetic` | `chars_per_second`, `chunk_chars`, `max_response_chars`, `min_response_chars`, `seed`, `tool_call_probability` (see [Built-In Synthetic Model](#built-in-synthetic-model)) |
 
+The `replay_reasoning_content` boolean sends stored assistant `reasoning_content` in Chat Completions message history, including tool-call turns.
+It defaults to `true` on `llama_cpp` and `false` on `openai` Chat Completions; omit it or set it to `null` to use the route's default.
 On `deepseek`, `use_thinking`, a boolean that defaults to `true`, runs requests in DeepSeek's thinking mode, where the model reasons before it answers; set it to `false` to answer without thinking.
 An `ollama` model's `think` turns a thinking model's reasoning on (`true`) or off (`false`), or sets its effort (`low`, `medium`, or `high`) on models that take a level; unset leaves the choice to Ollama.
 A `google` or `gemini` model's `search: true` grounds its answers with Google Search, and search with tools needs a Gemini 3 or later model name on the Gemini API, such as `gemini-4-hydrogen`: there the agent keeps its tools beside search, while other models, aliases such as `gemini-flash-latest`, and every Vertex AI model use search alone, in place of the agent's tools.
@@ -5628,7 +5631,8 @@ After an approval, a team's run that reports nothing ends its waiting message wi
 With `new_thread=True`, a silent schedule posts any finding or failure as a new room-level message.
 Pass `silent=True` or `silent=False` to `scheduler(action="edit", ...)` or toggle silent delivery in the dashboard to change the mode.
 
-Silent delivery only hides messages from the room; the task text still travels through Matrix and is subject to homeserver retention.
+Outside contact rooms, a silent run with no visible reply records a room-readable `io.mindroom.scheduled.run` audit event when it has nothing to report or a hook suppresses its reply.
+The event can include bounded tool previews even when `show_tool_calls` is off; the task text and the audit travel through Matrix and are subject to homeserver retention.
 
 Each silent run writes a JSON receipt to `<agent-workspace>/.mindroom/scheduled_runs/`, so you can check what a silent run did.
 A receipt records the prompt, room, thread, `status` (`started` or `completed`), `result` (`reported`, `no_report`, or `suppressed`), the final response text, and UTC start and completion times.
@@ -9727,6 +9731,7 @@ Without a usable icon, Connections picks one matching the server's name, or a pl
 | `required` | bool | `false` | Keep dependent agents and teams from starting while the server is unavailable |
 | `startup_timeout_seconds` | float | `20.0` | Time allowed to connect, initialize, and list tools; must be greater than 0 |
 | `call_timeout_seconds` | float | `120.0` | Default timeout per tool call; must be greater than 0 |
+| `close_timeout_seconds` | float | `5.0` | Maximum wait for session teardown, including cleanup after failed startup; must be finite and greater than 0 |
 | `max_concurrent_calls` | int | `1` | Maximum concurrent tool calls to the server; at least 1 |
 | `auto_reconnect` | bool | `true` | Reconnect for later calls after a dropped connection or timeout; the failed call is never replayed |
 
@@ -16126,9 +16131,9 @@ Their function names do not collide with the `atlassian` functions, so an agent 
 | Function | Product | Changes data | Actions |
 | --- | --- | --- | --- |
 | `jira_read` | Jira | no | `search` (JQL with `next_page_token` paging) and `get` (read one issue's fields and available transitions). |
-| `jira_write` | Jira | yes | `create`, `update`, `comment`, and `transition` (by transition ID, transition name, or target status name). |
+| `jira_write` | Jira | yes | `create`, `update`, `comment`, `transition` (by transition ID, transition name, or target status name), and `upload_attachment` (see [Attachments](#attachments)). |
 | `confluence_read` | Confluence | no | `search` (CQL with `cursor` paging and author/owner/editor metadata), `get` (page storage-format body, space, version, and people), `list_attachments` (with `cursor` paging), and `download_attachment` (see [Attachments](#attachments)). |
-| `confluence_write` | Confluence | yes | `create` (publish a page in a space, optionally under a parent), `update` (replace title and whole body as a new version), and `comment` (add a footer comment). |
+| `confluence_write` | Confluence | yes | `create` (publish a page in a space, optionally under a parent), `update` (replace title and whole body as a new version), `comment` (add a footer comment), and `upload_attachment` (see [Attachments](#attachments)). |
 
 Jira descriptions and comments are plain text, with blank lines separating paragraphs.
 Confluence bodies use the Confluence storage format, which is XHTML such as `<p>Hello</p>`.
@@ -16182,9 +16187,11 @@ Scopes are classic wherever the API accepts them; Confluence page and comment wr
 | `read:space:confluence` | granular | `confluence_write` (create action), to resolve a space key |
 | `write:page:confluence` | granular | `confluence_write` (create and update actions) |
 | `write:comment:confluence` | granular | `confluence_write` (comment action) |
+| `write:confluence-file` | classic | `confluence_write` (upload_attachment action) |
 
-A stored connection that lacks any requested scope counts as disconnected, and the tool asks the requester to connect again.
-Adding a product or enabling writes therefore requires each user whose connection lacks the new scopes to reconnect once, while removing a product or disabling writes does not.
+A stored connection that lacks a required scope counts as disconnected, and the tool asks the requester to connect again.
+`write:confluence-file` is optional and requested on demand: existing connections keep working, and only a Confluence upload asks a user who lacks it to connect again.
+Enable that scope in the Atlassian app before using Confluence uploads.
 
 ## Configure The Default Connection
 
@@ -16413,18 +16420,25 @@ To give an agent read access only, set [`write: false`](#limit-what-an-agent-can
 The ID is usable in the same turn, for example with `attachment(action="get", attachment_id=...)` to inspect the file, `attachment(action="get", attachment_id=..., mindroom_output_path=...)` to save it to the workspace, or `matrix_message` to send it.
 In a later turn, download the attachment again.
 
-Downloads are limited to 64 MiB, the limit for [registered files](https://docs.mindroom.chat/attachments/), which cannot be raised.
+Upload a stored attachment available in the current conversation with `jira_write(action="upload_attachment", issue_key=..., attachment_id=...)` or `confluence_write(action="upload_attachment", page_id=..., attachment_id=...)`.
+Use its MindRoom context ID (`att_...`), not an Atlassian attachment ID or a local path, and optionally set `filename` to rename it on upload.
+For Confluence, optionally add an attachment `comment` or set `replace=True` to upload a new version when the filename already exists.
+To embed an attached image, put `<ac:image><ri:attachment ri:filename="..." /></ac:image>` in `body_storage` when updating the page, using the uploaded filename returned as the attachment's `title`.
+
+Uploads and downloads are limited to 64 MiB, the limit for [registered files](https://docs.mindroom.chat/attachments/), which cannot be raised.
+Atlassian may enforce a smaller upload limit.
 An operator can lower the download limit with [`MINDROOM_ATTACHMENT_INLINE_SAVE_MAX_BYTES`](https://docs.mindroom.chat/deployment/sandbox-proxy/#environment-variable-reference).
 
 ## Limits
 
 - Search and listing functions return at most 50 results per call.
-- Each API call other than an attachment download must finish within 60 seconds and return at most 32 MiB; an attachment download must finish within 120 seconds.
+- Attachment uploads and downloads must finish within 120 seconds (`request_timeout` for uploads, `download_timeout` for downloads).
+- Other API calls must finish within 60 seconds, and JSON responses, including upload responses, are limited to 32 MiB.
 - Page reads and attachment listings go through Confluence search, so a page or attachment created moments ago can be missing briefly.
-  With `confluence_spaces`, the same applies to updating, commenting on, downloading from, or creating a page under such a page.
+  With `confluence_spaces`, the same applies to updating, commenting on, downloading from, uploading to, or creating a child page under such a page.
 - Archived and draft pages are not returned.
 - Only Atlassian Cloud is supported.
-- The tool does not upload attachments, delete content, or manage spaces and projects.
+- The tool does not delete content or manage spaces and projects.
 
 ## Troubleshooting
 
@@ -16435,19 +16449,21 @@ An operator can lower the download limit with [`MINDROOM_ATTACHMENT_INLINE_SAVE_
 | `page_not_found` | The page does not exist, is not visible to the account, or is too new for search to have indexed it. |
 | `not_a_page` | `confluence_read(action="get")` reads pages only, and the ID belongs to a blog post or other content named in `content_type`. |
 | `response_too_large` | The API response exceeded the size limit; narrow the request, for example with fewer fields or a smaller limit. |
-| `attachment_too_large` | The attachment exceeds the download limit in [Attachments](#attachments); the message names the limit, and also the setting that raises it when an operator has lowered the limit. |
-| `attachment_unavailable` | The attachment does not exist or the connected account may not view it. |
+| `attachment_too_large` | The attachment exceeds a MindRoom limit in [Attachments](#attachments); for downloads, the message names the setting to raise a lowered limit. |
+| `attachment_unavailable` | For downloads, the attachment is missing or not visible to the connected account; for uploads, use a stored attachment available in this conversation. |
+| `request_too_large` | Atlassian rejected the request size; try a smaller attachment. |
 | `attachment_context_unavailable` | The call ran outside a conversation with attachment storage. |
 
 Connection and site results are described in [Configure The Default Connection](#configure-the-default-connection) and [Connect An Account](#connect-an-account).
 When Atlassian rejects the connection's access token, the result includes a reconnect link.
 `permission_denied` means the connected account lacks Atlassian access to that project, space, or item, which reconnecting does not fix.
-Other Atlassian errors keep Atlassian's message with URLs removed.
+Other Atlassian errors may include Atlassian's message with URLs removed.
+Errors from the multipart upload endpoint never include provider error messages.
 
 ## Security Notes
 
 - The tool runs in the primary MindRoom runtime, so worker containers never receive the app client configuration or user tokens.
-- The tool takes no local file paths and writes no workspace files; downloads go only to MindRoom's attachment storage.
+- The tool takes no local file paths and writes no workspace files; downloads and uploads go only through MindRoom's attachment storage.
 - Tokens are sent only to Atlassian's API for the pinned site, never to another host.
 - Error results never contain tokens, signed download links, or raw response bodies.
 
@@ -29158,6 +29174,13 @@ Use this page when upgrading an existing deployment across a release that needs 
 Each section names the change, what to do before or after the upgrade, and what does not carry over.
 Always back up configuration and persistent storage before replacing the running version, and never run two backend versions against the same storage at once.
 
+## Automatic startup migrations and upgrade hops
+
+MindRoom migrates storage automatically when it starts. There is no migration command to run and nothing to click.
+When a future release declares a higher supported upgrade floor, it will direct older deployments to the designated bridge release. Start MindRoom once on that bridge release and let startup finish before upgrading further. Follow the same hop when restoring a backup from before the floor.
+
+The bridge moves legacy Spotify tokens out of the `spotify` credential document and into the OAuth database, leaving tool settings in place. If you roll back to a release that reads tokens from that document, the Spotify connection will need to be re-established there unless you restore its pre-bridge credentials backup.
+
 ## Upgrading to the top-level `judgments` registry
 
 Inline `judgment:` backend blocks on `router`, `participation`, `mid_turn`, `cold_cache`, `contacts`, and reactive trigger triage are removed with no compatibility shim.
@@ -29224,7 +29247,7 @@ That start also checks again every copy a `Left` warning named, so first remove 
 
 ## Upgrading to progress kept in conversation order
 
-This upgrade needs no action: conversation databases convert at the first start without a backup, and memory auto-flush, knowledge-graph ingestion, and the `exploration` automation convert their progress when they next read each conversation.
+This upgrade needs no action: conversation databases convert at the first start without a backup. Memory auto-flush and knowledge-graph ingestion then convert progress at startup, leaving history-dependent cursors untouched if their conversation database is missing or not ready. The `exploration` automation still converts its progress on its next check.
 
 ### Going back from progress kept in conversation order
 

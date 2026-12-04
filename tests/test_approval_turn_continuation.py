@@ -73,7 +73,7 @@ from mindroom.response_turn import (
 )
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.session_storage.summary_rows import Fold, append_summary
+from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.tool_jobs.conversation import ConversationKey
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
@@ -1522,8 +1522,7 @@ async def test_a_model_switch_after_approval_does_not_repeat_a_folded_wake(
             store,
             session_id=identity.session_id,
             scope_key=owner_scope(session).key,
-            based_on=None,
-            covered=[],
+            proof=StoredPrefixProof(based_on=None, covered=()),
             summary="The job was collected before the restart.",
             fold=Fold(
                 run=RunRecord(

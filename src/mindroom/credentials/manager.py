@@ -90,6 +90,7 @@ __all__ = [
     "get_runtime_credentials_manager",
     "get_runtime_shared_credentials_manager",
     "load_scoped_credentials",
+    "primary_runtime_credential_document_path",
     "remove_worker_service_credentials",
     "runtime_credentials_manager_key",
     "save_scoped_credentials",
@@ -97,6 +98,7 @@ __all__ = [
     "sync_shared_credentials_to_worker",
     "update_stored_service_credentials",
     "validate_service_name",
+    "verifiable_primary_runtime_agent_scopes",
 ]
 
 
@@ -519,15 +521,8 @@ class CredentialsManager:
 
     def for_primary_runtime_agent_scope(self, agent_name: str) -> CredentialsManager:
         """Return a primary-runtime-only agent-scoped credentials manager."""
-        agent_dir = _scoped_credentials_dir_part(agent_name)
-        scoped_path = (
-            self.storage_root
-            / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME
-            / _PRIMARY_RUNTIME_AGENT_SCOPED_DIRNAME
-            / agent_dir
-        )
         return CredentialsManager(
-            base_path=scoped_path,
+            base_path=_primary_runtime_agent_credentials_dir(self.storage_root, agent_name),
             encryption_key=self._encryption_key_config,
         )
 
@@ -557,7 +552,7 @@ class CredentialsManager:
         return self._credentials_file(normalized_service)
 
     def _credentials_file(self, normalized_service: str) -> Path:
-        return self.base_path / f"{normalized_service}_credentials.json"
+        return _credential_document_path(self.base_path, normalized_service)
 
     def encode_credentials(self, service: str, credentials: dict[str, Any]) -> bytes:
         """Serialize credentials with the same policy used by the file store."""
@@ -763,6 +758,46 @@ def _credentials_base_path(storage_root: Path) -> Path:
     return Path(storage_root).expanduser().resolve() / "credentials"
 
 
+def _primary_runtime_agent_credentials_root(storage_root: Path) -> Path:
+    return storage_root / _PRIMARY_RUNTIME_SCOPED_CREDENTIALS_DIRNAME / _PRIMARY_RUNTIME_AGENT_SCOPED_DIRNAME
+
+
+def _primary_runtime_agent_credentials_dir(storage_root: Path, agent_name: str) -> Path:
+    return _primary_runtime_agent_credentials_root(storage_root) / _scoped_credentials_dir_part(agent_name)
+
+
+def verifiable_primary_runtime_agent_scopes(storage_root: Path) -> list[str]:
+    """List stored agent scopes whose exact name can be verified without configuration."""
+    root = _primary_runtime_agent_credentials_root(storage_root)
+    if not root.is_dir(follow_symlinks=False) or root.resolve() != root:
+        return []
+    names = []
+    for directory in sorted(root.iterdir()):
+        candidate, _, _ = directory.name.rpartition("-")
+        # The prefix can be normalized or truncated. Only the full digest can confirm the binding.
+        if (
+            directory.is_dir(follow_symlinks=False)
+            and candidate
+            and directory.name == _scoped_credentials_dir_part(candidate)
+        ):
+            names.append(candidate)
+    return names
+
+
+def _credential_document_path(directory: Path, normalized_service: str) -> Path:
+    return directory / f"{normalized_service}{_CREDENTIALS_FILE_SUFFIX}"
+
+
+def primary_runtime_credential_document_path(storage_root: Path, service: str, *, agent_name: str | None) -> Path:
+    """Locate the primary's unscoped or agent-shared credential document without opening or creating a store."""
+    directory = (
+        _credentials_base_path(storage_root)
+        if agent_name is None
+        else _primary_runtime_agent_credentials_dir(storage_root, agent_name)
+    )
+    return _credential_document_path(directory, validate_service_name(service))
+
+
 def _runtime_shared_credentials_base_path(runtime_paths: RuntimePaths, base_path: Path) -> Path:
     shared_storage_path = runtime_paths.env_value(_runtime_env_policy.SHARED_CREDENTIALS_PATH_ENV)
     if shared_storage_path is None:
@@ -857,7 +892,7 @@ def update_stored_service_credentials(
     rewritten = 0
     unreadable = 0
     for directory in (manager.base_path, *_worker_credential_paths(manager.storage_root).existing):
-        credentials_path = directory / f"{normalized_service}{_CREDENTIALS_FILE_SUFFIX}"
+        credentials_path = _credential_document_path(directory, normalized_service)
         try:
             credentials = manager._read_saved(normalized_service, credentials_path)
         except _UNREADABLE_CREDENTIALS_ERRORS as exc:

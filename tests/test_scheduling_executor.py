@@ -16,9 +16,12 @@ from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
+    SUPPRESS_PUSH_KEY,
 )
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
@@ -227,10 +230,13 @@ async def test_fire_new_thread_task_posts_room_level_message(tmp_path: Path, sta
 
 
 @pytest.mark.asyncio
-async def test_silent_new_thread_fire_does_not_claim_a_visible_per_fire_root(tmp_path: Path) -> None:
-    """A silent root starts no visible per-fire thread ownership."""
+@pytest.mark.parametrize(("thread_id", "new_thread"), [(None, False), ("$thread", False), ("$stale", True)])
+async def test_silent_trigger_has_no_thread_bump(tmp_path: Path, thread_id: str | None, new_thread: bool) -> None:
+    """A silent fire is either a standalone event or a reference, never a reply or a new thread root."""
     config = _config(tmp_path)
-    workflow = _workflow("Reconcile the queue", thread_id=None, new_thread=True, silent=True)
+    reader = _conversation_reader()
+    workflow = _workflow("Reconcile the queue", thread_id=thread_id, new_thread=new_thread, silent=True)
+    workflow.description = "d" * 250
 
     with patch(
         "mindroom.matrix.client_delivery.send_message_outcome",
@@ -241,12 +247,21 @@ async def test_silent_new_thread_fire_does_not_claim_a_visible_per_fire_root(tmp
             workflow,
             config,
             runtime_paths_for(config),
-            _conversation_reader(),
+            reader,
             HookRegistryState(HookRegistry.empty()),
+            task_id="task-42",
         )
 
     assert outcome.status == "delivered"
     content = mock_send.await_args.args[2]
+    assert content[SUPPRESS_PUSH_KEY] is content[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
+    assert content[SOURCE_KIND_KEY] == SILENT_SCHEDULE_SOURCE_KIND
+    assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"task_id": "task-42", "description": "d" * 200}
+    if thread_id and not new_thread:
+        assert content["m.relates_to"] == {"rel_type": "m.reference", "event_id": thread_id}
+    else:
+        assert "m.relates_to" not in content
+    reader.latest_thread_event_id.assert_not_awaited()
     assert PER_FIRE_THREAD_ROOT_KEY not in content
     assert mock_send.await_args.kwargs["message_type"] == SILENT_SCHEDULE_EVENT_TYPE
 

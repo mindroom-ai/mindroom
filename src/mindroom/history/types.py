@@ -23,6 +23,7 @@ COMPACTION_SUMMARY_MIN_INPUT_TOKENS = 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS 
 # Fields of the owner's history state, left out of the stored value at their defaults.
 _FORCE_COMPACTION = "force_compact_before_next_run"
 _COMPACTION_FOCUS = "compaction_focus"
+_COMPACTION_INTENT_ID = "compaction_intent_id"
 _PRUNED_OUTPUTS = "pruned_tool_outputs"
 _PENDING_IDLE_COMPACTION = "pending_idle_compaction"
 
@@ -239,6 +240,7 @@ class HistoryScopeState:
 
     force_compact_before_next_run: bool = False
     compaction_focus: str | None = None
+    compaction_intent_id: str | None = None
     pruned_tool_outputs: tuple[tuple[str, int], ...] = ()
     pending_idle_compaction: PendingIdleCompaction | None = None
 
@@ -267,9 +269,11 @@ def history_scope_state_from_metadata(metadata: dict[str, Any] | None) -> Histor
     )
     forced = state.get(_FORCE_COMPACTION) is True
     focus = state.get(_COMPACTION_FOCUS)
+    intent_id = state.get(_COMPACTION_INTENT_ID)
     return HistoryScopeState(
         force_compact_before_next_run=forced,
         compaction_focus=focus if forced and isinstance(focus, str) else None,
+        compaction_intent_id=intent_id if forced and isinstance(intent_id, str) and intent_id else None,
         pruned_tool_outputs=pruned,
         pending_idle_compaction=PendingIdleCompaction.from_metadata(state.get(_PENDING_IDLE_COMPACTION)),
     )
@@ -297,10 +301,12 @@ def with_force_compaction_flag(
     *,
     forced: bool,
     focus: str | None = None,
+    intent_id: str | None = None,
 ) -> dict[str, Any]:
-    """Copy session metadata with the manual compaction flag and its focus set or cleared together."""
+    """Copy session metadata with the manual compaction flag, focus, and intent id set or cleared together."""
     updated = _with_history_state(metadata, _FORCE_COMPACTION, forced)
-    return _with_history_state(updated, _COMPACTION_FOCUS, focus if forced else None)
+    updated = _with_history_state(updated, _COMPACTION_FOCUS, focus if forced else None)
+    return _with_history_state(updated, _COMPACTION_INTENT_ID, intent_id if forced else None)
 
 
 def with_pruned_tool_outputs(metadata: dict[str, Any] | None, pruned: Mapping[str, int]) -> dict[str, Any]:

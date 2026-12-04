@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
-from mindroom.oauth.legacy_spotify_credentials import LEGACY_SPOTIFY_CREDENTIALS
+from typing import TYPE_CHECKING
+
+from mindroom.oauth.legacy_spotify_credentials import (
+    LEGACY_SPOTIFY_CREDENTIALS,
+    migrate_legacy_spotify_credentials_for_provider,
+)
 from mindroom.oauth.providers import OAuthProvider
 
-__all__ = ["SPOTIFY_SCOPES", "spotify_oauth_provider"]
+if TYPE_CHECKING:
+    from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
+
+__all__ = ["SPOTIFY_SCOPES", "migrate_legacy_spotify_credentials", "spotify_oauth_provider"]
 
 # What the Spotify toolkit reads and changes: the profile, playback, top items, and playlists.
 SPOTIFY_SCOPES = (
@@ -36,3 +45,8 @@ def spotify_oauth_provider() -> OAuthProvider:
         token_endpoint_auth_method="client_secret_basic",  # noqa: S106
         legacy_credentials=LEGACY_SPOTIFY_CREDENTIALS,
     )
+
+
+async def migrate_legacy_spotify_credentials(runtime_paths: RuntimePaths, config: Config) -> int:
+    """Converge legacy Spotify credential scopes during startup."""
+    return await migrate_legacy_spotify_credentials_for_provider(spotify_oauth_provider(), runtime_paths, config)

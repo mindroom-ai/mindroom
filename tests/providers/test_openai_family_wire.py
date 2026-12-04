@@ -76,6 +76,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes, v2_digest, wire_context_key
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
@@ -96,7 +97,13 @@ from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
 from tests.history_helpers import stamp_request_identity
-from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport, pipeline_provider
+from tests.providers.golden_support import (
+    PacedBytes,
+    encoded_response,
+    hide_provider_environment,
+    httpx2_transport,
+    pipeline_provider,
+)
 from tests.providers.openai_family_support import (
     golden_provider,
     openai_family_adapter,
@@ -115,7 +122,8 @@ _USAGE = {"prompt_tokens": 42, "completion_tokens": 12, "total_tokens": 54}
 _RESPONSE_USAGE = {"input_tokens": 42, "output_tokens": 12, "total_tokens": 54}
 _OPENAI_CHAT = {"provider": "openai", "api": "chat_completions", "id": "gpt-6-astra", "api_key": "test-key"}
 _OPENAI_RESPONSES = {"provider": "openai", "api": "responses", "id": "gpt-6-astra", "api_key": "test-key"}
-_CALL = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+_CALL_ID = "call_1"
+_CALL = {"id": _CALL_ID, "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
 # A new id a Chat turn stores a call under: when its server sent none, or one outside the id rule Chat requests keep.
 _NEW_CHAT_ID = r"call_[0-9a-f]{32}"
 
@@ -1138,8 +1146,9 @@ def test_chat_typed_content_parts_split_into_text_and_reasoning() -> None:
     [
         {"provider": "kimi", "id": "k3", "extra_kwargs": {"kimi_home": "<kimi_home>"}},
         {"provider": "deepseek", "id": "deepseek-flash", "api_key": "k"},
+        {"provider": "llama_cpp", "id": "qwen"},
     ],
-    ids=["kimi", "deepseek"],
+    ids=["kimi", "deepseek", "llama_cpp"],
 )
 async def test_an_empty_reasoning_field_is_sent_back_in_the_tool_loop(
     tmp_path: Path,
@@ -1157,6 +1166,132 @@ async def test_an_empty_reasoning_field_is_sent_back_in_the_tool_loop(
     await _turn(built, ModelRequest(messages=[_user(), turn.message, result]))
 
     assert built.body(1)["messages"][1]["reasoning_content"] == ""
+
+
+@pytest.mark.parametrize(
+    ("provider", "override", "replays"),
+    [
+        ("llama_cpp", {}, True),
+        ("llama_cpp", {"replay_reasoning_content": False}, False),
+        ("openai", {}, False),
+        ("openai", {"replay_reasoning_content": True}, True),
+    ],
+    ids=["llama-default", "llama-opt-out", "openai-default", "openai-opt-in"],
+)
+@pytest.mark.parametrize("reasoning", ["Check the forecast.", ""], ids=["text", "empty"])
+@pytest.mark.asyncio
+async def test_chat_replays_only_assistant_reasoning_when_enabled(
+    tmp_path: Path,
+    provider: str,
+    override: dict[str, bool],
+    replays: bool,
+    reasoning: str,
+) -> None:
+    model_config = {
+        "provider": provider,
+        "id": "qwen",
+        "api_key": "test-key",
+        "extra_kwargs": {"base_url": "http://localhost:8080/v1", **override},
+    }
+    built = _Built(tmp_path, model_config, _chat_reply(_chunk({"content": "ok"}, finish_reason="stop")))
+    history = [
+        Message(role="system", content="Be brief.", reasoning_content="not assistant reasoning"),
+        Message(role="user", content="Hello.", reasoning_content="not assistant reasoning"),
+        Message(role="assistant", content="Hi!", reasoning_content=reasoning),
+        _user(),
+        Message(role="assistant", tool_calls=[_CALL], reasoning_content=reasoning),
+        Message(role="tool", content="Rain.", tool_call_id=_CALL_ID, reasoning_content="not assistant reasoning"),
+        Message(role="assistant", content="Pack a coat."),
+        _user("And for the evening?"),
+    ]
+
+    await _adapter_turn(built, ModelRequest(messages=history))
+
+    body = built.body()
+    assert "replay_reasoning_content" not in body
+    replayed = {i: msg["reasoning_content"] for i, msg in enumerate(body["messages"]) if "reasoning_content" in msg}
+    assert replayed == ({2: reasoning, 4: reasoning} if replays else {})
+
+
+@pytest.mark.parametrize("provider", ["llama_cpp", "openai"])
+def test_reasoning_content_replay_changes_chat_cache_identity(tmp_path: Path, provider: str) -> None:
+    runtime = provider_runtime(resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}))
+    extra = {"base_url": "http://localhost:8080/v1"}
+    model = ModelConfig(provider=provider, id="qwen", extra_kwargs=extra)
+    default = build_provider(model, runtime)
+    enabled, disabled = (
+        build_provider(model.model_copy(update={"extra_kwargs": {**extra, "replay_reasoning_content": value}}), runtime)
+        for value in (True, False)
+    )
+
+    request = ModelRequest(messages=[_user()])
+    matching = enabled if provider == "llama_cpp" else disabled
+    assert default.cache_route_key == matching.cache_route_key
+    assert default.context_key(request) == matching.context_key(request)
+    assert enabled.cache_route_key != disabled.cache_route_key
+    assert enabled.context_key(request) != disabled.context_key(request)
+
+
+@pytest.mark.parametrize(
+    ("provider", "replay", "preserves_key"),
+    [
+        ("openrouter", None, True),
+        ("deepseek", None, True),
+        ("kimi", None, True),
+        ("azure", None, True),
+        ("zai", None, True),
+        ("groq", None, True),
+        ("cerebras", None, True),
+        ("openai", None, True),
+        ("openai", False, True),
+        ("openai", True, False),
+        ("llama_cpp", False, True),
+        ("llama_cpp", None, False),
+        ("llama_cpp", True, False),
+    ],
+)
+def test_only_new_reasoning_replay_changes_the_old_cache_route_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    replay: bool | None,
+    preserves_key: bool,
+) -> None:
+    """Existing warm conversations retain their persisted cache key unless their replay format changes."""
+    hide_provider_environment(monkeypatch)
+    runtime = provider_runtime(resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}))
+    model = ModelConfig(
+        provider=provider,
+        api="chat_completions" if provider == "openai" else None,
+        id="m",
+        api_key="test-key",
+        extra_kwargs={"replay_reasoning_content": replay} if replay is not None else None,
+    )
+    adapter = build_provider(model, runtime)
+    identity = adapter.identity
+    old_key = v2_digest(
+        (
+            identity.id,
+            identity.provider,
+            identity.endpoint,
+            provider,
+            "developer" if provider == "openai" else "system",
+            (None, AZURE_OPENAI_API_VERSION_DEFAULT) if provider == "azure" else None,
+            identity.id,
+            {},  # headers
+            {},  # query
+            (None, None),  # cache key and user
+            None,  # cache retention
+            None,  # cache options
+            None,  # upstream provider
+            None,  # upstream models
+            None,  # upstream route
+            None,  # preset
+            (True, True) if provider == "openrouter" else None,
+        ),
+    )
+
+    assert (adapter.cache_route_key == old_key) is preserves_key
 
 
 @pytest.mark.asyncio

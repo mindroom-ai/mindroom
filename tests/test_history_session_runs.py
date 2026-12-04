@@ -265,15 +265,22 @@ async def test_a_turn_that_folded_before_its_pause_keeps_the_turns_after_its_fol
 
     The cut takes the resumed turn whole, so the turn placed between its fold and its completion goes too.
     """
-    _save(storage, _run("first", 100))
+    first = _run("first", 100)
+    _save(storage, first)
     running = _run("approval", 200, status=RunStatus.running, seen=("$secret",))
+    proof = summary_rows.read_prefix_proof(
+        storage,
+        session=ConversationSession(session_id=SESSION, kind="agent", owner_id="mind"),
+        runs=[first],
+        previous_summary=None,
+    )
+    assert proof is not None
     assert (
         summary_rows.append_summary(
             storage,
             session_id=SESSION,
             scope_key=SCOPE,
-            based_on=None,
-            covered=summary_rows.covered_runs(storage, session_id=SESSION, run_ids=["first"]),
+            proof=proof,
             summary="S",
             fold=Fold(run=running, messages=(), member_run_ids=frozenset()),
         )

@@ -111,6 +111,12 @@ WORKER_RUNTIME_PATH_ENV_NAMES = frozenset(
 WORKSPACE_HOME_CONTRACT_ENV_NAMES = _WORKSPACE_HOME_IDENTITY_ENV_NAMES | WORKER_RUNTIME_PATH_ENV_NAMES
 
 
+def normalize_worker_dir_part(value: str) -> str:
+    """Normalize a worker key or agent name for the directory naming scheme."""
+    normalized = re.sub(r"[^a-zA-Z0-9._@+-]+", "_", value.strip()).strip("_")
+    return normalized or "worker"
+
+
 def workspace_home_identity_env(workspace: Path | str) -> dict[str, str]:
     """Build the workspace HOME identity env fragment."""
     workspace_text = str(workspace)
@@ -1156,6 +1162,9 @@ PER_FIRE_THREAD_ROOT_EVENT_ID_KEY = "com.mindroom.per_fire_thread_root_event_id"
 SCHEDULED_HISTORY_LIMIT_KEY = "com.mindroom.history_limit"
 SCHEDULED_MODEL_KEY = "com.mindroom.scheduled_model"
 SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
+SILENT_SCHEDULE_RUN_EVENT_TYPE = "io.mindroom.scheduled.run"
+SILENT_SCHEDULE_RUN_CONTENT_KEY = "io.mindroom.scheduled_run"
+SILENT_SCHEDULE_CLEARTEXT_KEY = "io.mindroom.silent_scheduled"
 # The hidden event a room's steward sends to the responder it selected for a message that names nobody.
 # Its content holds, under this same key, the responder's Matrix ID as `entity`, optional team member IDs as `entities`, the person's events as
 # `event_ids` (the answer replies to the last), and the thread the answer belongs in as `thread_id`.

@@ -49,7 +49,7 @@ def context_gauge(
     checkpoint = None
     if (native := request.native_compaction) is not None and not request.strip_encrypted_replay:
         replay = native_replay(messages, native.route, reset_scope=model.capabilities.replay_reset_scope)
-        if replay.boundary >= 0 and checkpoint_items(candidate := messages[replay.boundary], native.route):
+        if replay.boundary >= 0 and checkpoint_items(candidate := messages[replay.boundary], replay.route):
             checkpoint = candidate
         messages = replay.messages
     if _has_context_gauge_since_summary(messages, session, checkpoint=checkpoint):

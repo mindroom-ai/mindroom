@@ -3840,6 +3840,23 @@ def _isolate_structlog_configuration(
 
 
 @pytest.fixture(autouse=True)
+def _isolate_desktop_home(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Keep desktop helpers and their subprocesses away from the developer's extension install.
+
+    Only ``test_desktop_*`` files get an isolated HOME; name new tests that start a hub accordingly.
+    """
+    name = request.node.path.name
+    if not name.startswith("test_desktop_"):
+        return
+    if name == "test_desktop_extension_cdp_relay.py" and "MINDROOM_TEST_BROWSER_EXECUTABLE" not in os.environ:
+        from tests.desktop_extension_sim import find_chromium_binary  # noqa: PLC0415 - optional Playwright
+
+        if browser := find_chromium_binary():
+            monkeypatch.setenv("MINDROOM_TEST_BROWSER_EXECUTABLE", browser)
+    monkeypatch.setenv("HOME", str(request.getfixturevalue("tmp_path")))
+
+
+@pytest.fixture(autouse=True)
 def _pin_matrix_homeserver(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep test runtime defaults isolated from shell-level runtime overrides.
 

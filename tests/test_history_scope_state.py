@@ -96,6 +96,84 @@ def test_clearing_the_force_flag_through_a_stale_session_lands_on_the_freshest_r
     assert [run.run_id for run in persisted_session.runs] == ["run-1", "run-2"]
 
 
+def test_force_compaction_compare_and_clear_preserves_newer_intent_and_supports_legacy(
+    storage: ConversationStore,
+) -> None:
+    """Clearing by expected intent/focus leaves a newer queued request intact and handles legacy rows without intent."""
+    session = seed_session(storage, _session("session-1", runs=[_completed_run("run-1")]))
+
+    set_force_compaction(storage, session=session, forced=True, focus="first focus", intent_id="intent-1")
+    first_state = read_scope_state(session)
+    assert (
+        first_state.force_compact_before_next_run,
+        first_state.compaction_focus,
+        first_state.compaction_intent_id,
+    ) == (True, "first focus", "intent-1")
+
+    # A newer manual request overwrites the queued flag with a fresh intent id and focus.
+    set_force_compaction(storage, session=session, forced=True, focus="second focus", intent_id="intent-2")
+
+    # Compare-and-clear for the older in-flight request does not clobber the newer one.
+    set_force_compaction(
+        storage,
+        session=session,
+        forced=False,
+        expected_intent_id="intent-1",
+        expected_focus="first focus",
+    )
+    reloaded = storage.load_session("session-1")
+    assert reloaded is not None
+    preserved = read_scope_state(reloaded)
+    assert (
+        preserved.force_compact_before_next_run,
+        preserved.compaction_focus,
+        preserved.compaction_intent_id,
+    ) == (True, "second focus", "intent-2")
+
+    # Matching expected intent id and focus clears the flag, focus, and intent id together.
+    set_force_compaction(
+        storage,
+        session=reloaded,
+        forced=False,
+        expected_intent_id="intent-2",
+        expected_focus="second focus",
+    )
+    cleared = storage.load_session("session-1")
+    assert cleared is not None
+    assert cleared.metadata in (None, {})
+
+    # Legacy metadata lacking compaction_intent_id reads as intent_id=None and compare-and-clears cleanly.
+    storage.update_metadata(cleared, with_force_compaction)
+    legacy = storage.load_session("session-1")
+    assert legacy is not None
+    legacy_state = read_scope_state(legacy)
+    assert legacy_state.force_compact_before_next_run is True
+    assert legacy_state.compaction_intent_id is None
+    set_force_compaction(
+        storage,
+        session=legacy,
+        forced=False,
+        expected_intent_id=None,
+        expected_focus=None,
+    )
+    after_legacy_clear = storage.load_session("session-1")
+    assert after_legacy_clear is not None
+    assert not read_scope_state(after_legacy_clear).force_compact_before_next_run
+
+    # A legacy clear (expected_intent_id=None) also does not clobber a newer request carrying an intent id.
+    set_force_compaction(storage, session=after_legacy_clear, forced=True, focus="third", intent_id="intent-3")
+    set_force_compaction(
+        storage,
+        session=after_legacy_clear,
+        forced=False,
+        expected_intent_id=None,
+        expected_focus=None,
+    )
+    still_queued = storage.load_session("session-1")
+    assert still_queued is not None
+    assert read_scope_state(still_queued).compaction_intent_id == "intent-3"
+
+
 def test_pending_idle_compaction_preserves_other_history_metadata(storage: ConversationStore) -> None:
     metadata = {
         "unrelated": "kept",

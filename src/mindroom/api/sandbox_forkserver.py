@@ -25,7 +25,7 @@ import hashlib
 import json
 import math
 import os
-import select
+import selectors
 import shutil
 import signal
 import socket
@@ -708,7 +708,7 @@ def _run_child_request(
         os.environ.update(request.env)
     if request.cwd is not None:
         os.chdir(request.cwd)
-    if select.select([conn], [], [], 0)[0]:
+    if _wait_until_readable(conn, timeout=0):
         # The runner hung up while handing this request over; never start it.
         return 1
     answered = threading.Event()
@@ -733,11 +733,18 @@ def _exit_when_runner_hangs_up(conn: socket.socket, answered: threading.Event) -
 
     A stopped request also kills what its tool started; a hang-up after the response keeps what the tool left running.
     """
-    select.select([conn], [], [])
+    _wait_until_readable(conn, timeout=None)
     if not answered.is_set():
         with suppress(OSError):
             os.killpg(0, signal.SIGKILL)
     os._exit(1)
+
+
+def _wait_until_readable(conn: socket.socket, *, timeout: float | None) -> bool:
+    """Wait for socket readability without select()'s descriptor limit."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(conn, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
 
 
 def _send_json(conn: socket.socket, payload: dict[str, object]) -> None:

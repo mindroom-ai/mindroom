@@ -16,7 +16,10 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     ROUTE_DISPOSITION_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SOURCE_KIND_KEY,
+    SUPPRESS_PUSH_KEY,
     VOICE_RAW_AUDIO_FALLBACK_KEY,
 )
 from mindroom.dispatch_handoff import PreparedIngress
@@ -312,6 +315,10 @@ def _router_handoff_extra_content(
         # A silent schedule's route stays one, so its responder runs it as a trigger that named it: quiet, for
         # whoever the task runs as, and in reply to nothing where the hidden trigger stands in the room.
         routed_extra_content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND
+        routed_extra_content[SILENT_SCHEDULE_CLEARTEXT_KEY] = True
+        routed_extra_content[SUPPRESS_PUSH_KEY] = True
+        if SILENT_SCHEDULE_RUN_CONTENT_KEY in event_content:
+            routed_extra_content[SILENT_SCHEDULE_RUN_CONTENT_KEY] = event_content[SILENT_SCHEDULE_RUN_CONTENT_KEY]
         routed_extra_content[ORIGINAL_SENDER_KEY] = requester_user_id
     return routed_extra_content
 

@@ -879,8 +879,6 @@ async def _prepare_execution_context_common(
     held = set(ctx.prompt_source_event_ids) - {history_boundary_event_id}
     thread_history = thread_history and [message for message in thread_history if message.event_id not in held]
     active_event_ids = ctx.active_event_ids
-    # Compacted history's seen ids are read from the summary rows; keep that SQLite read off the loop.
-    seen_event_ids = await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
     scheduled_history_budget = ctx.scheduled_history_budget
     if scheduled_history_budget is not None:
         thread_history = _thread_history_with_scheduled_budget(
@@ -889,6 +887,12 @@ async def _prepare_execution_context_common(
             source_event_id=scheduled_history_budget.source_event_id,
             history_limit=scheduled_history_budget.limit,
         )
+    # Compacted history's seen ids are read from the summary rows; keep that SQLite read off the loop.
+    seen_event_ids = (
+        set()
+        if scheduled_history_budget is not None and scheduled_history_budget.limit <= 0
+        else await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
+    )
 
     def turn_messages(seen_event_ids: set[str]) -> tuple[TurnMessages, list[str]]:
         """Return the turn, with the thread's unseen context when it has a history boundary, and the unseen ids."""
@@ -924,7 +928,13 @@ async def _prepare_execution_context_common(
             member_display_names=member_display_names,
         )
 
-    provisional_messages, _ = turn_messages(seen_event_ids)
+    raw_provisional_messages, provisional_unseen_event_ids = turn_messages(seen_event_ids)
+    scheduled_persisted_limit = (
+        max(0, scheduled_history_budget.limit - len(raw_provisional_messages.context))
+        if scheduled_history_budget is not None
+        else None
+    )
+    replays_scope_history = scheduled_persisted_limit is None or scheduled_persisted_limit > 0
     raw_media = ctx.media or MediaInputs()
     limit = resolved_inputs.execution_plan.limit_tokens
     media, omission_note, replay_frame = await asyncio.to_thread(
@@ -932,30 +942,37 @@ async def _prepare_execution_context_common(
         sizer.model,
         frame,
         raw_media,
-        provisional_messages,
+        raw_provisional_messages,
         limit,
-        scope_context,
+        scope_context if replays_scope_history else None,
     )
-    provisional_messages = _with_prompt_note(provisional_messages, omission_note)
+    provisional_messages = _with_prompt_note(raw_provisional_messages, omission_note)
     prepared_scope_history = await prepare_scope_history(
         sizer=sizer,
         frame=replay_frame(provisional_messages),
         resolved_inputs=resolved_inputs,
         runtime_paths=runtime_paths,
         config=config,
-        scope_context=scope_context,
+        scope_context=scope_context if replays_scope_history else None,
         compaction_lifecycle=compaction_lifecycle,
         pipeline_timing=pipeline_timing,
         allow_native_compaction=scheduled_history_budget is None,
         allow_tool_output_pruning=scheduled_history_budget is None,
         pruned_tool_output_version=pruned_tool_output_version,
+        max_persisted_messages=scheduled_persisted_limit,
     )
-    raw_final_messages, unseen_event_ids = turn_messages(
-        await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
-        if history_boundary_event_id and thread_history
-        else set(),
+    raw_final_messages, unseen_event_ids = (
+        turn_messages(
+            await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
+            if history_boundary_event_id and thread_history
+            else set(),
+        )
+        if replays_scope_history
+        else (raw_provisional_messages, provisional_unseen_event_ids)
     )
-    final_messages = _with_prompt_note(raw_final_messages, omission_note)
+    final_messages = (
+        _with_prompt_note(raw_final_messages, omission_note) if replays_scope_history else provisional_messages
+    )
 
     prepared_history = await _finalize_prepared_history(
         prepared_scope_history=prepared_scope_history,

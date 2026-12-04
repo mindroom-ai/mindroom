@@ -682,6 +682,7 @@ depends_on = [
     "mindroom.response_sources",
     "mindroom.stop",
     "mindroom.tool_system.call_record",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.events",
     "mindroom.tool_system.tool_function",
     "mindroom.background_tasks",
@@ -978,6 +979,7 @@ depends_on = [
     "mindroom.tool_jobs.execution_scope",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.events",
+    "mindroom.tool_system.runtime_context",
     "mindroom.turn_continuation",
     "mindroom.delegation.cost",
     "mindroom.background_tasks",
@@ -1200,6 +1202,8 @@ depends_on = [
     "mindroom.session_storage.store",
 ]
 visibility = [
+    "mindroom.knowledge_graph.legacy_ingestion",
+    "mindroom.memory.legacy_auto_flush",
     "mindroom.helper_usage",
     "mindroom.approval.execution",
     "mindroom.history.session_context",
@@ -1409,6 +1413,7 @@ expose = [
     "is_removed",
     "logged_runs",
     "persist_to",
+    "read_run_messages",
     "report_created_row",
     "runs_without",
     "save_compaction_usage",
@@ -2045,6 +2050,7 @@ visibility = [
     "mindroom.oauth.discovery",
     "mindroom.oauth.google",
     "mindroom.oauth.legacy_requester_bindings",
+    "mindroom.oauth.legacy_spotify_credentials",
     "mindroom.oauth.providers",
     "mindroom.oauth.reset",
     "mindroom.oauth.service",
@@ -2083,6 +2089,11 @@ expose = [
     "update_stored_service_credentials",
     "validate_service_name",
 ]
+
+[[interfaces]]
+from = ["mindroom.credentials.manager"]
+expose = ["primary_runtime_credential_document_path", "verifiable_primary_runtime_agent_scopes"]
+visibility = ["mindroom.oauth.legacy_spotify_credentials"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
@@ -2170,6 +2181,7 @@ from = ["mindroom.oauth.atlassian"]
 expose = [
     "ATLASSIAN_PRODUCTS",
     "AtlassianProduct",
+    "CONFLUENCE_UPLOAD_SCOPE",
     "atlassian_function_names",
     "atlassian_oauth_provider",
     "atlassian_product_scopes",
@@ -2277,12 +2289,21 @@ expose = [
 
 [[modules]]
 path = "mindroom.oauth.legacy_spotify_credentials"
-depends_on = ["mindroom.oauth.providers", "mindroom.logging_config"]
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.constants",
+    "mindroom.credentials.manager",
+    "mindroom.logging_config",
+    "mindroom.oauth.credential_lifecycle",
+    "mindroom.oauth.credential_store",
+    "mindroom.oauth.providers",
+    "mindroom.tool_system.worker_routing",
+]
 visibility = ["mindroom.oauth.spotify"]
 
 [[interfaces]]
 from = ["mindroom.oauth.legacy_spotify_credentials"]
-expose = ["LEGACY_SPOTIFY_CREDENTIALS"]
+expose = ["LEGACY_SPOTIFY_CREDENTIALS", "migrate_legacy_spotify_credentials_for_provider"]
 
 [[modules]]
 path = "mindroom.oauth.microsoft"
@@ -2433,15 +2454,17 @@ expose = [
 
 [[modules]]
 path = "mindroom.oauth.spotify"
-depends_on = [
-    "mindroom.oauth.legacy_spotify_credentials",
-    "mindroom.oauth.providers",
-]
-visibility = ["mindroom.custom_tools.spotify", "mindroom.oauth.registry"]
+depends_on = ["mindroom.oauth.legacy_spotify_credentials", "mindroom.oauth.providers"]
+visibility = ["mindroom.custom_tools.spotify", "mindroom.oauth.registry", "mindroom.orchestrator"]
 
 [[interfaces]]
 from = ["mindroom.oauth.spotify"]
 expose = ["spotify_oauth_provider"]
+
+[[interfaces]]
+from = ["mindroom.oauth.spotify"]
+expose = ["migrate_legacy_spotify_credentials"]
+visibility = ["mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.oauth.state"
@@ -2479,7 +2502,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.durable_write",
 ]
-visibility = ["mindroom.oauth.credential_lifecycle"]
+visibility = ["mindroom.oauth.credential_lifecycle", "mindroom.oauth.legacy_spotify_credentials"]
 
 [[modules]]
 path = "mindroom.oauth.legacy_requester_bindings"
@@ -2518,6 +2541,7 @@ visibility = [
     "mindroom.github_client",
     "mindroom.mcp.manager",
     "mindroom.oauth.client",
+    "mindroom.oauth.legacy_spotify_credentials",
     "mindroom.oauth.reset",
     "mindroom.oauth.reset_execution",
     "mindroom.oauth.service",
@@ -4663,6 +4687,7 @@ depends_on = [
 path = "mindroom.delivery_gateway"
 depends_on = [
     "mindroom.ai_run_metadata",
+    "mindroom.background_tasks",
     "mindroom.live_frames.frames",
     "mindroom.matrix.provenance",
     "mindroom.response_lifecycle",
@@ -5000,7 +5025,6 @@ visibility = [
 [[modules]]
 path = "mindroom.history.native_checkpoint"
 depends_on = [
-    "mindroom.background_tasks",
     "mindroom.history.compaction",
     "mindroom.history.native_compaction_hook",
     "mindroom.history.tool_pruning",
@@ -5010,7 +5034,6 @@ depends_on = [
     "mindroom.history.summary_fork",
     "mindroom.history.summary_message",
     "mindroom.history.types",
-    "mindroom.hooks",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.native_compaction",
@@ -5139,6 +5162,11 @@ depends_on = [
     "mindroom.runtime_env_policy",
 ]
 
+[[interfaces]]
+from = ["mindroom.session_storage.store"]
+expose = ["open_prepared_conversation_store"]
+visibility = ["mindroom.knowledge_graph.legacy_ingestion", "mindroom.memory.legacy_auto_flush"]
+
 [[modules]]
 path = "mindroom.session_storage.summary_rows"
 depends_on = [
@@ -5151,7 +5179,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.history.storage",
-    "mindroom.history.mid_turn_compaction",
     "mindroom.history.run_checkpoint",
     "mindroom.history.session_runs",
 ]
@@ -5621,6 +5648,10 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.orchestrator"
 depends_on = [
+    "mindroom.oauth.spotify",
+    "mindroom.event_journal.legacy_ledger",
+    "mindroom.knowledge_graph.ingestion",
+    "mindroom.memory.auto_flush",
     "mindroom.api.api_socket_holder",
     "mindroom.orchestration.idle_compaction_runtime",
     "mindroom.api.app_state",
@@ -6485,7 +6516,15 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.memory.legacy_auto_flush"
-depends_on = ["mindroom.history.session_runs"]
+depends_on = [
+    "mindroom.durable_write",
+    "mindroom.history.session_runs",
+    "mindroom.logging_config",
+    "mindroom.runtime_env_policy",
+    "mindroom.session_storage.agent_storage",
+    "mindroom.session_storage.schema",
+    "mindroom.session_storage.store",
+]
 visibility = ["mindroom.memory.auto_flush"]
 
 [[modules]]
@@ -6706,6 +6745,7 @@ depends_on = [
     "mindroom.mcp.errors",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.filters",
+    "mindroom.tool_system.tool_function",
 ]
 visibility = [
     "mindroom.agents",
@@ -6736,11 +6776,12 @@ depends_on = [
 ]
 visibility = [
     "mindroom.bot",
+    "mindroom.orchestration.storage_preparation",
 ]
 
 [[modules]]
 path = "mindroom.matrix.legacy_sync_continuity"
-depends_on = []
+depends_on = ["mindroom.logging_config"]
 visibility = ["mindroom.matrix.sync_continuity"]
 
 [[modules]]
@@ -7499,7 +7540,6 @@ path = "mindroom.desktop.gui_actions"
 depends_on = [
     "mindroom.desktop.accessibility",
     "mindroom.desktop.command_parameters",
-    "mindroom.desktop.input",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.protocol",
 ]
@@ -8913,6 +8953,7 @@ visibility = [
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
     "mindroom.providers.registry",
+    "mindroom.reply_scope",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.runtime_context",
@@ -9190,7 +9231,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.tool_system.worker_routing"
-depends_on = ["mindroom.workers.models", "mindroom.workers.placements"]
+depends_on = ["mindroom.constants", "mindroom.workers.models", "mindroom.workers.placements"]
 
 # Local worker egress policy resolution (static allowlist + grant subjects).
 # The egress proxy enforces grants server-side; this module stays a thin,
@@ -11489,6 +11530,7 @@ expose = [
     "live_runtime_config",
     "member_tool_scope",
     "require_tool_runtime_context",
+    "retained_runtime_attachment_ids",
     "with_derived_turn_restrictions",
     "scope_hook_context_kwargs",
     "scope_workspace_root",
@@ -13504,8 +13546,8 @@ depends_on = []
 
 [[modules]]
 path = "mindroom.event_journal.legacy_ledger"
-depends_on = ["mindroom.event_journal", "mindroom.logging_config"]
-visibility = ["mindroom.bot", "mindroom.turn_store"]
+depends_on = ["mindroom.background_tasks", "mindroom.event_journal", "mindroom.logging_config"]
+visibility = ["mindroom.bot", "mindroom.orchestrator", "mindroom.turn_store"]
 
 [[modules]]
 path = "mindroom.worker_computer.worker_browser"
@@ -14407,6 +14449,11 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.orchestration.storage_preparation"
 depends_on = [
+    "mindroom.delivery_replay",
+    "mindroom.external_triggers.store",
+    "mindroom.logging_config",
+    "mindroom.matrix.sync_continuity",
+    "mindroom.mcp_gateway.store",
     "mindroom.credentials.legacy_tool_credentials",
     "mindroom.delegation.legacy_snapshots",
     "mindroom.knowledge.legacy_index_state",
@@ -15753,6 +15800,7 @@ visibility = [
 [[modules]]
 path = "mindroom.knowledge_graph.ingestion"
 depends_on = [
+    "mindroom.background_tasks",
     "mindroom.ai_policy",
     "mindroom.automations.threads",
     "mindroom.contacts.turns",
@@ -15772,7 +15820,15 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.knowledge_graph.legacy_ingestion"
-depends_on = ["mindroom.history.session_runs"]
+depends_on = [
+    "mindroom.durable_write",
+    "mindroom.history.session_runs",
+    "mindroom.knowledge_graph.scope",
+    "mindroom.logging_config",
+    "mindroom.requester_identity",
+    "mindroom.session_storage.agent_storage",
+    "mindroom.session_storage.store",
+]
 visibility = ["mindroom.knowledge_graph.ingestion"]
 
 [[modules]]
@@ -15839,9 +15895,9 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
     "mindroom.history.message_content",
-    "mindroom.session_storage.lanes",
     "mindroom.history.tool_pruning",
     "mindroom.history.compaction",
+    "mindroom.hooks",
     "mindroom.history.conversation_text",
     "mindroom.agent_loop",
     "mindroom.constants",
@@ -15855,9 +15911,7 @@ depends_on = [
     "mindroom.history.summary_fork",
     "mindroom.history.summary_message",
     "mindroom.history.types",
-    "mindroom.hooks",
     "mindroom.llm",
-    "mindroom.session_storage.summary_rows",
     "mindroom.usage.storage",
     "mindroom.token_counting.counts",
     "mindroom.logging_config",
@@ -17882,6 +17936,7 @@ depends_on = [
     "mindroom.constants",
     "mindroom.custom_tools.atlassian_client",
     "mindroom.custom_tools.atlassian_spaces",
+    "mindroom.custom_tools.attachments",
     "mindroom.custom_tools.tool_payloads",
     "mindroom.llm",
     "mindroom.oauth.credential_lifecycle",
@@ -18899,8 +18954,13 @@ path = "mindroom.mcp.results"
 depends_on = ["mindroom.json_utils", "mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
 
 [[modules]]
+path = "mindroom.mcp.stdio"
+depends_on = ["mindroom.background_tasks"]
+visibility = ["mindroom.mcp.transports"]
+
+[[modules]]
 path = "mindroom.mcp.transports"
-depends_on = ["mindroom.server_fetch_httpx2", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.mcp.stdio", "mindroom.server_fetch_httpx2", "mindroom.server_fetch_url"]
 
 [[modules]]
 path = "mindroom.mcp.types"

@@ -355,7 +355,8 @@ def _guest_definition(binding: PreparedAgentToolBinding, *, include_instructions
     return result
 
 
-async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCatalog) -> str | None:
+async def _guest_failure(event: AgentToolCallStep, binding: PreparedAgentToolBinding) -> str | None:
+    catalog = binding.catalog
     outcome = event.structured
     error = outcome.error if outcome is not None else None
     if isinstance(error, MCPToolCallError):
@@ -368,6 +369,15 @@ async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCat
     elif error is None and event.call.is_error and event.call.result:
         # Mask before truncation, including when the reported call only holds a preview.
         text, limit = (outcome.failure_text if outcome is not None else event.call.result), 500
+        # Refusals have their own status, and a failed result check replaces the non-counting application error.
+        if (
+            outcome is not None
+            and outcome.status == "failed"
+            and not event.counts_as_tool_failure
+            and (toolkit := binding.function.registered_toolkit) is not None
+            and current_plugins(catalog.config, catalog.runtime_paths).tools.mcp_server_id(toolkit) is not None
+        ):
+            limit = 2000
     else:
         return None
     if not text.strip():
@@ -492,7 +502,7 @@ class _ScriptCalls:
                     self.calls[index] = name, "ok"
                     return result, None
                 return None, f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
-        return None, await _guest_failure(event, self.catalog) or ""
+        return None, await _guest_failure(event, binding) or ""
 
     async def _invoke(self, index: int, toolkit: object, function: object, arguments: object) -> object:
         self.calls[index] = "invalid", "failed"

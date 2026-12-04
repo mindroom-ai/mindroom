@@ -8,10 +8,12 @@ import logging
 import os
 import pickle
 import shlex
+import signal
 import socket
 import subprocess
 import sys
 import textwrap
+from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -28,12 +30,14 @@ from mindroom.agent_cli.session import (
     scoped_agent_cli_endpoint,
 )
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.targets import minimal_mode_refusal
 from mindroom.headless import HeadlessConfigError, HeadlessSession, run_turn, validate_config
 from mindroom.hooks import hook
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.mcp.errors import MCPConnectionError
+from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.providers import model_http_client
 from mindroom.response_turn import detached_turn_context
@@ -120,7 +124,7 @@ async def test_stdio_mcp_discovery_call_and_shutdown(
     pidfile, unused = tmp_path / "server.pid", tmp_path / "unused.pid"
     config = _config("mcp_echo")
     config["mcp_servers"] = {
-        "echo": _stdio(mcp_script, pidfile, "server"),
+        "echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": 3.0},
         "unused": {**_stdio(mcp_script, unused, "unrelated"), "required": True},
     }
     config["agents"]["other"] = {"display_name": "Other", "tools": ["mcp_unused"]}
@@ -138,6 +142,155 @@ async def test_stdio_mcp_discovery_call_and_shutdown(
     assert "server:hello" in _tool_result(model.requests[1])
     _assert_process_gone(pidfile)
     assert not unused.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX signals")
+async def test_stdio_mcp_reaps_a_server_that_ignores_eof_and_sigterm(tmp_path: Path, mcp_script: Path) -> None:
+    """The close budget leaves enough time to kill and reap a non-cooperative stdio child."""
+    mcp_script.write_text(
+        "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        + mcp_script.read_text()
+        + "\nwhile True:\n    signal.pause()\n",
+    )
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    close_timeout = 0.6
+    config = validate_config_with_runtime(
+        {"mcp_servers": {"echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": close_timeout}}},
+        paths,
+    )
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config)
+    try:
+        assert manager.get_catalog("echo").tools
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        async with asyncio.timeout(close_timeout + 0.2):
+            await manager.shutdown()
+        assert loop.time() - started < close_timeout + 0.2
+        _assert_process_gone(pidfile)
+    finally:
+        # A failing regression must not leave the test child running.
+        if pidfile.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX signals")
+@pytest.mark.parametrize("phase", ["eof", "sigterm"])
+async def test_stdio_mcp_default_timeout_preserves_the_sdk_grace_periods(
+    tmp_path: Path,
+    mcp_script: Path,
+    phase: str,
+) -> None:
+    """Allow slow cooperative exits without escalating past EOF or SIGTERM unnecessarily."""
+    shutdown = textwrap.dedent("""\
+        def finish():
+            time.sleep(1.8)
+            Path(pidfile).with_suffix(".exited").touch()
+            sys.exit(0)
+
+        def handle_sigterm(*_):
+            Path(pidfile).with_suffix(".terminated").touch()
+            if value == "sigterm":
+                finish()
+
+        signal.signal(signal.SIGTERM, handle_sigterm)
+        server.run()
+        if value == "eof":
+            finish()
+        while True:
+            signal.pause()
+        """)
+    mcp_script.write_text("import signal\nimport time\n" + mcp_script.read_text().replace("server.run()", shutdown))
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = validate_config_with_runtime({"mcp_servers": {"echo": _stdio(mcp_script, pidfile, phase)}}, paths)
+    manager = MCPServerManager(paths)
+    try:
+        await manager.sync_servers(config)
+        assert manager.get_catalog("echo").tools
+    finally:
+        await manager.shutdown()
+
+    _assert_process_gone(pidfile)
+    assert pidfile.with_suffix(".exited").exists()
+    assert pidfile.with_suffix(".terminated").exists() == (phase == "sigterm")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pipe and process-group semantics")
+async def test_stdio_mcp_closes_stdout_without_waiting_for_an_inheriting_helper(
+    tmp_path: Path,
+    mcp_script: Path,
+) -> None:
+    """A clean server exit closes the client pipe without terminating its surviving helper."""
+
+    async def wait_for_marker(name: str) -> None:
+        async with asyncio.timeout(3):
+            while not (tmp_path / name).exists():  # noqa: ASYNC110 - marker written by a subprocess
+                await asyncio.sleep(0.01)
+
+    (tmp_path / "helper.py").write_text(
+        textwrap.dedent("""\
+        import os
+        import signal
+        import time
+        from pathlib import Path
+
+        root = Path(__file__).parent
+        signal.signal(signal.SIGTERM, lambda *_: (root / "terminated").touch())
+        (root / "ready").touch()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if (root / "probe").exists():
+                try:
+                    os.write(1, b"probe\\n")
+                except BrokenPipeError:
+                    result = "closed"
+                else:
+                    result = "open"
+                (root / "result.tmp").write_text(result)
+                (root / "result.tmp").replace(root / "result")
+                break
+            time.sleep(0.01)
+        """),
+    )
+    mcp_script.write_text(
+        "import subprocess\nimport time\n"
+        + mcp_script.read_text().replace(
+            "server.run()",
+            'subprocess.Popen([sys.executable, str(Path(pidfile).with_name("helper.py"))], stdin=subprocess.DEVNULL)\n'
+            "server.run()\n"
+            "time.sleep(0.05)\n",  # Make sure the client starts its graceful wait before the server exits.
+        ),
+    )
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = validate_config_with_runtime(
+        {"mcp_servers": {"echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": 6.0}}},
+        paths,
+    )
+    manager = MCPServerManager(paths)
+    try:
+        await manager.sync_servers(config)
+        assert manager.get_catalog("echo").tools
+        await wait_for_marker("ready")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await manager.shutdown()
+        elapsed = loop.time() - started
+        _assert_process_gone(pidfile)
+    finally:
+        (tmp_path / "probe").touch()
+        await manager.shutdown()
+
+    await wait_for_marker("result")
+    assert (tmp_path / "result").read_text() == "closed"
+    assert not (tmp_path / "terminated").exists()
+    assert elapsed < 1.5  # Finish before the two-second EOF grace period expires.
 
 
 @pytest.mark.asyncio

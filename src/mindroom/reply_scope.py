@@ -53,7 +53,8 @@ from mindroom.reply_presentation import (
 )
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry
-from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.call_record import recording_tool_calls, tool_call_summary_only
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.events import (
     DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     ToolTraceEntry,
@@ -98,6 +99,8 @@ class SpanHandle:
     reply_model: dict[str, str] | None = None
     # Live provisional, status-less io.mindroom.ai_run progress for this span's writes.
     ai_run_progress: ReplyAiRunProgress = field(default_factory=ReplyAiRunProgress, repr=False, compare=False)
+
+    silent_schedule: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         """Know from the start whether the claimed reply already shows an event."""
@@ -221,6 +224,10 @@ _RESTART_OUTCOMES = frozenset({rl.SpanOutcome.LOST, rl.SpanOutcome.RELEASED})
 
 def _entry_json(entry: ToolTraceEntry) -> str:
     """Return one tool call as the reply records store it, with whether it failed."""
+    call = current_tool_call()
+    if call is not None and call.function.name == entry.tool_name and not tool_call_summary_only():
+        # Keep the presentation identity in the payload, independently of the unique journal row ID.
+        entry = replace(entry, tool_call_id=call.context.call_id)
     (encoded,) = serialize_tool_trace((entry,), include_internal=True)
     return json.dumps(encoded)
 
@@ -370,6 +377,11 @@ class ReplyRuntime:
         """Return the tool calls these spans recorded, in the order they started."""
         stored = await self.store.replies.tool_calls(span_ids)
         return tuple(deserialize_tool_trace([json.loads(entry) for entry in stored]))
+
+    async def reply_tool_calls(self, reply_id: str) -> tuple[ToolTraceEntry, ...]:
+        """Read what this reply actually executed, including earlier attempts and approvals."""
+        spans = await self.store.replies.spans(reply_id)
+        return await self._span_tool_calls(tuple(span.span_id for span in spans))
 
     async def _interrupted(self, handle: SpanHandle) -> list[rl.Span]:
         """Return the attempts this span takes over, oldest first: the latest spans that left its turn unanswered.
@@ -826,6 +838,7 @@ class ReplyWrite:
     placeholder_only: bool = False
     # The running span that renders this write, which learns what it committed.
     handle: SpanHandle | None = None
+    silent_schedule: Mapping[str, str] | None = None
     create: ReplyCreation | None = None
     # Records the row coupled to another durable step instead of on its own.
     enqueue: ReplyRowEnqueuer | None = None
@@ -992,6 +1005,7 @@ def owed_note_write(reply: rl.Reply, span: rl.Span, shown: Presentation, *, span
         span=span,
         stage=rl.WriteStage.EDIT if span_has_final else rl.WriteStage.FINAL,
         shown=shown,
+        silent_schedule=None if reply.owed_write is None else reply.owed_write.silent_schedule,
         decide=lambda current, owner: rl.flush_owed_write(
             current,
             owner,
@@ -1010,6 +1024,7 @@ def approval_note_write(
     *,
     approval_id: str,
     state: rl.ReplyState,
+    silent_schedule: Mapping[str, str] | None = None,
 ) -> ReplyWrite:
     """Return the terminal note a failed approval shows on the reply it paused, before its finish ends the reply."""
     encoded = encode_presentation(shown)
@@ -1018,6 +1033,7 @@ def approval_note_write(
         span=span,
         stage=rl.WriteStage.FINAL,
         shown=shown,
+        silent_schedule=silent_schedule,
         decide=lambda current, owner: rl.approval_failure_note(
             current,
             owner,

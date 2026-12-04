@@ -150,6 +150,31 @@ class DesktopAccountSlots:
             account_key,
         )
 
+    # LEGACY_COMPAT: Single-account Desktop Helper preferences at the unkeyed root.
+    # Legacy format: An unkeyed native_config.json and Matrix session; selected only for a missing keyed config.
+    # Last legacy release: v2026.12.132 for the helper; v2026.12.133 introduced keyed slots. The CLI still uses the unkeyed root.
+    # Handling: Seed browser and capture for the same Matrix account and pinned controller without restoring a pairing or grants.
+    # Coverage: tests/test_desktop_native_accounts.py::test_first_account_setup_keeps_legacy_browser_and_capture_settings.
+    def legacy_setup_preferences(
+        self,
+        slot: DesktopAccountSlot,
+        entry: NativeControllerEntry,
+    ) -> NativeDesktopConfig | None:
+        """Find the prior preferences when recreating a known account and controller."""
+        if slot.config is not None or slot.config_error is not None:
+            return None
+        state, identity = saved_session_identity(slot.runtime_paths)
+        if state != "ready" or not slot.session_matches(identity):
+            return None
+        state, identity = saved_session_identity(self._runtime_paths)
+        if state != "ready" or not slot.session_matches(identity):
+            return None
+        try:
+            legacy = load_native_config(native_config_path(self._runtime_paths.storage_root))
+        except NativeConfigError:
+            return None
+        return legacy if any(saved.controller == entry.controller for saved in legacy.controllers) else None
+
     def resolve(self, account_key: str, *, create: bool = False) -> DesktopAccountSlot:
         """Find a slot or prepare an unpublished destination for a first write."""
         path = self._accounts_dir / account_key

@@ -227,6 +227,7 @@ async def advance_continuation(
     delegation_storage_bindings: dict[str, dict[str, object]] | None = None,
     cli_call: dict[str, object] | None = None,
     continuation_count: int | None = None,
+    runtime_attachment_ids: tuple[str, ...] = (),
 ) -> ApprovalContinuation | None:
     """Advance one claimed generation to its run's next pause on ``calls``, pausing the resume that ran it."""
     current = await principal.approvals.approval_continuation(approval_id)
@@ -248,6 +249,7 @@ async def advance_continuation(
             delegation_storage_bindings=delegation_storage_bindings,
             cli_call=cli_call,
             continuation_count=continuation_count,
+            runtime_attachment_ids=runtime_attachment_ids,
         ),
         ReplyRowRequest(
             reply_id=reply.reply_id,

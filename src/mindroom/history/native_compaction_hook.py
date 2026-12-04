@@ -142,7 +142,7 @@ def native_transcript(
     replayed = replay.messages
     if 0 <= replay.boundary < len(sent_request.messages):
         anchor = sent_request.messages[replay.boundary]
-        if after_checkpoint_items(anchor, route):
+        if after_checkpoint_items(anchor, replay.route):
             # The wire uses this message as the checkpoint carrier, not as a repeat of the original answer.
             replayed = [message for message in replayed if message is not anchor]
     history = [msg for msg in replayed if msg.from_history]
