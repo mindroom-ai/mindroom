@@ -105,7 +105,7 @@ async def test_message_tools_expand_only_joined_aliases(
 async def test_explicit_recipient_is_only_dispatched_agent(context: ToolRuntimeContext) -> None:
     """Other names in the task body must not become extra dispatch targets."""
     with (
-        tool_runtime_context(context),
+        tool_runtime_context(replace(context, _matrix_reply_available=True)),
         patch(
             "mindroom.custom_tools.matrix_conversation_operations.send_message_result",
             new=AsyncMock(side_effect=delivered_matrix_side_effect("$sent")),
@@ -129,9 +129,10 @@ async def test_explicit_recipient_is_only_dispatched_agent(context: ToolRuntimeC
 
 @pytest.mark.asyncio
 async def test_new_thread_returns_usable_conversation_handle(context: ToolRuntimeContext) -> None:
-    """Starting a new conversation must not inherit the caller's active thread."""
+    """A separate thread can be started even when the current reply is on the timeline."""
+    runtime = replace(context, target=context.target.with_thread_root(None), _matrix_reply_available=True)
     with (
-        tool_runtime_context(context),
+        tool_runtime_context(runtime),
         patch(
             "mindroom.custom_tools.matrix_conversation_operations.send_message_result",
             new=AsyncMock(side_effect=delivered_matrix_side_effect("$new-root")),
@@ -140,7 +141,6 @@ async def test_new_thread_returns_usable_conversation_handle(context: ToolRuntim
         result = json.loads(
             await MatrixMessageTools().matrix_message(
                 action="send",
-                recipient="general",
                 message="Investigate",
                 new_thread=True,
             ),

@@ -50,6 +50,7 @@ def test_matrix_message_description_stays_compact() -> None:
     description = _matrix_message_function().description
     docstring = inspect.getdoc(MatrixMessageTools.matrix_message)
     assert description is not None
+    assert "When a normal Matrix reply is available" in description
     assert len(description) <= 2_000
     assert docstring is not None
     assert len(docstring) <= 2_500

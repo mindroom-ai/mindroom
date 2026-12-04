@@ -256,6 +256,7 @@ class MatrixMessageTools(Toolkit):
         """Send, read, edit, or react to Matrix messages.
 
         `send` and `read` use the current conversation. Set new_thread=True to start a separate thread, thread_id to continue another thread, or thread_id="room" for the room timeline. Another room never inherits the current thread.
+        When a normal Matrix reply is available, put unaddressed text-only replies to the current conversation there.
 
         Set recipient to an agent/team name from matrix_room(action="agents") to request a response, including from yourself for a human requester. Only that recipient is dispatched; without recipient, names in the body do not start agents. Room-mode recipients use the room timeline and cannot accept new_thread or an explicit thread. Sending returns immediately; run_subagent waits for an answer.
 
@@ -400,6 +401,23 @@ class MatrixMessageTools(Toolkit):
             is not None
         ):
             return self._payload("error", room_id=room_id, message=error)
+        # Opening a claim hasn't prepared a send yet. Honor already prepared sends, including pending retries.
+        if (
+            action == "send"
+            and context.matrix_reply_available
+            and room_id == context.room_id
+            and not target.starts_thread
+            and target.thread_id == context.resolved_thread_id
+            and target.recipient_user_id is None
+            and not attachments
+            and (send_claim is None or send_claim.intent is None)
+        ):
+            return self._payload(
+                "error",
+                action=action,
+                room_id=room_id,
+                message='Write the message directly in your normal response instead of calling matrix_message(action="send").',
+            )
         result = await self._operations.dispatch_action(
             context,
             action=action,

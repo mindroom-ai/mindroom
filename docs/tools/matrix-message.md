@@ -6,6 +6,7 @@ icon: lucide/send
 
 `matrix_message` lets an agent send, read, edit, and react to Matrix messages, and ask other agents to respond in a visible conversation.
 It acts on the current room and thread unless the call selects another one.
+When a normal Matrix reply is available, use it for unaddressed text-only replies in the current conversation.
 For room details, available agents, members, thread discovery, and room state, use [`matrix_room`](matrix-and-attachments.md#matrix_room).
 To get another agent's answer back inside the same tool call, use [`run_subagent`](agent-orchestration.md#agent-delegation) instead.
 
@@ -24,9 +25,6 @@ agents:
 ## Common calls
 
 ```python
-# Post an update in the current conversation.
-matrix_message(action="send", message="The checks passed.")
-
 # Ask another agent to respond in the current conversation.
 matrix_message(action="send", recipient="code", message="Review the failing check.")
 

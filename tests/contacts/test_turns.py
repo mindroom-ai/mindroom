@@ -1151,17 +1151,27 @@ async def test_the_same_agent_answers_visibly_outside_its_contact_room(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Elsewhere the agent's turn shows its progress and answer and keeps its whole surface."""
+    """Outside a contact turn, send plain text through the normal reply, not the tool."""
     config, paths = _setup(tmp_path)
     _contact(paths)
-    install_model_providers(monkeypatch, {"default": ScriptedModel([answer("Friday works.")])})
+    model = ScriptedModel(
+        [
+            calls(tool_call("matrix_message", "call-1", action="send", message="Duplicate update.")),
+            answer("Friday works."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
     bot = _bot(config, paths)
 
     turn = await _run(bot, OTHER_ROOM)
 
     [delivery], [context] = turn.ended, turn.contexts
-    assert delivery.final_visible_body == "Friday works."
-    bot.client.room_send.assert_awaited()
+    assert "normal response" in str(model.requests[-1].messages[-1].content)
+    assert delivery.final_visible_body is not None
+    assert delivery.final_visible_body.endswith("Friday works.")
+    assert all(
+        call.kwargs["content"].get("body") != "Duplicate update." for call in bot.client.room_send.await_args_list
+    )
     assert [on_defer is not None for on_defer in turn.on_defer] == [True]
     assert context.tool_names is None
     assert (context.supports_native_tool_approval, context.include_interactive_questions) == (True, True)
