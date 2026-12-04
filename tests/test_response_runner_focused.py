@@ -490,11 +490,11 @@ def _through_the_gateway(runner: ResponseRunner) -> Iterator[tuple[AsyncMock, As
         replaced = content.get("m.relates_to", {}).get("event_id")
         return DeliveredMatrixEvent(replaced or "$sent", content)
 
-    edit_text = AsyncMock(wraps=gateway.edit_text)
-    send_text = AsyncMock(wraps=gateway.send_text)
+    edit_text = AsyncMock(wraps=gateway._edit_text)
+    send_text = AsyncMock(wraps=gateway._send_text)
     with (
-        patch.object(DeliveryGateway, "edit_text", new=edit_text),
-        patch.object(DeliveryGateway, "send_text", new=send_text),
+        patch.object(DeliveryGateway, "_edit_text", new=edit_text),
+        patch.object(DeliveryGateway, "_send_text", new=send_text),
         patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(side_effect=transport)),
     ):
         yield edit_text, send_text
@@ -7343,9 +7343,9 @@ async def test_delivery_failure_emits_cancelled_hook_and_passes_error_outcome_to
     async def fake_post_effects(final_outcome: FinalDeliveryOutcome, *_args: object) -> None:
         effect_outcomes.append(final_outcome)
 
-    send_text = AsyncMock(return_value="$placeholder")
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$placeholder", {}))
     with (
-        patch.object(DeliveryGateway, "send_text", new=send_text),
+        patch.object(DeliveryGateway, "_send_content", new=send),
         patch.object(DeliveryGateway, "deliver_final", new=AsyncMock(return_value=error_outcome)),
         patch.object(
             bot._delivery_gateway.deps.response_hooks,
@@ -7367,7 +7367,7 @@ async def test_delivery_failure_emits_cancelled_hook_and_passes_error_outcome_to
         assert await coordinator.generate_response(_plain_request(_target())) == Owned()
 
     # The reply ends with the delivery-failed note in place of the answer it could not deliver.
-    placeholder, note = (call.args[0].response_text for call in send_text.await_args_list)
+    placeholder, note = (call.args[2]["body"] for call in send.await_args_list)
     assert placeholder == "Thinking..."
     assert note.endswith("Response delivery failed. Please retry.")
     mock_after.assert_not_awaited()

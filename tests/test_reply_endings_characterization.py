@@ -48,6 +48,7 @@ from mindroom.constants import (
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
@@ -705,6 +706,58 @@ async def test_a_transformed_streamed_reply_reports_the_text_the_room_shows(
 
     assert turn.homeserver.bodies[-1] == "The answer. (checked)"
     assert turn.hooks.payload("after")["text"] == "The answer. (checked)"
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "collected"])
+async def test_a_joined_alias_expands_in_matrix_and_in_the_streamed_after_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+) -> None:
+    """Streamed hooks receive the Matrix body; whole-answer hooks keep the draft's spelling."""
+    raw = "Ask @writer"
+    turn = await _turn(tmp_path, monkeypatch, streaming=streaming, scripts={"default": [answer(raw)]})
+    client = turn.bot.client
+    room = nio.MatrixRoom(_ROOM, client.user_id)
+    writer = entity_identity_registry(turn.bot.config, turn.bot.runtime_paths).current_id("writer").full_id
+    room.add_member(writer, "Writer", None)
+    room.add_member(client.user_id, "General", None)
+    room.add_member(_REQUESTER, "User", None)
+    client.rooms[_ROOM] = room
+
+    assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+
+    expanded = f"Ask {writer}"
+    assert turn.homeserver.bodies[-1] == expanded
+    assert turn.hooks.payload("after")["text"] == (expanded if streaming else raw)
+
+
+async def test_streamed_final_is_durable_before_typing_stops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled room_typing(False) must not prevent the terminal row from being recorded and sent."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Finished.")]})
+    stopping, release = asyncio.Event(), asyncio.Event()
+
+    async def typing(room_id: str, enabled: bool, _timeout: int) -> nio.RoomTypingResponse:
+        if not enabled:
+            stopping.set()
+            await release.wait()
+        return nio.RoomTypingResponse(room_id=room_id)
+
+    turn.bot.client.room_typing = AsyncMock(side_effect=typing)
+    task = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    try:
+        await asyncio.wait_for(stopping.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        final = await turn.final()
+        assert final is not None
+        assert _body(final.payload) == "Finished."
+        assert turn.homeserver.statuses[-1] == "completed"
+        assert not task.done()
+    finally:
+        release.set()
+        assert await asyncio.wait_for(task, timeout=SETTLE_TIMEOUT_SECONDS) == Owned()
 
 
 async def test_a_stream_that_creates_its_own_reply_reports_sent(

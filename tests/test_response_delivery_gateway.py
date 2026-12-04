@@ -1351,7 +1351,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         gateway.deps.response_hooks.apply_before_response = AsyncMock(side_effect=RuntimeError("hook failed"))
         send_text = AsyncMock(return_value="$unexpected")
 
-        with patch.object(DeliveryGateway, "send_text", new=send_text):
+        with patch.object(DeliveryGateway, "_send_text", new=send_text):
             outcome = await final_in_span(gateway, alice, self._final_request("answer"))
 
         assert outcome.ending == Failed(FailureCause.HOOK_FAILED)

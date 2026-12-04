@@ -393,7 +393,7 @@ async def test_team_pre_delivery_failure_ends_the_reply_failed(tmp_path: Path) -
             AsyncMock(side_effect=fake_finalize),
         )
         # The error note is a real edit of the placeholder.
-        object.__delattr__(coordinator.deps.delivery_gateway, "edit_text")
+        object.__delattr__(coordinator.deps.delivery_gateway, "_edit_content")
         bot.client.user_id = "@mindroom_ultimate:localhost"
         bot.client.device_id = "DEVICE"
         bot.client.room_get_event = AsyncMock(

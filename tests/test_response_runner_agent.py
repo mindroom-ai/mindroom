@@ -2253,12 +2253,12 @@ class TestAgentBot(AgentBotTestBase):
             ),
             patch.object(LockedTurns, "memory_persistence", return_value=None),
             patch(
-                "mindroom.delivery_gateway.DeliveryGateway.send_text",
-                new=AsyncMock(return_value="$response"),
+                "mindroom.delivery_gateway.DeliveryGateway._send_content",
+                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
             ) as send_text,
             patch(
-                "mindroom.delivery_gateway.DeliveryGateway.edit_text",
-                new=AsyncMock(return_value="$response"),
+                "mindroom.delivery_gateway.DeliveryGateway._edit_content",
+                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
             ) as edit_text,
             patch(
                 "mindroom.delivery_gateway.DeliveryGateway.add_reply_stop_button",
@@ -2295,7 +2295,7 @@ class TestAgentBot(AgentBotTestBase):
         assert typing_events == []
         assert send_text.await_count == int(expected_event_id is not None)
         if expected_event_id is not None:
-            assert send_text.await_args.args[-1].response_text == "Finding"
+            assert send_text.await_args.args[2]["body"] == "Finding"
         edit_text.assert_not_awaited()
         bot.client.room_redact.assert_not_awaited()
         add_stop_button.assert_not_awaited()

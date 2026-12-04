@@ -483,6 +483,14 @@ class _PreparedAnswer:
     frozen_display: Presentation | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _DeliveredText:
+    """The reply event and its formatted body, before Matrix edit wrapping or long-text extraction."""
+
+    event_id: str
+    body: str
+
+
 @dataclass(frozen=True)
 class MatrixCompactionLifecycle:
     """Matrix-backed compaction lifecycle notice adapter."""
@@ -1345,7 +1353,7 @@ class DeliveryGateway:
         compactions = write.handle.compactions.content() if write.handle is not None else None
         if compactions is not None:
             extra_content[constants.COMPACTIONS_CONTENT_KEY] = compactions
-        return await self._send_reply_write(
+        delivered = await self._send_reply_write(
             write,
             target,
             text=rendered.body,
@@ -1355,6 +1363,7 @@ class DeliveryGateway:
             event_id=event_id,
             failed_deliveries=failed_deliveries,
         )
+        return delivered.event_id if delivered is not None else None
 
     async def _send_reply_write(
         self,
@@ -1369,13 +1378,13 @@ class DeliveryGateway:
         skip_mentions: bool = False,
         delivery_result: dict[str, object] | None = None,
         failed_deliveries: _FailedDeliveries | None = None,
-    ) -> str | None:
-        """Send one reply row as an edit of ``event_id``, or as the reply's create; return the event it shows on.
+    ) -> _DeliveredText | None:
+        """Send one reply row as an edit of ``event_id``, or as the reply's create.
 
         Raises ``ReplyWriteRefusedError`` when the reply's rule writes no row.
         """
         if event_id is None:
-            return await self.send_text(
+            return await self._send_text(
                 SendTextRequest(
                     target=target,
                     response_text=text,
@@ -1388,7 +1397,7 @@ class DeliveryGateway:
                     failed_deliveries=failed_deliveries,
                 ),
             )
-        edited = await self.edit_text(
+        return await self._edit_text(
             EditTextRequest(
                 target=target,
                 event_id=event_id,
@@ -1401,7 +1410,6 @@ class DeliveryGateway:
                 failed_deliveries=failed_deliveries,
             ),
         )
-        return event_id if edited else None
 
     async def supersede_replay(self, source_event_ids: tuple[str, ...]) -> bool | None:
         """Settle a superseded replay's sources with the reply they left.
@@ -1748,6 +1756,10 @@ class DeliveryGateway:
 
     async def send_text(self, request: SendTextRequest) -> str | None:
         """Send one response message to a room."""
+        delivered = await self._send_text(request)
+        return delivered.event_id if delivered is not None else None
+
+    async def _send_text(self, request: SendTextRequest) -> _DeliveredText | None:
         config = self.deps.runtime.config
         resolved_target = request.target
         effective_thread_id = resolved_target.resolved_thread_id
@@ -1776,7 +1788,7 @@ class DeliveryGateway:
         outcome = await self._send_content(request, resolved_target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Sent response", event_id=outcome.event_id, **resolved_target.log_context)
-            return outcome.event_id
+            return _DeliveredText(outcome.event_id, content["body"])
         self._log_delivery_failure(
             outcome,
             durable=request.delivery_turn_id is not None or request.reply_write is not None,
@@ -1843,6 +1855,9 @@ class DeliveryGateway:
 
     async def edit_text(self, request: EditTextRequest) -> bool:
         """Edit one existing response message."""
+        return await self._edit_text(request) is not None
+
+    async def _edit_text(self, request: EditTextRequest) -> _DeliveredText | None:
         config = self.deps.runtime.config
         target = request.target
         # The edit envelope discards any pre-existing relation before adding m.replace.
@@ -1855,7 +1870,7 @@ class DeliveryGateway:
         outcome = await self._edit_content(request, target.room_id, content)
         if isinstance(outcome, DeliveredMatrixEvent):
             self.deps.logger.info("Edited message", event_id=request.event_id, **target.log_context)
-            return True
+            return _DeliveredText(request.event_id, content["body"])
         self._log_delivery_failure(
             outcome,
             durable=request.reply_write is not None,
@@ -1865,7 +1880,7 @@ class DeliveryGateway:
             event_id=request.event_id,
             **target.log_context,
         )
-        return False
+        return None
 
     def _log_delivery_failure(
         self,
@@ -1897,16 +1912,19 @@ class DeliveryGateway:
         """Run final delivery under the fixed shutdown diagnostic boundary."""
         with response_shutdown_phase(ResponseShutdownPhase.FINAL_DELIVERY):
             try:
-                return await self._deliver_final(request)
+                outcome = await self._deliver_final(request)
             except asyncio.CancelledError:
-                stream = request.stream_completion
-                if (
-                    stream is not None
-                    and stream.record_live_presentation is not None
-                    and not _answer_owed(current_span())
-                ):
-                    await stream.record_live_presentation()
+                await self._record_unfinished_stream(request.stream_completion)
                 raise
+            if isinstance(outcome.ending, Cancelled):
+                # A Stop may win the terminal transaction before it reaches the running task.
+                await self._record_unfinished_stream(request.stream_completion)
+            return outcome
+
+    @staticmethod
+    async def _record_unfinished_stream(stream: StreamCompletion | None) -> None:
+        if stream is not None and stream.record_live_presentation is not None and not _answer_owed(current_span()):
+            await stream.record_live_presentation()
 
     async def _deliver_final(self, request: FinalDeliveryRequest) -> FinalDeliveryOutcome:  # noqa: C901, PLR0911
         """Prepare the answer, then write a single terminal row for its reply."""
@@ -1922,9 +1940,10 @@ class DeliveryGateway:
         if handle is None or handle.exited:
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
-        if stream is not None and (stream.span.text.strip() or handle.base.segments):
-            answer = await self._prepare_streamed_answer(request, handle, stream)
-        elif stream is None or stream.canonical_final_body_candidate:
+        streamed_answer = stream if stream is not None and (stream.span.text.strip() or handle.base.segments) else None
+        if streamed_answer is not None:
+            answer = await self._prepare_streamed_answer(request, handle, streamed_answer)
+        elif stream is None or stream.canonical_final_body_candidate is not None:
             prepared = await self._prepare_whole_answer(request, handle, edited_event_id=edited_event_id)
             if isinstance(prepared, FinalDeliveryOutcome):
                 return prepared
@@ -1973,7 +1992,7 @@ class DeliveryGateway:
                 identity=request.identity,
                 has_interactive_prompt=metadata is not None,
             )
-            event_id = await self._send_reply_write(
+            delivered = await self._send_reply_write(
                 reply_write,
                 request.target,
                 text=answer.body,
@@ -1993,8 +2012,8 @@ class DeliveryGateway:
                 "Streamed terminal delivery failed",
                 correlation_id=request.identity.correlation_id,
             )
-            event_id = None
-        if event_id is None:
+            delivered = None
+        if delivered is None:
             if _answer_owed(handle):
                 # Once recorded, only the outbox retries the frozen payload with the same transaction ID.
                 return FinalDeliveryOutcome(ending=Owed())
@@ -2010,9 +2029,9 @@ class DeliveryGateway:
             )
         return FinalDeliveryOutcome(
             ending=Completed(),
-            event_id=event_id,
+            event_id=delivered.event_id,
             is_visible_response=True,
-            final_visible_body=answer.body,
+            final_visible_body=delivered.body if streamed_answer is not None else answer.body,
             delivery_kind="sent" if request.existing_event_id is None else "edited",
             tool_trace=answer.trace,
             extra_content={**extra_content, **prompt_content},

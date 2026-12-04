@@ -1122,7 +1122,7 @@ async def test_generate_team_response_helper_persists_minimal_interrupted_histor
             message_target=MessageTarget.resolve("!test:localhost", "$thread-root", "$user_msg"),
             orchestrator=team_orchestrator(config, runtime_paths),
         )
-        _set_gateway_method(coordinator.deps.delivery_gateway, "edit_text", AsyncMock())
+        _set_gateway_method(coordinator.deps.delivery_gateway, "_edit_content", AsyncMock(return_value=None))
 
         resolution = await coordinator.generate_team_response_helper(
             _response_request(prompt="Hello", user_id="@alice:localhost", thread_id="$thread-root"),
@@ -1549,7 +1549,7 @@ async def test_generate_team_response_helper_emits_session_started_after_persist
             message_target=MessageTarget.resolve("!test:localhost", "$thread-root", "$user_msg"),
             orchestrator=team_orchestrator(config, runtime_paths),
         )
-        _set_gateway_method(coordinator.deps.delivery_gateway, "edit_text", AsyncMock())
+        _set_gateway_method(coordinator.deps.delivery_gateway, "_edit_content", AsyncMock(return_value=None))
 
         resolution = await coordinator.generate_team_response_helper(
             _response_request(prompt="Hello", user_id="@alice:localhost", thread_id="$thread-root"),

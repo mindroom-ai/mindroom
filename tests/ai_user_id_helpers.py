@@ -36,6 +36,7 @@ from mindroom.hooks.ingress import IngressHookRunner
 from mindroom.hooks.registry import HookRegistryState
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail, _KnowledgeResolution
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, PostResponseEffectsSupport
@@ -319,7 +320,7 @@ def _build_response_runner(
             ),
         ),
     )
-    _set_gateway_method(delivery_gateway, "edit_text", AsyncMock(return_value=True))
+    _set_gateway_method(delivery_gateway, "_edit_content", AsyncMock(return_value=DeliveredMatrixEvent("$edit", {})))
     # A reply's placeholder is its record's first row; the homeserver names it ``$thinking``.
     bot.client.room_send = AsyncMock(return_value=nio.RoomSendResponse(event_id="$thinking", room_id="!test:localhost"))
     if not isinstance(bot.client.rooms, dict):

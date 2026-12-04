@@ -1598,7 +1598,7 @@ async def test_a_failed_first_resumed_edit_keeps_the_stopped_text(config: Config
         **reply_hooks(),
     )
     streaming._update("The second half")
-    streaming.append_tool_trace(ToolTraceEntry("tool_call_started", "lookup"))
+    streaming._presentation.append_tool_trace(ToolTraceEntry("tool_call_started", "lookup"))
     with patch("mindroom.streaming.edit_message_result", return_value=None):
         assert not await streaming._send_or_edit_message(client)
 

@@ -23,7 +23,7 @@ from mindroom.history.types import CompactionLifecycleStart
 from mindroom.live_frames.frames import LIVE_EVENT_TYPE, LiveDocs, live_delta, live_frame
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import LiveSendOutcome
-from mindroom.llm.events import ReportedCall
+from mindroom.llm.events import ReportedCall, ToolProgress
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
@@ -125,9 +125,9 @@ def _start(
         tool_index=len(streaming.tool_trace) + 1,
     )
     assert entry is not None
-    streaming.append_tool_trace(entry)
+    streaming._presentation.append_tool_trace(entry)
     if marker:
-        streaming._append_tool_marker(text_chunk)
+        streaming._presentation.append_text(text_chunk, marker=True)
 
 
 def _complete(
@@ -150,7 +150,7 @@ def _complete(
             pending.visible_tool_index,
         )
     assert tracker.update_visible_trace_entry(streaming.tool_trace, pending, done)
-    streaming.note_tool_trace_changed()
+    streaming._presentation.tool_trace_version += 1
 
 
 def _count(monkeypatch: pytest.MonkeyPatch, target: object, attr: str) -> list[int]:
@@ -201,7 +201,7 @@ class _Harness:
 
 def _oracle_docs(streaming: StreamingResponse) -> tuple[str, LiveDocs]:
     assert streaming.event_id is not None
-    display, _ = streaming_module._visible_text(
+    display = streaming_module._visible_text(
         streaming.accumulated_text,
         check_cutoff_mention=True,
     )
@@ -344,9 +344,9 @@ async def test_single_entry_changes_touch_one_entry(tmp_path: Path, monkeypatch:
     serialize_calls = _count(monkeypatch, streaming_module, "serialize_tool_trace_entry")
     fit_calls = _count(monkeypatch, frames_module, "_fitted_entry")
     cases: list[tuple[Callable[[], Any], LiveSendOutcome | None, tuple[int, int]]] = [
-        (lambda: streaming.set_tool_progress("call-49", "50%"), LiveSendOutcome.SENT, (0, 1)),
-        (lambda: streaming.set_tool_progress("call-49", "50%"), None, (0, 0)),
-        (lambda: streaming.clear_tool_progress("call-49"), LiveSendOutcome.SENT, (0, 1)),
+        (lambda: streaming.apply_chunk(ToolProgress("call-49", "50%")), LiveSendOutcome.SENT, (0, 1)),
+        (lambda: streaming.apply_chunk(ToolProgress("call-49", "50%")), None, (0, 0)),
+        (lambda: streaming._presentation.clear_tool_progress("call-49"), LiveSendOutcome.SENT, (0, 1)),
         (lambda: _start(streaming, tracker, "call-50"), LiveSendOutcome.SENT, (1, 1)),
         (lambda: _complete(streaming, tracker, "call-49"), LiveSendOutcome.SENT, (1, 1)),
     ]
@@ -437,10 +437,10 @@ def _rand_tool(
         if kind == "started":
             _start(streaming, tracker, f"c-{seq[0]}", "a" * 240, marker=True)
         else:
-            streaming.append_tool_trace(_entry(seq[0], kind))
+            streaming._presentation.append_tool_trace(_entry(seq[0], kind))
     elif op == 1 and tracker.pending_tools:
         tool_call_id = tracker.pending_tools[0].tool_call_id or ""
-        streaming.clear_tool_progress(tool_call_id)
+        streaming._presentation.clear_tool_progress(tool_call_id)
         _complete(
             streaming,
             tracker,
@@ -450,11 +450,11 @@ def _rand_tool(
             update_text=True,
         )
     elif op == 2 and streaming.tool_trace and (chosen := rng.choice(streaming.tool_trace).tool_call_id) is not None:
-        streaming.set_tool_progress(chosen, f"p={rng.randint(0, 100)}")
+        streaming.apply_chunk(ToolProgress(chosen, f"p={rng.randint(0, 100)}"))
     elif op == 3 and streaming.tool_progress:
-        streaming.clear_tool_progress(rng.choice(list(streaming.tool_progress)))
+        streaming._presentation.clear_tool_progress(rng.choice(list(streaming.tool_progress)))
     elif op == 4 and streaming.tool_trace:
-        streaming.replace_tool_progress(
+        streaming._presentation.replace_tool_progress(
             {
                 entry.tool_call_id: f"b-{step}"
                 for entry in streaming.tool_trace[-3:]
@@ -463,11 +463,12 @@ def _rand_tool(
         )
     elif op == 5:
         seq[0] += 1
-        streaming.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(seq[0], rng.choice(_ENTRY_KINDS))])
+        entry = _entry(seq[0], rng.choice(_ENTRY_KINDS))
+        streaming._presentation.apply_tool_trace_snapshot([*streaming.tool_trace, entry])
     elif op == 6:
         tracker.pending_tools.clear()
         count = rng.randint(0, min(len(streaming.tool_trace) + 2, 25))
-        streaming.replace_tool_trace([_entry(seq[0] + j, rng.choice(_ENTRY_KINDS)) for j in range(count)])
+        streaming._presentation.replace_tool_trace([_entry(seq[0] + j, rng.choice(_ENTRY_KINDS)) for j in range(count)])
         seq[0] += count
 
 
@@ -599,7 +600,7 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
 
     def _commit_replace() -> None:
         _commit(streaming)
-        streaming.replace_tool_trace([_entry(3)])
+        streaming._presentation.replace_tool_trace([_entry(3)])
 
     def _warmup_event(worker_key: str, phase: Literal["cold_start", "failed", "ready"]) -> WorkerProgressEvent:
         return WorkerProgressEvent("shell", "run", WorkerReadyProgress(phase, worker_key, "docker", 1.5))
@@ -608,12 +609,12 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
         lambda: streaming._append_incremental_text("hello"),
         lambda: streaming.add_reasoning("thinking"),
         lambda: _start(streaming, tracker, "c1", "ls", marker=True),
-        lambda: streaming.set_tool_progress("c1", "running 1"),
-        lambda: streaming.replace_tool_progress({"c1": "running 2"}),
-        lambda: streaming.clear_tool_progress("c1"),
+        lambda: streaming.apply_chunk(ToolProgress("c1", "running 1")),
+        lambda: streaming._presentation.replace_tool_progress({"c1": "running 2"}),
+        lambda: streaming._presentation.clear_tool_progress("c1"),
         _nonadditive,
         lambda: _complete(streaming, tracker, "c1"),
-        lambda: streaming.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(2)]),
+        lambda: streaming._presentation.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(2)]),
         _commit_replace,
         streaming.restore_last_delivered_state,
         lambda: streaming._warmup_state.apply_event(_warmup_event("w1", "failed")),
@@ -659,7 +660,7 @@ async def test_tool_trace_snapshot_owns_entries_and_guards_equal_reapply(
     """In-place caller mutations do not leak into tool_trace, and equal snapshots preserve O(1) idle checks."""
     streaming, harness = _streaming(tmp_path), _Harness(monkeypatch)
     entry = _entry(0, "started")
-    streaming.apply_tool_trace_snapshot([entry])
+    streaming._presentation.apply_tool_trace_snapshot([entry])
     _commit(streaming)
     assert await harness.tick(streaming, dt=0.0) is LiveSendOutcome.SENT
 
@@ -673,7 +674,7 @@ async def test_tool_trace_snapshot_owns_entries_and_guards_equal_reapply(
     assert state[1].tools[0]["type"] == "tool_call_started"
     assert await harness.tick(streaming) is None
 
-    streaming.apply_tool_trace_snapshot([entry])
+    streaming._presentation.apply_tool_trace_snapshot([entry])
     assert streaming.has_uncommitted_presentation()
     state = streaming.live_state()
     assert state is not None
@@ -682,24 +683,24 @@ async def test_tool_trace_snapshot_owns_entries_and_guards_equal_reapply(
     assert await harness.tick(streaming) is LiveSendOutcome.SENT
 
     _commit(streaming)
-    streaming.apply_tool_trace_snapshot([entry])
+    streaming._presentation.apply_tool_trace_snapshot([entry])
     match_calls = _count(monkeypatch, streaming_module, "_tool_traces_match")
     assert not streaming.has_uncommitted_presentation()
     assert match_calls[0] == 0
 
     replaced = _entry(1, "started")
-    streaming.replace_tool_trace([replaced])
+    streaming._presentation.replace_tool_trace([replaced])
     _commit(streaming)
     replaced.type = "tool_call_completed"
     replaced.result_preview = "mutated-after-replace"
     assert streaming.tool_trace[0] is not replaced
     assert streaming.tool_trace[0].type == "tool_call_started"
     assert not streaming.has_uncommitted_presentation()
-    streaming.replace_tool_trace([replaced])
+    streaming._presentation.replace_tool_trace([replaced])
     assert streaming.has_uncommitted_presentation()
     assert streaming.tool_trace[0].type == "tool_call_completed"
     _commit(streaming)
-    streaming.replace_tool_trace([replaced])
+    streaming._presentation.replace_tool_trace([replaced])
     match_calls[0] = 0
     assert not streaming.has_uncommitted_presentation()
     assert match_calls[0] == 0
@@ -721,10 +722,10 @@ def test_uncommitted_presentation_fast_path_and_mutations(tmp_path: Path, monkey
     mutations: list[Callable[[], Any]] = [
         lambda: setattr(streaming, "accumulated_text", "hello"),
         lambda: setattr(streaming, "presentation_state", {"mode": "updated"}),
-        lambda: streaming.append_tool_trace(_entry(99)),
+        lambda: streaming._presentation.append_tool_trace(_entry(99)),
         lambda: _complete(streaming, tracker, "c-0"),
-        lambda: streaming.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(100)]),
-        lambda: streaming.replace_tool_trace([_entry(101)]),
+        lambda: streaming._presentation.apply_tool_trace_snapshot([*streaming.tool_trace, _entry(100)]),
+        lambda: streaming._presentation.replace_tool_trace([_entry(101)]),
         lambda: streaming.tool_trace.append(_entry(102)),
     ]
     for mutate in mutations:
@@ -740,17 +741,17 @@ def test_tool_trace_snapshot_copies_only_changed_entries(tmp_path: Path, monkeyp
     """Equal 200-entry snapshots do zero replace() copies, and 1-entry updates copy only that entry."""
     streaming = _streaming(tmp_path)
     caller_entries = [_entry(i, "started") for i in range(200)]
-    streaming.apply_tool_trace_snapshot(caller_entries)
+    streaming._presentation.apply_tool_trace_snapshot(caller_entries)
     owned_before = list(streaming.tool_trace)
     replace_calls = _count(monkeypatch, events_module, "replace")
 
-    streaming.apply_tool_trace_snapshot(caller_entries)
+    streaming._presentation.apply_tool_trace_snapshot(caller_entries)
     assert replace_calls[0] == 0
     assert all(current is previous for current, previous in zip(streaming.tool_trace, owned_before, strict=True))
 
     caller_entries[123].type = "tool_call_completed"
     caller_entries[123].result_preview = "updated"
-    streaming.apply_tool_trace_snapshot(caller_entries)
+    streaming._presentation.apply_tool_trace_snapshot(caller_entries)
     assert replace_calls[0] == 1
     assert streaming.tool_trace[123] is not owned_before[123]
     assert streaming.tool_trace[123] is not caller_entries[123]
@@ -759,14 +760,14 @@ def test_tool_trace_snapshot_copies_only_changed_entries(tmp_path: Path, monkeyp
 
     owned_after_snapshot = list(streaming.tool_trace)
     replace_calls[0] = 0
-    streaming.replace_tool_trace(caller_entries)
+    streaming._presentation.replace_tool_trace(caller_entries)
     assert replace_calls[0] == 0
     assert all(
         current is previous for current, previous in zip(streaming.tool_trace, owned_after_snapshot, strict=True)
     )
 
     caller_entries[7].result_preview = "replaced-7"
-    streaming.replace_tool_trace(caller_entries)
+    streaming._presentation.replace_tool_trace(caller_entries)
     assert replace_calls[0] == 1
     assert streaming.tool_trace[7] is not caller_entries[7]
     assert streaming.tool_trace[7].result_preview == "replaced-7"

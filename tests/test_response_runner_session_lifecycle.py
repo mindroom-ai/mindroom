@@ -808,7 +808,7 @@ async def _cancel_while_the_model_runs(
             storage_path=tmp_path,
             message_target=MessageTarget.resolve("!test:localhost", "$thread-root", "$user_msg"),
         )
-        _set_gateway_method(coordinator.deps.delivery_gateway, "edit_text", AsyncMock())
+        _set_gateway_method(coordinator.deps.delivery_gateway, "_edit_content", AsyncMock(return_value=None))
         assert await coordinator.generate_response(_thread_request()) == Owned()
     return await turn_left_to_replay(coordinator), _persisted_run(_agent_store(config, runtime_paths))
 
@@ -1368,9 +1368,9 @@ async def test_generate_response_reports_plain_streaming_exception_as_error(
         == "error"
     )
     # The exception's text reaches the reply's error note instead of the hook.
-    note_edit = coordinator.deps.delivery_gateway.edit_text.await_args.args[0]
+    note_edit, _room_id, content = coordinator.deps.delivery_gateway._edit_content.await_args.args
     assert note_edit.event_id == "$thinking"
-    assert note_edit.new_text == "**[Response interrupted by an error: plain boom]**"
+    assert content["body"] == "**[Response interrupted by an error: plain boom]**"
 
 
 @pytest.mark.asyncio

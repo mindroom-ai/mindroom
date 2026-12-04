@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
@@ -23,6 +24,8 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
 )
+from mindroom.event_journal.models import DeliveryStage
+from mindroom.final_delivery import Cancelled
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
@@ -35,6 +38,7 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import Presentation, Segment, after_restart, render_body
+from mindroom.reply_scope import current_span
 from mindroom.streaming import (
     PROGRESS_PLACEHOLDER,
     StreamCompletion,
@@ -1387,20 +1391,32 @@ async def test_without_frames_progress_edits_carry_reasoning_but_the_first_send_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop_refuses_write", [False, True], ids=["task-cancelled", "write-refused"])
 async def test_a_terminal_update_cancelled_before_it_is_recorded_keeps_what_frames_showed(
     tmp_path: Path,
     frames: _Frames,
     journal_store: EventJournalStore,
+    stop_refuses_write: bool,
 ) -> None:
-    """A Stop during the final transform leaves the reply's records holding the text frames showed, not the create."""
+    """Record what frames showed whether Stop cancels the task or wins the terminal transaction first."""
     records, edits = _records(), _Edits()
     transforming = asyncio.Event()
+    principal = journal_store.principal("code@alice")
 
-    async def transform(**_kwargs: object) -> None:
+    async def transform(*, response_text: str, **_kwargs: object) -> SimpleNamespace:
+        if stop_refuses_write:
+            handle = current_span()
+            assert handle is not None
+            # Commit the Stop without running its post-commit cancellation effect yet.
+            stopped = await principal.replies.stop(handle.reply_id, receipt_order=1, now_ns=2)
+            assert stopped is not None
+            assert stopped.transition.reply is not None
+            assert stopped.transition.reply.unapplied_stop
+            return SimpleNamespace(response_text=response_text)
         transforming.set()
         await asyncio.Event().wait()
+        raise AssertionError
 
-    principal = journal_store.principal("code@alice")
     gateway = _delivery_gateway(tmp_path, principal)
     gateway.deps.response_hooks.apply_final_response_transform.side_effect = transform
 
@@ -1412,13 +1428,18 @@ async def test_a_terminal_update_cancelled_before_it_is_recorded_keeps_what_fram
                 records,
                 edits,
             )
-            await gateway.deliver_final(_stream_request(completion))
+            outcome = await gateway.deliver_final(_stream_request(completion))
+            assert outcome.ending == Cancelled("user_stop")
+            assert await principal.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL) is None
 
-    response = asyncio.create_task(respond())
-    await asyncio.wait_for(transforming.wait(), timeout=5)
-    response.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await response
+    if stop_refuses_write:
+        await respond()
+    else:
+        response = asyncio.create_task(respond())
+        await asyncio.wait_for(transforming.wait(), timeout=5)
+        response.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await response
 
     assert any("world" in json.dumps(frame) for frame in frames.sent)
     assert [write.kind for write in records.writes] == ["create", "shown_live"]
@@ -1715,15 +1736,15 @@ def test_sync_live_tools_cache_key_tracks_started_at(tmp_path: Path) -> None:
         **records.hooks(),
     )
     entry = ToolTraceEntry(type="tool_call_started", tool_name="bash", tool_call_id="c1", started_at=None)
-    streaming.append_tool_trace(entry)
+    streaming._presentation.append_tool_trace(entry)
     assert "started_at" not in streaming._sync_live_tools(tuple(streaming.tool_trace))[0]
 
     entry.started_at = 1001.25
-    streaming.note_tool_trace_changed()
+    streaming._presentation.tool_trace_version += 1
     assert streaming._sync_live_tools(tuple(streaming.tool_trace))[0]["started_at"] == 1001.25
 
     entry.type = "tool_call_completed"
-    streaming.note_tool_trace_changed()
+    streaming._presentation.tool_trace_version += 1
     assert "started_at" not in streaming._sync_live_tools(tuple(streaming.tool_trace))[0]
 
 
@@ -1738,13 +1759,13 @@ def test_sync_live_tools_guards_reused_call_id_progress_to_running_entry(tmp_pat
         show_tool_calls=True,
         **_records().hooks(),
     )
-    streaming.append_tool_trace(
+    streaming._presentation.append_tool_trace(
         ToolTraceEntry(type="tool_call_completed", tool_name="bash", tool_call_id="c1", result_preview="ok"),
     )
-    streaming.append_tool_trace(
+    streaming._presentation.append_tool_trace(
         ToolTraceEntry(type="tool_call_started", tool_name="bash", tool_call_id="c1", started_at=1002.5),
     )
-    streaming.set_tool_progress("c1", "step 2")
+    streaming.apply_chunk(ToolProgress("c1", "step 2"))
 
     completed_row, running_row = streaming._sync_live_tools(tuple(streaming.tool_trace))
     assert "progress" not in completed_row
@@ -1769,7 +1790,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
         **_records().hooks(),
     )
     initial = ToolTraceEntry(type="tool_call_started", tool_name="bash", tool_call_id="c1", started_at=None)
-    streaming.apply_tool_trace_snapshot([initial])
+    streaming._presentation.apply_tool_trace_snapshot([initial])
     prepared = await streaming._prepare_delivery_async(allow_empty_progress=True)
     assert prepared is not None
     streaming._mark_delivery_committed(prepared)
@@ -1777,7 +1798,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
 
     progress_version = streaming._tool_progress_version
     with_start = ToolTraceEntry(type="tool_call_started", tool_name="bash", tool_call_id="c1", started_at=1001.25)
-    streaming.apply_tool_trace_snapshot([with_start])
+    streaming._presentation.apply_tool_trace_snapshot([with_start])
     assert streaming.tool_trace[0] is not with_start
     assert streaming.tool_trace[0].started_at == 1001.25
     assert streaming._tool_progress_version > progress_version

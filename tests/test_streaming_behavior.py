@@ -37,7 +37,7 @@ from mindroom.history.interrupted_replay import (
 from mindroom.hooks import MessageEnvelope
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.live_frames.publisher import LivePublisher
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content, edit_message_result
 from mindroom.matrix.identity import MatrixID
@@ -279,7 +279,7 @@ def test_a_tool_trace_snapshot_never_drops_the_longer_trace(
     )
     streaming.tool_trace = [_call(name) for name in existing]
 
-    streaming.apply_tool_trace_snapshot([_call(name) for name in incoming])
+    streaming._presentation.apply_tool_trace_snapshot([_call(name) for name in incoming])
 
     assert [entry.tool_name for entry in streaming.tool_trace] == expected
 
@@ -1830,7 +1830,7 @@ class TestStreamingBehavior:
         async def room_send(*args: object, **kwargs: object) -> nio.RoomSendResponse:
             _ = (args, kwargs)
             # A hidden tool's trace entry arrives, with no new text, while this edit is in flight.
-            streaming.apply_tool_trace_snapshot([_call("search_web")])
+            streaming._presentation.apply_tool_trace_snapshot([_call("search_web")])
             return nio.RoomSendResponse(event_id="$trace_only", room_id=streaming.room_id)
 
         mock_client.room_send.side_effect = room_send
@@ -3140,7 +3140,7 @@ class TestStreamingBehavior:
         live = LivePublisher(client=client, room_id=streaming.room_id, seq=7)
         streaming.live = live
         streaming.presentation_state = sent_state
-        streaming.append_tool_trace(sent_entry)
+        streaming._presentation.append_tool_trace(sent_entry)
         streaming._update("A")
 
         async def blocked_edit(
@@ -3163,7 +3163,7 @@ class TestStreamingBehavior:
                 await asyncio.wait_for(entered.wait(), timeout=5)
                 assert visible == []
                 streaming._update(" then B")
-                streaming.append_tool_trace(_call("lookup"))
+                streaming._presentation.append_tool_trace(_call("lookup"))
                 streaming.presentation_state = {"steps": ["A", "B"]}
                 live.seq = 8
             finally:
@@ -3319,7 +3319,7 @@ class TestStreamingBehavior:
             streaming.accumulated_text = "Before approval."
             await streaming._send_or_edit_message(mock_client)
             recorded_force_flags.clear()
-            streaming._append_tool_marker(marker)
+            streaming._presentation.append_text(marker, marker=True)
             streaming.tool_trace.append(trace_entry)
             raise pause
 
@@ -4922,7 +4922,7 @@ def test_newlines_dropped_after_a_tool_call_do_not_count_as_received_text(tmp_pa
         **reply_hooks(),
     )
     streaming._append_incremental_text("Checking.")
-    streaming._append_tool_marker("🔧 `read` [1] ⏳")
+    streaming.apply_chunk(ToolStarted(ReportedCall("read-1", "read", {})))
     counted, delta_at = streaming.chars_since_last_update, streaming.last_delta_at
     assert counted == len("Checking.\n\n🔧 `read` [1] ⏳")
 

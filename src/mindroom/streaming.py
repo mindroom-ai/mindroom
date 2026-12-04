@@ -167,7 +167,6 @@ class StreamCompletion:
     canonical_final_body_candidate: str | None = None
     acknowledged_body: str | None = None
     acknowledged_visible_state: Literal["none", "placeholder_only", "visible_body"] = "none"
-    acknowledged_interactive_metadata: interactive.InteractiveMetadata | None = None
     reasoning_content: dict[str, Any] | None = None
     live_checkpoint: dict[str, Any] | None = None
     failed_reply_error: Exception | None = None
@@ -225,7 +224,6 @@ class _CommittedDeliveryState:
     placeholder_progress_sent: bool
     rendered_body: str
     visible_body_state: Literal["placeholder_only", "visible_body"]
-    interactive_metadata: interactive.InteractiveMetadata | None
     tool_trace_version: int = 0
     ai_run_version: tuple[int, str | None] | None = None
 
@@ -299,8 +297,8 @@ def _visible_text(
     accumulated_text: str,
     *,
     check_cutoff_mention: bool,
-) -> tuple[str, interactive.InteractiveMetadata | None]:
-    """Return the text a reply shows for its accumulated text, and the interactive question it carries.
+) -> str:
+    """Return the text a reply shows for its accumulated text.
 
     Progress edits and live frames both show this text, so they never disagree about what is visible.
     """
@@ -311,12 +309,12 @@ def _visible_text(
     last_word = display_text.rsplit(maxsplit=1)[-1] if display_text[-1:].strip() else ""
     if check_cutoff_mention and "@" in last_word:
         display_text = display_text.removesuffix(last_word).rstrip()
-    return interactive.hide_unfinished_interactive(display_text) or _PROGRESS_PLACEHOLDER, response.interactive_metadata
+    return interactive.hide_unfinished_interactive(display_text) or _PROGRESS_PLACEHOLDER
 
 
 def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _PreparedStreamingDelivery:
     """Format one outbound payload from immutable stream state."""
-    display_text, interactive_metadata = _visible_text(
+    display_text = _visible_text(
         snapshot.body,
         # Rendering segments trims text; only a word at the raw span's open end might be cut off.
         check_cutoff_mention=bool(snapshot.span.text[-1:].strip()),
@@ -368,7 +366,6 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
             visible_body_state=(
                 "placeholder_only" if canonical_visible_body == _PROGRESS_PLACEHOLDER else "visible_body"
             ),
-            interactive_metadata=interactive_metadata,
             tool_trace_version=snapshot.tool_trace_version,
             ai_run_version=snapshot.ai_run_version,
         ),
@@ -549,7 +546,6 @@ class StreamingResponse:
                 placeholder_progress_sent=False,
                 rendered_body=render_body(self.base_presentation)[0],
                 visible_body_state="visible_body",
-                interactive_metadata=None,
             )
 
     @property
@@ -578,15 +574,6 @@ class StreamingResponse:
     @presentation_state.setter
     def presentation_state(self, state: dict[str, object] | None) -> None:
         self._presentation.document_state = state
-
-    @property
-    def canonical_final_body_candidate(self) -> str | None:
-        """The provider's final body, used when the stream produced no text."""
-        return self._presentation.canonical_final_body_candidate
-
-    @canonical_final_body_candidate.setter
-    def canonical_final_body_candidate(self, text: str | None) -> None:
-        self._presentation.canonical_final_body_candidate = text
 
     @property
     def tool_progress(self) -> dict[str, str]:
@@ -680,30 +667,6 @@ class StreamingResponse:
             and self.event_id is not None
         )
 
-    def append_tool_trace(self, entry: ToolTraceEntry) -> None:
-        """Append one tool trace entry and bump the trace version."""
-        self._presentation.append_tool_trace(entry)
-
-    def note_tool_trace_changed(self) -> None:
-        """Record an in-place tool trace mutation."""
-        self._presentation.tool_trace_version += 1
-
-    def replace_tool_trace(self, incoming: list[ToolTraceEntry]) -> bool:
-        """Replace the span's trace with owned entry copies; return whether durable identity changed."""
-        return self._presentation.replace_tool_trace(incoming)
-
-    def set_tool_progress(self, tool_call_id: str, text: str) -> None:
-        """Set one running tool's live progress text if it changed."""
-        self._presentation.show_tool_progress(tool_call_id, text)
-
-    def clear_tool_progress(self, tool_call_id: str | None) -> None:
-        """Drop one tool's live progress text if present."""
-        self._presentation.clear_tool_progress(tool_call_id)
-
-    def replace_tool_progress(self, incoming: dict[str, str]) -> None:
-        """Replace live tool progress if any entry changed."""
-        self._presentation.replace_tool_progress(incoming)
-
     def _sync_live_tools(self, trace: tuple[ToolTraceEntry, ...]) -> tuple[dict[str, object], ...]:
         cache, progress_map = self._live_tool_cache, self.tool_progress
         del cache[len(trace) :]
@@ -786,7 +749,7 @@ class StreamingResponse:
             if reuse_body and cached is not None:
                 md = cached[1].md
             else:
-                display_text, _ = _visible_text(
+                display_text = _visible_text(
                     body,
                     check_cutoff_mention=bool(span.text[-1:].strip()),
                 )
@@ -828,19 +791,11 @@ class StreamingResponse:
         self._live_state_cache = (key, docs)
         return self.event_id, docs
 
-    def apply_tool_trace_snapshot(self, incoming: list[ToolTraceEntry]) -> None:
-        """Apply a span-local snapshot that covers all known calls."""
-        self._presentation.apply_tool_trace_snapshot(incoming)
-
-    def _append_incremental_text(self, new_chunk: str, *, marker: bool = False) -> None:
-        """Append additive streaming text regardless of snapshot replacement mode; a tool ``marker`` is a paragraph."""
-        weight = self._presentation.append_text(new_chunk, marker=marker)
+    def _append_incremental_text(self, new_chunk: str) -> None:
+        """Append additive streaming text regardless of snapshot replacement mode."""
+        weight = self._presentation.append_text(new_chunk)
         if weight is not None:
             self._count_text_mutation(weight)
-
-    def _append_tool_marker(self, marker: str) -> None:
-        """Append a visible tool marker, which the text after it starts a paragraph below."""
-        self._append_incremental_text(marker, marker=True)
 
     def _count_text_mutation(self, weight: int) -> None:
         self.chars_since_last_update += weight
@@ -1235,10 +1190,9 @@ class StreamingResponse:
         return StreamCompletion(
             span=deepcopy(self._span_answer()),
             event_id=self.event_id,
-            canonical_final_body_candidate=self.canonical_final_body_candidate,
+            canonical_final_body_candidate=self._presentation.canonical_final_body_candidate,
             acknowledged_body=body,
             acknowledged_visible_state=state,
-            acknowledged_interactive_metadata=ack.interactive_metadata if ack is not None else None,
             reasoning_content=self._reasoning_content(),
             live_checkpoint=self.live.checkpoint() if self.live is not None else None,
             failed_reply_error=self._failed_reply_error,
@@ -1278,7 +1232,7 @@ class StreamingResponse:
         self.presentation_state = self._committed_team_state(ack) if ack is not None else None
         self.chars_since_last_update = 0
         self.placeholder_progress_sent = ack.placeholder_progress_sent if ack is not None else False
-        self.note_tool_trace_changed()
+        self._presentation.tool_trace_version += 1
         if ack is not None:
             self._acknowledged_progress = replace(ack, tool_trace_version=self._tool_trace_version)
 
@@ -2209,7 +2163,7 @@ async def _publish_progress_chunk(
     *,
     apply_presentation: Callable[[str], None],
 ) -> None:
-    trace_changed = chunk.tool_trace is not None and streaming.replace_tool_trace(chunk.tool_trace)
+    trace_changed = chunk.tool_trace is not None and streaming._presentation.replace_tool_trace(chunk.tool_trace)
     if chunk.content != streaming.accumulated_text or (trace_changed and streaming.show_tool_calls):
         await _apply_visible_text_chunk(
             streaming,
@@ -2307,12 +2261,12 @@ async def stream_progress_edits(
                 streaming.presentation_state = deepcopy(chunk.presentation_state)
             if chunk.tool_progress is not None:
                 # Only live frames show it; no write carries it.
-                streaming.replace_tool_progress(chunk.tool_progress)
+                streaming._presentation.replace_tool_progress(chunk.tool_progress)
             if not published:
                 published = True
                 if chunk.tool_trace is not None:
                     # Callers keep mutating their trace entries; hold the published state.
-                    streaming.replace_tool_trace(chunk.tool_trace)
+                    streaming._presentation.replace_tool_trace(chunk.tool_trace)
                 streaming.accumulated_text = chunk.content
                 _queue_delivery_request(delivery_queue, force_refresh=True, allow_empty_progress=True)
                 return

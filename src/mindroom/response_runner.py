@@ -2514,7 +2514,6 @@ class ResponseRunner:
         # What the reply showed before this stream, which its terminal handling continues from.
         shown_event_id = existing_event_id(request)
         participation = runtime.participation
-        completion = None
         try:
             async with response_typing_indicator(
                 self.locked.client(),
@@ -2551,12 +2550,28 @@ class ResponseRunner:
                         resolved_in_turn=lambda: _thread_resolved_in_turn(runtime.tool_context),
                     ),
                 )
-            if request.pipeline_timing is not None:
-                request.pipeline_timing.mark("streaming_complete")
-            _raise_if_process_shutdown()
+                if request.pipeline_timing is not None:
+                    request.pipeline_timing.mark("streaming_complete")
+                try:
+                    _raise_if_process_shutdown()
+                except asyncio.CancelledError:
+                    if completion.record_live_presentation is not None:
+                        await completion.record_live_presentation()
+                    raise
+                if participation is not None and participation.is_silent:
+                    return participation_silence(participation)
+                progress.note_delivery_started()
+                delivery = await self.deps.delivery_gateway.deliver_final(
+                    FinalDeliveryRequest(
+                        target=runtime.tool_context.target,
+                        stream_completion=completion,
+                        identity=response_identity,
+                        extra_content=final_extra_content(),
+                        existing_event_id=shown_event_id,
+                        allow_new_terminal_message=None if participation is None else lambda: participation.approved,
+                    ),
+                )
         except asyncio.CancelledError as exc:
-            if completion is not None and completion.record_live_presentation is not None:
-                await completion.record_live_presentation()
             log_cancelled_response(
                 self.deps.logger,
                 exc=exc,
@@ -2567,19 +2582,6 @@ class ResponseRunner:
             )
             raise
 
-        if participation is not None and participation.is_silent:
-            return participation_silence(participation)
-        progress.note_delivery_started()
-        delivery = await self.deps.delivery_gateway.deliver_final(
-            FinalDeliveryRequest(
-                target=runtime.tool_context.target,
-                stream_completion=completion,
-                identity=response_identity,
-                extra_content=final_extra_content(),
-                existing_event_id=shown_event_id,
-                allow_new_terminal_message=None if participation is None else lambda: participation.approved,
-            ),
-        )
         self._note_final_delivery_timing(request, delivery)
         return delivery
 

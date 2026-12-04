@@ -52,6 +52,7 @@ from mindroom.hooks.context import CancelledResponseInfo, HookContextSupport
 from mindroom.hooks.execution import emit
 from mindroom.hooks.registry import HookRegistryState
 from mindroom.logging_config import get_logger
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
@@ -920,8 +921,8 @@ async def test_deliver_final_delivery_failure_emits_cancelled_hook(
 
     with (
         patch("mindroom.delivery_gateway.interactive.parse_and_format_interactive", return_value=parsed),
-        patch.object(DeliveryGateway, "edit_text", new=AsyncMock(return_value=False)),
-        patch.object(DeliveryGateway, "send_text", new=AsyncMock(return_value=None)),
+        patch.object(DeliveryGateway, "_edit_content", new=AsyncMock(return_value=None)),
+        patch.object(DeliveryGateway, "_send_content", new=AsyncMock(return_value=None)),
     ):
         async with _code_span(principal, placeholder_event_id=existing_event_id):
             outcome = await gateway.deliver_final(
@@ -987,7 +988,8 @@ async def test_final_only_provider_runs_before_response_then_after_response_once
     config, response_hooks = _response_hook_service(tmp_path, registry)
     principal = journal_store.principal("code@alice")
     gateway = _gateway(config, response_hooks, principal)
-    object.__setattr__(gateway, "edit_text", AsyncMock(return_value=True))
+    edit = AsyncMock(return_value=DeliveredMatrixEvent("$edit", {}))
+    object.__setattr__(gateway, "_edit_content", edit)
 
     async with _code_span(principal, placeholder_event_id="$thinking"):
         outcome = await gateway.deliver_final(
@@ -1029,9 +1031,9 @@ async def test_final_only_provider_runs_before_response_then_after_response_once
     assert after_seen == [("hooked final body", "edited")]
     assert cancelled_seen == []
     assert finalized.final_visible_body == "hooked final body"
-    gateway.edit_text.assert_awaited_once()
-    assert gateway.edit_text.await_args.args[0].event_id == "$thinking"
-    assert gateway.edit_text.await_args.args[0].new_text == "hooked final body"
+    edit.assert_awaited_once()
+    assert edit.await_args.args[0].event_id == "$thinking"
+    assert edit.await_args.args[2]["body"] == "hooked final body"
 
 
 @pytest.mark.asyncio

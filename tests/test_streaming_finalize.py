@@ -23,7 +23,7 @@ from mindroom.delivery_gateway import (
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.event_journal.models import DeliveryStage
-from mindroom.final_delivery import Completed, Failed, FailureCause, Owed
+from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.hooks import MessageEnvelope
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunRecord, ToolExecution
@@ -578,6 +578,52 @@ async def test_final_only_answer_cannot_create_before_participation_is_approved(
     assert await principal.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL) is None
     gateway.deps.response_hooks.apply_before_response.assert_not_awaited()
     gateway.deps.runtime.client.room_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suppress", [False, True], ids=["fallback", "suppressed"])
+async def test_an_explicit_empty_final_candidate_still_reaches_before_response(
+    tmp_path: Path,
+    journal_store: EventJournalStore,
+    suppress: bool,
+) -> None:
+    """RunFinished with empty text is different from arriving at the end with no candidate at all."""
+    principal = journal_store.principal("code@alice")
+    gateway = _delivery_gateway(tmp_path, principal)
+    hooks = gateway.deps.response_hooks
+    hooks.apply_before_response.return_value.suppress = suppress
+    config = _config(tmp_path)
+    client = gateway.deps.runtime.client
+    client.room_send.return_value = _room_send_response("$answer")
+
+    async def final_only() -> AsyncIterator[RunFinished]:
+        yield RunFinished(RunRecord(run_id="run-empty-final", content=""))
+
+    completion = await send_streaming_response(
+        client,
+        _envelope().target,
+        config,
+        runtime_paths_for(config),
+        final_only(),
+        provenance=UNRESTRICTED_OUTPUT,
+        **FakeReplyRecords().hooks(),
+    )
+    assert completion.canonical_final_body_candidate == ""
+    async with _reply_span(principal):
+        outcome = await gateway.deliver_final(_stream_request(completion))
+
+    hooks.apply_before_response.assert_awaited_once()
+    assert hooks.apply_before_response.await_args.kwargs["response_text"] == ""
+    hooks.apply_final_response_transform.assert_not_awaited()
+    final = await principal.load_matrix_delivery(delivery_id="$reply", stage=DeliveryStage.FINAL)
+    if suppress:
+        assert outcome.ending == Suppressed(Suppression.HOOK)
+        assert final is None
+        client.room_send.assert_not_awaited()
+    else:
+        assert outcome.ending == Completed()
+        assert final is not None
+        assert final.payload["body"] == "final answer"
 
 
 @pytest.mark.asyncio
