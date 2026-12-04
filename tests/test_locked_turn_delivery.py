@@ -215,8 +215,11 @@ async def test_agent_post_delivery_failure_settles_error_outcome(tmp_path: Path)
         effect_response_outcomes.append(response_outcome)
 
     with (
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=AsyncMock()) as mock_finalize,
-        patch.object(DeliveryGateway, "deliver_final", new=AsyncMock(side_effect=RuntimeError("delivery pipe burst"))),
+        patch.object(
+            DeliveryGateway,
+            "deliver_final",
+            new=AsyncMock(side_effect=RuntimeError("delivery pipe burst")),
+        ) as mock_finalize,
         patch_response_runner_module(
             stream_agent_response=_turn_stream("The answer", run_id="run-attempt-1"),
             should_use_streaming=AsyncMock(return_value=False),
@@ -233,7 +236,7 @@ async def test_agent_post_delivery_failure_settles_error_outcome(tmp_path: Path)
     assert reply.event_id == "$sent1"
     final = bot.client.room_send.await_args_list[-1].kwargs["content"]["m.new_content"]["body"]
     assert final == "**[Response interrupted by an error: delivery pipe burst]**"
-    mock_finalize.assert_not_awaited()
+    mock_finalize.assert_awaited_once()
     assert len(effect_outcomes) == 1
     assert effect_outcomes[0].ending == Failed(FailureCause.ERROR, "delivery pipe burst")
     # The turn's record keeps the real attempt id on raising paths.
@@ -295,7 +298,7 @@ async def test_agent_regeneration_pre_delivery_failure_leaves_prior_answer_intac
 
 
 @pytest.mark.asyncio
-async def test_team_post_delivery_failure_settles_error_outcome_without_finalize(tmp_path: Path) -> None:
+async def test_team_post_delivery_failure_settles_error_without_retrying_final(tmp_path: Path) -> None:
     """A team failure after delivery started settles a bare terminal error.
 
     Mirrors the agent arm: the tracked event must not be routed through
@@ -314,7 +317,6 @@ async def test_team_post_delivery_failure_settles_error_outcome_without_finalize
     bot.runtime_paths = runtime_paths
     bot._knowledge_access_support = _knowledge_access_support()
 
-    finalize_requests: list[object] = []
     effect_outcomes: list[object] = []
 
     async def fake_post_effects(final_outcome: object, *_args: object) -> None:
@@ -341,11 +343,6 @@ async def test_team_post_delivery_failure_settles_error_outcome_without_finalize
             "deliver_final",
             AsyncMock(side_effect=RuntimeError("delivery pipe burst")),
         )
-        _set_gateway_method(
-            coordinator.deps.delivery_gateway,
-            "finalize_streamed_response",
-            AsyncMock(side_effect=lambda req: finalize_requests.append(req)),
-        )
         _set_gateway_method(coordinator.deps.delivery_gateway, "send_text", AsyncMock(return_value="$thinking"))
         with patch.object(LockedTurns, "_run_cancellable_response", new=attempt_in_place()):
             await coordinator.generate_team_response_helper(
@@ -354,8 +351,7 @@ async def test_team_post_delivery_failure_settles_error_outcome_without_finalize
                 team_mode="coordinate",
             )
 
-    # Post-start failures settle bare: no finalize call, terminal error effects.
-    assert finalize_requests == []
+    # Post-start failures settle bare: no second final call, terminal error effects.
     assert len(effect_outcomes) == 1
     assert effect_outcomes[0].ending == Failed(FailureCause.ERROR, "delivery pipe burst")
 
@@ -398,11 +394,11 @@ async def test_team_pre_delivery_failure_ends_the_reply_failed(tmp_path: Path) -
         )
         _set_gateway_method(
             coordinator.deps.delivery_gateway,
-            "finalize_streamed_response",
+            "deliver_final",
             AsyncMock(side_effect=fake_finalize),
         )
         # The error note is a real edit of the placeholder.
-        object.__delattr__(coordinator.deps.delivery_gateway, "edit_text")
+        object.__delattr__(coordinator.deps.delivery_gateway, "_edit_content")
         bot.client.user_id = "@mindroom_ultimate:localhost"
         bot.client.device_id = "DEVICE"
         bot.client.room_get_event = AsyncMock(

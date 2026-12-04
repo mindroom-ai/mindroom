@@ -864,12 +864,13 @@ async def test_a_failed_resume_shows_its_failure_and_ends_the_reply(tmp_path: Pa
         assert "tool exploded" in _sent_bodies(bot)[-1]
 
 
-async def test_a_chained_pause_pauses_the_resume_span_and_the_next_resume_answers(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["", '\n\n```interactive\n{"question": "unfinished'])
+async def test_a_chained_pause_pauses_the_resume_span_and_the_next_resume_answers(tmp_path: Path, suffix: str) -> None:
     """Each generation is one resume span; the chained pause is written with the continuation's advance."""
     async with _approval_bot(tmp_path, requires_human=False) as bot:
         resume = AsyncMock(
             side_effect=[
-                _paused(run_id="run-2", text="Reading the second document"),
+                _paused(run_id="run-2", text=f"Reading the second document{suffix}"),
                 CompletedApprovalRun("Both read.", {}),
             ],
         )

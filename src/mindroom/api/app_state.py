@@ -63,6 +63,8 @@ class EmbeddedRuntime:
     leave_matrix_room: Callable[[str, str], Awaitable[bool]]
     # The current bot of a configured agent, running or not, for contact changes made on the Connections page.
     agent_bot: Callable[[str], AgentBot | None]
+    # True only when the fleet stopped retrying an entity's startup until its config changes.
+    agent_is_disabled: Callable[[str], bool]
     active_calls: Callable[[], list[ActiveResponseIdentity]]
     active_script_runs: Callable[[], Awaitable[list[ActiveScriptRunInfo]]]
     config_reload_status: Callable[[], ConfigReloadStatus]

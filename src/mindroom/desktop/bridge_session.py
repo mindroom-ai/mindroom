@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
     from mindroom.desktop.native_config import NativeDesktopConfig
     from mindroom.desktop.session import DesktopMatrixSession, DesktopOwnedSession
+    from mindroom.desktop.shell import DesktopApprovalInterlock
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 logger = get_logger(__name__)
@@ -140,6 +141,7 @@ async def start_desktop_bridge_session(
     control_lease_seconds: int | None = None,
     shell_auto_approve_seconds: int | None = None,
     extension_hub: BrowserExtensionHub | None = None,
+    approval_interlock: DesktopApprovalInterlock | None = None,
     deps: DesktopBridgeSessionDeps | None = None,
 ) -> DesktopBridgeSession:
     """Open Matrix, build exactly the saved capabilities, admit commands, verify the controller, then start the workers.
@@ -166,6 +168,7 @@ async def start_desktop_bridge_session(
             resources=resources,
             control_lease_expires_at_ms=lease_expires_at_ms,
             extension_hub=extension_hub,
+            approval_interlock=approval_interlock,
         )
         if shell_auto_approve_seconds is not None:
             for entry in config.controllers:
@@ -201,6 +204,7 @@ async def _build_bridge(
     resources: AsyncExitStack,
     control_lease_expires_at_ms: int | None,
     extension_hub: BrowserExtensionHub | None = None,
+    approval_interlock: DesktopApprovalInterlock | None = None,
 ) -> tuple[DesktopBridge, BrowserProvider | None]:
     """Build the saved capabilities and their bridge, registering each provider's release on `resources`.
 
@@ -240,6 +244,7 @@ async def _build_bridge(
             config.browser,
             output_dir=runtime_paths.storage_root / "desktop-browser",
             extension_hub=resolved_hub,
+            scoped_extension_cleanup=extension_hub is not None,
             filesystem=filesystem,
         )
         resources.push_async_callback(browser.close)
@@ -260,7 +265,7 @@ async def _build_bridge(
         # Login-shell capture needs pwd, so only runs that passed the POSIX check import it.
         from mindroom.desktop.login_environment import capture_login_environment  # noqa: PLC0415
 
-        shell = DesktopShell(environment=await capture_login_environment())
+        shell = DesktopShell(environment=await capture_login_environment(), approval_interlock=approval_interlock)
         resources.push_async_callback(shell.close)
     bridge = DesktopBridge(
         client=client,
@@ -280,6 +285,7 @@ async def _build_bridge(
         browser_provider=browser,
         filesystem=filesystem,
         shell=shell,
+        approval_interlock=approval_interlock,
         journal_path=desktop_journal_path(runtime_paths.storage_root),
         legacy_journal_path=runtime_paths.storage_root / "desktop_bridge" / "command_journal.json",
     )

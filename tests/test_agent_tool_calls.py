@@ -963,7 +963,9 @@ async def test_exact_native_confirmation_resumes_prepared_call(
     seen = []
 
     def action(value: int) -> int:
-        seen.append(value)
+        call = current_tool_call()
+        assert call is not None
+        seen.append((value, call.context.human_approved))
         return value
 
     catalog = await _catalog(tmp_path, [_function(action, requires_confirmation=True)])
@@ -972,7 +974,7 @@ async def test_exact_native_confirmation_resumes_prepared_call(
     assert isinstance(waiting, agent_tool_calls.AgentToolCallWaiting)
     requirement = waiting.requirement
     if approved:
-        requirement.confirm()
+        requirement.confirm(human_approved=True)
     else:
         requirement.reject(reason)
     resumed = [
@@ -984,7 +986,7 @@ async def test_exact_native_confirmation_resumes_prepared_call(
             requirement=requirement,
         )
     ]
-    assert seen == ([3] if approved else [])
+    assert seen == ([(3, True)] if approved else [])
     assert (resumed[-1].kind, resumed[-1].call.is_error) == ("completed", not approved)
     assert approved or resumed[-1].call.result == denial
     assert binding.function.gate is ToolGate.CONFIRM
@@ -999,7 +1001,7 @@ async def test_exact_native_confirmation_resumes_prepared_call(
                     requirement=requirement,
                 )
             ]
-    assert seen == ([3] if approved else [])
+    assert seen == ([(3, True)] if approved else [])
 
 
 @pytest.mark.asyncio

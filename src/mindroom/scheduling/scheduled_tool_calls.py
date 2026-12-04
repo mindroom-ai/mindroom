@@ -235,8 +235,9 @@ async def run_scheduled_call(  # noqa: PLR0911 - one refusal per broken conditio
     # The approval is spent; a call interrupted from here leaves its outcome unknown and is never retried.
     # The run's tool-call policy owns every synchronous body the call starts until it finishes. The reply shows only
     # this runner's call, never the stored call or its arguments, so its hooks read it as hidden.
+    # The reply reports the stored call's result; it cannot replace the approved action.
     async with owned_sync_tool_completion():
-        with tool_runtime_context(replace(context, tool_calls_shown=False)):
+        with tool_runtime_context(replace(context, tool_calls_shown=False, _matrix_reply_available=False)):
             result = await run_tool_call(
                 function,
                 json.loads(arguments_text),

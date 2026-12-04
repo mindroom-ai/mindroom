@@ -96,6 +96,8 @@ class ToolCallContext:
     model_name: str | None = None
     compaction_requests: dict[HistoryScope, str | None] | None = None
     tool_output_reader: ToolOutputReader | None = None
+    # A person's grant to execute this call (including a matching timed grant), not approval by policy alone.
+    human_approved: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -175,6 +175,13 @@ class MCPServerConfig(BaseModel):
             "cluster-internal service; loopback, link-local and cloud metadata addresses stay blocked"
         ),
     )
+    allow_loopback: bool = Field(
+        default=False,
+        description=(
+            "Let a remote server's URL reach loopback (localhost, *.localhost, 127.0.0.0/8, ::1), such as a local "
+            "sidecar; private networks require a separate opt-in, and link-local and cloud metadata stay blocked"
+        ),
+    )
     headers: dict[str, str] = Field(
         default_factory=dict,
         description="HTTP headers for remote transports",
@@ -217,6 +224,9 @@ class MCPServerConfig(BaseModel):
             raise ValueError(msg)
         if self.allow_private_network:
             msg = "stdio MCP servers do not allow allow_private_network"
+            raise ValueError(msg)
+        if self.allow_loopback:
+            msg = "stdio MCP servers do not allow allow_loopback"
             raise ValueError(msg)
         if self.auth is not None:
             msg = "OAuth-backed MCP servers require remote HTTP transport"

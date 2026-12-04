@@ -628,6 +628,7 @@ Matrix sync callback
 | `terminal/lines.py` | Each terminal's input line as the primary saw it typed and prompted, so `terminal_write(action="run")` types only at an empty prompt |
 | `terminal/resolution.py` | The terminals of an agent's workspace as its turn for one requester resolves them |
 | `custom_tools/terminal.py` | The agent's terminal toolkit: open, run, type keys, read, and list, offering typing only while its shell commands never ask for approval |
+| `api/desktop_ownership.py` | `GET /v1/desktop/owned-agents`: verifies a Matrix OpenID token and returns Matrix IDs and config names for the caller's active agents that allow Desktop pairing |
 | `api/agent_terminals.py` | Chat clients' routes to the terminals of the agents they may use in a room, and the rechecked terminal stream |
 | `api/agent_streams.py` | What an agent's terminal stream and workspace change stream share: the recheck of the caller, running the stream's parts, and close codes |
 | `streaming.py` | Streaming state machine: placeholder, progressive edits (durable checkpoints while live frames run), tool traces, reasoning, and the terminal write of a stream that finished; a stopped or failed stream raises for its span exit to end |
@@ -685,6 +686,8 @@ Matrix sync callback
 | `desktop/native_config.py` | Validates and persists private native-helper configuration |
 | `desktop/native_protocol.py` | Parses and bounds requests on the local NDJSON channel |
 | `desktop/native_host.py` | Owns helper setup, runtime lifecycle, local control, and stdio dispatch |
+| `desktop/native_host_slots.py` | Tracks each Matrix account's helper configuration, storage, and runtime state |
+| `desktop/account_key.py` | Derives stable desktop account keys from canonical homeserver URLs and Matrix user IDs |
 | `desktop/local_dashboard.py` | Validates the loopback dashboard URL and provides its credential through the private native-host pipe |
 | `desktop/startup_errors.py` | Translates desktop startup failures into actionable protocol errors and recovery advice |
 | `desktop/native_entry.py` | Starts the packaged native desktop helper |

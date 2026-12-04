@@ -497,16 +497,23 @@ async def handle_command(  # noqa: C901, PLR0912, PLR0915
         ) is None:
             response_text = (
                 "❌ Use `/desktop` in a private room containing only you and one Desktop-enabled agent, "
-                "or specify the agent name (e.g. `/desktop setup <agent>`)."
+                "or specify the agent name (e.g. `/desktop setup <agent>`). "
+                "Only owners can set up or inspect Desktop pairing for a personal or user-created agent."
             )
         else:
+            # An alias may act as the requester for other features, but cannot use a generated agent's Desktop pairing.
+            desktop_requester = (
+                event.sender
+                if context.config.generated_agent_owners(desktop_agent_name) is not None
+                else requester_user_id
+            )
             response_text = handle_desktop_command(
                 args_text,
                 scope=DesktopCommandScope(
                     config=context.config,
                     runtime_paths=context.runtime_paths,
                     agent_name=desktop_agent_name,
-                    requester_id=requester_user_id,
+                    requester_id=desktop_requester,
                     controller_identity=context.controller_identity,
                 ),
             )

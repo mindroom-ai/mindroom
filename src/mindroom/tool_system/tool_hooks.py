@@ -59,7 +59,6 @@ from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority
 from mindroom.tool_system.call_record import record_call, tool_call_summary, tool_call_summary_only
 from mindroom.tool_system.declarations import is_ai_service_tool
-from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import tool_progress_through
 from mindroom.tool_system.runtime_context import (
     current_execution_identity,
@@ -1114,12 +1113,13 @@ async def dispatch_external_tool_hooks(
     """Dispatch one phase of a durable external tool, called by ``execution_identity``, through the ordinary hook policy.
 
     The phase selects its hooks as a call does; a phase without a Matrix conversation, such as one a restart recovers,
-    runs the published plugins' hooks for ``config``. A before phase that names its ``registered_toolkit`` also asks
-    the environment hooks, which may decline a call as the before-call hooks may; what they set is not used.
+    uses the detached turn's plugins if pinned, otherwise the published plugins for ``config``. A before phase that
+    names its ``registered_toolkit`` also asks the environment hooks, which may decline the call as before-call hooks
+    may; what they set is not used.
     """
     resolved = _resolve_tool_context(
         execution_identity,
-        detached_hooks=lambda: HookBindings(registry=config_plugins(config, runtime_paths).hooks),
+        detached_hooks=lambda: HookBindings(registry=current_plugins(config, runtime_paths).hooks),
         config=config,
         runtime_paths=runtime_paths,
         origin=None,

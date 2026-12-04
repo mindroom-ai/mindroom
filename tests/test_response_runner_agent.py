@@ -44,10 +44,6 @@ from mindroom.constants import (
     RuntimePaths,
 )
 from mindroom.conversation_resolver import MessageContext
-from mindroom.delivery_gateway import (
-    FinalizeStreamedResponseRequest,
-    ResponseIdentity,
-)
 from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     SCHEDULED_SOURCE_KIND,
@@ -61,7 +57,6 @@ from mindroom.final_delivery import (
     FailureCause,
     FinalDeliveryOutcome,
     Owed,
-    StreamTransportOutcome,
     Suppressed,
     Suppression,
     TurnProgress,
@@ -107,10 +102,9 @@ from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources, Unclaimed, UnclaimedReason
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
 from mindroom.session_storage.types import ConversationSession
-from mindroom.streaming import PausePresentationError, StreamingDeliveryError
+from mindroom.streaming import PausePresentationError, StreamCompletion, StreamingDeliveryError
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system import sandbox_proxy
-from mindroom.tool_system.events import FailedReply
 from mindroom.turn_policy import PreparedDispatch
 from mindroom.turn_store import SourcePreparation
 from mindroom.workers.models import WorkerHandle, WorkerReadyProgress, WorkerSpec
@@ -154,7 +148,7 @@ from tests.response_runner_helpers import (
     delivered_turn,
     failed_answer,
     recorded_reply_event,
-    stream_transport,
+    stream_completion,
     streamed_answer,
 )
 from tests.streaming_metadata_helpers import Homeserver, ai_run, stream_status
@@ -206,15 +200,15 @@ def _seed_pending_idle(bot: AgentBot, session_id: str) -> tuple[ConversationStor
 
 
 def _consuming_send(
-    transport: StreamTransportOutcome,
+    transport: StreamCompletion,
     consumed: list[object] | None = None,
-) -> Callable[..., Awaitable[StreamTransportOutcome]]:
+) -> Callable[..., Awaitable[StreamCompletion]]:
     """Return a ``send_streaming_response`` that reads the whole response stream, then reports ``transport``.
 
     Given ``consumed``, it records there each chunk it read.
     """
 
-    async def send(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+    async def send(*args: object, **_kwargs: object) -> StreamCompletion:
         async for chunk in cast("AsyncIterator[object]", args[4]):
             if consumed is not None:
                 consumed.append(chunk)
@@ -946,41 +940,37 @@ class TestAgentBot(AgentBotTestBase):
         )
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
         room = nio.MatrixRoom("!test:localhost", mock_agent_user.matrix_id.full_id)
         room.name = "Engineering"
         bot.client.rooms = {room.room_id: room}
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         mock_stream_agent_response = MagicMock()
 
-        with patch(
-            "mindroom.delivery_gateway.send_streaming_response",
-            new_callable=AsyncMock,
-        ) as mock_send_streaming_response:
-            mock_stream_agent_response.return_value = mock_streaming_response()
-            mock_send_streaming_response.side_effect = _consuming_send(stream_transport("$response", "chunk"))
-            with patch_response_runner_module(
-                typing_indicator=_noop_typing_indicator,
-                stream_agent_response=mock_stream_agent_response,
-            ):
-                delivery = await _respond(
-                    bot,
-                    _response_request(
+        mock_stream_agent_response.return_value = mock_streaming_response()
+        with patch_response_runner_module(
+            typing_indicator=_noop_typing_indicator,
+            stream_agent_response=mock_stream_agent_response,
+        ):
+            delivery = await _respond(
+                bot,
+                _response_request(
+                    room_id="!test:localhost",
+                    prompt="Please reply in thread",
+                    reply_to_event_id="$event456",
+                    thread_history=[],
+                    user_id="@user:localhost",
+                    response_envelope=request_envelope(
                         room_id="!test:localhost",
-                        prompt="Please reply in thread",
                         reply_to_event_id="$event456",
-                        thread_history=[],
+                        prompt="Please reply in thread",
                         user_id="@user:localhost",
-                        response_envelope=request_envelope(
-                            room_id="!test:localhost",
-                            reply_to_event_id="$event456",
-                            prompt="Please reply in thread",
-                            user_id="@user:localhost",
-                        ),
                     ),
-                    streaming=True,
-                )
+                ),
+                streaming=True,
+            )
 
-        assert delivery.event_id == "$response"
+        assert delivery.event_id == "$response1"
         assert mock_stream_agent_response.call_args.args[0].prompt == "Please reply in thread"
         model_prompt = mock_stream_agent_response.call_args.args[0].model_prompt
         assert "[Matrix metadata for tool calls]" not in model_prompt
@@ -1139,37 +1129,32 @@ class TestAgentBot(AgentBotTestBase):
         )
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
-        bot.client.rooms = {}
+        unique_room_send_responses(bot.client, prefix="$response")
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         mock_stream_agent_response = MagicMock(return_value=mock_streaming_response())
-        with patch(
-            "mindroom.delivery_gateway.send_streaming_response",
-            new_callable=AsyncMock,
-        ) as mock_send_streaming_response:
-            mock_send_streaming_response.side_effect = _consuming_send(stream_transport("$response", "chunk"))
-            with patch_response_runner_module(
-                typing_indicator=_noop_typing_indicator,
-                stream_agent_response=mock_stream_agent_response,
-            ):
-                delivery = await _respond(
-                    bot,
-                    _response_request(
+        with patch_response_runner_module(
+            typing_indicator=_noop_typing_indicator,
+            stream_agent_response=mock_stream_agent_response,
+        ):
+            delivery = await _respond(
+                bot,
+                _response_request(
+                    room_id="!test:localhost",
+                    prompt="Hello",
+                    reply_to_event_id="$event456",
+                    thread_history=[],
+                    user_id="@user:localhost",
+                    response_envelope=request_envelope(
                         room_id="!test:localhost",
-                        prompt="Hello",
                         reply_to_event_id="$event456",
-                        thread_history=[],
+                        prompt="Hello",
                         user_id="@user:localhost",
-                        response_envelope=request_envelope(
-                            room_id="!test:localhost",
-                            reply_to_event_id="$event456",
-                            prompt="Hello",
-                            user_id="@user:localhost",
-                        ),
                     ),
-                    streaming=True,
-                )
+                ),
+                streaming=True,
+            )
 
-        assert delivery.event_id == "$response"
+        assert delivery.event_id == "$response1"
         bot._knowledge_access_support.resolve_for_agent_async.assert_awaited_once()
         args, kwargs = bot._knowledge_access_support.resolve_for_agent_async.call_args
         assert args == ("calculator",)
@@ -1391,7 +1376,7 @@ class TestAgentBot(AgentBotTestBase):
 
         captured_extra_content_ref: list[dict[str, Any] | None] = [None]
 
-        async def _consuming_send_streaming(*args: object, **kwargs: object) -> StreamTransportOutcome:
+        async def _consuming_send_streaming(*args: object, **kwargs: object) -> StreamCompletion:
             captured_extra_content_ref[0] = kwargs.get("extra_content")
             stream = args[4]
             try:
@@ -1693,7 +1678,7 @@ class TestAgentBot(AgentBotTestBase):
         config.defaults.show_stop_button = False
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
-        bot.client.rooms = {}
+        unique_room_send_responses(bot.client, prefix="$response")
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
         bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
             [_hook_plugin("hooked", [before_hook, after_hook])],
@@ -1701,37 +1686,32 @@ class TestAgentBot(AgentBotTestBase):
         mock_stream_agent_response = MagicMock(return_value=mock_streaming_response())
         with (
             patch(
-                "mindroom.delivery_gateway.send_streaming_response",
-                new_callable=AsyncMock,
-            ) as mock_send_streaming_response,
-            patch(
                 "mindroom.delivery_gateway.edit_message_outcome",
                 new=AsyncMock(side_effect=delivered_matrix_side_effect("$edit")),
             ) as mock_edit_message,
-        ):
-            mock_send_streaming_response.side_effect = _consuming_send(stream_transport("$response", "chunk"))
-            with patch_response_runner_module(
+            patch_response_runner_module(
                 typing_indicator=_noop_typing_indicator,
                 stream_agent_response=mock_stream_agent_response,
-            ):
-                delivery = await _respond(
-                    bot,
-                    _response_request(
-                        room_id="!test:localhost",
-                        prompt="Please reply in thread",
-                        reply_to_event_id="$event456",
-                        thread_history=[],
-                        user_id="@user:localhost",
-                        response_envelope=_hook_envelope(body="Please reply in thread", source_event_id="$event456"),
-                        correlation_id="corr-stream",
-                    ),
-                    streaming=True,
-                )
+            ),
+        ):
+            delivery = await _respond(
+                bot,
+                _response_request(
+                    room_id="!test:localhost",
+                    prompt="Please reply in thread",
+                    reply_to_event_id="$event456",
+                    thread_history=[],
+                    user_id="@user:localhost",
+                    response_envelope=_hook_envelope(body="Please reply in thread", source_event_id="$event456"),
+                    correlation_id="corr-stream",
+                ),
+                streaming=True,
+            )
 
-        assert delivery.event_id == "$response"
+        assert delivery.event_id == "$response1"
         assert before_calls == 0
         mock_edit_message.assert_not_awaited()
-        assert after_results == [("$response", "chunk", "sent", "ai")]
+        assert after_results == [("$response1", "chunk", "edited", "ai")]
 
     @pytest.mark.asyncio
     async def test_streamed_agent_reply_passes_active_response_event_ids(
@@ -1758,7 +1738,7 @@ class TestAgentBot(AgentBotTestBase):
                 "mindroom.delivery_gateway.send_streaming_response",
                 new_callable=AsyncMock,
             ) as mock_send_streaming_response:
-                mock_send_streaming_response.side_effect = _consuming_send(stream_transport("$response", "chunk"))
+                mock_send_streaming_response.side_effect = _consuming_send(stream_completion("$response", "chunk"))
                 with patch_response_runner_module(
                     typing_indicator=_noop_typing_indicator,
                     stream_agent_response=mock_stream,
@@ -1783,66 +1763,6 @@ class TestAgentBot(AgentBotTestBase):
 
             assert mock_stream.call_args.args[0].active_event_ids == frozenset({"$active"})
         live_event_ids.assert_awaited_with("!test:localhost")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(("hook_action"), ["rewrite", "suppress"])
-    async def test_streamed_before_response_no_longer_mutates_post_visible_success(
-        self,
-        mock_agent_user: AgentMatrixUser,
-        tmp_path: Path,
-        hook_action: str,
-    ) -> None:
-        """message:before_response must not mutate or suppress once streamed text is already visible."""
-
-        @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
-        async def before_hook(ctx: BeforeResponseContext) -> None:
-            if hook_action == "rewrite":
-                ctx.draft.response_text = "updated text"
-            else:
-                ctx.draft.suppress = True
-
-        config = self._config_for_storage(tmp_path)
-        bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
-        bot.client = MagicMock()
-        bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
-            [_hook_plugin("hooked", [before_hook])],
-        )
-        response_envelope = _hook_envelope(body="hello", source_event_id="$event123")
-        bot.client.room_redact = AsyncMock()
-        gateway = unwrap_extracted_collaborator(bot._delivery_gateway)
-        mock_deliver_final = AsyncMock(
-            return_value=FinalDeliveryOutcome(
-                ending=Completed(),
-                event_id="$streaming",
-                is_visible_response=True,
-                final_visible_body="updated text",
-                delivery_kind="edited",
-            ),
-        )
-        object.__setattr__(gateway, "deliver_final", mock_deliver_final)
-
-        outcome = await gateway.finalize_streamed_response(
-            FinalizeStreamedResponseRequest(
-                target=MessageTarget.resolve("!test:localhost", "$thread123", "$event123"),
-                stream_transport_outcome=stream_transport("$streaming", "chunk"),
-                initial_delivery_kind="sent",
-                identity=ResponseIdentity(
-                    response_kind="ai",
-                    response_envelope=response_envelope,
-                    correlation_id="corr-finalize-stream-visible-failure",
-                    turn_id="turn-1",
-                    sources=ResponseSources((response_envelope.source_event_id,), (response_envelope.source_event_id,)),
-                ),
-                tool_trace=None,
-                extra_content=None,
-            ),
-        )
-
-        assert outcome.ending == Completed()
-        assert outcome.final_visible_event_id == "$streaming"
-        assert outcome.final_visible_body == "chunk"
-        mock_deliver_final.assert_not_awaited()
-        bot.client.room_redact.assert_not_awaited()
 
     def test_response_outcome_prefers_ending_over_delivery_kind(self) -> None:
         """Pipeline outcome summaries must not report cancelled or error states as plain send/edit success."""
@@ -2333,12 +2253,12 @@ class TestAgentBot(AgentBotTestBase):
             ),
             patch.object(LockedTurns, "memory_persistence", return_value=None),
             patch(
-                "mindroom.delivery_gateway.DeliveryGateway.send_text",
-                new=AsyncMock(return_value="$response"),
+                "mindroom.delivery_gateway.DeliveryGateway._send_content",
+                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
             ) as send_text,
             patch(
-                "mindroom.delivery_gateway.DeliveryGateway.edit_text",
-                new=AsyncMock(return_value="$response"),
+                "mindroom.delivery_gateway.DeliveryGateway._edit_content",
+                new=AsyncMock(return_value=DeliveredMatrixEvent("$response", {})),
             ) as edit_text,
             patch(
                 "mindroom.delivery_gateway.DeliveryGateway.add_reply_stop_button",
@@ -2375,7 +2295,7 @@ class TestAgentBot(AgentBotTestBase):
         assert typing_events == []
         assert send_text.await_count == int(expected_event_id is not None)
         if expected_event_id is not None:
-            assert send_text.await_args.args[-1].response_text == "Finding"
+            assert send_text.await_args.args[2]["body"] == "Finding"
         edit_text.assert_not_awaited()
         bot.client.room_redact.assert_not_awaited()
         add_stop_button.assert_not_awaited()
@@ -3331,7 +3251,6 @@ class TestAgentBot(AgentBotTestBase):
     ) -> None:
         """A delivered streaming Matrix error reply should not be a successful run outcome."""
         captured_outcomes: list[ResponseOutcome] = []
-        consumed: list[object] = []
 
         async def fake_apply_post_response_effects(
             _delivery: FinalDeliveryOutcome,
@@ -3343,13 +3262,10 @@ class TestAgentBot(AgentBotTestBase):
         config = self._config_for_storage(tmp_path)
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = _make_matrix_client_mock()
+        unique_room_send_responses(bot.client, prefix="$response")
         _set_knowledge_for_agent(bot, MagicMock(return_value=None))
 
         with (
-            patch(
-                "mindroom.delivery_gateway.send_streaming_response",
-                new=AsyncMock(side_effect=_consuming_send(stream_transport("$response", "friendly-error"), consumed)),
-            ),
             patch_response_runner_module(
                 typing_indicator=_noop_typing_indicator,
                 should_use_streaming=AsyncMock(return_value=True),
@@ -3376,7 +3292,9 @@ class TestAgentBot(AgentBotTestBase):
                 ),
             )
 
-        assert [chunk.text for chunk in consumed if isinstance(chunk, FailedReply)] == ["friendly-error"]
+        visible = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+        assert visible["body"] == "friendly-error"
+        assert visible[AI_RUN_METADATA_KEY]["status"] == "error"
         assert [outcome.run_succeeded for outcome in captured_outcomes] == [False]
 
     @pytest.mark.asyncio

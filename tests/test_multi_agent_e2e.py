@@ -13,11 +13,12 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import ROUTE_EVENT_TYPE, RuntimePaths, resolve_runtime_paths
-from mindroom.final_delivery import StreamTransportOutcome
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.media_inputs import MediaInputs
+from mindroom.reply_presentation import Segment
+from mindroom.streaming import StreamCompletion
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, owned_matrix_login
 from tests.conftest import (
@@ -168,13 +169,14 @@ async def test_agent_processes_direct_mention(  # noqa: PLR0915
                 should_use_streaming=AsyncMock(return_value=True),
             ),
         ):
-            transport = StreamTransportOutcome(
-                last_physical_stream_event_id="$response",
-                rendered_body="15% of 200 is 30",
-                visible_body_state="visible_body",
+            transport = StreamCompletion(
+                span=Segment(kind="answer", text="15% of 200 is 30"),
+                event_id="$response",
+                acknowledged_body="15% of 200 is 30",
+                acknowledged_visible_state="visible_body",
             )
 
-            async def consume_stream(*args: object, **_kwargs: object) -> StreamTransportOutcome:
+            async def consume_stream(*args: object, **_kwargs: object) -> StreamCompletion:
                 # The turn's stream starts the agent once the streamer reads it.
                 async for _chunk in cast("AsyncIterator[object]", args[4]):
                     pass

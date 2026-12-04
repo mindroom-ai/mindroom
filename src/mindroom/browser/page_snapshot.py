@@ -570,7 +570,7 @@ async def _capture_page_elements(
     depth: int,
     interactive_only: bool,
     selector: str | None,
-) -> tuple[str, str, tuple[SnapshotElement, ...], dict[str, weakref.ref[Frame]]] | None:
+) -> tuple[str, str, tuple[SnapshotElement, ...], dict[str, weakref.ref[Frame]], str | None] | None:
     try:
         cdp_snap = await capture_cdp_ax_snapshot(
             tab.page,
@@ -582,8 +582,8 @@ async def _capture_page_elements(
         )
         if tab.active_dialog is not None:
             return None
-        if cdp_snap is not None:
-            return cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs
+        if not isinstance(cdp_snap, str):
+            return cdp_snap.url, cdp_snap.title, cdp_snap.elements, cdp_snap.frame_refs, None
         url, title, raw_elements = await _capture_dom_fallback(
             tab,
             limit=limit,
@@ -595,7 +595,7 @@ async def _capture_page_elements(
         if tab.active_dialog is not None:
             return None
         raise
-    return None if tab.active_dialog is not None else (url, title, raw_elements, {})
+    return None if tab.active_dialog is not None else (url, title, raw_elements, {}, cdp_snap)
 
 
 def _capture_active_dialog_snapshot(
@@ -658,6 +658,7 @@ async def capture_snapshot(
         )
     )
     dialog_meta: dict[str, str] | None = None
+    fallback_reason: str | None = None
     is_diff = False
     diff_baseline: SnapshotBaseline | None = None
     if (active := tab.active_dialog) is not None or captured is None:
@@ -668,7 +669,7 @@ async def capture_snapshot(
             compact=bool(compact),
         )
     else:
-        url, title, raw_elements, frame_refs = captured
+        url, title, raw_elements, frame_refs, fallback_reason = captured
         diff_result = compute_snapshot_diff(
             tab.snapshot_baseline,
             url=url,
@@ -711,6 +712,14 @@ async def capture_snapshot(
     }
     if dialog_meta is not None:
         payload["dialog"] = dialog_meta
+    if fallback_reason is not None:
+        warning = (
+            f"Accessibility snapshot unavailable ({fallback_reason}). Frames, shadow DOM, and expanded/collapsed states "
+            "may be missing."
+        )
+        if fallback_reason != "size limit":
+            warning += " A re-read may return the full tree."
+        payload["warning"] = warning
     if fmt == "aria":
         return {**payload, "elements": [el.to_aria_dict() for el in elements]}
     resolved_max_chars = resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)

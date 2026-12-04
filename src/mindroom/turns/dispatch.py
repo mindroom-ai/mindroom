@@ -478,7 +478,9 @@ class TurnDispatcher:
                 turn.facts.run_requester_id,
                 turn.room.room_id,
                 unanswered=prepared.handled_turn.source_event_ids,
-                or_routed=True,
+                # A steward that only routes this requester's messages runs no command of theirs.
+                or_routed=turn.command is None,
+                or_desktop_disconnect=self._desktop_disconnect_admission(turn),
             ) as allowed:
                 if not allowed:
                     return
@@ -706,11 +708,7 @@ class TurnDispatcher:
         event = prepared.turn.event
         visible_responses = self.deps.visible_responses
         if prepared.turn.command is not None:
-            # A steward that only routes this requester's messages runs no command of theirs.
-            command_owned = self.deps.turn_policy.can_reply_to_sender_in_room(
-                requester_user_id,
-                room.room_id,
-            ) and await self.deps.command_executor.execute_if_owned(
+            command_owned = await self.deps.command_executor.execute_if_owned(
                 room=room,
                 event=event,
                 requester_user_id=requester_user_id,
@@ -1120,6 +1118,11 @@ class TurnDispatcher:
         await self.deps.visible_responses.settle_source_events_ignored(handled_turn)
         return True
 
+    def _desktop_disconnect_admission(self, turn: PreparedTurn) -> Callable[[], Awaitable[bool]] | None:
+        if turn.command is None:
+            return None
+        return partial(self.deps.ingress.can_disconnect_own_desktop, turn.room, turn.facts, turn.command)
+
     async def _message_received_hook_settles_turn(
         self,
         *,
@@ -1127,6 +1130,7 @@ class TurnDispatcher:
         envelope: MessageEnvelope,
         handled_turn: TurnRecord,
         routed: bool,
+        or_desktop_disconnect: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
         """Run the authorized ingress hook and settle when it blocks dispatch."""
         hooks_start = time.monotonic()
@@ -1135,10 +1139,11 @@ class TurnDispatcher:
             room.room_id,
             unanswered=handled_turn.source_event_ids,
             or_routed=True,
+            or_desktop_disconnect=or_desktop_disconnect,
         ) as allowed:
             if not allowed:
                 return True
-            # A steward that only routes this requester's messages runs none of its own hooks on them.
+            # Routing and revoking a Desktop pairing grant neither chat access nor access to its hooks.
             suppressed = self.deps.turn_policy.can_reply_to_sender_in_room(
                 envelope.requester_id,
                 room.room_id,
@@ -1233,6 +1238,7 @@ class TurnDispatcher:
             envelope=envelope,
             handled_turn=handled_turn,
             routed=bool(facts.routed_event_ids),
+            or_desktop_disconnect=self._desktop_disconnect_admission(turn),
         ):
             return None
 

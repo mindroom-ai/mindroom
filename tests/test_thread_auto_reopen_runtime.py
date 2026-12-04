@@ -426,11 +426,10 @@ async def test_thread_resolution_move_and_streaming_stamping(tmp_path: Path) -> 
             progress_delivered=MagicMock(),
             resolved_in_turn=lambda: ROOT in ctx.resolved_thread_ids,
         )
-        assert streaming._delivery_extra_content(is_final=False).get(RESOLVED_IN_TURN_KEY) is True
-        assert streaming._delivery_extra_content(is_final=True).get(RESOLVED_IN_TURN_KEY) is True
+        assert streaming._delivery_extra_content().get(RESOLVED_IN_TURN_KEY) is True
         assert json.loads(await ThreadResolutionTools().thread_resolution(action="reopen"))["status"] == "ok"
         assert ROOT not in ctx.resolved_thread_ids
-        assert RESOLVED_IN_TURN_KEY not in streaming._delivery_extra_content(is_final=True)
+        assert RESOLVED_IN_TURN_KEY not in streaming._delivery_extra_content()
 
     warnings: list[str] = []
     with (
@@ -465,14 +464,13 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
     runner.deps.delivery_gateway = MagicMock(
         deliver_final=AsyncMock(return_value=done),
         deliver_stream=AsyncMock(),
-        finalize_streamed_response=AsyncMock(return_value=done),
     )
     runner.deps.tool_runtime.stream_in_context = MagicMock(side_effect=lambda **_kw: resolving_stream())
     runner.lifecycle_coordinator.visible_progress_callback = MagicMock(return_value=None)
     turn = MagicMock(
         response_kind="ai",
         run_id="r1",
-        streaming_cls=StreamingResponse,
+        replaces_text=False,
         stream=MagicMock(side_effect=lambda *_a: resolving_stream()),
         request=MagicMock(
             room_id=ROOM,

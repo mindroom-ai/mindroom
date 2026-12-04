@@ -22,6 +22,7 @@ import asyncio
 import json
 import re
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -58,8 +59,9 @@ from mindroom.constants import (
 )
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, DeliveryStage, EventClass, EventKind, InboundEvent
-from mindroom.final_delivery import Completed, Owed, Suppressed, Suppression
+from mindroom.final_delivery import Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
@@ -101,10 +103,15 @@ from mindroom.response_sources import Owned, SourceFate
 from mindroom.streaming import RESTART_INTERRUPTED_RESPONSE_NOTE, _flush_phase_boundary_if_needed
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import tool_markers_in_text
-from mindroom.tool_system.runtime_context import require_tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    WorkerProgressEvent,
+    get_worker_progress_pump,
+    require_tool_runtime_context,
+)
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
+from mindroom.workers.models import WorkerReadyProgress
 from tests.access_schema_support import with_current_room_member_access
 from tests.approval_continuation_helpers import dispatch_approval
 from tests.bot_helpers import make_test_agent_bot
@@ -611,6 +618,23 @@ async def _past_edit_interval() -> None:
     await asyncio.sleep(0)
 
 
+def _queue_worker_warmup() -> None:
+    pump = get_worker_progress_pump()
+    assert pump is not None
+    pump.queue.put_nowait(
+        WorkerProgressEvent(
+            tool_name="shell",
+            function_name="run",
+            progress=WorkerReadyProgress(
+                phase="cold_start",
+                worker_key="worker-a",
+                backend_name="kubernetes",
+                elapsed_seconds=2.0,
+            ),
+        ),
+    )
+
+
 def _blocks(running: asyncio.Event) -> Await:
     """Return a model step that sets ``running``, then waits until it is cancelled."""
 
@@ -754,6 +778,58 @@ async def test_a_transformed_streamed_reply_reports_the_text_the_room_shows(
     assert turn.hooks.payload("after")["text"] == "The answer. (checked)"
 
 
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "collected"])
+async def test_a_joined_alias_expands_in_matrix_and_in_the_streamed_after_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+) -> None:
+    """Streamed hooks receive the Matrix body; whole-answer hooks keep the draft's spelling."""
+    raw = "Ask @writer"
+    turn = await _turn(tmp_path, monkeypatch, streaming=streaming, scripts={"default": [answer(raw)]})
+    client = turn.bot.client
+    room = nio.MatrixRoom(_ROOM, client.user_id)
+    writer = entity_identity_registry(turn.bot.config, turn.bot.runtime_paths).current_id("writer").full_id
+    room.add_member(writer, "Writer", None)
+    room.add_member(client.user_id, "General", None)
+    room.add_member(_REQUESTER, "User", None)
+    client.rooms[_ROOM] = room
+
+    assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+
+    expanded = f"Ask {writer}"
+    assert turn.homeserver.bodies[-1] == expanded
+    assert turn.hooks.payload("after")["text"] == (expanded if streaming else raw)
+
+
+async def test_streamed_final_is_durable_before_typing_stops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled room_typing(False) must not prevent the terminal row from being recorded and sent."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts={"default": [answer("Finished.")]})
+    stopping, release = asyncio.Event(), asyncio.Event()
+
+    async def typing(room_id: str, enabled: bool, _timeout: int) -> nio.RoomTypingResponse:
+        if not enabled:
+            stopping.set()
+            await release.wait()
+        return nio.RoomTypingResponse(room_id=room_id)
+
+    turn.bot.client.room_typing = AsyncMock(side_effect=typing)
+    task = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
+    try:
+        await asyncio.wait_for(stopping.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+        final = await turn.final()
+        assert final is not None
+        assert _body(final.payload) == "Finished."
+        assert turn.homeserver.statuses[-1] == "completed"
+        assert not task.done()
+    finally:
+        release.set()
+        assert await asyncio.wait_for(task, timeout=SETTLE_TIMEOUT_SECONDS) == Owned()
+
+
 async def test_a_stream_that_creates_its_own_reply_reports_sent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -768,6 +844,37 @@ async def test_a_stream_that_creates_its_own_reply_reports_sent(
     assert turn.homeserver.statuses[-1] == "completed"
     assert turn.hooks.names == ["transform", "after"]
     assert turn.hooks.payload("after")["delivery_kind"] == "sent"
+
+
+async def test_a_final_only_answer_that_edits_its_own_stream_placeholder_reports_edited(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unlike a genuinely streamed answer, the whole-answer fallback is an edit of its placeholder."""
+
+    async def warm_up_then_finish() -> None:
+        _queue_worker_warmup()
+        await _wait_shown(turn, "Preparing isolated worker")
+
+    final = TurnCompleted(message=Message(role="assistant", content="Final answer."), stop_reason="end")
+    scripts = {"default": [[Await(warm_up_then_finish), final]]}
+    turn = await _turn(tmp_path, monkeypatch, streaming=True, scripts=scripts)
+    monkeypatch.setattr(turn.runner, "_has_queued_forced_compaction", AsyncMock(return_value=True))
+
+    assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+
+    placeholder, answer_edit = turn.homeserver.writes
+    assert _body(placeholder).startswith("Thinking...\n\n")
+    assert "Preparing isolated worker" in _body(placeholder)
+    assert answer_edit["m.relates_to"] == {"rel_type": "m.replace", "event_id": "$sent0"}
+    assert _body(answer_edit) == "Final answer."
+    assert turn.hooks.names == ["before", "after"]
+    assert turn.hooks.payload("after") == {
+        "text": "Final answer.",
+        "event_id": "$sent0",
+        "delivery_kind": "edited",
+        "kind": "ai",
+    }
 
 
 @pytest.mark.usefixtures("echo_tool")
@@ -802,9 +909,11 @@ async def test_a_reply_keeps_the_tool_call_visibility_it_was_claimed_with(
     assert turn.homeserver.bodies[-1] == "Looking. \n\n🔧 `echo` [1]\n\nThe answer."
 
 
+@pytest.mark.parametrize("tail", ["", '\n\n```interactive\n{"question": "unfinished"'], ids=["plain", "withheld"])
 async def test_a_user_stop_mid_stream_cancels_the_streamed_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    tail: str,
 ) -> None:
     """Pins a Stop while the streamed model waits after showing text: cancelled reply, stopped history row."""
     running = asyncio.Event()
@@ -812,7 +921,7 @@ async def test_a_user_stop_mid_stream_cancels_the_streamed_reply(
         tmp_path,
         monkeypatch,
         streaming=True,
-        scripts={"default": [_streams_then_blocks("Partial answer", running)]},
+        scripts={"default": [_streams_then_blocks(f"Partial answer{tail}", running)]},
     )
     response = asyncio.create_task(turn.runner.generate_response(_plain_request(_target())))
     await asyncio.wait_for(running.wait(), timeout=10)
@@ -842,9 +951,9 @@ async def test_a_user_stop_mid_stream_cancels_the_streamed_reply(
         ("cancelled", {"event_id": "$sent0", "failure_reason": "cancelled_by_user", "kind": "ai"}),
     ]
     [run] = turn.agent_runs()
-    # The stopped run keeps its own messages: the prompt as the model read it, then what it showed and the stop note.
+    # The stopped run keeps its own messages: the prompt as the model read it, then the raw provider text and the stop note.
     assert is_recovered_run(run)
-    assert _messages(run) == [("user", _MODEL_PROMPT), ("assistant", f"Partial answer\n\n{STOPPED_BY_USER_NOTE}")]
+    assert _messages(run) == [("user", _MODEL_PROMPT), ("assistant", f"Partial answer{tail}\n\n{STOPPED_BY_USER_NOTE}")]
     assert not await turn.pending()
 
 
@@ -1379,6 +1488,33 @@ async def test_silent_schedule_audit_includes_calls_from_before_a_restart(
     assert "12" in events[1]["result_preview"]
 
 
+async def test_silent_schedule_audit_completes_a_started_record_from_the_captured_trace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed journal completion write must not lose the outcome in the captured trace."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        show_tool_calls=False,
+        tools=["calculator"],
+        scripts={"default": [calls(tool_call("calculate", "check", action="multiply", a=6, b=7)), answer("NO_REPLY")]},
+    )
+    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
+    with patch.object(type(turn.bot.journal_principal().replies), "record_tool_call", side_effect=RuntimeError):
+        assert await turn.runner.generate_response(request) == Owned()
+
+    [record] = await turn.bot._reply_runtime.reply_tool_calls((await turn.reply()).reply_id)
+    assert record.type == "tool_call_started"
+    [content] = turn.homeserver.audits.values()
+    [call] = _trace_events(content)
+    assert call["tool_call_id"] == "check"
+    assert call["type"] == "tool_call_completed"
+    assert "42" in call["result_preview"]
+    assert not turn.homeserver.writes
+
+
 async def test_silent_schedule_audit_preparation_error_does_not_publish_a_visible_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1467,6 +1603,57 @@ async def test_failed_silent_schedule_approval_stamps_the_terminal_edit_from_its
     }
     assert "Could not resume" in _body(terminal)
     assert not turn.homeserver.audits
+    assert not await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("path", ["agent", "team", "resumed"])
+async def test_a_silent_schedule_sends_an_alert_without_a_normal_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """An unaddressed tool alert reaches the current thread even though the turn ends with NO_REPLY."""
+    alert = "Disk usage crossed 90%."
+    check = [calls(tool_call("matrix_message", "alert", action="send", message=alert)), answer("NO_REPLY")]
+    scripts = {"default": check}
+    if path == "team":
+        scripts = _team_scripts(consensus=answer("NO_REPLY"))
+        scripts["writer-model"] = check
+        scripts["checker-model"] = [answer("NO_REPLY")]
+    elif path == "resumed":
+        scripts["default"] = [calls(tool_call("echo", "pause", text="check disk")), *check]
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=False,
+        scripts=scripts,
+        tools=["matrix_message", _ECHO_TOOL] if path == "resumed" else ["matrix_message"],
+    )
+    request = _silent_schedule(_plain_request(_target(thread_id="$thread")))
+    if path == "team":
+        turn.bot.config.agents["writer"].tools = ["matrix_message"]
+        assert await _team_reply(turn, request) == Owned()
+    elif path == "resumed":
+        await _respond_auto_approved(turn, request)
+    else:
+        assert await turn.runner.generate_response(request) == Owned()
+
+    reply = await turn.reply()
+    if path == "resumed":
+        # The approval's waiting message is edited to Done; the tool alert is the only new message after the wait.
+        assert turn.homeserver.statuses == ["pending", None, "completed"]
+        _, sent, ending = turn.homeserver.writes
+        assert ending["m.relates_to"]["event_id"] == reply.event_id
+        assert turn.homeserver.bodies[-1] == "Done."
+    else:
+        [sent] = turn.homeserver.writes
+        assert reply.state is rl.ReplyState.GONE
+        assert await turn.final() is None
+    assert sent["body"] == alert
+    assert sent["m.relates_to"]["rel_type"] == "m.thread"
+    assert sent["m.relates_to"]["event_id"] == "$thread"
     assert not await turn.pending()
 
 
@@ -1957,23 +2144,15 @@ async def test_a_run_whose_reply_a_hook_suppressed_still_counts_as_succeeded(
     assert outcome.run_succeeded is True
 
 
-@pytest.mark.parametrize(
-    ("streaming", "refusals"),
-    [
-        pytest.param(True, 1, id="streamed-retry-lands"),
-        pytest.param(True, 2, id="streamed-owed"),
-        pytest.param(False, 1, id="whole-owed"),
-    ],
-)
-async def test_a_refused_final_write_retries_before_it_is_owed(
+@pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])
+async def test_a_refused_final_write_goes_straight_to_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     streaming: bool,
-    refusals: int,
 ) -> None:
-    """A stream retries once inline; an unacknowledged final row is owed to recovery in either mode."""
+    """Both modes leave an unacknowledged FINAL to the outbox after one foreground attempt."""
     turn = await _turn(tmp_path, monkeypatch, streaming=streaming, scripts={"default": [answer("Owed answer.")]})
-    turn.homeserver.fail_completed = refusals
+    turn.homeserver.fail_completed = 1
     effects = AsyncMock(return_value=None)
     monkeypatch.setattr("mindroom.response_lifecycle.apply_post_response_effects", effects)
 
@@ -1981,14 +2160,10 @@ async def test_a_refused_final_write_retries_before_it_is_owed(
 
     effects.assert_awaited_once()
     final, outcome, _deps = effects.await_args.args
-    retry_lands = streaming and refusals == 1
-    assert (final.ending, outcome.run_succeeded) == (Completed() if retry_lands else Owed(), True)
+    assert (final.ending, outcome.run_succeeded) == (Owed(), True)
     assert (await turn.reply()).state is rl.ReplyState.COMPLETED
     assert not await turn.pending()
-    if retry_lands:
-        assert turn.hooks.names == ["transform", "after"]
-        assert turn.homeserver.bodies[-1] == "Owed answer."
-        return
+    assert turn.homeserver.fail_completed == 0
     # Only the hook that shapes the answer before it is recorded fires: no delivery hook, no cancellation.
     assert turn.hooks.names == (["transform"] if streaming else ["before"])
     assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
@@ -2155,8 +2330,12 @@ async def test_a_streamed_replay_keeps_the_newline_after_a_code_fence_for_the_tr
 
 
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tools-hidden", "tools-shown"])
-@pytest.mark.parametrize("new_text", [None, "New work."], ids=["before-text", "after-text"])
-async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
+@pytest.mark.parametrize(
+    "new_text",
+    [None, "New work.", 'New work.\n\n```interactive\n{"question": "unfinished'],
+    ids=["before-text", "after-text", "withheld-interactive"],
+)
+async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(  # noqa: PLR0915
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     echo_tool: type[_EchoTools],
@@ -2164,7 +2343,8 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
     new_text: str | None,
 ) -> None:
     """Pausing saves span-local work while the reply shows its whole body and tool sequence."""
-    resume = show_tool_calls and new_text is not None
+    withheld = new_text is not None and "```interactive" in new_text
+    resume = show_tool_calls and new_text is not None and not withheld
     running = asyncio.Event()
     turn = await _turn(
         tmp_path,
@@ -2189,6 +2369,11 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
         assert (await turn.reply()).state is rl.ReplyState.PAUSED
         paused = await turn.presentation()
         paused_wire = turn.homeserver.writes[-1]
+        if withheld:
+            assert await _stop(turn)
+            stopped = await turn.bot.journal_principal().approvals.approval_continuation_for_source(_SOURCE)
+            assert stopped is not None
+            await dispatch_approval(turn.runner.approvals, stopped, target=_target())
         if resume:
             approvals = turn.bot.journal_principal().approvals
             waiting = await approvals.approval_continuation_for_source(_SOURCE)
@@ -2214,7 +2399,14 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
         parts.append("🔧 `echo` [2] ⏳")
     body = "\n\n".join(parts)
     assert render_body(paused)[0] == body
-    assert _body(paused_wire).rstrip() == body
+    if withheld:
+        assert _body(paused_wire).rstrip() == f"{prior}\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nNew work."
+        assert [entry.tool_call_id for entry in paused.segments[-1].tool_trace] == ["call-new"]
+        assert (await turn.reply()).state is rl.ReplyState.CANCELLED
+        assert "unfinished" not in turn.homeserver.bodies[-1]
+        assert turn.homeserver.bodies[-1].endswith(_CANCEL_NOTE)
+    else:
+        assert _body(paused_wire).rstrip() == body
     assert [event["tool_call_id"] for event in _trace_events(paused_wire)] == (
         ["call-old", "call-new"] if show_tool_calls else []
     )
@@ -2470,6 +2662,44 @@ async def test_a_team_leader_failure_shows_the_error_in_place_of_the_document(
     [team_run] = [run for run in turn.team_runs() if isinstance(run, TeamRunRecord)]
     assert is_interrupted_replay_run(team_run)
     assert _original_status(team_run) == "error"
+
+
+async def test_a_team_stop_during_worker_warmup_does_not_keep_the_transport_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopping an empty team stream during warmup leaves only the cancellation note."""
+
+    async def warm_up_and_block() -> None:
+        _queue_worker_warmup()
+        await asyncio.Event().wait()
+
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={"default": [[Await(warm_up_and_block)]]},
+    )
+    response = asyncio.create_task(_team_reply(turn))
+    try:
+        await _wait_shown(turn, "Preparing isolated worker")
+
+        assert turn.homeserver.bodies[0] == TEAM_PLACEHOLDER
+        assert turn.homeserver.bodies[-1].startswith("Thinking...\n\n")
+        assert await _stop(turn)
+        assert await asyncio.wait_for(response, timeout=10) == Owned()
+    finally:
+        if not response.done():
+            response.cancel()
+            with suppress(asyncio.CancelledError):
+                await response
+
+    final = await turn.final()
+    assert final is not None
+    assert final.payload is not None
+    assert (_body(final.payload), final.payload[STREAM_STATUS_KEY]) == (_CANCEL_NOTE, "cancelled")
+    assert turn.homeserver.bodies[-1] == _CANCEL_NOTE
+    assert (await turn.presentation()).segments == ()
 
 
 async def test_a_user_stop_mid_stream_cancels_the_team_reply(

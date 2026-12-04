@@ -14,7 +14,6 @@ from mindroom.final_delivery import (
     FailureCause,
     FinalDeliveryOutcome,
     Owed,
-    StreamTransportOutcome,
     Suppressed,
     Suppression,
     TurnEnding,
@@ -188,36 +187,3 @@ def test_an_ending_fails_its_approval_without_internal_codes(
 def test_outcome_label(outcome: FinalDeliveryOutcome, expected: str) -> None:
     """Pipeline timing labels each ending once."""
     assert outcome_label(outcome) == expected
-
-
-@pytest.mark.parametrize(
-    ("visible_body_state", "expected_event_id"),
-    [
-        ("visible_body", "$stream"),
-        ("placeholder_only", None),
-        ("none", None),
-    ],
-)
-def test_stream_and_final_event_id_precedence_are_equivalent(
-    visible_body_state: str,
-    expected_event_id: str | None,
-) -> None:
-    """Streaming and blocking delivery expose the same final event-id precedence.
-
-    A streamed event counts as the final response event only when it showed a
-    substantive body, exactly like a blocking outcome counts its event only
-    when it is a visible response.
-    """
-    stream_outcome = StreamTransportOutcome(
-        last_physical_stream_event_id="$stream",
-        rendered_body="body",
-        visible_body_state=visible_body_state,  # type: ignore[arg-type]
-    )
-    final_outcome = FinalDeliveryOutcome(
-        ending=Completed(),
-        event_id="$stream",
-        is_visible_response=visible_body_state == "visible_body",
-        final_visible_body="body" if visible_body_state == "visible_body" else None,
-    )
-    assert stream_outcome.visible_event_id == expected_event_id
-    assert final_outcome.final_visible_event_id == expected_event_id

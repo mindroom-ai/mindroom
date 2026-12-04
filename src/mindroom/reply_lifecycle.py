@@ -1192,6 +1192,7 @@ class PauseWrite:
     stage: WriteStage | None
     # The span's last direct progress edit, which this durable write confirms.
     confirms: ProgressConfirmation | None = None
+    frozen_display: str | None = None
 
 
 def pause(
@@ -1224,7 +1225,8 @@ def pause(
     )
     row = None
     if write.stage is not None:
-        updated, row = _row(updated, span, write.stage, shown=write.shown)
+        shown = write.shown if write.frozen_display is None else write.frozen_display
+        updated, row = _row(updated, span, write.stage, shown=shown)
     if in_place:
         return Transition(outcome=Outcome.APPLIED, reply=updated, row=row)
     updated = _clear_current(updated, span.span_id)

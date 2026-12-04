@@ -28,6 +28,7 @@ class GeneratedAgentInfo:
     created: bool
     # The base's pass-one tool names, which the owner's tools edit may choose from.
     allowed_tools: tuple[str, ...]
+    owners: tuple[str, ...] = ()
 
 
 def resolve_generated_tool_choices(
@@ -123,7 +124,11 @@ def expand_generated_agents(
     for entry in roster.entries:
         name = entry.agent_name
         if base.personal_agent_instance(name) is not None:
-            infos[name] = GeneratedAgentInfo(created=False, allowed_tools=base.tool_ceiling(name))
+            infos[name] = GeneratedAgentInfo(
+                created=False,
+                allowed_tools=base.tool_ceiling(name),
+                owners=(entry.user_id,),
+            )
             if entry.edits is not None:
                 builds.append((name, name, entry.edits, None))
 
@@ -145,7 +150,11 @@ def expand_generated_agents(
             logger.warning("created_agent_skipped", agent_name=name, creator=creator, reason=reason)
             continue
         taken.add(name)
-        infos[name] = GeneratedAgentInfo(created=True, allowed_tools=base.tool_ceiling(creator))
+        infos[name] = GeneratedAgentInfo(
+            created=True,
+            allowed_tools=base.tool_ceiling(creator),
+            owners=tuple(created.owners),
+        )
         builds.append((name, creator, created.edits, created))
 
     for name, base_agent, edits, created in builds:

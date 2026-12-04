@@ -243,6 +243,7 @@ class NativeDesktopConfig:
         version = payload.get("v")
         keys = set(payload)
         base_keys = keys - {"pairing_id"}
+        controllers: tuple[NativeControllerEntry, ...]
         if type(version) is int and version == 1 and base_keys in {_V1_TOP_LEVEL_KEYS, _V1_EXTENDED_KEYS}:
             controllers = (_controller_entry_from_fields(payload),)
         elif type(version) is int and version == 2 and keys in {_V2_TOP_LEVEL_KEYS, _V2_EXTENDED_KEYS}:
@@ -339,15 +340,23 @@ class NativeDesktopConfig:
         return replace(self, controllers=tuple(updated))
 
     def with_removed_controller(self, controller_key: str) -> NativeDesktopConfig:
-        """Remove one controller matching ``controller_journal_key``; disable when removing the last controller."""
+        """Remove one controller matching ``controller_journal_key``; clear local access after the last controller."""
         if not isinstance(controller_key, str) or not controller_key.strip():
             raise NativeConfigError("invalid_request", "Native desktop controller key must be non-empty text.")
         remaining = tuple(entry for entry in self.controllers if _controller_key(entry.controller) != controller_key)
         if len(remaining) == len(self.controllers):
             raise NativeConfigError("invalid_request", "Native desktop controller was not found.")
-        if not remaining:
-            return replace(self, enabled=False, controllers=())
-        return replace(self, controllers=remaining)
+        if remaining:
+            return replace(self, controllers=remaining)
+        return replace(
+            self,
+            enabled=False,
+            controllers=(),
+            allowed_app_ids=(),
+            browser=NativeBrowserConfig(),
+            files=NativeFilesConfig(),
+            shell=NativeShellConfig(),
+        )
 
     def to_payload(self) -> dict[str, object]:
         """Serialize as v1 for a single controller and v2 for zero or multiple controllers."""

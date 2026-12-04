@@ -29,10 +29,9 @@ import aiohttp
 import nio
 import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
-from typer.testing import CliRunner
 
-import mindroom.cli.desktop as desktop_cli
-from mindroom.cli.desktop import desktop_app
+from mindroom.constants import RuntimePaths
+from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
 from mindroom.desktop.cloudflare_access import CloudflareAccessHeaders
@@ -64,7 +63,12 @@ from mindroom.desktop.protocol import (
     EncryptedDesktopMedia,
     desktop_pairing_verification,
 )
-from mindroom.desktop.session import DesktopMatrixSession, load_desktop_session, save_desktop_session
+from mindroom.desktop.session import (
+    DesktopMatrixSession,
+    desktop_session_path,
+    load_desktop_session,
+    save_desktop_session,
+)
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.file_locks import advisory_file_lock, file_lock_is_held
 from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
@@ -84,9 +88,8 @@ from tests.desktop_helpers import login_environment as login_environment  # noqa
 from tests.test_desktop_bridge import _wait_until_gone
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer
+    from collections.abc import Buffer, Callable
 
-    from mindroom.constants import RuntimePaths
     from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
 
 
@@ -140,6 +143,9 @@ class FakeRuntime:
 
     async def start(self) -> None:
         self.running = True
+
+    def fence(self) -> None:
+        pass
 
     async def stop(self) -> None:
         self.running = False
@@ -231,8 +237,33 @@ class FakeRuntime:
         pass
 
 
+_ACCOUNT_KEY = desktop_account_key("https://example.org", "@desktop:example.org")
+
+
+def _account_root(root: Path) -> Path:
+    return root / "accounts" / _ACCOUNT_KEY
+
+
+def _device_paths(root: Path) -> RuntimePaths:
+    return RuntimePaths(root / "config.yaml", root, root / ".env", root, process_env=dict(os.environ))
+
+
 def _request(action: str, **parameters: object) -> NativeRequest:
+    if action not in {"login", "status", "request_permission", "dashboard_configuration"}:
+        parameters.setdefault("account_key", _ACCOUNT_KEY)
     return NativeRequest(str(uuid4()), action, parameters)
+
+
+def _account_status(host: NativeDesktopHost) -> dict[str, Any]:
+    return cast("dict[str, dict[str, Any]]", host.status()["accounts"])[_ACCOUNT_KEY]
+
+
+def _device_status(host: NativeDesktopHost) -> dict[str, Any]:
+    return cast("dict[str, Any]", host.status()["device"])
+
+
+def _result_account(result: dict[str, Any]) -> dict[str, Any]:
+    return result["status"]["accounts"][_ACCOUNT_KEY]
 
 
 def _local_access_request(revision: int, roots: list[str], *, enabled: bool) -> NativeRequest:
@@ -243,35 +274,39 @@ def _local_access_request(revision: int, roots: list[str], *, enabled: bool) -> 
 
 
 def _host(tmp_path: Path, runtime: FakeRuntime | None = None, **dependencies: Any) -> NativeDesktopHost:  # noqa: ANN401
+    _account_root(tmp_path).mkdir(parents=True, exist_ok=True)
     if runtime is not None:
         dependencies["runtime_factory"] = lambda *_: runtime
     return NativeDesktopHost(
-        runtime_paths(tmp_path),
+        _device_paths(tmp_path),
         helper_version="1",
         dependencies=NativeHostDependencies(**dependencies),
     )
 
 
-def test_hello_and_status_advertise_the_same_capabilities(tmp_path: Path) -> None:
+def test_hello_advertises_multi_account_capabilities(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    capabilities = ["observe", "control", "browser", "files", "shell"]
+    capabilities = ["observe", "control", "browser", "files", "shell", "multi_account"]
     assert host.hello()["capabilities"] == capabilities
-    assert host.status()["capabilities"] == capabilities
+    assert set(host.status()) == {"device", "accounts"}
 
 
 def test_status_restores_saved_identity_without_exposing_or_changing_session(tmp_path: Path) -> None:
-    path = tmp_path / "desktop_bridge" / "matrix_session.json"
-    save_desktop_session(path, DesktopMatrixSession("https://example.org", "@me:example.org", "LOCAL", "secret-token"))
+    path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
+    save_desktop_session(
+        path,
+        DesktopMatrixSession("https://example.org", "@desktop:example.org", "LOCAL", "secret-token"),
+    )
     original = path.read_bytes()
     host = _host(tmp_path)
 
-    status = host.status()
+    status = _account_status(host)
 
     assert status["pairing"] == {
         "state": "unpaired",
         "session_state": "ready",
         "homeserver": "https://example.org",
-        "user_id": "@me:example.org",
+        "user_id": "@desktop:example.org",
         "device_id": "LOCAL",
         "controller_fingerprint": None,
     }
@@ -282,21 +317,27 @@ def test_status_restores_saved_identity_without_exposing_or_changing_session(tmp
 
 def test_status_detects_session_created_and_removed_while_helper_runs(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    path = tmp_path / "desktop_bridge" / "matrix_session.json"
-    assert host.status()["pairing"]["session_state"] == "missing"
+    path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
+    assert _account_status(host)["pairing"]["session_state"] == "missing"
 
-    save_desktop_session(path, DesktopMatrixSession("https://example.org", "@me:example.org", "LOCAL", "secret-token"))
+    save_desktop_session(
+        path,
+        DesktopMatrixSession("https://example.org", "@desktop:example.org", "LOCAL", "secret-token"),
+    )
 
-    assert host.status()["pairing"]["device_id"] == "LOCAL"
+    assert _account_status(host)["pairing"]["device_id"] == "LOCAL"
     path.unlink()
-    assert host.status()["pairing"]["session_state"] == "missing"
-    assert host.status()["pairing"]["device_id"] is None
+    assert _account_status(host)["pairing"]["session_state"] == "missing"
+    assert _account_status(host)["pairing"]["device_id"] is None
 
 
 @pytest.mark.parametrize("invalid", ["malformed", "exposed", "directory"])
 def test_status_keeps_invalid_saved_session_recoverable_without_trusting_identity(tmp_path: Path, invalid: str) -> None:
-    path = tmp_path / "desktop_bridge" / "matrix_session.json"
-    save_desktop_session(path, DesktopMatrixSession("https://example.org", "@me:example.org", "LOCAL", "secret-token"))
+    path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
+    save_desktop_session(
+        path,
+        DesktopMatrixSession("https://example.org", "@desktop:example.org", "LOCAL", "secret-token"),
+    )
     if invalid == "malformed":
         path.write_text("invalid-secret-json")
     elif invalid == "exposed":
@@ -306,19 +347,19 @@ def test_status_keeps_invalid_saved_session_recoverable_without_trusting_identit
         path.mkdir()
     host = _host(tmp_path)
 
-    status = host.status()
+    status = _account_status(host)
 
     assert status["pairing"]["session_state"] == "invalid"
     assert status["pairing"]["device_id"] is None
     assert status["pairing"]["user_id"] is None
     assert "secret" not in repr(status)
-    assert status["helper"]["state"] == "running"
+    assert _device_status(host)["helper"]["state"] == "running"
     assert path.exists()
 
 
 def test_status_does_not_open_a_fifo_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "desktop_bridge" / "matrix_session.json"
-    path.parent.mkdir()
+    path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
+    path.parent.mkdir(parents=True)
     os.mkfifo(path, 0o600)
     open_file = os.open
 
@@ -330,14 +371,14 @@ def test_status_does_not_open_a_fifo_session(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(os, "open", guarded_open)
     host = _host(tmp_path)
 
-    assert host.status()["pairing"]["session_state"] == "invalid"
+    assert _account_status(host)["pairing"]["session_state"] == "invalid"
 
 
 def test_replacing_directory_session_rejects_before_authentication(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    path = tmp_path / "desktop_bridge" / "matrix_session.json"
+    path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
     path.mkdir(parents=True)
     sentinel = path / "keep.txt"
     sentinel.write_text("keep")
@@ -349,7 +390,11 @@ def test_replacing_directory_session_rejects_before_authentication(
     monkeypatch.setattr("mindroom.desktop.session.resolve_desktop_login_method", unexpected_authentication)
 
     with pytest.raises(NativeProtocolError, match="regular file"):
-        asyncio.run(host.handle(_request("login", homeserver="https://example.org", replace=True)))
+        asyncio.run(
+            host.handle(
+                _request("login", homeserver="https://example.org", user_id="@desktop:example.org", replace=True),
+            ),
+        )
 
     assert sentinel.read_text() == "keep"
 
@@ -361,9 +406,9 @@ def test_host_configure_start_control_and_shutdown(tmp_path: Path) -> None:
     configured = asyncio.run(
         host.handle(_request("configure", expected_revision=0, config=_config_payload())),
     )
-    assert configured["status"]["config"]["state"] == "ready"
-    assert configured["status"]["config"]["revision"] == 1
-    assert configured["status"]["config"]["enabled"] is True
+    assert _result_account(configured)["config"]["state"] == "ready"
+    assert _result_account(configured)["config"]["revision"] == 1
+    assert _result_account(configured)["config"]["enabled"] is True
     asyncio.run(host.handle(_request("start")))
     asyncio.run(host.handle(_request("grant_control", duration_seconds=600)))
     asyncio.run(host.handle(_request("revoke_control")))
@@ -402,7 +447,7 @@ def test_host_grants_only_a_timed_saved_apps_lease_or_the_computer_until_revoked
         asyncio.run(host.handle(_request("grant_control", duration_seconds=3601)))
 
     assert runtime.grants == [60, "computer"]
-    assert host.status()["authority"]["control_scope"] == "saved_apps"
+    assert _account_status(host)["authority"]["control_scope"] == "saved_apps"
     removed = {"v": 1, "request_id": str(uuid4()), "action": "reset_emergency_stop", "parameters": {}}
     with pytest.raises(NativeProtocolError, match="action is unsupported"):
         parse_native_request(json.dumps(removed).encode())
@@ -438,7 +483,7 @@ def test_start_failure_preserves_transport_cause_and_saved_setup(
 
     host = _host(tmp_path, FailingRuntime())
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = path.read_bytes()
     with pytest.raises(NativeProtocolError) as caught:
         asyncio.run(host.handle(_request("start")))
@@ -448,7 +493,7 @@ def test_start_failure_preserves_transport_cause_and_saved_setup(
     assert "pairing" not in (caught.value.recovery or "").lower()
     assert caught.value.retryable
     assert path.read_bytes() == original
-    assert host.status()["bridge"]["state"] == "stopped"
+    assert _account_status(host)["bridge"]["state"] == "stopped"
 
 
 @pytest.mark.asyncio
@@ -457,12 +502,12 @@ async def test_external_setup_does_not_change_running_authority(tmp_path: Path) 
     host = _host(tmp_path, runtime)
     await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
     await host.handle(_request("start"))
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = load_native_config(path)
     save_native_config(path, original.with_allowed_apps(["com.example.Other"]), expected_revision=original.revision)
-    assert host.status()["config"]["allowed_app_ids"] == ["com.example.Editor"]
+    assert _account_status(host)["config"]["allowed_app_ids"] == ["com.example.Editor"]
     await host.handle(_request("stop"))
-    assert host.status()["config"]["allowed_app_ids"] == ["com.example.Other"]
+    assert _account_status(host)["config"]["allowed_app_ids"] == ["com.example.Other"]
 
 
 def test_host_status_returns_persisted_browser_settings(tmp_path: Path) -> None:
@@ -481,7 +526,7 @@ def test_host_status_returns_persisted_browser_settings(tmp_path: Path) -> None:
 
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=payload)))
 
-    browser = cast("dict[str, object]", host.status()["browser"])
+    browser = cast("dict[str, object]", _account_status(host)["browser"])
     assert browser["configured"] is True
     assert browser["executable_path"] == str(executable)
     assert browser["user_data_dir"] == str(profile)
@@ -501,7 +546,7 @@ def test_configure_allows_controller_changes_without_altering_existing_journal_w
     host = _host(tmp_path)
     if existing_config:
         asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    journal_path = tmp_path / "desktop_bridge" / "commands.sqlite3"
+    journal_path = _account_root(tmp_path) / "desktop_bridge" / "commands.sqlite3"
     original_key = '["@controller:example.org", "DEVICE", "key"]'
     journal = DesktopCommandJournal.load(journal_path, controller_key=original_key)
     command = DesktopCommand("request", "session", 1, 1000, 31000, "status", "@person:example.org", "assistant")
@@ -514,7 +559,7 @@ def test_configure_allows_controller_changes_without_altering_existing_journal_w
 
     result = asyncio.run(host.handle(_request("configure", expected_revision=int(existing_config), config=payload)))
 
-    assert result["status"]["config"]["revision"] == int(existing_config) + 1
+    assert _result_account(result)["config"]["revision"] == int(existing_config) + 1
     assert journal_path.read_bytes() == original_journal
     restored = DesktopCommandJournal.load(journal_path, controller_key=original_key)
     assert [entry.command for entry in restored.queued()] == [command]
@@ -523,10 +568,10 @@ def test_configure_allows_controller_changes_without_altering_existing_journal_w
 
 def test_configure_rejects_corrupt_journal_without_altering_config(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    config_path = tmp_path / "desktop_bridge" / "native_config.json"
+    config_path = native_config_path(_account_root(tmp_path))
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
     original_config = config_path.read_bytes()
-    journal_path = tmp_path / "desktop_bridge" / "commands.sqlite3"
+    journal_path = _account_root(tmp_path) / "desktop_bridge" / "commands.sqlite3"
     journal_path.write_bytes(b"corrupt")
     journal_path.chmod(0o600)
     payload = _config_payload()
@@ -537,13 +582,13 @@ def test_configure_rejects_corrupt_journal_without_altering_config(tmp_path: Pat
 
     assert caught.value.code == "invalid_request"
     assert config_path.read_bytes() == original_config
-    assert host.status()["config"]["revision"] == 1
+    assert _account_status(host)["config"]["revision"] == 1
 
 
 def test_configure_same_controller_preserves_journal_and_saves_app_changes(tmp_path: Path) -> None:
     host = _host(tmp_path)
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    journal_path = tmp_path / "desktop_bridge" / "commands.sqlite3"
+    journal_path = _account_root(tmp_path) / "desktop_bridge" / "commands.sqlite3"
     journal = DesktopCommandJournal.load(
         journal_path,
         controller_key='["@controller:example.org", "DEVICE", "key"]',
@@ -555,8 +600,8 @@ def test_configure_same_controller_preserves_journal_and_saves_app_changes(tmp_p
 
     result = asyncio.run(host.handle(_request("configure", expected_revision=1, config=payload)))
 
-    assert result["status"]["config"]["revision"] == 2
-    assert result["status"]["config"]["allowed_app_ids"] == ["com.example.Other"]
+    assert _result_account(result)["config"]["revision"] == 2
+    assert _result_account(result)["config"]["allowed_app_ids"] == ["com.example.Other"]
     assert journal_path.read_bytes() == original_journal
 
 
@@ -565,29 +610,29 @@ def test_set_allowed_apps_preserves_connection_and_other_settings(tmp_path: Path
     payload = _config_payload()
     payload["capture"] = {"max_screenshot_width": 1200, "jpeg_quality": 65}
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=payload)))
-    original = load_native_config(native_config_path(tmp_path)).to_payload()
+    original = load_native_config(native_config_path(_account_root(tmp_path))).to_payload()
 
     result = asyncio.run(
         host.handle(_request("set_allowed_apps", expected_revision=1, allowed_app_ids=["com.example.Other"])),
     )
 
-    saved = load_native_config(native_config_path(tmp_path)).to_payload()
+    saved = load_native_config(native_config_path(_account_root(tmp_path))).to_payload()
     assert saved == original | {"revision": 2, "allowed_app_ids": ["com.example.Other"]}
-    assert result["status"]["config"]["allowed_app_ids"] == ["com.example.Other"]
+    assert _result_account(result)["config"]["allowed_app_ids"] == ["com.example.Other"]
     with pytest.raises(NativeProtocolError, match="changed"):
         asyncio.run(host.handle(_request("set_allowed_apps", expected_revision=1, allowed_app_ids=[])))
-    assert load_native_config(native_config_path(tmp_path)).to_payload() == saved
+    assert load_native_config(native_config_path(_account_root(tmp_path))).to_payload() == saved
 
 
 def test_local_access_save_is_scoped_and_other_saves_preserve_it(tmp_path: Path, empty_selected_root: Path) -> None:
     host = _host(tmp_path)
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    before = load_native_config(native_config_path(tmp_path)).to_payload()
+    before = load_native_config(native_config_path(_account_root(tmp_path))).to_payload()
     response = asyncio.run(host.handle(_local_access_request(1, [str(empty_selected_root)], enabled=True)))
-    assert response["status"]["config"]["file_roots"] == [str(empty_selected_root.resolve())]
-    assert response["status"]["config"]["shell_enabled"] is True
+    assert _result_account(response)["config"]["file_roots"] == [str(empty_selected_root.resolve())]
+    assert _result_account(response)["config"]["shell_enabled"] is True
     default_controller_key = controller_journal_key(PinnedMatrixDevice("@controller:example.org", "DEVICE", "key"))
-    assert response["status"]["shell"] == {
+    assert _result_account(response)["shell"] == {
         "enabled": True,
         "ready": False,
         "pending": None,
@@ -602,8 +647,8 @@ def test_local_access_save_is_scoped_and_other_saves_preserve_it(tmp_path: Path,
             },
         },
     }
-    assert type(response["status"]["shell"]["auto_approve_remaining_seconds"]) is int
-    assert load_native_config(native_config_path(tmp_path)).to_payload() == before | {
+    assert type(_result_account(response)["shell"]["auto_approve_remaining_seconds"]) is int
+    assert load_native_config(native_config_path(_account_root(tmp_path))).to_payload() == before | {
         "revision": 2,
         "files": {"roots": [str(empty_selected_root.resolve())]},
         "shell": {"enabled": True},
@@ -616,14 +661,14 @@ def test_local_access_save_is_scoped_and_other_saves_preserve_it(tmp_path: Path,
     old_payload = _config_payload()
     old_payload["revision"] = 4
     asyncio.run(host.handle(_request("configure", expected_revision=4, config=old_payload)))
-    saved = load_native_config(native_config_path(tmp_path))
+    saved = load_native_config(native_config_path(_account_root(tmp_path)))
     assert saved.files.roots == (empty_selected_root.resolve(),)
     assert saved.shell.enabled is True
-    unchanged = native_config_path(tmp_path).read_bytes()
+    unchanged = native_config_path(_account_root(tmp_path)).read_bytes()
     with pytest.raises(NativeProtocolError) as caught:
         asyncio.run(host.handle(_local_access_request(4, [], enabled=False)))
     assert caught.value.code == "revision_conflict"
-    assert native_config_path(tmp_path).read_bytes() == unchanged
+    assert native_config_path(_account_root(tmp_path)).read_bytes() == unchanged
 
 
 def test_changed_local_root_must_exist_and_new_controller_gets_no_local_access(
@@ -633,18 +678,18 @@ def test_changed_local_root_must_exist_and_new_controller_gets_no_local_access(
     host = _host(tmp_path)
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
     asyncio.run(host.handle(_local_access_request(1, [str(empty_selected_root)], enabled=True)))
-    unchanged = native_config_path(tmp_path).read_bytes()
+    unchanged = native_config_path(_account_root(tmp_path)).read_bytes()
     with pytest.raises(NativeProtocolError) as caught:
         asyncio.run(
             host.handle(_local_access_request(2, [str(empty_selected_root), str(tmp_path / "missing")], enabled=True)),
         )
     assert caught.value.code == "invalid_request"
-    assert native_config_path(tmp_path).read_bytes() == unchanged
+    assert native_config_path(_account_root(tmp_path)).read_bytes() == unchanged
     payload = _config_payload()
     payload["revision"] = 2
     payload["controller"] = {"user_id": "@other:example.org", "device_id": "OTHER", "ed25519": "other-key"}
     asyncio.run(host.handle(_request("configure", expected_revision=2, config=payload)))
-    saved = load_native_config(native_config_path(tmp_path))
+    saved = load_native_config(native_config_path(_account_root(tmp_path)))
     assert [entry.controller.user_id for entry in saved.controllers] == ["@other:example.org"]
     assert saved.files.roots == ()
     assert saved.shell.enabled is False
@@ -663,7 +708,7 @@ def test_configure_with_local_access_validates_only_new_roots(tmp_path: Path) ->
         "shell": {"enabled": True},
     }
     asyncio.run(host.handle(_request("configure", expected_revision=2, config=payload)))
-    assert load_native_config(native_config_path(tmp_path)).shell.enabled is True
+    assert load_native_config(native_config_path(_account_root(tmp_path))).shell.enabled is True
     payload = payload | {"revision": 3, "files": {"roots": [str(tmp_path / "missing")]}}
     with pytest.raises(NativeProtocolError, match="existing directory"):
         asyncio.run(host.handle(_request("configure", expected_revision=3, config=payload)))
@@ -675,7 +720,7 @@ def test_set_local_access_requires_saved_config_stopped_bridge_and_exact_fields(
         asyncio.run(host.handle(_local_access_request(0, [], enabled=True)))
     assert caught.value.code == "configuration_missing"
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    unchanged = native_config_path(tmp_path).read_bytes()
+    unchanged = native_config_path(_account_root(tmp_path)).read_bytes()
     for request in (
         _request("set_local_access", expected_revision=1, files={"roots": []}),
         _local_access_request(1, [], enabled="yes"),
@@ -688,11 +733,11 @@ def test_set_local_access_requires_saved_config_stopped_bridge_and_exact_fields(
     extra.parameters["allowed_app_ids"] = []
     with pytest.raises(NativeProtocolError, match="missing or unsupported"):
         asyncio.run(host.handle(extra))
-    host._runtime = FakeRuntime()
+    host._slots.accounts[_ACCOUNT_KEY].runtime = FakeRuntime()
     with pytest.raises(NativeProtocolError) as caught:
         asyncio.run(host.handle(_local_access_request(1, [], enabled=True)))
     assert caught.value.code == "busy"
-    assert native_config_path(tmp_path).read_bytes() == unchanged
+    assert native_config_path(_account_root(tmp_path)).read_bytes() == unchanged
 
 
 def test_folder_only_config_starts_without_app_selection(tmp_path: Path, empty_selected_root: Path) -> None:
@@ -703,7 +748,7 @@ def test_folder_only_config_starts_without_app_selection(tmp_path: Path, empty_s
             _request("configure", expected_revision=0, config=_folder_config(empty_selected_root).to_payload()),
         ),
     )
-    assert asyncio.run(host.handle(_request("start")))["status"]["bridge"]["state"] == "observe_only"
+    assert _result_account(asyncio.run(host.handle(_request("start"))))["bridge"]["state"] == "observe_only"
 
 
 @pytest.fixture
@@ -761,12 +806,13 @@ async def test_running_bridge_reports_the_session_it_opened_not_a_later_saved_lo
     monkeypatch.setattr("mindroom.desktop.session.load_desktop_session", lambda _path: replaced)
 
     def identity() -> tuple[object, ...]:
-        pairing = cast("dict[str, object]", host.status()["pairing"])
+        pairing = cast("dict[str, object]", _account_status(host)["pairing"])
         return pairing["session_state"], pairing["homeserver"], pairing["user_id"], pairing["device_id"]
 
     assert identity() == ("ready", "https://example.org", "@desktop:example.org", "LOCAL")
     await host.handle(_request("stop"))
-    assert identity() == ("ready", "https://other.example.org", "@other:example.org", "REPLACED")
+    assert identity() == ("invalid", None, None, None)
+    assert _account_status(host)["bridge"]["last_error"]["code"] == "session_conflict"
 
 
 def _offline_host(tmp_path: Path, offline: _OfflineMatrix) -> NativeDesktopHost:
@@ -774,7 +820,7 @@ def _offline_host(tmp_path: Path, offline: _OfflineMatrix) -> NativeDesktopHost:
 
     hub = BrowserExtensionHub()
     return NativeDesktopHost(
-        runtime_paths(tmp_path),
+        _device_paths(tmp_path),
         helper_version="1.2.3",
         dependencies=NativeHostDependencies(
             runtime_factory=lambda paths, config: NativeBridgeRuntime(
@@ -861,7 +907,7 @@ def _shell_event(
 async def _wait_for_native_pending(host: NativeDesktopHost) -> dict[str, object]:
     # Allow the journal and shell lane a few seconds to reach approval on a loaded test machine.
     for _ in range(1000):
-        pending = host.status()["shell"]["pending"]
+        pending = _account_status(host)["shell"]["pending"]
         if pending is not None:
             return pending
         await asyncio.sleep(0.005)
@@ -912,7 +958,7 @@ async def test_native_decision_runs_exact_pending_shell_command_once(
         with pytest.raises(NativeProtocolError) as caught:
             await host.handle(_request("decide_shell", **parameters))
         assert caught.value.code == "invalid_request"
-    assert host.status()["shell"]["pending"] == pending
+    assert _account_status(host)["shell"]["pending"] == pending
     assert not (tmp_path / "marker").exists()
 
     await host.handle(_request("decide_shell", **decision))
@@ -924,11 +970,11 @@ async def test_native_decision_runs_exact_pending_shell_command_once(
     with pytest.raises(NativeProtocolError) as caught:
         await host.handle(_request("decide_shell", **decision))
     assert caught.value.code == "shell_denied"
-    assert host.status()["shell"]["auto_approve_remaining_seconds"] == 0
+    assert _account_status(host)["shell"]["auto_approve_remaining_seconds"] == 0
 
     stopped = await host.handle(_request("stop"))
-    assert stopped["status"]["bridge"]["state"] == "stopped"
-    assert stopped["status"]["shell"]["pending"] is None
+    assert _result_account(stopped)["bridge"]["state"] == "stopped"
+    assert _result_account(stopped)["shell"]["pending"] is None
     with pytest.raises(NativeProtocolError) as caught:
         await host.handle(_request("decide_shell", **decision))
     assert caught.value.code == "not_running"
@@ -964,13 +1010,13 @@ async def test_native_shell_grant_is_local_bounded_and_revocable(
             await host.handle(_request("grant_shell", **parameters))
         assert caught.value.code == "invalid_request"
     granted = await host.handle(_request("grant_shell", duration_seconds=900))
-    assert granted["status"]["shell"]["auto_approve_remaining_seconds"] == 900
+    assert _result_account(granted)["shell"]["auto_approve_remaining_seconds"] == 900
     await bridge.on_to_device_event(_shell_event("printf granted > granted", tmp_path))
     await bridge.execute_pending(shell_starts=True)
     assert (tmp_path / "granted").read_text() == "granted"
 
     revoked = await host.handle(_request("revoke_shell"))
-    assert revoked["status"]["shell"]["auto_approve_remaining_seconds"] == 0
+    assert _result_account(revoked)["shell"]["auto_approve_remaining_seconds"] == 0
     await bridge.on_to_device_event(_shell_event("touch after-revoke", tmp_path, request_id="shell-2", sequence=2))
     execution = asyncio.create_task(bridge.execute_pending(shell_starts=True))
     await _wait_for_native_pending(host)
@@ -982,13 +1028,13 @@ async def test_native_shell_grant_is_local_bounded_and_revocable(
     assert not (tmp_path / "after-revoke").exists()
 
     forever = await host.handle(_request("grant_shell", until_revoked=True))
-    assert forever["status"]["shell"]["auto_approve_until_revoked"] is True
-    assert forever["status"]["shell"]["auto_approve_remaining_seconds"] == 0
+    assert _result_account(forever)["shell"]["auto_approve_until_revoked"] is True
+    assert _result_account(forever)["shell"]["auto_approve_remaining_seconds"] == 0
     await bridge.on_to_device_event(_shell_event("printf kept > kept", tmp_path, request_id="shell-3", sequence=3))
     await bridge.execute_pending(shell_starts=True)
     assert (tmp_path / "kept").read_text() == "kept"
     revoked = await host.handle(_request("revoke_shell"))
-    assert revoked["status"]["shell"]["auto_approve_until_revoked"] is False
+    assert _result_account(revoked)["shell"]["auto_approve_until_revoked"] is False
     await host.shutdown()
 
 
@@ -1009,7 +1055,7 @@ async def test_native_status_lists_handles_and_can_kill_one(
         await bridge.execute_pending(shell_starts=True)
         await bridge.deliver_pending()
         handle = bridge_transport.await_args.kwargs["content"]["result"]["handle"]
-        [entry] = host.status()["shell"]["handles"]
+        [entry] = _account_status(host)["shell"]["handles"]
         assert {key: entry[key] for key in ("handle", "requester_id", "agent_name", "command_preview", "state")} == {
             "handle": handle,
             "requester_id": "@person:example.org",
@@ -1027,7 +1073,7 @@ async def test_native_status_lists_handles_and_can_kill_one(
         assert caught.value.code == "shell_denied"
 
         killed = await host.handle(_request("kill_shell_handle", handle=handle))
-        assert [entry["handle"] for entry in killed["status"]["shell"]["handles"]] == [handle]
+        assert [entry["handle"] for entry in _result_account(killed)["shell"]["handles"]] == [handle]
         leader = int(pid_file.read_text())
         for _ in range(400):
             try:
@@ -1039,7 +1085,7 @@ async def test_native_status_lists_handles_and_can_kill_one(
             pytest.fail("locally killed handle kept running")
         # The handle stays, so the agent's next check learns the person at the computer killed it.
         for _ in range(400):
-            [entry] = host.status()["shell"]["handles"]
+            [entry] = _account_status(host)["shell"]["handles"]
             if entry["state"] != "running":
                 break
             await asyncio.sleep(0.005)
@@ -1072,15 +1118,15 @@ async def test_native_status_reports_a_remotely_started_browser_session_as_conne
 
     monkeypatch.setattr(browser, "execute", fake_execute)
     monkeypatch.setattr(type(browser), "running", property(lambda _self: running))
-    assert host.status()["browser"]["extension"] == "disconnected"
-    assert host.status()["browser"]["stable_targeting"] is True
+    assert _account_status(host)["browser"]["extension"] == "disconnected"
+    assert _account_status(host)["browser"]["stable_targeting"] is True
 
     # A lease holder's remote browser start runs on the bridge's provider, not through connect_browser.
     await browser.execute("start", {})
-    assert host.status()["browser"]["extension"] == "connected"
+    assert _account_status(host)["browser"]["extension"] == "connected"
 
     await browser.execute("stop", {})
-    assert host.status()["browser"]["extension"] == "disconnected"
+    assert _account_status(host)["browser"]["extension"] == "disconnected"
     await host.shutdown()
     await host.extension_hub.stop()
 
@@ -1158,9 +1204,9 @@ async def test_revoke_shell_keeps_native_channel_responsive_while_command_stops(
         # Both replies precede the end of termination, so the command is still active when each is written.
         assert (revoke_active, status_active) == ("shell-1", "shell-1")
         assert revoked["ok"] is True
-        assert status["result"]["status"]["shell"]["auto_approve_remaining_seconds"] == 0
+        assert _result_account(status["result"])["shell"]["auto_approve_remaining_seconds"] == 0
         assert stopped["ok"] is True
-        assert stopped["result"]["status"]["bridge"]["state"] == "stopped"
+        assert _result_account(stopped["result"])["bridge"]["state"] == "stopped"
         restarted = await _start_shell_bridge(host, offline_runtime_session)
         await restarted.on_to_device_event(event)
         await restarted.deliver_pending()
@@ -1221,11 +1267,11 @@ def test_shell_controls_bypass_lifecycle_lock_and_require_running_bridge(
             await host.handle(_request(action, **parameters))
         assert caught.value.code == "not_running"
         await host.handle(_request("start"))
-        await host._lock.acquire()
+        await host._setup_lock.acquire()
         try:
             await asyncio.wait_for(host.handle(_request(action, **parameters)), timeout=0.1)
         finally:
-            host._lock.release()
+            host._setup_lock.release()
         await host.shutdown()
         return runtime.shell_calls
 
@@ -1340,7 +1386,10 @@ async def test_worker_failure_faults_the_runtime_and_releases_its_session(
 
 def _wire_record(action: str, parameters: dict[str, object] | None = None, *, request_id: str | None = None) -> bytes:
     """Encode one native request record as the app writes it to the helper's private channel."""
-    record = {"v": 1, "request_id": request_id or str(uuid4()), "action": action, "parameters": parameters or {}}
+    parameters = dict(parameters or {})
+    if parameters.get("all") is not True:
+        parameters = _request(action, **parameters).parameters
+    record = {"v": 1, "request_id": request_id or str(uuid4()), "action": action, "parameters": parameters}
     return json.dumps(record).encode() + b"\n"
 
 
@@ -1383,7 +1432,7 @@ async def test_saved_folder_and_shell_access_run_end_to_end_through_the_native_r
     """Saved access drives the real helper runtime, providers, journal, and shell engine; only Matrix is faked."""
     # A real private session file and loader; only opening Matrix and its sync source stay fake.
     save_desktop_session(
-        tmp_path / "desktop_bridge" / "matrix_session.json",
+        _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json",
         DesktopMatrixSession("https://example.org", "@desktop:example.org", "LOCAL", "secret-token"),
     )
     monkeypatch.setattr("mindroom.desktop.session.load_desktop_session", load_desktop_session)
@@ -1430,8 +1479,8 @@ async def test_saved_folder_and_shell_access_run_end_to_end_through_the_native_r
         )
         access = {"expected_revision": 1, "files": {"roots": [str(root)]}, "shell": {"enabled": True}}
         saved = await _native(host, "set_local_access", access)
-        assert saved["status"]["config"]["file_roots"] == [str(root.resolve())]
-        assert (await _native(host, "start"))["status"]["bridge"]["state"] == "observe_only"
+        assert _result_account(saved)["config"]["file_roots"] == [str(root.resolve())]
+        assert _result_account(await _native(host, "start"))["bridge"]["state"] == "observe_only"
 
         [folder] = (await call("list_folders")).result["folders"]
         assert folder["path"] == str(root.resolve())
@@ -1486,7 +1535,7 @@ async def test_saved_folder_and_shell_access_run_end_to_end_through_the_native_r
         )
         assert (await _reply(bridge_transport, leased)).result["exit_code"] == 0
         assert marker.read_text() == "onceleased"
-        assert host.status()["shell"]["auto_approve_remaining_seconds"] == 300
+        assert _account_status(host)["shell"]["auto_approve_remaining_seconds"] == 300
 
         # Under the lease, a command that outlives its inline wait becomes a handle whose large output arrives encrypted.
         expected = b"attachment\n" * 8_000
@@ -1522,7 +1571,7 @@ async def test_saved_folder_and_shell_access_run_end_to_end_through_the_native_r
 
         # The lease ends on the monotonic clock, and revoking rejects the request waiting after it.
         monotonic[0] += 301
-        assert host.status()["shell"]["auto_approve_remaining_seconds"] == 0
+        assert _account_status(host)["shell"]["auto_approve_remaining_seconds"] == 0
         expired = await send(
             "run_shell",
             command="echo $$ >> pids; printf expired >> marker",
@@ -1536,7 +1585,7 @@ async def test_saved_folder_and_shell_access_run_end_to_end_through_the_native_r
 
         # Stopping the bridge kills a background handle and its children and removes the private output spool.
         granted = await _native(host, "grant_shell", {"duration_seconds": 60})
-        assert granted["status"]["shell"]["auto_approve_remaining_seconds"] == 60
+        assert _result_account(granted)["shell"]["auto_approve_remaining_seconds"] == 60
         background = await call(
             "run_shell",
             command="sleep 3600 & echo $! >> pids; echo $$ >> pids; wait",
@@ -1545,12 +1594,12 @@ async def test_saved_folder_and_shell_access_run_end_to_end_through_the_native_r
             shell_protocol=DESKTOP_SHELL_PROTOCOL_VERSION,
         )
         assert background.result["state"] == "running"
-        assert [entry["handle"] for entry in host.status()["shell"]["handles"]] == [background.result["handle"]]
+        assert [entry["handle"] for entry in _account_status(host)["shell"]["handles"]] == [background.result["handle"]]
         spool = Path(cast("DesktopShell", offline_runtime_session.bridge().shell)._directory)
         assert spool.is_dir()
         stopped = await _native(host, "stop")
-        assert stopped["status"]["bridge"]["state"] == "stopped"
-        assert stopped["status"]["shell"]["handles"] == []
+        assert _result_account(stopped)["bridge"]["state"] == "stopped"
+        assert _result_account(stopped)["shell"]["handles"] == []
         recorded = [int(pid) for pid in pids.read_text().split()]
         assert len(recorded) == 5
         for pid in recorded:
@@ -1737,11 +1786,11 @@ async def test_host_stop_during_real_startup_releases_the_session(
     assert caught.value.code == "not_running"
     assert owner.closes == 1
     assert owner.client.to_device_callbacks == []
-    assert stopped["status"]["bridge"]["state"] == "stopped"
-    assert host.status()["bridge"]["state"] == "stopped"
+    assert _result_account(stopped)["bridge"]["state"] == "stopped"
+    assert _account_status(host)["bridge"]["state"] == "stopped"
 
     release.set()
-    assert (await host.handle(_request("start")))["status"]["bridge"]["state"] == "observe_only"
+    assert _result_account(await host.handle(_request("start")))["bridge"]["state"] == "observe_only"
     await host.shutdown()
     assert owner.closes == 2
 
@@ -1766,11 +1815,11 @@ async def test_host_stop_reports_a_failed_release_and_still_retires_the_runtime(
 
     assert caught.value.code == "internal_error"
     assert "lease release failed" in str(caught.value)
-    status = host.status()
-    assert (status["bridge"]["state"], status["helper"]["state"]) == ("stopped", "running")
+    status = _account_status(host)
+    assert (status["bridge"]["state"], _device_status(host)["helper"]["state"]) == ("stopped", "running")
     assert status["bridge"]["last_error"] == caught.value.to_payload()
     owner.close_error = None
-    assert (await host.handle(_request("start")))["status"]["bridge"]["state"] == "observe_only"
+    assert _result_account(await host.handle(_request("start")))["bridge"]["state"] == "observe_only"
     await host.shutdown()
 
 
@@ -1785,8 +1834,8 @@ def test_set_allowed_apps_requires_saved_configuration_and_stopped_access(tmp_pa
         asyncio.run(host.handle(_request("set_allowed_apps", expected_revision=1, allowed_app_ids=[])))
     asyncio.run(host.handle(_request("stop")))
     result = asyncio.run(host.handle(_request("set_allowed_apps", expected_revision=1, allowed_app_ids=[])))
-    assert result["status"]["config"]["allowed_app_ids"] == []
-    assert result["status"]["bridge"]["state"] == "stopped"
+    assert _result_account(result)["config"]["allowed_app_ids"] == []
+    assert _result_account(result)["bridge"]["state"] == "stopped"
     with pytest.raises(NativeProtocolError, match="at least one local capability"):
         asyncio.run(host.handle(_request("start")))
 
@@ -1821,7 +1870,7 @@ def test_set_allowed_apps_validates_app_ids(tmp_path: Path, app_ids: object) -> 
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
     with pytest.raises(NativeProtocolError):
         asyncio.run(host.handle(_request("set_allowed_apps", expected_revision=1, allowed_app_ids=app_ids)))
-    assert host.status()["config"]["revision"] == 1
+    assert _account_status(host)["config"]["revision"] == 1
 
 
 def test_app_only_save_preserves_browser_config_when_paths_disappear(tmp_path: Path) -> None:
@@ -1843,7 +1892,7 @@ def test_app_only_save_preserves_browser_config_when_paths_disappear(tmp_path: P
 
     asyncio.run(host.handle(_request("set_allowed_apps", expected_revision=1, allowed_app_ids=[])))
 
-    saved = load_native_config(native_config_path(tmp_path))
+    saved = load_native_config(native_config_path(_account_root(tmp_path)))
     assert saved.allowed_app_ids == ()
     assert saved.to_payload()["browser"] == payload["browser"]
 
@@ -1858,13 +1907,13 @@ def _setup_edit_host(tmp_path: Path) -> NativeDesktopHost:
         "timeout_seconds": 45,
     }
     save_native_config(
-        native_config_path(tmp_path),
+        native_config_path(_account_root(tmp_path)),
         NativeDesktopConfig.from_payload(payload, validate_browser_paths=False),
         expected_revision=0,
     )
     save_desktop_session(
-        tmp_path / "desktop_bridge" / "matrix_session.json",
-        DesktopMatrixSession("https://example.org", "@me:example.org", "LOCAL", "secret-token"),
+        _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json",
+        DesktopMatrixSession("https://example.org", "@desktop:example.org", "LOCAL", "secret-token"),
     )
     return _host(tmp_path)
 
@@ -1875,7 +1924,7 @@ def _setup_edit_parameters(action: str) -> dict[str, object]:
             "expected_revision": 1,
             "expected_session": {
                 "homeserver": "https://example.org",
-                "user_id": "@me:example.org",
+                "user_id": "@desktop:example.org",
                 "device_id": "LOCAL",
             },
         }
@@ -1887,9 +1936,9 @@ def test_finish_setup_enables_only_reviewed_config_under_session_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = load_native_config(path).to_payload()
-    session_path = tmp_path / "desktop_bridge" / "matrix_session.json"
+    session_path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
     original_session = session_path.read_bytes()
     published = False
 
@@ -1912,14 +1961,14 @@ def test_finish_setup_enables_only_reviewed_config_under_session_lock(
     assert published
     assert load_native_config(path).to_payload() == original | {"revision": 2, "enabled": True}
     assert session_path.read_bytes() == original_session
-    assert result["status"]["config"]["enabled"] is True
-    assert result["status"]["config"]["controllers"][0]["pairing_id"] == "reviewed-id"
+    assert _result_account(result)["config"]["enabled"] is True
+    assert _result_account(result)["config"]["controllers"][0]["pairing_id"] == "reviewed-id"
 
 
 @pytest.mark.parametrize("field", ["homeserver", "user_id", "device_id"])
 def test_finish_setup_rejects_changed_session_without_enabling(tmp_path: Path, field: str) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = path.read_bytes()
     parameters = _setup_edit_parameters("finish_setup")
     cast("dict[str, str]", parameters["expected_session"])[field] = "different"
@@ -1933,9 +1982,9 @@ def test_finish_setup_rejects_changed_session_without_enabling(tmp_path: Path, f
 
 def test_finish_setup_rechecks_identity_after_waiting_for_session_replacement(tmp_path: Path) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = path.read_bytes()
-    session_path = tmp_path / "desktop_bridge" / "matrix_session.json"
+    session_path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
 
     async def replace_while_finishing() -> None:
         with advisory_file_lock(session_path.with_suffix(".lock")):
@@ -1944,7 +1993,7 @@ def test_finish_setup_rechecks_identity_after_waiting_for_session_replacement(tm
             )
             await asyncio.sleep(0)
             assert not finish.done(), "Finishing setup must wait for the in-progress session replacement"
-            replacement = DesktopMatrixSession("https://example.org", "@me:example.org", "REPLACED", "new-token")
+            replacement = DesktopMatrixSession("https://example.org", "@desktop:example.org", "REPLACED", "new-token")
             session_path.write_text(json.dumps(replacement.to_payload()))
         with pytest.raises(NativeProtocolError) as caught:
             await asyncio.wait_for(finish, timeout=2)
@@ -1958,9 +2007,9 @@ def test_finish_setup_rechecks_identity_after_waiting_for_session_replacement(tm
 @pytest.mark.parametrize("kind", ["missing", "invalid"])
 def test_finish_setup_requires_valid_saved_session(tmp_path: Path, kind: str) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = path.read_bytes()
-    session_path = tmp_path / "desktop_bridge" / "matrix_session.json"
+    session_path = _account_root(tmp_path) / "desktop_bridge" / "matrix_session.json"
     if kind == "missing":
         session_path.unlink()
     else:
@@ -1976,7 +2025,7 @@ def test_finish_setup_requires_valid_saved_session(tmp_path: Path, kind: str) ->
 @pytest.mark.parametrize("identity", [None, {}, {"homeserver": "https://example.org"}, "LOCAL"])
 def test_finish_setup_requires_exact_session_identity(tmp_path: Path, identity: object) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = path.read_bytes()
 
     with pytest.raises(NativeProtocolError) as caught:
@@ -1996,13 +2045,13 @@ def test_finish_setup_requires_nonempty_session_identity_fields(tmp_path: Path, 
         asyncio.run(host.handle(_request("finish_setup", **parameters)))
 
     assert caught.value.code == "invalid_request"
-    assert load_native_config(native_config_path(tmp_path)).enabled is False
+    assert load_native_config(native_config_path(_account_root(tmp_path))).enabled is False
 
 
 @pytest.mark.parametrize("action", ["finish_setup", "set_browser_config"])
 def test_setup_edits_reject_stale_revision_without_mutating_config(tmp_path: Path, action: str) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     current = load_native_config(path)
     save_native_config(path, replace(current, allowed_app_ids=("com.example.Other",)), expected_revision=1)
     original = path.read_bytes()
@@ -2019,7 +2068,7 @@ def test_finish_setup_rejects_config_changed_during_session_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = load_native_config(path)
 
     def save_after_external_edit(
@@ -2042,7 +2091,7 @@ def test_finish_setup_rejects_config_changed_during_session_check(
 
 def test_browser_save_preserves_disabled_setup_and_all_unedited_settings(tmp_path: Path) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = load_native_config(path).to_payload()
     executable = tmp_path / "browser"
     executable.touch()
@@ -2055,19 +2104,19 @@ def test_browser_save_preserves_disabled_setup_and_all_unedited_settings(tmp_pat
         "revision": 2,
         "browser": browser | {"timeout_seconds": 45},
     }
-    assert result["status"]["config"]["enabled"] is False
+    assert _result_account(result)["config"]["enabled"] is False
 
 
 def test_browser_save_allows_disabling_unchanged_missing_paths(tmp_path: Path) -> None:
     host = _setup_edit_host(tmp_path)
-    config = load_native_config(native_config_path(tmp_path))
+    config = load_native_config(native_config_path(_account_root(tmp_path)))
     browser = cast("dict[str, object]", config.to_payload()["browser"])
     browser.pop("timeout_seconds")
     browser["enabled"] = False
 
     asyncio.run(host.handle(_request("set_browser_config", expected_revision=1, browser=browser)))
 
-    assert load_native_config(native_config_path(tmp_path)) == replace(
+    assert load_native_config(native_config_path(_account_root(tmp_path))) == replace(
         config,
         revision=2,
         browser=replace(config.browser, enabled=False),
@@ -2078,7 +2127,7 @@ def test_browser_save_allows_disabling_unchanged_missing_paths(tmp_path: Path) -
 @pytest.mark.parametrize("invalid", ["missing", "wrong_kind", "relative"])
 def test_browser_save_validates_changed_paths(tmp_path: Path, field: str, invalid: str) -> None:
     host = _setup_edit_host(tmp_path)
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     original = path.read_bytes()
     changed = tmp_path / "changed"
     if invalid == "wrong_kind":
@@ -2103,20 +2152,20 @@ def test_setup_edits_require_saved_configuration_and_stopped_runtime(tmp_path: P
         asyncio.run(host.handle(_request(action, **_setup_edit_parameters(action))))
     assert caught.value.code == "configuration_missing"
     host = _setup_edit_host(tmp_path)
-    original = native_config_path(tmp_path).read_bytes()
-    host._runtime = FakeRuntime()
+    original = native_config_path(_account_root(tmp_path)).read_bytes()
+    host._slots.accounts[_ACCOUNT_KEY].runtime = FakeRuntime()
 
     with pytest.raises(NativeProtocolError) as caught:
         asyncio.run(host.handle(_request(action, **_setup_edit_parameters(action))))
 
     assert caught.value.code == "busy"
-    assert native_config_path(tmp_path).read_bytes() == original
+    assert native_config_path(_account_root(tmp_path)).read_bytes() == original
 
 
 @pytest.mark.parametrize("journal_kind", ["malformed", "directory", "symlink"])
 def test_configure_rejects_unreadable_journal_without_creating_configuration(tmp_path: Path, journal_kind: str) -> None:
-    journal_path = tmp_path / "desktop_bridge" / "commands.sqlite3"
-    journal_path.parent.mkdir()
+    journal_path = _account_root(tmp_path) / "desktop_bridge" / "commands.sqlite3"
+    journal_path.parent.mkdir(parents=True)
     if journal_kind == "directory":
         journal_path.mkdir(mode=0o700)
     elif journal_kind == "symlink":
@@ -2140,31 +2189,46 @@ def test_configure_rejects_unreadable_journal_without_creating_configuration(tmp
 
 @pytest.mark.parametrize("kind", ["malformed", "exposed"])
 def test_configure_repairs_supported_files_using_reported_revision(tmp_path: Path, kind: str) -> None:
-    path = tmp_path / "desktop_bridge" / "native_config.json"
-    path.parent.mkdir()
+    path = native_config_path(_account_root(tmp_path))
+    path.parent.mkdir(parents=True)
     revision = 4 if kind == "exposed" else 0
     payload = _config_payload()
     payload["revision"] = revision
     path.write_text(json.dumps(payload) if kind == "exposed" else "{broken json")
     path.chmod(0o644 if kind == "exposed" else 0o600)
     host = _host(tmp_path)
-    status = host.status()
+    status = _account_status(host)
     assert status["config"]["state"] == "invalid"
     assert status["config"]["revision"] == revision
 
     result = asyncio.run(host.handle(_request("configure", expected_revision=revision, config=payload)))
 
-    assert result["status"]["config"]["state"] == "ready"
-    assert result["status"]["config"]["revision"] == revision + 1
+    assert _result_account(result)["config"]["state"] == "ready"
+    assert _result_account(result)["config"]["revision"] == revision + 1
     assert json.loads(path.read_text())["revision"] == revision + 1
 
 
 def test_host_login_and_pair_never_echo_secrets(tmp_path: Path) -> None:
     calls: list[str] = []
 
-    async def login(_paths: object, _parameters: dict[str, object]) -> dict[str, object]:
+    async def login(
+        _paths: RuntimePaths,
+        _parameters: dict[str, object],
+        *,
+        select_paths: Callable[[str, str], RuntimePaths],
+        cloudflare_access: bool,
+    ) -> dict[str, object]:
+        assert not cloudflare_access
         calls.append("login")
-        return {"homeserver": "https://example.org", "user_id": "@me:example.org", "device_id": "LOCAL"}
+        session = DesktopMatrixSession("https://example.org", "@desktop:example.org", "LOCAL", "fixture-token")
+        paths = select_paths(session.homeserver, session.user_id)
+        save_desktop_session(desktop_session_path(paths), session)
+        return {
+            "homeserver": session.homeserver,
+            "user_id": session.user_id,
+            "device_id": session.device_id,
+            "access_token": session.access_token,
+        }
 
     async def pair(_paths: object, config: NativeDesktopConfig, _parameters: dict[str, object]) -> dict[str, object]:
         calls.append("pair")
@@ -2172,27 +2236,28 @@ def test_host_login_and_pair_never_echo_secrets(tmp_path: Path) -> None:
         return {"verification": "ABCD-EFGH", "confirmation_command": "!desktop confirm code ABCD-EFGH"}
 
     host = _host(tmp_path, FakeRuntime(), login=login, pair=pair)
-    configured = asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    reviewed = configured["status"]["config"]
-    path = native_config_path(tmp_path)
-    before_pair = path.read_bytes()
     login_result = asyncio.run(
         host.handle(
             _request(
                 "login",
                 homeserver="https://example.org",
-                user_id="@me:example.org",
+                user_id="@desktop:example.org",
                 method="password",
                 password="secret-value",
             ),
         ),
     )
+    configured = asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
+    reviewed = _result_account(configured)["config"]
+    path = native_config_path(_account_root(tmp_path))
+    before_pair = path.read_bytes()
     pair_result = asyncio.run(host.handle(_request("pair", code="code", expected_revision=reviewed["revision"])))
-    assert pair_result["status"]["config"] == reviewed
+    assert _result_account(pair_result)["config"] == reviewed
     assert path.read_bytes() == before_pair
     rendered = repr((login_result, pair_result, host.status()))
     assert "secret-value" not in rendered
-    assert pair_result["confirmation_command"].startswith("!desktop confirm")
+    assert "fixture-token" not in rendered
+    assert str(pair_result["confirmation_command"]).startswith("!desktop confirm")
     assert calls == ["login", "pair"]
 
 
@@ -2211,10 +2276,11 @@ def test_import_setup_validates_and_keeps_pairing_code_transient(tmp_path: Path)
         "agent_name": "assistant",
         "cloudflare_access": False,
     }
-    result = asyncio.run(host.handle(_request("import_setup", descriptor=descriptor)))
+    key = desktop_account_key("https://example.org", "@local:example.org")
+    result = asyncio.run(host.handle(_request("import_setup", account_key=key, descriptor=descriptor)))
     assert result == descriptor
     assert "one-time-code" not in repr(host.status())
-    assert not (tmp_path / "desktop_bridge" / "native_config.json").exists()
+    assert not (tmp_path / "accounts" / key).exists()
 
 
 def test_stream_emits_correlated_error_and_stops_on_eof(tmp_path: Path) -> None:
@@ -2225,7 +2291,7 @@ def test_stream_emits_correlated_error_and_stops_on_eof(tmp_path: Path) -> None:
     messages = output_stream.getvalue().decode().splitlines()
     assert '"type":"hello"' in messages[0]
     assert any('"code":"configuration_missing"' in line for line in messages)
-    assert host.status()["authority"]["control_available"] is False
+    assert _account_status(host)["authority"]["control_available"] is False
 
 
 def test_stream_drains_one_oversized_record_before_next_request(tmp_path: Path) -> None:
@@ -2323,8 +2389,8 @@ def test_eof_waits_for_inflight_stop_and_retains_runtime_ownership(tmp_path: Pat
         await runtime.stop_started.wait()
         await asyncio.sleep(0)
         pending_at_eof = not stream.done()
-        ownership_retained = host._runtime is runtime
-        bridge_state = str(host.status()["bridge"]["state"])
+        ownership_retained = host._slots.accounts[_ACCOUNT_KEY].runtime is runtime
+        bridge_state = str(_account_status(host)["bridge"]["state"])
         runtime.release_stop.set()
         await stream
         return pending_at_eof, ownership_retained, runtime.stop_cancelled, runtime.stop_drained, bridge_state
@@ -2338,11 +2404,11 @@ def test_revoke_bypasses_slow_lifecycle_operation(tmp_path: Path) -> None:
         host = _host(tmp_path, runtime)
         await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
         await host.handle(_request("start"))
-        await host._lock.acquire()
+        await host._setup_lock.acquire()
         try:
             await asyncio.wait_for(host.handle(_request("revoke_control")), timeout=0.1)
         finally:
-            host._lock.release()
+            host._setup_lock.release()
         await host.shutdown()
         return runtime.revoked
 
@@ -2357,14 +2423,14 @@ def test_grant_does_not_queue_behind_slow_lifecycle_operation(tmp_path: Path) ->
         host = _host(tmp_path, runtime)
         await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
         await host.handle(_request("start"))
-        await host._lock.acquire()
+        await host._setup_lock.acquire()
         try:
             await asyncio.wait_for(
                 host.handle(_request("grant_control", until_revoked=True, scope="computer")),
                 timeout=0.1,
             )
         finally:
-            host._lock.release()
+            host._setup_lock.release()
         await host.shutdown()
         return runtime.grants
 
@@ -2372,10 +2438,10 @@ def test_grant_does_not_queue_behind_slow_lifecycle_operation(tmp_path: Path) ->
 
 
 def test_host_remains_available_when_config_path_is_a_directory(tmp_path: Path) -> None:
-    path = tmp_path / "desktop_bridge" / "native_config.json"
+    path = native_config_path(_account_root(tmp_path))
     path.mkdir(parents=True, mode=0o700)
     host = _host(tmp_path)
-    status = host.status()
+    status = _account_status(host)
     assert status["config"]["state"] == "invalid"
     assert status["bridge"]["last_error"] == {
         "code": "invalid_request",
@@ -2408,7 +2474,7 @@ def test_stop_cancels_pending_start_before_it_can_publish_running(tmp_path: Path
         runtime.release.set()
         stopped, start_result = await asyncio.gather(stopping, starting, return_exceptions=True)
         assert isinstance(stopped, dict)
-        assert stopped["status"]["bridge"]["state"] == "stopped"
+        assert _result_account(stopped)["bridge"]["state"] == "stopped"
         assert isinstance(start_result, NativeProtocolError)
         assert start_result.code == "not_running"
         assert not runtime.running
@@ -2471,6 +2537,27 @@ def test_start_refuses_when_host_lock_is_held(tmp_path: Path) -> None:
         assert not file_lock_is_held(lock_path)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_start_validates_config_under_host_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start reads the authoritative config under the root lock and releases it if validation fails."""
+    lock_path = tmp_path / "desktop_bridge" / "host.lock"
+    host = _host(tmp_path)
+    disabled = {**_config_payload(), "enabled": False}
+    await host.handle(_request("configure", expected_revision=0, config=disabled))
+    locked_reads: list[bool] = []
+
+    def load_under_lock(path: Path) -> NativeDesktopConfig:
+        locked_reads.append(file_lock_is_held(lock_path))
+        return load_native_config(path)
+
+    monkeypatch.setattr("mindroom.desktop.native_host_slots.load_native_config", load_under_lock)
+    with pytest.raises(NativeProtocolError, match="Enable Desktop Control") as rejected:
+        await host.handle(_request("start"))
+    assert rejected.value.code == "configuration_missing"
+    assert locked_reads == [True]
+    assert not file_lock_is_held(lock_path)
 
 
 def test_start_releases_host_lock_on_startup_failure_and_cancellation(tmp_path: Path) -> None:
@@ -2537,11 +2624,11 @@ async def test_upsert_rotates_only_target_pairing_id(tmp_path: Path) -> None:
     first = PinnedMatrixDevice("@controller:example.org", "DEVICE", "key")
     second = PinnedMatrixDevice("@other:example.org", "OTHER", "other-key")
     initial = await host.handle(_upsert_request(0, first))
-    first_status = initial["status"]["config"]["controllers"][0]
+    first_status = _result_account(initial)["config"]["controllers"][0]
     assert first_status["pairing_id"] is not None
 
     added = await host.handle(_upsert_request(1, second))
-    saved_first, saved_second = added["status"]["config"]["controllers"]
+    saved_first, saved_second = _result_account(added)["config"]["controllers"]
     assert saved_first == first_status
     assert saved_second["pairing_id"] not in {None, first_status["pairing_id"]}
 
@@ -2551,13 +2638,13 @@ async def test_upsert_rotates_only_target_pairing_id(tmp_path: Path) -> None:
     assert caught.value.code == "invalid_request"
 
     rotated = await host.handle(edit)
-    unchanged, updated = rotated["status"]["config"]["controllers"]
+    unchanged, updated = _result_account(rotated)["config"]["controllers"]
     assert unchanged == saved_first
     assert updated["pairing_id"] not in {None, first_status["pairing_id"], saved_second["pairing_id"]}
     removed = await host.handle(
         _request("remove_controller", expected_revision=3, controller_key=first_status["controller_key"]),
     )
-    assert removed["status"]["config"]["controllers"] == [updated]
+    assert _result_account(removed)["config"]["controllers"] == [updated]
 
 
 @pytest.mark.asyncio
@@ -2565,14 +2652,14 @@ async def test_v2_configure_replaces_every_supplied_pairing_id(tmp_path: Path) -
     host = _host(tmp_path)
     await host.handle(_upsert_request(0, PinnedMatrixDevice("@controller:example.org", "DEVICE", "key")))
     await host.handle(_upsert_request(1, PinnedMatrixDevice("@other:example.org", "OTHER", "other-key")))
-    path = native_config_path(tmp_path)
+    path = native_config_path(_account_root(tmp_path))
     previous = load_native_config(path)
     old_ids = {entry.pairing_id for entry in previous.controllers}
     assert len(old_ids) == 2
     assert None not in old_ids
 
     result = await host.handle(_request("configure", expected_revision=2, config=previous.to_payload()))
-    status_ids = [entry["pairing_id"] for entry in result["status"]["config"]["controllers"]]
+    status_ids = [entry["pairing_id"] for entry in _result_account(result)["config"]["controllers"]]
     assert status_ids == [entry.pairing_id for entry in load_native_config(path).controllers]
     assert len(set(status_ids)) == 2
     assert not set(status_ids).intersection(old_ids | {None})
@@ -2641,7 +2728,7 @@ async def test_upsert_and_remove_controller_actions(
     initial = await host.handle(
         _upsert_request(0, ctrl_1, requester_ids=["@person:example.org"], agent_names=["assistant"]),
     )
-    assert [entry["controller_key"] for entry in initial["status"]["config"]["controllers"]] == [key_1]
+    assert [entry["controller_key"] for entry in _result_account(initial)["config"]["controllers"]] == [key_1]
     payload = _config_payload() | {
         "revision": 1,
         "allowed_app_ids": ["primary-screen"],
@@ -2650,25 +2737,25 @@ async def test_upsert_and_remove_controller_actions(
     }
     await host.handle(_request("configure", expected_revision=1, config=payload))
 
-    # Stopped upsert + remove expose legacy fields alongside controllers[] and readiness flags.
-    st = (await host.handle(_upsert_request(2, ctrl_2)))["status"]
+    # Stopped upsert and remove project primary controller details and readiness.
+    st = _result_account(await host.handle(_upsert_request(2, ctrl_2)))
     assert (
         st["config"]["controller_user_id"],
         st["pairing"]["controller_fingerprint"],
         [entry["controller_key"] for entry in st["config"]["controllers"]],
-        st["permissions"]["gui_permissions_ready"],
+        _device_status(host)["permissions"]["gui_permissions_ready"],
         st["shell"]["ready"],
     ) == (ctrl_1.user_id, ctrl_1.ed25519, [key_1, key_2], False, False)
-    removed_stopped = (await host.handle(_request("remove_controller", expected_revision=3, controller_key=key_2)))[
-        "status"
-    ]
+    removed_stopped = _result_account(
+        await host.handle(_request("remove_controller", expected_revision=3, controller_key=key_2)),
+    )
     assert [entry["controller_key"] for entry in removed_stopped["config"]["controllers"]] == [key_1]
 
     # Start shell-first while macOS GUI permissions are missing, then start a running handle for controller 1.
-    started = (await host.handle(_request("start")))["status"]
-    assert (started["shell"]["ready"], started["permissions"]["gui_permissions_ready"]) == (True, False)
+    started = _result_account(await host.handle(_request("start")))
+    assert (started["shell"]["ready"], _device_status(host)["permissions"]["gui_permissions_ready"]) == (True, False)
     perms["ax"] = perms["sr"] = True
-    assert host.status()["permissions"]["gui_permissions_ready"] is True
+    assert _device_status(host)["permissions"]["gui_permissions_ready"] is True
 
     bridge = offline_runtime_session.bridge()
     await host.handle(_request("grant_shell", until_revoked=True, controller_key=key_1))
@@ -2683,16 +2770,16 @@ async def test_upsert_and_remove_controller_actions(
     fail_verify[0] = True
     with pytest.raises(NativeProtocolError) as refused:
         await host.handle(_upsert_request(4, ctrl_2))
-    assert (refused.value.code, host.status()["config"]["revision"]) == ("controller_verification_failed", 4)
+    assert (refused.value.code, _account_status(host)["config"]["revision"]) == ("controller_verification_failed", 4)
 
     # Hot-add controller 2 while running: verifies on Matrix, keeps controller 1's handle alive, routes to ctrl_2.
     fail_verify[0] = False
-    live = (await host.handle(_upsert_request(4, ctrl_2)))["status"]
+    live = _result_account(await host.handle(_upsert_request(4, ctrl_2)))
     assert (verified, [entry["controller_key"] for entry in live["config"]["controllers"]]) == (
         [ctrl_2],
         [key_1, key_2],
     )
-    assert [h["handle"] for h in host.status()["shell"]["handles"]] == [handle_1]
+    assert [h["handle"] for h in _account_status(host)["shell"]["handles"]] == [handle_1]
     await bridge.on_to_device_event(_status_event(ctrl_2, "@bob:example.org", "helper"))
     await bridge.execute_pending(shell_starts=False)
     await bridge.deliver_pending()
@@ -2700,8 +2787,8 @@ async def test_upsert_and_remove_controller_actions(
 
     # Removing ctrl_2 keeps ctrl_1's handle; removing last controller stops bridge with safe empty status.
     await host.handle(_request("remove_controller", expected_revision=5, controller_key=key_2))
-    assert [h["handle"] for h in host.status()["shell"]["handles"]] == [handle_1]
-    final = (await host.handle(_request("remove_controller", expected_revision=6, controller_key=key_1)))["status"]
+    assert [h["handle"] for h in _account_status(host)["shell"]["handles"]] == [handle_1]
+    final = _result_account(await host.handle(_request("remove_controller", expected_revision=6, controller_key=key_1)))
     assert (
         final["config"]["controllers"],
         final["config"]["controller_user_id"],
@@ -2740,7 +2827,7 @@ async def test_live_repair_revokes_only_target_grants(
         for key in keys:
             await host.handle(_request("grant_control", until_revoked=True, scope="computer", controller_key=key))
             await host.handle(_request("grant_shell", until_revoked=True, controller_key=key))
-        before = host.status()
+        before = _account_status(host)
         for key in keys:
             assert before["authority"]["controllers"][key]["control_available"] is True
             assert before["shell"]["controllers"][key]["auto_approve_until_revoked"] is True
@@ -2754,7 +2841,7 @@ async def test_live_repair_revokes_only_target_grants(
                 agent_names=old_entry["allowed_agent_names"],
             ),
         )
-        status = updated["status"]
+        status = _result_account(updated)
         assert [entry["controller_key"] for entry in status["config"]["controllers"]] == keys
         assert status["config"]["controllers"][target_index]["pairing_id"] != old_entry["pairing_id"]
         other_key = keys[1 - target_index]
@@ -2791,7 +2878,7 @@ async def test_grant_control_and_shell_accept_optional_controller_key(
     try:
         await host.handle(_request("grant_control", until_revoked=True, scope="computer", controller_key=key_1))
         await host.handle(_request("grant_shell", until_revoked=True, controller_key=key_1))
-        st = host.status()
+        st = _account_status(host)
         assert (
             st["authority"]["controllers"][key_1]["control_scope"],
             st["authority"]["controllers"][key_2]["control_available"],
@@ -2810,7 +2897,7 @@ async def test_grant_control_and_shell_accept_optional_controller_key(
         await host.handle(_request("grant_shell", duration_seconds=60, controller_key=key_2))
         await host.handle(_request("revoke_control", controller_key=key_1))
         await host.handle(_request("revoke_shell", controller_key=key_1))
-        st = host.status()
+        st = _account_status(host)
         assert (
             st["authority"]["controllers"][key_1]["control_available"],
             st["authority"]["controllers"][key_2]["control_available"],
@@ -2825,7 +2912,7 @@ async def test_grant_control_and_shell_accept_optional_controller_key(
         await host.handle(_request("revoke_shell"))
         await host.handle(_request("grant_control", until_revoked=True, scope="computer"))
         await host.handle(_request("grant_shell", until_revoked=True))
-        st = host.status()
+        st = _account_status(host)
         assert st["authority"]["controllers"][key_1]["control_scope"] == "computer"
         assert st["authority"]["controllers"][key_2]["control_available"] is False
         assert st["shell"]["controllers"][key_1]["auto_approve_until_revoked"] is True
@@ -2836,7 +2923,7 @@ async def test_grant_control_and_shell_accept_optional_controller_key(
         await host.handle(_request("grant_shell", duration_seconds=60, controller_key=key_2))
         await host.handle(_request("revoke_control"))
         await host.handle(_request("revoke_shell"))
-        st = host.status()
+        st = _account_status(host)
         assert all(entry["control_available"] is False for entry in st["authority"]["controllers"].values())
         assert all(entry["auto_approve_until_revoked"] is False for entry in st["shell"]["controllers"].values())
     finally:
@@ -2977,9 +3064,9 @@ async def test_pair_targets_selected_controller_while_running_preserving_handles
         assert live_result["agent_confirmation_command"] == f"!desktop confirm coder code-b-live {expected_ver}"
         assert live_result["device_id"] == "LOCAL"
         assert live_result["device_ed25519"] == live_fingerprint
-        assert live_result["status"]["bridge"]["state"] == "observe_only"
+        assert _result_account(live_result)["bridge"]["state"] == "observe_only"
         assert len(offline_runtime_session.owner.client.to_device_callbacks) == 1
-        assert [h["handle"] for h in host.status()["shell"]["handles"]] == [handle_1]
+        assert [h["handle"] for h in _account_status(host)["shell"]["handles"]] == [handle_1]
     finally:
         await host.shutdown()
 
@@ -2996,7 +3083,7 @@ async def test_config_mutations_refuse_already_running_when_other_host_holds_loc
     await owner_host.handle(_upsert_request(1, ctrl_2))
     await owner_host.handle(_request("start"))
     try:
-        config_file = native_config_path(tmp_path)
+        config_file = native_config_path(_account_root(tmp_path))
         before = config_file.read_bytes()
         other_host = _host(tmp_path, FakeRuntime())
         mutating_requests = [
@@ -3011,7 +3098,11 @@ async def test_config_mutations_refuse_already_running_when_other_host_holds_loc
             _request(
                 "finish_setup",
                 expected_revision=2,
-                expected_session={"homeserver": "https://example.org", "user_id": "@me:example.org", "device_id": "D"},
+                expected_session={
+                    "homeserver": "https://example.org",
+                    "user_id": "@desktop:example.org",
+                    "device_id": "D",
+                },
             ),
             _upsert_request(2, ctrl_3),
             _request("remove_controller", expected_revision=2, controller_key=key_2),
@@ -3045,7 +3136,7 @@ async def test_legacy_v1_configure_replaces_single_rotates_multi_and_refuses_new
     # Start with a saved v2 config having zero controllers.
     await host.handle(_upsert_request(0, ctrl_1))
     await host.handle(_request("remove_controller", expected_revision=1, controller_key=key_1))
-    assert host.status()["config"]["controllers"] == []
+    assert _account_status(host)["config"]["controllers"] == []
 
     # Legacy v1 configure on empty previous.controllers succeeds cleanly.
     await host.handle(_request("configure", expected_revision=2, config=_config_payload() | {"revision": 2}))
@@ -3060,16 +3151,18 @@ async def test_legacy_v1_configure_replaces_single_rotates_multi_and_refuses_new
             "ed25519": ctrl_1_rot.ed25519,
         },
     }
-    rotated_single = (await host.handle(_request("configure", expected_revision=4, config=v1_rotate_single)))["status"]
+    rotated_single = _result_account(
+        await host.handle(_request("configure", expected_revision=4, config=v1_rotate_single)),
+    )
     assert [c["controller_key"] for c in rotated_single["config"]["controllers"]] == [key_1_rot]
-    saved_single = load_native_config(native_config_path(tmp_path))
+    saved_single = load_native_config(native_config_path(_account_root(tmp_path)))
     assert saved_single.files.roots == (empty_selected_root.resolve(),)
     assert saved_single.shell.enabled is True
 
     # Add secondary controller B via upsert_controller.
     added = await host.handle(_upsert_request(5, ctrl_2))
-    primary, secondary = added["status"]["config"]["controllers"]
-    assert [c["controller_key"] for c in host.status()["config"]["controllers"]] == [key_1_rot, key_2]
+    primary, secondary = _result_account(added)["config"]["controllers"]
+    assert [c["controller_key"] for c in _account_status(host)["config"]["controllers"]] == [key_1_rot, key_2]
 
     # Multi-controller v1 configure updating A preserves B and keeps files/shell.
     v1_update_a = _config_payload() | {
@@ -3082,13 +3175,15 @@ async def test_legacy_v1_configure_replaces_single_rotates_multi_and_refuses_new
         "allowed_app_ids": ["com.example.Updated"],
         "pairing_id": primary["pairing_id"],
     }
-    updated = (await host.handle(_request("configure", expected_revision=6, config=v1_update_a)))["status"]
+    updated = _result_account(await host.handle(_request("configure", expected_revision=6, config=v1_update_a)))
     assert [c["controller_key"] for c in updated["config"]["controllers"]] == [key_1_rot, key_2]
     assert updated["config"]["controllers"][0]["pairing_id"] not in {None, primary["pairing_id"]}
     assert updated["config"]["controllers"][1] == secondary
     assert updated["config"]["allowed_app_ids"] == ["com.example.Updated"]
-    assert load_native_config(native_config_path(tmp_path)).files.roots == (empty_selected_root.resolve(),)
-    assert load_native_config(native_config_path(tmp_path)).shell.enabled is True
+    assert load_native_config(native_config_path(_account_root(tmp_path))).files.roots == (
+        empty_selected_root.resolve(),
+    )
+    assert load_native_config(native_config_path(_account_root(tmp_path))).shell.enabled is True
 
     # Multi-controller v1 configure rotating B (same user_id, new device) replaces B, promotes it to controllers[0],
     # preserves A, and keeps files/shell unchanged.
@@ -3100,15 +3195,15 @@ async def test_legacy_v1_configure_replaces_single_rotates_multi_and_refuses_new
             "ed25519": ctrl_2_rot.ed25519,
         },
     }
-    promoted = (await host.handle(_request("configure", expected_revision=7, config=v1_rotate_b)))["status"]
+    promoted = _result_account(await host.handle(_request("configure", expected_revision=7, config=v1_rotate_b)))
     assert [c["controller_key"] for c in promoted["config"]["controllers"]] == [key_2_rot, key_1_rot]
     assert promoted["config"]["controller_user_id"] == ctrl_2_rot.user_id
-    saved_after_b = load_native_config(native_config_path(tmp_path))
+    saved_after_b = load_native_config(native_config_path(_account_root(tmp_path)))
     assert saved_after_b.files.roots == (empty_selected_root.resolve(),)
     assert saved_after_b.shell.enabled is True
 
     # Multi-controller v1 configure with brand-new user_id C is refused without mutating native_config.json.
-    before_refusal = native_config_path(tmp_path).read_bytes()
+    before_refusal = native_config_path(_account_root(tmp_path)).read_bytes()
     v1_add_c = _config_payload() | {
         "revision": 8,
         "controller": {"user_id": ctrl_3.user_id, "device_id": ctrl_3.device_id, "ed25519": ctrl_3.ed25519},
@@ -3119,53 +3214,8 @@ async def test_legacy_v1_configure_replaces_single_rotates_multi_and_refuses_new
     ) as caught:
         await host.handle(_request("configure", expected_revision=8, config=v1_add_c))
     assert caught.value.code == "invalid_request"
-    assert native_config_path(tmp_path).read_bytes() == before_refusal
-    assert [c["controller_key"] for c in host.status()["config"]["controllers"]] == [key_2_rot, key_1_rot]
-
-
-def test_cli_desktop_run_holding_host_lock_blocks_native_remove_controller(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Holding host.lock in `mindroom desktop run` prevents native host remove_controller from mutating config."""
-    ctrl_2 = PinnedMatrixDevice("@controller2:example.org", "DEVICE2", "key2")
-    key_2 = controller_journal_key(ctrl_2)
-
-    host = _host(tmp_path, FakeRuntime())
-    asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    asyncio.run(host.handle(_upsert_request(1, ctrl_2)))
-    assert len(load_native_config(native_config_path(tmp_path)).controllers) == 2
-
-    monkeypatch.setattr(
-        desktop_cli,
-        "activate_cli_runtime",
-        lambda *_args, **_kwargs: SimpleNamespace(storage_root=tmp_path),
-    )
-    monkeypatch.setattr("mindroom.logging_config.setup_logging", lambda **_kwargs: None)
-    monkeypatch.setattr(desktop_cli, "_ensure_desktop_dependencies", lambda *_args, **_kwargs: None)
-    save_desktop_session(
-        tmp_path / "desktop_bridge" / "matrix_session.json",
-        DesktopMatrixSession("https://matrix.example.org", "@me:example.org", "LOCAL", "secret"),
-    )
-
-    blocked_error_code: str | None = None
-
-    async def run_while_locked(**_kwargs: object) -> None:
-        nonlocal blocked_error_code
-        other_host = _host(tmp_path, FakeRuntime())
-        with pytest.raises(NativeProtocolError) as refused:
-            await other_host.handle(_request("remove_controller", expected_revision=2, controller_key=key_2))
-        blocked_error_code = refused.value.code
-
-    monkeypatch.setattr(desktop_cli, "_run_bridge", run_while_locked)
-    result = CliRunner().invoke(desktop_app, ["run"])
-    assert result.exit_code == 0, result.output
-    assert blocked_error_code == "already_running"
-    assert len(load_native_config(native_config_path(tmp_path)).controllers) == 2
-
-    # Once `mindroom desktop run` exits, native host remove_controller succeeds.
-    removed = asyncio.run(host.handle(_request("remove_controller", expected_revision=2, controller_key=key_2)))
-    assert len(removed["status"]["config"]["controllers"]) == 1
+    assert native_config_path(_account_root(tmp_path)).read_bytes() == before_refusal
+    assert [c["controller_key"] for c in _account_status(host)["config"]["controllers"]] == [key_2_rot, key_1_rot]
 
 
 def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_npx(
@@ -3208,7 +3258,7 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
             ),
         ),
     )
-    browser_status = cast("dict[str, object]", saved_profile["status"]["browser"])
+    browser_status = cast("dict[str, object]", _result_account(saved_profile)["browser"])
     assert browser_status["configured"] is True
     assert browser_status["mode"] == "profile"
     assert browser_status["stable_targeting"] is True
@@ -3238,7 +3288,7 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
     with monkeypatch.context() as no_pw:
         no_pw.setitem(sys.modules, "playwright", None)
         no_pw.setitem(sys.modules, "playwright.async_api", None)
-        assert host.status()["browser"]["runtime"] == "missing"
+        assert _account_status(host)["browser"]["runtime"] == "missing"
         asyncio.run(host.handle(_request("start")))
         with pytest.raises(NativeProtocolError) as missing_pw_err:
             asyncio.run(host.handle(_request("browser_connect")))
@@ -3247,10 +3297,10 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
 
     # With Playwright + executable present, profile mode does NOT require npx to report runtime available or connect.
     monkeypatch.setattr("mindroom.desktop.local_browser_runtime.shutil.which", lambda _cmd: None)
-    assert host.status()["browser"]["runtime"] == "available"
+    assert _account_status(host)["browser"]["runtime"] == "available"
     asyncio.run(host.handle(_request("start")))
     connected = asyncio.run(host.handle(_request("browser_connect")))
-    assert connected["status"]["browser"]["extension"] == "connected"
+    assert _result_account(connected)["browser"]["extension"] == "connected"
     asyncio.run(host.handle(_request("stop")))
 
     # Switch to CDP mode and validate local-only cdp_url.
@@ -3275,13 +3325,13 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
             ),
         ),
     )
-    cdp_status = cast("dict[str, object]", saved_cdp["status"]["browser"])
+    cdp_status = cast("dict[str, object]", _result_account(saved_cdp)["browser"])
     assert cdp_status["mode"] == "cdp"
     assert cdp_status["stable_targeting"] is True
     assert cdp_status["cdp_url"] == "http://127.0.0.1:9222"
     assert cdp_status["profile_dir"] is None
 
-    loaded = load_native_config(native_config_path(tmp_path))
+    loaded = load_native_config(native_config_path(_account_root(tmp_path)))
     assert loaded.browser.mode == "cdp"
     assert loaded.browser.cdp_url == "http://127.0.0.1:9222"
 
@@ -3289,10 +3339,10 @@ def test_set_browser_config_supports_profile_and_cdp_modes_and_connects_without_
 def test_native_host_browser_allow_loopback_status_update_and_preservation(tmp_path: Path) -> None:
     """Native host advertises allow_loopback, updates it via set_browser_config, and preserves it when omitted."""
     host = _host(tmp_path, FakeRuntime())
-    assert cast("dict[str, object]", host.status()["browser"])["allow_loopback"] is False
+    assert cast("dict[str, object]", _account_status(host)["browser"])["allow_loopback"] is False
 
     asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    initial_browser = cast("dict[str, object]", host.status()["browser"])
+    initial_browser = cast("dict[str, object]", _account_status(host)["browser"])
     assert initial_browser["allow_loopback"] is False
     assert initial_browser["allow_private_networks"] is False
 
@@ -3305,7 +3355,7 @@ def test_native_host_browser_allow_loopback_status_update_and_preservation(tmp_p
             ),
         ),
     )
-    enabled_browser = cast("dict[str, object]", enabled["status"]["browser"])
+    enabled_browser = cast("dict[str, object]", _result_account(enabled)["browser"])
     assert enabled_browser["allow_loopback"] is True
     assert enabled_browser["allow_private_networks"] is False
 
@@ -3319,8 +3369,8 @@ def test_native_host_browser_allow_loopback_status_update_and_preservation(tmp_p
             ),
         ),
     )
-    assert cast("dict[str, object]", preserved["status"]["browser"])["allow_loopback"] is True
-    assert load_native_config(native_config_path(tmp_path)).browser.allow_loopback is True
+    assert cast("dict[str, object]", _result_account(preserved)["browser"])["allow_loopback"] is True
+    assert load_native_config(native_config_path(_account_root(tmp_path))).browser.allow_loopback is True
 
     # Explicitly setting allow_loopback=False disables it again; non-boolean values fail closed.
     disabled = asyncio.run(
@@ -3332,8 +3382,8 @@ def test_native_host_browser_allow_loopback_status_update_and_preservation(tmp_p
             ),
         ),
     )
-    assert cast("dict[str, object]", disabled["status"]["browser"])["allow_loopback"] is False
-    assert load_native_config(native_config_path(tmp_path)).browser.allow_loopback is False
+    assert cast("dict[str, object]", _result_account(disabled)["browser"])["allow_loopback"] is False
+    assert load_native_config(native_config_path(_account_root(tmp_path))).browser.allow_loopback is False
 
     with pytest.raises(NativeProtocolError) as invalid_flag:
         asyncio.run(
@@ -3350,7 +3400,7 @@ def test_native_host_browser_allow_loopback_status_update_and_preservation(tmp_p
 
 @pytest.mark.asyncio
 async def test_native_host_browser_extension_state_tracks_session_separately_from_live_peer(tmp_path: Path) -> None:
-    """browser.extension reflects provider session state while browser.extension_peer tracks live hub peers."""
+    """browser.extension reflects provider session state while device.extension_peer tracks live hub peers."""
     import struct  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
 
@@ -3377,7 +3427,7 @@ async def test_native_host_browser_extension_state_tracks_session_separately_fro
         hub.add_active_peer_listener(lambda peer: peer_connected.set() if peer is not None else peer_gone_evt.set())
         runtime = _BrowserToggleRuntime()
         host = NativeDesktopHost(
-            runtime_paths(tmp_path),
+            _device_paths(tmp_path),
             helper_version="1.2.3",
             dependencies=NativeHostDependencies(
                 runtime_factory=lambda _paths, _config: runtime,
@@ -3404,17 +3454,17 @@ async def test_native_host_browser_extension_state_tracks_session_separately_fro
 
             # 1. Browser disabled: live peer is connected, but browser.extension stays disabled.
             await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
-            disabled_browser = cast("dict[str, Any]", host.status()["browser"])
+            disabled_browser = cast("dict[str, Any]", _account_status(host)["browser"])
             assert disabled_browser["extension"] == "disabled"
             assert (
-                disabled_browser["extension_peer"]["state"],
-                disabled_browser["extension_peer"]["browser_name"],
+                _device_status(host)["extension_peer"]["state"],
+                _device_status(host)["extension_peer"]["browser_name"],
             ) == (
                 "connected",
                 "Brave",
             )
-            assert disabled_browser["extension_peer"]["bundled_extension_version"] == "1.2.0"
-            assert disabled_browser["extension_peer"]["outdated"] is True
+            assert _device_status(host)["extension_peer"]["bundled_extension_version"] == "1.2.0"
+            assert _device_status(host)["extension_peer"]["outdated"] is True
 
             # 2. Browser enabled + stopped: live peer is connected, but session is disconnected.
             await host.handle(
@@ -3424,30 +3474,30 @@ async def test_native_host_browser_extension_state_tracks_session_separately_fro
                     browser={"enabled": True, "mode": "extension"},
                 ),
             )
-            enabled_stopped = cast("dict[str, Any]", host.status()["browser"])
+            enabled_stopped = cast("dict[str, Any]", _account_status(host)["browser"])
             assert enabled_stopped["extension"] == "disconnected"
-            assert enabled_stopped["extension_peer"]["state"] == "connected"
+            assert _device_status(host)["extension_peer"]["state"] == "connected"
 
             # 3. Bridge started + browser connected: both extension and extension_peer report connected.
             await host.handle(_request("start"))
             await host.handle(_request("browser_connect"))
-            connected = cast("dict[str, Any]", host.status()["browser"])
+            connected = cast("dict[str, Any]", _account_status(host)["browser"])
             assert connected["extension"] == "connected"
-            assert connected["extension_peer"]["state"] == "connected"
+            assert _device_status(host)["extension_peer"]["state"] == "connected"
 
             # 4. Browser disconnected: browser.extension flips to disconnected while live peer stays connected.
             await host.handle(_request("browser_disconnect"))
-            disconnected = cast("dict[str, Any]", host.status()["browser"])
+            disconnected = cast("dict[str, Any]", _account_status(host)["browser"])
             assert disconnected["extension"] == "disconnected"
-            assert disconnected["extension_peer"]["state"] == "connected"
+            assert _device_status(host)["extension_peer"]["state"] == "connected"
 
             # 5. Live peer disconnects: extension_peer flips to waiting while browser.extension stays disconnected.
             writer.close()
             await writer.wait_closed()
             await asyncio.wait_for(peer_gone_evt.wait(), timeout=2.0)
-            peer_gone = cast("dict[str, Any]", host.status()["browser"])
+            peer_gone = cast("dict[str, Any]", _account_status(host)["browser"])
             assert peer_gone["extension"] == "disconnected"
-            assert peer_gone["extension_peer"]["state"] == "waiting"
+            assert _device_status(host)["extension_peer"]["state"] == "waiting"
         finally:
             writer.close()
             await host.shutdown()

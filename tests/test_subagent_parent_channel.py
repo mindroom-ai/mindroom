@@ -182,13 +182,13 @@ async def test_inline_handoff_is_explicit(tmp_path: Path, *, failure: bool) -> N
 
 @pytest.mark.asyncio
 async def test_delegated_tool_context_inherits_denials_only(tmp_path: Path) -> None:
-    """An in-process delegate cannot exercise the caller's same-thread PR exception."""
+    """An in-process delegate inherits neither its caller's PR exception nor its visible reply."""
     paths = _runtime_paths(tmp_path)
     config, owner, child = _prepared_child(paths)
     context = turn_tool_context(config, paths, owner)
     scope = GitHubPRScope("github", context.requester_id, context.agent_name, context.room_id, "$root", "1" * 64)
     denied = frozenset({AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY})
-    parent = replace(context, turn_restrictions=TurnRestrictions(denied, scope))
+    parent = replace(context, turn_restrictions=TurnRestrictions(denied, scope), _matrix_reply_available=True)
     await start_child_turn(
         child,
         parent_run_id=None,
@@ -200,6 +200,7 @@ async def test_delegated_tool_context_inherits_denials_only(tmp_path: Path) -> N
         async with child_run_context(child, config=config, runtime_paths=paths):
             rebound = child_tool_runtime_context(parent, child, config=config)
             assert rebound.turn_restrictions == TurnRestrictions(denied)
+            assert not rebound.matrix_reply_available
     assert parent.turn_restrictions.github_pr_scope == scope
 
 

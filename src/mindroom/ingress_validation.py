@@ -8,7 +8,11 @@ from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+import nio
+
 from mindroom.authorization import ReplyMembershipPendingError
+from mindroom.commands.desktop_commands import admits_desktop_revocation
+from mindroom.commands.parsing import CommandType
 from mindroom.constants import (
     ACTING_REQUESTER_KEY,
     HOOK_MESSAGE_RECEIVED_DEPTH_KEY,
@@ -20,6 +24,7 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
 )
 from mindroom.contacts.turns import contact_admission, contact_room
+from mindroom.dispatch_handoff import dispatch_prompt_for_event
 from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
@@ -51,15 +56,14 @@ from mindroom.turn_restrictions import (
     authenticated_content_denials,
     turn_restrictions_from_trusted_content,
 )
-from mindroom.turns.facts import IngressFacts
+from mindroom.turns.facts import IngressFacts, command_for
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from contextlib import AbstractContextManager
 
-    import nio
-
     from mindroom.bot_runtime_view import BotRuntimeView
+    from mindroom.commands.parsing import Command
     from mindroom.constants import RuntimePaths
     from mindroom.dispatch_handoff import DispatchEvent
     from mindroom.matrix.identity import MatrixID
@@ -349,11 +353,43 @@ class IngressValidator:
 
         # The first gate is where a newcomer's first message meets an observer that has not seen the join yet.
         # A steward takes a message it may not answer itself, to route it.
-        if not await self._admits_once_membership_resolves(facts.run_requester_id, room):
-            await self.deps.turn_store.record_turn(TurnRecord.create([event.event_id]), room_id=room.room_id)
-            return False
+        if await self._admits_once_membership_resolves(facts.run_requester_id, room):
+            return True
+        if (
+            not is_edit
+            and isinstance(event, nio.RoomMessageText)
+            and await self.can_disconnect_own_desktop(room, facts, command_for(facts, dispatch_prompt_for_event(event)))
+        ):
+            return True
+        await self.deps.turn_store.record_turn(TurnRecord.create([event.event_id]), room_id=room.room_id)
+        return False
 
-        return True
+    async def can_disconnect_own_desktop(
+        self,
+        room: nio.MatrixRoom,
+        facts: IngressFacts,
+        command: Command | None,
+    ) -> bool:
+        """Authorize a direct human sender's own Desktop revocation, not chat or delegated commands."""
+        if (
+            command is None
+            or command.type is not CommandType.DESKTOP
+            or facts.source_kind != MESSAGE_SOURCE_KIND
+            or not facts.physical_sender_is_human
+            or facts.acts_for_requester
+            or facts.run_requester_id != facts.physical_sender
+            or facts.contact_refused
+        ):
+            return False
+        return await admits_desktop_revocation(
+            self.deps.runtime.config,
+            self.deps.runtime_paths,
+            room,
+            client=self.deps.runtime.client,
+            agent_name=self.deps.agent_name,
+            requester_id=facts.physical_sender,
+            args_text=command.args.get("args_text", ""),
+        )
 
     def room_send_guard(self, room_id: str) -> AbstractContextManager[None]:
         """Keep sends into this agent's current or former contact room behind its message policy."""
@@ -368,10 +404,12 @@ class IngressValidator:
         *,
         unanswered: tuple[str, ...],
         or_routed: bool = False,
+        or_desktop_disconnect: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[bool]:
         """Hold the admission fence for one decision, and yield whether the requester may still be answered here.
 
         ``or_routed`` also admits a requester whose messages this agent only routes, as the room's steward.
+        ``or_desktop_disconnect`` rechecks the narrow sender-scoped Desktop exemption for a parsed command only.
 
         Authorization is current, never frozen at precheck, so it is checked again
         under the fence a configuration change waits at. A denied decision settles
@@ -383,8 +421,10 @@ class IngressValidator:
         reaches that room only through a send the contact's message policy approved.
         """
         async with self.deps.runtime.admission_fence():
-            if self.deps.turn_policy.can_reply_to_sender_in_room(requester_id, room_id) or (
-                or_routed and self.deps.turn_policy.routes_for_sender_in_room(requester_id, room_id)
+            if (
+                self.deps.turn_policy.can_reply_to_sender_in_room(requester_id, room_id)
+                or (or_routed and self.deps.turn_policy.routes_for_sender_in_room(requester_id, room_id))
+                or (or_desktop_disconnect is not None and await or_desktop_disconnect())
             ):
                 with self.room_send_guard(room_id):
                     yield True

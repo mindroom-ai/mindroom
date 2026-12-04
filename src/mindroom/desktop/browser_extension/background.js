@@ -575,9 +575,12 @@ async function handleRpc(method, params = {}) {
       const targetInfo = await attachTabDebugger(params.tabId, epoch);
       return { tabId: params.tabId, targetInfo, agentCreated: agentCreatedTabs.has(params.tabId) };
     }
-    case "tabs.detach":
-      await detachTabDebugger(params.tabId);
-      return {};
+    case "tabs.detach": {
+      const { tabId } = params;
+      const owner = params.closeAgentTab === true && agentCreatedTabs.get(tabId);
+      await detachTabDebugger(tabId);
+      return owner ? removeOwnedTabs([[tabId, owner]]) : {};
+    }
     case "tabs.detachAll":
       return detachAllTabs(false, { closeAgentTabs: params?.closeAgentTabs === true });
     case "tabs.keep":

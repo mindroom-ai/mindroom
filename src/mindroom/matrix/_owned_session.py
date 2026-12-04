@@ -10,7 +10,6 @@ from uuid import UUID
 
 import nio
 from nio.durable import DurableSync, DurableSyncConfig, open_durable_sync
-from nio.store.database import DefaultStore
 
 from mindroom.event_journal.models import IngestionConsumer
 from mindroom.event_journal.offloading import settled
@@ -21,6 +20,7 @@ from mindroom.matrix.client_session import (
     matrix_client_config,
     matrix_startup_error,
     maybe_ssl_context,
+    olm_store_database,
     olm_store_dir,
     olm_store_exists,
     require_runtime_paths_arg,
@@ -203,7 +203,7 @@ async def open_owned_matrix_session(
         new_generation=new_consumer_generation,
     )
     store_path = _prepare_owned_store(consumer, credentials, runtime_paths)
-    database_name = f"{credentials.user_id}_{credentials.device_id}.db"
+    database_name, source_store_class = olm_store_database(credentials.user_id, credentials.device_id)
     client = MindRoomAsyncClient(
         homeserver,
         credentials.user_id,
@@ -234,7 +234,7 @@ async def open_owned_matrix_session(
             store_path=store_path,
             database_name=database_name,
             config=config,
-            source_store_class=DefaultStore,
+            source_store_class=source_store_class,
         )
         if consumer.stream_id is not None and consumer.stream_id != session.stream_id:
             msg = "Matrix stream changed; restore the bound device store before restarting"

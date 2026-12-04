@@ -79,8 +79,12 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
     identity = ToolExecutionIdentity("headless", "coder", requester, None, None, None, session_id)
     automation = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
     slack = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
-    authority = replace(headless._requester_context(config, paths, identity), turn_restrictions=automation)
-    detached = DetachedToolRuntime(authority, identity, config_plugins(config, paths))
+    plugins = config_plugins(config, paths)
+    authority = replace(
+        headless._requester_context(config, paths, identity, plugins=plugins),
+        turn_restrictions=automation,
+    )
+    detached = DetachedToolRuntime(authority, identity)
     with closing(WorkflowRunStore(tmp_path / "workflow.sqlite3")) as store:
         owner = _Owner(detached, store)
         scripts = ScriptRunStore(paths)

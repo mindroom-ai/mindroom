@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_system.events import ToolTraceEntry
 
-_VisibleBodyState = Literal["none", "placeholder_only", "visible_body"]
 _VisibleDeliveryKind = Literal["sent", "edited"]
 
 
@@ -134,31 +133,6 @@ def hook_failure_reason(ending: TurnEnding) -> str | None:
             return cause.value
         case _:
             return None
-
-
-@dataclass(frozen=True)
-class StreamTransportOutcome:
-    """What a stream that ran to its end left in Matrix; a cancelled or failed stream leaves its span exit the ending."""
-
-    last_physical_stream_event_id: str | None
-    rendered_body: str | None
-    visible_body_state: _VisibleBodyState
-    canonical_final_body_candidate: str | None = None
-    # The terminal update did not land.
-    failed: bool = False
-    interactive_metadata: InteractiveMetadata | None = None
-
-    @property
-    def visible_event_id(self) -> str | None:
-        """Return the streamed event id only when the stream showed real visible body text."""
-        if self.visible_body_state != "visible_body":
-            return None
-        return self.last_physical_stream_event_id
-
-    @property
-    def visible_body_text(self) -> str:
-        """Return the current streamed body snapshot used for hook and outcome decisions."""
-        return self.rendered_body or ""
 
 
 @dataclass(frozen=True)

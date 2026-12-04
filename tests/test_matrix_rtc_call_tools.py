@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 import threading
 import time
@@ -85,6 +86,7 @@ from tests.authorization_helpers import (
 from tests.budget_helpers import budget_monitor_with_spend, set_month_spend
 from tests.conftest import (
     bind_runtime_paths,
+    delivered_matrix_side_effect,
     install_model_providers,
     make_conversation_reader_mock,
     make_relation_lookup,
@@ -2565,6 +2567,36 @@ assert allowed['ok'] and '/api/triggers/voice-webhook' in allowed['result'], all
     }
     assert results["direct"] == results["direct-alias"] == _TEXT_CHAT_REQUIRED_MESSAGE
     assert "Result: (['get_own_config'], False)" in str(results["guest"])
+
+
+@pytest.mark.asyncio
+async def test_voice_can_send_plain_text_to_its_matrix_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spoken answer is not a Matrix reply, so the call can also send a text message to its room."""
+    runtime_paths = test_runtime_paths(tmp_path)
+    config = _ollama_config(runtime_paths, tools=["matrix_message"], include_default_tools=False, memory_backend="none")
+    send = AsyncMock(side_effect=delivered_matrix_side_effect("$sent"))
+    monkeypatch.setattr("mindroom.custom_tools.matrix_conversation_operations.send_message_result", send)
+    tooling = await build_call_tools(
+        agent_name=AGENT,
+        config=config,
+        runtime_paths=runtime_paths,
+        tool_support=cast("ToolRuntimeSupport", _tool_support(config, runtime_paths)),
+        room_id="!room:example.org",
+        requester_id=REQUESTER,
+        authorize_operation=_authorized_call_operation,
+    )
+
+    tool = tooling.tools[_tool_names(tooling.tools).index("matrix_message")]
+    result = json.loads(await tool({"action": "send", "message": "Here is the link."}))
+
+    assert result["status"] == "ok"
+    assert result["event_id"] == "$sent"
+    assert send.await_args.args[1] == "!room:example.org"
+    assert tooling.close is not None
+    await tooling.close()
 
 
 @pytest.mark.asyncio

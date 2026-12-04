@@ -108,30 +108,58 @@ async def test_repeated_key_replays_first_event(
     assert next(iter(transport.events.values()))["content"]["body"].endswith("first")
 
 
+@pytest.mark.parametrize("pending", [False, True], ids=["completed", "pending"])
 async def test_a_replayed_threaded_send_does_not_resolve_its_thread_again(
     context: ToolRuntimeContext,
     transport: MatrixTransport,
+    *,
+    pending: bool,
 ) -> None:
-    """A replay returns its receipt from local storage, without asking Matrix about the thread again."""
+    """A prepared send can replay into the active thread without resolving its target again."""
     context = replace(context, relations=make_thread_reply_lookup("$reply-in-thread:localhost", "$root:localhost"))
     lookups = cast("AsyncMock", context.relations.runtime.client.room_get_event)
+    transport.lose_response = pending
     with tool_runtime_context(context):
-        first, second = [
-            json.loads(
-                await MatrixMessageTools().matrix_message(
-                    action="send",
-                    message="into the thread",
-                    thread_id="$reply-in-thread:localhost",
-                    idempotency_key="threaded",
-                ),
-            )
-            for _ in range(2)
-        ]
-    assert first["status"] == "ok"
-    assert first["thread_id"] == "$root:localhost"
-    assert second == first
-    assert len(transport.attempts) == 1
+        first = json.loads(
+            await MatrixMessageTools().matrix_message(
+                action="send",
+                message="into the thread",
+                thread_id="$reply-in-thread:localhost",
+                idempotency_key="threaded",
+            ),
+        )
+    replying = replace(context, target=context.target.with_thread_root("$root:localhost"), _matrix_reply_available=True)
+    with tool_runtime_context(replying):
+        second = json.loads(await MatrixMessageTools().matrix_message(action="send", idempotency_key="threaded"))
+    assert first["status"] == ("error" if pending else "ok")
+    assert second["status"] == "ok"
+    assert second["thread_id"] == "$root:localhost"
+    assert len(transport.events) == 1
+    assert len(transport.attempts) == (2 if pending else 1)
+    if not pending:
+        assert second == first
     lookups.assert_awaited_once()
+
+
+async def test_rejected_same_thread_send_leaves_key_available(
+    context: ToolRuntimeContext,
+    transport: MatrixTransport,
+) -> None:
+    """Reject before preparing anything, so the same key can be used for a different destination."""
+    with tool_runtime_context(replace(context, _matrix_reply_available=True)):
+        tool = MatrixMessageTools()
+        refused = json.loads(await tool.matrix_message(action="send", message="duplicate", idempotency_key="key"))
+        assert refused["status"] == "error"
+        assert "normal response" in refused["message"]
+        assert not transport.attempts
+
+        sent = json.loads(
+            await tool.matrix_message(action="send", message="separate", new_thread=True, idempotency_key="key"),
+        )
+    assert sent["status"] == "ok"
+    assert sent["thread_id"] == sent["event_id"]
+    [event] = transport.events.values()
+    assert event["content"]["body"] == "separate"
 
 
 @pytest.mark.parametrize("failure", ["transport", "receipt", "receipt_fsync"])

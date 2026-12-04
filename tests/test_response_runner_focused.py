@@ -99,7 +99,6 @@ from mindroom.final_delivery import (
     FailureCause,
     FinalDeliveryOutcome,
     Owed,
-    StreamTransportOutcome,
     Suppressed,
     Suppression,
     TurnEnding,
@@ -116,7 +115,6 @@ from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecor
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
-from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.media_inputs import MediaInputs
@@ -161,9 +159,9 @@ from mindroom.stop import SpanRegistry
 from mindroom.streaming import (
     INTERRUPTED_RESPONSE_NOTE,
     RESTART_INTERRUPTED_RESPONSE_NOTE,
+    StreamCompletion,
     StreamingDeliveryError,
     StreamingPresentation,
-    StreamingResponse,
 )
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.resume import continue_paused_team_run
@@ -230,12 +228,11 @@ from tests.response_runner_helpers import (
     _target,
     attempt_in_place,
     completed_outcome,
-    stream_transport,
+    stream_completion,
     streamed_answer,
 )
 from tests.room_settings_helpers import set_room_model_override
 from tests.scripted_agent_helpers import stored_runs
-from tests.streaming_helpers import FakeReplyRecords
 from tests.test_agent_tool_calls import _catalog
 from tests.test_response_attempt import _Span
 from tests.test_response_turn import (
@@ -493,11 +490,11 @@ def _through_the_gateway(runner: ResponseRunner) -> Iterator[tuple[AsyncMock, As
         replaced = content.get("m.relates_to", {}).get("event_id")
         return DeliveredMatrixEvent(replaced or "$sent", content)
 
-    edit_text = AsyncMock(wraps=gateway.edit_text)
-    send_text = AsyncMock(wraps=gateway.send_text)
+    edit_text = AsyncMock(wraps=gateway._edit_text)
+    send_text = AsyncMock(wraps=gateway._send_text)
     with (
-        patch.object(DeliveryGateway, "edit_text", new=edit_text),
-        patch.object(DeliveryGateway, "send_text", new=send_text),
+        patch.object(DeliveryGateway, "_edit_text", new=edit_text),
+        patch.object(DeliveryGateway, "_send_text", new=send_text),
         patch("mindroom.delivery_gateway.send_frozen_outcome", AsyncMock(side_effect=transport)),
     ):
         yield edit_text, send_text
@@ -5537,10 +5534,10 @@ def _delivery_starts(steps: list[str]) -> Iterator[None]:
         yield
 
 
-def _consuming_delivery(transport: StreamTransportOutcome) -> AsyncMock:
+def _consuming_delivery(transport: StreamCompletion) -> AsyncMock:
     """Return a ``deliver_stream`` that reads the whole response stream, then reports ``transport``."""
 
-    async def deliver(request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+    async def deliver(request: StreamingDeliveryRequest) -> StreamCompletion:
         async for _chunk in request.response_stream:
             pass
         return transport
@@ -5713,8 +5710,8 @@ async def test_approval_pause_reaches_the_lifecycle_handler_without_an_error_log
 
     with (
         patch.object(coordinator.approvals, "suspend_for_approval", new=suspend),
-        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_transport())),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=finalize),
+        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_completion())),
+        patch.object(DeliveryGateway, "deliver_final", new=finalize),
         _agent_turn(paused_stream, streaming=streaming),
     ):
         await coordinator.generate_response(_plain_request(_target()))
@@ -5770,10 +5767,10 @@ async def test_agent_turn_reuses_prepared_room_model_after_override_change(
             "deliver_final",
             new=AsyncMock(return_value=completed_outcome("$response", body="final text")),
         ),
-        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_transport())),
+        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_completion())),
         patch.object(
             DeliveryGateway,
-            "finalize_streamed_response",
+            "deliver_final",
             new=AsyncMock(return_value=completed_outcome("$stream", body="final text")),
         ),
         _agent_turn(fake_stream, streaming=streaming),
@@ -5935,7 +5932,7 @@ async def test_streaming_response_streams_then_finalizes_through_gateway(tmp_pat
     """The streaming path delivers via deliver_stream, then finalizes the same transport outcome."""
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
-    transport = stream_transport()
+    transport = stream_completion()
     deliver_stream = _consuming_delivery(transport)
     finalize = AsyncMock(return_value=completed_outcome("$stream", body="streamed body"))
 
@@ -5944,7 +5941,7 @@ async def test_streaming_response_streams_then_finalizes_through_gateway(tmp_pat
 
     with (
         patch.object(DeliveryGateway, "deliver_stream", new=deliver_stream),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=finalize),
+        patch.object(DeliveryGateway, "deliver_final", new=finalize),
         _agent_turn(fake_stream, streaming=True),
     ):
         assert await coordinator.generate_response(_plain_request(_target())) == Owned()
@@ -5953,8 +5950,8 @@ async def test_streaming_response_streams_then_finalizes_through_gateway(tmp_pat
     assert deliver_stream.await_args.args[0].existing_event_id is None
     finalize.assert_awaited_once()
     finalize_request = finalize.await_args.args[0]
-    assert finalize_request.stream_transport_outcome is transport
-    assert finalize_request.initial_delivery_kind == "sent"
+    assert finalize_request.stream_completion is transport
+    assert finalize_request.existing_event_id is None
     assert finalize_request.identity.response_kind == "ai"
 
 
@@ -5992,8 +5989,8 @@ async def test_streaming_reply_reports_its_delivery_start_before_finalizing_it(t
         yield "chunk"
 
     with (
-        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_transport())),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=finalize),
+        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_completion())),
+        patch.object(DeliveryGateway, "deliver_final", new=finalize),
         _delivery_starts(steps),
         _agent_turn(fake_stream, streaming=True),
     ):
@@ -6018,8 +6015,8 @@ async def test_process_shutdown_unwinds_a_cancelled_stream_without_finalizing_it
 
     with (
         patch("mindroom.response_turn.persist_interrupted_replay_snapshot", new=persist),
-        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_transport())),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=finalize),
+        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_completion())),
+        patch.object(DeliveryGateway, "deliver_final", new=finalize),
         _agent_turn(blocked_stream, streaming=True),
     ):
         task = asyncio.create_task(coordinator.generate_response(_plain_request(_target())))
@@ -6042,7 +6039,7 @@ async def test_process_shutdown_exposes_retained_streaming_response_phase(
     generation_cancelled = asyncio.Event()
     release_generation = asyncio.Event()
 
-    async def retained_delivery(_request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+    async def retained_delivery(_request: StreamingDeliveryRequest) -> StreamCompletion:
         generation_started.set()
         try:
             await asyncio.Event().wait()
@@ -6050,7 +6047,7 @@ async def test_process_shutdown_exposes_retained_streaming_response_phase(
             generation_cancelled.set()
             await release_generation.wait()
             raise
-        return stream_transport()
+        return stream_completion()
 
     async def fake_stream(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
         yield "chunk"
@@ -6105,11 +6102,11 @@ async def test_process_shutdown_exposes_retained_final_delivery_phase(
         yield "chunk"
 
     with (
-        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_transport())),
+        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_completion())),
         # The gateway's public finalize enters the final-delivery phase around this step.
         patch.object(
             DeliveryGateway,
-            "_finalize_streamed_response",
+            "_deliver_final",
             new=AsyncMock(side_effect=retained_finalization),
         ),
         _agent_turn(fake_stream, streaming=True),
@@ -6144,14 +6141,14 @@ async def test_process_shutdown_skips_stream_terminalization_after_cancelled_gen
     coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
     generation_started = asyncio.Event()
 
-    async def cancelled_then_failed_delivery(_request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+    async def cancelled_then_failed_delivery(_request: StreamingDeliveryRequest) -> StreamCompletion:
         generation_started.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError as error:
             msg = "stream cleanup failed after cancellation"
             raise RuntimeError(msg) from error
-        return stream_transport()
+        return stream_completion()
 
     async def fake_stream(*_args: object, **_kwargs: object) -> AsyncIterator[str]:
         yield "chunk"
@@ -6161,7 +6158,7 @@ async def test_process_shutdown_skips_stream_terminalization_after_cancelled_gen
 
     with (
         patch.object(DeliveryGateway, "deliver_stream", new=AsyncMock(side_effect=cancelled_then_failed_delivery)),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=finalize),
+        patch.object(DeliveryGateway, "deliver_final", new=finalize),
         patch.object(DeliveryGateway, "end_interrupted_span", new=end_interrupted_span),
         _agent_turn(fake_stream, streaming=True),
     ):
@@ -6194,8 +6191,8 @@ async def test_process_shutdown_blocks_stream_finalization_after_generation_cons
         yield "late response"
 
     with (
-        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_transport())),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=finalize),
+        patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(stream_completion())),
+        patch.object(DeliveryGateway, "deliver_final", new=finalize),
         _agent_turn(cancellation_resistant_stream, streaming=True),
     ):
         task = asyncio.create_task(coordinator.generate_response(_plain_request(_target())))
@@ -6212,7 +6209,7 @@ async def test_streaming_placeholder_only_delivery_does_not_mark_substantive_rep
     """Placeholder-only stream finalization must not report visible answer text."""
     bot = _bot(tmp_path)
     coordinator = unwrap_extracted_collaborator(bot._response_runner)
-    transport = stream_transport("$placeholder", "Thinking...", visible_body_state="placeholder_only")
+    transport = stream_completion("$placeholder", "Thinking...", visible_body_state="placeholder_only")
     finalize = AsyncMock(return_value=FinalDeliveryOutcome(ending=Completed()))
     timing = DispatchPipelineTiming(source_event_id="$request", room_id="!room:localhost")
     timing.mark_first_visible_reply("placeholder")
@@ -6223,13 +6220,13 @@ async def test_streaming_placeholder_only_delivery_does_not_mark_substantive_rep
 
     with (
         patch.object(DeliveryGateway, "deliver_stream", new=_consuming_delivery(transport)),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=finalize),
+        patch.object(DeliveryGateway, "deliver_final", new=finalize),
         _agent_turn(fake_stream, streaming=True),
     ):
         await coordinator.generate_response(request)
 
     finalize.assert_awaited_once()
-    assert finalize.await_args.args[0].stream_transport_outcome is transport
+    assert finalize.await_args.args[0].stream_completion is transport
     assert timing.metadata["first_visible_kind"] == "placeholder"
     assert "first_substantive_reply" not in timing.marks
     assert "first_substantive_kind" not in timing.metadata
@@ -6247,7 +6244,7 @@ async def test_streaming_midstream_failure_records_the_stopped_turn_and_leaves_i
     coordinator = replace_response_runner_deps(bot, logger=MagicMock())
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("partial body and the rest", chunk=8)])})
 
-    async def failing_delivery(request: StreamingDeliveryRequest) -> StreamTransportOutcome:
+    async def failing_delivery(request: StreamingDeliveryRequest) -> StreamCompletion:
         stream = request.response_stream
         shown = ""
         async for chunk in stream:
@@ -6267,7 +6264,7 @@ async def test_streaming_midstream_failure_records_the_stopped_turn_and_leaves_i
     )
     with (
         patch.object(DeliveryGateway, "deliver_stream", new=AsyncMock(side_effect=failing_delivery)),
-        patch.object(DeliveryGateway, "finalize_streamed_response", new=finalize),
+        patch.object(DeliveryGateway, "deliver_final", new=finalize),
         patch("mindroom.response_turn.persist_interrupted_replay_snapshot", new=persist),
         _agent_turn(None, streaming=True),
     ):
@@ -7128,36 +7125,6 @@ async def test_cancel_cleanup_error_leaves_the_source_pending_for_replay(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_terminal_send_cancellation_leaves_the_ending_to_the_span_exit(tmp_path: Path) -> None:
-    """A restart cancel during a finished stream's terminal edit raises out of finalize, which writes no ending.
-
-    The reply's span exit then notes the interruption, and the source stays unhandled until that note lands.
-    """
-    coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
-    target = _target(thread_id="$thread")
-    records = FakeReplyRecords(edit=AsyncMock(side_effect=asyncio.CancelledError("sync_restart")))
-    streaming = StreamingResponse(
-        provenance=UNRESTRICTED_OUTPUT,
-        target=target,
-        config=coordinator.deps.runtime.config,
-        runtime_paths=coordinator.deps.runtime_paths,
-        **records.hooks(),
-    )
-    streaming.event_id = "$response"
-    streaming.accumulated_text = "partial answer"
-    delivered = DeliveredMatrixEvent(
-        event_id="$response",
-        content_sent={"body": "partial answer"},
-    )
-    with patch("mindroom.streaming.edit_message_result", new=AsyncMock(return_value=delivered)):
-        assert await streaming._send_or_edit_message(coordinator.locked.client())
-
-    with pytest.raises(asyncio.CancelledError, match="sync_restart"):
-        await streaming.finalize(coordinator.locked.client())
-    assert [write.kind for write in records.writes] == ["progress", "progress_delivered", "terminal"]
-
-
-@pytest.mark.asyncio
 async def test_uncommitted_interruption_remains_unhandled_without_outer_cancel(tmp_path: Path) -> None:
     """A cancelled outcome needs a landed interruption note before dedup."""
     coordinator = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner)
@@ -7376,9 +7343,9 @@ async def test_delivery_failure_emits_cancelled_hook_and_passes_error_outcome_to
     async def fake_post_effects(final_outcome: FinalDeliveryOutcome, *_args: object) -> None:
         effect_outcomes.append(final_outcome)
 
-    send_text = AsyncMock(return_value="$placeholder")
+    send = AsyncMock(return_value=DeliveredMatrixEvent("$placeholder", {}))
     with (
-        patch.object(DeliveryGateway, "send_text", new=send_text),
+        patch.object(DeliveryGateway, "_send_content", new=send),
         patch.object(DeliveryGateway, "deliver_final", new=AsyncMock(return_value=error_outcome)),
         patch.object(
             bot._delivery_gateway.deps.response_hooks,
@@ -7400,7 +7367,7 @@ async def test_delivery_failure_emits_cancelled_hook_and_passes_error_outcome_to
         assert await coordinator.generate_response(_plain_request(_target())) == Owned()
 
     # The reply ends with the delivery-failed note in place of the answer it could not deliver.
-    placeholder, note = (call.args[0].response_text for call in send_text.await_args_list)
+    placeholder, note = (call.args[2]["body"] for call in send.await_args_list)
     assert placeholder == "Thinking..."
     assert note.endswith("Response delivery failed. Please retry.")
     mock_after.assert_not_awaited()

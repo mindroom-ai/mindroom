@@ -256,12 +256,12 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
                 response_stream=response_stream(),
                 existing_event_id=existing_event_id,
                 adopt_existing_placeholder=True,
-                **FakeReplyRecords(edit=mock_edit).hooks(),
+                **FakeReplyRecords().hooks(),
             )
 
         mock_edit.assert_awaited()
-        assert outcome.rendered_body == "Processed selection"
-        return outcome.last_physical_stream_event_id
+        assert outcome.span.text == "Processed selection"
+        return outcome.event_id
 
     generate_response_mock = AsyncMock(side_effect=generate_response)
     install_generate_response_mock(bot, generate_response_mock)

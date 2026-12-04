@@ -63,7 +63,12 @@ def _knowledge() -> AgentKnowledge:
     return AgentKnowledge(sources=(KnowledgeSource(description=description, index=_Index()),))
 
 
-def _config(tmp_path: Path, **agent: object) -> tuple[Config, RuntimePaths]:
+def _config(
+    tmp_path: Path,
+    *,
+    process_env: dict[str, str] | None = None,
+    **agent: object,
+) -> tuple[Config, RuntimePaths]:
     authored = {
         "defaults": {"tools": []},
         "agents": {
@@ -83,6 +88,8 @@ def _config(tmp_path: Path, **agent: object) -> tuple[Config, RuntimePaths]:
         "background_tool_jobs": {"enabled": False},
     }
     runtime_paths = test_runtime_paths(tmp_path)
+    if process_env is not None:
+        runtime_paths = replace(runtime_paths, process_env={**runtime_paths.process_env, **process_env})
     workspace = agent_workspace_root_path(runtime_paths.storage_root, "assistant")
     (workspace / "skills" / "expense-report").mkdir(parents=True)
     (workspace / "skills" / "expense-report" / "SKILL.md").write_text(
@@ -175,23 +182,6 @@ def test_create_agent_builds_the_spec_prompt_and_owners(tmp_path: Path) -> None:
         deferred=(),
         output_file_policy=None,
     )
-
-
-def test_a_build_without_runtime_capabilities_has_no_tools_or_context(tmp_path: Path) -> None:
-    """A restricted in-process run keeps the role and instructions but no tools, skills, or knowledge."""
-    config, runtime_paths = _config(tmp_path)
-
-    build = _build(
-        config,
-        runtime_paths,
-        knowledge=_knowledge(),
-        disable_runtime_capabilities=True,
-    )
-
-    assert build.spec.toolkits == ()
-    assert (build.prompt.skills_block, build.prompt.knowledge_block) == (None, None)
-    assert "SOUL.md" not in build.prompt.role
-    assert (build.surface.context_documents, build.surface.knowledge_sources) == ((), ())
 
 
 def test_approval_rules_gate_configured_functions_and_hide_generated_ones(tmp_path: Path) -> None:
@@ -331,6 +321,38 @@ def test_deferred_toolkits_fill_the_request_template_and_the_surface(tmp_path: P
         assert build.surface.mode == "minimal"
 
 
+@pytest.mark.parametrize("required_tool_names", [(), ("sleep",)], ids=["ordinary", "approval-recovery"])
+def test_minimal_build_registers_lazy_tools_and_attaches_required_tools(
+    tmp_path: Path,
+    required_tool_names: tuple[str, ...],
+) -> None:
+    """Minimal builds register lazy tools without building them, except tools needed for a saved approval."""
+    config, runtime_paths = _config(
+        tmp_path,
+        tools=["calculator", {"wikipedia": {"defer": True}}, {"sleep": {"defer": True}}],
+    )
+    config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="sleep", action="require_approval")])
+
+    with patch.object(toolkit_builder, "build_agent_toolkit", wraps=toolkit_builder.build_agent_toolkit) as builder:
+        build = _build(
+            config,
+            runtime_paths,
+            agent_mode="minimal",
+            required_tool_names=required_tool_names,
+            supports_native_tool_approval=True,
+        )
+
+    assert [call.args[0] for call in builder.call_args_list] == ["calculator", *required_tool_names]
+    if required_tool_names:
+        assert [entry.name for entry in build.surface.deferred] == ["wikipedia"]
+        assert build.spec.model_functions["sleep"].gate is ToolGate.POLICY
+        assert build.surface.toolkit_names == ("calculator", "sleep", "wikipedia", "read_tool_output")
+    else:
+        assert [entry.name for entry in build.surface.deferred] == ["wikipedia", "sleep"]
+        assert "sleep" not in build.spec.functions
+        assert build.surface.toolkit_names == ("calculator", "wikipedia", "sleep", "read_tool_output")
+
+
 def ping(text: str) -> str:
     """Echo the text.
 
@@ -394,19 +416,36 @@ def test_a_shadowed_function_is_reported_once_per_build_however_often_its_runs_r
     ]
 
 
-def test_a_configured_toolkit_the_run_offers_nothing_of_is_reported(tmp_path: Path) -> None:
-    """A toolkit whose every function an earlier one shadows is reported; one the run offers any function of is not."""
-    config, runtime_paths = _config(tmp_path, tools=["calculator", "wikipedia", "arxiv"])
-    surfaces = {"calculator": [ping], "wikipedia": [ping], "arxiv": [ping, search_knowledge_base]}
+@pytest.mark.parametrize("agent_mode", ["standard", "minimal"])
+def test_a_fully_shadowed_toolkit_is_reported_but_not_named_in_guidance(tmp_path: Path, agent_mode: str) -> None:
+    """The spec keeps collision-empty entries, but routing and the CLI roster name only surviving registrations."""
+    config, runtime_paths = _config(
+        tmp_path,
+        tools=["calculator", "openclaw_compat"],
+        worker_tools=["shell", "filesystem"],
+        process_env={"MINDROOM_WORKER_BACKEND": "kubernetes", "MINDROOM_SANDBOX_PROXY_TOKEN": "test-token"},
+    )
+    surfaces = {"calculator": [ping], "shell": [ping], "filesystem": [ping, search_knowledge_base]}
 
-    def build_toolkit(tool_name: str, **_kwargs: object) -> Toolkit:
-        return Toolkit(name=tool_name, tools=surfaces[tool_name])
+    def build_toolkit(tool_name: str, **_kwargs: object) -> Toolkit | None:
+        if tool_name not in surfaces:
+            return None
+        return Toolkit(name=f"implementation-{tool_name}", tools=surfaces[tool_name])
 
     with patch.object(toolkit_builder, "build_agent_toolkit", side_effect=build_toolkit), capture_logs() as logs:
-        _build(config, runtime_paths)
+        build = _build(config, runtime_paths, agent_mode=agent_mode)
 
+    _, shell, filesystem = build.spec.toolkits[:3]
+    assert (shell.name, shell.functions) == ("implementation-shell", ())
+    [retained] = filesystem.functions
+    assert (retained.name, retained.toolkit) == ("search_knowledge_base", "openclaw_compat")
+    role_lines = build.prompt.role.splitlines()
+    assert "- Local tools (primary MindRoom runtime): `calculator`." in role_lines
+    assert "- Worker-routed tools: `filesystem`." in role_lines
+    if agent_mode == "minimal":
+        assert build.surface.toolkit_names == ("calculator", "filesystem", "read_tool_output")
     shadowed = [log for log in logs if log["event"].startswith("Configured toolkit exposes no unique")]
-    assert [(log["toolkit"], log["function_names"]) for log in shadowed] == [("wikipedia", ["ping"])]
+    assert [(log["toolkit"], log["function_names"]) for log in shadowed] == [("implementation-shell", ["ping"])]
 
 
 def test_a_deferred_function_an_earlier_one_shadows_is_offered_nowhere_and_reported_once(tmp_path: Path) -> None:

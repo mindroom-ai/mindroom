@@ -9638,10 +9638,11 @@ mcp_servers:
       Authorization: Bearer ${MCP_API_TOKEN}
 ```
 
-Remote transports refuse loopback and private-network addresses; run local servers with `stdio` instead.
-A remote server on a private network, such as a cluster-internal service, needs `allow_private_network: true`; loopback, link-local and cloud metadata addresses stay refused.
-The opt-in opens every RFC 1918 and unique-local address to that server's URL and redirects, including MindRoom's own pods and Services, so set it only for a server you trust.
-`localhost` and `*.local` names stay refused, including Kubernetes `*.svc.cluster.local`; use the short Service name or `<service>.<namespace>.svc`.
+Remote transports refuse loopback and private-network addresses by default.
+Use `stdio` to launch a local server, or set `allow_loopback: true` to connect to a local HTTP sidecar using a loopback IP or a `localhost` or `*.localhost` name that resolves only to loopback.
+Private networks require a separate `allow_private_network: true` opt-in, for example to reach a cluster-internal service.
+Each opt-in applies to the server's URL and its redirects, including addresses used by MindRoom's own services, so enable it only for a server you trust.
+Link-local and cloud metadata addresses and `*.local` names stay refused; for Kubernetes Services, use the short Service name or `<service>.<namespace>.svc`.
 
 ### Credentials in Server Config
 
@@ -9714,7 +9715,8 @@ Without a usable icon, Connections picks one matching the server's name, or a pl
 | `env` | map[string,string] | `{}` | `stdio` environment variables; supports `${ENV_VAR}` |
 | `url` | string | `null` | Required for `sse` and `streamable-http` |
 | `headers` | map[string,string] | `{}` | Remote request headers; supports `${ENV_VAR}` |
-| `allow_private_network` | bool | `false` | Let a remote server's URL reach private-network addresses (RFC 1918 or IPv6 unique-local), such as a cluster-internal service; loopback, link-local and cloud metadata addresses stay refused |
+| `allow_private_network` | bool | `false` | Allow a remote server to reach RFC 1918 and IPv6 unique-local addresses; does not enable loopback |
+| `allow_loopback` | bool | `false` | Allow a remote server to reach loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`); not allowed on `stdio` |
 | `auth` | object | `null` | OAuth settings for remote servers; see [OAuth Settings](#oauth-settings) |
 | `tool_prefix` | string | server ID | Prefix for model-visible function names; letters, numbers, and underscores |
 | `include_tools` | list[string] | `[]` | Allowlist of remote tool names |
@@ -14034,6 +14036,8 @@ Call `browser_read(action="help")` or `browser_read(action="actions")` to list t
 | `browser_control` | `start`, `stop`, `open`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act` | Yes | Yes |
 
 On both targets, `snapshot()` returns `ai` or `aria` format with a full element ref list by default (pass `diff=True` for a compact incremental diff against the previous snapshot) that later `act()` and `screenshot()` calls can use, and `tabs()` returns stable `targetId` handles for tab-bound actions (`snapshot`, `screenshot`, `console`, `focus`, `close`, `navigate`, `pdf`, `upload`, `dialog`, `act`).
+If the accessibility snapshot is unavailable, the DOM fallback may omit frames, shadow DOM, and expanded or collapsed states.
+Standalone snapshot responses report this under `warning`; `act()` observations report it under `snapshotWarning`.
 `act()` takes `request.kind` set to `click`, `type`, `press`, `hover`, `drag`, `select`, `fill`, `scroll`, `resize`, `wait`, `evaluate`, `batch`, or `close`.
 `scroll` accepts `direction` (`up`, `down`, `left`, or `right`), optional `pages` (default `1`, up to `10`), and an optional container `ref` (scrolling the nearest scrollable ancestor when needed).
 `batch` runs up to 10 pre-validated steps (`click`, `fill`, `type`, `press`, `select`, `scroll`, `wait`, `hover`) in one tool call and stops on the first error. Host batch failures include partial progress and a recovery snapshot when available.
@@ -15210,6 +15214,7 @@ Automatic tags are best-effort on that final pass: these tags are room state, so
 
 `matrix_message` lets an agent send, read, edit, and react to Matrix messages, and ask other agents to respond in a visible conversation.
 It acts on the current room and thread unless the call selects another one.
+When a normal Matrix reply is available, use it for unaddressed text-only replies in the current conversation.
 For room details, available agents, members, thread discovery, and room state, use [`matrix_room`](https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_room).
 To get another agent's answer back inside the same tool call, use [`run_subagent`](https://docs.mindroom.chat/tools/agent-orchestration/#agent-delegation) instead.
 
@@ -15228,9 +15233,6 @@ agents:
 ## Common calls
 
 ```python
-# Post an update in the current conversation.
-matrix_message(action="send", message="The checks passed.")
-
 # Ask another agent to respond in the current conversation.
 matrix_message(action="send", recipient="code", message="Review the failing check.")
 
@@ -15350,7 +15352,8 @@ matrix_message(action="send", message="Review this result.", recipient="code", n
 
 A key is scoped to the requester, the sending agent, and the destination room; using it in another room creates a separate send.
 A retry with the same key delivers the first call's message, recipient, thread target, and title, even if the retry's text, recipient, current thread, or title differs.
-Only `status="ok"` confirms delivery; after any error or lost result, keep the key and retry, because an error does not prove the message was not delivered.
+Only `status="ok"` confirms delivery; if delivery is uncertain after a timeout, a transient transport error, or a lost result, retry with the same key.
+Do not retry a definite validation error, such as an instruction to reply normally.
 Errors that end in `retry with the same idempotency_key.`, such as the 60-second `Idempotent Matrix send timed out; retry with the same idempotency_key.`, are safe to retry.
 Retries recheck authorization for the sender and the original recipient, and they still count toward the rate limit.
 There is no automatic retry; the agent decides when to retry.
@@ -20728,7 +20731,7 @@ Keep in mind:
 
 `mindroom run` startup does not crash on a broken plugin unless its entry sets `required: true`, which stops startup with `Required plugin <path> failed to load: <reason>`.
 It logs `Failed to load plugin, skipping` (or `Plugin path does not exist, skipping`) and disables that plugin's tools.
-Only the primary process enforces `required`; a worker that cannot load the plugin skips it like any other.
+The primary process and headless runs enforce `required`; a worker that cannot load the plugin skips it like any other.
 If a broken tools module hides which tools it would have registered, unknown tool names in agent configs are also disabled with a warning.
 Agents keep a disabled tool in their config, including the tools a generated agent's owner chose, and offer it again once the plugin loads.
 Two plugins whose manifests share a `name` stop the whole configured plugin set from loading.
@@ -24920,7 +24923,6 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 | `shell` without `defaults.allow_shell_without_worker: true` | Without it, every command the agent runs returns an error. |
 | OAuth-backed [MCP](https://docs.mindroom.chat/mcp/) servers | A running MindRoom manages their OAuth connections. |
 | [`knowledge_bases`](https://docs.mindroom.chat/knowledge/), semantic file `memory_search`, and the [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) | A running MindRoom indexes them. |
-| Enabled [`plugins`](https://docs.mindroom.chat/plugins/) | A running MindRoom loads them. |
 | A requester who is not in `administrators`, or no administrators | Without a room, only administrators pass every shared agent's responder access, which delegation checks. |
 | A `storage` holding Matrix account credentials, such as one `mindroom run` set up | Headless runs record accounts without credentials, which would stop that instance from starting. |
 
@@ -24933,6 +24935,15 @@ Headless turns can use non-OAuth [MCP](https://docs.mindroom.chat/mcp/) servers 
 Each turn connects only to enabled servers used by the lead or its reachable subagents and disconnects on exit, including on cancellation.
 If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
 `validate_config` checks the settings without connecting to any server.
+
+## Plugins
+
+`run_turn` and `run_workflow` load enabled [plugins](https://docs.mindroom.chat/plugins/) for their tools, skills, and tool hooks (`tool:before_call`, `tool:after_call`, `tool:result_transform`, and `tool:environment`), with settings and storage available through `current_plugin_context()`.
+If a `required: true` plugin fails to load, `validate_config`, `run_turn`, and `run_workflow` raise `PluginValidationError`; optional plugins log a warning and contribute no tools while unavailable.
+Plugin routes (`routes_module`), origins (`origin_module`), lifespans (`lifecycle_module`), OAuth flows, automations, worker services, and Matrix or daemon hooks such as `message:enrich` and `system:enrich` do not run headlessly.
+Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.
+Headless runs with enabled plugins cannot run in a process that already runs MindRoom-managed plugins; run them in a separate process (otherwise `run_turn` and `run_workflow` raise `HeadlessConfigError`).
+`validate_config` checks plugin manifests and tool placement without publishing the plugins.
 
 ## Subagents
 

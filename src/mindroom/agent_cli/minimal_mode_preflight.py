@@ -16,7 +16,7 @@ from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.catalog import get_tool_by_name
-from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.runtime_context import live_plugins
 from mindroom.tool_system.toolkits import toolkit_function_names
 
 if TYPE_CHECKING:
@@ -44,10 +44,12 @@ def _shell_problems(
     runtime_paths: RuntimePaths,
     agent_name: str,
     worker_target: ResolvedWorkerTarget,
+    *,
+    tools: ToolRegistry | None = None,
 ) -> list[str]:
     """Check the agent's effective shell functions without opening integrations or a worker."""
     try:
-        tools = config_plugins(config, runtime_paths).tools
+        tools = tools if tools is not None else live_plugins(config, runtime_paths).tools
         shell = _effective_shell(config, agent_name, tools)
         if shell is None:
             return [f"Add the `shell` tool to `{agent_name}`, because minimal mode reaches every tool through it."]
@@ -77,6 +79,7 @@ def minimal_mode_problems(
     execution_identity: ToolExecutionIdentity,
     *,
     require_api_server: bool = True,
+    tools: ToolRegistry | None = None,
 ) -> list[str]:
     """Return every unmet agent and deployment requirement for one agent scope."""
     try:
@@ -92,7 +95,7 @@ def minimal_mode_problems(
         return [str(exc)]
     endpoint = headless_agent_cli_endpoint(execution_identity)
     problems = [
-        *_shell_problems(config, runtime_paths, agent_name, worker_target),
+        *_shell_problems(config, runtime_paths, agent_name, worker_target, tools=tools),
         *minimal_shell_problems(
             config,
             runtime_paths,
@@ -100,6 +103,7 @@ def minimal_mode_problems(
             worker_target=worker_target,
             require_api_server=require_api_server,
             headless_base_url=endpoint.base_url if endpoint is not None else None,
+            tools=tools,
         ),
     ]
     if execution_identity.channel == "headless" and tool_may_require_approval(
@@ -121,7 +125,7 @@ def minimal_subagent_candidates(
     endpoint = headless_agent_cli_endpoint(caller_identity)
     if caller_identity is not None and caller_identity.channel != "matrix" and endpoint is None:
         return []
-    tools = config_plugins(config, runtime_paths).tools
+    tools = live_plugins(config, runtime_paths).tools
     candidates = []
     for name in agent_names:
         if (
@@ -142,6 +146,7 @@ def minimal_subagent_candidates(
             name,
             worker_target=target,
             headless_base_url=endpoint.base_url if endpoint is not None else None,
+            tools=tools,
         ):
             candidates.append(name)
     return candidates

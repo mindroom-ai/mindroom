@@ -11,6 +11,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, assert_never, cast
 from uuid import uuid4
 
+from mindroom import interactive
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_cli.cli_approval_waits import CliApprovalWaits, CliWaiters
 from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
@@ -120,6 +121,7 @@ from mindroom.reply_presentation import (
     decode_presentation,
     note_segment,
     render_body,
+    with_display_body,
 )
 from mindroom.reply_scope import (
     ReplyWriteRefusedError,
@@ -201,14 +203,36 @@ def _paused_answer() -> PausedAnswer:
     return PausedAnswer(text=segment.text, tool_trace=deepcopy(segment.tool_trace), team_state=segment.team_state)
 
 
-def _paused_presentation(handle: SpanHandle, paused: PausedAttempt, *, waiting_text: str | None) -> Presentation:
-    """Return what a span's reply shows while it waits for approval."""
+@dataclass(frozen=True)
+class _PauseDisplay:
+    """The resumable answer and the safe body and trace its pause actually shows."""
+
+    canonical: Presentation
+    body: str
+    trace: tuple[ToolTraceEntry, ...]
+    frozen_display: Presentation | None
+
+
+def _pause_display(handle: SpanHandle, paused: PausedAttempt, *, waiting_text: str | None) -> _PauseDisplay:
+    """Render the whole pause once, preserving an acknowledged wire body verbatim."""
     # The resume restores this trace even when the pause's Matrix payload hides tools.
-    return handle.presentation(
+    shown = handle.presentation(
         paused.response_text or "",
         tuple(paused.tool_trace),
         team_state=paused.response_presentation_state or None,
         trailing_note=None if waiting_text is None else note_segment(NoteKind.APPROVAL_WAIT, waiting_text),
+    )
+    raw_body, trace = render_body(shown)
+    body = paused.acknowledged_response_text
+    if body is None:
+        text = "" if raw_body == shown.placeholder else raw_body
+        formatted = interactive.parse_and_format_interactive(text, warn_unparsed=False).formatted_text
+        body = interactive.hide_unfinished_interactive(formatted) or waiting_text or AGENT_PLACEHOLDER
+    return _PauseDisplay(
+        canonical=shown,
+        body=body,
+        trace=trace if shown.show_tool_calls else (),
+        frozen_display=None if body == raw_body else with_display_body(shown, body, trace),
     )
 
 
@@ -227,12 +251,13 @@ class _ShownPause:
 
     response_event_id: str | None
     delivery_kind: Literal["sent", "edited"] | None
-    final_visible_body: str | None
-    # The span, its paused presentation, and the stage of the row that shows
-    # it with the continuation (``None`` when its create already showed it).
     handle: SpanHandle
-    reply_pause: Presentation
-    reply_stage: rl.WriteStage | None = None
+    display: _PauseDisplay
+
+    @property
+    def edit_required(self) -> bool:
+        """Whether the pause still needs a row to update the reply."""
+        return self.delivery_kind == "edited"
 
 
 # How a paused reply's state, once its approval ended, ends its turn; one released to replay is not ended.
@@ -370,21 +395,12 @@ class ApprovalContinuationRunner:
                 thread_id=target.resolved_thread_id,
             )
             approval_pending = plan.waiting_text is not None
-            visible_tool_trace = tuple(paused.tool_trace) if show_tool_calls else ()
-            snapshot_text = paused.response_text
-            visible_text = (
-                paused.acknowledged_response_text
-                if paused.acknowledged_response_text is not None
-                else snapshot_text or plan.waiting_text or AGENT_PLACEHOLDER
-            )
             stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
             shown = await self._show_pause(
                 paused,
                 waiting_text=plan.waiting_text,
                 target=target,
-                visible_text=visible_text,
                 stream_status=stream_status,
-                visible_tool_trace=visible_tool_trace,
             )
             response_event_id = shown.response_event_id
             if response_event_id is None:
@@ -448,14 +464,12 @@ class ApprovalContinuationRunner:
             if not await self._pause_reply(
                 shown.handle,
                 draft,
-                shown=shown.reply_pause,
-                stage=shown.reply_stage,
+                display=shown.display,
+                edit_required=shown.edit_required,
                 # A response-local CLI wait keeps its span running while it waits.
                 in_place=paused.cli_call is not None,
                 target=target,
-                text=visible_text,
                 stream_status=stream_status,
-                tool_trace=visible_tool_trace,
             ):
                 msg = "Could not publish the suspended approval response"
                 raise RuntimeError(msg)  # noqa: TRY301
@@ -474,9 +488,9 @@ class ApprovalContinuationRunner:
                 ending=AwaitingApproval(),
                 event_id=response_event_id,
                 is_visible_response=True,
-                final_visible_body=shown.final_visible_body,
+                final_visible_body=shown.display.body if shown.delivery_kind is not None else None,
                 delivery_kind=shown.delivery_kind,
-                tool_trace=visible_tool_trace,
+                tool_trace=shown.display.trace,
                 extra_content={STREAM_STATUS_KEY: stream_status},
             )
         except (asyncio.CancelledError, Exception) as error:
@@ -515,56 +529,48 @@ class ApprovalContinuationRunner:
         *,
         waiting_text: str | None,
         target: MessageTarget,
-        visible_text: str,
         stream_status: str,
-        visible_tool_trace: tuple[ToolTraceEntry, ...],
     ) -> _ShownPause:
         """Show a pause before its continuation exists, or prepare the reply row that shows it."""
         handle = current_span()
         assert handle is not None, "a pause runs in its reply's span"
         shows_text = waiting_text is not None or bool(paused.response_text)
-        initial = SendTextRequest(
-            provenance=TurnOutput(handle.base.turn_restrictions),
-            target=target,
-            response_text=visible_text,
-            extra_content=self._pause_extra_content(
-                stream_status,
-                runtime_model_name=paused.runtime_model_name,
-                handle=handle,
-            ),
-            tool_trace=list(visible_tool_trace) or None,
-        )
         # The reply's records show the pause; its row is written with the continuation.
-        reply_pause = _paused_presentation(handle, paused, waiting_text=waiting_text)
+        display = _pause_display(handle, paused, waiting_text=waiting_text)
         reply = await handle.runtime.store.replies.load(handle.reply_id)
         assert reply is not None, "a span's reply exists while it pauses"
         if reply.event_id is None:
             # The pause is the reply's first visible message, so its create shows it.
             created = await self.deps.delivery_gateway.send_text(
-                replace(initial, reply_write=initial_write(handle, reply_pause, placeholder_only=False)),
+                SendTextRequest(
+                    provenance=TurnOutput(handle.base.turn_restrictions),
+                    target=target,
+                    response_text=display.body,
+                    extra_content=self._pause_extra_content(
+                        stream_status,
+                        runtime_model_name=paused.runtime_model_name,
+                        handle=handle,
+                    ),
+                    tool_trace=list(display.trace) or None,
+                    reply_write=initial_write(
+                        handle,
+                        display.frozen_display or display.canonical,
+                        placeholder_only=False,
+                    ),
+                ),
             )
-            return _ShownPause(created, "sent", visible_text, handle=handle, reply_pause=reply_pause)
+            return _ShownPause(created, "sent", handle, display)
         if not shows_text:
-            return _ShownPause(reply.event_id, None, None, handle=handle, reply_pause=reply_pause)
-        return _ShownPause(
-            reply.event_id,
-            "edited",
-            visible_text,
-            handle=handle,
-            reply_pause=reply_pause,
-            reply_stage=rl.WriteStage.EDIT,
-        )
+            return _ShownPause(reply.event_id, None, handle, display)
+        return _ShownPause(reply.event_id, "edited", handle, display)
 
     async def _advance_reply_pause(
         self,
         target: MessageTarget,
         advance: ApprovalAdvance,
-        paused: PausedAttempt,
         *,
-        visible_text: str,
+        display: _PauseDisplay,
         stream_status: str,
-        tool_trace: tuple[ToolTraceEntry, ...],
-        waiting_text: str | None,
         in_place: bool,
     ) -> tuple[ApprovalContinuation | None, bool]:
         """Advance the continuation and pause the span's reply with the pause row, in one transaction.
@@ -582,11 +588,9 @@ class ApprovalContinuationRunner:
                 advance,
                 target=target,
                 event_id=reply.event_id,
-                shown=_paused_presentation(handle, paused, waiting_text=waiting_text),
+                display=display,
                 in_place=in_place,
-                text=visible_text,
                 stream_status=stream_status,
-                tool_trace=tool_trace,
             )
         except ReplyWriteRefusedError:
             # A Stop committed while the pause was prepared; neither was written.
@@ -651,13 +655,11 @@ class ApprovalContinuationRunner:
         handle: SpanHandle,
         continuation: ApprovalContinuation,
         *,
-        shown: Presentation,
-        stage: rl.WriteStage | None,
+        display: _PauseDisplay,
+        edit_required: bool,
         in_place: bool,
         target: MessageTarget,
-        text: str,
         stream_status: str,
-        tool_trace: tuple[ToolTraceEntry, ...],
     ) -> bool:
         """Pause the span's reply and create the continuation that holds its run, in one transaction.
 
@@ -666,10 +668,10 @@ class ApprovalContinuationRunner:
         permanent refusal fails the approval. A rule that refuses the pause (a
         Stop committed while it was prepared) raises ``ReplyWriteRefusedError``.
         """
-        if stage is None:
+        if not edit_required:
             return await self.deps.delivery_gateway.pause_shown_reply(
                 handle,
-                pause_decision(handle, shown, in_place=in_place, stage=None),
+                pause_decision(handle, display.canonical, in_place=in_place, stage=None),
                 enqueue=partial(self.deps.approval_store.pause_for_approval, continuation),
             )
         shown_now = await self._edit_pause_row(
@@ -677,11 +679,9 @@ class ApprovalContinuationRunner:
             continuation,
             target=target,
             event_id=continuation.response_event_id,
-            shown=shown,
+            display=display,
             in_place=in_place,
-            text=text,
             stream_status=stream_status,
-            tool_trace=tool_trace,
         )
         return shown_now or await self.deps.approval_store.approval_continuation(continuation.approval_id) is not None
 
@@ -692,11 +692,9 @@ class ApprovalContinuationRunner:
         *,
         target: MessageTarget,
         event_id: str,
-        shown: Presentation,
+        display: _PauseDisplay,
         in_place: bool,
-        text: str,
         stream_status: str,
-        tool_trace: tuple[ToolTraceEntry, ...],
     ) -> bool:
         """Edit the paused reply with its pause row, recorded with the continuation ``hold`` creates or advances.
 
@@ -707,21 +705,22 @@ class ApprovalContinuationRunner:
             runtime_model_name=hold.runtime_model_name,
             handle=handle,
         )
-        if (ai_run := handle.ai_run_progress.payload(fallback_model=handle.reply_model)) is not None:
-            shown = replace(shown, ai_run=ai_run)
+        shown = handle.with_live_ai_run(display.canonical)
+        frozen_display = None if display.frozen_display is None else handle.with_live_ai_run(display.frozen_display)
         return await self.deps.delivery_gateway.edit_text(
             EditTextRequest(
                 provenance=TurnOutput(handle.base.turn_restrictions),
                 target=target,
                 event_id=event_id,
-                new_text=text,
+                new_text=display.body,
                 extra_content=extra_content,
-                tool_trace=list(tool_trace) or None,
+                tool_trace=list(display.trace) or None,
                 reply_write=pause_write(
                     handle,
                     shown,
                     in_place=in_place,
                     enqueue=partial(self.deps.approval_store.pause_for_approval, hold),
+                    frozen_display=frozen_display,
                 ),
             ),
         )
@@ -767,8 +766,9 @@ class ApprovalContinuationRunner:
             thread_id=target.resolved_thread_id,
         )
         approval_pending = plan.waiting_text is not None
-        visible_tool_trace = tuple(paused.tool_trace) if current.show_tool_calls else ()
-        visible_text = paused.response_text or plan.waiting_text or AGENT_PLACEHOLDER
+        handle = current_span()
+        assert handle is not None, "a chained pause runs in its reply's span"
+        display = _pause_display(handle, paused, waiting_text=plan.waiting_text)
         stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
         advance = ApprovalAdvance(
             approval_id=current.approval_id,
@@ -784,11 +784,8 @@ class ApprovalContinuationRunner:
         publishing, shown_with_pause = await self._advance_reply_pause(
             target,
             advance,
-            paused,
-            visible_text=visible_text,
+            display=display,
             stream_status=stream_status,
-            tool_trace=visible_tool_trace,
-            waiting_text=plan.waiting_text,
             in_place=in_place,
         )
         if publishing is None:
@@ -808,8 +805,8 @@ class ApprovalContinuationRunner:
             await self._request_failure(publishing, _error(failure_reason))
             raise
         return _ApprovalPausePresentation(
-            response_text=visible_text,
-            tool_trace=visible_tool_trace,
+            response_text=display.body,
+            tool_trace=display.trace,
             approval_pending=approval_pending,
         )
 
@@ -1412,7 +1409,11 @@ class ApprovalContinuationRunner:
             msg = "Approval continuation execution identity no longer matches its target"
             raise RuntimeError(msg)
         # The resumed run's calls read as its turn's did: shown only where its reply shows them and the turn is not quiet.
-        tool_context = replace(tool_context, tool_calls_shown=continuation.show_tool_calls and not request.quiet)
+        tool_context = replace(
+            tool_context,
+            tool_calls_shown=continuation.show_tool_calls and not request.quiet,
+            _matrix_reply_available=request.contact is None and not request.quiet,
+        )
         if cli_approval_handler is not None:
             tool_context = replace(tool_context, cli_approval_handler=cli_approval_handler)
         # The agent's or team's new runs get the hook's instructions and, after them, a silent schedule's quiet-delivery
