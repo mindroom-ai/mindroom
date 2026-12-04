@@ -530,7 +530,7 @@ def test_lookup_reserves_its_runtime_name(tmp_path: Path, monkeypatch: pytest.Mo
     assert _NAME not in _build_prompt(build)
 
 
-@pytest.mark.parametrize("surface", ["empty", "filtered", "disabled", "narrowed", "deferred-removed"])
+@pytest.mark.parametrize("surface", ["empty", "filtered", "narrowed", "deferred-removed"])
 def test_lookup_and_mark_version_follow_the_surface(tmp_path: Path, store: ConversationStore, surface: str) -> None:
     """A reduced build advertises v1 if it cannot offer lookup, without rewriting existing marks."""
     raw = _base_config_data()
@@ -541,7 +541,6 @@ def test_lookup_and_mark_version_follow_the_surface(tmp_path: Path, store: Conve
     build = _code_agent(
         _validated_config(tmp_path, raw),
         tmp_path,
-        disable_runtime_capabilities=surface == "disabled",
         tool_function_filter=lambda function: function.name != blocked,
         tool_names=("sleep",) if surface == "narrowed" else None,
         delegation_depth=int(surface == "narrowed"),
@@ -551,7 +550,7 @@ def test_lookup_and_mark_version_follow_the_surface(tmp_path: Path, store: Conve
     assert not build.request_template.deferred_tools.names
     version = offered_tool_output_version(build.spec)
     assert version == (2 if offered else 1)
-    if surface == "disabled":
+    if surface == "empty":
         session = _seed(store, marks={"a": 1, "b": 2})
         marks = update_pruned_tool_outputs(
             store,

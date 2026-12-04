@@ -1112,7 +1112,6 @@ depends_on = [
     "mindroom.delegation.state",
     "mindroom.path_confinement",
     "mindroom.tool_system.agent_tool_calls",
-    "mindroom.agent_descriptions",
     "mindroom.constants",
     "mindroom.custom_tools.attachments",
     "mindroom.custom_tools.code_mode",
@@ -1172,7 +1171,6 @@ depends_on = [
 path = "mindroom.agent_descriptions"
 depends_on = ["mindroom.tool_system.agent_tools"]
 visibility = [
-    "mindroom.agents",
     "mindroom.custom_tools.delegate",
     "mindroom.custom_tools.matrix_agent_discovery",
     "mindroom.routing",
@@ -10770,7 +10768,6 @@ from = ["mindroom.history.summary_call"]
 expose = [
     "agent_build_can_overlap_file_memory",
     "create_agent",
-    "describe_agent",
     "ensure_default_agent_workspaces",
     "non_resumable_alias_refusal_message",
     "team_background_jobs",
