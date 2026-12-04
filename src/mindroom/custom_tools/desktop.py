@@ -1461,6 +1461,8 @@ def _stateful_action_parameters(action: str, app_id: str, arguments: _AppArgumen
             continue
         if name == "modifiers" and action in {"click", "click_element"} and isinstance(value, list) and not value:
             continue
+        if name == "pages" and action not in {"scroll", "scroll_element"} and type(value) is int and value == 1:
+            continue
         raw["format" if name == "paste_format" else name] = value
     return {"app": app_id, "state_id": current_state_id, **normalize_gui_control_action(action, raw)}
 

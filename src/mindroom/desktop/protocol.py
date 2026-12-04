@@ -48,51 +48,35 @@ MAX_WINDOW_ID = 0xFFFFFFFF
 MAX_BATCH_STEPS = 10
 MAX_BATCH_STEP_WAIT_MS = 2_000
 MAX_BATCH_TOTAL_WAIT_MS = 3_000
-BATCH_STEP_ACTIONS = (
-    "click_element",
-    "set_value",
-    "scroll_element",
-    "perform_action",
-    "select_text",
-    "click",
-    "double_click",
-    "hover",
-    "drag",
-    "type_text",
-    "paste",
-    "scroll",
-    "keypress",
-    "wait",
-    "wait_for",
-)
-_BATCH_STEP_ACTION_SET = frozenset(BATCH_STEP_ACTIONS)
-DESKTOP_SEMANTIC_CONTROL_ACTIONS = frozenset(
-    {"click_element", "set_value", "scroll_element", "perform_action", "select_text"},
-)
-DESKTOP_FALLBACK_CONTROL_ACTIONS = frozenset(
-    {"click", "double_click", "hover", "drag", "type_text", "paste", "scroll", "keypress"},
-)
-DESKTOP_GUI_CONTROL_ACTIONS = DESKTOP_SEMANTIC_CONTROL_ACTIONS | DESKTOP_FALLBACK_CONTROL_ACTIONS
-_GUI_ACTION_ALLOWED_KEYS: dict[str, frozenset[str]] = {
-    "click_element": frozenset({"element_ref", "element_index", "click_count", "modifiers"}),
-    "set_value": frozenset({"element_ref", "element_index", "value"}),
-    "scroll_element": frozenset({"element_ref", "element_index", "direction", "pages"}),
-    "perform_action": frozenset({"element_ref", "element_index", "action_name"}),
-    "select_text": frozenset({"element_ref", "element_index", "text", "start", "end"}),
-    "click": frozenset({"x", "y", "button", "click_count", "modifiers"}),
-    "double_click": frozenset({"x", "y", "button"}),
-    "hover": frozenset({"x", "y"}),
-    "drag": frozenset({"start_x", "start_y", "end_x", "end_y", "duration_ms"}),
-    "type_text": frozenset({"text", "element_ref", "element_index"}),
-    "paste": frozenset({"text", "format", "element_ref", "element_index"}),
-    "scroll": frozenset({"direction", "pages", "x", "y", "element_ref", "element_index"}),
-    "keypress": frozenset({"keys", "element_ref", "element_index"}),
+_GUI_ACTION_SPECS: dict[str, tuple[Literal["semantic", "pointer", "input"], frozenset[str]]] = {
+    "click_element": ("semantic", frozenset({"element_ref", "element_index", "click_count", "modifiers"})),
+    "set_value": ("semantic", frozenset({"element_ref", "element_index", "value"})),
+    "scroll_element": ("semantic", frozenset({"element_ref", "element_index", "direction", "pages"})),
+    "perform_action": ("semantic", frozenset({"element_ref", "element_index", "action_name"})),
+    "select_text": ("semantic", frozenset({"element_ref", "element_index", "text", "start", "end"})),
+    "click": ("pointer", frozenset({"x", "y", "button", "click_count", "modifiers"})),
+    "double_click": ("pointer", frozenset({"x", "y", "button"})),
+    "hover": ("pointer", frozenset({"x", "y"})),
+    "drag": ("pointer", frozenset({"start_x", "start_y", "end_x", "end_y", "duration_ms"})),
+    "type_text": ("input", frozenset({"text", "element_ref", "element_index"})),
+    "paste": ("input", frozenset({"text", "format", "element_ref", "element_index"})),
+    "scroll": ("input", frozenset({"direction", "pages", "x", "y", "element_ref", "element_index"})),
+    "keypress": ("input", frozenset({"keys", "element_ref", "element_index"})),
 }
 _BATCH_GUI_EXTRA_KEYS = frozenset({"action", "state_id"})
 _BATCH_NON_GUI_ALLOWED_KEYS: dict[str, frozenset[str]] = {
     "wait": frozenset({"action", "ms"}),
     "wait_for": frozenset({"action", "text", "role", "state", "timeout_ms", "window_id"}),
 }
+BATCH_STEP_ACTIONS: tuple[str, ...] = (*_GUI_ACTION_SPECS, *_BATCH_NON_GUI_ALLOWED_KEYS)
+_BATCH_STEP_ACTION_SET = frozenset(BATCH_STEP_ACTIONS)
+DESKTOP_SEMANTIC_CONTROL_ACTIONS = frozenset(
+    action for action, (kind, _) in _GUI_ACTION_SPECS.items() if kind == "semantic"
+)
+DESKTOP_FALLBACK_CONTROL_ACTIONS = frozenset(
+    action for action, (kind, _) in _GUI_ACTION_SPECS.items() if kind != "semantic"
+)
+DESKTOP_GUI_CONTROL_ACTIONS = frozenset(_GUI_ACTION_SPECS)
 _GUI_BUTTONS = frozenset({"left", "middle", "right"})
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 MAX_SHELL_OUTPUT_BYTES = 10 * 1024 * 1024
@@ -372,10 +356,11 @@ def normalize_gui_control_action(
     batch_step_index: int | None = None,
 ) -> dict[str, object]:
     """Validate and normalize one desktop GUI control action for standalone, batch, or helper execution."""
-    allowed_base = _GUI_ACTION_ALLOWED_KEYS.get(action)
-    if allowed_base is None:
+    spec = _GUI_ACTION_SPECS.get(action)
+    if spec is None:
         msg = f"Unsupported desktop GUI action: {action}."
         raise DesktopProtocolError(msg)
+    kind, allowed_base = spec
     allowed = (allowed_base if allow_element_ref else allowed_base - {"element_ref"}) | allowed_extra_keys
     unexpected = sorted(set(parameters) - allowed)
     if unexpected:
@@ -387,9 +372,9 @@ def normalize_gui_control_action(
         msg = f"{label}: {', '.join(unexpected)}."
         raise DesktopProtocolError(msg)
     ctx = _gui_parse_context(allow_element_ref=allow_element_ref, batch_step_index=batch_step_index)
-    if action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
+    if kind == "semantic":
         return _normalize_semantic_gui_action(action, parameters, ctx)
-    if action in {"click", "double_click", "hover", "drag"}:
+    if kind == "pointer":
         return _normalize_pointer_gui_action(action, parameters, ctx)
     return _normalize_input_gui_action(action, parameters, ctx)
 
