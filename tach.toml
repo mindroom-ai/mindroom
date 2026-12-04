@@ -7398,7 +7398,7 @@ depends_on = [
 visibility = [
     "mindroom.desktop.local_browser",
     "mindroom.desktop.local_browser_actions",
-    "mindroom.desktop.native_host",
+    "mindroom.desktop.native_host_slots",
 ]
 
 [[modules]]
@@ -13970,13 +13970,14 @@ depends_on = [
 [[modules]]
 path = "mindroom.desktop.native_host"
 depends_on = [
+    "mindroom.desktop.account_key",
     "mindroom.desktop.bridge_session",
     "mindroom.desktop.browser_extension_hub",
     "mindroom.desktop.command_journal",
-    "mindroom.desktop.local_browser_runtime",
     "mindroom.desktop.local_dashboard",
     "mindroom.desktop.login_method",
     "mindroom.desktop.native_config",
+    "mindroom.desktop.native_host_slots",
     "mindroom.desktop.native_protocol",
     "mindroom.desktop.pairing_client",
     "mindroom.desktop.protocol",
@@ -13985,6 +13986,22 @@ depends_on = [
     "mindroom.desktop.startup_errors",
     "mindroom.file_locks",
 ]
+
+[[modules]]
+path = "mindroom.desktop.account_key"
+depends_on = []
+
+[[modules]]
+path = "mindroom.desktop.native_host_slots"
+depends_on = [
+    "mindroom.desktop.account_key",
+    "mindroom.desktop.command_journal",
+    "mindroom.desktop.local_browser_runtime",
+    "mindroom.desktop.native_config",
+    "mindroom.desktop.native_protocol",
+    "mindroom.desktop.session",
+]
+visibility = ["mindroom.desktop.native_host"]
 
 [[modules]]
 path = "mindroom.desktop.local_dashboard"

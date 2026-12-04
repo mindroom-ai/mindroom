@@ -33,7 +33,7 @@ from mindroom.matrix.cross_signing import ensure_agent_cross_signing
 from mindroom.matrix.users import AgentMatrixUser
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -245,8 +245,9 @@ async def login_desktop_client(
     login_token: str | None = None,
     http_headers: Mapping[str, str] | None = None,
     cloudflare_access: bool = False,
+    select_paths: Callable[[DesktopMatrixSession], RuntimePaths] | None = None,
 ) -> tuple[DesktopOwnedSession, DesktopMatrixSession]:
-    """Exchange credentials without crypto, then open their single durable owner."""
+    """Exchange credentials before selecting storage and opening their single durable owner."""
     if (password is None) == (login_token is None):
         msg = "Desktop Matrix login requires exactly one password or SSO login token."
         raise DesktopSessionError(msg)
@@ -284,7 +285,7 @@ async def login_desktop_client(
         await credentials.close()
     owner = await _open_owned_session(
         session,
-        runtime_paths=runtime_paths,
+        runtime_paths=select_paths(session) if select_paths is not None else runtime_paths,
         http_headers=http_headers,
         allow_create=True,
     )
@@ -357,7 +358,7 @@ def _load_or_create_transport_binding(path: Path, session: DesktopMatrixSession)
         return binding
     # Persist consumer identity before adoption. A crash here leaves an unfinished
     # binding that the same consumer can complete on its next open.
-    binding: dict[str, object] = {"v": 1, **identity, "consumer_id": str(uuid4()), "stream_id": None}
+    binding = {"v": 1, **identity, "consumer_id": str(uuid4()), "stream_id": None}
     write_json_file_durable(path, binding, strict_atomic_replace=True)
     return binding
 

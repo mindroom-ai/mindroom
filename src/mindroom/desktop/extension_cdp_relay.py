@@ -98,6 +98,8 @@ class ExtensionCDPRelay:
         self._submitted_attachment: asyncio.Task[_TabSession] | None = None
         self._invalidated = False
         self._tab_sessions: dict[int, _TabSession] = {}
+        self._attached_tab_ids: set[int] = set()
+        self._retire_registration: Callable[[], tuple[set[int], ...]] | None = None
         self._session_to_tab: dict[str, int] = {}
         self._target_to_tab: dict[str, int] = {}
         self._child_sessions: dict[str, _ChildSession] = {}
@@ -136,7 +138,10 @@ class ExtensionCDPRelay:
         await runner.setup()
         try:
             await web.TCPSite(runner, "127.0.0.1", 0).start()
-            self._port, self._runner = _bound_port(runner), runner
+            async with self._peer.relay_retirement:
+                self._require_current()
+                self._port, self._runner = _bound_port(runner), runner
+                self._retire_registration = self._hub.register_relay(self._peer, self._attached_tab_ids)
         except BaseException:
             await runner.cleanup()
             raise
@@ -164,19 +169,33 @@ class ExtensionCDPRelay:
                 for site in self._runner.sites:
                     with suppress(Exception):
                         await site.stop()
-            if self._peer.connected:
-                async with self._peer.relay_retirement:
-                    return await self._detach_all(close_agent_tabs=close_agent_tabs)
-            return frozenset()
+            async with self._peer.relay_retirement:
+                others = self._unregister()
+                if not self._peer.connected:
+                    return frozenset()
+                if others:
+                    await self._detach_own_tabs(others)
+                    return frozenset()
+                return await self._detach_all(close_agent_tabs=close_agent_tabs)
         finally:
+            self._unregister()
             await self._close_transport()
 
+    def _unregister(self) -> tuple[set[int], ...]:
+        retire, self._retire_registration = self._retire_registration, None
+        return retire() if retire is not None else ()
+
+    async def _detach_own_tabs(self, others: tuple[set[int], ...]) -> None:
+        # Do not remove based on cached agent ownership: the user may have kept the tab in Chrome.
+        # The last relay's detachAll can safely ask the worker to close still-owned agent tabs.
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
+                for tab_id in sorted(self._attached_tab_ids):
+                    if not any(tab_id in tabs for tabs in others):
+                        with suppress(ExtensionRPCError, OSError):
+                            await self._peer.request("tabs.detach", {"tabId": tab_id})
+
     async def _detach_all(self, *, close_agent_tabs: bool) -> frozenset[int]:
-        # Old workers snapshot only completed attachments. Settle admitted setup before detaching.
-        if self._peer.connected and (setup := self._submitted_attachment) is not None:
-            await asyncio.wait((setup,))
-        if not self._peer.connected:
-            return frozenset()
         # Older workers drop ownership before Chrome confirms removal. Detach only on those peers.
         close_agent_tabs = close_agent_tabs and not is_extension_version_outdated(
             self._peer.extension_version,
@@ -216,6 +235,7 @@ class ExtensionCDPRelay:
         ):
             mapping.clear()
         self._browser_sessions.clear()
+        self._attached_tab_ids.clear()
 
     def _require_current(self) -> None:
         if self._stopped or self._invalidated or not self._peer.connected:
@@ -265,13 +285,8 @@ class ExtensionCDPRelay:
 
         def register(result: object, error: ExtensionRPCError | None) -> None:
             nonlocal attached
-            if (
-                not (self._stopped or self._invalidated)
-                and error is None
-                and isinstance(result, dict)
-                and (method != "tabs.attach" or result.get("tabId") == params["tabId"])
-            ):
-                attached = self._attach_from_payload(result, announce=method == "tabs.create")
+            if error is None and isinstance(result, dict):
+                attached = self._register_rpc_attachment(method, params.get("tabId"), result)
 
         def admit() -> None:
             if before_send is not None:
@@ -279,7 +294,8 @@ class ExtensionCDPRelay:
             self._submitted_attachment = asyncio.current_task()  # Under the peer's write lock.
 
         async def setup() -> _TabSession:
-            async with self._attach_gate:
+            # Serialize physical attachment with retirement so no sibling can attach a tab as it is detached.
+            async with self._attach_gate, self._peer.relay_retirement:
                 self._require_current()
                 if method == "tabs.attach" and (existing := self._tab_sessions.get(params["tabId"])) is not None:
                     if self._auto_attach:
@@ -295,6 +311,21 @@ class ExtensionCDPRelay:
                 return attached
 
         return await self._await_attachment(setup())
+
+    def _register_rpc_attachment(
+        self,
+        method: str,
+        requested_tab: object,
+        result: dict[str, Any],
+    ) -> _TabSession | None:
+        tab_id = result.get("tabId")
+        if not _is_int(tab_id) or (method == "tabs.attach" and tab_id != requested_tab):
+            return None
+        # A sent attach can still complete during stop; own it for scoped cleanup without publishing a Page.
+        self._attached_tab_ids.add(tab_id)
+        if self._stopped or self._invalidated:
+            return None
+        return self._attach_from_payload(result, announce=method == "tabs.create")
 
     async def _await_attachment(self, setup: Coroutine[Any, Any, _TabSession]) -> _TabSession:
         def settled(done: asyncio.Task[_TabSession]) -> None:
@@ -415,6 +446,7 @@ class ExtensionCDPRelay:
             **({"openerId": opener_target_id} if opener_target_id else {}),
         }
         session = _TabSession(chrome_tab_id, f"mr-tab-{uuid4().hex[:16]}", target_id, normalized, agent_created=owned)
+        self._attached_tab_ids.add(chrome_tab_id)
         self._tab_sessions[chrome_tab_id] = session
         self._session_to_tab[session.session_id] = chrome_tab_id
         self._target_to_tab[target_id] = chrome_tab_id
@@ -478,6 +510,7 @@ class ExtensionCDPRelay:
         return next((child for child in reversed(self._child_sessions.values()) if child.target_id == target_id), None)
 
     def _cleanup_and_detach_tab(self, chrome_tab_id: int) -> None:
+        self._attached_tab_ids.discard(chrome_tab_id)
         if (session := self._tab_sessions.pop(chrome_tab_id, None)) is None:
             return
         self._session_to_tab.pop(session.session_id, None)
@@ -571,8 +604,8 @@ class ExtensionCDPRelay:
             if parent_session_id is None:
                 async with self._attach_gate:
                     self._auto_attach = True
-                    for session in list(self._tab_sessions.values()):
-                        self._emit_attached(session)
+                    for attached in list(self._tab_sessions.values()):
+                        self._emit_attached(attached)
             return {}
         if method in {"Target.setDiscoverTargets", "Browser.setDownloadBehavior"}:
             return {}

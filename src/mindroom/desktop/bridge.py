@@ -986,9 +986,11 @@ class DesktopBridge:
                 self.shell.revoke(controller_key=key)
         return self.local_status()
 
-    async def stop(self) -> None:
-        """Fence admission, settle active work, and give recorded replies a bounded final delivery."""
+    def fence(self) -> None:
+        """Synchronously end admission, control and shell access before teardown waits."""
         with self._control_lock:
+            if not self._accepting:
+                return
             self._accepting = False
             for operation, key in self._active_controls.items():
                 if (
@@ -1002,7 +1004,12 @@ class DesktopBridge:
                 parked.cancel()
         self.revoke_local_control()
         if self.shell is not None:
-            # Pending approval can otherwise hold the shell lane until the command expires.
+            self.shell.fence()
+
+    async def stop(self) -> None:
+        """Fence admission, settle active work, and give recorded replies a bounded final delivery."""
+        self.fence()
+        if self.shell is not None:
             await self.shell.close()
         async with self._execution_lock, self._shell_start_lock:
             try:

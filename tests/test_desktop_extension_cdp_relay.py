@@ -2287,3 +2287,40 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
             assert {"/user", "/agent-kept"} <= remaining_paths
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_shared_peer_relay_stop_detaches_only_its_exclusive_tabs() -> None:
+    """The shared attachment and the second relay survive retirement of the first."""
+    writer = Mock(is_closing=lambda: False, drain=AsyncMock())
+    peer = ExtensionPeer("shared", writer, extension_version="1.2.1")
+    hub = BrowserExtensionHub()
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def respond(frame: bytes) -> None:
+        sent = json.loads(frame[4:])
+        method, params = sent["method"], sent["params"]
+        calls.append((method, params))
+        result = {}
+        if method == "tabs.attach":
+            tab_id = params["tabId"]
+            result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}}
+        peer.resolve_response(sent["id"], {"result": result})
+
+    writer.write.side_effect = respond
+    first, second = ExtensionCDPRelay(hub, peer), ExtensionCDPRelay(hub, peer)
+    try:
+        await first.start()
+        await second.start()
+        for relay, tabs in ((first, [1, 2]), (second, [2, 3])):
+            for tab_id in tabs:
+                await relay.attach_tab(tab_id, before_send=lambda: None)
+        calls.clear()
+        await first.stop(close_agent_tabs=True)
+        assert calls == [("tabs.detach", {"tabId": 1})]
+        await second.attach_tab(2, before_send=lambda: None)
+        assert calls == [("tabs.detach", {"tabId": 1})]  # The shared attachment needed no new RPC.
+        await second.stop(close_agent_tabs=True)
+        assert calls[-1] == ("tabs.detachAll", {"closeAgentTabs": True})
+    finally:
+        await asyncio.gather(first.stop(), second.stop())

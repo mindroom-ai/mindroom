@@ -254,7 +254,7 @@ def _host(tmp_path: Path, runtime: FakeRuntime | None = None, **dependencies: An
 
 def test_hello_and_status_advertise_the_same_capabilities(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    capabilities = ["observe", "control", "browser", "files", "shell"]
+    capabilities = ["observe", "control", "browser", "files", "shell", "multi_account"]
     assert host.hello()["capabilities"] == capabilities
     assert host.status()["capabilities"] == capabilities
 

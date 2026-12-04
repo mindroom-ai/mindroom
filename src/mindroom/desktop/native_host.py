@@ -13,8 +13,9 @@ import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
+from typing import TYPE_CHECKING, BinaryIO, cast
 
+from mindroom.desktop.account_key import desktop_account_key, is_desktop_account_key, normalize_homeserver_url
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 from mindroom.desktop.command_journal import (
     DesktopCommandJournalError,
@@ -35,6 +36,13 @@ from mindroom.desktop.native_config import (
     new_pairing_id,
     save_native_config,
 )
+from mindroom.desktop.native_host_slots import (
+    DesktopAccountSlot,
+    DesktopAccountSlots,
+    NativeBridgeRuntimeProtocol,
+    browser_runtime_available,
+    saved_session_identity,
+)
 from mindroom.desktop.native_protocol import (
     MAX_NATIVE_INPUT_BYTES,
     NATIVE_PROTOCOL_VERSION,
@@ -53,10 +61,12 @@ if TYPE_CHECKING:
     from mindroom.desktop.bridge import DesktopBridge
     from mindroom.desktop.bridge_session import DesktopBridgeSession, DesktopBridgeSessionDeps
     from mindroom.desktop.browser_contract import BrowserProvider
+    from mindroom.desktop.session import DesktopMatrixSession
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
-_CAPABILITIES = ("observe", "control", "browser", "files", "shell")
+_CAPABILITIES = ("observe", "control", "browser", "files", "shell", "multi_account")
+_DEVICE_ACTIONS = frozenset({"status", "dashboard_configuration", "import_setup", "request_permission"})
 _MAX_REGULAR_NATIVE_REQUESTS = 4
 _MAX_STOP_NATIVE_REQUESTS = 1
 _IMMEDIATE_NATIVE_ACTIONS = frozenset(
@@ -74,47 +84,9 @@ _IMMEDIATE_NATIVE_ACTIONS = frozenset(
 )
 
 
-class _NativeBridgeRuntimeProtocol(Protocol):
-    """Bridge operations exposed to the local coordinator."""
-
-    async def start(self) -> None: ...
-    async def stop(self) -> None: ...
-    def status(self) -> dict[str, object]: ...
-    def grant_control(
-        self,
-        duration_seconds: int | None = None,
-        *,
-        computer: bool = False,
-        controller_key: str | None = None,
-    ) -> dict[str, object]: ...
-    def revoke_control(self, *, controller_key: str | None = None) -> dict[str, object]: ...
-    def decide_shell(
-        self,
-        approval_id: str,
-        *,
-        approved: bool,
-        auto_approve_seconds: int,
-        auto_approve_until_revoked: bool = False,
-    ) -> dict[str, object]: ...
-    def grant_shell(
-        self,
-        duration_seconds: int | None = None,
-        *,
-        until_revoked: bool = False,
-        controller_key: str | None = None,
-    ) -> dict[str, object]: ...
-    def revoke_shell(self, *, controller_key: str | None = None) -> dict[str, object]: ...
-    def kill_shell_handle(self, handle: str) -> dict[str, object]: ...
-    async def verify_controller(self, entry: NativeControllerEntry) -> None: ...
-    def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]: ...
-    async def pair_controller(self, controller: PinnedMatrixDevice, *, code: str) -> dict[str, str]: ...
-    async def connect_browser(self) -> None: ...
-    async def disconnect_browser(self) -> None: ...
-
-
 type _LoginHandler = Callable[[RuntimePaths, dict[str, object]], Awaitable[dict[str, object]]]
 type _PairHandler = Callable[[RuntimePaths, NativeDesktopConfig, dict[str, object]], Awaitable[dict[str, object]]]
-type _RuntimeFactory = Callable[[RuntimePaths, NativeDesktopConfig], _NativeBridgeRuntimeProtocol]
+type _RuntimeFactory = Callable[[RuntimePaths, NativeDesktopConfig], NativeBridgeRuntimeProtocol]
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,15 +113,11 @@ class NativeDesktopHost:
         self._helper_version = helper_version
         self._dependencies = dependencies or NativeHostDependencies()
         self._lock = asyncio.Lock()
-        self._runtime: _NativeBridgeRuntimeProtocol | None = None
-        self._startup_task: asyncio.Task[None] | None = None
+        self._slots = DesktopAccountSlots(runtime_paths)
         self._host_lock_fd: int | None = None
-        self._helper_state = "running"
-        self._last_error: dict[str, object] | None = None
-        self._pairing_state = "unpaired"
-        self._config: NativeDesktopConfig | None = None
-        self._config_error: dict[str, object] | None = None
-        self._config_error_revision = 0
+        self._config_mutations = 0
+        self._shutting_down = False
+        self._helper_stopped = False
         if self._dependencies.extension_hub is not None:
             self._extension_hub = self._dependencies.extension_hub
             self._owns_extension_hub = False
@@ -159,7 +127,14 @@ class NativeDesktopHost:
                 socket_path=Path(raw_socket).expanduser() if raw_socket else None,
             )
             self._owns_extension_hub = True
-        self._refresh_config()
+
+    @property
+    def _runtime(self) -> NativeBridgeRuntimeProtocol | None:
+        return self._slots.primary().runtime
+
+    @_runtime.setter
+    def _runtime(self, runtime: NativeBridgeRuntimeProtocol | None) -> None:
+        self._slots.primary().runtime = runtime
 
     @property
     def extension_hub(self) -> BrowserExtensionHub:
@@ -177,25 +152,6 @@ class NativeDesktopHost:
         """Subscribe to live status changes such as browser extension peer connect/disconnect/pause updates."""
         return self._extension_hub.add_status_listener(callback)
 
-    def _refresh_config(self) -> None:
-        """Follow terminal edits while stopped without changing a running bridge's authority."""
-        if self._runtime is not None or self._startup_task is not None:
-            return
-        try:
-            config = load_native_config(native_config_path(self._runtime_paths.storage_root))
-        except NativeConfigError as exc:
-            self._config = None
-            self._config_error_revision = exc.revision
-            self._config_error = (
-                NativeProtocolError(exc.code, str(exc)).to_payload() if exc.code != "configuration_missing" else None
-            )
-        else:
-            if self._config is not None and _primary_controller(self._config) != _primary_controller(config):
-                self._pairing_state = "unpaired"
-            self._config = config
-            self._config_error = None
-            self._config_error_revision = 0
-
     def hello(self) -> dict[str, object]:
         """Return the first process record."""
         return {
@@ -207,98 +163,29 @@ class NativeDesktopHost:
         }
 
     def status(self) -> dict[str, object]:
-        """Return complete redacted process state."""
-        self._refresh_config()
-        config = self._config
-        session_state, session_identity = _saved_session_identity(self._runtime_paths)
-        runtime_status = self._runtime.status() if self._runtime is not None else {}
-        if isinstance(opened := runtime_status.get("session"), dict):
-            # A running bridge keeps the session it opened, whatever a later login saved.
-            session_state, session_identity = "ready", cast("dict[str, str]", opened)
-        gui_mode = str(runtime_status.get("gui_mode", "stopped"))
-        bridge_state = (
-            gui_mode if gui_mode in {"stopped", "observe_only", "control", "stopping", "faulted"} else "faulted"
-        )
-        if self._helper_state == "stopping":
-            bridge_state = "stopping"
-        browser_configured = bool(config and config.browser.enabled)
-        primary = _primary_controller(config)
-        raw_shell = runtime_status.get(
-            "shell",
-            {
-                "enabled": bool(config and config.shell.enabled),
-                "pending": None,
-                "auto_approve_remaining_seconds": 0,
-                "auto_approve_until_revoked": False,
-                "active_request_id": None,
-                "handles": [],
-            },
-        )
-        shell_status_payload = dict(cast("dict[str, object]", raw_shell))
-        shell_status_payload["ready"] = bool(shell_status_payload.get("enabled")) and bridge_state in {
-            "observe_only",
-            "control",
+        """Project per-account status with a deterministic legacy-compatible primary."""
+        self._slots.discover_legacy_identity()
+        extension_summary = self._extension_hub.status_summary()
+        accounts = {
+            key: {"account_key": key, **slot.status(extension_summary)}
+            for key, slot in sorted(self._slots.accounts.items())
         }
-        shell_status_payload["controllers"] = _shell_controllers_status(config, runtime_status)
+        primary = self._slots.primary()
+        top_level = (
+            {key: value for key, value in accounts[primary.account_key].items() if key != "account_key"}
+            if primary.account_key is not None
+            else primary.status(extension_summary)
+        )
+        state = "stopping" if self._shutting_down else "stopped" if self._helper_stopped else primary.state
+        helper = {"state": state, "version": self._helper_version}
+        permissions = _permission_status()
         return {
-            "config": {
-                "state": "ready" if config is not None else ("invalid" if self._config_error else "missing"),
-                "revision": config.revision if config is not None else self._config_error_revision,
-                "enabled": config.enabled if config is not None else False,
-                "controller_user_id": primary.user_id if primary is not None else None,
-                "controller_device_id": primary.device_id if primary is not None else None,
-                "allowed_requester_ids": list(config.allowed_requester_ids) if config is not None else [],
-                "allowed_agent_names": list(config.allowed_agent_names) if config is not None else [],
-                "controllers": [
-                    {
-                        "controller_key": controller_journal_key(entry.controller),
-                        "user_id": entry.controller.user_id,
-                        "device_id": entry.controller.device_id,
-                        "ed25519": entry.controller.ed25519,
-                        "allowed_requester_ids": list(entry.allowed_requester_ids),
-                        "allowed_agent_names": list(entry.allowed_agent_names),
-                        "pairing_id": entry.pairing_id,
-                    }
-                    for entry in (config.controllers if config is not None else ())
-                ],
-                "allowed_app_ids": list(config.allowed_app_ids) if config is not None else [],
-                "file_roots": [str(root) for root in config.files.roots] if config is not None else [],
-                "shell_enabled": config.shell.enabled if config is not None else False,
-            },
-            "pairing": {
-                "state": self._pairing_state,
-                "session_state": session_state,
-                "homeserver": session_identity.get("homeserver"),
-                "user_id": session_identity.get("user_id"),
-                "device_id": session_identity.get("device_id"),
-                "controller_fingerprint": primary.ed25519 if primary is not None else None,
-            },
-            "helper": {"state": self._helper_state, "version": self._helper_version},
-            "bridge": {
-                "state": bridge_state,
-                "active_action": runtime_status.get("active_action"),
-                "last_error": runtime_status.get("last_error", self._config_error or self._last_error),
-            },
-            "authority": {
-                "control_available": bool(runtime_status.get("control_available", False)),
-                "lease_remaining_seconds": runtime_status.get("lease_remaining_seconds", 0),
-                "lease_expires_at_ms": runtime_status.get("lease_expires_at_ms"),
-                "control_scope": runtime_status.get("control_scope", "saved_apps"),
-                "controllers": _authority_controllers_status(config, runtime_status),
-            },
-            "permissions": _permission_status(),
-            "shell": shell_status_payload,
-            "browser": _browser_status_payload(
-                config=config,
-                browser_configured=browser_configured,
-                browser_connected=bool(runtime_status.get("browser_connected")),
-                extension_summary=self._extension_hub.status_summary(),
-            ),
-            "apps": [
-                {"id": app_id, "name": app_id, "installed": None, "running": None}
-                for app_id in (config.allowed_app_ids if config is not None else ())
-            ],
+            **top_level,
+            "helper": helper,
+            "permissions": permissions,
             "capabilities": list(_CAPABILITIES),
+            "device": {"helper": helper, "permissions": permissions, "extension_peer": extension_summary},
+            "accounts": accounts,
         }
 
     async def handle(self, request: NativeRequest) -> dict[str, object]:
@@ -306,11 +193,31 @@ class NativeDesktopHost:
         if request.action in _IMMEDIATE_NATIVE_ACTIONS or request.action == "stop":
             return await self._handle_guarded(request)
         async with self._lock:
+            if self._shutting_down:
+                raise NativeProtocolError("not_running", "The native desktop helper is shutting down.")
             return await self._handle_guarded(request)
 
     async def _handle_guarded(self, request: NativeRequest) -> dict[str, object]:
+        action, parameters = request.action, request.parameters
+        slot: DesktopAccountSlot | None = None
         try:
-            return await self._dispatch(request)
+            if action in _DEVICE_ACTIONS:
+                return await self._dispatch_device(action, parameters)
+            account_key, parameters = _split_account_key(parameters)
+            self._slots.discover_legacy_identity()
+            if action == "login":
+                return await self._login_account(account_key, parameters)
+            if action == "stop" and _optional_bool(parameters, "all"):
+                _expect_keys(parameters, {"all"})
+                await self._stop_all(account_key)
+                return {"status": self.status()}
+            create = action in {"configure", "upsert_controller"}
+            slot = self._slots.resolve(account_key, create=create)
+            # Only publish a new keyed config after the first save succeeds.
+            result = await self._dispatch_account(slot, action, parameters)
+            if create and account_key is not None:
+                self._slots.bind(slot, account_key)
+            return {**result, "status": self.status()}
         except NativeProtocolError:
             raise
         except NativeConfigError as exc:
@@ -324,12 +231,11 @@ class NativeDesktopHost:
                 recovery="Retry the operation or restart the helper.",
                 retryable=True,
             )
-            self._last_error = error.to_payload()
+            if slot is not None:
+                slot.last_error = error.to_payload()
             raise error from exc
 
-    async def _dispatch(self, request: NativeRequest) -> dict[str, object]:
-        action, parameters = request.action, request.parameters
-        self._refresh_config()
+    async def _dispatch_device(self, action: str, parameters: dict[str, object]) -> dict[str, object]:
         if action == "status":
             _expect_keys(parameters, set())
             return {"status": self.status()}
@@ -337,6 +243,34 @@ class NativeDesktopHost:
             _expect_keys(parameters, set())
             # The port-owner check runs launchctl and lsof; the bridge tasks share this loop.
             return await asyncio.to_thread(local_dashboard_configuration, self._runtime_paths)
+        if action == "import_setup":
+            _expect_keys(parameters, {"descriptor"})
+            return DesktopSetupDescriptor.from_content(parameters.get("descriptor")).to_content()
+        if action == "request_permission":
+            _expect_keys(parameters, {"permission"})
+            permission = parameters.get("permission")
+            if permission not in {"accessibility", "screen_recording"}:
+                raise NativeProtocolError("invalid_request", "Permission must be accessibility or screen_recording.")
+            try:
+                _request_permission(str(permission))
+            except NativeProtocolError:
+                raise
+            except Exception as exc:
+                raise NativeProtocolError(
+                    "permission_missing",
+                    str(exc) or "macOS could not request the desktop permission.",
+                    recovery="Open System Settings > Privacy & Security and grant the permission.",
+                ) from exc
+            return {"status": self.status()}
+        raise NativeProtocolError("invalid_request", "Native desktop action is unsupported.")
+
+    async def _dispatch_account(
+        self,
+        slot: DesktopAccountSlot,
+        action: str,
+        parameters: dict[str, object],
+    ) -> dict[str, object]:
+        slot.refresh_config()
         if action in {"configure", "set_allowed_apps", "set_browser_config", "set_local_access", "finish_setup"}:
             edited_keys = {
                 "configure": {"config"},
@@ -346,20 +280,20 @@ class NativeDesktopHost:
                 "finish_setup": {"expected_session"},
             }[action]
             _expect_keys(parameters, {"expected_revision", *edited_keys})
-            if self._runtime is not None:
+            if slot.runtime is not None:
                 raise NativeProtocolError("busy", "Stop the desktop bridge before changing its configuration.")
-            with _host_lock_guard(self._runtime_paths.storage_root, held=False):
-                self._refresh_config()
+            with self._host_lock_guard():
+                slot.refresh_config()
                 if action == "set_allowed_apps":
-                    if self._config is None:
+                    if slot.config is None:
                         raise NativeProtocolError("invalid_request", "Complete desktop setup before saving app access.")
-                    config = self._config.with_allowed_apps(parameters.get("allowed_app_ids"))
+                    config = slot.config.with_allowed_apps(parameters.get("allowed_app_ids"))
                 elif action == "set_local_access":
-                    config = self._require_config().with_local_access(parameters.get("files"), parameters.get("shell"))
+                    config = slot.require_config().with_local_access(parameters.get("files"), parameters.get("shell"))
                 elif action == "set_browser_config":
-                    config = _updated_browser_config(self._require_config(), parameters.get("browser"))
+                    config = _updated_browser_config(slot.require_config(), parameters.get("browser"))
                 elif action == "finish_setup":
-                    config = replace(self._require_config(), enabled=True)
+                    config = replace(slot.require_config(), enabled=True)
                 else:
                     raw_config = parameters.get("config")
                     config = NativeDesktopConfig.from_payload(raw_config)
@@ -370,29 +304,29 @@ class NativeDesktopHost:
                     )
                     if isinstance(raw_config, dict) and raw_config.get("v") == 1:
                         controllers, preserve_local_access = merge_single_controller_update(
-                            self._config,
+                            slot.config,
                             config.controllers[0],
                             promote_to_primary=True,
                         )
                         config = replace(config, controllers=controllers)
                     else:
                         preserve_local_access = (
-                            self._config is not None
+                            slot.config is not None
                             and bool(config.controllers)
                             and all(
-                                any(saved.controller == entry.controller for saved in self._config.controllers)
+                                any(saved.controller == entry.controller for saved in slot.config.controllers)
                                 for entry in config.controllers
                             )
                         )
                     # Folder and shell authority carries over only when saving an already-pinned controller identity.
-                    previous = self._config if preserve_local_access else None
+                    previous = slot.config if preserve_local_access else None
                     if previous is not None and "files" not in cast("dict[str, object]", raw_config):
                         config = replace(config, files=previous.files, shell=previous.shell)
                     else:
                         config = config.with_canonical_new_roots(previous.files.roots if previous else ())
                 for entry in config.controllers:
                     try:
-                        check_controller_binding(self._runtime_paths.storage_root, entry.controller)
+                        check_controller_binding(slot.runtime_paths.storage_root, entry.controller)
                     except DesktopCommandJournalError as exc:
                         raise NativeProtocolError("invalid_request", str(exc)) from exc
                 expected_revision = _required_int(parameters, "expected_revision", minimum=0)
@@ -407,9 +341,9 @@ class NativeDesktopHost:
                     for key in expected_session:
                         _required_text(expected_session, key)
                     async with async_exclusive_file_lock(
-                        desktop_session_path(self._runtime_paths).with_suffix(".lock"),
+                        desktop_session_path(slot.runtime_paths).with_suffix(".lock"),
                     ):
-                        session_state, session_identity = _saved_session_identity(self._runtime_paths)
+                        session_state, session_identity = saved_session_identity(slot.runtime_paths)
                         if session_state != "ready":
                             raise NativeProtocolError(
                                 "session_missing",
@@ -420,26 +354,26 @@ class NativeDesktopHost:
                                 "session_conflict",
                                 "The saved Matrix session changed; review setup and retry.",
                             )
-                        self._config = save_native_config(
-                            native_config_path(self._runtime_paths.storage_root),
+                        slot.config = save_native_config(
+                            native_config_path(slot.runtime_paths.storage_root),
                             config,
                             expected_revision=expected_revision,
                         )
                 else:
-                    self._config = save_native_config(
-                        native_config_path(self._runtime_paths.storage_root),
+                    slot.config = save_native_config(
+                        native_config_path(slot.runtime_paths.storage_root),
                         config,
                         expected_revision=expected_revision,
                     )
-            self._last_error = None
-            return {"status": self.status()}
+            slot.last_error = None
+            return {}
         if action == "upsert_controller":
             _expect_keys(
                 parameters,
                 {"expected_revision", "controller", "allowed_requester_ids", "allowed_agent_names"},
             )
-            with _host_lock_guard(self._runtime_paths.storage_root, held=self._host_lock_fd is not None):
-                self._refresh_config()
+            with self._host_lock_guard():
+                slot.refresh_config()
                 expected_revision = _required_int(parameters, "expected_revision", minimum=0)
                 entry = NativeControllerEntry.from_payload(
                     {
@@ -449,10 +383,10 @@ class NativeDesktopHost:
                     },
                 )
                 try:
-                    check_controller_binding(self._runtime_paths.storage_root, entry.controller)
+                    check_controller_binding(slot.runtime_paths.storage_root, entry.controller)
                 except DesktopCommandJournalError as exc:
                     raise NativeProtocolError("invalid_request", str(exc)) from exc
-                current = self._config
+                current = slot.config
                 if current is None:
                     current = NativeDesktopConfig(
                         revision=0,
@@ -467,7 +401,7 @@ class NativeDesktopHost:
                         "revision_conflict",
                         "Native desktop configuration changed; reload it and try again.",
                     )
-                runtime = self._runtime
+                runtime = slot.runtime
                 if runtime is not None:
                     try:
                         await runtime.verify_controller(entry)
@@ -480,64 +414,37 @@ class NativeDesktopHost:
                             recovery="Check that the controller device exists and matches the pinned key, then retry.",
                             retryable=True,
                         ) from exc
-                self._config = save_native_config(
-                    native_config_path(self._runtime_paths.storage_root),
+                slot.config = save_native_config(
+                    native_config_path(slot.runtime_paths.storage_root),
                     updated,
                     expected_revision=expected_revision,
                 )
-                if runtime is not None and self._runtime is runtime:
-                    runtime.update_controllers(self._config)
-            self._last_error = None
-            return {"status": self.status()}
+                if runtime is not None and slot.runtime is runtime:
+                    runtime.update_controllers(slot.config)
+            slot.last_error = None
+            return {}
         if action == "remove_controller":
             _expect_keys(parameters, {"expected_revision", "controller_key"})
-            with _host_lock_guard(self._runtime_paths.storage_root, held=self._host_lock_fd is not None):
-                self._refresh_config()
+            with self._host_lock_guard():
+                slot.refresh_config()
                 expected_revision = _required_int(parameters, "expected_revision", minimum=0)
-                controller_key = _required_text(parameters, "controller_key")
-                updated = self._require_config().with_removed_controller(controller_key)
-                self._config = save_native_config(
-                    native_config_path(self._runtime_paths.storage_root),
+                removed_key = _required_text(parameters, "controller_key")
+                updated = slot.require_config().with_removed_controller(removed_key)
+                slot.config = save_native_config(
+                    native_config_path(slot.runtime_paths.storage_root),
                     updated,
                     expected_revision=expected_revision,
                 )
-                runtime = self._runtime
-                if runtime is not None and self._runtime is runtime:
-                    if not self._config.controllers:
-                        self._helper_state = "stopping"
-                        try:
-                            await runtime.stop()
-                        finally:
-                            if self._runtime is runtime:
-                                self._runtime = None
-                                self._release_host_lock()
-                            self._helper_state = "running"
+                runtime = slot.runtime
+                if runtime is not None and slot.runtime is runtime:
+                    if not slot.config.controllers:
+                        await self._stop_slots([slot])
                     else:
-                        runtime.update_controllers(self._config)
-            self._last_error = None
-            return {"status": self.status()}
-        if action == "import_setup":
-            _expect_keys(parameters, {"descriptor"})
-            descriptor = DesktopSetupDescriptor.from_content(parameters.get("descriptor"))
-            return descriptor.to_content()
-        if action == "login":
-            if self._runtime is not None:
-                raise NativeProtocolError("busy", "Stop the desktop bridge before replacing its Matrix session.")
-            try:
-                details = await (self._dependencies.login or _login)(self._runtime_paths, parameters)
-            except NativeProtocolError:
-                raise
-            except Exception as exc:
-                raise NativeProtocolError(
-                    "login_failed",
-                    str(exc) or "Desktop Matrix login failed.",
-                    recovery="Check the account, homeserver, and login method, then retry.",
-                    retryable=True,
-                ) from exc
-            self._pairing_state = "unpaired"
-            return {**_redacted_identity(details), "status": self.status()}
+                        runtime.update_controllers(slot.config)
+            slot.last_error = None
+            return {}
         if action == "pair":
-            config = self._require_config()
+            config = slot.require_config()
             _allow_keys(parameters, {"code", "cloudflare_access", "expected_revision", "controller_key"})
             code = _required_text(parameters, "code")
             _optional_bool(parameters, "cloudflare_access")
@@ -550,11 +457,13 @@ class NativeDesktopHost:
                         "Desktop configuration changed; review setup and retry pairing.",
                     )
             target_entry = _resolve_pair_controller(config, controller_key)
-            runtime = self._runtime
-            self._pairing_state = "claiming"
+            runtime = slot.runtime
+            if runtime is None:
+                slot.require_matching_session()
+            slot.pairing_state = "claiming"
             try:
                 if self._dependencies.pair is not None:
-                    result = await self._dependencies.pair(self._runtime_paths, config, parameters)
+                    result = await self._dependencies.pair(slot.runtime_paths, config, parameters)
                 elif runtime is not None:
                     claimed = await runtime.pair_controller(target_entry.controller, code=code)
                     result = _pair_result(
@@ -566,13 +475,13 @@ class NativeDesktopHost:
                     )
                 else:
                     result = await _pair(
-                        self._runtime_paths,
+                        slot.runtime_paths,
                         config,
                         parameters,
                         entry=target_entry,
                     )
             except Exception as exc:
-                self._pairing_state = "invalid"
+                slot.pairing_state = "invalid"
                 if isinstance(exc, NativeProtocolError):
                     raise
                 raise NativeProtocolError(
@@ -581,74 +490,16 @@ class NativeDesktopHost:
                     recovery="Generate a fresh pairing code in the same agent chat and retry.",
                     retryable=True,
                 ) from exc
-            self._pairing_state = "awaiting_chat_confirmation"
-            return {**result, "status": self.status()}
+            slot.pairing_state = "awaiting_chat_confirmation"
+            return result
         if action == "start":
             _expect_keys(parameters, set())
-            config = self._require_config()
-            if not config.enabled:
-                raise NativeProtocolError("configuration_missing", "Enable Desktop Control before starting.")
-            if not config.has_local_capability:
-                raise NativeProtocolError(
-                    "configuration_missing",
-                    "Select and save at least one local capability before starting.",
-                )
-            if self._runtime is not None:
-                raise NativeProtocolError("already_running", "The desktop bridge is already running.")
-            self._host_lock_fd = _acquire_host_lock(self._runtime_paths.storage_root)
-            started = False
-            try:
-                if config.browser.enabled and config.browser.mode == "extension":
-                    await self.start_extension_hub()
-                runtime = (
-                    self._dependencies.runtime_factory(self._runtime_paths, config)
-                    if self._dependencies.runtime_factory is not None
-                    else NativeBridgeRuntime(self._runtime_paths, config, extension_hub=self._extension_hub)
-                )
-                self._helper_state = "starting"
-                self._startup_task = asyncio.create_task(runtime.start())
-                try:
-                    await self._startup_task
-                except asyncio.CancelledError as exc:
-                    self._helper_state = "running"
-                    raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.") from exc
-                except Exception as exc:
-                    from mindroom.desktop.startup_errors import desktop_startup_error
-
-                    self._helper_state = "faulted"
-                    raise desktop_startup_error(exc) from exc
-                finally:
-                    self._startup_task = None
-                self._runtime = runtime
-                self._helper_state = "running"
-                started = True
-                return {"status": self.status()}
-            finally:
-                if not started:
-                    self._release_host_lock()
+            await self._start_slot(slot)
+            return {}
         if action == "stop":
-            _expect_keys(parameters, set())
-            if self._startup_task is not None:
-                self._helper_state = "stopping"
-                self._startup_task.cancel()
-                # Startup owns cleanup; wait until its handler has released
-                # the lifecycle lock before deciding whether it published a runtime.
-                async with self._lock:
-                    pass
-                if self._runtime is None:
-                    self._helper_state = "running"
-                    return {"status": self.status()}
-            runtime = self._require_runtime()
-            self._helper_state = "stopping"
-            try:
-                await runtime.stop()
-            finally:
-                # A stopped runtime is retired even when a release failed; that failure is this stop's response.
-                if self._runtime is runtime:
-                    self._runtime = None
-                    self._release_host_lock()
-                self._helper_state = "running"
-            return {"status": self.status()}
+            _allow_keys(parameters, {"all"})
+            await self._stop_slots([slot], require_active=True)
+            return {}
         if action == "grant_control":
             # The whole computer is granted only until revoked; a duration grants only the saved apps.
             grant_params, controller_key = _optional_controller_key(parameters)
@@ -658,22 +509,22 @@ class NativeDesktopHost:
             if not computer:
                 _expect_keys(grant_params, {"duration_seconds"})
             try:
-                self._require_runtime().grant_control(
+                slot.require_runtime().grant_control(
                     None if computer else _required_int(grant_params, "duration_seconds", minimum=60, maximum=3600),
                     computer=computer,
                     controller_key=controller_key,
                 )
             except ValueError as exc:
                 raise NativeProtocolError("control_denied", str(exc)) from exc
-            return {"status": self.status()}
+            return {}
         if action == "revoke_control":
             revoke_params, controller_key = _optional_controller_key(parameters)
             _expect_keys(revoke_params, set())
             try:
-                self._require_runtime().revoke_control(controller_key=controller_key)
+                slot.require_runtime().revoke_control(controller_key=controller_key)
             except ValueError as exc:
                 raise NativeProtocolError("control_denied", str(exc)) from exc
-            return {"status": self.status()}
+            return {}
         if action == "decide_shell":
             # The legacy field name is an alias, never a fallback to a controller's request ID.
             id_key = "approval_id" if "approval_id" in parameters else "command_id"
@@ -697,7 +548,7 @@ class NativeDesktopHost:
                     "Native desktop auto-approval must be 60 through 3600 seconds or until revoked, "
                     "chosen only with approval.",
                 )
-            runtime = self._require_runtime()
+            runtime = slot.require_runtime()
             try:
                 runtime.decide_shell(
                     approval_id,
@@ -707,7 +558,7 @@ class NativeDesktopHost:
                 )
             except ValueError as exc:
                 raise NativeProtocolError("shell_denied", str(exc)) from exc
-            return {"status": self.status()}
+            return {}
         if action == "grant_shell":
             grant_params, controller_key = _optional_controller_key(parameters)
             if set(grant_params) == {"until_revoked"} and grant_params["until_revoked"] is True:
@@ -719,7 +570,7 @@ class NativeDesktopHost:
                     "invalid_request",
                     "Native desktop grant_shell needs exactly duration_seconds or until_revoked: true.",
                 )
-            runtime = self._require_runtime()
+            runtime = slot.require_runtime()
             try:
                 runtime.grant_shell(
                     duration_seconds,
@@ -728,51 +579,35 @@ class NativeDesktopHost:
                 )
             except ValueError as exc:
                 raise NativeProtocolError("shell_denied", str(exc)) from exc
-            return {"status": self.status()}
+            return {}
         if action == "revoke_shell":
             revoke_params, controller_key = _optional_controller_key(parameters)
             _expect_keys(revoke_params, set())
-            runtime = self._require_runtime()
+            runtime = slot.require_runtime()
             try:
                 runtime.revoke_shell(controller_key=controller_key)
             except ValueError as exc:
                 raise NativeProtocolError("shell_denied", str(exc)) from exc
-            return {"status": self.status()}
+            return {}
         if action == "kill_shell_handle":
             _expect_keys(parameters, {"handle"})
             handle = _required_text(parameters, "handle")
-            runtime = self._require_runtime()
+            runtime = slot.require_runtime()
             try:
                 runtime.kill_shell_handle(handle)
             except ValueError as exc:
                 raise NativeProtocolError("shell_denied", str(exc)) from exc
-            return {"status": self.status()}
-        if action == "request_permission":
-            _expect_keys(parameters, {"permission"})
-            permission = parameters.get("permission")
-            if permission not in {"accessibility", "screen_recording"}:
-                raise NativeProtocolError("invalid_request", "Permission must be accessibility or screen_recording.")
-            try:
-                _request_permission(str(permission))
-            except NativeProtocolError:
-                raise
-            except Exception as exc:
-                raise NativeProtocolError(
-                    "permission_missing",
-                    str(exc) or "macOS could not request the desktop permission.",
-                    recovery="Open System Settings > Privacy & Security and grant the permission.",
-                ) from exc
-            return {"status": self.status()}
+            return {}
         if action == "browser_connect":
             _expect_keys(parameters, set())
-            config = self._require_config()
+            config = slot.require_config()
             if not config.browser.enabled:
                 raise NativeProtocolError(
                     "browser_unavailable",
                     "Browser integration is disabled.",
                     recovery="Enable browser integration in Desktop Control.",
                 )
-            if not _browser_runtime_available(config):
+            if not browser_runtime_available(config):
                 recovery = (
                     "Install Playwright (`uv pip install playwright`)."
                     if config.browser.mode == "extension"
@@ -786,7 +621,7 @@ class NativeDesktopHost:
                 )
             if config.browser.mode == "extension":
                 await self.start_extension_hub()
-            runtime = self._require_runtime()
+            runtime = slot.require_runtime()
             try:
                 await runtime.connect_browser()
             except Exception as exc:
@@ -802,46 +637,208 @@ class NativeDesktopHost:
                     recovery=recovery,
                     retryable=True,
                 ) from exc
-            return {"status": self.status()}
+            return {}
         if action == "browser_disconnect":
             _expect_keys(parameters, set())
-            await self._require_runtime().disconnect_browser()
-            return {"status": self.status()}
+            await slot.require_runtime().disconnect_browser()
+            return {}
         raise NativeProtocolError("invalid_request", "Native desktop action is unsupported.")
 
-    async def shutdown(self) -> None:
-        """Clear local authority and close owned runtime resources."""
-        async with self._lock:
-            self._helper_state = "stopping"
+    async def _login_account(self, account_key: str | None, parameters: dict[str, object]) -> dict[str, object]:
+        homeserver = _required_text(parameters, "homeserver")
+        user_id = _optional_text(parameters, "user_id")
+        if user_id is None:
+            normalize_homeserver_url(homeserver)
+        expected_key = desktop_account_key(homeserver, user_id) if user_id is not None else account_key
+        if account_key is not None and expected_key != account_key:
+            raise NativeProtocolError("invalid_request", "account_key does not match the requested Matrix account.")
+        replace_existing = _optional_bool(parameters, "replace")
+        slot = self._slots.login_target(expected_key) if expected_key is not None else None
+
+        def select_paths(homeserver: str, user_id: str) -> RuntimePaths:
+            nonlocal slot
+            actual_key = desktop_account_key(homeserver, user_id)
+            if expected_key is not None and actual_key != expected_key:
+                raise NativeProtocolError("invalid_request", "Matrix login returned a different desktop account.")
+            if slot is None:
+                slot = self._slots.login_target(actual_key)
+                _check_login_destination(slot, replace_existing=replace_existing)
+            return slot.runtime_paths
+
+        with self._host_lock_guard():
+            # Fail before authentication when the destination is already known, or the only legacy root
+            # has an invalid file that must be repaired before it can accept a login.
+            if slot is not None:
+                _check_login_destination(slot, replace_existing=replace_existing)
+            elif not self._slots.accounts and not self._slots.legacy.active:
+                _check_login_destination(self._slots.legacy, replace_existing=replace_existing)
             try:
-                if self._runtime is not None:
-                    runtime, self._runtime = self._runtime, None
-                    await runtime.stop()
+                if self._dependencies.login is not None:
+                    paths = slot.runtime_paths if slot is not None else self._runtime_paths
+                    details = await self._dependencies.login(paths, parameters)
+                    select_paths(_required_text(details, "homeserver"), _required_text(details, "user_id"))
+                else:
+                    details = await _login(self._runtime_paths, parameters, select_paths=select_paths)
+            except NativeProtocolError:
+                raise
+            except Exception as exc:
+                raise NativeProtocolError(
+                    "login_failed",
+                    str(exc) or "Desktop Matrix login failed.",
+                    recovery="Check the account, homeserver, and login method, then retry.",
+                    retryable=True,
+                ) from exc
+            assert slot is not None  # Login must select the storage root before opening its durable Matrix owner.
+            actual_key = desktop_account_key(_required_text(details, "homeserver"), _required_text(details, "user_id"))
+            self._slots.bind(slot, actual_key)
+            slot.pairing_state = "unpaired"
+        return {**_redacted_identity(details), "account_key": actual_key, "status": self.status()}
+
+    async def _start_slot(self, slot: DesktopAccountSlot) -> None:
+        config = slot.require_config()
+        if not config.enabled:
+            raise NativeProtocolError("configuration_missing", "Enable Desktop Control before starting.")
+        if not config.has_local_capability:
+            raise NativeProtocolError(
+                "configuration_missing",
+                "Select and save at least one local capability before starting.",
+            )
+        if slot.active:
+            raise NativeProtocolError("already_running", "The desktop bridge is already running.")
+        self._ensure_host_lock()
+        self._helper_stopped = False
+        slot.state = "starting"
+
+        async def start_runtime() -> None:
+            if config.browser.enabled and config.browser.mode == "extension":
+                await self.start_extension_hub()
+            slot.require_matching_session()
+            runtime = (
+                self._dependencies.runtime_factory(slot.runtime_paths, config)
+                if self._dependencies.runtime_factory is not None
+                else NativeBridgeRuntime(slot.runtime_paths, config, extension_hub=self._extension_hub)
+            )
+            await runtime.start()
+            slot.runtime = runtime
+            if slot.stop_task is not None:
+                _fence_runtime(runtime)
+
+        slot.startup_task = asyncio.create_task(start_runtime(), name="native_desktop_start")
+        try:
+            await slot.startup_task
+        except asyncio.CancelledError as exc:
+            if slot.stop_task is None:
+                slot.state = "running"
+            raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.") from exc
+        except NativeProtocolError:
+            if slot.stop_task is None:
+                slot.state = "faulted"
+            raise
+        except Exception as exc:
+            from mindroom.desktop.startup_errors import desktop_startup_error
+
+            if slot.stop_task is None:
+                slot.state = "faulted"
+            raise desktop_startup_error(exc) from exc
+        else:
+            if slot.stop_task is not None:
+                raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.")
+            slot.state = "running"
+        finally:
+            slot.startup_task = None
+            self._release_host_lock_if_idle()
+
+    def _begin_slot_stop(self, slot: DesktopAccountSlot) -> asyncio.Task[None] | None:
+        if slot.stop_task is not None or not slot.active:
+            return slot.stop_task
+        slot.state = "stopping"
+        startup = slot.startup_task
+        if startup is not None and not startup.cancelling():
+            startup.cancel()
+        if slot.runtime is not None:
+            _fence_runtime(slot.runtime)
+
+        async def drain() -> None:
+            try:
+                if startup is not None:
+                    await asyncio.gather(startup, return_exceptions=True)
+                if slot.runtime is not None:
+                    await slot.runtime.stop()
             finally:
-                try:
+                slot.runtime = None
+                slot.stop_task = None
+                slot.state = "running"
+                self._release_host_lock_if_idle()
+
+        slot.stop_task = asyncio.create_task(drain(), name="native_desktop_stop")
+        return slot.stop_task
+
+    async def _stop_all(self, account_key: str | None) -> None:
+        if account_key is not None:
+            raise NativeProtocolError("invalid_request", "Stop all cannot be combined with account_key.")
+        await self._stop_slots(self._slots.configured())
+
+    async def _stop_slots(self, slots: list[DesktopAccountSlot], *, require_active: bool = False) -> None:
+        # Fence every account before yielding the event loop to any of their drain tasks.
+        tasks = [task for slot in slots if (task := self._begin_slot_stop(slot)) is not None]
+        if require_active and not tasks:
+            raise NativeProtocolError("not_running", "The desktop bridge is not running.")
+        for result in await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True)):
+            if isinstance(result, BaseException):
+                raise result
+
+    async def shutdown(self) -> None:
+        """Fence all slots immediately, then drain before closing the device hub."""
+        self._shutting_down = True
+        try:
+            await self._stop_slots(self._slots.configured())
+        finally:
+            try:
+                async with self._lock:
                     if self._owns_extension_hub:
                         await self._extension_hub.stop()
-                finally:
-                    self._release_host_lock()
-                    self._helper_state = "stopped"
+            finally:
+                self._helper_stopped = True
+                self._shutting_down = False
+                self._release_host_lock_if_idle()
 
-    def _release_host_lock(self) -> None:
+    def _ensure_host_lock(self) -> None:
+        if self._host_lock_fd is None:
+            self._host_lock_fd = _acquire_host_lock(self._runtime_paths.storage_root)
+
+    @contextmanager
+    def _host_lock_guard(self) -> Iterator[None]:
+        self._ensure_host_lock()
+        self._config_mutations += 1
+        try:
+            yield
+        finally:
+            self._config_mutations -= 1
+            self._release_host_lock_if_idle()
+
+    def _release_host_lock_if_idle(self) -> None:
+        if self._config_mutations or any(slot.active for slot in self._slots.configured()):
+            return
+        if self._shutting_down:
+            return  # Shutdown retains ownership through the final hub close.
         lock_fd, self._host_lock_fd = self._host_lock_fd, None
         _release_host_lock(lock_fd)
 
-    def _require_config(self) -> NativeDesktopConfig:
-        if self._config is None:
-            raise NativeProtocolError(
-                "configuration_missing",
-                "Native desktop configuration is missing.",
-                recovery="Complete Desktop Control setup first.",
-            )
-        return self._config
 
-    def _require_runtime(self) -> _NativeBridgeRuntimeProtocol:
-        if self._runtime is None:
-            raise NativeProtocolError("not_running", "The desktop bridge is not running.")
-        return self._runtime
+def _split_account_key(parameters: dict[str, object]) -> tuple[str | None, dict[str, object]]:
+    if "account_key" not in parameters:
+        return None, parameters
+    params = parameters.copy()
+    account_key = params.pop("account_key")
+    if not is_desktop_account_key(account_key):
+        raise NativeProtocolError("invalid_request", "account_key must contain exactly 64 lowercase hex characters.")
+    return account_key, params
+
+
+def _fence_runtime(runtime: NativeBridgeRuntimeProtocol) -> None:
+    # Injected runtimes may have no authority to fence; every real NativeBridgeRuntime does.
+    if callable(fence := getattr(runtime, "fence", None)):
+        fence()
 
 
 class NativeBridgeRuntime:
@@ -889,9 +886,14 @@ class NativeBridgeRuntime:
         )
         self._supervisor = asyncio.create_task(self._supervise(self._session), name="native_desktop_supervisor")
 
+    def fence(self) -> None:
+        """End authority synchronously before draining any runtime."""
+        if self._session is not None:
+            self._session.bridge.fence()
+
     async def stop(self) -> None:
         """Fence admission, drain the active action, and close resources; a requested stop is never a fault."""
-        # Cancelling the supervisor and starting the close both happen before the first yield, so admission is fenced at once.
+        self.fence()
         if self._supervisor is not None:
             self._supervisor.cancel()
         try:
@@ -1041,7 +1043,37 @@ class NativeBridgeRuntime:
         await session.close()
 
 
-async def _login(runtime_paths: RuntimePaths, parameters: dict[str, object]) -> dict[str, object]:
+def _check_login_destination(slot: DesktopAccountSlot, *, replace_existing: bool) -> None:
+    from mindroom.desktop.session import desktop_session_path
+
+    if slot.active:
+        raise NativeProtocolError("busy", "Stop the desktop bridge before replacing its Matrix session.")
+    session_path = desktop_session_path(slot.runtime_paths)
+    try:
+        session_mode = session_path.lstat().st_mode
+    except FileNotFoundError:
+        session_mode = None
+    if session_mode is not None:
+        if not replace_existing:
+            raise NativeProtocolError(
+                "login_failed",
+                "A desktop Matrix session already exists.",
+                recovery="Choose Replace session only when creating a new device.",
+            )
+        if not stat.S_ISREG(session_mode):
+            raise NativeProtocolError(
+                "login_failed",
+                "The saved Matrix session path is not a regular file.",
+                recovery="Move the directory, link, or special file aside before signing in again.",
+            )
+
+
+async def _login(
+    runtime_paths: RuntimePaths,
+    parameters: dict[str, object],
+    *,
+    select_paths: Callable[[str, str], RuntimePaths],
+) -> dict[str, object]:
     from mindroom.desktop.session import (
         client_ed25519_fingerprint,
         desktop_http_headers,
@@ -1063,27 +1095,6 @@ async def _login(runtime_paths: RuntimePaths, parameters: dict[str, object]) -> 
         requested = DesktopLoginMethod(str(parameters.get("method", "auto")))
     except ValueError as exc:
         raise NativeProtocolError("invalid_request", "Login method must be auto, password, or sso.") from exc
-    session_path = desktop_session_path(runtime_paths)
-    replace_existing = parameters.get("replace", False)
-    if not isinstance(replace_existing, bool):
-        raise NativeProtocolError("invalid_request", "Login replace must be a boolean.")
-    try:
-        session_mode = session_path.lstat().st_mode
-    except FileNotFoundError:
-        session_mode = None
-    if session_mode is not None:
-        if not replace_existing:
-            raise NativeProtocolError(
-                "login_failed",
-                "A desktop Matrix session already exists.",
-                recovery="Choose Replace session only when creating a new device.",
-            )
-        if not stat.S_ISREG(session_mode):
-            raise NativeProtocolError(
-                "login_failed",
-                "The saved Matrix session path is not a regular file.",
-                recovery="Move the directory, link, or special file aside before signing in again.",
-            )
     http_headers = desktop_http_headers(
         homeserver,
         _matrix_http_headers_path(runtime_paths),
@@ -1110,6 +1121,13 @@ async def _login(runtime_paths: RuntimePaths, parameters: dict[str, object]) -> 
                 announce=lambda message: print(message, file=sys.stderr, flush=True),
                 idp_id=_optional_text(parameters, "sso_idp"),
             )
+    destination = runtime_paths
+
+    def authenticated(session: DesktopMatrixSession) -> RuntimePaths:
+        nonlocal destination
+        destination = select_paths(session.homeserver, session.user_id)
+        return destination
+
     owner, session = await login_desktop_client(
         homeserver=homeserver,
         user_id=user_id,
@@ -1118,9 +1136,10 @@ async def _login(runtime_paths: RuntimePaths, parameters: dict[str, object]) -> 
         runtime_paths=runtime_paths,
         http_headers=http_headers,
         cloudflare_access=cloudflare_access,
+        select_paths=authenticated,
     )
     try:
-        save_desktop_session(session_path, session)
+        save_desktop_session(desktop_session_path(destination), session)
         return {
             "homeserver": session.homeserver,
             "user_id": session.user_id,
@@ -1291,12 +1310,14 @@ async def serve_native_stream(
     finally:
         for task in regular_tasks:
             task.cancel()
-        await asyncio.gather(*regular_tasks, return_exceptions=True)
-        await asyncio.gather(*stop_tasks, return_exceptions=True)
-        unsubscribe_status()
-        watcher.cancel()
-        await asyncio.gather(watcher, return_exceptions=True)
-        await host.shutdown()
+        shutdown = asyncio.create_task(host.shutdown(), name="native_desktop_shutdown")
+        try:
+            await asyncio.gather(*regular_tasks, *stop_tasks, return_exceptions=True)
+        finally:
+            unsubscribe_status()
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            await shutdown
 
 
 async def _read_native_line(input_stream: BinaryIO) -> bytes:
@@ -1319,10 +1340,6 @@ async def run_native_stdio(runtime_paths: RuntimePaths, *, helper_version: str) 
         input_stream=sys.stdin.buffer,
         output_stream=protocol_output,
     )
-
-
-def _primary_controller(config: NativeDesktopConfig | None) -> PinnedMatrixDevice | None:
-    return config.controllers[0].controller if config is not None and config.controllers else None
 
 
 def _resolve_pair_controller(config: NativeDesktopConfig, controller_key: str | None) -> NativeControllerEntry:
@@ -1356,58 +1373,6 @@ def _pair_result(
     if len(entry.allowed_agent_names) == 1:
         result["agent_confirmation_command"] = f"!desktop confirm {entry.allowed_agent_names[0]} {code} {verification}"
     return result
-
-
-def _authority_controllers_status(
-    config: NativeDesktopConfig | None,
-    runtime_status: dict[str, object],
-) -> dict[str, dict[str, object]]:
-    live = runtime_status.get("controllers")
-    if isinstance(live, dict):
-        return {
-            str(key): {
-                "control_available": bool(entry.get("control_available", False)),
-                "control_scope": entry.get("control_scope", "saved_apps"),
-                "lease_remaining_seconds": entry.get("lease_remaining_seconds", 0),
-                "lease_expires_at_ms": entry.get("lease_expires_at_ms"),
-            }
-            for key, entry in live.items()
-            if isinstance(entry, dict)
-        }
-    return {
-        controller_journal_key(entry.controller): {
-            "control_available": False,
-            "control_scope": "saved_apps",
-            "lease_remaining_seconds": 0,
-            "lease_expires_at_ms": None,
-        }
-        for entry in (config.controllers if config is not None else ())
-    }
-
-
-def _shell_controllers_status(
-    config: NativeDesktopConfig | None,
-    runtime_status: dict[str, object],
-) -> dict[str, dict[str, object]]:
-    live = runtime_status.get("controllers")
-    if isinstance(live, dict):
-        result: dict[str, dict[str, object]] = {}
-        for key, entry in live.items():
-            shell_entry = entry.get("shell") if isinstance(entry, dict) else None
-            if isinstance(shell_entry, dict):
-                result[str(key)] = {
-                    "auto_approve_remaining_seconds": shell_entry.get("auto_approve_remaining_seconds", 0),
-                    "auto_approve_until_revoked": bool(shell_entry.get("auto_approve_until_revoked", False)),
-                }
-        if result or not (config and config.controllers):
-            return result
-    return {
-        controller_journal_key(entry.controller): {
-            "auto_approve_remaining_seconds": 0,
-            "auto_approve_until_revoked": False,
-        }
-        for entry in (config.controllers if config is not None else ())
-    }
 
 
 def _optional_controller_key(parameters: dict[str, object]) -> tuple[dict[str, object], str | None]:
@@ -1465,45 +1430,6 @@ def _request_permission(permission: str) -> None:
         import Quartz
 
         Quartz.CGRequestScreenCaptureAccess()  # ty: ignore[missing-attribute]
-
-
-def _browser_runtime_available(config: NativeDesktopConfig | None) -> bool:
-    from mindroom.desktop.local_browser_runtime import is_playwright_installed, local_browser_runtime_available
-
-    if config is None:
-        return is_playwright_installed()
-    return local_browser_runtime_available(config.browser)
-
-
-def _browser_status_payload(
-    *,
-    config: NativeDesktopConfig | None,
-    browser_configured: bool,
-    browser_connected: bool,
-    extension_summary: dict[str, object],
-) -> dict[str, object]:
-    browser_mode = config.browser.mode if config else "extension"
-    extension_state = (
-        "connected"
-        if browser_configured and browser_connected
-        else ("disconnected" if browser_configured else "disabled")
-    )
-    return {
-        "configured": browser_configured,
-        "mode": browser_mode,
-        "stable_targeting": True,
-        "cdp_url": config.browser.cdp_url if config else None,
-        "profile_dir": str(config.browser.profile_dir) if config and config.browser.profile_dir else None,
-        "allow_private_networks": config.browser.allow_private_networks if config else False,
-        "allow_loopback": config.browser.allow_loopback if config else False,
-        "executable_path": str(config.browser.executable_path) if config and config.browser.executable_path else None,
-        "user_data_dir": str(config.browser.user_data_dir) if config and config.browser.user_data_dir else None,
-        "runtime": "available" if _browser_runtime_available(config) else "missing",
-        "extension": extension_state,
-        "extension_peer": extension_summary,
-        "reconnect_token_configured": False,
-        "last_error": None,
-    }
 
 
 _SET_BROWSER_CONFIG_ALLOWED_KEYS = frozenset(
@@ -1614,29 +1540,6 @@ def _required_int(parameters: dict[str, object], key: str, *, minimum: int, maxi
     return value
 
 
-def _saved_session_identity(runtime_paths: RuntimePaths) -> tuple[str, dict[str, str]]:
-    """Read only the saved device identity, without opening a Matrix connection."""
-    # Keep the Matrix/crypto imports in session out of native protocol startup.
-    from mindroom.desktop.session import (
-        DesktopSessionError,
-        DesktopSessionNotFoundError,
-        desktop_session_path,
-        load_desktop_session,
-    )
-
-    try:
-        session = load_desktop_session(desktop_session_path(runtime_paths))
-    except DesktopSessionNotFoundError:
-        return "missing", {}
-    except (DesktopSessionError, OSError):
-        return "invalid", {}
-    return "ready", {
-        "homeserver": session.homeserver,
-        "user_id": session.user_id,
-        "device_id": session.device_id,
-    }
-
-
 def _redacted_identity(details: dict[str, object]) -> dict[str, object]:
     return {key: details[key] for key in ("homeserver", "user_id", "device_id", "ed25519") if key in details}
 
@@ -1732,16 +1635,6 @@ def desktop_host_lock(storage_root: Path) -> Iterator[None]:
         yield
     finally:
         _release_host_lock(fd)
-
-
-@contextmanager
-def _host_lock_guard(storage_root: Path, *, held: bool) -> Iterator[None]:
-    """Ensure no other process holds host.lock for the duration of a configuration mutation."""
-    if held:
-        yield
-        return
-    with desktop_host_lock(storage_root):
-        yield
 
 
 __all__ = [

@@ -803,10 +803,15 @@ class DesktopShell:
         for handle in [h for h, entry in self._handles.items() if entry.controller_key == controller_key]:
             self._discard(handle)
 
+    def fence(self) -> None:
+        """Revoke current access and refuse future commands before any drain begins."""
+        if not self._closed:
+            self._closed = True
+            self.revoke()
+
     async def close(self) -> None:
-        """Revoke current access, wait for the active command to stop, and refuse future commands."""
-        self._closed = True
-        self.revoke()
+        """Revoke access, wait for the active command to stop, and clean up its spool."""
+        self.fence()
         await self._finished.wait()
         if self._directory is not None:
             shutil.rmtree(self._directory, ignore_errors=True)
