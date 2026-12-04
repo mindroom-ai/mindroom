@@ -16,11 +16,13 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from fastapi import FastAPI
 from nio import LocalProtocolError
 from structlog.testing import capture_logs
 
 from mindroom import runtime_shutdown
 from mindroom.api import main as api_main
+from mindroom.api.app_state import ensure_app_state
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
@@ -3269,6 +3271,62 @@ async def test_orchestrator_stop_cancels_all_tasks(tmp_path: Path, fleet_sync: _
         assert max(quiesce_indexes) < min(cancel_indexes)
         assert shutdown_order.index("catalog_drain") < shutdown_order.index("mcp_teardown")
         assert shutdown_order.index("catalog_drain") < shutdown_order.index("entity_teardown")
+
+
+@pytest.mark.asyncio
+async def test_stop_fences_integration_binding_from_late_startup_room_setup(tmp_path: Path) -> None:
+    """Startup completing room setup during stop cannot publish a new, undrained integration owner."""
+    app = FastAPI()
+    ensure_app_state(app)
+    orchestrator = _MultiAgentOrchestrator(runtime_paths=orchestrator_runtime_paths(tmp_path), config=Config())
+    orchestrator.running = True
+    setup_entered = asyncio.Event()
+    finish_setup = asyncio.Event()
+    shutdown_entered = asyncio.Event()
+    finish_shutdown = asyncio.Event()
+
+    async def hold_room_setup(_bots: list[AgentBot]) -> None:
+        setup_entered.set()
+        await finish_setup.wait()
+
+    async def hold_first_drain(_timeout: float, *, owner: object, **_kwargs: object) -> None:
+        if owner is orchestrator._mcp_catalog_change_task_owner:
+            shutdown_entered.set()
+            await finish_shutdown.wait()
+
+    with (
+        patch.object(api_main, "app", app),
+        patch.object(orchestrator._rooms, "setup", new=AsyncMock(side_effect=hold_room_setup)),
+        patch("mindroom.orchestrator.wait_for_background_tasks", new=AsyncMock(side_effect=hold_first_drain)) as drain,
+    ):
+        orchestrator._bind_integrations()
+        original_runtime = bound_slack_runtime(app)
+        assert original_runtime is not None
+        setup = asyncio.create_task(orchestrator._setup_startup_rooms_and_memberships([MagicMock(spec=AgentBot)]))
+        orchestrator._startup_maintenance.task = setup
+        stopping = None
+        try:
+            await asyncio.wait_for(setup_entered.wait(), SETTLE_TIMEOUT_SECONDS)
+            stopping = asyncio.create_task(orchestrator.stop())
+            await asyncio.wait_for(shutdown_entered.wait(), SETTLE_TIMEOUT_SECONDS)
+            assert bound_slack_runtime(app) is None
+            finish_setup.set()
+            await asyncio.wait_for(setup, SETTLE_TIMEOUT_SECONDS)
+            bound_after_setup = bound_slack_runtime(app)
+        finally:
+            finish_shutdown.set()
+            if stopping is None:
+                await orchestrator._startup_maintenance.cancel()
+            else:
+                await asyncio.wait_for(stopping, SETTLE_TIMEOUT_SECONDS)
+
+        assert bound_after_setup is None
+        assert bound_slack_runtime(app) is None
+        assert drain.await_args_list == [
+            call(5.0, owner=orchestrator._mcp_catalog_change_task_owner, shutdown_intent=ORDERLY_SHUTDOWN),
+            call(5.0, owner=orchestrator.turn_recovery.task_owner, shutdown_intent=ORDERLY_SHUTDOWN),
+            call(5.0, owner=original_runtime, shutdown_intent=ORDERLY_SHUTDOWN),
+        ]
 
 
 @pytest.mark.asyncio

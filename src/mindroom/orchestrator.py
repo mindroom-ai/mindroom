@@ -763,7 +763,7 @@ class _MultiAgentOrchestrator:
 
     def _bind_integrations(self) -> None:
         """Let integration events reach the live agent bots; `self.agent_bots` stays current, so one binding lasts."""
-        if not self.api_enabled:
+        if not self.running or not self.api_enabled:
             return
         from mindroom.api import main as api_main  # noqa: PLC0415
 
