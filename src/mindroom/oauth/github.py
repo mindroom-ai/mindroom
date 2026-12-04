@@ -67,6 +67,7 @@ def github_oauth_provider() -> OAuthProvider:
         tool_config_service="github",
         client_config_services=("github_oauth_client",),
         default_redirect_path="/api/oauth/github/callback",
+        extra_auth_params={"prompt": "select_account"},
         pkce_code_challenge_method="S256",
         requester_scoped_credentials=True,
         tool_config_oauth_fallback_fields=("access_token",),
