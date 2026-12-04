@@ -88,11 +88,12 @@ class BrowserRefError(ValueError):
         self.ref_count: int | None = (
             int(snapshot_obs["refCount"]) if snapshot_obs and "refCount" in snapshot_obs else None
         )
-        message = (
-            f"{reason}\n\nFresh page snapshot ({self.ref_count} refs):\n{self.snapshot}"
-            if self.snapshot is not None
-            else reason
-        )
+        message = reason
+        if self.snapshot is not None:
+            message += f"\n\nFresh page snapshot ({self.ref_count} refs):\n"
+            if snapshot_obs and (warning := snapshot_obs.get("snapshotWarning")):
+                message += f"Warning: {warning}\n"
+            message += self.snapshot
         super().__init__(message)
 
 

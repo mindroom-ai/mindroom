@@ -617,6 +617,9 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
     observation = await pc.capture_observation_snapshot(tab)
     assert observation is not None
     assert observation["snapshotWarning"] == fallback_snap["warning"]
+    with pytest.raises(pc.BrowserRefError, match="Fresh page snapshot") as stale:
+        await execute_act(tab, {"kind": "click", "ref": "e999"})
+    assert f"Warning: {fallback_snap['warning']}" in str(stale.value)
 
     detached = False
 

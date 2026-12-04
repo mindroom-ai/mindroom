@@ -713,10 +713,13 @@ async def capture_snapshot(
     if dialog_meta is not None:
         payload["dialog"] = dialog_meta
     if fallback_reason is not None:
-        payload["warning"] = (
+        warning = (
             f"Accessibility snapshot unavailable ({fallback_reason}). Frames, shadow DOM, and expanded/collapsed states "
-            "may be missing. A re-read may return the full tree."
+            "may be missing."
         )
+        if fallback_reason != "size limit":
+            warning += " A re-read may return the full tree."
+        payload["warning"] = warning
     if fmt == "aria":
         return {**payload, "elements": [el.to_aria_dict() for el in elements]}
     resolved_max_chars = resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
