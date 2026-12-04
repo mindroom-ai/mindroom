@@ -837,7 +837,15 @@ async def test_without_relaying_homeserver_edits_keep_their_ordinary_cadence(tmp
     """A homeserver that does not relay frames gets the usual fast progress edits and no watermark."""
     records, edits = _records(), _Edits()
     config = _config(tmp_path, update_interval=0.01, min_update_interval=0.01, interval_ramp_seconds=0)
-    completion = await _run(config, _stream("Hello", 0.05, " world", 0.05), records, edits)
+
+    async def stream() -> AsyncIterator[TextDelta]:
+        yield TextDelta("Hello")
+        await asyncio.wait_for(_until(lambda: any(write.kind == "create" for write in records.writes)), timeout=5)
+        await asyncio.sleep(0.03)  # Clear the 10 ms edit throttle after the create.
+        yield TextDelta(" world")
+        await asyncio.wait_for(_until(lambda: bool(edits.contents)), timeout=5)
+
+    completion = await _run(config, stream(), records, edits)
 
     assert edits.contents
     assert completion.live_checkpoint is None
@@ -1367,7 +1375,7 @@ async def test_progress_edits_carry_reasoning_once_frames_stop(tmp_path: Path, f
         yield TextDelta(" world")
         yield TextDelta(" again")
 
-    await _run(_config(tmp_path), stream(), records, edits)
+    await _run(_config(tmp_path, update_interval=60), stream(), records, edits)
 
     assert len(frames.sent) == 2
     assert edits.contents
