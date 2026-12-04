@@ -590,15 +590,20 @@ def compact_runs(
 ) -> None:
     """Append one compaction chunk folding ``run_ids`` behind ``summary`` in ``session``'s scope, as compaction does."""
     latest = summary_rows.latest_row(storage, session_id=session.session_id, scope_key=owner_scope(session).key)
+    by_id = {run.run_id: run for run in session.runs}
+    runs = [by_id.get(run_id) or storage.get_run(run_id) for run_id in run_ids]
+    assert all(run is not None for run in runs)
+    basis = read_chunk_basis(
+        storage,
+        session,
+        [run for run in runs if run is not None],
+        previous_summary=latest.summary if latest is not None else None,
+    )
+    assert basis is not None
     assert append_compaction_chunk(
         storage=storage,
         session=session,
-        basis=read_chunk_basis(
-            storage,
-            session,
-            run_ids,
-            previous_summary=latest.summary if latest is not None else None,
-        ),
+        basis=basis,
         included_run_ids=run_ids,
         summary=summary,
     )
@@ -647,7 +652,7 @@ def seed_folded_tool_output(
     run.metadata = metadata
     session = new_scope_session(session_id=session_id, scope=scope)
     storage.save_run(session, run, record_usage=False)
-    basis = read_chunk_basis(storage, session, [run_id], previous_summary=None)
+    basis = read_chunk_basis(storage, session, [run], previous_summary=None)
     assert basis is not None
     assert append_compaction_chunk(
         storage,

@@ -235,10 +235,11 @@ class _Runner:
         )
 
     def _basis(self, session: ConversationSession, run_ids: list[str]) -> object:
+        by_id = {run.run_id: run for run in session.runs}
         return read_chunk_basis(
             self._storage,
             session,
-            run_ids,
+            [by_id[run_id] for run_id in run_ids],
             previous_summary=current_summary_text(session),
         )
 

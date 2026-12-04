@@ -208,13 +208,14 @@ def read_prefix_proof(
     storage: ConversationStore,
     *,
     session: ConversationSession,
-    run_ids: Sequence[str],
+    runs: Sequence[AnyRunRecord],
     previous_summary: str | None,
     require_unmodified_tail: bool = False,
 ) -> StoredPrefixProof | None:
-    """Capture a stored-prefix proof for ``run_ids`` in one transaction, retaining ``session``'s run snapshots."""
+    """Capture a stored-prefix proof for ``runs`` in one transaction, retaining those exact run snapshots."""
     session_id, scope, names = session.session_id, owner_scope(session), storage.names
-    snapshots = {run.run_id: run for run in session.runs}
+    snapshots = {run.run_id: run for run in runs}
+    run_ids = list(snapshots)
     with storage.transaction(write=False) as connection:
         latest = _rows(connection, names, session_id=session_id, scope_key=scope.key, latest_only=True)
         based_on = latest[-1].id if latest else None

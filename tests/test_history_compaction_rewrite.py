@@ -2454,3 +2454,119 @@ async def test_xml_only_history_skips_replay_basis_computation() -> None:
     ):
         summary, _ = await summarize_runs(_summarizer(), "PREVIOUS SUMMARY", runs)
     assert summary == "xml summary"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite_during", ["chunk1", "chunk2"])
+async def test_two_chunk_compaction_does_not_overwrite_in_place_rewritten_second_run(
+    tmp_path: Path,
+    rewrite_during: str,
+) -> None:
+    """An in-place save_interrupted_record rewrite of run B during chunk 1 or chunk 2 must never lose B-new."""
+    config, runtime_paths = _make_config(tmp_path)
+    storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=None)
+    first_run = _completed_run(
+        "run-1",
+        messages=[
+            Message(role="user", content="first question " + "u" * 200),
+            Message(role="assistant", content="first answer " + "a" * 200),
+        ],
+    )
+    second_run = _completed_run(
+        "run-2",
+        messages=[
+            Message(role="user", content="second question " + "v" * 200),
+            Message(role="assistant", content="OLD_B_ANSWER " + "b" * 200),
+        ],
+    )
+    session = _session("session-1", runs=[first_run, second_run])
+    seed_session(storage, session)
+    history_settings = config.resolve_scope("test_agent").history_settings
+    summary_input_budget = next(
+        budget
+        for budget in range(1, 5_000)
+        if len(
+            build_summary_input(
+                previous_summary=None,
+                compacted_runs=[first_run, second_run],
+                max_input_tokens=budget,
+                history_settings=history_settings,
+                token_estimator=quarter_tokens,
+            )[1],
+        )
+        == 1
+        and "OLD_B_ANSWER"
+        in build_summary_input(
+            previous_summary="summary of run-1",
+            compacted_runs=[second_run],
+            max_input_tokens=budget,
+            history_settings=history_settings,
+            token_estimator=quarter_tokens,
+        )[0]
+    )
+
+    def _run2_seq_and_status() -> tuple[int, str]:
+        with storage.transaction(write=False) as connection:
+            row = connection.execute(
+                f"SELECT seq, status FROM {storage.names.log_runs} WHERE session_id = ? AND run_id = ?",  # noqa: S608
+                ("session-1", "run-2"),
+            ).fetchone()
+        assert row is not None
+        return (int(row[0]), str(row[1]))
+
+    def _rewrite_second_run_in_place() -> None:
+        before = _run2_seq_and_status()
+        writer = storage.load_session("session-1")
+        assert writer is not None
+        target = next(run for run in writer.runs if run.run_id == "run-2")
+        target.messages[1].content = "NEW_B_ANSWER " + "b" * 200
+        assert storage.save_interrupted_record(writer, target) == "written"
+        assert _run2_seq_and_status() == before
+
+    seen_prompts: list[str] = []
+
+    async def _summarize(**kwargs: object) -> str:
+        prompt = str(kwargs["summary_input"])
+        seen_prompts.append(prompt)
+        call_index = len(seen_prompts)
+        if (rewrite_during == "chunk1" and call_index == 1) or (rewrite_during == "chunk2" and call_index == 2):
+            _rewrite_second_run_in_place()
+        if call_index == 1:
+            return "summary of run-1"
+        if "NEW_B_ANSWER" in prompt:
+            return "summary of NEW_B_ANSWER"
+        return "summary of OLD_B_ANSWER"
+
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=_summarize):
+        outcome = await compact_scope_history(
+            storage=storage,
+            session=session,
+            mode="auto",
+            summarizer=_summarizer(input_budget_tokens=summary_input_budget, history_settings=history_settings),
+            available_history_budget=1,
+            max_summary_tokens=None,
+            before_tokens=2,
+            replay_window_tokens=16_000,
+            threshold_tokens=1,
+            progress=None,
+            complete=_reported,
+            model=ScriptedModel([]),
+        )
+
+    assert outcome is not None
+    assert len(seen_prompts) == 2
+    persisted = storage.load_session("session-1")
+    assert persisted is not None
+    assert persisted.summary is not None
+    if rewrite_during == "chunk1":
+        # Prefix-only validation allowed chunk 1 to commit run-1; chunk 2 refreshed run-2 and summarized NEW_B_ANSWER.
+        assert "NEW_B_ANSWER" in seen_prompts[1]
+        assert "OLD_B_ANSWER" not in seen_prompts[1]
+        assert persisted.summary.text == "summary of NEW_B_ANSWER"
+        assert persisted.runs == []
+    else:
+        # Chunk 2 captured a fresh proof of OLD_B_ANSWER before run-2 was rewritten, so CAS rejected publishing over NEW_B_ANSWER.
+        assert "OLD_B_ANSWER" in seen_prompts[1]
+        assert persisted.summary.text == "summary of run-1"
+        assert [run.run_id for run in persisted.runs] == ["run-2"]
+        assert "NEW_B_ANSWER" in str(persisted.runs[0].messages[1].content)

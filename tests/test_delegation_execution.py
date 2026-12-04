@@ -2381,7 +2381,7 @@ def _seed_folded_lookup(store: ConversationStore, session_id: str) -> None:
     )
     session = new_scope_session(session_id=session_id, scope=scope)
     store.save_run(session, run, record_usage=False)
-    basis = read_chunk_basis(store, session, [run.run_id], previous_summary=None)
+    basis = read_chunk_basis(store, session, [run], previous_summary=None)
     assert basis is not None
     assert append_compaction_chunk(
         store,

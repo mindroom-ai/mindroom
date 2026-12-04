@@ -381,7 +381,7 @@ def test_a_chunk_refuses_history_that_changed_after_the_session_loaded(store: Co
     else:
         assert store.save_interrupted_record(_session(), _run("r2", RunStatus.cancelled)) == "written"
 
-    assert read_chunk_basis(store, session, ["r1", "r2", "r3"], previous_summary="S1") is None
+    assert read_chunk_basis(store, session, session.runs, previous_summary="S1") is None
 
 
 def test_a_chunk_builds_on_the_summary_it_loaded(store: ConversationStore) -> None:
@@ -390,7 +390,7 @@ def test_a_chunk_builds_on_the_summary_it_loaded(store: ConversationStore) -> No
     assert _chunk(store, ["r0"], "S1") is not None
     session = _loaded(store)
 
-    basis = read_chunk_basis(store, session, ["r1", "r2"], previous_summary="S1")
+    basis = read_chunk_basis(store, session, session.runs, previous_summary="S1")
 
     assert basis is not None
     assert [run.run_id for run in basis.covered] == ["r1", "r2"]
@@ -1204,7 +1204,7 @@ def test_text_compaction_cas_rejects_same_seq_interrupted_answer_replacement(sto
     _save(store, _run("r0"), _run("r1"))
     session = _loaded(store)
     stale_snapshot = _loaded(store)
-    chunk_basis = read_chunk_basis(store, session, ["r0", "r1"], previous_summary=None)
+    chunk_basis = read_chunk_basis(store, session, session.runs, previous_summary=None)
     fold_basis = read_fold_basis(store, session)
     assert chunk_basis is not None
     assert fold_basis is not None
@@ -1217,7 +1217,7 @@ def test_text_compaction_cas_rejects_same_seq_interrupted_answer_replacement(sto
     assert _query(store, "SELECT run_id, seq FROM code_sessions_log_runs ORDER BY seq") == seq_before
 
     # Both already-captured proofs and a fresh proof carrying the stale snapshot reject publication of the rewritten run.
-    stale_proof = read_chunk_basis(store, stale_snapshot, ["r0", "r1"], previous_summary=None)
+    stale_proof = read_chunk_basis(store, stale_snapshot, stale_snapshot.runs, previous_summary=None)
     assert stale_proof is not None
     assert not append_compaction_chunk(
         store,
@@ -1242,9 +1242,10 @@ def test_text_compaction_cas_rejects_same_seq_interrupted_answer_replacement(sto
     )
     assert _query(store, "SELECT id, summary FROM code_sessions_log_summaries") == []
 
-    # Publication compares only the included prefix: rewriting an unincluded suffix run does not block an earlier chunk.
+    # Publication compares only the included prefix: rewriting an unincluded suffix run does not block chunk 1.
     fresh = _loaded(store)
-    chunk_proof = read_chunk_basis(store, fresh, ["r0", "r1"], previous_summary=None)
+    stale_remaining = list(fresh.runs)
+    chunk_proof = read_chunk_basis(store, fresh, stale_remaining, previous_summary=None)
     assert chunk_proof is not None
     suffix_writer = _loaded(store)
     suffix_writer.runs[1].messages[0].content = "Suffix rewritten in place."
@@ -1256,12 +1257,40 @@ def test_text_compaction_cas_rejects_same_seq_interrupted_answer_replacement(sto
         included_run_ids=("r0",),
         summary="S0 unaffected by suffix",
     )
+    # Chunk 1 reloaded fresh.runs with the rewritten r1, while stale_remaining still holds the old snapshot.
+    # A new chunk-2 proof built from stale_remaining must bind to the stale snapshot (not fresh.runs) and reject.
+    assert fresh.runs[0].messages[0].content == "Suffix rewritten in place."
+    assert stale_remaining[1].messages[0].content != "Suffix rewritten in place."
+    stale_chunk2_proof = read_chunk_basis(
+        store,
+        fresh,
+        stale_remaining[1:],
+        previous_summary="S0 unaffected by suffix",
+    )
+    assert stale_chunk2_proof is not None
     assert not append_compaction_chunk(
         store,
         session=fresh,
-        basis=chunk_proof,
+        basis=stale_chunk2_proof,
         included_run_ids=("r1",),
         summary="S1 stale suffix",
+    )
+    assert _replayed(store) == "S0 unaffected by suffix"
+    assert _loaded(store).runs[0].messages[0].content == "Suffix rewritten in place."
+
+    fresh_chunk2_proof = read_chunk_basis(
+        store,
+        fresh,
+        fresh.runs,
+        previous_summary="S0 unaffected by suffix",
+    )
+    assert fresh_chunk2_proof is not None
+    assert append_compaction_chunk(
+        store,
+        session=fresh,
+        basis=fresh_chunk2_proof,
+        included_run_ids=("r1",),
+        summary="S1 fresh suffix",
     )
 
 
@@ -1271,11 +1300,11 @@ def test_ordinary_chunk_permits_unrelated_later_append_while_idle_tail_guard_rej
     """Ordinary chunks permit unrelated later appends; idle tail proofs reject paused runs and scope-state drift."""
     _save(store, _run("r0"), _run("r1"))
     session = _loaded(store)
-    ordinary = read_chunk_basis(store, session, ["r0"], previous_summary=None)
+    ordinary = read_chunk_basis(store, session, session.runs[:1], previous_summary=None)
     idle_for_paused = read_chunk_basis(
         store,
         session,
-        ["r0", "r1"],
+        session.runs,
         previous_summary=None,
         require_unmodified_tail=True,
     )
@@ -1312,7 +1341,7 @@ def test_ordinary_chunk_permits_unrelated_later_append_while_idle_tail_guard_rej
     idle_for_meta = read_chunk_basis(
         store,
         fresh,
-        ["r1", "r2"],
+        fresh.runs,
         previous_summary="S0",
         require_unmodified_tail=True,
     )

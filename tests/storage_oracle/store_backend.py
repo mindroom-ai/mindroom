@@ -324,7 +324,11 @@ class StoreBackend(Driver):
 
     @override
     def chunk_basis(self, session: ConversationSession, run_ids: Sequence[str], previous_summary: str | None) -> object:
-        return read_chunk_basis(self.store, session, run_ids, previous_summary=previous_summary)
+        by_id = {run.run_id: run for run in session.runs}
+        runs = [by_id[run_id] for run_id in run_ids if run_id in by_id]
+        if len(runs) != len(run_ids):
+            return None
+        return read_chunk_basis(self.store, session, runs, previous_summary=previous_summary)
 
     @override
     def append_chunk(self, session: ConversationSession, basis: object, run_ids: Sequence[str], summary: str) -> bool:

@@ -230,7 +230,7 @@ async def compact_native_scope(
         read_chunk_basis,
         storage,
         session,
-        [run.run_id for run in runs],
+        runs,
         previous_summary=previous,
         require_unmodified_tail=True,
     )

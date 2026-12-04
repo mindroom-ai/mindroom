@@ -368,16 +368,16 @@ def latest_summary_row_id(storage: ConversationStore, session: ConversationSessi
 def read_chunk_basis(
     storage: ConversationStore,
     session: ConversationSession,
-    run_ids: Sequence[str],
+    runs: Sequence[AnyRunRecord],
     *,
     previous_summary: str | None,
     require_unmodified_tail: bool = False,
 ) -> StoredPrefixProof | None:
-    """Read an atomic stored-prefix proof for ``run_ids`` after ``previous_summary``, before its summary call."""
+    """Read an atomic stored-prefix proof for ``runs`` after ``previous_summary``, before its summary call."""
     return summary_rows.read_prefix_proof(
         storage,
         session=session,
-        run_ids=run_ids,
+        runs=runs,
         previous_summary=previous_summary,
         require_unmodified_tail=require_unmodified_tail,
     )

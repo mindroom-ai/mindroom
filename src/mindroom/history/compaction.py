@@ -568,7 +568,13 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
             return False
         if on_chunk_committed is not None:
             on_chunk_committed(chunk)
-        last_chunk, previous_summary, remaining = chunk, replayed_summary_text(chunk.summary), list(remaining_after)
+        last_chunk, previous_summary = chunk, replayed_summary_text(chunk.summary)
+        if remaining_after:
+            # Reuse the reloaded session's snapshots so later chunks summarize and prove the current stored runs.
+            reloaded = {run.run_id: run for run in scope_visible_runs(persisted_session)}
+            remaining = [reloaded.get(run.run_id, run) for run in remaining_after]
+        else:
+            remaining = []
         if cancelled is not None:
             # Drain terminal reporting only for a committed idle write or completed final chunk;
             # an unfinished foreground /compact stays queued for recovery after restart/reload.
@@ -587,7 +593,7 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
                 read_chunk_basis,
                 storage,
                 persisted_session,
-                [run.run_id for run in remaining],
+                remaining,
                 previous_summary=previous_summary,
                 require_unmodified_tail=require_unmodified_tail,
             ),
