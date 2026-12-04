@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shlex
@@ -21,6 +22,8 @@ from mindroom.desktop.native_messaging_framing import (
     allowed_browser_extension_origins,
     compute_extension_id,
 )
+
+logger = logging.getLogger(__name__)
 
 _MACOS_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Brave", ("Library", "Application Support", "BraveSoftware", "Brave-Browser", "NativeMessagingHosts")),
@@ -218,6 +221,27 @@ def sync_browser_extension_dir(
     return target
 
 
+def sync_installed_browser_extension() -> None:
+    """Refresh an outdated unpacked install, leaving developer symlinks alone."""
+    try:
+        dest = default_user_extension_dir()
+        manifest_file = dest / "manifest.json"
+        if dest.is_symlink() or manifest_file.is_symlink() or not manifest_file.is_file():
+            return
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        key = manifest.get("key") if isinstance(manifest, dict) else None
+        if not isinstance(key, str) or compute_extension_id(key) != MINDROOM_BROWSER_EXTENSION_ID:
+            return
+        version = _manifest_version(manifest)
+        if not _version_tuple(version):
+            return
+        source = bundled_browser_extension_dir()
+        if is_extension_version_outdated(version, bundled_browser_extension_version(source)):
+            sync_browser_extension_dir(dest, source_dir=source)
+    except (OSError, RuntimeError, ValueError):
+        logger.warning("Failed to sync installed browser extension", exc_info=True)
+
+
 def resolve_native_messaging_host_executable(
     user_data_dir: Path,
     *,
@@ -349,4 +373,5 @@ __all__ = [
     "is_extension_version_outdated",
     "resolve_native_messaging_host_executable",
     "sync_browser_extension_dir",
+    "sync_installed_browser_extension",
 ]
