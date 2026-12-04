@@ -446,6 +446,7 @@ class ApprovalContinuationRunner:
                 turn_id=request.turn_id,
                 history_scope=history_scope,
                 scheduled_history_budget=request.scheduled_history_budget,
+                silent_schedule=request.silent_schedule,
                 origin=request.response_envelope.origin,
                 memory_prompt=request.prompt,
                 memory_thread_history=tuple(
@@ -963,6 +964,9 @@ class ApprovalContinuationRunner:
                         response_text=result.response_text,
                         identity=identity,
                         tool_trace=tool_trace if claimed.show_tool_calls else None,
+                        hidden_tool_trace=(
+                            tuple(tool_trace) if request.silent_schedule and not claimed.show_tool_calls else ()
+                        ),
                         extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
                         live_checkpoint=progress.live_checkpoint if progress is not None else None,
                     ),
@@ -1232,6 +1236,7 @@ class ApprovalContinuationRunner:
             correlation_id=continuation.correlation_id,
             turn_id=continuation.turn_id,
             scheduled_history_budget=continuation.scheduled_history_budget,
+            silent_schedule=continuation.silent_schedule,
             participating_agent_names=continuation.team_member_names or (continuation.entity_name,),
         )
 
@@ -1850,6 +1855,7 @@ class ApprovalContinuationRunner:
             model_name=current.runtime_model_name,
             error_info=failure.error_info if failure.kind is ApprovalFailureKind.ERROR else None,
             turn_restrictions=current.origin.restrictions,
+            silent_schedule=current.silent_schedule,
         )
         # The reply's records show the note; the finish ends the reply.
         return written and await self.deps.replies.finish_approval(current.approval_id)

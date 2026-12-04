@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from contextlib import nullcontext
+from copy import deepcopy
 from functools import partial
 from html import unescape as html_unescape
 from time import monotonic
@@ -32,6 +33,7 @@ from mindroom.constants import (
     REASONING_CONTENT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     STREAM_STATUS_KEY,
@@ -239,6 +241,7 @@ def _calculate_delivery_event_size(
     room_id: str,
     room_encrypted: bool,
     device_id: str | None,
+    message_type: str = "m.room.message",
 ) -> int:
     """Estimate the complete event size after nio's optional Megolm wrapping.
 
@@ -254,7 +257,7 @@ def _calculate_delivery_event_size(
     plaintext = nio.Api.to_json(
         {
             "content": content,
-            "type": "m.room.message",
+            "type": message_type,
             "room_id": room_id,
         },
     )
@@ -291,6 +294,7 @@ def _delivery_event_size_calculator(
     *,
     room_id: str,
     room_encrypted: bool,
+    message_type: str = "m.room.message",
 ) -> Callable[[dict[str, Any]], int]:
     """Bind the currently observed delivery fields for size estimation."""
     device_id: str | None = None
@@ -305,12 +309,20 @@ def _delivery_event_size_calculator(
             room_id=room_id,
             room_encrypted=room_encrypted,
             device_id=device_id,
+            message_type=message_type,
         )
 
     return calculate
 
 
-def fits_one_event(client: nio.AsyncClient, room_id: str, content: dict[str, Any], *, room_encrypted: bool) -> bool:
+def fits_one_event(
+    client: nio.AsyncClient,
+    room_id: str,
+    content: dict[str, Any],
+    *,
+    room_encrypted: bool,
+    message_type: str = "m.room.message",
+) -> bool:
     """Return whether a message goes out as it is: within the limit of its kind, and one event once it is encrypted.
 
     An event without text, such as a hidden route, has nothing a sidecar could carry: only the event limit binds it.
@@ -318,10 +330,81 @@ def fits_one_event(client: nio.AsyncClient, room_id: str, content: dict[str, Any
     is_edit = is_edit_message(content)
     source_content = content["m.new_content"] if is_edit and "m.new_content" in content else content
     size_limit = EDIT_MESSAGE_SIZE_LIMIT if is_edit else _NORMAL_MESSAGE_LIMIT
-    delivery_size = _delivery_event_size_calculator(client, room_id=room_id, room_encrypted=room_encrypted)
+    delivery_size = _delivery_event_size_calculator(
+        client,
+        room_id=room_id,
+        room_encrypted=room_encrypted,
+        message_type=message_type,
+    )
     if "body" in source_content and calculate_event_size(content) > size_limit:
         return False
     return delivery_size(content) <= _MATRIX_EVENT_HARD_LIMIT
+
+
+def fit_silent_run_content(
+    content: dict[str, Any],
+    *,
+    fits_wire: Callable[[dict[str, Any]], bool] | None = None,
+) -> dict[str, Any]:
+    """Keep one audit under both budgets, preferring call identities to optional detail."""
+
+    def fits(candidate: dict[str, Any]) -> bool:
+        size = len(nio.Api.to_json(candidate).encode())
+        return size <= 48 * 1024 and (fits_wire is None or fits_wire(candidate))
+
+    if fits(content):
+        return content
+    fitted = deepcopy(content)
+    metadata = fitted[SILENT_SCHEDULE_RUN_CONTENT_KEY]
+    metadata["content_truncated"] = True
+    trace = fitted.get(TOOL_TRACE_CONTENT_KEY, {})
+    for field_name in ("result_preview", "args_preview"):
+        _trim_audit_trace_field(trace, field_name)
+        if fits(fitted):
+            return fitted
+
+    metadata.pop("prompt_preview", None)
+    if "description" in metadata:
+        metadata["description"] = metadata["description"][:40]
+    if fits(fitted):
+        return fitted
+    _trim_audit_trace_field(trace, "tool_call_id")
+    if not fits(fitted):
+        _limit_audit_trace(fitted, fits)
+    return fitted
+
+
+def _trim_audit_trace_field(trace: dict[str, Any], field_name: str) -> None:
+    """Remove optional detail without discarding the calls it describes."""
+    for entry in trace.get("events", ()):
+        if field_name in entry:
+            del entry[field_name]
+            entry["truncated"] = trace["content_truncated"] = True
+
+
+def _limit_audit_trace(content: dict[str, Any], fits: Callable[[dict[str, Any]], bool]) -> None:
+    """Keep the longest ordered prefix that still fits, or keep only the run metadata."""
+    metadata = content[SILENT_SCHEDULE_RUN_CONTENT_KEY]
+    metadata["truncated"] = True
+    trace = content.get(TOOL_TRACE_CONTENT_KEY, {})
+    trace["content_truncated"] = True
+    events = trace.get("events", [])
+    low, high = 0, len(events)
+    while low < high:
+        keep = (low + high + 1) // 2
+        trace["events"] = events[:keep]
+        if fits(content):
+            low = keep
+        else:
+            high = keep - 1
+    if low:
+        trace["events"] = events[:low]
+        return
+    content.pop(TOOL_TRACE_CONTENT_KEY, None)
+    if not fits(content):
+        metadata.pop("description", None)
+        if isinstance(ai_run := content.get(AI_RUN_METADATA_KEY), dict):
+            content[AI_RUN_METADATA_KEY] = {key: ai_run[key] for key in ("version", "status") if key in ai_run}
 
 
 def is_edit_message(content: dict[str, Any]) -> bool:
