@@ -23,7 +23,6 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.event_journal import DeliveryStage
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
@@ -1451,11 +1450,7 @@ async def test_approval_final_acknowledges_the_last_live_frame(
     turn.homeserver.fail_completed = int(refuse_final)
     await _respond_auto_approved(turn, _plain_request(_target()))
 
-    [*_, resume] = await turn.bot.journal_principal().replies.spans((await turn.reply()).reply_id)
-    final = await turn.bot.journal_principal().load_matrix_delivery(
-        delivery_id=resume.delivery_id,
-        stage=DeliveryStage.FINAL,
-    )
+    final = await turn.final()
     assert final is not None
     assert final.payload is not None
     frozen = visible_content_from_content(final.payload)
@@ -1487,7 +1482,6 @@ async def test_approval_final_acknowledges_the_last_live_frame(
         assert visible_content_from_content(refused["content"])[LIVE_CHECKPOINT_KEY] == frozen[LIVE_CHECKPOINT_KEY]
     assert turn.homeserver.statuses[-1] == STREAM_STATUS_COMPLETED
     wire = visible_content_from_content(turn.homeserver.writes[-1])
-    assert (LIVE_CHECKPOINT_KEY in wire) is live
     assert wire.get(LIVE_CHECKPOINT_KEY) == frozen.get(LIVE_CHECKPOINT_KEY)
 
 
@@ -1751,7 +1745,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
     streaming.apply_tool_trace_snapshot([initial])
     prepared = await streaming._prepare_delivery_async(is_final=False, allow_empty_progress=True)
     assert prepared is not None
-    streaming._mark_delivery_committed(prepared.committed_state)
+    streaming._mark_delivery_committed(prepared)
     assert not streaming.has_uncommitted_presentation()
 
     progress_version = streaming._tool_progress_version

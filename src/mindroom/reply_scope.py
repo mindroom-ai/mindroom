@@ -165,15 +165,13 @@ class SpanHandle:
     ) -> Presentation:
         """Return the whole reply as it would show with this span's answer so far."""
         answer = Segment(kind="answer", text=text, span_id=self.span_id, tool_trace=tool_trace, team_state=team_state)
-        presentation = (
-            with_answer(self.base, answer) if text.strip() or tool_trace or team_state is not None else self.base
-        )
+        presentation = with_answer(self.base, answer)
+        return self.with_live_ai_run(replace(presentation, trailing_note=trailing_note))
+
+    def with_live_ai_run(self, presentation: Presentation) -> Presentation:
+        """Overlay the active span's run metadata, or keep what's already shown."""
         ai_run = self.ai_run_progress.payload(fallback_model=self.reply_model)
-        return replace(
-            presentation,
-            trailing_note=trailing_note,
-            ai_run=ai_run if ai_run is not None else presentation.ai_run,
-        )
+        return replace(presentation, ai_run=ai_run) if ai_run is not None else presentation
 
 
 @dataclass
@@ -787,24 +785,14 @@ def _handle_for(
     empty = empty.with_turn_restrictions(canonical.turn_restrictions, shown.turn_restrictions)
     if span.kind in {rl.SpanKind.TURN, rl.SpanKind.REGENERATION}:
         # A first answer starts empty; a regeneration replaces the answer with a fresh body.
-        return SpanHandle(runtime=runtime, span=span, reply=reply, base=replace(empty, segments=()))
+        return SpanHandle(runtime=runtime, span=span, reply=reply, base=empty)
     if span.kind is rl.SpanKind.APPROVAL_RESUME:
         base = continued_by(canonical, span.span_id).with_turn_restrictions(empty.turn_restrictions)
         return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
     # A replay continues below what the stopped attempt may have shown: its work, then the restart note.
     restarted = after_restart(shown, config_change=config_change)
-    base = restarted if restarted.segments else empty
-    return SpanHandle(
-        runtime=runtime,
-        span=span,
-        reply=reply,
-        base=replace(
-            base,
-            placeholder=empty.placeholder,
-            show_tool_calls=empty.show_tool_calls,
-            turn_restrictions=empty.turn_restrictions,
-        ),
-    )
+    base = replace(empty, segments=restarted.segments, ai_run=restarted.ai_run)
+    return SpanHandle(runtime=runtime, span=span, reply=reply, base=base)
 
 
 # ---------------------------------------------------------------------------

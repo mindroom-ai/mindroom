@@ -2362,7 +2362,7 @@ class DeliveryGateway:
             placeholder_ready=request.placeholder_ready,
             suppress_final_push=lambda: self._should_suppress_final_push(request.target, request.identity),
             resolved_in_turn=request.resolved_in_turn,
-            # What a stopped attempt at the reply showed; the stream continues below it.
+            # The streamer composes this reply base with its span-local answer.
             base_presentation=handle.base,
             span_id=handle.span_id,
             initial_send=reply_hooks.initial_send,
@@ -2386,8 +2386,7 @@ class DeliveryGateway:
         """
 
         def shown(progress: ProgressState) -> Presentation:
-            ai_run = handle.ai_run_progress.payload(fallback_model=handle.reply_model)
-            return replace(progress.presentation, ai_run=ai_run) if ai_run is not None else progress.presentation
+            return handle.with_live_ai_run(progress.presentation)
 
         async def deliver(
             write: ReplyWrite,
@@ -2505,9 +2504,8 @@ class DeliveryGateway:
     ) -> AbstractAsyncContextManager[ProgressStream]:
         """Stream live progress into an existing reply whose terminal delivery the caller owns.
 
-        Each publication is the span's own answer; once the reply also shows
-        earlier spans' work, such as a resume below a replay's stopped attempt,
-        the stream sends the whole reply so that work stays.
+        Publications contain only the span-local answer. The streamer combines
+        it with the handle's base to render the whole reply.
         """
         handle = current_span()
         assert handle is not None, "progress streams into the reply of the span that runs it"

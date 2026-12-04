@@ -34,31 +34,29 @@ from mindroom.turn_restrictions import UNRESTRICTED, TurnRestrictions, parse_tur
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-_PROGRESS_PLACEHOLDER = "Thinking..."
+PROGRESS_PLACEHOLDER = "Thinking..."
 TEAM_PROGRESS_PLACEHOLDER = "🤝 Team Response: Thinking..."
-PROGRESS_PLACEHOLDER = _PROGRESS_PLACEHOLDER
 CANCELLED_RESPONSE_NOTE = "**[Response cancelled by user]**"
 INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted]**"
-_INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
 RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
 CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
-_STREAM_ERROR_RESPONSE_NOTE = STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
+STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
 
 
 def format_stream_error_note(error: Exception | str) -> str:
     """Return a concise user-facing note for stream-time exceptions."""
     normalized_error = " ".join(str(error).split())
     if not normalized_error:
-        return f"{_STREAM_ERROR_RESPONSE_NOTE}. Please retry.]**"
+        return f"{STREAM_ERROR_RESPONSE_NOTE}. Please retry.]**"
     if len(normalized_error) > 220:
         normalized_error = f"{normalized_error[:219]}…"
-    return f"{_STREAM_ERROR_RESPONSE_NOTE}: {normalized_error}]**"
+    return f"{STREAM_ERROR_RESPONSE_NOTE}: {normalized_error}]**"
 
 
 # The notes that end a reply a Stop, a restart, or an interruption cut short, in the order their stripping checks them.
 _PARTIAL_REPLY_NOTES = (
     CANCELLED_RESPONSE_NOTE,
-    _INTERRUPTED_RESPONSE_NOTE,
+    INTERRUPTED_RESPONSE_NOTE,
     RESTART_INTERRUPTED_RESPONSE_NOTE,
     CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
 )
@@ -72,7 +70,7 @@ def is_interrupted_partial_reply(text: object) -> bool:
     return (
         has_legacy_terminal_suffix(trimmed_text)
         or trimmed_text.endswith(_PARTIAL_REPLY_NOTES)
-        or (_STREAM_ERROR_RESPONSE_NOTE in trimmed_text)
+        or (STREAM_ERROR_RESPONSE_NOTE in trimmed_text)
     )
 
 
@@ -86,10 +84,10 @@ def clean_partial_reply_text(text: str) -> str:
             break
         cleaned = cleaned[: -len(matched)].rstrip()
 
-    if _STREAM_ERROR_RESPONSE_NOTE in cleaned:
-        cleaned = cleaned.split(_STREAM_ERROR_RESPONSE_NOTE, 1)[0].rstrip()
+    if STREAM_ERROR_RESPONSE_NOTE in cleaned:
+        cleaned = cleaned.split(STREAM_ERROR_RESPONSE_NOTE, 1)[0].rstrip()
 
-    if cleaned in {_PROGRESS_PLACEHOLDER, TEAM_PROGRESS_PLACEHOLDER} or not any(char.isalnum() for char in cleaned):
+    if cleaned in {PROGRESS_PLACEHOLDER, TEAM_PROGRESS_PLACEHOLDER} or not any(char.isalnum() for char in cleaned):
         return ""
     return cleaned
 
@@ -97,7 +95,7 @@ def clean_partial_reply_text(text: str) -> str:
 def build_restart_interrupted_body(text: str, note: str = RESTART_INTERRUPTED_RESPONSE_NOTE) -> str:
     """Return restart-note text for a stale in-progress message body."""
     stripped_text = text.rstrip()
-    if not stripped_text or stripped_text == _PROGRESS_PLACEHOLDER:
+    if not stripped_text or stripped_text == PROGRESS_PLACEHOLDER:
         return note
     if stripped_text.endswith(note):
         return stripped_text
@@ -316,10 +314,15 @@ def after_restart(possibly_shown: Presentation, *, config_change: bool = False) 
 
 
 def with_answer(presentation: Presentation, answer: Segment) -> Presentation:
-    """Return the presentation with this span's answer segment set, appended after older ones."""
+    """Set this span's answer, preserving a continued answer during approval resume until there is output.
+
+    Blank text without trace or team state is not output. An empty team state still counts.
+    """
     if answer.kind != "answer":
         msg = "Only an answer segment can be a span's answer"
         raise ValueError(msg)
+    if not answer.text.strip() and not answer.tool_trace and answer.team_state is None:
+        return presentation
     segments = list(presentation.segments)
     if segments and segments[-1].kind == "answer" and segments[-1].span_id == answer.span_id:
         segments[-1] = answer

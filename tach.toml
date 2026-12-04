@@ -1803,7 +1803,6 @@ depends_on = [
     "mindroom.reply_presentation",
     "mindroom.reply_scope",
     "mindroom.response_turn",
-    "mindroom.streaming",
     "mindroom.teams",
     "mindroom.teams.spec",
     "mindroom.tool_system.events",

@@ -109,7 +109,7 @@ def _entry(index: int, kind: str = "completed") -> ToolTraceEntry:
 def _commit(streaming: StreamingResponse) -> None:
     snapshot = streaming._delivery_snapshot(is_final=False, allow_empty_progress=True)
     assert snapshot is not None
-    streaming._mark_delivery_committed(streaming_module._prepare_delivery_from_snapshot(snapshot).committed_state)
+    streaming._mark_delivery_committed(streaming_module._prepare_delivery_from_snapshot(snapshot))
 
 
 def _start(

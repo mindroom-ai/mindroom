@@ -141,7 +141,6 @@ from mindroom.reply_turn.request import (
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
 from mindroom.run_telemetry import TurnTelemetry, prior_approval_provider_calls, project_run_telemetry
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.streaming import PROGRESS_PLACEHOLDER
 from mindroom.teams.resume import continue_paused_team_run, hydrate_team_member_runs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.events import body_without_tool_markers
@@ -376,7 +375,7 @@ class ApprovalContinuationRunner:
             visible_text = (
                 paused.acknowledged_response_text
                 if paused.acknowledged_response_text is not None
-                else snapshot_text or plan.waiting_text or PROGRESS_PLACEHOLDER
+                else snapshot_text or plan.waiting_text or AGENT_PLACEHOLDER
             )
             stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
             shown = await self._show_pause(
@@ -768,7 +767,7 @@ class ApprovalContinuationRunner:
         )
         approval_pending = plan.waiting_text is not None
         visible_tool_trace = tuple(paused.tool_trace) if current.show_tool_calls else ()
-        visible_text = paused.response_text or plan.waiting_text or PROGRESS_PLACEHOLDER
+        visible_text = paused.response_text or plan.waiting_text or AGENT_PLACEHOLDER
         stream_status = STREAM_STATUS_APPROVAL_PENDING if approval_pending else STREAM_STATUS_PENDING
         advance = ApprovalAdvance(
             approval_id=current.approval_id,

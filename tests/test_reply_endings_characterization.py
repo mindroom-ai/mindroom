@@ -1724,11 +1724,7 @@ async def test_a_transformed_final_only_replay_freezes_display_but_keeps_structu
     assert reply.possibly_shown is not None
     [frozen] = decode_presentation(reply.possibly_shown).segments
     assert frozen.text == display
-    spans = await turn.bot.journal_principal().replies.spans(reply.reply_id)
-    final = await turn.bot.journal_principal().load_matrix_delivery(
-        delivery_id=spans[-1].delivery_id,
-        stage=DeliveryStage.FINAL,
-    )
+    final = await turn.final()
     assert final is not None
     assert final.payload is not None
     assert _body(final.payload) == turn.homeserver.bodies[-1] == display

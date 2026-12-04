@@ -128,7 +128,6 @@ __all__ = [
     "TerminalSend",
     "build_restart_interrupted_body",
     "clean_partial_reply_text",
-    "copy_changed_tool_trace",
     "current_task_is_process_shutdown",
     "format_stream_error_note",
     "interactive_response_for_visible_body",
@@ -225,7 +224,6 @@ class _CommittedDeliveryState:
     """The frozen stream state one delivery attempt carries; once that delivery lands, it is what reached Matrix."""
 
     span: Segment
-    presentation: Presentation
     placeholder_progress_sent: bool
     rendered_body: str
     visible_body_state: Literal["placeholder_only", "visible_body"]
@@ -270,7 +268,7 @@ def _tool_entry_live_started_at(entry: ToolTraceEntry) -> float | None:
     return entry.started_at if entry.type == "tool_call_started" else None
 
 
-def copy_changed_tool_trace(
+def _copy_changed_tool_trace(
     existing: Sequence[ToolTraceEntry],
     incoming: Sequence[ToolTraceEntry],
 ) -> list[ToolTraceEntry]:
@@ -295,7 +293,7 @@ class _LiveStateKey:
     activity_key: tuple[int, bool]
     compactions_key: tuple[ReplyCompactions | None, int]
     tools_key: tuple[bool, int, int, int]
-    has_team_state: bool
+    includes_answer: bool
     pending_mid_turn: tuple[dict[str, str], ...]
 
 
@@ -332,6 +330,8 @@ class _PreparedStreamingDelivery:
 
     content: dict[str, Any]
     display_text: str
+    presentation: Presentation
+    visible_trace: tuple[ToolTraceEntry, ...]
     committed_state: _CommittedDeliveryState
     had_warmup_suffix: bool
     # The stream's pending-character count when this delivery's state was captured.
@@ -370,7 +370,7 @@ class _StreamingDeliverySnapshot:
 
 def _progress_state(prepared: _PreparedStreamingDelivery) -> ProgressState:
     return ProgressState(
-        presentation=prepared.committed_state.presentation,
+        presentation=prepared.presentation,
         placeholder_only=prepared.committed_state.visible_body_state == "placeholder_only",
         transformed_text=prepared.transformed_text,
     )
@@ -471,9 +471,10 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
     return _PreparedStreamingDelivery(
         content=content,
         display_text=display_text,
+        presentation=snapshot.presentation,
+        visible_trace=snapshot.visible_trace,
         committed_state=_CommittedDeliveryState(
             span=snapshot.span,
-            presentation=snapshot.presentation,
             placeholder_progress_sent=not snapshot.body.strip(),
             rendered_body=canonical_visible_body,
             visible_body_state=(
@@ -672,7 +673,6 @@ class StreamingResponse:
         if self.base_presentation.segments:
             self._acknowledged_progress = _CommittedDeliveryState(
                 span=Segment(kind="answer", text="", span_id=self.span_id),
-                presentation=self.base_presentation,
                 placeholder_progress_sent=False,
                 rendered_body=render_body(self.base_presentation)[0],
                 visible_body_state="visible_body",
@@ -688,15 +688,15 @@ class StreamingResponse:
             team_state=self.presentation_state,
         )
 
-    def _presentation(self, span: Segment) -> Presentation:
-        if span.text or span.tool_trace or span.team_state is not None:
-            return with_answer(self.base_presentation, span)
-        return self.base_presentation
+    def _visible_trace(self, presentation: Presentation) -> tuple[ToolTraceEntry, ...]:
+        if not self.show_tool_calls:
+            return ()
+        return tuple(entry for segment in presentation.segments for entry in segment.tool_trace)
 
     def _body_and_trace(self, presentation: Presentation, span: Segment) -> tuple[str, tuple[ToolTraceEntry, ...]]:
         # Ordinary streaming retains its raw input, including the whitespace at its open end.
-        body, trace = render_body(presentation) if self.base_presentation.segments else (span.text, span.tool_trace)
-        return body, trace if self.show_tool_calls else ()
+        body = render_body(presentation)[0] if self.base_presentation.segments else span.text
+        return body, self._visible_trace(presentation)
 
     def _update(self, new_chunk: str) -> None:
         """Append new chunk to accumulated text."""
@@ -728,17 +728,11 @@ class StreamingResponse:
 
     def visible_tool_trace(self) -> tuple[ToolTraceEntry, ...]:
         """Return the visible tool trace in reply order, including work from earlier spans."""
-        if not self.show_tool_calls:
-            return ()
-        presentation = self._presentation(self._span_answer())
-        return tuple(entry for segment in presentation.segments for entry in segment.tool_trace)
+        return self._visible_trace(with_answer(self.base_presentation, self._span_answer()))
 
     def visible_tool_count(self) -> int:
         """Return how many tool calls the reply shows so far, where a new reasoning segment or compaction anchors."""
-        if not self.show_tool_calls:
-            return 0
-        presentation = self._presentation(self._span_answer())
-        return sum(len(segment.tool_trace) for segment in presentation.segments)
+        return len(self.visible_tool_trace())
 
     def has_progress(self) -> bool:
         """Return whether the reply produced any text or tool call yet, a resumed attempt's included."""
@@ -775,7 +769,7 @@ class StreamingResponse:
             for a, b in zip(existing, incoming, strict=True)
         ):
             return False
-        self.tool_trace = copy_changed_tool_trace(existing, incoming)
+        self.tool_trace = _copy_changed_tool_trace(existing, incoming)
         if durable_changed:
             self._tool_trace_version += 1
         else:
@@ -853,7 +847,11 @@ class StreamingResponse:
                 self._tool_progress_version,
                 len(self.tool_trace),
             ),
-            has_team_state=self.presentation_state is not None,
+            includes_answer=(
+                bool(self.accumulated_text and not self.accumulated_text.isspace())
+                or bool(self.tool_trace)
+                or self.presentation_state is not None
+            ),
             pending_mid_turn=self.pending_mid_turn_callback() if self.pending_mid_turn_callback is not None else (),
         )
         cached = self._live_state_cache
@@ -863,29 +861,19 @@ class StreamingResponse:
             cached is not None
             and cached[0].accumulated_text == key.accumulated_text
             and cached[0].allowed_entity_names == key.allowed_entity_names
-            and cached[0].has_team_state == key.has_team_state
+            and cached[0].includes_answer == key.includes_answer
             and (not self.base_presentation.segments or cached[0].tools_key[-1] == key.tools_key[-1])
-        )
-        # A continuation with no span-local answer may still show the base's last answer and its tools.
-        replaces_base_answer = (
-            bool(self.base_presentation.segments) and self.base_presentation.segments[-1].kind == "answer"
         )
         reuse_tools = (
             cached is not None
             and cached[0].tools_key == key.tools_key
-            and (
-                not replaces_base_answer
-                or (
-                    cached[0].accumulated_text == key.accumulated_text
-                    and cached[0].has_team_state == key.has_team_state
-                )
-            )
+            and cached[0].includes_answer == key.includes_answer
         )
         if reuse_body and reuse_tools and cached is not None:
             md, tools = cached[1].md, cached[1].tools
         else:
             span = self._span_answer()
-            body, trace = self._body_and_trace(self._presentation(span), span)
+            body, trace = self._body_and_trace(with_answer(self.base_presentation, span), span)
             if reuse_body and cached is not None:
                 md = cached[1].md
             else:
@@ -1288,7 +1276,7 @@ class StreamingResponse:
             self._warmup_state.note_nonterminal_delivery(
                 had_warmup_suffix=prepared_delivery.had_warmup_suffix,
             )
-            self._mark_delivery_committed(prepared_delivery.committed_state)
+            self._mark_delivery_committed(prepared_delivery)
             self._committed_live_seq = prepared_delivery.content.get(LIVE_CHECKPOINT_KEY, {}).get("seq", -1)
             self._mark_nonterminal_delivery(prepared_delivery, boundary_refresh=boundary_refresh)
         else:
@@ -1370,7 +1358,7 @@ class StreamingResponse:
 
         ai_run_version = self.ai_run_progress.snapshot_version() if self.ai_run_progress is not None else None
         span = deepcopy(self._span_answer())
-        presentation = self._presentation(span)
+        presentation = with_answer(self.base_presentation, span)
         body, trace = self._body_and_trace(presentation, span)
         return _StreamingDeliverySnapshot(
             config=self.config,
@@ -1549,16 +1537,14 @@ class StreamingResponse:
             snapshot = replace(snapshot, suppress_push=True)
         return await asyncio.to_thread(_prepare_delivery_from_snapshot, snapshot)
 
-    def _mark_delivery_committed(self, committed_state: _CommittedDeliveryState) -> None:
+    def _mark_delivery_committed(self, prepared: _PreparedStreamingDelivery) -> None:
         """Own the last non-terminal progress that actually reached Matrix."""
-        # Progress callbacks receive this capture's presentation and may retain its mutable trace and team state.
-        span = deepcopy(committed_state.span)
-        self._acknowledged_progress = replace(committed_state, span=span, presentation=self._presentation(span))
+        committed_state = prepared.committed_state
+        # Progress callbacks may retain the capture's mutable trace and team state.
+        self._acknowledged_progress = replace(committed_state, span=deepcopy(committed_state.span))
         self.placeholder_progress_sent = committed_state.placeholder_progress_sent
         if self.visible_progress_callback is not None:
-            # Hidden tool calls leave no markers, so the text keeps its marker-shaped lines.
-            public_trace = render_body(committed_state.presentation)[1] if self.show_tool_calls else ()
-            self.visible_progress_callback(committed_state.rendered_body, public_trace)
+            self.visible_progress_callback(committed_state.rendered_body, prepared.visible_trace)
 
     def _committed_outcome(
         self,
