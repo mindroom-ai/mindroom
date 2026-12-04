@@ -339,9 +339,54 @@ def test_validate_source_with_deep_expression() -> None:
     assert validate_script_check_source(source.encode())[0] == source
 
 
-@pytest.mark.parametrize("legacy_version", [1, 2, 3, 4, 5])
-def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_version: int) -> None:
-    """Auto-migration adds health tracking without rewriting existing checkpoint data."""
+def _downgrade_reactive_db_to_legacy_version(db_path: Path, legacy_version: int) -> None:
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("DROP TRIGGER IF EXISTS trg_triggers_delete_reactive")
+        conn.execute("DROP TABLE direct_triggers")
+        conn.execute("DROP TABLE triggers")
+        if legacy_version < 6:
+            conn.execute("DROP TABLE trigger_health_notices")
+            conn.execute(
+                "UPDATE github_pr_checkpoints "
+                "SET checkpoint_json=json_remove(checkpoint_json, '$.active_error_streak_id')",
+            )
+            if legacy_version >= 4:
+                conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN active_error_streak_id")
+                if legacy_version == 4:
+                    conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN last_error_message")
+            else:
+                conn.execute("DROP TABLE script_check_checkpoints")
+        if legacy_version < 3:
+            conn.execute("DROP TABLE applied_migrations")
+        if legacy_version < 2:
+            conn.execute("DROP TABLE github_pr_checkpoints")
+        conn.execute("UPDATE schema_version SET version = ?", (legacy_version,))
+        conn.commit()
+
+
+def _assert_v7_migration_tables(db_path: Path, legacy_version: int) -> None:
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert {
+            "triggers",
+            "direct_triggers",
+            "github_pr_checkpoints",
+            "applied_migrations",
+            "script_check_checkpoints",
+            "trigger_health_notices",
+        } <= tables
+        registry_rows = {row[0]: row[1] for row in conn.execute("SELECT trigger_id, kind FROM triggers").fetchall()}
+        assert registry_rows["legacy_room"] == "reactive"
+        if legacy_version >= 2:
+            assert registry_rows["legacy_pr"] == "reactive"
+        if legacy_version >= 4:
+            assert registry_rows["sc_1"] == "reactive"
+
+
+@pytest.mark.parametrize("legacy_version", [1, 2, 3, 4, 5, 6])
+def test_sqlite_migration_to_v7_preserves_existing_data(tmp_path: Path, legacy_version: int) -> None:
+    """Auto-migration adds unified trigger registry tables and backfills reactive rows without rewriting checkpoints."""
     paths = _paths(tmp_path)
     store = ReactiveTriggerStore(paths)
     store.create_trigger(
@@ -369,38 +414,14 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
     if legacy_version >= 3:
         store.import_triggers_once("slack_watches_v1", [], now=1000.0)
     checkpoint = _sc_cp(state={"cursor": 3}, errors=2, code="timeout")
-    checkpoint.last_error_message = "Time limit exceeded." if legacy_version == 5 else None
+    checkpoint.last_error_message = "Time limit exceeded." if legacy_version >= 5 else None
     if legacy_version >= 4:
         store.create_trigger(_sc_rule(), initial_script_check_checkpoint=checkpoint)
 
-    with closing(sqlite3.connect(store.db_path)) as conn:
-        conn.execute("DROP TABLE trigger_health_notices")
-        conn.execute(
-            "UPDATE github_pr_checkpoints SET checkpoint_json=json_remove(checkpoint_json, '$.active_error_streak_id')",
-        )
-        if legacy_version >= 4:
-            conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN active_error_streak_id")
-            if legacy_version == 4:
-                conn.execute("ALTER TABLE script_check_checkpoints DROP COLUMN last_error_message")
-        else:
-            conn.execute("DROP TABLE script_check_checkpoints")
-        if legacy_version < 3:
-            conn.execute("DROP TABLE applied_migrations")
-        if legacy_version < 2:
-            conn.execute("DROP TABLE github_pr_checkpoints")
-        conn.execute("UPDATE schema_version SET version = ?", (legacy_version,))
-        conn.commit()
+    _downgrade_reactive_db_to_legacy_version(store.db_path, legacy_version)
 
     upgraded = ReactiveTriggerStore(paths)
-    with closing(sqlite3.connect(upgraded.db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert {
-            "github_pr_checkpoints",
-            "applied_migrations",
-            "script_check_checkpoints",
-            "trigger_health_notices",
-        } <= tables
+    _assert_v7_migration_tables(upgraded.db_path, legacy_version)
     assert upgraded.get_trigger("legacy_room") is not None
     if legacy_version >= 2:
         assert upgraded.get_github_pr_checkpoint("legacy_pr") is not None

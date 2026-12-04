@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from pydantic import ValidationError
 
+from mindroom import trigger_registry as trigger_registry_module
 from mindroom.config.main import Config
 from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
@@ -54,7 +55,6 @@ from mindroom.reactive_triggers import (
     TriggerTargetSpec,
     generate_trigger_id,
 )
-from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.models import TRIGGER_ID_PATTERN, TriggerSourceSpec
 from mindroom.sqlite_utils import ensure_delete_journal
 
@@ -390,7 +390,7 @@ def test_target_and_record_origin_validations() -> None:
 
 
 def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Path) -> None:
-    """The store requires control state and initializes a DELETE-mode database at schema version 6."""
+    """The store requires control state and initializes a DELETE-mode database at schema version 7."""
     paths = _runtime_paths(tmp_path)
     no_control = replace(paths, control_state_root=None)
     with pytest.raises(ReactiveTriggerStoreError):
@@ -407,9 +407,15 @@ def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Pa
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         assert journal_mode == "delete"
         version = conn.execute("SELECT version FROM schema_version").fetchone()[0]
-        assert version == 6
+        assert version == 7
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
+        assert {
+            "triggers",
+            "direct_triggers",
+            "github_pr_checkpoints",
+            "script_check_checkpoints",
+            "applied_migrations",
+        } <= tables
 
 
 def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -421,7 +427,7 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
         assert legacy.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
         legacy.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         legacy.execute("BEGIN")
-        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (6,)
+        assert legacy.execute("SELECT version FROM schema_version").fetchone() == (7,)
         database_before_write = store.db_path.read_bytes()
         record = store.create_trigger(_make_record(trigger_id="uncheckpointed"))
         assert store.db_path.read_bytes() == database_before_write
@@ -432,7 +438,7 @@ def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.M
             ensure_delete_journal(connection, timeout_seconds=0)
 
         with monkeypatch.context() as fail_fast:
-            fail_fast.setattr(trigger_store_module, "ensure_delete_journal", _without_wait)
+            fail_fast.setattr(trigger_registry_module, "ensure_delete_journal", _without_wait)
             with pytest.raises(ReactiveTriggerStoreError, match=re.escape(str(store.db_path))):
                 ReactiveTriggerStore(paths)
 
@@ -450,14 +456,14 @@ def test_store_reopens_current_schema_without_writing(tmp_path: Path, monkeypatc
     paths = _runtime_paths(tmp_path)
     store = ReactiveTriggerStore(paths)
     statements: list[str] = []
-    connect = trigger_store_module._connect
+    connect = trigger_registry_module.connect_trigger_registry
 
     def _trace_connect(path: Path) -> sqlite3.Connection:
         conn = connect(path)
         conn.set_trace_callback(statements.append)
         return conn
 
-    monkeypatch.setattr(trigger_store_module, "_connect", _trace_connect)
+    monkeypatch.setattr(trigger_registry_module, "connect_trigger_registry", _trace_connect)
     with closing(sqlite3.connect(store.db_path, isolation_level=None)) as writer:
         writer.execute("BEGIN IMMEDIATE")
         ReactiveTriggerStore(paths)
@@ -1251,9 +1257,15 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
 
     store = ReactiveTriggerStore(paths)
     with closing(sqlite3.connect(db_path)) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 6
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert {"github_pr_checkpoints", "script_check_checkpoints", "applied_migrations"} <= tables
+        assert {
+            "triggers",
+            "direct_triggers",
+            "github_pr_checkpoints",
+            "script_check_checkpoints",
+            "applied_migrations",
+        } <= tables
 
     loaded = store.get_trigger("legacy_msg")
     assert loaded is not None

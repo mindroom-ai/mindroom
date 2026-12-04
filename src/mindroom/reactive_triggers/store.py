@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from mindroom import trigger_registry
 from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import (
@@ -31,7 +32,19 @@ from mindroom.reactive_triggers.models import (
     TriggerEvent,
     TriggerHealthNoticeRecord,
 )
-from mindroom.sqlite_utils import begun, ensure_delete_journal
+from mindroom.sqlite_utils import begun
+from mindroom.trigger_registry import (
+    TriggerRegistryError,
+    delete_expired_single_use_direct_trigger,
+    delete_registry_row,
+    ensure_trigger_registry_database,
+    has_applied_migration,
+    insert_reactive_registry_row,
+    set_registry_health_alerted_at,
+    trigger_registry_db_path,
+    update_reactive_registry_row,
+    update_reactive_registry_state,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Sequence
@@ -41,8 +54,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_SCHEMA_VERSION = 6
-_DB_FILENAME = "reactive_triggers.db"
 _TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
 type _PrDue = tuple[ReactiveTriggerRecord, GitHubPRCheckpoint | None]
@@ -60,7 +71,7 @@ _CREATION_THREAD_LOCKS_GUARD = threading.Lock()
 _CREATION_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 
-class ReactiveTriggerStoreError(RuntimeError):
+class ReactiveTriggerStoreError(TriggerRegistryError):
     """Base error raised when the reactive trigger store cannot read or persist state."""
 
 
@@ -86,126 +97,6 @@ def trigger_id_creation_lock(runtime_paths: RuntimePaths) -> Iterator[None]:
         yield
 
 
-# Adding tables or indexes requires bumping _SCHEMA_VERSION because current-version DBs skip schema writes on init.
-_SCHEMA_STATEMENTS: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS schema_version (
-        version INTEGER PRIMARY KEY
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS reactive_triggers (
-        trigger_id TEXT PRIMARY KEY,
-        rule_uid TEXT NOT NULL,
-        owner_user_id TEXT NOT NULL,
-        source_type TEXT NOT NULL,
-        source_room_id TEXT,
-        source_id TEXT,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        disabled_reason TEXT,
-        once INTEGER NOT NULL DEFAULT 0,
-        expires_at REAL,
-        max_fires_per_hour INTEGER NOT NULL,
-        cooldown_seconds INTEGER NOT NULL DEFAULT 0,
-        fire_count INTEGER NOT NULL DEFAULT 0,
-        last_fired_at REAL,
-        spec_json TEXT NOT NULL,
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS room_cursors (
-        trigger_id TEXT PRIMARY KEY REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE,
-        created_ts INTEGER NOT NULL,
-        logical_event_id TEXT NOT NULL,
-        updated_at REAL NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS thread_checkpoints (
-        trigger_id TEXT PRIMARY KEY REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE,
-        tag_present INTEGER NOT NULL,
-        state_event_id TEXT,
-        updated_at REAL NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS trigger_firings (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        trigger_id TEXT NOT NULL REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE,
-        rule_uid TEXT NOT NULL,
-        dedupe_key TEXT NOT NULL,
-        status TEXT NOT NULL,
-        event_json TEXT NOT NULL,
-        triage_reason TEXT,
-        matrix_event_id TEXT,
-        attempt_count INTEGER NOT NULL DEFAULT 0,
-        next_retry_at REAL,
-        error_message TEXT,
-        claimed_at REAL,
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL,
-        UNIQUE(trigger_id, dedupe_key)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS trigger_thread_keys (
-        trigger_id TEXT NOT NULL REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE,
-        thread_key TEXT NOT NULL,
-        thread_root_id TEXT NOT NULL,
-        updated_at REAL NOT NULL,
-        PRIMARY KEY (trigger_id, thread_key)
-    )
-    """,
-    "CREATE TABLE IF NOT EXISTS github_pr_checkpoints (trigger_id TEXT PRIMARY KEY "
-    "REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE, pr_state TEXT NOT NULL DEFAULT 'open', "
-    "seeded INTEGER NOT NULL DEFAULT 0, next_poll_at REAL, checkpoint_json TEXT NOT NULL, updated_at REAL NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS script_check_checkpoints (trigger_id TEXT PRIMARY KEY "
-    "REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE, revision INTEGER NOT NULL DEFAULT 1, "
-    "source_utf8 TEXT NOT NULL, identity_json TEXT NOT NULL, state_json TEXT NOT NULL, next_poll_at REAL, "
-    "consecutive_errors INTEGER NOT NULL DEFAULT 0, last_error_code TEXT, last_error_message TEXT, "
-    "active_error_streak_id TEXT, last_run_at REAL, updated_at REAL NOT NULL)",
-    """
-    CREATE TABLE IF NOT EXISTS trigger_health_notices (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        trigger_id TEXT NOT NULL REFERENCES reactive_triggers(trigger_id) ON DELETE CASCADE,
-        rule_uid TEXT NOT NULL,
-        streak_id TEXT NOT NULL,
-        error_code TEXT NOT NULL,
-        error_message TEXT,
-        failure_sent_at REAL,
-        recovered_at REAL,
-        attempt_count INTEGER NOT NULL DEFAULT 0,
-        next_retry_at REAL,
-        created_at REAL NOT NULL,
-        updated_at REAL NOT NULL,
-        UNIQUE(trigger_id, streak_id)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_trigger_health_notices_due ON trigger_health_notices(next_retry_at, id)",
-    "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_owner ON reactive_triggers(owner_user_id)",
-    "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_type ON reactive_triggers(source_type, enabled)",
-    "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_room ON reactive_triggers(source_room_id)",
-    "CREATE INDEX IF NOT EXISTS idx_reactive_triggers_source_id ON reactive_triggers(source_id)",
-    "CREATE INDEX IF NOT EXISTS idx_trigger_firings_due ON trigger_firings(status, next_retry_at, id)",
-    (
-        "CREATE INDEX IF NOT EXISTS idx_trigger_firings_hourly "
-        "ON trigger_firings(trigger_id, status, claimed_at, updated_at)"
-    ),
-    """
-    CREATE TABLE IF NOT EXISTS applied_migrations (
-        name TEXT PRIMARY KEY,
-        applied_at REAL NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_trigger_firings_updated ON trigger_firings(updated_at)",
-    "CREATE INDEX IF NOT EXISTS idx_trigger_thread_keys_updated ON trigger_thread_keys(updated_at)",
-    "CREATE INDEX IF NOT EXISTS idx_github_pr_checkpoints_due ON github_pr_checkpoints(next_poll_at)",
-    "CREATE INDEX IF NOT EXISTS idx_script_check_checkpoints_due ON script_check_checkpoints(next_poll_at)",
-)
-
-
 class ReactiveTriggerStore:
     """SQLite-backed store for reactive triggers under primary control state."""
 
@@ -215,8 +106,8 @@ class ReactiveTriggerStore:
         if control_root is None:
             msg = "Reactive trigger store requires primary control state"
             raise ReactiveTriggerStoreError(msg)
+        self._control_state_root = control_root
         self._db_path = reactive_trigger_db_path(control_root)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize_database()
 
     @property
@@ -238,12 +129,13 @@ class ReactiveTriggerStore:
     ) -> ReactiveTriggerRecord:
         """Atomically enforce quota, insert a trigger, and optionally initialize cursor or checkpoint."""
         with self._write_transaction() as conn:
+            delete_expired_single_use_direct_trigger(conn, record.trigger_id, now=int(time.time()))
             existing = conn.execute(
-                "SELECT 1 FROM reactive_triggers WHERE trigger_id = ?",
+                "SELECT 1 FROM triggers WHERE trigger_id = ?",
                 (record.trigger_id,),
             ).fetchone()
             if existing is not None:
-                msg = f"Reactive trigger already exists: {record.trigger_id}"
+                msg = f"Trigger already exists: {record.trigger_id}"
                 raise ReactiveTriggerDuplicateError(msg)
 
             _check_owner_quota(conn, record.owner_user_id, max_per_owner)
@@ -439,6 +331,21 @@ class ReactiveTriggerStore:
             )
             if cursor.rowcount == 0:
                 return None
+            update_reactive_registry_row(
+                conn,
+                trigger_id=persisted.trigger_id,
+                rule_uid=live_uid,
+                description=persisted.description,
+                target_room_id=persisted.target.room_id,
+                target_thread_id=persisted.target.thread_id,
+                target_agent=persisted.target.agent,
+                target_new_thread=persisted.target.new_thread,
+                target_reopen_on_fire=persisted.target.reopen_on_fire,
+                enabled=persisted.enabled,
+                disabled_reason=persisted.disabled_reason,
+                expires_at=persisted.expires_at,
+                updated_at=persisted.updated_at,
+            )
             reenabling = not was_on and now_on
             old, new = live.source, persisted.source
             script_check = isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec)
@@ -498,6 +405,14 @@ class ReactiveTriggerStore:
             cursor = conn.execute(u_q, (int(enabled), reason, now, trigger_id, str(ex["rule_uid"])))
             if cursor.rowcount == 0:
                 return None
+            update_reactive_registry_state(
+                conn,
+                trigger_id=trigger_id,
+                rule_uid=str(ex["rule_uid"]),
+                enabled=enabled,
+                disabled_reason=reason,
+                updated_at=now,
+            )
             if reenabling and str(ex["source_type"]) == "script_check":
                 _reset_script_check_checkpoint_on_reenable(conn, trigger_id=trigger_id, now=now)
             elif live.enabled != enabled or (not enabled and reason == "manual"):
@@ -533,7 +448,10 @@ class ReactiveTriggerStore:
                     "DELETE FROM reactive_triggers WHERE trigger_id = ?",
                     (trigger_id,),
                 )
-            return cursor.rowcount > 0
+            if cursor.rowcount > 0:
+                delete_registry_row(conn, trigger_id, kind="reactive")
+                return True
+            return False
 
     def get_room_cursor(self, trigger_id: str) -> RoomCursor | None:
         """Return the persisted room journal cursor for a trigger, or None."""
@@ -761,7 +679,16 @@ class ReactiveTriggerStore:
                 return fn(conn, trigger_id=trigger_id, rule_uid=uid, dedupe_key=event.event_id, event=event, now=ts)
             if disable_reason is not None:
                 u = "UPDATE reactive_triggers SET enabled=0,disabled_reason=?,updated_at=? WHERE trigger_id=? AND rule_uid=? AND enabled=1"
-                conn.execute(u, (disable_reason, ts, trigger_id, uid))
+                cursor = conn.execute(u, (disable_reason, ts, trigger_id, uid))
+                if cursor.rowcount > 0:
+                    update_reactive_registry_state(
+                        conn,
+                        trigger_id=trigger_id,
+                        rule_uid=uid,
+                        enabled=False,
+                        disabled_reason=disable_reason,
+                        updated_at=ts,
+                    )
             return False
 
     def list_due_github_pr_triggers(
@@ -1316,6 +1243,15 @@ class ReactiveTriggerStore:
                 """,
                 (current_time, new_enabled, new_disabled_reason, current_time, trigger_id),
             )
+            update_reactive_registry_state(
+                conn,
+                trigger_id=trigger_id,
+                enabled=bool(new_enabled),
+                disabled_reason=new_disabled_reason,
+                updated_at=current_time,
+                last_fired_at=current_time,
+                update_last_fired_at=True,
+            )
             if not bool(trigger["once"]) and str(trigger["source_type"]) == "github_pr":
                 _disable_rule_if_pr_closed(conn, firing_id=firing_id, now=current_time)
             return "claimed"
@@ -1561,7 +1497,7 @@ class ReactiveTriggerStore:
     def has_migration(self, name: str) -> bool:
         """Return whether a one-time store migration has already been applied."""
         with self._read_connection() as conn:
-            return _has_migration(conn, name)
+            return has_applied_migration(conn, name)
 
     def import_triggers_once(
         self,
@@ -1631,59 +1567,25 @@ class ReactiveTriggerStore:
             return cursor.rowcount
 
     def _initialize_database(self) -> None:
-        with closing(_connect(self._db_path)) as conn:
-            try:
-                ensure_delete_journal(conn, timeout_seconds=10.0)
-            except sqlite3.OperationalError as exc:
-                msg = (
-                    f"Could not open {self._db_path} in DELETE journal mode. "
-                    "Stop older processes still holding the database open in WAL mode and retry; "
-                    "do not manually delete the -wal or -shm files."
-                )
-                raise ReactiveTriggerStoreError(msg) from exc
-            if _read_schema_version(conn) == _SCHEMA_VERSION:
-                return
-
-        with self._write_transaction() as conn:
-            version = _read_schema_version(conn)
-            if version == _SCHEMA_VERSION:
-                return
-            for statement in _SCHEMA_STATEMENTS:
-                conn.execute(statement)
-            # LEGACY_COMPAT: v4 script check checkpoints have no error message column.
-            # Legacy format: script_check_checkpoints without last_error_message (detected by column name).
-            # Last legacy release: v2026.12.42 as of this change; replaced by schema v5.
-            # Handling: add a nullable column in place without rewriting existing checkpoint data.
-            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v6_preserves_existing_data
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(script_check_checkpoints)")}
-            if "last_error_message" not in columns:
-                conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN last_error_message TEXT")
-            # LEGACY_COMPAT: v5 script check checkpoints have no notice streak ID column.
-            # Legacy format: script_check_checkpoints without active_error_streak_id (detected by column name).
-            # Last legacy release: v2026.12.83 as of this change; replaced by schema v6.
-            # Handling: add a nullable column; the next failed poll opens a streak if no ID is present.
-            # Coverage: tests/test_script_check_store_and_poller.py::test_sqlite_migration_to_v6_preserves_existing_data
-            if "active_error_streak_id" not in columns:
-                conn.execute("ALTER TABLE script_check_checkpoints ADD COLUMN active_error_streak_id TEXT")
-            if version is None:
-                conn.execute("INSERT INTO schema_version (version) VALUES (?)", (_SCHEMA_VERSION,))
-            else:
-                conn.execute("UPDATE schema_version SET version = ?", (_SCHEMA_VERSION,))
+        try:
+            ensure_trigger_registry_database(self._control_state_root)
+        except TriggerRegistryError as exc:
+            raise ReactiveTriggerStoreError(str(exc)) from exc
 
     @contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection]:
-        with closing(_connect(self._db_path)) as conn:
+        with closing(trigger_registry.connect_trigger_registry(self._db_path)) as conn:
             yield conn
 
     @contextmanager
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
-        with closing(_connect(self._db_path)) as conn, begun(conn, write=True):
+        with closing(trigger_registry.connect_trigger_registry(self._db_path)) as conn, begun(conn, write=True):
             yield conn
 
 
 def reactive_trigger_db_path(control_state_root: Path) -> Path:
     """Return the reactive trigger database path without opening it."""
-    return control_state_root / _DB_FILENAME
+    return trigger_registry_db_path(control_state_root)
 
 
 def list_active_reactive_triggers_readonly(runtime_paths: RuntimePaths, *, now: float) -> list[ReactiveTriggerRecord]:
@@ -1694,8 +1596,7 @@ def list_active_reactive_triggers_readonly(runtime_paths: RuntimePaths, *, now: 
     try:
         if not path.is_file():
             return []
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(trigger_registry.connect_trigger_registry_readonly(path)) as conn:
             rows = conn.execute(
                 "SELECT * FROM reactive_triggers "
                 "WHERE enabled = 1 AND disabled_reason IS NULL AND (expires_at IS NULL OR expires_at > ?)",
@@ -1732,43 +1633,12 @@ def active_triage_judgments(control_state_root: Path) -> dict[str, tuple[str | N
         return None
 
 
-def _read_schema_version(conn: sqlite3.Connection) -> int | None:
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").fetchone() is None:
-        return None
-    row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-    if row is None:
-        return None
-    version = int(row["version"])
-    if version not in (1, 2, 3, 4, 5, _SCHEMA_VERSION):
-        msg = f"Unsupported reactive triggers schema version: {row['version']}"
-        raise ReactiveTriggerStoreError(msg)
-    return version
-
-
-def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path, isolation_level=None, timeout=10.0)
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-    except BaseException:
-        conn.close()
-        raise
-    return conn
-
-
 def _live_rule_uid(conn: sqlite3.Connection, trigger_id: str) -> str | None:
     row = conn.execute(
         "SELECT rule_uid FROM reactive_triggers WHERE trigger_id = ?",
         (trigger_id,),
     ).fetchone()
     return str(row["rule_uid"]) if row is not None else None
-
-
-def _has_migration(conn: sqlite3.Connection, name: str) -> bool:
-    return (
-        bool(s := name.strip())
-        and conn.execute("SELECT 1 FROM applied_migrations WHERE name = ?", (s,)).fetchone() is not None
-    )
 
 
 def _upsert_thread_key(
@@ -1795,6 +1665,26 @@ def _insert_trigger_row(
     *,
     or_ignore: bool = False,
 ) -> bool:
+    if not insert_reactive_registry_row(
+        conn,
+        trigger_id=record.trigger_id,
+        rule_uid=record.rule_uid,
+        owner_user_id=record.owner_user_id,
+        description=record.description,
+        target_room_id=record.target.room_id,
+        target_thread_id=record.target.thread_id,
+        target_agent=record.target.agent,
+        target_new_thread=record.target.new_thread,
+        target_reopen_on_fire=record.target.reopen_on_fire,
+        enabled=record.enabled,
+        disabled_reason=record.disabled_reason,
+        expires_at=record.expires_at,
+        last_fired_at=record.last_fired_at,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+        or_ignore=or_ignore,
+    ):
+        return False
     source_room_id, source_id = _source_index_fields(record)
     verb = "INSERT OR IGNORE" if or_ignore else "INSERT"
     cursor = conn.execute(
@@ -2057,6 +1947,7 @@ def _queue_health_notice(
         "(trigger_id, rule_uid, streak_id, error_code, error_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (trigger_id, rule_uid, streak_id, error_code, error_message, now, now),
     )
+    set_registry_health_alerted_at(conn, trigger_id=trigger_id, kind="reactive", uid=rule_uid, alerted_at=now)
     return streak_id
 
 
@@ -2072,6 +1963,7 @@ def _recover_health_notice(
         "WHERE trigger_id=? AND rule_uid=? AND streak_id=? AND recovered_at IS NULL",
         (now, now, trigger_id, rule_uid, streak_id),
     )
+    set_registry_health_alerted_at(conn, trigger_id=trigger_id, kind="reactive", uid=rule_uid, alerted_at=None)
 
 
 def _retry_backoff_seconds(attempt: int) -> float:
@@ -2102,6 +1994,7 @@ def _reset_script_check_checkpoint_on_reenable(
     )
     _upsert_script_check_checkpoint(conn, trigger_id, updated_cp)
     conn.execute("DELETE FROM trigger_health_notices WHERE trigger_id = ?", (trigger_id,))
+    set_registry_health_alerted_at(conn, trigger_id=trigger_id, kind="reactive", alerted_at=None)
 
 
 def _sync_script_check_checkpoint_on_update(
@@ -2182,6 +2075,7 @@ def _script_check_checkpoint_from_row(row: sqlite3.Row, *, prefix: str = "") -> 
 
 def _clear_trigger_health(conn: sqlite3.Connection, trigger_id: str, *, reset_github_pr: bool) -> None:
     conn.execute("DELETE FROM trigger_health_notices WHERE trigger_id = ?", (trigger_id,))
+    set_registry_health_alerted_at(conn, trigger_id=trigger_id, kind="reactive", alerted_at=None)
     if reset_github_pr and (cp := _get_github_pr_checkpoint(conn, trigger_id)) is not None:
         healthy = cp.model_copy(update={"consecutive_errors": 0, "active_error_streak_id": None})
         _upsert_github_pr_checkpoint(conn, trigger_id, healthy)
@@ -2205,11 +2099,34 @@ def _github_pr_checkpoint_from_row(row: sqlite3.Row, *, prefix: str = "") -> Git
 
 
 def _disable_rule_if_pr_closed(conn: sqlite3.Connection, *, firing_id: int, now: float) -> None:
-    sql = (
-        "UPDATE reactive_triggers SET enabled=0,disabled_reason='pr_closed',updated_at=? WHERE enabled=1 AND "
-        "source_type='github_pr' AND "
-        "json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END,'$.source.auto_disable_on_close')=1 AND EXISTS ("
-        "SELECT 1 FROM trigger_firings f WHERE f.id=? AND f.trigger_id=reactive_triggers.trigger_id AND "
-        "f.rule_uid=reactive_triggers.rule_uid AND json_valid(f.event_json) AND json_extract(f.event_json,'$.data.terminal')=1)"
+    row = conn.execute(
+        """
+        SELECT f.trigger_id, f.rule_uid
+        FROM trigger_firings f
+        WHERE f.id = ?
+          AND json_valid(f.event_json)
+          AND json_extract(f.event_json, '$.data.terminal') = 1
+        """,
+        (firing_id,),
+    ).fetchone()
+    if row is None:
+        return
+    trigger_id, rule_uid = str(row["trigger_id"]), str(row["rule_uid"])
+    cursor = conn.execute(
+        """
+        UPDATE reactive_triggers
+        SET enabled = 0, disabled_reason = 'pr_closed', updated_at = ?
+        WHERE trigger_id = ? AND rule_uid = ? AND enabled = 1 AND source_type = 'github_pr'
+          AND json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.source.auto_disable_on_close') = 1
+        """,
+        (now, trigger_id, rule_uid),
     )
-    conn.execute(sql, (now, firing_id))
+    if cursor.rowcount > 0:
+        update_reactive_registry_state(
+            conn,
+            trigger_id=trigger_id,
+            rule_uid=rule_uid,
+            enabled=False,
+            disabled_reason="pr_closed",
+            updated_at=now,
+        )

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 from mindroom.external_triggers.store import (
     ExternalTriggerRecord,
-    ExternalTriggerStore,
     ExternalTriggerTarget,
     public_key_fingerprint,
 )
@@ -16,6 +15,12 @@ from mindroom.reactive_triggers.models import (
     ReactiveTriggerRecord,
     RoomMessageSourceSpec,
     TriggerTargetSpec,
+)
+from mindroom.sqlite_utils import begun
+from mindroom.trigger_registry import (
+    connect_trigger_registry,
+    ensure_trigger_registry_database,
+    insert_direct_trigger_row,
 )
 
 if TYPE_CHECKING:
@@ -114,8 +119,10 @@ def external_room_trigger(
 
 
 def save_external_triggers(runtime_paths: RuntimePaths, *records: ExternalTriggerRecord) -> None:
-    """Write an exact snapshot, including disabled or expired records a create call would not produce."""
-    path = ExternalTriggerStore(runtime_paths).store_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    triggers = {record.trigger_id: record.model_dump(mode="json") for record in records}
-    path.write_text(json.dumps({"version": 1, "triggers": triggers}), encoding="utf-8")
+    """Seed exact direct trigger records, including disabled or expired records a create call would not produce."""
+    assert runtime_paths.control_state_root is not None
+    db_path = ensure_trigger_registry_database(runtime_paths.control_state_root)
+    with closing(connect_trigger_registry(db_path)) as conn, begun(conn, write=True):
+        conn.execute("DELETE FROM triggers WHERE kind = 'direct'")
+        for record in records:
+            insert_direct_trigger_row(conn, record)

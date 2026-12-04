@@ -5,12 +5,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sqlite3
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import ValidationError
+from structlog.testing import capture_logs
 
+from mindroom import trigger_registry
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import (
     CreatedAgentEntry,
@@ -25,6 +28,7 @@ from mindroom.delivery_replay import DeliveryEventClaim
 from mindroom.external_triggers import store as trigger_store
 from mindroom.external_triggers.auth import mint_trigger_capability
 from mindroom.external_triggers.store import (
+    ExternalTriggerDuplicateError,
     ExternalTriggerRecord,
     ExternalTriggerStore,
     ExternalTriggerStoreError,
@@ -37,6 +41,20 @@ from mindroom.external_triggers.store import (
 )
 from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.state import MatrixState
+from mindroom.reactive_triggers import store as reactive_trigger_store
+from mindroom.reactive_triggers.models import ReactiveTriggerRecord, RoomMessageSourceSpec, TriggerTargetSpec
+from mindroom.reactive_triggers.store import (
+    ReactiveTriggerDuplicateError,
+    ReactiveTriggerStore,
+    ReactiveTriggerStoreError,
+)
+from mindroom.trigger_registry import (
+    LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME,
+    TriggerRegistryError,
+    has_applied_migration,
+    legacy_external_triggers_path,
+    migrate_legacy_external_triggers_if_present,
+)
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
@@ -161,7 +179,7 @@ def test_create_single_use_capability_stores_only_token_hash(tmp_path: Path) -> 
     assert record.key_id is None
     assert record.public_key is None
     assert record.capability_token_hash == hashlib.sha256(token.encode()).hexdigest()
-    assert token not in store.store_path.read_text(encoding="utf-8")
+    assert token.encode() not in store.db_path.read_bytes()
 
 
 def test_expired_callbacks_are_absent_from_reads_delivery_and_owner_actions(
@@ -193,22 +211,23 @@ def test_expired_callbacks_are_absent_from_reads_delivery_and_owner_actions(
 
 
 def test_readonly_active_triggers_do_not_create_lock_file(tmp_path: Path) -> None:
-    """Read an existing atomic snapshot without taking a lock or pruning expired callbacks."""
+    """Read an existing SQLite registry snapshot without creating sidecar files or pruning expired callbacks."""
     paths = _runtime_paths(tmp_path)
     store = ExternalTriggerStore(paths)
     config = _config()
     reusable = _create(store, config)
     callback, _ = _create_capability(store, config)
     assert callback.expires_at is not None
-    lock_path = store.store_path.with_suffix(".json.lock")
-    lock_path.unlink()
-    original = store.store_path.read_bytes()
+    original = store.db_path.read_bytes()
+    sidecars = [
+        store.db_path.with_name(f"{store.db_path.name}{suffix}") for suffix in ("-wal", "-shm", "-journal", ".lock")
+    ]
 
     active = list_active_external_triggers_readonly(paths, now=callback.expires_at - 1)
     assert {record.trigger_id for record in active} == {reusable.trigger_id, callback.trigger_id}
     assert list_active_external_triggers_readonly(paths, now=callback.expires_at) == [reusable]
-    assert not lock_path.exists()
-    assert store.store_path.read_bytes() == original
+    assert all(not sidecar.exists() for sidecar in sidecars)
+    assert store.db_path.read_bytes() == original
 
 
 def test_insert_prunes_expired_callbacks_before_collision_and_quota_checks(
@@ -256,9 +275,9 @@ def test_consumed_single_use_trigger_keeps_its_delivered_event_record(tmp_path: 
     replay_store.mark_event_delivered(snapshot.replay_scope, record.uid, now=1_000, ttl_seconds=300)
     store.consume_single_use(record.trigger_id, expected_uid=record.uid)
 
-    inode = store.store_path.stat().st_ino
+    original_db = store.db_path.read_bytes()
     assert store.prune_expired_single_use_and_list() == []
-    assert store.store_path.stat().st_ino == inode
+    assert store.db_path.read_bytes() == original_db
     duplicate_claim = replay_store.claim_event_id(snapshot.replay_scope, record.uid, now=1_001, ttl_seconds=300)
     assert duplicate_claim is DeliveryEventClaim.DELIVERED
 
@@ -599,18 +618,18 @@ def test_store_rejects_local_mindroom_user_but_allows_federated_same_localpart(t
     assert record.owner_user_id == "@mindroom_user:other.org"
 
 
-def test_record_store_write_fsync_failure_fails_closed(
+def test_record_store_write_failure_fails_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Record writes must report success only after file contents are durable."""
-
-    def raise_disk_full(_fd: int) -> None:
-        msg = "disk full"
-        raise OSError(msg)
-
-    monkeypatch.setattr("os.fsync", raise_disk_full)
+    """SQLite write failures surface through the typed store-unavailable error."""
     store = ExternalTriggerStore(_runtime_paths(tmp_path))
+
+    def raise_disk_full(_db_path: Path) -> sqlite3.Connection:
+        msg = "disk full"
+        raise sqlite3.OperationalError(msg)
+
+    monkeypatch.setattr(trigger_registry, "connect_trigger_registry", raise_disk_full)
 
     with pytest.raises(ExternalTriggerStoreError, match="unavailable"):
         _create(store, _config())
@@ -641,10 +660,10 @@ def test_replay_cleanup_oserror_fails_closed(tmp_path: Path, monkeypatch: pytest
 
 
 def test_corrupt_record_store_fails_closed(tmp_path: Path) -> None:
-    """Corrupt record JSON should not be treated as an empty trigger store."""
+    """A corrupt SQLite registry file should not be treated as an empty trigger store."""
     store = ExternalTriggerStore(_runtime_paths(tmp_path))
-    store.store_path.parent.mkdir(parents=True, exist_ok=True)
-    store.store_path.write_text("{not valid json", encoding="utf-8")
+    store.db_path.parent.mkdir(parents=True, exist_ok=True)
+    store.db_path.write_text("{not a sqlite database", encoding="utf-8")
 
     with pytest.raises(ExternalTriggerStoreError, match="invalid"):
         store.list_records()
@@ -652,30 +671,31 @@ def test_corrupt_record_store_fails_closed(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("allowed_kinds", [42, [42]])
 def test_record_store_invalid_allowed_kinds_type_fails_closed(tmp_path: Path, allowed_kinds: object) -> None:
-    """Corrupt allowed_kinds payloads should map to the store-unavailable boundary."""
+    """Corrupt allowed_kinds payloads in SQLite should map to the invalid-store boundary."""
     store = ExternalTriggerStore(_runtime_paths(tmp_path))
     record = _create(store, _config())
-    raw_records = json.loads(store.store_path.read_text(encoding="utf-8"))
-    raw_records["triggers"][record.trigger_id]["allowed_kinds"] = allowed_kinds
-    store.store_path.write_text(json.dumps(raw_records), encoding="utf-8")
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            "UPDATE direct_triggers SET allowed_kinds_json = ? WHERE trigger_id = ?",
+            (json.dumps(allowed_kinds), record.trigger_id),
+        )
 
     with pytest.raises(ExternalTriggerStoreError, match="invalid"):
         store.list_records()
 
 
 def test_record_store_read_oserror_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Snapshot read failures map to the same store error with or without a lock."""
+    """Snapshot read failures map to the same store error for read and readonly paths."""
     paths = _runtime_paths(tmp_path)
     store = ExternalTriggerStore(paths)
-    original_read_text = type(store.store_path).read_text
+    _create(store, _config())
 
-    def raise_for_store_path(path: Path, **kwargs: str) -> str:
-        if path == store.store_path:
-            msg = "permission denied"
-            raise OSError(msg)
-        return original_read_text(path, **kwargs)
+    def raise_permission_denied(_db_path: Path, **_kwargs: object) -> sqlite3.Connection:
+        msg = "permission denied"
+        raise OSError(msg)
 
-    monkeypatch.setattr(type(store.store_path), "read_text", raise_for_store_path)
+    monkeypatch.setattr(trigger_registry, "connect_trigger_registry", raise_permission_denied)
+    monkeypatch.setattr(trigger_registry, "connect_trigger_registry_readonly", raise_permission_denied)
 
     with pytest.raises(ExternalTriggerStoreError, match="invalid"):
         store.list_records()
@@ -944,16 +964,29 @@ def test_an_administrator_owner_rotates_their_trigger_for_a_personal_agent_throu
 
 
 def test_legacy_record_without_activity_fields_loads(tmp_path: Path) -> None:
-    """Records without activity fields remain unarmed and still accept deliveries."""
-    runtime_paths = _runtime_paths(tmp_path)
-    store = ExternalTriggerStore(runtime_paths)
-    record = _create(store, _config(), trigger_id="deploy")
-    callback, _ = _create_capability(store, _config())
-    raw = json.loads(store.store_path.read_text(encoding="utf-8"))
-    del raw["triggers"][callback.trigger_id]["expires_at"]
+    """Legacy JSON records without activity or expiry fields import cleanly and remain unarmed."""
+    seed_store = ExternalTriggerStore(_runtime_paths(tmp_path / "seed"))
+    record = _create(seed_store, _config(), trigger_id="deploy")
+    callback, _ = _create_capability(seed_store, _config())
+    raw: dict[str, object] = {
+        "version": 1,
+        "triggers": {
+            record.trigger_id: record.model_dump(mode="json"),
+            callback.trigger_id: callback.model_dump(mode="json"),
+        },
+    }
+    raw_triggers = raw["triggers"]
+    assert isinstance(raw_triggers, dict)
+    raw_triggers[callback.trigger_id].pop("expires_at")
     for field in ("last_fired_at", "heartbeat_interval_seconds", "last_heartbeat_at", "heartbeat_alerted_at"):
-        raw["triggers"]["deploy"].pop(field)
-    store.store_path.write_text(json.dumps(raw), encoding="utf-8")
+        raw_triggers["deploy"].pop(field)
+
+    runtime_paths = _runtime_paths(tmp_path / "live")
+    assert runtime_paths.control_state_root is not None
+    legacy_path = legacy_external_triggers_path(runtime_paths.control_state_root)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(json.dumps(raw), encoding="utf-8")
+    store = ExternalTriggerStore(runtime_paths)
 
     loaded = store.get_record("deploy")
     assert loaded is not None
@@ -1074,3 +1107,160 @@ def test_store_validates_heartbeat_interval_on_update(tmp_path: Path, interval: 
             config=config,
         )
     assert store.get_record(record.trigger_id) == record
+
+
+def _reactive_record(
+    trigger_id: str,
+    *,
+    owner_user_id: str = _OWNER,
+    created_at: float = 1_764_000_000.0,
+) -> ReactiveTriggerRecord:
+    return ReactiveTriggerRecord(
+        trigger_id=trigger_id,
+        rule_uid=f"rule-{trigger_id}",
+        owner_user_id=owner_user_id,
+        description=f"watch {trigger_id}",
+        source=RoomMessageSourceSpec(room_id="!room:example.org"),
+        target=TriggerTargetSpec(
+            room_id="!room:example.org",
+            thread_id="$thread",
+            agent="watcher",
+            prompt="handle event",
+        ),
+        created_at=created_at,
+        updated_at=created_at,
+    )
+
+
+def test_legacy_json_import_preserves_state_and_is_idempotent(tmp_path: Path) -> None:
+    """One-time legacy JSON import preserves all auth/capability/heartbeat state and skips colliding IDs."""
+    seed_store = ExternalTriggerStore(_runtime_paths(tmp_path / "seed"))
+    seed_config = _config(callback_ttl_seconds=600)
+    ed25519_base = _create(seed_store, seed_config, trigger_id="deploy_hook", heartbeat_interval_seconds=60)
+    ed25519_record = ed25519_base.model_copy(
+        update={
+            "version": 4,
+            "auth_epoch": 3,
+            "last_fired_at": 1_764_000_010,
+            "last_heartbeat_at": 1_764_000_020,
+            "heartbeat_alerted_at": 1_764_000_090,
+        },
+    )
+    callback_record, _token = _create_capability(seed_store, seed_config, trigger_id="cb_once")
+    colliding_direct = _create(seed_store, seed_config, trigger_id="shared_id")
+
+    live_paths = _runtime_paths(tmp_path / "live")
+    assert live_paths.control_state_root is not None
+    reactive_store = ReactiveTriggerStore(live_paths)
+    reactive_existing = reactive_store.create_trigger(_reactive_record("shared_id"))
+
+    legacy_path = legacy_external_triggers_path(live_paths.control_state_root)
+    migrated_path = legacy_path.with_name("triggers.json.migrated")
+    legacy_payload = {
+        "version": 1,
+        "triggers": {
+            ed25519_record.trigger_id: ed25519_record.model_dump(mode="json"),
+            callback_record.trigger_id: callback_record.model_dump(mode="json"),
+            colliding_direct.trigger_id: colliding_direct.model_dump(mode="json"),
+        },
+    }
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    with capture_logs() as logs:
+        imported = migrate_legacy_external_triggers_if_present(live_paths)
+
+    assert imported == 2
+    assert not legacy_path.exists()
+    assert migrated_path.is_file()
+    assert any(
+        log["event"] == "legacy_external_trigger_id_collision" and "shared_id" in log["skipped_trigger_ids"]
+        for log in logs
+    )
+
+    store = ExternalTriggerStore(live_paths)
+    assert store.get_record("deploy_hook") == ed25519_record
+    assert store.get_record("cb_once", now=callback_record.created_at) == callback_record
+    assert store.get_record("shared_id") is None
+    assert reactive_store.get_trigger("shared_id") == reactive_existing
+
+    # Deleting an imported record and replaying a lingering triggers.json after restart must remain idempotent.
+    store.delete_record("deploy_hook", actor_user_id=_OWNER, config=seed_config)
+    legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    assert migrate_legacy_external_triggers_if_present(live_paths) == 0
+    assert not legacy_path.exists()
+    assert store.get_record("deploy_hook") is None
+    assert store.get_record("cb_once", now=callback_record.created_at) == callback_record
+
+
+def test_legacy_json_import_rejects_corrupt_file_without_archiving(tmp_path: Path) -> None:
+    """Corrupt legacy JSON fails closed, is not archived, and succeeds once repaired."""
+    paths = _runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    legacy_path = legacy_external_triggers_path(paths.control_state_root)
+    migrated_path = legacy_path.with_name("triggers.json.migrated")
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text("{not valid json", encoding="utf-8")
+
+    store = ExternalTriggerStore(paths)
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        store.list_records()
+    with pytest.raises(TriggerRegistryError, match="invalid"):
+        migrate_legacy_external_triggers_if_present(paths)
+
+    assert legacy_path.is_file()
+    assert not migrated_path.exists()
+    with sqlite3.connect(store.db_path) as conn:
+        assert not has_applied_migration(conn, LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME)
+
+    seed_store = ExternalTriggerStore(_runtime_paths(tmp_path / "seed"))
+    repaired = _create(seed_store, _config(), trigger_id="repaired")
+    legacy_path.write_text(
+        json.dumps({"version": 1, "triggers": {repaired.trigger_id: repaired.model_dump(mode="json")}}),
+        encoding="utf-8",
+    )
+    assert store.get_record("repaired") == repaired
+    assert not legacy_path.exists()
+    assert migrated_path.is_file()
+
+
+def test_unified_registry_enforces_cross_kind_trigger_id_uniqueness_and_quota_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shared SQLite primary key enforces cross-kind uniqueness while keeping per-kind quotas isolated."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(max_triggers_per_owner=1, callback_ttl_seconds=60)
+    direct_store = ExternalTriggerStore(paths)
+    reactive_store = ReactiveTriggerStore(paths)
+
+    direct = _create(direct_store, config, trigger_id="shared_direct")
+    with pytest.raises(ReactiveTriggerDuplicateError, match="shared_direct"):
+        reactive_store.create_trigger(_reactive_record("shared_direct"))
+
+    # Direct quota (1) must not block reactive trigger creation for the same owner.
+    reactive = reactive_store.create_trigger(_reactive_record("shared_reactive"), max_per_owner=1)
+    assert reactive.trigger_id == "shared_reactive"
+
+    # Reactive trigger ID blocks creating a direct trigger with the same ID.
+    with pytest.raises(ExternalTriggerDuplicateError, match="shared_reactive"):
+        _create(direct_store, _config(max_triggers_per_owner=5), trigger_id="shared_reactive")
+
+    # Reactive quota (1) blocks another reactive trigger, while direct quota (5) allows another direct trigger.
+    with pytest.raises(ReactiveTriggerStoreError, match="limit"):
+        reactive_store.create_trigger(_reactive_record("reactive_over_quota"), max_per_owner=1)
+    second_direct = _create(direct_store, _config(max_triggers_per_owner=5), trigger_id="second_direct")
+    assert second_direct.trigger_id == "second_direct"
+
+    # An expired single-use direct callback frees its trigger_id atomically for reactive creation.
+    callback, _token = _create_capability(
+        direct_store,
+        _config(max_triggers_per_owner=5, callback_ttl_seconds=60),
+        trigger_id="ephemeral_cb",
+    )
+    assert callback.expires_at is not None
+    monkeypatch.setattr(reactive_trigger_store, "time", SimpleNamespace(time=lambda: callback.expires_at))
+    replacement = reactive_store.create_trigger(_reactive_record("ephemeral_cb"), max_per_owner=5)
+    assert replacement.trigger_id == "ephemeral_cb"
+    assert direct_store.get_record("ephemeral_cb", now=callback.created_at) is None
+    assert direct_store.get_record(direct.trigger_id) == direct

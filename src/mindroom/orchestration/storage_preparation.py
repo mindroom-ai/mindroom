@@ -12,6 +12,7 @@ from mindroom.knowledge.legacy_index_state import migrate_knowledge_index_state
 from mindroom.legacy_state_root_records import migrate_state_root_records
 from mindroom.private_storage.legacy_private_storage import migrate_private_storage
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
+from mindroom.trigger_registry import migrate_legacy_external_triggers_if_present
 from mindroom.workers.backends.legacy_state_root_mounts import retire_state_root_worker_mounts
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ async def prepare_runtime_storage(
     await migrate_subagent_sessions(runtime_paths)
     await migrate_tool_credential_defaults(runtime_paths)
     await migrate_knowledge_index_state(runtime_paths)
+    await run_blocking_until_complete(migrate_legacy_external_triggers_if_present, runtime_paths)
     await run_blocking_until_complete(partial(runtime_paths.storage_root.mkdir, parents=True, exist_ok=True))
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
     if before_conversion is not None:

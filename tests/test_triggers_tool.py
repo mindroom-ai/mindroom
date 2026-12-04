@@ -18,6 +18,7 @@ import nio
 import pytest
 from pydantic import ValidationError
 
+from mindroom import trigger_registry as trigger_registry_module
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import lazy_loading_prohibited_reason
@@ -41,7 +42,6 @@ from mindroom.event_sources import EventSource, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
-from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     GitHubPRCheckpoint,
@@ -526,13 +526,13 @@ async def test_trigger_tool_sqlite_work_does_not_block_loop(tmp_path: Path, monk
     _record_rooms(tmp_path)
     tool = TriggersTools()
     loop = asyncio.get_running_loop()
-    connect = trigger_store_module._connect
+    connect = trigger_registry_module.connect_trigger_registry
 
     def _connect_off_loop(path: Path) -> sqlite3.Connection:
         assert loop_runs_while_blocked(loop)
         return connect(path)
 
-    monkeypatch.setattr(trigger_store_module, "_connect", _connect_off_loop)
+    monkeypatch.setattr(trigger_registry_module, "connect_trigger_registry", _connect_off_loop)
     monkeypatch.setattr("mindroom.reactive_triggers.management.get_thread_tags", AsyncMock(return_value=None))
     with tool_runtime_context(_context(tmp_path)):
         watched = _payload(

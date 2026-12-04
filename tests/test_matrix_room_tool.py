@@ -1908,7 +1908,7 @@ async def test_threads_workflow_uses_persisted_reactive_and_external_triggers() 
         store.create_trigger(record)
     save_external_triggers(
         ctx.runtime_paths,
-        external_room_trigger("idle", ctx.room_id, "$external"),
+        external_room_trigger("ext_idle", ctx.room_id, "$external"),
         external_room_trigger("approval", ctx.room_id, "$approval"),
         external_room_trigger("expired", ctx.room_id, "$expired", expires_at=1),
     )

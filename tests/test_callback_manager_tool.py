@@ -130,7 +130,7 @@ def test_mint_callback_writes_one_bound_script(tmp_path: Path) -> None:
     script_text = script_path.read_text(encoding="utf-8")
     assert f"CALLBACK_URL=http://127.0.0.1:8765/api/triggers/{callback_id}" in script_text
     assert "CALLBACK_TOKEN=mrt_" in script_text
-    assert "mrt_" not in store.store_path.read_text(encoding="utf-8")
+    assert b"mrt_" not in store.db_path.read_bytes()
 
 
 @pytest.mark.asyncio
@@ -508,8 +508,7 @@ def test_script_failure_rolls_back_record(tmp_path: Path, monkeypatch: pytest.Mo
         payload = _payload(CallbackManagerTools().mint_callback("rollback"))
 
     assert payload["status"] == "error"
-    store_payload = json.loads(ExternalTriggerStore(_runtime_paths(tmp_path)).store_path.read_text(encoding="utf-8"))
-    assert store_payload["triggers"] == {}
+    assert ExternalTriggerStore(_runtime_paths(tmp_path)).list_records() == []
 
 
 def test_manager_requires_live_tool_context() -> None:

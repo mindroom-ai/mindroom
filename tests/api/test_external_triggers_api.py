@@ -1477,9 +1477,9 @@ async def test_heartbeat_monitor_prunes_callbacks_only_after_expiry(trigger_api:
         memberships=AgentReplyMembershipIndex(),
     )
 
-    inode = store.store_path.stat().st_ino
+    before_bytes = store.db_path.read_bytes()
     assert await monitor._check_once(now=record.expires_at - 1) == 0
-    assert store.store_path.stat().st_ino == inode
+    assert store.db_path.read_bytes() == before_bytes
     assert await monitor._check_once(now=record.expires_at) == 0
     assert store.get_record(record.trigger_id, now=record.created_at) is None
     assert store.list_records() == existing_records

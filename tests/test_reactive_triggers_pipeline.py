@@ -16,6 +16,7 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom import trigger_registry as trigger_registry_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.auth import AuthorizationConfig
@@ -60,7 +61,6 @@ from mindroom.reactive_triggers import (
     matches_external_event,
     matches_room_message,
 )
-from mindroom.reactive_triggers import store as trigger_store_module
 from mindroom.thread_tags import ThreadTagsPermissionError
 from tests.conftest import bind_runtime_paths, loop_runs_while_blocked, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
@@ -1105,7 +1105,7 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
     bot2 = _bot()
     loop = asyncio.get_running_loop()
     opened_after_sends: list[int] = []
-    connect = trigger_store_module._connect
+    connect = trigger_registry_module.connect_trigger_registry
 
     def _connect_off_loop(path: Path) -> Connection:
         assert loop_runs_while_blocked(loop)
@@ -1113,7 +1113,7 @@ async def test_dispatch_reactive_trigger_new_thread_and_thread_key_binding(
         return connect(path)
 
     with monkeypatch.context() as db_patch:
-        db_patch.setattr(trigger_store_module, "_connect", _connect_off_loop)
+        db_patch.setattr(trigger_registry_module, "connect_trigger_registry", _connect_off_loop)
         res_first = await dispatch(
             rule=keyed_rule,
             firing=_firing(trigger_id="keyed_new_thread", dedupe_key="dk-first"),

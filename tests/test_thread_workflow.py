@@ -15,7 +15,6 @@ from structlog.testing import capture_logs
 
 from mindroom.config.main import Config
 from mindroom.event_sources import EventSourceRegistry
-from mindroom.external_triggers.store import ExternalTriggerStore
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.state import MatrixState
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, reactive_trigger_db_path
@@ -28,6 +27,7 @@ from mindroom.thread_workflow import (
     room_thread_facts,
     thread_workflow,
 )
+from mindroom.trigger_registry import legacy_external_triggers_path
 from tests.event_source_fakes import FakeEventSource, owner_only_room_check
 from tests.matrix_state_helpers import save_matrix_state
 from tests.scheduling_helpers import SCHEDULE_WRITER_ID, schedule_runtime_paths, scheduled_task_state_event
@@ -225,10 +225,10 @@ async def test_active_trigger_counts_include_only_live_thread_destinations(tmp_p
         paths,
         external_room_trigger("by_alias", "#study:server", "$both"),
         external_room_trigger("soon", room_id, "$callback", expires_at=_NOW // 1000 + 1),
-        external_room_trigger("boundary", room_id, "$at_boundary", expires_at=_NOW // 1000),
-        external_room_trigger("disabled", room_id, "$disabled", enabled=False),
+        external_room_trigger("ext_boundary", room_id, "$at_boundary", expires_at=_NOW // 1000),
+        external_room_trigger("ext_disabled", room_id, "$disabled", enabled=False),
         external_room_trigger("room_mode", room_id, None),
-        external_room_trigger("other", "!other:server", "$elsewhere"),
+        external_room_trigger("ext_other", "!other:server", "$elsewhere"),
     )
     state = nio.RoomGetStateResponse(events=[], room_id=room_id)
     config = Config()
@@ -345,34 +345,42 @@ async def test_paused_registered_trigger_is_not_counted_for_owner(tmp_path: Path
     assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts) == {}
 
 
-@pytest.mark.parametrize("corrupt_store", ["reactive", "external"])
+@pytest.mark.parametrize("corrupt_store", ["unified_db", "legacy_external"])
 @pytest.mark.asyncio
 async def test_active_trigger_counts_skip_a_corrupt_store(tmp_path: Path, corrupt_store: str) -> None:
-    """A broken store logs once without losing state facts or the healthy store's triggers."""
+    """A broken trigger store logs without losing room state facts or healthy SQLite triggers."""
     paths = schedule_runtime_paths(tmp_path)
     root = paths.control_state_root
     assert root is not None
     room_id = "!test:server"
-    if corrupt_store == "reactive":
-        save_external_triggers(paths, external_room_trigger("healthy", room_id, "$healthy"))
+    if corrupt_store == "unified_db":
         file = reactive_trigger_db_path(root)
+        expected_counts: dict[str, int] = {}
+        expected_facts: dict[str, dict[str, object]] = {"$done": {"is_resolved": True}}
+        expected_logs = [
+            ("thread_workflow_reactive_triggers_unreadable", "warning"),
+            ("thread_workflow_external_triggers_unreadable", "warning"),
+        ]
     else:
         ReactiveTriggerStore(paths).create_trigger(reactive_room_trigger("healthy", room_id, "$healthy"))
-        file = ExternalTriggerStore(paths).store_path
+        file = legacy_external_triggers_path(root)
+        expected_counts = {"$healthy": 1}
+        expected_facts = {
+            "$done": {"is_resolved": True},
+            "$healthy": {"active_trigger_count": 1},
+        }
+        expected_logs = [
+            ("thread_workflow_external_triggers_unreadable", "warning"),
+        ]
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text("not a trigger store", encoding="utf-8")
     state = nio.RoomGetStateResponse(events=[_tag("$done", "resolved")], room_id=room_id)
 
     with capture_logs() as logs:
         counts = await active_room_thread_trigger_counts(room_id, state, Config(), paths, _NOW)
-    assert counts == {"$healthy": 1}
-    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts) == {
-        "$done": {"is_resolved": True},
-        "$healthy": {"active_trigger_count": 1},
-    }
-    assert [(log["event"], log["log_level"]) for log in logs] == [
-        (f"thread_workflow_{corrupt_store}_triggers_unreadable", "warning"),
-    ]
+    assert counts == expected_counts
+    assert room_thread_facts(room_id, state, paths, set(), _NOW, active_trigger_counts=counts) == expected_facts
+    assert [(log["event"], log["log_level"]) for log in logs] == expected_logs
 
 
 _QUESTION_WAITS_MS = 7 * 24 * 3600 * 1000

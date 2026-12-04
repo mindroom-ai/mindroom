@@ -2840,20 +2840,29 @@ path = "mindroom.external_triggers.policy"
 depends_on = ["mindroom.requester_identity"]
 
 [[modules]]
+path = "mindroom.trigger_registry"
+depends_on = [
+    "mindroom.config.triggers",
+    "mindroom.config.validation",
+    "mindroom.logging_config",
+    "mindroom.matrix.identity",
+    "mindroom.sqlite_utils",
+]
+
+[[modules]]
 path = "mindroom.external_triggers.store"
 depends_on = [
     "mindroom.delivery_replay",
     "mindroom.entity_resolution",
     "mindroom.external_triggers.policy",
     "mindroom.matrix.state",
-    "mindroom.config.triggers",
     "mindroom.config.validation",
     "mindroom.matrix.identity",
     "mindroom.authorization",
-    "mindroom.durable_write",
     "mindroom.entity_rooms",
-    "mindroom.file_locks",
     "mindroom.requester_identity",
+    "mindroom.sqlite_utils",
+    "mindroom.trigger_registry",
 ]
 
 [[modules]]
@@ -14408,6 +14417,7 @@ depends_on = [
     "mindroom.legacy_state_root_records",
     "mindroom.private_storage.legacy_private_storage",
     "mindroom.session_storage.legacy_agno3_conversion",
+    "mindroom.trigger_registry",
     "mindroom.workers.backends.legacy_state_root_mounts",
     "mindroom.background_tasks",
 ]
@@ -16265,6 +16275,7 @@ depends_on = [
     "mindroom.file_locks",
     "mindroom.logging_config",
     "mindroom.sqlite_utils",
+    "mindroom.trigger_registry",
 ]
 
 [[modules]]
