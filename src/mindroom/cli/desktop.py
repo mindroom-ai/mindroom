@@ -346,7 +346,7 @@ async def _login_and_save(
     )
 
     def select_paths(session: DesktopMatrixSession) -> RuntimePaths:
-        bind_legacy_account(runtime_paths, session.homeserver, session.user_id)
+        bind_legacy_account(runtime_paths, session.homeserver, session.user_id, persist=False)
         return runtime_paths
 
     with desktop_host_lock(runtime_paths.storage_root):
@@ -362,6 +362,7 @@ async def _login_and_save(
         )
         try:
             save_desktop_session(session_path, session)
+            bind_legacy_account(runtime_paths, session.homeserver, session.user_id)
             fingerprint = client_ed25519_fingerprint(owner.client)
             _print_device_identity(session, fingerprint=fingerprint, session_path=session_path)
         finally:

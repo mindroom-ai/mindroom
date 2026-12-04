@@ -228,7 +228,7 @@ class NativeDesktopHost:
             slot = self._slots.resolve(account_key, create=create)
             # Only publish a new keyed config after the first save succeeds.
             result = await self._dispatch_account(slot, action, parameters)
-            if create and account_key is not None:
+            if create and account_key is not None and slot is not self._slots.legacy:
                 self._slots.bind(slot, account_key)
             return {**result, "status": self.status()}
         except NativeProtocolError:
@@ -369,17 +369,9 @@ class NativeDesktopHost:
                                 "session_conflict",
                                 "The saved Matrix session changed; review setup and retry.",
                             )
-                        slot.config = save_native_config(
-                            native_config_path(slot.runtime_paths.storage_root),
-                            config,
-                            expected_revision=expected_revision,
-                        )
+                        self._save_slot_config(slot, config, expected_revision)
                 else:
-                    slot.config = save_native_config(
-                        native_config_path(slot.runtime_paths.storage_root),
-                        config,
-                        expected_revision=expected_revision,
-                    )
+                    self._save_slot_config(slot, config, expected_revision)
             slot.last_error = None
             return {}
         if action == "upsert_controller":
@@ -429,13 +421,9 @@ class NativeDesktopHost:
                             recovery="Check that the controller device exists and matches the pinned key, then retry.",
                             retryable=True,
                         ) from exc
-                slot.config = save_native_config(
-                    native_config_path(slot.runtime_paths.storage_root),
-                    updated,
-                    expected_revision=expected_revision,
-                )
+                saved = self._save_slot_config(slot, updated, expected_revision)
                 if runtime is not None and slot.runtime is runtime:
-                    runtime.update_controllers(slot.config)
+                    runtime.update_controllers(saved)
             slot.last_error = None
             return {}
         if action == "remove_controller":
@@ -665,6 +653,23 @@ class NativeDesktopHost:
             await slot.require_runtime().disconnect_browser()
             return {}
         raise NativeProtocolError("invalid_request", "Native desktop action is unsupported.")
+
+    def _save_slot_config(
+        self,
+        slot: DesktopAccountSlot,
+        config: NativeDesktopConfig,
+        expected_revision: int,
+    ) -> NativeDesktopConfig:
+        saved = save_native_config(
+            native_config_path(slot.runtime_paths.storage_root),
+            config,
+            expected_revision=expected_revision,
+        )
+        slot.config = saved
+        # The first controller after revocation pins the currently visible, unbound legacy session again.
+        if slot is self._slots.legacy and slot.account_key is not None and saved.controllers:
+            self._slots.bind(slot, slot.account_key)
+        return saved
 
     async def _login_account(self, account_key: str | None, parameters: dict[str, object]) -> dict[str, object]:
         homeserver = _required_text(parameters, "homeserver")

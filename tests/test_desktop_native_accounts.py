@@ -43,7 +43,7 @@ from tests.test_desktop_shell import wait_pending
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.desktop.native_config import NativeDesktopConfig
+    from mindroom.desktop.native_config import NativeControllerEntry, NativeDesktopConfig
 
 _HOME = "https://example.org"
 _ALICE = "@alice:example.org"
@@ -662,14 +662,52 @@ async def test_shell_approval_blocks_input_on_a_gui_only_sibling(
         await host.shutdown()
 
 
+def _assert_downgraded_root_accepts_another_identity(
+    paths: RuntimePaths,
+    binding: Path,
+    empty: NativeDesktopConfig,
+    controller: NativeControllerEntry,
+) -> None:
+    # Emulate an older helper replacing the root session, then saving a new pairing there.
+    bob = desktop_account_key(_HOME, _BOB)
+    save_desktop_session(desktop_session_path(paths), DesktopMatrixSession(_HOME, _BOB, "BOB", "fixture-token"))
+    assert _accounts(NativeDesktopHost(paths, helper_version="1")).keys() == {bob}
+    assert not binding.exists()
+    save_native_config(
+        native_config_path(paths.storage_root),
+        empty.with_upserted_controller(controller),
+        expected_revision=empty.revision,
+    )
+    switched = NativeDesktopHost(paths, helper_version="1")
+    assert _accounts(switched)[bob]["pairing"]["user_id"] == _BOB
+    assert json.loads(binding.read_text()) == bob
+
+
+async def _login_other_account(host: NativeDesktopHost, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    issued = "fixture-sso-token"
+    code = "fixture-sso-code"
+    monkeypatch.setattr(nio.AsyncClient, "login", AsyncMock(return_value=nio.LoginResponse(_BOB, "BOB", issued)))
+    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
+    await host.handle(
+        _request("login", account_key=key, homeserver=_HOME, method="sso", login_token=code, replace=False),
+    )
+
+
 @pytest.mark.asyncio
-async def test_last_legacy_controller_revocation_clears_binding_and_saved_access(tmp_path: Path) -> None:
-    """An empty legacy root can be reused after downgrade, but a partially revoked root is still account-bound."""
+@pytest.mark.parametrize("next_pairing", ["same", "new", "downgrade"])
+async def test_last_legacy_controller_revocation_keeps_session_but_releases_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    next_pairing: str,
+) -> None:
+    """Full revocation keeps a usable session without reserving the revoked account on disk."""
     paths = _paths(tmp_path)
     alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
     session_path = desktop_session_path(paths)
     save_desktop_session(session_path, DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
-    host = NativeDesktopHost(paths, helper_version="1")
+    claim = AsyncMock(return_value={"verification": "fixture-verification"})
+    dependencies = NativeHostDependencies(pair=claim)
+    host = NativeDesktopHost(paths, helper_version="1", dependencies=dependencies)
     config_path = native_config_path(tmp_path)
     folder = tmp_path / "selected"
     folder.mkdir()
@@ -693,21 +731,47 @@ async def test_last_legacy_controller_revocation_clears_binding_and_saved_access
     assert json.loads(binding.read_text()) == alice
     before_revoked = load_native_config(config_path)
     assert before_revoked.files.roots == (folder,)
-    await host.handle(
+    revoked = await host.handle(
         _request("remove_controller", account_key=alice, expected_revision=3, controller_key=last["controller_key"]),
     )
+    revoked_status = cast("dict[str, Any]", revoked["status"])
+    assert revoked_status["accounts"][alice]["config"]["controllers"] == []
     assert not binding.exists()
     empty = load_native_config(config_path)
     assert not empty.controllers
     assert not empty.has_local_capability
     assert not empty.browser.enabled
-    assert not _accounts(NativeDesktopHost(paths, helper_version="1"))
-    assert not binding.exists()  # The old session alone must not immediately rebind the now-empty root.
+    reopened = NativeDesktopHost(paths, helper_version="1", dependencies=dependencies)
+    assert _accounts(reopened)[alice]["pairing"]["user_id"] == _ALICE
+    assert not binding.exists()  # Even a modern restart must not undo full revocation.
 
-    # Emulate a downgraded helper pairing a new account at the same root.
-    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _BOB, "BOB", "fixture-token"))
-    configure = load_native_config(config_path).with_upserted_controller(before_revoked.controllers[0])
-    save_native_config(config_path, configure, expected_revision=empty.revision)
-    reopened = NativeDesktopHost(paths, helper_version="1")
-    assert _accounts(reopened)[bob]["pairing"]["user_id"] == _BOB
-    assert json.loads(binding.read_text()) == bob
+    if next_pairing == "downgrade":
+        _assert_downgraded_root_accepts_another_identity(paths, binding, empty, before_revoked.controllers[0])
+        return
+
+    target_key, target_root, revision = alice, tmp_path, empty.revision
+    if next_pairing == "new":
+        target_key, target_root, revision = bob, tmp_path / "desktop_bridge" / "accounts" / bob, 0
+        await _login_other_account(reopened, monkeypatch, bob)
+        assert desktop_session_path(_paths(target_root)).exists()
+
+    await reopened.handle(
+        _request(
+            "upsert_controller",
+            account_key=target_key,
+            expected_revision=revision,
+            controller=config["controller"],
+            allowed_requester_ids=config["allowed_requester_ids"],
+            allowed_agent_names=config["allowed_agent_names"],
+        ),
+    )
+    assert native_config_path(target_root).is_file()
+    paired = await reopened.handle(_request("pair", account_key=target_key, code="fixture-code"))
+    assert paired["verification"] == "fixture-verification"
+    [call] = claim.await_args_list
+    assert call.args[0].storage_root == target_root
+    if target_key == alice:
+        assert json.loads(binding.read_text()) == alice  # Re-pairing durably protects the new controller.
+    else:
+        assert not binding.exists()  # Pairing Bob must not change Alice's legacy root.
+        assert _accounts(reopened)[alice]["config"]["controllers"] == []

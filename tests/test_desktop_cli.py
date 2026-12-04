@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import stat
 import sys
 import threading
@@ -1417,3 +1418,57 @@ def test_cli_run_refuses_root_session_relabeling(
     assert ("bound to another account" if bound else "matches a separate desktop account") in result.output
     assert load_desktop_session(session_path) == replacement
     bridge.assert_not_awaited()
+
+
+@pytest.mark.parametrize("phase", ["key-upload", "session-save"])
+def test_failed_first_cli_login_does_not_bind_the_legacy_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    phase: str,
+) -> None:
+    """Only a saved login may bind an empty root; a retry can select a different account."""
+    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
+    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
+    discover = AsyncMock(return_value=DesktopLoginMethod.SSO)
+    monkeypatch.setattr("mindroom.desktop.session.resolve_desktop_login_method", discover)
+    monkeypatch.setattr("mindroom.desktop.sso.receive_sso_login_token", lambda *_args, **_kwargs: "fixture-sso")
+    next_user = "@other:example.org"
+    mock_login = AsyncMock(
+        side_effect=[
+            nio.LoginResponse(SAVED_SESSION.user_id, "FIRST", "fixture-first"),
+            nio.LoginResponse(next_user, "SECOND", "fixture-second"),
+        ],
+    )
+    monkeypatch.setattr(nio.AsyncClient, "login", mock_login)
+    path = desktop_session_path(paths)
+    binding = path.with_name("legacy_account_key.json")
+    owner = SimpleNamespace(client=object(), close=AsyncMock())
+    monkeypatch.setattr("mindroom.desktop.session._open_owned_session", AsyncMock(return_value=owner))
+    failure = DesktopSessionError("fixture first login failed")
+    prepare = AsyncMock(side_effect=[failure if phase == "key-upload" else None, None])
+    monkeypatch.setattr("mindroom.desktop.session.prepare_desktop_client", prepare)
+    monkeypatch.setattr("mindroom.desktop.session.client_ed25519_fingerprint", lambda _client: "fixture-fingerprint")
+    calls = 0
+
+    def save(path: Path, session: DesktopMatrixSession) -> None:
+        nonlocal calls
+        calls += 1
+        assert not binding.exists()
+        if calls == 1 and phase == "session-save":
+            raise failure
+        save_desktop_session(path, session)
+
+    monkeypatch.setattr("mindroom.desktop.session.save_desktop_session", save)
+    args = ["login", "--homeserver", SAVED_SESSION.homeserver]
+
+    failed = runner.invoke(desktop_app, args)
+    assert failed.exit_code == 1
+    assert str(failure) in failed.output
+    assert not path.exists()
+    assert not binding.exists()
+
+    retried = runner.invoke(desktop_app, args)
+    assert retried.exit_code == 0, retried.output
+    assert load_desktop_session(path).user_id == next_user
+    assert json.loads(binding.read_text()) == desktop_account_key(SAVED_SESSION.homeserver, next_user)
+    assert owner.close.await_count == 2
