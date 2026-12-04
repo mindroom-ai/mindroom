@@ -194,6 +194,22 @@ add_header X-Frame-Options "SAMEORIGIN" always;
 {{- end -}}
 {{- end -}}
 
+{{/* Nested so a server-level exact or longer prefix proxy can take precedence. */}}
+{{- define "mindroom-client.desktopOwnershipFallback" -}}
+location = {{ . }} {
+  add_header Access-Control-Allow-Origin "*" always;
+  add_header Access-Control-Allow-Methods "GET, OPTIONS" always;
+  add_header Access-Control-Allow-Headers "X-Matrix-OpenID-Token" always;
+  add_header Vary "Origin" always;
+  add_header Cache-Control "no-store" always;
+{{ include "mindroom-client.frameHeaders" "self" | indent 2 }}
+  if ($request_method = OPTIONS) {
+    return 204;
+  }
+  return 404;
+}
+{{- end -}}
+
 {{/*
 The nginx server config serving the client under basePath.
 The image entrypoint normally writes runtime-config.js into the app directory,
@@ -203,6 +219,7 @@ runtime-config.js straight from nginx and the Deployment bypasses the entrypoint
 {{- define "mindroom-client.defaultNginxConf" -}}
 {{- $base := include "mindroom-client.basePath" . -}}
 {{- $prefix := include "mindroom-client.pathPrefix" . -}}
+{{- $desktopOwnershipPath := "/v1/desktop/owned-agents" -}}
 {{- $navigationFallbackExcludePaths := default (list) .Values.serviceWorker.navigationFallbackExcludePaths | toJson -}}
 {{- $runtimeConfig := printf "window.__APP_BASE_PATH__ = \"%s\"; window.__ENABLE_SERVICE_WORKER__ = %t; window.__SERVICE_WORKER_NAVIGATION_FALLBACK_EXCLUDE_PATHS__ = %s;" $base .Values.serviceWorker.enabled $navigationFallbackExcludePaths -}}
 {{- if .Values.authenticationRecovery.enabled -}}
@@ -241,9 +258,11 @@ server {
     return 308 {{ $base }}/;
   }
 
+{{- if ne $base $desktopOwnershipPath }}
   location = {{ $base }} {
     return 308 {{ $base }}/;
   }
+{{- end }}
 {{- end }}
 
   # index.html loads /runtime-config.js from the origin root regardless of basePath.
@@ -449,29 +468,25 @@ server {
     add_header Cache-Control $client_build_cache_control;
 {{ include "mindroom-client.frameHeaders" "self" | indent 4 }}
   }
-{{- if eq $base "/" }}
 
-  location / {
+  # Serve the SPA under basePath, except for backend API requests.
+  location {{ $prefix }}/ {
     root /usr/share/nginx/html;
     add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
 {{ include "mindroom-client.frameHeaders" "self" | indent 4 }}
+{{- if eq $base "/" }}
     try_files $uri $uri/ /index.html;
 
     # Do not serve the SPA shell for provisioning routes when no serverSnippet proxy handles them.
     location ^~ /v1/local-mindroom/ {
       return 404;
     }
-  }
-{{- else }}
 
-  # Everything else under basePath is an app route served by index.html.
-  location {{ $base }}/ {
-    root /usr/share/nginx/html;
-    add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
-{{ include "mindroom-client.frameHeaders" "self" | indent 4 }}
+{{ include "mindroom-client.desktopOwnershipFallback" $desktopOwnershipPath | indent 4 }}
+{{- else }}
     try_files /index.html =404;
-  }
 {{- end }}
+  }
 }
 {{- end -}}
 

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.api.config_lifecycle import require_api_state
 from mindroom.config.main import Config
+from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.orchestration.config_updates import configured_entity_names
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -41,6 +42,7 @@ class ReadyRuntime(_MultiAgentOrchestrator):
         super().__post_init__()
         self.running = True
         self._runtime_ready_event.set()
+        self.config_reload.status = ConfigReloadStatus(status="applied", fingerprint=self.config.source_fingerprint)
 
     def running_entity_names(self) -> frozenset[str]:
         """Return every configured entity the test did not mark unavailable."""

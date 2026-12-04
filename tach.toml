@@ -3218,6 +3218,7 @@ depends_on = [
     "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.credentials",
+    "mindroom.api.desktop_ownership",
     "mindroom.api.dictation",
     "mindroom.api.egress_broker",
     "mindroom.api.egress_credentials",
@@ -6845,6 +6846,9 @@ visibility = [
 [[modules]]
 path = "mindroom.ingress_validation"
 depends_on = [
+    "mindroom.commands.desktop_commands",
+    "mindroom.commands.parsing",
+    "mindroom.dispatch_handoff",
     "mindroom.matrix.visible_body",
     "mindroom.constants",
     "mindroom.contacts.turns",
@@ -7154,6 +7158,7 @@ visibility = ["mindroom.cli.desktop", "mindroom.desktop.native_host"]
 [[modules]]
 path = "mindroom.desktop.configuration"
 depends_on = [
+    "mindroom.config.personal_agents",
     "mindroom.desktop.protocol",
     "mindroom.matrix.device_identity",
 ]
@@ -8626,6 +8631,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.commands.handler",
+    "mindroom.ingress_validation",
     "mindroom.turn_policy",
 ]
 
@@ -13609,6 +13615,7 @@ depends_on = [
     "mindroom.bounded_bytes",
     "mindroom.constants",
     "mindroom.matrix.server_features",
+    "mindroom.matrix_identifiers",
     "mindroom.origins",
     "mindroom.logging_config",
     "mindroom.requester_identity",
@@ -13647,6 +13654,19 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.workers.runtime",
 ]
+
+[[modules]]
+path = "mindroom.api.desktop_ownership"
+depends_on = [
+    "mindroom.api.app_state",
+    "mindroom.api.config_lifecycle",
+    "mindroom.desktop.configuration",
+    "mindroom.entity_resolution",
+    "mindroom.matrix_identifiers",
+    "mindroom.matrix_openid",
+    "mindroom.requester_identity",
+]
+visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.api.client_sessions"

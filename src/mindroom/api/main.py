@@ -39,6 +39,8 @@ from mindroom.api.connections_session import router as connections_session_route
 
 # Import routers
 from mindroom.api.credentials import router as credentials_router
+from mindroom.api.desktop_ownership import OWNED_AGENTS_PATH
+from mindroom.api.desktop_ownership import router as desktop_ownership_router
 from mindroom.api.dictation import close_dictation_http_client
 from mindroom.api.dictation import router as dictation_router
 from mindroom.api.egress_broker import router as egress_broker_router
@@ -114,6 +116,7 @@ _CALL_TRANSCRIPTS_PATH = "/api/call-transcripts"
 _DICTATION_PATH = "/api/dictation"
 _CLIENT_ORIGIN_PATHS = (
     "/api/computers",
+    OWNED_AGENTS_PATH,
     "/api/client-sessions",
     "/api/client/triggers",
     "/api/plugins",
@@ -547,6 +550,7 @@ app.include_router(event_sources_router)
 for integration_router in integration_routers():
     app.include_router(integration_router)  # Each integration authenticates its own requests.
 app.include_router(computers_router)
+app.include_router(desktop_ownership_router)  # Authenticates with a standard Matrix OpenID token.
 app.include_router(agent_terminals_router)  # Authenticates client sessions.
 app.include_router(client_sessions_router)  # Authenticates with a Matrix OpenID token, not verify_user.
 app.include_router(call_transcripts_router)  # Authenticates client sessions; 404 while call transcripts are off.

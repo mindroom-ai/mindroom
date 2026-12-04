@@ -20,6 +20,7 @@ from mindroom.desktop.configuration import (
     desktop_configuration_state,
     desktop_disconnect_error,
     desktop_pairing_error,
+    desktop_pairing_owners,
 )
 from mindroom.desktop.credentials import delete_desktop_credentials, save_desktop_credentials
 from mindroom.desktop.pairing import (
@@ -95,12 +96,23 @@ class DesktopPairingReceiver:
     def _current_config(self) -> Config | None:
         return self.config_getter() if self.config_getter is not None else self.config
 
-    def _is_sender_authorized(self, sender_id: str) -> bool:
+    async def _is_sender_authorized(self, sender_id: str, *, event_type: str) -> bool:
+        if event_type == DESKTOP_PAIRING_CLAIM_EVENT_TYPE:
+            # Manual claims may come from a dedicated bridge; authorize the pending requester instead.
+            return True
         config = self._current_config()
         if config is None:
             return True
         if self.agent_name not in config.agents or not is_human_requester_id(sender_id, config, self.runtime_paths):
             return False
+        if config.generated_agent_owners(self.agent_name) is None:
+            return self._is_shared_sender_authorized(sender_id, config)
+        if event_type == DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE:
+            return True  # Former owners can still revoke their own credentials.
+        owners = await asyncio.to_thread(desktop_pairing_owners, config, self.agent_name, self.runtime_paths)
+        return sender_id in (owners or ())
+
+    def _is_shared_sender_authorized(self, sender_id: str, config: Config) -> bool:
         membership_index = self.membership_index if self.membership_index is not None else AgentReplyMembershipIndex()
         if is_sender_allowed_for_responder(
             sender_id,
@@ -212,7 +224,7 @@ class DesktopPairingReceiver:
                 reason="untrusted_device",
             )
             return
-        if event.type != DESKTOP_PAIRING_CLAIM_EVENT_TYPE and not self._is_sender_authorized(event.sender):
+        if not await self._is_sender_authorized(event.sender, event_type=event.type):
             logger.warning(
                 "desktop_pairing_event_rejected",
                 agent=self.agent_name,
@@ -244,16 +256,22 @@ class DesktopPairingReceiver:
         if (error := self._check_eligibility()) is not None:
             logger.warning("desktop_pairing_claim_ineligible", agent=self.agent_name, reason=error)
             return
-        try:
-            await asyncio.to_thread(
-                claim_desktop_pairing,
+        config = self._current_config()
+
+        def _claim() -> None:
+            owners = desktop_pairing_owners(config, self.agent_name, self.runtime_paths) if config is not None else None
+            claim_desktop_pairing(
                 self.runtime_paths,
                 token=claim.token,
                 agent_name=self.agent_name,
                 device_user_id=target.user_id,
                 device_id=target.device_id,
                 device_ed25519=target.ed25519,
+                allowed_requester_ids=owners,
             )
+
+        try:
+            await asyncio.to_thread(_claim)
         except DesktopPairingError as exc:
             logger.warning("desktop_pairing_claim_rejected", agent=self.agent_name, reason=str(exc))
             return

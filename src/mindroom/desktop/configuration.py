@@ -6,11 +6,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from mindroom.config.personal_agents import PersonalAgentRoster, read_personal_agent_roster_file
 from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
 
 DESKTOP_IDENTITY_FIELDS = frozenset({"device_user_id", "device_id", "device_ed25519"})
 
@@ -103,6 +105,34 @@ def desktop_pairing_error(config: Config, agent_name: str) -> str | None:
     return None
 
 
+def read_desktop_pairing_roster(runtime_paths: RuntimePaths) -> PersonalAgentRoster:
+    """Read the live roster, failing closed if it cannot be loaded."""
+    try:
+        return read_personal_agent_roster_file(runtime_paths)
+    except (OSError, ValueError):
+        return PersonalAgentRoster()
+
+
+def desktop_pairing_owners(
+    config: Config,
+    agent_name: str,
+    runtime_paths: RuntimePaths,
+    *,
+    roster: PersonalAgentRoster | None = None,
+) -> tuple[str, ...] | None:
+    """Return generated-agent owners authorized by both the applied config and the live roster."""
+    applied = config.generated_agent_owners(agent_name)
+    if applied is None:
+        return None
+    if roster is None:
+        roster = read_desktop_pairing_roster(runtime_paths)
+    for entry in (*roster.entries, *roster.created):
+        if entry.agent_name == agent_name:
+            live = entry.owners if not entry.pending else []
+            return tuple(owner for owner in applied if owner in live)
+    return ()
+
+
 __all__ = [
     "DESKTOP_IDENTITY_FIELDS",
     "DesktopConfigurationState",
@@ -110,4 +140,6 @@ __all__ = [
     "desktop_configuration_state",
     "desktop_disconnect_error",
     "desktop_pairing_error",
+    "desktop_pairing_owners",
+    "read_desktop_pairing_roster",
 ]

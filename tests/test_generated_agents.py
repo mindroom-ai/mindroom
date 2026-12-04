@@ -353,6 +353,7 @@ def test_a_created_agent_loads_from_its_creator(tmp_path: Path) -> None:
     assert config.generated_agent("creator_research") == GeneratedAgentInfo(
         created=True,
         allowed_tools=("calculator", "shell"),
+        owners=(OWNER, CO_OWNER),
     )
     assert config.generated_agent("creator") is None
     assert config.tool_ceiling("creator_research") == ("calculator", "shell")
@@ -435,11 +436,21 @@ def test_personal_agent_edits_apply_at_load(tmp_path: Path) -> None:
     assert config.generated_agent("mind_alice") == GeneratedAgentInfo(
         created=False,
         allowed_tools=("calculator", "shell"),
+        owners=(OWNER,),
     )
     # Every personal agent is a generated agent, edited or not.
     assert config.agents["mind_bob"].display_name == "Bob's Mind"
     assert config.generated_agent("mind_bob") is not None
     assert config.personal_agent_name("mind", OWNER) == "mind_alice"
+
+
+def test_ownership_survives_missing_generated_agent_info(tmp_path: Path) -> None:
+    """The recorded personal instance is the fallback while generated-agent info is absent."""
+    config = _load(tmp_path, _with_template(), entries=[_personal()])
+    config.record_generated_agents({}, added_agents_section=False)
+
+    assert config.generated_agent_owners("mind_alice") == (OWNER,)
+    assert config.generated_agent_owners("creator") is None
 
 
 def test_a_created_agent_chooses_from_its_creators_granted_tools(tmp_path: Path) -> None:
