@@ -963,6 +963,7 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
         ({"timeMs": True}, "timeMs must be a non-negative integer"),
         ({"timeMs": -1}, "timeMs must be a non-negative integer"),
         ({"timeMs": 1.5}, "timeMs must be a non-negative integer"),
+        ({"timeMs": 2**31}, "no greater than 2147483647"),
         ({"text": " "}, "text must be a non-empty string"),
         ({"textGone": None}, "textGone must be a non-empty string"),
         ({"timeMs": 0, "text": "Ready"}, "accepts only one"),
@@ -995,12 +996,11 @@ async def test_wait_validation_rejects_bad_steps_before_batch_dispatch(
 
 
 @pytest.mark.asyncio
-async def test_timed_wait_can_exceed_selector_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_timed_wait_can_exceed_selector_timeout(tmp_path: Path) -> None:
     """A plain delay can use the whole browser call budget, not just the selector timeout."""
-    delay = AsyncMock()
-    monkeypatch.setattr("mindroom.browser.page_act.sleep", delay, raising=False)
+    page = _FakePage()
     provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
-    provider._context = _FakeContext([_FakePage()])
+    provider._context = _FakeContext([page])
     await provider.sync_contexts()
     try:
         result = await provider.execute(
@@ -1011,7 +1011,7 @@ async def test_timed_wait_can_exceed_selector_timeout(tmp_path: Path, monkeypatc
             },
         )
         assert result.payload["status"] == "ok"
-        delay.assert_awaited_once_with(45)
+        assert ("wait_ms", 45_000) in page.actions
     finally:
         await provider.close()
 

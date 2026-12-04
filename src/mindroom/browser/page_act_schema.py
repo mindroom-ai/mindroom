@@ -45,6 +45,8 @@ MAX_SCROLL_PAGES = 10.0
 MAX_BATCH_STEPS = 10
 _WAIT_CONDITIONS = frozenset({"timeMs", "text", "textGone"})
 _WAIT_ALLOWED_KEYS = _WAIT_CONDITIONS | {"kind", "targetId", "observation", "settle_ms", "settleMs"}
+# Playwright's Node timer reduces larger delays to 1 ms. The caller still enforces its own deadline.
+_MAX_PLAYWRIGHT_TIMER_MS = 2**31 - 1
 _NO_AUTO_OBSERVATION_ACT_KINDS = frozenset({"close", "evaluate"})
 _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS = 5.0
 _SNAPSHOT_REF_RE = re.compile(r"^e[1-9]\d*$")
@@ -376,8 +378,8 @@ def _validate_wait(request: Mapping[str, Any]) -> None:
         raise ValueError(msg)
     if "timeMs" in conditions:
         delay = request["timeMs"]
-        if isinstance(delay, bool) or not isinstance(delay, int) or delay < 0:
-            msg = "wait request.timeMs must be a non-negative integer"
+        if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= _MAX_PLAYWRIGHT_TIMER_MS:
+            msg = f"wait request.timeMs must be a non-negative integer no greater than {_MAX_PLAYWRIGHT_TIMER_MS}"
             raise ValueError(msg)
     elif conditions:
         key = next(iter(conditions))
