@@ -170,6 +170,23 @@ async def test_shared_exclusions_keep_the_narrower_toolkit(
     assert "read-only:coder" in _last_tool_result(provider.requests[1])
 
 
+@pytest.mark.parametrize("minimal", [False, True], ids=["standard", "minimal"])
+def test_shared_allowlist_must_match_each_agents_toolkit(tmp_path: Path, *, minimal: bool) -> None:
+    """A shared include cannot grant a function that only another agent's instance has."""
+    config = _config("shell")
+    config["defaults"]["tools"] = [{"workspace_api": {"include_tools": ["workspace_read", "workspace_write"]}}]
+    config["agents"]["reviewer"] = {"display_name": "Reviewer"}
+    grants = {
+        "coder": [_workspace_toolkit("read-only", "coder", include_writer=False)],
+        "reviewer": [_workspace_toolkit("read-write", "reviewer")],
+    }
+    with pytest.raises(HeadlessConfigError, match=r"agent 'coder'.*Included tool\(s\).*workspace_write"):
+        validate_config(config, agent="coder", storage=tmp_path, toolkits=grants, minimal=minimal)
+
+    config["agents"]["coder"]["tools"].append({"workspace_api": {"include_tools": ["workspace_read"]}})
+    validate_config(config, agent="coder", storage=tmp_path, toolkits=grants, minimal=minimal)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["standard", "minimal", "code_mode", "self-copy"])
 async def test_the_turn_offers_borrowed_functions_through_its_normal_paths(

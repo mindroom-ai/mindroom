@@ -269,6 +269,7 @@ def _problems(
         problems.append(f"no agent named {agent!r} is configured")
     else:
         problems.extend(_agent_problems(config, runtime_paths, agent, tools=tools))
+    problems.extend(_local_toolkit_problems(config, runtime_paths, tools))
     if requester_id is None:
         problems.append("administrators is empty; add the requester to it")
     elif requester_id not in config.administrators:
@@ -283,6 +284,21 @@ def _problems(
         )
     if workdir is not None and not workdir.is_dir():
         problems.append(f"workdir {workdir} is not an existing directory")
+    return problems
+
+
+def _local_toolkit_problems(config: Config, paths: RuntimePaths, tools: ToolRegistry) -> list[str]:
+    """Validate effective filters against each borrowed instance without constructing it."""
+    problems = []
+    for name, grant in tools.local_toolkits.items():
+        agent_tools = resolve_agent_tools(config, name, tools)
+        for entry in agent_tools.facts.authored:
+            if entry.name not in grant:
+                continue
+            try:
+                agent_tools.functions_for(entry, paths, None, validate_filters=True)
+            except ValueError as exc:
+                problems.append(f"agent {name!r}, in-process toolkit {entry.name!r}: {exc}")
     return problems
 
 

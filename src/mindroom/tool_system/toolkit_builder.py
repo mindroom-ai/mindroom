@@ -83,12 +83,20 @@ def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch o
         )
     workspace_root = agent_runtime.workspace.root
     toolkit: Toolkit
-    if (borrowed := agent_tools.local_toolkits.get(tool_name)) is not None:
-        if worker_sandbox is not None or agent_tools.runs_in_worker(tool_name, placement):
-            msg = f"In-process toolkit {tool_name!r} cannot run in a worker"
-            raise ValueError(msg)
-        return _build_local_toolkit(borrowed, agent_tools, agent_runtime, runtime_paths, tool_config_overrides)
+    offered: frozenset[str] | None = None
     match tool_name:
+        case _ if (borrowed := agent_tools.local_toolkits.get(tool_name)) is not None:
+            if worker_sandbox is not None or agent_tools.runs_in_worker(tool_name, placement):
+                msg = f"In-process toolkit {tool_name!r} cannot run in a worker"
+                raise ValueError(msg)
+            offered, _ = agent_tools.functions_for(
+                EffectiveToolConfig(tool_name, tool_config_overrides or {}),
+                runtime_paths,
+                agent_runtime.execution.worker_target,
+                validate_filters=True,
+            )
+            # Keep the caller's bound functions while applying per-build finishing to our own instance.
+            toolkit = copy(borrowed)
         case "memory":
             from mindroom.custom_tools.memory import MemoryTools  # noqa: PLC0415
 
@@ -194,36 +202,8 @@ def build_agent_toolkit(  # noqa: C901, PLR0912, PLR0915 - flat match dispatch o
             runtime_paths,
             auto_save_threshold_bytes=config.defaults.tool_output_auto_save_threshold_bytes,
         )
-        configure_toolkit_functions(toolkit, output_files=policy)
+        configure_toolkit_functions(toolkit, offered=offered, output_files=policy)
     toolkit.tool_construction = ToolConstruction(tool_name, None, tool_config_signature(tool_config_overrides))
-    return toolkit
-
-
-def _build_local_toolkit(
-    borrowed: Toolkit,
-    agent_tools: AgentTools,
-    agent_runtime: ResolvedAgentRuntime,
-    runtime_paths: constants.RuntimePaths,
-    overrides: dict[str, object] | None,
-) -> Toolkit:
-    offered, _ = agent_tools.functions_for(
-        EffectiveToolConfig(borrowed.name, overrides or {}),
-        runtime_paths,
-        agent_runtime.execution.worker_target,
-        validate_filters=True,
-    )
-    # Keep the caller's bound functions, but set per-build filtering and output handling on our own instance.
-    toolkit = copy(borrowed)
-    configure_toolkit_functions(
-        toolkit,
-        offered=offered,
-        output_files=ToolOutputFilePolicy.for_current_tools(
-            agent_runtime.workspace.root,
-            runtime_paths,
-            auto_save_threshold_bytes=agent_tools.config.defaults.tool_output_auto_save_threshold_bytes,
-        ),
-    )
-    toolkit.tool_construction = ToolConstruction(borrowed.name, None, tool_config_signature(overrides))
     return toolkit
 
 

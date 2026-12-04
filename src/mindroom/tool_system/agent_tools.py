@@ -232,12 +232,16 @@ class AgentTools:
         self,
         entry: EffectiveToolConfig,
         paths: RuntimePaths,
-        target: ResolvedWorkerTarget,
+        target: ResolvedWorkerTarget | None,
         *,
         validate_filters: bool = False,
     ) -> tuple[frozenset[str] | None, bool]:
         """Return a candidate's configured functions and write access without building the toolkit."""
-        allowed = self.config.get_worker_grantable_credentials() if target.worker_scope is not None else None
+        allowed = (
+            self.config.get_worker_grantable_credentials()
+            if target is not None and target.worker_scope is not None
+            else None
+        )
         settings = resolve_tool_settings(
             entry.name,
             paths,
