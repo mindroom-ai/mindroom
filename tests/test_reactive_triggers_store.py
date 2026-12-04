@@ -410,12 +410,15 @@ def test_store_requires_control_state_and_initializes_delete_schema(tmp_path: Pa
         assert version == 7
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {
-            "triggers",
+            "trigger_ids",
             "direct_triggers",
+            "retired_replay_scopes",
             "github_pr_checkpoints",
             "script_check_checkpoints",
             "applied_migrations",
         } <= tables
+        triggers = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
+        assert "trg_reactive_triggers_delete_id" in triggers
 
 
 def test_store_migrates_uncheckpointed_wal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1256,22 +1259,40 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
         conn.commit()
 
     store = ReactiveTriggerStore(paths)
+    fresh_paths = _runtime_paths(tmp_path / "fresh")
+    fresh_store = ReactiveTriggerStore(fresh_paths)
+
+    def _schema_objects(path: Path) -> dict[str, set[str]]:
+        with closing(sqlite3.connect(path)) as c:
+            return {
+                obj_type: {
+                    row[0]
+                    for row in c.execute(
+                        "SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite_%'",
+                        (obj_type,),
+                    ).fetchall()
+                }
+                for obj_type in ("table", "index", "trigger")
+            }
+
+    assert _schema_objects(db_path) == _schema_objects(fresh_store.db_path)
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
-        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        assert {
-            "triggers",
-            "direct_triggers",
-            "github_pr_checkpoints",
-            "script_check_checkpoints",
-            "applied_migrations",
-        } <= tables
+        assert conn.execute("SELECT trigger_id, kind FROM trigger_ids").fetchall() == [("legacy_msg", "reactive")]
 
     loaded = store.get_trigger("legacy_msg")
     assert loaded is not None
     assert loaded.rule_uid == existing_rec.rule_uid
     firings = store.list_firings(trigger_id="legacy_msg")
     assert [f.dedupe_key for f in firings] == ["$legacy1"]
+
+    # Deleting a migrated pre-v7 reactive trigger cascades child rows AND releases trigger_ids for reuse.
+    assert store.delete_trigger("legacy_msg") is True
+    assert store.list_firings(trigger_id="legacy_msg") == []
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT 1 FROM trigger_ids WHERE trigger_id = 'legacy_msg'").fetchone() is None
+    recreated = store.create_trigger(_make_record(trigger_id="legacy_msg"))
+    assert recreated.trigger_id == "legacy_msg"
 
 
 @pytest.mark.parametrize("malformed_pr_json", [False, True], ids=["legacy-triage", "malformed-pr-json"])

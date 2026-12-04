@@ -342,8 +342,10 @@ def test_validate_source_with_deep_expression() -> None:
 def _downgrade_reactive_db_to_legacy_version(db_path: Path, legacy_version: int) -> None:
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute("DROP TRIGGER IF EXISTS trg_triggers_delete_reactive")
+        conn.execute("DROP TRIGGER IF EXISTS trg_reactive_triggers_delete_id")
         conn.execute("DROP TABLE direct_triggers")
-        conn.execute("DROP TABLE triggers")
+        conn.execute("DROP TABLE retired_replay_scopes")
+        conn.execute("DROP TABLE trigger_ids")
         if legacy_version < 6:
             conn.execute("DROP TABLE trigger_health_notices")
             conn.execute(
@@ -369,14 +371,15 @@ def _assert_v7_migration_tables(db_path: Path, legacy_version: int) -> None:
         assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {
-            "triggers",
+            "trigger_ids",
             "direct_triggers",
+            "retired_replay_scopes",
             "github_pr_checkpoints",
             "applied_migrations",
             "script_check_checkpoints",
             "trigger_health_notices",
         } <= tables
-        registry_rows = {row[0]: row[1] for row in conn.execute("SELECT trigger_id, kind FROM triggers").fetchall()}
+        registry_rows = {row[0]: row[1] for row in conn.execute("SELECT trigger_id, kind FROM trigger_ids").fetchall()}
         assert registry_rows["legacy_room"] == "reactive"
         if legacy_version >= 2:
             assert registry_rows["legacy_pr"] == "reactive"

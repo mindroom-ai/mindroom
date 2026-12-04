@@ -40,8 +40,17 @@ from mindroom.external_triggers.store import (
 )
 from mindroom.matrix.identity import managed_account_key
 from mindroom.matrix.state import MatrixState
+from mindroom.orchestration.storage_preparation import prepare_runtime_storage
 from mindroom.reactive_triggers import store as reactive_trigger_store
-from mindroom.reactive_triggers.models import ReactiveTriggerRecord, RoomMessageSourceSpec, TriggerTargetSpec
+from mindroom.reactive_triggers.models import (
+    ExternalEventSourceSpec,
+    GitHubPRSourceSpec,
+    ReactiveTriggerRecord,
+    RoomMessageSourceSpec,
+    ScriptCheckSourceSpec,
+    TriggerEvent,
+    TriggerTargetSpec,
+)
 from mindroom.reactive_triggers.store import (
     ReactiveTriggerDuplicateError,
     ReactiveTriggerStore,
@@ -58,6 +67,7 @@ from mindroom.trigger_registry import (
 from tests.matrix_state_helpers import save_matrix_state
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 _PUBLIC_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -681,10 +691,12 @@ def test_record_store_invalid_allowed_kinds_type_fails_closed(tmp_path: Path, al
     """Corrupt allowed_kinds payloads in SQLite should map to the invalid-store boundary."""
     store = ExternalTriggerStore(_runtime_paths(tmp_path))
     record = _create(store, _config())
+    corrupted = record.model_dump(mode="json")
+    corrupted["allowed_kinds"] = allowed_kinds
     with sqlite3.connect(store.db_path) as conn:
         conn.execute(
-            "UPDATE direct_triggers SET allowed_kinds_json = ? WHERE trigger_id = ?",
-            (json.dumps(allowed_kinds), record.trigger_id),
+            "UPDATE direct_triggers SET record_json = ? WHERE trigger_id = ?",
+            (json.dumps(corrupted), record.trigger_id),
         )
 
     with pytest.raises(ExternalTriggerStoreError, match="invalid"):
@@ -1140,7 +1152,7 @@ def _reactive_record(
 
 
 def test_legacy_json_import_preserves_state_and_is_idempotent(tmp_path: Path) -> None:
-    """One-time legacy JSON import preserves all auth/capability/heartbeat state and skips colliding IDs."""
+    """One-time legacy JSON import preserves direct URLs and atomically re-keys safe colliding reactive rules."""
     seed_store = ExternalTriggerStore(_runtime_paths(tmp_path / "seed"))
     seed_config = _config(callback_ttl_seconds=600)
     ed25519_base = _create(seed_store, seed_config, trigger_id="deploy_hook", heartbeat_interval_seconds=60)
@@ -1154,12 +1166,42 @@ def test_legacy_json_import_preserves_state_and_is_idempotent(tmp_path: Path) ->
         },
     )
     callback_record, _token = _create_capability(seed_store, seed_config, trigger_id="cb_once")
-    colliding_direct = _create(seed_store, seed_config, trigger_id="shared_id")
+    colliding_direct = _create(seed_store, seed_config, trigger_id="slack_watch_shared")
 
     live_paths = _runtime_paths(tmp_path / "live")
     assert live_paths.control_state_root is not None
     reactive_store = ReactiveTriggerStore(live_paths)
-    reactive_existing = reactive_store.create_trigger(_reactive_record("shared_id"))
+    slack_rule = ReactiveTriggerRecord(
+        trigger_id="slack_watch_shared",
+        owner_user_id=_OWNER,
+        source=ExternalEventSourceSpec(source_id="slack", kind="message", source_origin="registered"),
+        target=TriggerTargetSpec(
+            room_id="!room:example.org",
+            new_thread=True,
+            thread_key_from_event=True,
+            agent="watcher",
+            prompt="handle slack",
+        ),
+        created_at=1_764_000_000.0,
+        updated_at=1_764_000_000.0,
+    )
+    reactive_existing = reactive_store.create_trigger(slack_rule)
+    event = TriggerEvent(
+        source_type="external_event",
+        source_id="slack",
+        kind="message",
+        event_id="T1:C1:1700.1",
+        timestamp=1_764_000_050.0,
+        room_id="!room:example.org",
+        summary="Slack ping",
+    )
+    assert reactive_store.enqueue_firing(
+        reactive_existing.trigger_id,
+        event.event_id,
+        event,
+        expected_rule_uid=reactive_existing.rule_uid,
+    )
+    assert reactive_store.save_thread_key_binding(reactive_existing.trigger_id, "C1:1700.1", "$thread_root")
 
     legacy_path = legacy_external_triggers_path(live_paths.control_state_root)
     migrated_path = legacy_path.with_name("triggers.json.migrated")
@@ -1177,19 +1219,28 @@ def test_legacy_json_import_preserves_state_and_is_idempotent(tmp_path: Path) ->
     with capture_logs() as logs:
         imported = migrate_legacy_external_triggers_if_present(live_paths)
 
-    assert imported == 2
+    assert imported == 3
     assert not legacy_path.exists()
     assert migrated_path.is_file()
     assert any(
-        log["event"] == "legacy_external_trigger_id_collision" and "shared_id" in log["skipped_trigger_ids"]
+        log.get("old_trigger_id") == "slack_watch_shared" and log.get("new_trigger_id") == "slack_watch_shared_reactive"
         for log in logs
     )
 
     store = ExternalTriggerStore(live_paths)
     assert store.get_record("deploy_hook") == ed25519_record
     assert store.get_record("cb_once", now=callback_record.created_at) == callback_record
-    assert store.get_record("shared_id") is None
-    assert reactive_store.get_trigger("shared_id") == reactive_existing
+    assert store.get_record("slack_watch_shared") == colliding_direct
+
+    # Reactive rule and all child history (firings + thread keys) moved cleanly under the deterministic new ID.
+    assert reactive_store.get_trigger("slack_watch_shared") is None
+    rekeyed = reactive_store.get_trigger("slack_watch_shared_reactive")
+    assert rekeyed is not None
+    assert rekeyed.rule_uid == reactive_existing.rule_uid
+    assert [f.dedupe_key for f in reactive_store.list_firings(trigger_id="slack_watch_shared_reactive")] == [
+        "T1:C1:1700.1",
+    ]
+    assert reactive_store.get_thread_key_binding("slack_watch_shared_reactive", "C1:1700.1") == "$thread_root"
 
     # Deleting an imported record and replaying a lingering triggers.json after restart must remain idempotent.
     store.delete_record("deploy_hook", actor_user_id=_OWNER, config=seed_config)
@@ -1271,3 +1322,169 @@ def test_unified_registry_enforces_cross_kind_trigger_id_uniqueness_and_quota_is
     assert replacement.trigger_id == "ephemeral_cb"
     assert direct_store.get_record("ephemeral_cb", now=callback.created_at) is None
     assert direct_store.get_record(direct.trigger_id) == direct
+
+
+@pytest.mark.asyncio
+async def test_corrupt_legacy_json_does_not_block_startup_or_reactive_store(tmp_path: Path) -> None:
+    """Blocker #1: corrupt legacy triggers.json logs on startup, keeps reactive rules healthy, and fails direct closed."""
+    paths = _runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    legacy_path = legacy_external_triggers_path(paths.control_state_root)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text("{corrupt json", encoding="utf-8")
+
+    # Startup storage preparation must log and succeed instead of aborting MindRoom.
+    with capture_logs() as logs:
+        await prepare_runtime_storage(paths)
+    assert any(log.get("log_level") == "error" and "triggers.json" in str(log.get("legacy_path", "")) for log in logs)
+    assert legacy_path.is_file()
+    assert not legacy_path.with_name("triggers.json.migrated").exists()
+
+    # Healthy ReactiveTriggerStore init and full CRUD must work normally despite corrupt direct JSON.
+    reactive_store = ReactiveTriggerStore(paths)
+    created = reactive_store.create_trigger(_reactive_record("healthy_reactive"))
+    assert reactive_store.get_trigger("healthy_reactive") == created
+    assert [r.trigger_id for r in reactive_store.list_triggers()] == ["healthy_reactive"]
+    assert reactive_store.delete_trigger("healthy_reactive") is True
+
+    # Direct-trigger reads AND writes must fail closed until triggers.json is repaired.
+    direct_store = ExternalTriggerStore(paths)
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        direct_store.list_records()
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        direct_store.get_record("any_hook")
+    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
+        _create(direct_store, _config(), trigger_id="new_hook")
+    assert legacy_path.is_file()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        GitHubPRSourceSpec(repo="mindroom-ai/mindroom", number=42),
+        ScriptCheckSourceSpec(agent="watcher", room_id="!room:example.org", source_digest="a" * 64),
+    ],
+    ids=["github_pr", "script_check"],
+)
+def test_legacy_json_collision_with_unrekeyable_reactive_trigger_fails_closed(
+    tmp_path: Path,
+    source: GitHubPRSourceSpec | ScriptCheckSourceSpec,
+) -> None:
+    """Blocker #2: colliding github_pr/script_check rules cannot be safely re-keyed, so direct migration fails closed."""
+    seed_store = ExternalTriggerStore(_runtime_paths(tmp_path / "seed"))
+    seed_config = _config(callback_ttl_seconds=60)
+    colliding_direct = _create(seed_store, seed_config, trigger_id="shared_poller")
+    other_direct = _create(seed_store, seed_config, trigger_id="other_hook")
+
+    live_paths = _runtime_paths(tmp_path / "live")
+    assert live_paths.control_state_root is not None
+    reactive_store = ReactiveTriggerStore(live_paths)
+    existing_reactive = reactive_store.create_trigger(
+        ReactiveTriggerRecord(
+            trigger_id="shared_poller",
+            owner_user_id=_OWNER,
+            source=source,
+            target=TriggerTargetSpec(room_id="!room:example.org", thread_id="$t", agent="watcher", prompt="watch"),
+            created_at=1_764_000_000.0,
+            updated_at=1_764_000_000.0,
+        ),
+    )
+
+    legacy_path = legacy_external_triggers_path(live_paths.control_state_root)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "triggers": {
+                    colliding_direct.trigger_id: colliding_direct.model_dump(mode="json"),
+                    other_direct.trigger_id: other_direct.model_dump(mode="json"),
+                },
+            },
+        ),
+        encoding="utf-8",
+    )
+
+    # Strict direct migration and ExternalTriggerStore fail closed without archiving or partial writes.
+    with pytest.raises(TriggerRegistryError, match="collides"):
+        migrate_legacy_external_triggers_if_present(live_paths)
+    direct_store = ExternalTriggerStore(live_paths)
+    with pytest.raises(ExternalTriggerStoreError, match="collides"):
+        direct_store.list_records()
+    assert legacy_path.is_file()
+    assert not legacy_path.with_name("triggers.json.migrated").exists()
+    assert reactive_store.get_trigger("shared_poller") == existing_reactive
+
+    # Startup best-effort migration does not crash and reactive rules continue working.
+    assert migrate_legacy_external_triggers_if_present(live_paths, best_effort=True) == 0
+    assert reactive_store.get_trigger("shared_poller") == existing_reactive
+
+    # Expired single-use direct trigger colliding with the same ID IS skipped cleanly and lets migration succeed.
+    expired_cb, _token = _create_capability(seed_store, seed_config, trigger_id="expired_colliding")
+    expired_cb = expired_cb.model_copy(update={"trigger_id": "shared_poller", "expires_at": 1})
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "triggers": {
+                    expired_cb.trigger_id: expired_cb.model_dump(mode="json"),
+                    other_direct.trigger_id: other_direct.model_dump(mode="json"),
+                },
+            },
+        ),
+        encoding="utf-8",
+    )
+    assert migrate_legacy_external_triggers_if_present(live_paths) == 1
+    assert not legacy_path.exists()
+    assert direct_store.get_record("other_hook") == other_direct
+    assert reactive_store.get_trigger("shared_poller") == existing_reactive
+
+
+def test_targeted_replay_cleanup_preserves_concurrently_rotated_live_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocker #3: replay cleanup retires only exact obsolete scopes and never sweeps a concurrently rotated live scope."""
+    config = _config(callback_ttl_seconds=60)
+    paths = _runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    store = ExternalTriggerStore(paths)
+    replay_store = external_trigger_replay_store(paths.control_state_root)
+
+    rec_a = _create(store, config, trigger_id="hook_a")
+    rec_b = _create(store, config, trigger_id="hook_b")
+    scope_a1 = f"{rec_a.uid}:1"
+    scope_b1 = f"{rec_b.uid}:1"
+    assert replay_store.claim_nonce(scope_a1, "nonce-a1", now=1_000, ttl_seconds=300)
+    assert replay_store.claim_nonce(scope_b1, "nonce-b1", now=1_000, ttl_seconds=300)
+
+    # Simulate a concurrent key rotation + live delivery on hook_b AFTER hook_a's delete commits
+    # but BEFORE hook_a's post-commit replay cleanup runs.
+    new_key = base64.b64encode(b"B" * 32).decode("ascii")
+    original_delete_scopes = replay_store.delete_scopes
+    rotated_live_scope: list[str] = []
+
+    concurrent_store = ExternalTriggerStore(paths)
+
+    def delete_scopes_with_concurrent_rotation(scopes: Iterable[str]) -> None:
+        rotated = concurrent_store.rotate_key(
+            "hook_b",
+            public_key=new_key,
+            key_id="v2",
+            actor_user_id=_OWNER,
+            config=config,
+        )
+        live_scope = f"{rotated.uid}:{rotated.auth_epoch}"
+        rotated_live_scope.append(live_scope)
+        assert replay_store.claim_nonce(live_scope, "nonce-b2", now=1_000, ttl_seconds=300)
+        original_delete_scopes(scopes)
+
+    monkeypatch.setattr(store._replay_store, "delete_scopes", delete_scopes_with_concurrent_rotation)
+    store.delete_record("hook_a", actor_user_id=_OWNER, config=config)
+
+    # Obsolete scopes (deleted hook_a:1 and rotated-away hook_b:1) were retired,
+    # while the concurrently created live scope hook_b:2 MUST survive intact!
+    assert rotated_live_scope == [f"{rec_b.uid}:2"]
+    assert replay_store.claim_nonce(scope_a1, "nonce-a1", now=1_000, ttl_seconds=300) is True
+    assert replay_store.claim_nonce(scope_b1, "nonce-b1", now=1_000, ttl_seconds=300) is True
+    assert replay_store.claim_nonce(f"{rec_b.uid}:2", "nonce-b2", now=1_000, ttl_seconds=300) is False

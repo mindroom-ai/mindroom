@@ -19,7 +19,7 @@ from mindroom.reactive_triggers.models import (
 from mindroom.sqlite_utils import begun
 from mindroom.trigger_registry import (
     connect_trigger_registry,
-    ensure_trigger_registry_database,
+    ensure_trigger_registry_schema,
     insert_direct_trigger_row,
 )
 
@@ -121,8 +121,8 @@ def external_room_trigger(
 def save_external_triggers(runtime_paths: RuntimePaths, *records: ExternalTriggerRecord) -> None:
     """Seed exact direct trigger records, including disabled or expired records a create call would not produce."""
     assert runtime_paths.control_state_root is not None
-    db_path = ensure_trigger_registry_database(runtime_paths.control_state_root)
+    db_path = ensure_trigger_registry_schema(runtime_paths.control_state_root)
     with closing(connect_trigger_registry(db_path)) as conn, begun(conn, write=True):
-        conn.execute("DELETE FROM triggers WHERE kind = 'direct'")
+        conn.execute("DELETE FROM trigger_ids WHERE kind = 'direct'")
         for record in records:
             insert_direct_trigger_row(conn, record)

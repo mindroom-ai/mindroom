@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from mindroom import trigger_registry
+from mindroom.external_triggers.models import ExternalTriggerRecord, is_expired_single_use_direct_trigger
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import (
     DisabledReason,
@@ -33,23 +34,20 @@ from mindroom.reactive_triggers.models import (
 from mindroom.sqlite_utils import begun
 from mindroom.trigger_registry import (
     LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME,
-    ExternalTriggerRecord,
     TriggerRegistryError,
-    delete_expired_single_use_direct_trigger,
-    delete_registry_row,
-    ensure_trigger_registry_database,
+    allocate_non_colliding_reactive_id,
+    delete_expired_single_use_direct_triggers,
+    ensure_trigger_registry_schema,
     has_applied_migration,
-    insert_reactive_registry_row,
-    is_expired_single_use_direct_trigger,
+    import_legacy_external_triggers,
     legacy_external_triggers_path,
     list_direct_trigger_rows,
+    queue_retired_replay_scopes,
     read_legacy_external_triggers_readonly,
+    reserve_trigger_id,
     select_direct_trigger_row,
-    set_registry_health_alerted_at,
     table_exists,
     trigger_registry_db_path,
-    update_reactive_registry_row,
-    update_reactive_registry_state,
 )
 
 if TYPE_CHECKING:
@@ -116,10 +114,17 @@ class ReactiveTriggerStore:
         max_script_check_per_owner: int | None = None,
     ) -> ReactiveTriggerRecord:
         """Atomically enforce quota, insert a trigger, and optionally initialize cursor or checkpoint."""
+        self._sync_legacy_direct_triggers_best_effort()
         with self._write_transaction() as conn:
-            delete_expired_single_use_direct_trigger(conn, record.trigger_id, now=int(time.time()))
+            expired_scopes = delete_expired_single_use_direct_triggers(
+                conn,
+                now=int(time.time()),
+                trigger_id=record.trigger_id,
+            )
+            if expired_scopes:
+                queue_retired_replay_scopes(conn, expired_scopes)
             existing = conn.execute(
-                "SELECT 1 FROM triggers WHERE trigger_id = ?",
+                "SELECT 1 FROM trigger_ids WHERE trigger_id = ?",
                 (record.trigger_id,),
             ).fetchone()
             if existing is not None:
@@ -171,10 +176,11 @@ class ReactiveTriggerStore:
         now: int,
     ) -> ExternalTriggerRecord | ReactiveTriggerRecord | tuple[str, str] | None:
         """Fetch one direct or reactive trigger (or unreadable reactive identity) in a single SQLite read."""
+        self._sync_legacy_direct_triggers_best_effort()
         try:
             with self._read_connection() as conn:
                 header = conn.execute(
-                    "SELECT kind FROM triggers WHERE trigger_id = ?",
+                    "SELECT kind FROM trigger_ids WHERE trigger_id = ?",
                     (trigger_id,),
                 ).fetchone()
                 if header is None:
@@ -202,6 +208,7 @@ class ReactiveTriggerStore:
         include_disabled: bool = True,
     ) -> tuple[list[ExternalTriggerRecord], list[ReactiveTriggerRecord]]:
         """List direct (excluding expired single-use callbacks) and reactive triggers in one SQLite read."""
+        self._sync_legacy_direct_triggers_best_effort()
         reactive_where = "" if include_disabled else " WHERE enabled = 1"
         reactive_query = f"SELECT * FROM reactive_triggers{reactive_where} ORDER BY created_at ASC, trigger_id ASC"  # noqa: S608
         try:
@@ -375,21 +382,6 @@ class ReactiveTriggerStore:
             )
             if cursor.rowcount == 0:
                 return None
-            update_reactive_registry_row(
-                conn,
-                trigger_id=persisted.trigger_id,
-                rule_uid=live_uid,
-                description=persisted.description,
-                target_room_id=persisted.target.room_id,
-                target_thread_id=persisted.target.thread_id,
-                target_agent=persisted.target.agent,
-                target_new_thread=persisted.target.new_thread,
-                target_reopen_on_fire=persisted.target.reopen_on_fire,
-                enabled=persisted.enabled,
-                disabled_reason=persisted.disabled_reason,
-                expires_at=persisted.expires_at,
-                updated_at=persisted.updated_at,
-            )
             reenabling = not was_on and now_on
             old, new = live.source, persisted.source
             script_check = isinstance(old, ScriptCheckSourceSpec) and isinstance(new, ScriptCheckSourceSpec)
@@ -449,14 +441,6 @@ class ReactiveTriggerStore:
             cursor = conn.execute(u_q, (int(enabled), reason, now, trigger_id, str(ex["rule_uid"])))
             if cursor.rowcount == 0:
                 return None
-            update_reactive_registry_state(
-                conn,
-                trigger_id=trigger_id,
-                rule_uid=str(ex["rule_uid"]),
-                enabled=enabled,
-                disabled_reason=reason,
-                updated_at=now,
-            )
             if reenabling and str(ex["source_type"]) == "script_check":
                 _reset_script_check_checkpoint_on_reenable(conn, trigger_id=trigger_id, now=now)
             elif live.enabled != enabled or (not enabled and reason == "manual"):
@@ -492,10 +476,7 @@ class ReactiveTriggerStore:
                     "DELETE FROM reactive_triggers WHERE trigger_id = ?",
                     (trigger_id,),
                 )
-            if cursor.rowcount > 0:
-                delete_registry_row(conn, trigger_id, kind="reactive")
-                return True
-            return False
+            return cursor.rowcount > 0
 
     def get_room_cursor(self, trigger_id: str) -> RoomCursor | None:
         """Return the persisted room journal cursor for a trigger, or None."""
@@ -723,16 +704,7 @@ class ReactiveTriggerStore:
                 return fn(conn, trigger_id=trigger_id, rule_uid=uid, dedupe_key=event.event_id, event=event, now=ts)
             if disable_reason is not None:
                 u = "UPDATE reactive_triggers SET enabled=0,disabled_reason=?,updated_at=? WHERE trigger_id=? AND rule_uid=? AND enabled=1"
-                cursor = conn.execute(u, (disable_reason, ts, trigger_id, uid))
-                if cursor.rowcount > 0:
-                    update_reactive_registry_state(
-                        conn,
-                        trigger_id=trigger_id,
-                        rule_uid=uid,
-                        enabled=False,
-                        disabled_reason=disable_reason,
-                        updated_at=ts,
-                    )
+                conn.execute(u, (disable_reason, ts, trigger_id, uid))
             return False
 
     def list_due_github_pr_triggers(
@@ -1287,15 +1259,6 @@ class ReactiveTriggerStore:
                 """,
                 (current_time, new_enabled, new_disabled_reason, current_time, trigger_id),
             )
-            update_reactive_registry_state(
-                conn,
-                trigger_id=trigger_id,
-                enabled=bool(new_enabled),
-                disabled_reason=new_disabled_reason,
-                updated_at=current_time,
-                last_fired_at=current_time,
-                update_last_fired_at=True,
-            )
             if not bool(trigger["once"]) and str(trigger["source_type"]) == "github_pr":
                 _disable_rule_if_pr_closed(conn, firing_id=firing_id, now=current_time)
             return "claimed"
@@ -1557,6 +1520,8 @@ class ReactiveTriggerStore:
             msg = "migration_name must be a non-empty string"
             raise ValueError(msg)
         current_time = time.time() if now is None else now
+        self._sync_legacy_direct_triggers_best_effort()
+        planned_ids = {record.trigger_id for record in triggers}
         with self._write_transaction() as conn:
             claimed = conn.execute(
                 "INSERT INTO applied_migrations (name, applied_at) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
@@ -1564,23 +1529,47 @@ class ReactiveTriggerStore:
             )
             if claimed.rowcount == 0:
                 return 0
-            inserted_ids: set[str] = set()
+            inserted_id_map: dict[str, str] = {}
             skipped_ids: list[str] = []
             for record in triggers:
-                if _insert_trigger_row(conn, record, or_ignore=True):
-                    inserted_ids.add(record.trigger_id)
+                original_id = record.trigger_id
+                expired_scopes = delete_expired_single_use_direct_triggers(
+                    conn,
+                    now=int(current_time),
+                    trigger_id=original_id,
+                )
+                if expired_scopes:
+                    queue_retired_replay_scopes(conn, expired_scopes)
+                existing = conn.execute(
+                    "SELECT kind FROM trigger_ids WHERE trigger_id = ?",
+                    (original_id,),
+                ).fetchone()
+                to_insert = record
+                if existing is not None and str(existing["kind"]) == "direct":
+                    new_id = allocate_non_colliding_reactive_id(conn, original_id, reserved_ids=planned_ids)
+                    planned_ids.add(new_id)
+                    to_insert = record.model_copy(update={"trigger_id": new_id})
+                    logger.warning(
+                        "Re-keyed migrated reactive trigger that collided with an active direct trigger",
+                        migration_name=stripped_name,
+                        old_trigger_id=original_id,
+                        new_trigger_id=new_id,
+                    )
+                if _insert_trigger_row(conn, to_insert, or_ignore=True):
+                    inserted_id_map[original_id] = to_insert.trigger_id
                 else:
-                    skipped_ids.append(record.trigger_id)
+                    skipped_ids.append(original_id)
             for trigger_id, thread_key, thread_root_id, updated_at in thread_keys:
-                if trigger_id in inserted_ids:
-                    _upsert_thread_key(conn, trigger_id, thread_key, thread_root_id, updated_at, only_if_newer=True)
+                mapped_id = inserted_id_map.get(trigger_id)
+                if mapped_id is not None:
+                    _upsert_thread_key(conn, mapped_id, thread_key, thread_root_id, updated_at, only_if_newer=True)
             if skipped_ids:
                 logger.warning(
                     "Skipped colliding trigger IDs during migration import",
                     migration_name=stripped_name,
                     skipped_trigger_ids=skipped_ids,
                 )
-            return len(inserted_ids)
+            return len(inserted_id_map)
 
     def prune_old_firings(
         self,
@@ -1612,9 +1601,12 @@ class ReactiveTriggerStore:
 
     def _initialize_database(self) -> None:
         try:
-            ensure_trigger_registry_database(self._control_state_root)
+            ensure_trigger_registry_schema(self._control_state_root)
         except TriggerRegistryError as exc:
             raise ReactiveTriggerStoreError(str(exc)) from exc
+
+    def _sync_legacy_direct_triggers_best_effort(self) -> None:
+        import_legacy_external_triggers(self._control_state_root, self._db_path, best_effort=True)
 
     @contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection]:
@@ -1749,25 +1741,7 @@ def _insert_trigger_row(
     *,
     or_ignore: bool = False,
 ) -> bool:
-    if not insert_reactive_registry_row(
-        conn,
-        trigger_id=record.trigger_id,
-        rule_uid=record.rule_uid,
-        owner_user_id=record.owner_user_id,
-        description=record.description,
-        target_room_id=record.target.room_id,
-        target_thread_id=record.target.thread_id,
-        target_agent=record.target.agent,
-        target_new_thread=record.target.new_thread,
-        target_reopen_on_fire=record.target.reopen_on_fire,
-        enabled=record.enabled,
-        disabled_reason=record.disabled_reason,
-        expires_at=record.expires_at,
-        last_fired_at=record.last_fired_at,
-        created_at=record.created_at,
-        updated_at=record.updated_at,
-        or_ignore=or_ignore,
-    ):
+    if not reserve_trigger_id(conn, record.trigger_id, kind="reactive", or_ignore=or_ignore):
         return False
     source_room_id, source_id = _source_index_fields(record)
     verb = "INSERT OR IGNORE" if or_ignore else "INSERT"
@@ -2031,7 +2005,6 @@ def _queue_health_notice(
         "(trigger_id, rule_uid, streak_id, error_code, error_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (trigger_id, rule_uid, streak_id, error_code, error_message, now, now),
     )
-    set_registry_health_alerted_at(conn, trigger_id=trigger_id, kind="reactive", uid=rule_uid, alerted_at=now)
     return streak_id
 
 
@@ -2047,7 +2020,6 @@ def _recover_health_notice(
         "WHERE trigger_id=? AND rule_uid=? AND streak_id=? AND recovered_at IS NULL",
         (now, now, trigger_id, rule_uid, streak_id),
     )
-    set_registry_health_alerted_at(conn, trigger_id=trigger_id, kind="reactive", uid=rule_uid, alerted_at=None)
 
 
 def _retry_backoff_seconds(attempt: int) -> float:
@@ -2078,7 +2050,6 @@ def _reset_script_check_checkpoint_on_reenable(
     )
     _upsert_script_check_checkpoint(conn, trigger_id, updated_cp)
     conn.execute("DELETE FROM trigger_health_notices WHERE trigger_id = ?", (trigger_id,))
-    set_registry_health_alerted_at(conn, trigger_id=trigger_id, kind="reactive", alerted_at=None)
 
 
 def _sync_script_check_checkpoint_on_update(
@@ -2159,7 +2130,6 @@ def _script_check_checkpoint_from_row(row: sqlite3.Row, *, prefix: str = "") -> 
 
 def _clear_trigger_health(conn: sqlite3.Connection, trigger_id: str, *, reset_github_pr: bool) -> None:
     conn.execute("DELETE FROM trigger_health_notices WHERE trigger_id = ?", (trigger_id,))
-    set_registry_health_alerted_at(conn, trigger_id=trigger_id, kind="reactive", alerted_at=None)
     if reset_github_pr and (cp := _get_github_pr_checkpoint(conn, trigger_id)) is not None:
         healthy = cp.model_copy(update={"consecutive_errors": 0, "active_error_streak_id": None})
         _upsert_github_pr_checkpoint(conn, trigger_id, healthy)
@@ -2183,34 +2153,11 @@ def _github_pr_checkpoint_from_row(row: sqlite3.Row, *, prefix: str = "") -> Git
 
 
 def _disable_rule_if_pr_closed(conn: sqlite3.Connection, *, firing_id: int, now: float) -> None:
-    row = conn.execute(
-        """
-        SELECT f.trigger_id, f.rule_uid
-        FROM trigger_firings f
-        WHERE f.id = ?
-          AND json_valid(f.event_json)
-          AND json_extract(f.event_json, '$.data.terminal') = 1
-        """,
-        (firing_id,),
-    ).fetchone()
-    if row is None:
-        return
-    trigger_id, rule_uid = str(row["trigger_id"]), str(row["rule_uid"])
-    cursor = conn.execute(
-        """
-        UPDATE reactive_triggers
-        SET enabled = 0, disabled_reason = 'pr_closed', updated_at = ?
-        WHERE trigger_id = ? AND rule_uid = ? AND enabled = 1 AND source_type = 'github_pr'
-          AND json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END, '$.source.auto_disable_on_close') = 1
-        """,
-        (now, trigger_id, rule_uid),
+    sql = (
+        "UPDATE reactive_triggers SET enabled=0,disabled_reason='pr_closed',updated_at=? WHERE enabled=1 AND "
+        "source_type='github_pr' AND "
+        "json_extract(CASE WHEN json_valid(spec_json) THEN spec_json END,'$.source.auto_disable_on_close')=1 AND EXISTS ("
+        "SELECT 1 FROM trigger_firings f WHERE f.id=? AND f.trigger_id=reactive_triggers.trigger_id AND "
+        "f.rule_uid=reactive_triggers.rule_uid AND json_valid(f.event_json) AND json_extract(f.event_json,'$.data.terminal')=1)"
     )
-    if cursor.rowcount > 0:
-        update_reactive_registry_state(
-            conn,
-            trigger_id=trigger_id,
-            rule_uid=rule_uid,
-            enabled=False,
-            disabled_reason="pr_closed",
-            updated_at=now,
-        )
+    conn.execute(sql, (now, firing_id))

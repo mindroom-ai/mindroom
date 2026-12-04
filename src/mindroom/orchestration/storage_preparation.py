@@ -36,7 +36,9 @@ async def prepare_runtime_storage(
     await migrate_subagent_sessions(runtime_paths)
     await migrate_tool_credential_defaults(runtime_paths)
     await migrate_knowledge_index_state(runtime_paths)
-    await run_blocking_until_complete(migrate_legacy_external_triggers_if_present, runtime_paths)
+    await run_blocking_until_complete(
+        partial(migrate_legacy_external_triggers_if_present, runtime_paths, best_effort=True),
+    )
     await run_blocking_until_complete(partial(runtime_paths.storage_root.mkdir, parents=True, exist_ok=True))
     await run_blocking_until_complete(retire_state_root_worker_mounts, runtime_paths)
     if before_conversion is not None:

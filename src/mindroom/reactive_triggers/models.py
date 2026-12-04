@@ -19,7 +19,7 @@ from pydantic import (
 )
 
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold, reject_disabled_judgment
-from mindroom.trigger_registry import TriggerTargetPlacement
+from mindroom.external_triggers.models import TriggerTargetPlacement
 
 TRIGGER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")

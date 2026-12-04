@@ -23,6 +23,7 @@ from mindroom.custom_tools.triggers import TriggersTools
 from mindroom.delivery_replay import DeliveryReplayStore, DeliveryReplayStoreError
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_sources import EventSourceContext, EventSourceEmitter
+from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.integrations import _SLACK_INTEGRATION
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
@@ -838,6 +839,43 @@ def test_migrate_legacy_slack_watches_and_replay_roots_once(
     _write_watches(paths, *watches)
     assert migrate_legacy_slack_watches(paths, store, config) == 0
     assert store.get_trigger("slack_watch_w_dm") is None
+
+
+def test_migrate_legacy_slack_watches_rekeys_collision_with_active_direct_trigger(tmp_path: Path) -> None:
+    """Blocker #2: migrating Slack watches preserves an existing direct webhook and re-keys the watch + thread roots."""
+    config, paths = _make_config(tmp_path)
+    assert paths.control_state_root is not None
+    direct_store = ExternalTriggerStore(paths)
+    direct = direct_store.create_record(
+        trigger_id="slack_watch_w_both",
+        owner_user_id=ALICE,
+        created_by_agent_name="assistant",
+        created_in_room_id=WATCH_ROOM,
+        created_in_thread_id=None,
+        target=ExternalTriggerTarget(room_id=WATCH_ROOM, agent="assistant"),
+        public_key="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        config=config,
+    )
+    now = int(time.time())
+    _write_watches(paths, _legacy_watch("w_both", channels=_BOTH_CH, created_at=now - 500))
+    replay = DeliveryReplayStore(paths.control_state_root / "slack" / "replay")
+    replay.bind_thread_root(
+        "slack:watch:w_both",
+        f"w_both:{CHANNEL}:{ROOT_TS}",
+        "$root_chan",
+        room_id=WATCH_ROOM,
+        reservation=None,
+        now=now,
+        ttl_seconds=3600,
+    )
+
+    store = ReactiveTriggerStore(paths)
+    assert migrate_legacy_slack_watches(paths, store, config) == 1
+    assert direct_store.get_record("slack_watch_w_both") == direct
+    rekeyed = store.get_trigger("slack_watch_w_both_reactive")
+    assert rekeyed is not None
+    assert rekeyed.trigger_id == "slack_watch_w_both_reactive"
+    assert store.get_thread_key_binding("slack_watch_w_both_reactive", f"{CHANNEL}:{ROOT_TS}") == "$root_chan"
 
 
 def test_slack_integration_bind_migrates_and_registers_and_unbind_cleans_up(tmp_path: Path) -> None:

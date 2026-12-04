@@ -1488,7 +1488,7 @@ def test_ed25519_event_source_replay_store_isolated_from_direct_trigger_writes(t
         first = client.post("/api/event-sources/ci", content=body, headers=headers)
         assert first.status_code == 202
 
-        # Creating a direct trigger calls ExternalTriggerStore._write_records -> retain_scopes on direct replay store
+        # Creating a direct trigger writes to SQLite and only retires obsolete direct replay scopes
         direct_key = Ed25519PrivateKey.generate()
         direct_store = ExternalTriggerStore(runtime_paths)
         direct_store.create_record(

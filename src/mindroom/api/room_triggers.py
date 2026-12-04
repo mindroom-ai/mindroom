@@ -53,9 +53,9 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.external_triggers.models import TriggerTargetPlacement
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
     from mindroom.reactive_triggers.models import ScriptCheckCheckpoint
-    from mindroom.trigger_registry import TriggerTargetPlacement
 
 __all__ = [
     "ScriptCheckSummary",

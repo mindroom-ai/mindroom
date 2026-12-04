@@ -2824,7 +2824,6 @@ path = "mindroom.external_triggers"
 depends_on = [
     "mindroom.external_triggers.auth",
     "mindroom.external_triggers.models",
-    "mindroom.external_triggers.store",
 ]
 
 [[modules]]
@@ -2833,7 +2832,11 @@ depends_on = ["mindroom.external_triggers.models"]
 
 [[modules]]
 path = "mindroom.external_triggers.models"
-depends_on = ["mindroom.config.validation"]
+depends_on = [
+    "mindroom.config.triggers",
+    "mindroom.config.validation",
+    "mindroom.matrix.identity",
+]
 
 [[modules]]
 path = "mindroom.external_triggers.policy"
@@ -2842,10 +2845,8 @@ depends_on = ["mindroom.requester_identity"]
 [[modules]]
 path = "mindroom.trigger_registry"
 depends_on = [
-    "mindroom.config.triggers",
-    "mindroom.config.validation",
+    "mindroom.external_triggers.models",
     "mindroom.logging_config",
-    "mindroom.matrix.identity",
     "mindroom.sqlite_utils",
 ]
 
@@ -2854,6 +2855,7 @@ path = "mindroom.external_triggers.store"
 depends_on = [
     "mindroom.delivery_replay",
     "mindroom.entity_resolution",
+    "mindroom.external_triggers.models",
     "mindroom.external_triggers.policy",
     "mindroom.matrix.state",
     "mindroom.config.validation",
@@ -16271,12 +16273,13 @@ depends_on = [
 path = "mindroom.reactive_triggers.models"
 depends_on = [
     "mindroom.config.judgment",
-    "mindroom.trigger_registry",
+    "mindroom.external_triggers.models",
 ]
 
 [[modules]]
 path = "mindroom.reactive_triggers.store"
 depends_on = [
+    "mindroom.external_triggers.models",
     "mindroom.reactive_triggers.models",
     "mindroom.logging_config",
     "mindroom.sqlite_utils",

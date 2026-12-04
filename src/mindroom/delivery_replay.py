@@ -261,20 +261,14 @@ class DeliveryReplayStore:
             if store["events"].pop(event_id, None) is not None:
                 self._write_store(path, store)
 
-    def retain_scopes(self, live_scopes: Iterable[str]) -> None:
-        """Delete the replay records of every scope outside ``live_scopes``.
-
-        A scope stops authenticating deliveries once its owner (an external trigger, say) is consumed,
-        deleted, or re-keyed, and a delivery refuses every claim it made in a
-        scope that is no longer current, so the scope's records and lock protect
-        nothing and must not keep occupying storage outside the owner's limits.
-        """
-        live_file_stems = {_scope_file_stem(scope) for scope in live_scopes}
-        if not self.root.is_dir():
+    def delete_scopes(self, scopes: Iterable[str]) -> None:
+        """Delete the replay records and lock files for the exact ``scopes`` that can no longer authenticate."""
+        retired_file_stems = {_scope_file_stem(scope) for scope in scopes}
+        if not retired_file_stems or not self.root.is_dir():
             return
         for path in self.root.iterdir():
             # Lock and temporary files share their scope file's stem.
-            if path.name.partition(".")[0] not in live_file_stems:
+            if path.name.partition(".")[0] in retired_file_stems:
                 path.unlink(missing_ok=True)
 
     @contextmanager
