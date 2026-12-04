@@ -73,7 +73,11 @@ from mindroom.tool_system.progress import (
     structured_tool_result,
     tool_progress_reporter,
 )
-from mindroom.tool_system.runtime_context import CallOutputStream, call_progress_sink_scope
+from mindroom.tool_system.runtime_context import (
+    CallOutputStream,
+    call_progress_sink_scope,
+    retained_runtime_attachment_ids,
+)
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
@@ -939,6 +943,7 @@ class LiveTurnTools(TurnToolBridge):
                         (self.catalog.agent_name, binding.key.function): binding.approval_toolkit,
                     },
                     runtime_model_name=self.catalog.run.model_name,
+                    runtime_attachment_ids=retained_runtime_attachment_ids(runtime),
                     response_text=presentation.final_text(),
                     tool_trace=tuple(presentation.tool_trace),
                     cli_call=CliApprovalCall(

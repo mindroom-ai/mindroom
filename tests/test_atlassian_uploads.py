@@ -7,18 +7,34 @@ import json
 from dataclasses import replace
 from email import policy
 from email.parser import BytesParser
+from itertools import count
 from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 import httpx
+import httpx2
+import nio
 import pytest
 
 from mindroom.attachments.storage import register_bytes_attachment
-from mindroom.constants import RETAINED_MEDIA_MAX_BYTES
+from mindroom.config.approval import ToolApprovalConfig
+from mindroom.config.models import ToolConfigEntry
+from mindroom.constants import ATTACHMENT_IDS_KEY, RETAINED_MEDIA_MAX_BYTES
+from mindroom.custom_tools import atlassian as atlassian_module
 from mindroom.custom_tools import atlassian_client
 from mindroom.custom_tools.atlassian import AtlassianTools
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.final_delivery import Completed
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.oauth.atlassian import atlassian_oauth_provider
-from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
+from mindroom.oauth.credential_lifecycle import oauth_credentials_usable
+from mindroom.tool_system.runtime_context import (
+    get_tool_runtime_context,
+    register_tool_runtime_media_attachment,
+    tool_runtime_context,
+)
+from tests.approval_continuation_helpers import resumed_approval
 from tests.atlassian_test_support import (
     CLOUD_ID,
     OTHER_CLOUD_ID,
@@ -27,6 +43,7 @@ from tests.atlassian_test_support import (
     FakeGateway,
     bearer,
     gateway_url,
+    grant,
     publish_grant,
     runtime_paths,
     save_client_config,
@@ -34,12 +51,18 @@ from tests.atlassian_test_support import (
     tool_context,
     worker_target,
 )
+from tests.conftest import install_model_providers, unwrap_extracted_collaborator
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.oauth_test_utils import serve_token_endpoint
+from tests.response_runner_helpers import _bot, _plain_request, _target
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
     from mindroom.attachments.storage import AttachmentRecord
+    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.oauth.atlassian import AtlassianProduct
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -117,6 +140,126 @@ def _multipart(request: httpx.Request, *, csrf_header: str) -> dict[str, tuple[s
         assert isinstance(payload, bytes)
         parts[name] = (part.get_filename(), part.get_content_type(), part.get_content_charset(), payload)
     return parts
+
+
+async def test_original_grant_still_works_except_for_confluence_upload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing Atlassian sign-ins and Agent Keys do not need the optional upload scope."""
+    paths = runtime_paths(tmp_path)
+    manager = save_client_config(paths)
+    provider = atlassian_oauth_provider()
+    scopes = list(provider.required_scopes)
+    assert oauth_credentials_usable(provider, paths, grant(TOKEN, provider, scopes=scopes))
+    publish_grant(provider, manager, TOKEN, scopes=scopes)
+    gateway = FakeGateway(sites_by_token={TOKEN: [site(scopes=scopes)]}).install(monkeypatch)
+    tool = AtlassianTools(runtime_paths=paths, credentials_manager=manager, worker_target=worker_target())
+    context = tool_context(paths, tmp_path / "storage")
+    _stored_attachment(context)
+    context = replace(context, attachment_ids=(ATTACHMENT_ID,))
+    gateway.route("GET", gateway_url("jira", "/rest/api/3/issue/PROJ-1"), {"key": "PROJ-1"})
+    gateway.route("POST", gateway_url("jira", "/rest/api/3/issue"), {"key": "PROJ-2"})
+    gateway.route("POST", JIRA_URL, [{"id": "7"}])
+    gateway.route("GET", gateway_url("confluence", "/wiki/rest/api/search"), {"results": []})
+    gateway.route("GET", gateway_url("confluence", "/wiki/api/v2/spaces"), {"results": [{"key": "DOCS", "id": "1"}]})
+    gateway.route("POST", gateway_url("confluence", "/wiki/api/v2/pages"), {"id": "123"})
+    gateway.route("PUT", gateway_url("confluence", "/wiki/api/v2/pages/123"), {"id": "123"})
+    gateway.route("POST", gateway_url("confluence", "/wiki/api/v2/footer-comments"), {"id": "456"})
+
+    results = [
+        json.loads(await tool.jira_read(action="get", issue_key="PROJ-1")),
+        json.loads(await tool.jira_write(action="create", project_key="PROJ", summary="A task")),
+        await _upload(tool, context, "jira"),
+        json.loads(await tool.confluence_read(action="search", cql="type = page")),
+        json.loads(
+            await tool.confluence_write(action="create", space_key="DOCS", title="Page", body_storage="<p>x</p>"),
+        ),
+        json.loads(
+            await tool.confluence_write(
+                action="update",
+                page_id="123",
+                title="Page",
+                body_storage="<p>y</p>",
+                version_number=2,
+            ),
+        ),
+        json.loads(await tool.confluence_write(action="comment", page_id="123", body_storage="<p>z</p>")),
+    ]
+    assert all(result["status"] == "ok" for result in results), results
+    gateway.requests.clear()
+    # Even an access token due for refresh does not contact Atlassian if its grant lacks the upload scope.
+    publish_grant(provider, manager, TOKEN, scopes=scopes, expires_at=1.0)
+    refreshes = serve_token_endpoint(monkeypatch, [])
+    result = await _upload(tool, context, "confluence")
+    assert result["oauth_connection_required"] is True
+    assert result["reason"] == "missing_write_scope"
+    assert "Confluence attachment uploads" in result["error"]
+    assert parse_qs(urlsplit(result["connect_url"]).query)["include_optional_scopes"] == ["true"]
+    assert not gateway.requests
+    assert not refreshes
+
+
+@pytest.mark.parametrize("reason", [None, "refresh_rejected", "access_rejected"])
+async def test_confluence_upload_connect_links_request_optional_scope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str | None,
+) -> None:
+    """Initial and replacement sign-ins from an upload request its scope in one flow."""
+    paths = runtime_paths(tmp_path)
+    manager = save_client_config(paths)
+    tool = AtlassianTools(runtime_paths=paths, credentials_manager=manager, worker_target=worker_target())
+    gateway = FakeGateway(sites_by_token={TOKEN: [site()]}).install(monkeypatch)
+    if reason == "refresh_rejected":
+        publish_grant(atlassian_oauth_provider(), manager, TOKEN, expires_at=1.0)
+        serve_token_endpoint(monkeypatch, [httpx2.Response(400, json={"error": "invalid_grant"})])
+    if reason == "access_rejected":
+        publish_grant(atlassian_oauth_provider(), manager, TOKEN)
+        gateway.route("POST", CONFLUENCE_URL, lambda _: httpx.Response(401))
+    context = tool_context(paths, tmp_path / "storage")
+    _stored_attachment(context)
+    result = await _upload(tool, replace(context, attachment_ids=(ATTACHMENT_ID,)), "confluence")
+
+    assert result["oauth_connection_required"] is True
+    assert result.get("reason") == reason
+    assert parse_qs(urlsplit(result["connect_url"]).query)["include_optional_scopes"] == ["true"]
+
+
+@pytest.mark.parametrize(
+    ("status", "replace_existing", "code", "hint"),
+    [
+        (400, False, "invalid_request", "different filename or set replace=True"),
+        (400, True, "invalid_request", "Atlassian rejected the request."),
+        (404, False, "not_found", "the site's attachment size limit"),
+        (404, True, "not_found", "the site's attachment size limit"),
+    ],
+)
+async def test_confluence_upload_reports_safe_endpoint_specific_errors(
+    upload_setup: UploadSetup,
+    status: int,
+    replace_existing: bool,
+    code: str,
+    hint: str,
+) -> None:
+    """Give remediation for Confluence's upload failures without exposing provider messages."""
+    tool, gateway, context = upload_setup
+    gateway.route(
+        "PUT" if replace_existing else "POST",
+        CONFLUENCE_URL,
+        lambda _: httpx.Response(status, json={"message": f"Echoed {TOKEN}"}),
+    )
+    _stored_attachment(context)
+    result = await _upload(
+        tool,
+        replace(context, attachment_ids=(ATTACHMENT_ID,)),
+        "confluence",
+        replace=replace_existing,
+    )
+    assert (result["code"], result["status_code"]) == (code, status)
+    assert hint in result["message"]
+    assert TOKEN not in json.dumps(result)
+    assert "messages" not in result
 
 
 @pytest.mark.parametrize("replace_existing", [False, True])
@@ -392,3 +535,184 @@ async def test_upload_bounds_response_time_and_size(
     result = await _upload(tool, replace(context, attachment_ids=(record.attachment_id,)), "jira")
     assert result["code"] == code
     assert TOKEN not in json.dumps(result)
+
+
+async def _add_unrestorable_ids() -> None:
+    """Put foreign files and an ephemeral handle in the active turn to test resume's filtering."""
+    context = get_tool_runtime_context()
+    assert context is not None
+    assert context.runtime_attachment_ids == [ATTACHMENT_ID]
+    assert context.storage_path is not None
+    for aid, room_id, thread_id in (
+        ("att_foreign_room", "!unrelated:localhost", context.resolved_thread_id),
+        ("att_foreign_thread", context.room_id, "$unrelated"),
+    ):
+        assert (
+            register_bytes_attachment(
+                context.storage_path,
+                PAYLOAD,
+                kind="file",
+                mime_type="application/pdf",
+                attachment_id=aid,
+                filename="unrelated.pdf",
+                room_id=room_id,
+                thread_id=thread_id,
+                sender=context.requester_id,
+            )
+            is not None
+        )
+        context.runtime_attachment_ids.append(aid)
+    register_tool_runtime_media_attachment(
+        context,
+        RuntimeEncryptedMediaAttachment(
+            "att_ephemeral",
+            "report.pdf",
+            "mxc://matrix.example.org/file",
+            "key",
+            "iv",
+            "sha256",
+            "application/pdf",
+            1,
+        ),
+    )
+
+
+async def test_approved_confluence_upload_keeps_a_file_downloaded_earlier_in_the_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native pause/approve/resume uploads the retained file but does not advertise it as reply metadata."""
+    bot = _bot(tmp_path)
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    target = _target()
+    request = _plain_request(target)
+    client = runner.locked.client()
+    sent = count(1)
+    client.room_send.side_effect = lambda **_kwargs: nio.RoomSendResponse(
+        event_id=f"$sent-{next(sent)}",
+        room_id=target.room_id,
+    )
+
+    async def publish_cards(
+        continuation: ApprovalContinuation,
+        _plan: object,
+        *,
+        store: ApprovalStore,
+        **_kwargs: object,
+    ) -> None:
+        # The card transport is out of scope; activate the real journal generation before approving it.
+        assert (
+            await store.activate_approval_continuation(
+                continuation.approval_id,
+                expected_generation=continuation.generation,
+            )
+            is not None
+        )
+
+    monkeypatch.setattr("mindroom.approval.response._publish_cards", publish_cards)
+    config = runner.deps.runtime.config
+    config.agents["general"].tools = [ToolConfigEntry(name="atlassian", defer=True)]
+    config.background_tool_jobs.enabled = False
+    config.tool_approval = ToolApprovalConfig.model_validate(
+        {
+            "rules": [{"match": "confluence_write", "action": "require_approval"}],
+        },
+    )
+    assert request.user_id is not None
+    publish_grant(
+        atlassian_oauth_provider(),
+        save_client_config(bot.runtime_paths),
+        TOKEN,
+        requester_id=request.user_id,
+    )
+    gateway = FakeGateway(sites_by_token={TOKEN: [site()]}).install(monkeypatch)
+    download_url = f"{CONFLUENCE_URL}/att456/download"
+
+    async def download_body() -> AsyncIterator[bytes]:
+        yield PAYLOAD
+
+    gateway.route(
+        "GET",
+        download_url,
+        lambda _: httpx.Response(
+            200,
+            content=download_body(),
+            headers={
+                "Content-Type": "application/pdf",
+                "Content-Disposition": 'attachment; filename="Report.pdf"',
+            },
+        ),
+    )
+    gateway.route("POST", CONFLUENCE_URL, {"results": [{"id": "att789"}]})
+    monkeypatch.setattr(atlassian_module, "uuid4", lambda: UUID(hex="0123456789abcdef" * 2))
+
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "call_tool",
+                    "download",
+                    name="confluence_read",
+                    arguments={
+                        "action": "download_attachment",
+                        "page_id": "123",
+                        "attachment_id": "att456",
+                    },
+                ),
+            ),
+            [
+                Await(_add_unrestorable_ids),
+                *calls(
+                    tool_call(
+                        "call_tool",
+                        "upload",
+                        name="confluence_write",
+                        arguments={
+                            "action": "upload_attachment",
+                            "page_id": "123",
+                            "attachment_id": ATTACHMENT_ID,
+                        },
+                    ),
+                ),
+            ],
+            answer("Uploaded the report."),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    await runner.generate_response(request)
+    store = runner.deps.approval_store
+    paused = await store.approval_continuation_for_source(request.response_envelope.source_event_id)
+    assert paused is not None
+    assert paused.state == "waiting"
+    assert paused.runtime_attachment_ids == (ATTACHMENT_ID, "att_foreign_room", "att_foreign_thread")
+    assert paused.attachment_ids == ()
+    assert [str(sent.url) for sent in gateway.product_requests()] == [download_url]
+    incoming, runtime_ids, _parents = await runner.approvals._resume_fork_attachments(paused, target=target)
+    assert incoming == ()
+    assert runtime_ids == (ATTACHMENT_ID,)
+
+    [call] = paused.calls
+    approved = await store.resolve_approval_call(
+        CallKey(paused.approval_id, paused.generation, call.tool_call_id),
+        requested_status="approved",
+        reason=None,
+    )
+    assert approved.recorded
+    async with resumed_approval(bot, paused) as claimed:
+        outcome = await runner.approvals._run_claimed_approval_lifecycle(claimed, target=target)
+    assert isinstance(outcome, Completed), outcome
+    uploaded = gateway.product_requests()[-1]
+    assert str(uploaded.url) == CONFLUENCE_URL
+    assert _multipart(uploaded, csrf_header="nocheck")["file"] == ("Report.pdf", "application/pdf", None, PAYLOAD)
+    contents = [sent.kwargs["content"] for sent in client.room_send.await_args_list]
+    [final] = [
+        content["m.new_content"]
+        for content in contents
+        if content.get("m.new_content", {})
+        .get("body", "")
+        .endswith(
+            "Uploaded the report.",
+        )
+    ]
+    assert ATTACHMENT_IDS_KEY not in final

@@ -6598,6 +6598,50 @@ class TestApprovalContinuations:
         assert saved is not None
         assert saved.continuation_count == advanced.continuation_count
 
+    async def test_runtime_attachment_ids_survive_reopen_and_chained_pause(
+        self,
+        journal_database: Callable[[], EventJournalStore],
+    ) -> None:
+        """The journal restores turn-scoped IDs separately and retains them in order on the next pause."""
+        alice = journal_database().principal("agent@alice")
+        await self.admit_sources(alice)
+        initial = replace(
+            self.continuation(),
+            attachment_ids=("att_input",),
+            runtime_attachment_ids=("att_first", "att_second"),
+        )
+        await paused_for_approval(alice, initial)
+        reopened = journal_database().principal("agent@alice")
+        claimed = await claim_continuation(reopened, "approval-1", runtime_generation="runtime-a")
+        assert claimed is not None
+        assert claimed.attachment_ids == initial.attachment_ids
+        assert claimed.runtime_attachment_ids == initial.runtime_attachment_ids
+        await advance_continuation(
+            reopened,
+            "approval-1",
+            claimant_generation=claimed.generation,
+            run_id="run-next",
+            session_id=claimed.session_id,
+            calls=claimed.calls,
+            runtime_attachment_ids=("att_second", "att_third", "att_first"),
+        )
+        saved = await journal_database().principal("agent@alice").approvals.approval_continuation("approval-1")
+        assert saved is not None
+        assert saved.attachment_ids == ("att_input",)
+        assert saved.runtime_attachment_ids == ("att_first", "att_second", "att_third")
+
+    async def test_legacy_continuation_has_no_runtime_attachments(self, alice: PrincipalStore) -> None:
+        """An older paused row still loads with its incoming attachments and no runtime grants."""
+        await self.admit_sources(alice)
+        await paused_for_approval(alice, replace(self.continuation(), attachment_ids=("att_input",)))
+        context = await self.stored_context(alice)
+        del context["runtime_attachment_ids"]
+        await self.store_context(alice, context)
+        loaded = await alice.approvals.approval_continuation("approval-1")
+        assert loaded is not None
+        assert loaded.attachment_ids == ("att_input",)
+        assert loaded.runtime_attachment_ids == ()
+
     @staticmethod
     async def stored_context(store: PrincipalStore) -> dict[str, Any]:
         """Return the context continuation ``approval-1`` stores beside its routing facts."""

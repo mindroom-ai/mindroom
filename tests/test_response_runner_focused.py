@@ -9404,10 +9404,12 @@ def _assert_pdf_accessible(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["authorized", "denied", "refresh-failed"])
+@pytest.mark.parametrize("runtime", [False, True], ids=["incoming", "runtime"])
 async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauthorization_fails(
     tmp_path: Path,
     *,
     mode: str,
+    runtime: bool,
 ) -> None:
     """Approval resume filters foreign parent PDF IDs on denial or refresh failure while keeping same-room attachments."""
     from mindroom.custom_tools.attachments import AttachmentTools  # noqa: PLC0415
@@ -9429,11 +9431,13 @@ async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauth
 
     target = _target(thread_id="$fork")
     identity = runner.deps.tool_runtime.build_execution_identity(target=target, user_id="@user:localhost")
+    attachment_ids = ("att_parent_pdf", "att_local_pdf", "att_other_pdf")
     continuation = approval_continuation(
         approval_id=f"approval-fork-pdf-{mode}",
         room_id=target_room_id,
         thread_id="$fork",
-        attachment_ids=("att_parent_pdf", "att_local_pdf", "att_other_pdf"),
+        attachment_ids=() if runtime else attachment_ids,
+        runtime_attachment_ids=attachment_ids if runtime else (),
         calls=(
             ApprovalCall(
                 tool_call_id="call-1",
@@ -9455,7 +9459,10 @@ async def test_approval_resume_filters_foreign_parent_pdf_attachment_when_reauth
         tool_context: ToolRuntimeContext,
         **_kwargs: object,
     ) -> CompletedApprovalRun:
-        results["attachment_ids"] = tool_context.attachment_ids
+        assert not (tool_context.attachment_ids if runtime else tool_context.runtime_attachment_ids)
+        results["attachment_ids"] = (
+            tuple(tool_context.runtime_attachment_ids) if runtime else tool_context.attachment_ids
+        )
         tools = AttachmentTools(tool_output_workspace_root=workspace_dir, runtime_paths=bot.runtime_paths)
         with tool_runtime_context(tool_context):
             attachment_fn = toolkit_offers(tools, "attachment").entrypoint

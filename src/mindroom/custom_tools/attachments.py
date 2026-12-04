@@ -155,18 +155,27 @@ def resolve_context_attachment_path(
     return attachment.local_path, None
 
 
+@dataclass(frozen=True, slots=True)
+class AttachmentReadError:
+    """A context attachment is unavailable or exceeds the destination's byte limit."""
+
+    code: Literal["unavailable", "too_large"]
+    message: str
+
+
 def read_context_attachment(
     context: ToolRuntimeContext,
     attachment_id: str,
     *,
     byte_limit: int,
     limit_label: str,
-) -> tuple[bytes | None, str | None]:
-    """Read the bytes of an attachment available in this conversation, or return why it cannot be read; blocking."""
+) -> tuple[AttachmentRecord, bytes] | AttachmentReadError:
+    """Resolve and read one authorized context attachment up to the byte limit; blocking."""
     attachment = resolve_context_attachment_record(context, attachment_id)
     if isinstance(attachment, str):
-        return None, attachment
-    return _read_attachment_bytes(attachment, byte_limit=byte_limit, limit_label=limit_label)
+        return AttachmentReadError("unavailable", attachment)
+    payload = _read_attachment_bytes(attachment, byte_limit=byte_limit, limit_label=limit_label)
+    return payload if isinstance(payload, AttachmentReadError) else (attachment, payload)
 
 
 def resolve_context_attachment_record(
@@ -194,7 +203,7 @@ def _read_attachment_bytes(
     *,
     byte_limit: int,
     limit_label: str,
-) -> tuple[bytes | None, str | None]:
+) -> bytes | AttachmentReadError:
     """Read attachment bytes with a bounded no-follow read and the selected destination cap."""
     try:
         with (
@@ -203,17 +212,20 @@ def _read_attachment_bytes(
         ):
             size_bytes = os.fstat(descriptor).st_size
             if size_bytes > byte_limit:
-                return (
-                    None,
+                return AttachmentReadError(
+                    "too_large",
                     f"Attachment {attachment.attachment_id} exceeds {limit_label} size limit "
                     f"({size_bytes} bytes > {byte_limit} bytes).",
                 )
             payload = attachment_file.read(byte_limit + 1)
     except (OSError, ValueError):
-        return None, f"Attachment file is missing on disk: {attachment.attachment_id}"
+        return AttachmentReadError("unavailable", f"Attachment file is missing on disk: {attachment.attachment_id}")
     if len(payload) > byte_limit:
-        return None, f"Attachment {attachment.attachment_id} exceeds {limit_label} size limit ({byte_limit} bytes)."
-    return payload, None
+        return AttachmentReadError(
+            "too_large",
+            f"Attachment {attachment.attachment_id} exceeds {limit_label} size limit ({byte_limit} bytes).",
+        )
+    return payload
 
 
 def _view_attachment(  # noqa: PLR0911
@@ -226,13 +238,13 @@ def _view_attachment(  # noqa: PLR0911
     attachment = resolve_context_attachment_record(context, attachment_id)
     if isinstance(attachment, str):
         return media_error(attachment, metadata=metadata)
-    payload, error = _read_attachment_bytes(
+    payload = _read_attachment_bytes(
         attachment,
         byte_limit=MAX_SOURCE_BYTES,
         limit_label="media viewing",
     )
-    if error is not None or payload is None:
-        return media_error(error or "Attachment is unavailable.", metadata=metadata)
+    if isinstance(payload, AttachmentReadError):
+        return media_error(payload.message, metadata=metadata)
     if not payload:
         return media_error("Attachment file is empty.", metadata=metadata)
     mime_type = resolve_image_mime_type(payload, attachment.mime_type).detected_mime_type
@@ -811,13 +823,17 @@ class AttachmentTools(Toolkit):
             assert local_policy is not None
             byte_limit = local_policy.max_bytes
             limit_label = "tool output redirect"
-        payload_bytes, read_error = _read_attachment_bytes(
+        payload_bytes = _read_attachment_bytes(
             attachment,
             byte_limit=byte_limit,
             limit_label=limit_label,
         )
-        if read_error is not None or payload_bytes is None:
-            return _attachment_tool_payload("error", attachment_id=requested_attachment_id, message=read_error)
+        if isinstance(payload_bytes, AttachmentReadError):
+            return _attachment_tool_payload(
+                "error",
+                attachment_id=requested_attachment_id,
+                message=payload_bytes.message,
+            )
 
         attachment_payload = attachments_for_tool_payload([attachment])[0]
         attachment_payload.pop("local_path", None)
@@ -938,14 +954,14 @@ class AttachmentTools(Toolkit):
                 return _attachment_tool_payload("error", message=result)
             mxc_uri, filename = result
         else:
-            data, error = await asyncio.to_thread(
+            data = await asyncio.to_thread(
                 _read_attachment_bytes,
                 record,
                 byte_limit=MAX_SOURCE_BYTES,
                 limit_label="inline image",
             )
-            if error is not None or data is None:
-                return _attachment_tool_payload("error", message=error or "Attachment is unavailable.")
+            if isinstance(data, AttachmentReadError):
+                return _attachment_tool_payload("error", message=data.message)
             mime_type = resolve_image_mime_type(data, record.mime_type).detected_mime_type
             if mime_type is None:
                 return _attachment_tool_payload("error", message="Attachment bytes are not a recognized image.")

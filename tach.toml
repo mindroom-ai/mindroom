@@ -978,6 +978,7 @@ depends_on = [
     "mindroom.tool_jobs.execution_scope",
     "mindroom.tool_system.context_bound_streams",
     "mindroom.tool_system.events",
+    "mindroom.tool_system.runtime_context",
     "mindroom.turn_continuation",
     "mindroom.delegation.cost",
     "mindroom.background_tasks",
@@ -2170,6 +2171,7 @@ from = ["mindroom.oauth.atlassian"]
 expose = [
     "ATLASSIAN_PRODUCTS",
     "AtlassianProduct",
+    "CONFLUENCE_UPLOAD_SCOPE",
     "atlassian_function_names",
     "atlassian_oauth_provider",
     "atlassian_product_scopes",
@@ -11487,6 +11489,7 @@ expose = [
     "live_runtime_config",
     "member_tool_scope",
     "require_tool_runtime_context",
+    "retained_runtime_attachment_ids",
     "with_derived_turn_restrictions",
     "scope_hook_context_kwargs",
     "scope_workspace_root",

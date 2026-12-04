@@ -462,19 +462,30 @@ async def refresh_oauth_credentials(context: OAuthCredentialContext) -> dict[str
 
 async def refresh_oauth_credentials_with_result(
     context: OAuthCredentialContext,
+    *,
+    scope_validator: Callable[[dict[str, Any]], bool] | None = None,
 ) -> OAuthCredentialsRefreshResult:
     """Serialize provider refresh and publication for one credential scope."""
-    return await _run_cancellable_oauth_transaction(lambda: _refresh_oauth_credentials_transaction(context))
+    return await _run_cancellable_oauth_transaction(
+        lambda: _refresh_oauth_credentials_transaction(context, scope_validator=scope_validator),
+    )
 
 
 async def _refresh_oauth_credentials_transaction(
     context: OAuthCredentialContext,
+    *,
+    scope_validator: Callable[[dict[str, Any]], bool] | None = None,
 ) -> OAuthCredentialsRefreshResult:
     async def refresh(credentials: Mapping[str, Any]) -> dict[str, Any] | None:
         return await context.provider.refresh_token_data(credentials, context.runtime_paths)
 
     async with oauth_credential_transaction(context) as transaction:
-        operation = _refresh_oauth_credentials_locked(context, transaction, refresh=refresh)
+        operation = _refresh_oauth_credentials_locked(
+            context,
+            transaction,
+            refresh=refresh,
+            scope_validator=scope_validator,
+        )
         return await run_coroutine_until_complete(operation)
 
 

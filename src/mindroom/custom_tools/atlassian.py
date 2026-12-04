@@ -35,12 +35,13 @@ from mindroom.custom_tools.atlassian_spaces import (
     UnconfinableQueryError,
     space_limit_sentence,
 )
-from mindroom.custom_tools.attachments import read_context_attachment, resolve_context_attachment_record
+from mindroom.custom_tools.attachments import AttachmentReadError, read_context_attachment
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.llm.media import canonical_mime_type, named_mime_type
 from mindroom.logging_config import get_logger
 from mindroom.oauth.atlassian import (
     ATLASSIAN_PRODUCTS,
+    CONFLUENCE_UPLOAD_SCOPE,
     AtlassianProduct,
     atlassian_function_names,
     atlassian_oauth_provider,
@@ -51,6 +52,8 @@ from mindroom.oauth.atlassian import (
 from mindroom.oauth.client import active_oauth_credential_context
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialUnreadableError,
+    oauth_credentials_have_required_scopes,
+    oauth_credentials_have_scopes,
     oauth_credentials_usable,
     refresh_oauth_credentials_with_result,
 )
@@ -62,6 +65,7 @@ from mindroom.oauth.providers import (
 )
 from mindroom.oauth.service import (
     OAUTH_ACCESS_REJECTED_REASON,
+    OAUTH_MISSING_WRITE_SCOPE_REASON,
     OAUTH_REFRESH_REJECTED_REASON,
     OAUTH_RESET_REQUIRED_REASON,
     oauth_connection_required,
@@ -302,29 +306,26 @@ def _load_context_attachment(
     filename_override: str | None = None,
 ) -> tuple[str, bytes, str]:
     source_id, upload_name = _attachment_upload_args(attachment_id, filename_override)
-    record = resolve_context_attachment_record(context, source_id)
-    if not isinstance(record, str):
-        limit_label = "Atlassian upload"
-        payload, error = read_context_attachment(
-            context,
-            source_id,
-            byte_limit=RETAINED_MEDIA_MAX_BYTES,
-            limit_label=limit_label,
-        )
-        if payload is not None:
-            upload_name = upload_name or _sanitized_filename(record.filename) or record.attachment_id
-            return upload_name, payload, _mime_type(record.mime_type, upload_name)
-        # The shared reader returns display text, including for a file that grew past the limit during the read.
-        if error and error.startswith(f"Attachment {record.attachment_id} exceeds {limit_label} size limit"):
+    loaded = read_context_attachment(
+        context,
+        source_id,
+        byte_limit=RETAINED_MEDIA_MAX_BYTES,
+        limit_label="Atlassian upload",
+    )
+    if isinstance(loaded, AttachmentReadError):
+        if loaded.code == "too_large":
             raise AtlassianError(
                 code="attachment_too_large",
                 message=f"The attachment exceeds MindRoom's {RETAINED_MEDIA_MAX_BYTES}-byte upload limit.",
                 max_bytes=RETAINED_MEDIA_MAX_BYTES,
             )
-    raise AtlassianError(
-        code="attachment_unavailable",
-        message="Use an attachment available in this conversation that has a stored file.",
-    )
+        raise AtlassianError(
+            code="attachment_unavailable",
+            message="Use an attachment available in this conversation that has a stored file.",
+        )
+    record, payload = loaded
+    upload_name = upload_name or _sanitized_filename(record.filename) or record.attachment_id
+    return upload_name, payload, _mime_type(record.mime_type, upload_name)
 
 
 def _attachment_kind(mime_type: str) -> Literal["audio", "file", "image", "video"]:
@@ -540,23 +541,43 @@ class AtlassianToolkit(Toolkit):
         context: OAuthCredentialContext,
         *,
         reason: str | None = None,
+        missing_capabilities: tuple[str, ...] = (),
+        include_optional_scopes: bool = False,
     ) -> OAuthConnectionRequired:
         # Building the link reads credential state synchronously, so keep it off the event loop.
-        return await asyncio.to_thread(oauth_connection_required, context, reason=reason)
+        return await asyncio.to_thread(
+            oauth_connection_required,
+            context,
+            reason=reason,
+            missing_capabilities=missing_capabilities,
+            include_optional_scopes=include_optional_scopes,
+        )
 
-    async def _access_token(self) -> str:
+    async def _access_token(self, *, required_scopes: tuple[str, ...] = ()) -> str:
         """Return a current access token for the requester, refreshing it when it is about to expire."""
         context = self._credential_context()
+        connection_required = partial(self._connection_required, context, include_optional_scopes=bool(required_scopes))
         if context.worker_target is None:
             # Without a worker target there is no agent or requester to bind, so refuse rather than read an
             # installation-level store.
-            raise await self._connection_required(context)
+            raise await connection_required()
+
+        def scopes_allow_call(credentials: dict[str, object]) -> bool:
+            return oauth_credentials_have_required_scopes(
+                self._provider,
+                credentials,
+            ) and oauth_credentials_have_scopes(credentials, required_scopes)
+
         try:
-            refreshed = await refresh_oauth_credentials_with_result(context)
+            refreshed = await refresh_oauth_credentials_with_result(
+                context,
+                # An existing grant that lacks this action's scope doesn't need a provider refresh.
+                scope_validator=scopes_allow_call if required_scopes else None,
+            )
         except OAuthCredentialUnreadableError:
-            raise await self._connection_required(context, reason=OAUTH_RESET_REQUIRED_REASON) from None
+            raise await connection_required(reason=OAUTH_RESET_REQUIRED_REASON) from None
         except OAuthRefreshRejectedError:
-            raise await self._connection_required(context, reason=OAUTH_REFRESH_REJECTED_REASON) from None
+            raise await connection_required(reason=OAUTH_REFRESH_REJECTED_REASON) from None
         except OAuthProviderError as exc:
             logger.warning(
                 "atlassian_oauth_refresh_failed",
@@ -567,17 +588,30 @@ class AtlassianToolkit(Toolkit):
                 code="oauth_refresh_failed",
                 message="Atlassian authorization could not be refreshed. Retry this request shortly.",
             ) from None
-        credentials = refreshed.credentials
+        credentials = refreshed.credentials or {}
         usable = await asyncio.to_thread(oauth_credentials_usable, self._provider, self._runtime_paths, credentials)
-        token = (credentials or {}).get("token") or (credentials or {}).get("access_token")
-        if not usable or not isinstance(token, str) or not token:
-            raise await self._connection_required(context)
+        if not usable:
+            raise await connection_required()
+        if not oauth_credentials_have_scopes(credentials, required_scopes):
+            raise await connection_required(
+                reason=OAUTH_MISSING_WRITE_SCOPE_REASON,
+                missing_capabilities=tuple(self._provider.optional_scopes[scope] for scope in required_scopes),
+            )
+        token = credentials.get("token") or credentials.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise await connection_required()
         return token
 
-    async def _call(self, product: AtlassianProduct, operation: _Operation) -> str:
+    async def _call(
+        self,
+        product: AtlassianProduct,
+        operation: _Operation,
+        *,
+        required_scopes: tuple[str, ...] = (),
+    ) -> str:
         """Authenticate, resolve the pinned site, and run one operation, reducing every failure to a safe payload."""
         try:
-            token = await self._access_token()
+            token = await self._access_token(required_scopes=required_scopes)
             site = select_site(
                 await accessible_sites(token),
                 product=product,
@@ -588,7 +622,11 @@ class AtlassianToolkit(Toolkit):
         except OAuthConnectionRequired as exc:
             return self._payload("error", **oauth_connection_required_payload(exc))
         except AtlassianAccessRejectedError:
-            exc = await self._connection_required(self._credential_context(), reason=OAUTH_ACCESS_REJECTED_REASON)
+            exc = await self._connection_required(
+                self._credential_context(),
+                reason=OAUTH_ACCESS_REJECTED_REASON,
+                include_optional_scopes=bool(required_scopes),
+            )
             return self._payload("error", **oauth_connection_required_payload(exc))
         except AtlassianError as exc:
             return self._error(exc)
@@ -652,6 +690,7 @@ class AtlassianToolkit(Toolkit):
         provided: Mapping[str, object],
         *,
         hints: Mapping[str, Mapping[str, str]] | None = None,
+        required_scopes: tuple[str, ...] = (),
     ) -> str:
         entry = builders.get(action)
         if entry is None:
@@ -664,7 +703,7 @@ class AtlassianToolkit(Toolkit):
             operation = builder()
         except AtlassianError as exc:
             return self._error(exc)
-        return await self._call(product, operation)
+        return await self._call(product, operation, required_scopes=required_scopes)
 
     def _jira_search_op(
         self,
@@ -1340,16 +1379,31 @@ class AtlassianToolkit(Toolkit):
         async def upload(access_token: str, site: AtlassianSite) -> dict[str, object]:
             await self._require_page_space(access_token, site, page)
             file = await asyncio.to_thread(_load_context_attachment, context, source_id, filename_override=filename)
-            response = await upload_multipart(
-                access_token,
-                site,
-                "confluence",
-                "PUT" if replace else "POST",
-                f"/wiki/rest/api/content/{page}/child/attachment",
-                files={"file": file},
-                data=fields,
-                extra_headers={"X-Atlassian-Token": "nocheck"},
-            )
+            try:
+                response = await upload_multipart(
+                    access_token,
+                    site,
+                    "confluence",
+                    "PUT" if replace else "POST",
+                    f"/wiki/rest/api/content/{page}/child/attachment",
+                    files={"file": file},
+                    data=fields,
+                    extra_headers={"X-Atlassian-Token": "nocheck"},
+                )
+            except AtlassianError as exc:
+                if exc.code == "invalid_request" and not replace:
+                    message = (
+                        "Confluence rejected the upload. A file with the same filename may already exist on this page. "
+                        "Retry with a different filename or set replace=True to upload a new version."
+                    )
+                elif exc.code == "not_found":
+                    message = (
+                        "Confluence could not upload the attachment. The page may not exist or be editable by the "
+                        "connected account, or the file may exceed the site's attachment size limit."
+                    )
+                else:
+                    raise
+                raise AtlassianError(code=exc.code, message=message, **exc.details) from None
             items = _mapping(response).get("results")
             if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
                 raise AtlassianError(
@@ -1438,6 +1492,7 @@ class AtlassianToolkit(Toolkit):
                 "replace": replace,
             },
             hints={"create": {"page_id": "Use parent_page_id to create a child page."}},
+            required_scopes=(CONFLUENCE_UPLOAD_SCOPE,) if action == "upload_attachment" else (),
         )
 
     @staticmethod

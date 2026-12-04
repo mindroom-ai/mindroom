@@ -83,10 +83,17 @@ async def oauth_authorization_url(
     *,
     state: str,
     code_verifier: str | None = None,
+    include_optional_scopes: bool = False,
 ) -> str:
     """Resolve endpoints once and build the authorization URL, as the connect endpoint does."""
     endpoints = await provider.runtime_endpoints(runtime_paths)
-    return await provider.authorization_uri_async(runtime_paths, endpoints, state=state, code_verifier=code_verifier)
+    return await provider.authorization_uri_async(
+        runtime_paths,
+        endpoints,
+        state=state,
+        code_verifier=code_verifier,
+        include_optional_scopes=include_optional_scopes,
+    )
 
 
 def corrupt_oauth_credential_payload(database_path: Path, payload: bytes) -> None:

@@ -79,9 +79,9 @@ Scopes are classic wherever the API accepts them; Confluence page and comment wr
 | `write:comment:confluence` | granular | `confluence_write` (comment action) |
 | `write:confluence-file` | classic | `confluence_write` (upload_attachment action) |
 
-A stored connection that lacks any requested scope counts as disconnected, and the tool asks the requester to connect again.
-Adding a scope, for example to allow Confluence attachment uploads, requires each user whose connection lacks it to reconnect once.
-Removing scopes does not require a reconnect.
+A stored connection that lacks a required scope counts as disconnected, and the tool asks the requester to connect again.
+`write:confluence-file` is optional and requested on demand: existing connections keep working, and only a Confluence upload asks a user who lacks it to connect again.
+Enable that scope in the Atlassian app before using Confluence uploads.
 
 ## Configure The Default Connection
 

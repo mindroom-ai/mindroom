@@ -437,6 +437,7 @@ class ApprovalContinuationRunner:
                 team_mode=team_mode,
                 request_body=request.response_envelope.body,
                 attachment_ids=tuple(request.attachment_ids or ()),
+                runtime_attachment_ids=paused.runtime_attachment_ids,
                 mentioned_agents=request.response_envelope.mentioned_agents,
                 hook_source=request.response_envelope.hook_source,
                 message_received_depth=request.response_envelope.message_received_depth,
@@ -780,6 +781,7 @@ class ApprovalContinuationRunner:
             continuation_count=max(current.continuation_count, paused.continuation_count),
             delegation_storage_bindings=paused.delegation_storage_bindings,
             cli_call=paused.cli_call,
+            runtime_attachment_ids=paused.runtime_attachment_ids,
         )
         publishing, shown_with_pause = await self._advance_reply_pause(
             target,
@@ -1330,10 +1332,10 @@ class ApprovalContinuationRunner:
         continuation: ApprovalContinuation,
         *,
         target: MessageTarget,
-    ) -> tuple[tuple[str, ...], frozenset[tuple[str, str]]]:
-        """Re-resolve authorized fork parent scopes and filter foreign attachment IDs for a resumed turn."""
-        if not continuation.attachment_ids:
-            return (), frozenset()
+    ) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[tuple[str, str]]]:
+        """Recheck incoming and runtime attachment IDs separately against the resumed conversation."""
+        if not (continuation.attachment_ids or continuation.runtime_attachment_ids):
+            return (), (), frozenset()
         parent_scopes: frozenset[tuple[str, str]] = frozenset()
         authorized_parent_refs: frozenset[tuple[str, str, str]] = frozenset()
         if target.resolved_thread_id is not None:
@@ -1365,18 +1367,25 @@ class ApprovalContinuationRunner:
                         ),
                     )
         storage_path = self.deps.tool_runtime.storage_path
-        authorized_attachment_ids: list[str] = []
-        for attachment_id in continuation.attachment_ids:
-            record = load_attachment(storage_path, attachment_id)
-            if record is None:
-                continue
-            if record.room_id == target.room_id or (
-                record.room_id is not None
-                and record.thread_id is not None
-                and (record.room_id, record.thread_id, record.attachment_id) in authorized_parent_refs
-            ):
-                authorized_attachment_ids.append(attachment_id)
-        return tuple(authorized_attachment_ids), parent_scopes
+
+        def authorized_ids(attachment_ids: tuple[str, ...], *, require_thread: bool) -> tuple[str, ...]:
+            allowed: list[str] = []
+            for attachment_id in attachment_ids:
+                record = load_attachment(storage_path, attachment_id)
+                if record is None:
+                    continue
+                if (
+                    record.room_id == target.room_id
+                    and (not require_thread or record.thread_id == target.resolved_thread_id)
+                ) or (record.room_id, record.thread_id, record.attachment_id) in authorized_parent_refs:
+                    allowed.append(record.attachment_id)
+            return tuple(allowed)
+
+        return (
+            authorized_ids(continuation.attachment_ids, require_thread=False),
+            authorized_ids(continuation.runtime_attachment_ids, require_thread=True),
+            parent_scopes,
+        )
 
     async def _continue_entity_call(
         self,
@@ -1390,7 +1399,11 @@ class ApprovalContinuationRunner:
         cli_approval_handler: Callable[[PausedAttempt], Awaitable[tuple[RunRequirement, ...]]] | None,
     ) -> CompletedApprovalRun | PausedAttempt:
         execution_identity = continuation.execution_identity
-        resumed_attachment_ids, resumed_fork_parent_scopes = await self._resume_fork_attachments(
+        (
+            resumed_attachment_ids,
+            runtime_attachment_ids,
+            resumed_fork_parent_scopes,
+        ) = await self._resume_fork_attachments(
             continuation,
             target=target,
         )
@@ -1411,6 +1424,7 @@ class ApprovalContinuationRunner:
         # The resumed run's calls read as its turn's did: shown only where its reply shows them and the turn is not quiet.
         tool_context = replace(
             tool_context,
+            runtime_attachment_ids=list(runtime_attachment_ids),
             tool_calls_shown=continuation.show_tool_calls and not request.quiet,
             _matrix_reply_available=request.contact is None and not request.quiet,
         )
