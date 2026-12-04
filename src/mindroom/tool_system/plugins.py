@@ -754,11 +754,13 @@ def _execute_candidate_plugin(
 ) -> None:
     """Execute one plugin's modules under a fresh namespace as loading it does, collecting its tools module's tools.
 
-    Afterwards the namespace is removed, with any module from the plugin's root they imported by absolute name, so
-    the plugin's next load imports and registers those again. Modules under the canonical prefix that another thread
-    imports meanwhile stay.
+    Set aside the plugin's installed absolute-name modules so their imports register tools afresh. Afterwards remove
+    the candidate modules, cancel their tasks, and restore the installed modules. Modules under the canonical prefix
+    that another thread imports meanwhile stay.
     """
     prefix = f"{CANDIDATE_PLUGIN_MODULE_PREFIX}{next(_CANDIDATE_NAMESPACES)}_"
+    existing = _imported_from_root(plugin.root, set())
+    _remove_modules(existing)
     loaded_before = set(sys.modules)
     try:
         # A file that serves several kinds executes once, and each kind it serves is checked on that module.
@@ -779,6 +781,7 @@ def _execute_candidate_plugin(
         candidate_modules = {**_modules_named((), prefix), **_imported_from_root(plugin.root, loaded_before)}
         _remove_modules(candidate_modules)
         _cancel_module_tasks(candidate_modules.values())
+        _reinstate_modules(existing)
 
 
 def _module_within(module: ModuleType, root: Path) -> bool:

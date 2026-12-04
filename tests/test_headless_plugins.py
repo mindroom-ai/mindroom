@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -24,6 +25,7 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.test_headless import _last_tool_result
 from tests.test_headless_mcp_minimal import _cli, _config, _forbidden
+from tests.test_plugins import _bump_mtime
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -391,6 +393,38 @@ async def test_broken_optional_stays_unavailable_until_repaired(
     source.write_text(original)
     await turn()
     assert ["greet" in offered_tools(request) for request in provider.requests] == [True, False, True]
+
+
+async def test_headless_reloads_tools_registered_by_an_absolute_helper_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preflight collects the helper's tools afresh without replacing the installed helper."""
+    source = _plugin(tmp_path / "demo_pkg")
+    source.rename(source.with_name("helpers.py"))
+    source.with_name("__init__.py").touch()
+    source.write_text("from demo_pkg.helpers import sample_tools\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    data = _config_for(source)
+    data["plugins"][0]["path"] = "python:demo_pkg"
+    provider = ScriptedProvider([[("demo_pkg", {})], "first", [("demo_pkg", {})], "second"])
+    provider.install(monkeypatch)
+
+    first = await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
+    assert first.completed
+    assert _last_tool_result(provider.requests[1]) == "hello"
+    helpers = sys.modules["demo_pkg.helpers"]
+
+    source.write_text(source.read_text() + "\n# Edited after the first turn.\n")
+    _bump_mtime(source)
+    validate_config(data, agent="coder", storage=tmp_path)
+    assert sys.modules["demo_pkg.helpers"] is helpers
+    assert vars(sys.modules["demo_pkg"])["helpers"] is helpers
+
+    second = await run_turn(data, agent="coder", prompt="go again", storage=tmp_path)
+    assert second.completed
+    assert _last_tool_result(provider.requests[3]) == "hello"
+    assert sys.modules["demo_pkg.helpers"] is not helpers
 
 
 async def test_required_live_load_rolls_back_modules_cache_and_tasks(
