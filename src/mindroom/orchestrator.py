@@ -763,7 +763,7 @@ class _MultiAgentOrchestrator:
 
     def _bind_integrations(self) -> None:
         """Let integration events reach the live agent bots; `self.agent_bots` stays current, so one binding lasts."""
-        if not self.api_enabled:
+        if not self.running or not self.api_enabled:
             return
         from mindroom.api import main as api_main  # noqa: PLC0415
 
@@ -1253,6 +1253,8 @@ class _MultiAgentOrchestrator:
         log_startup_phase_finished("bind_runtime_support", phase_started)
 
         async with self.config_reload.startup_publication_admission() as apply_lock:
+            if runtime_shutdown_event.is_set():
+                return
             self.running = True
 
             # Owned membership commands need the source and admission pump.
@@ -1262,9 +1264,6 @@ class _MultiAgentOrchestrator:
             self.fleet.start_sync(started_bots)
             log_startup_phase_finished("start_matrix_sync_loops", phase_started)
             first_sync_deadline = self._first_sync_deadline()
-
-            if runtime_shutdown_event.is_set():
-                return
 
             # Publish semantic callbacks once every started bot's first own sync
             # settled, or its deadline passed, and this gate has waited up to 10 s for room-backed
@@ -1651,11 +1650,13 @@ class _MultiAgentOrchestrator:
         self.agent_cli_registry.close()
         # The runtime's own hooks end now; each bot's end with its stop, after its agent:stopped hooks ran.
         self._hook_lifetime.end()
-        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         if self._runtime_shutdown_event is not None:
             self._runtime_shutdown_event.set()
         self._external_trigger_runtime.unbind()
         self._computer_runtime.unbind()
+        # Join startup maintenance before tearing down the runtime support it can publish.
+        await run_shutdown_step("startup_maintenance", self._startup_maintenance.cancel())
+        await run_shutdown_step("approval_hook_events", self._approval_hook_events.close())
         # Runners borrow bots' clients, so they end before any bot stops.
         await run_shutdown_step("scheduled_tasks", self.scheduled_tasks.stop())
         await run_shutdown_step("call_transcripts", self._call_transcripts_runtime.stop())
@@ -1692,7 +1693,6 @@ class _MultiAgentOrchestrator:
                 f"{name}_events",
                 wait_for_background_tasks(5.0, owner=runtime, shutdown_intent=ORDERLY_SHUTDOWN),
             )
-        await run_shutdown_step("startup_maintenance", self._startup_maintenance.cancel())
         for service in reversed(self._services):
             await run_shutdown_step(service.name, service.stop())
         await run_shutdown_step("skill_reviews", self._skill_reviews.stop())
