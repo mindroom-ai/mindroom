@@ -93,6 +93,7 @@ def test_github_provider_declares_github_app_user_oauth_contract() -> None:
     assert provider.token_url == "https://github.com/login/oauth/access_token"  # noqa: S105
     assert provider.scopes == ()
     assert provider.allow_empty_scopes is True
+    assert provider.extra_auth_params == {"prompt": "select_account"}
     assert provider.pkce_code_challenge_method == "S256"
     assert provider.credential_service == "github_oauth"
     assert provider.tool_config_service == "github"
@@ -102,7 +103,7 @@ def test_github_provider_declares_github_app_user_oauth_contract() -> None:
     assert provider.tool_config_oauth_fallback_fields == ("access_token",)
 
 
-def test_github_authorization_url_omits_classic_oauth_scope(tmp_path: Path) -> None:
+def test_github_authorization_url_prompts_for_account_selection(tmp_path: Path) -> None:
     runtime_paths = _runtime_paths(tmp_path)
     _save_client_config(runtime_paths)
 
@@ -114,11 +115,16 @@ def test_github_authorization_url_omits_classic_oauth_scope(tmp_path: Path) -> N
             code_verifier="v" * 64,
         ),
     )
-    query = parse_qs(urlparse(authorization_url).query, keep_blank_values=True)
+    parsed = urlparse(authorization_url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
 
+    assert parsed._replace(query="").geturl() == "https://github.com/login/oauth/authorize"
+    assert query.get("prompt") == ["select_account"]
     assert query["client_id"] == ["github-client-id"]
     assert query["state"] == ["opaque-state"]
     assert query["code_challenge_method"] == ["S256"]
+    assert query["code_challenge"][0]
+    assert query["redirect_uri"] == ["https://mindroom.example.test/api/oauth/github/callback"]
     assert "scope" not in query
 
 
