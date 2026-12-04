@@ -65,7 +65,8 @@ class _FakeMachines:
     waited: builtins.list[str] = field(default_factory=list)
     execs: builtins.list[dict[str, Any]] = field(default_factory=list)
     exec_results: builtins.list[_ExecResult] = field(default_factory=list)
-    create_conflicts: builtins.list[_Machine] = field(default_factory=list)
+    concurrent_winners: builtins.list[_Machine] = field(default_factory=list)
+    create_raises_conflict: bool = False
 
     def list(self, *, org: str | None, labels: dict[str, str], region: str | None) -> builtins.list[_Machine]:
         del org, region
@@ -76,11 +77,15 @@ class _FakeMachines:
 
     def create(self, name: str, **kwargs: Any) -> _Machine:  # noqa: ANN401
         self.created.append({"name": name, **kwargs})
-        if self.create_conflicts:
-            self.machines.append(self.create_conflicts.pop())
+        machine = _Machine(id=f"m-{len(self.created)}", name=name, status="starting", labels=kwargs["labels"])
+        if self.create_raises_conflict:
+            self.machines.extend(self.concurrent_winners)
             msg = "name taken"
             raise ConflictError(msg)
-        machine = _Machine(id=f"m-{len(self.created)}", name=name, status="starting", labels=kwargs["labels"])
+        if self.concurrent_winners:
+            # Another reply created the same worker's machine first; the listed one is the one to use.
+            self.machines.extend(self.concurrent_winners)
+            return machine
         self.machines.append(machine)
         return machine
 
@@ -171,28 +176,44 @@ def test_boxd_creates_one_isolated_machine_per_worker_key_and_reuses_it() -> Non
     assert client.machines.execs[-1]["machine_id"] == "m-2"
 
 
-def test_boxd_skips_unusable_machines_starts_stopped_ones_and_adopts_a_concurrent_create() -> None:
-    """Destroyed or failed machines are never reused, a stopped one is started, and a name conflict adopts the winner."""
+def test_boxd_skips_unusable_machines_and_starts_stopped_ones() -> None:
+    """Destroyed or failed machines are never reused, and a stopped one is started and awaited."""
     client = _FakeBoxd()
-    probe = _tool(client, "key")
-    labels = probe._labels()
+    labels = _tool(client, "key")._labels()
     client.machines.machines = [
         _Machine(id="gone", name="a", status="destroyed", labels=labels),
         _Machine(id="broken", name="b", status="failed", labels=labels),
         _Machine(id="stopped", name="c", status="stopped", labels=labels),
     ]
-    tool = _tool(client, "key")
-    tool.boxd_run("shell", command="true")
+    _tool(client, "key").boxd_run("shell", command="true")
+    assert client.machines.created == []
     assert client.machines.started == ["stopped"]
     assert client.machines.waited == ["stopped"]
     assert client.machines.execs[-1]["machine_id"] == "stopped"
 
-    raced = _FakeBoxd()
-    winner = _Machine(id="winner", name="w", status="running", labels=_tool(raced, "other")._labels())
-    raced.machines.create_conflicts.append(winner)
-    _tool(raced, "other").boxd_run("shell", command="true")
-    assert raced.machines.execs[-1]["machine_id"] == "winner"
-    assert raced.machines.waited == []
+
+@pytest.mark.parametrize("create_raises_conflict", [False, True])
+def test_boxd_uses_the_listed_machine_after_a_concurrent_create(*, create_raises_conflict: bool) -> None:
+    """When another reply creates the same worker's machine first, every reply uses the one machine that is listed."""
+    client = _FakeBoxd()
+    winner = _Machine(id="winner", name="w", status="running", labels=_tool(client, "key")._labels())
+    client.machines.concurrent_winners.append(winner)
+    client.machines.create_raises_conflict = create_raises_conflict
+    tool = _tool(client, "key")
+    assert tool.boxd_run("shell", command="true") == "ok\n"
+    assert len(client.machines.created) == 1
+    assert client.machines.execs[-1]["machine_id"] == "winner"
+    assert client.machines.waited == []
+
+
+def test_boxd_reports_a_name_taken_by_a_machine_it_cannot_find() -> None:
+    """A name conflict with no labelled machine to use is reported with the name, so the prefix can be changed."""
+    client = _FakeBoxd()
+    client.machines.create_raises_conflict = True
+    result = json.loads(_tool(client, "key").boxd_run("shell", command="true"))
+    assert result["status"] == "error"
+    assert "is taken by a machine without this toolkit's labels" in result["message"]
+    assert client.machines.execs == []
 
 
 def test_boxd_uses_a_configured_machine_id_without_creating_one() -> None:

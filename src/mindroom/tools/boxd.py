@@ -164,7 +164,7 @@ class _BoxdTools(Toolkit):
         vcpu, memory = _SIZES[self.size] if self.size else (None, None)
         name = self._machine_name(labels)
         try:
-            machine = self._get_client().machines.create(
+            created = self._get_client().machines.create(
                 name,
                 org=self.org,
                 from_snapshot=self.from_snapshot,
@@ -176,12 +176,13 @@ class _BoxdTools(Toolkit):
                 region=self.region,
             )
         except ConflictError:
-            # A concurrent reply created the machine with this name first; use that one.
-            existing = self._find_machine(labels)
-            if existing is None:
-                raise
-            return existing
-        logger.info("boxd_machine_created", machine_id=machine.id, machine_name=name)
+            created = None
+        # A concurrent reply may have created this worker's machine under the same name first; the listed one is used.
+        machine = self._find_machine(labels) or created
+        if machine is None:
+            msg = f"boxd machine name {name!r} is taken by a machine without this toolkit's labels"
+            raise ValueError(msg)
+        logger.info("boxd_machine_resolved_after_create", machine_id=machine.id, machine_name=name)
         return machine
 
     def _get_machine_id(self) -> str:
