@@ -2381,6 +2381,25 @@ async def test_scoped_stop_closes_agent_tabs_without_live_attachments(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_scoped_relay_stop_retries_unconfirmed_tab_removal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A replacement relay can retry closing an agent tab when Chrome didn't confirm its removal."""
+    peer = ExtensionPeer("shared", Mock(is_closing=lambda: False), extension_version="1.3.1")
+    detach = AsyncMock(side_effect=[{"removedTabIds": []}, {"removedTabIds": [1]}])
+    monkeypatch.setattr(peer, "request", detach)
+    hub = BrowserExtensionHub()
+    known_tabs = {1}
+
+    first = ExtensionCDPRelay(hub, peer, scoped_cleanup=True, known_tab_ids=known_tabs)
+    assert await first.stop(close_agent_tabs=True) == frozenset()
+
+    replacement = ExtensionCDPRelay(hub, peer, scoped_cleanup=True, known_tab_ids=known_tabs)
+    assert await replacement.stop(close_agent_tabs=True) == frozenset({1})
+    assert not known_tabs
+    assert detach.await_count == 2
+    detach.assert_awaited_with("tabs.detach", {"tabId": 1, "closeAgentTab": True})
+
+
+@pytest.mark.asyncio
 async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None:
     """Only the last account attached to an agent-created tab may close it."""
     writer = Mock(is_closing=lambda: False, drain=AsyncMock())

@@ -2539,6 +2539,27 @@ def test_start_refuses_when_host_lock_is_held(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.asyncio
+async def test_start_validates_config_under_host_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start reads the authoritative config under the root lock and releases it if validation fails."""
+    lock_path = tmp_path / "desktop_bridge" / "host.lock"
+    host = _host(tmp_path)
+    disabled = {**_config_payload(), "enabled": False}
+    await host.handle(_request("configure", expected_revision=0, config=disabled))
+    locked_reads: list[bool] = []
+
+    def load_under_lock(path: Path) -> NativeDesktopConfig:
+        locked_reads.append(file_lock_is_held(lock_path))
+        return load_native_config(path)
+
+    monkeypatch.setattr("mindroom.desktop.native_host_slots.load_native_config", load_under_lock)
+    with pytest.raises(NativeProtocolError, match="Enable Desktop Control") as rejected:
+        await host.handle(_request("start"))
+    assert rejected.value.code == "configuration_missing"
+    assert locked_reads == [True]
+    assert not file_lock_is_held(lock_path)
+
+
 def test_start_releases_host_lock_on_startup_failure_and_cancellation(tmp_path: Path) -> None:
     """Failed or cancelled startup never leaves host.lock stuck."""
     lock_path = tmp_path / "desktop_bridge" / "host.lock"

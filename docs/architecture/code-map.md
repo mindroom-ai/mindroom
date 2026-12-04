@@ -686,6 +686,8 @@ Matrix sync callback
 | `desktop/native_config.py` | Validates and persists private native-helper configuration |
 | `desktop/native_protocol.py` | Parses and bounds requests on the local NDJSON channel |
 | `desktop/native_host.py` | Owns helper setup, runtime lifecycle, local control, and stdio dispatch |
+| `desktop/native_host_slots.py` | Tracks each Matrix account's helper configuration, storage, and runtime state |
+| `desktop/account_key.py` | Derives stable desktop account keys from canonical homeserver URLs and Matrix user IDs |
 | `desktop/local_dashboard.py` | Validates the loopback dashboard URL and provides its credential through the private native-host pipe |
 | `desktop/startup_errors.py` | Translates desktop startup failures into actionable protocol errors and recovery advice |
 | `desktop/native_entry.py` | Starts the packaged native desktop helper |

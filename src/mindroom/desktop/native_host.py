@@ -813,20 +813,6 @@ class NativeDesktopHost:
         return {"status": self.status()}
 
     def _begin_slot_start(self, slot: DesktopAccountSlot) -> asyncio.Task[None]:
-        slot.refresh_config()
-        config = slot.require_config()
-        if not config.enabled:
-            raise NativeProtocolError("configuration_missing", "Enable Desktop Control before starting.")
-        if not config.has_local_capability:
-            raise NativeProtocolError(
-                "configuration_missing",
-                "Select and save at least one local capability before starting.",
-            )
-        if slot.active:
-            raise NativeProtocolError("already_running", "The desktop bridge is already running.")
-        self._ensure_host_lock()
-        self._helper_stopped = False
-
         async def start() -> None:
             try:
                 if config.browser.enabled and config.browser.mode == "extension":
@@ -853,10 +839,24 @@ class NativeDesktopHost:
 
                 raise desktop_startup_error(exc) from exc
 
-        slot.startup_task = asyncio.create_task(start(), name="native_desktop_start")
-        # Also runs if Stop All cancels the task before its coroutine first executes.
-        slot.startup_task.add_done_callback(lambda task: self._slot_start_finished(slot, task))
-        return slot.startup_task
+        # Serialize the authoritative read with setup edits by another helper.
+        with self._host_lock_guard():
+            slot.refresh_config()
+            config = slot.require_config()
+            if not config.enabled:
+                raise NativeProtocolError("configuration_missing", "Enable Desktop Control before starting.")
+            if not config.has_local_capability:
+                raise NativeProtocolError(
+                    "configuration_missing",
+                    "Select and save at least one local capability before starting.",
+                )
+            if slot.active:
+                raise NativeProtocolError("already_running", "The desktop bridge is already running.")
+            self._helper_stopped = False
+            slot.startup_task = asyncio.create_task(start(), name="native_desktop_start")
+            # Also runs if Stop All cancels the task before its coroutine first executes.
+            slot.startup_task.add_done_callback(lambda task: self._slot_start_finished(slot, task))
+            return slot.startup_task
 
     def _slot_start_finished(self, slot: DesktopAccountSlot, task: asyncio.Task[None]) -> None:
         if slot.startup_task is task:
