@@ -1,12 +1,19 @@
-"""Recognize released sync-continuity payload versions during durable reads."""
+"""Convert released sync-continuity payloads at startup and during durable reads."""
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
+from mindroom.logging_config import get_logger
+
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
+
+__all__ = ["migrate_legacy_sync_continuity_records", "normalize_legacy_sync_continuity_payload"]
+
+logger = get_logger(__name__)
 
 _LEGACY_RECORD_VERSIONS = ("mindroom-sync-continuity-v2", "mindroom-sync-continuity-v3")
 
@@ -52,3 +59,33 @@ def normalize_legacy_sync_continuity_payload(
 
 def _format_error(path: Path, detail: str) -> RuntimeError:
     return RuntimeError(f"Invalid Matrix sync continuity record at {path}: {detail}")
+
+
+def migrate_legacy_sync_continuity_records(
+    storage_root: Path,
+    *,
+    current_version: str,
+    load_record: Callable[[Path, str], object],
+) -> int:
+    """Rewrite old records, including those of agents that no longer start."""
+    directory = storage_root / "sync_continuity"
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            return 0
+        paths = sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
+    except OSError as exc:
+        logger.warning("Sync continuity migration could not list records", path=str(directory), error=str(exc))
+        return 0
+    migrated = 0
+    for path in paths:
+        try:
+            if not path.is_file(follow_symlinks=False) or path.with_suffix(".json.lock").is_symlink():
+                continue
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and payload.get("version") == current_version:
+                continue
+            load_record(storage_root, path.stem)
+            migrated += 1
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.warning("Sync continuity migration skipped a record", path=str(path), error_type=type(exc).__name__)
+    return migrated

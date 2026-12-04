@@ -10,8 +10,13 @@ import time
 from contextlib import closing
 from typing import TYPE_CHECKING, TypeVar
 
-from mindroom.mcp_gateway.legacy_schema import CURRENT_SCHEMA_VERSION, migrate_schema
-from mindroom.mcp_gateway.selection_schema import has_legacy_selections, initialize_selections
+from mindroom.mcp_gateway.legacy_schema import (
+    CURRENT_SCHEMA_VERSION,
+    has_legacy_selections,
+    migrate_legacy_selections,
+    migrate_schema,
+)
+from mindroom.mcp_gateway.selection_schema import initialize_selections
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -64,6 +69,7 @@ def _initialize_schema(connection: sqlite3.Connection, *, clock: Callable[[], fl
     """)
     migrate_schema(connection, clock=clock, registration_expires_at=lambda: _registration_expires_at(clock))
     initialize_selections(connection)
+    migrate_legacy_selections(connection)
     connection.execute("COMMIT")
 
 

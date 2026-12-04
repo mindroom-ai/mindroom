@@ -8,40 +8,25 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
-from mindroom.logging_config import get_logger
-from mindroom.matrix.legacy_sync_continuity import normalize_legacy_sync_continuity_payload
+from mindroom.matrix.legacy_sync_continuity import (
+    migrate_legacy_sync_continuity_records,
+    normalize_legacy_sync_continuity_payload,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
 
 _RECORD_VERSION = "mindroom-sync-continuity-v4"
-logger = get_logger(__name__)
 
 
 def migrate_legacy_sync_continuity_files(storage_root: Path) -> int:
-    """Rewrite old records, including those of agents that no longer start."""
-    directory = storage_root / "sync_continuity"
-    try:
-        if directory.is_symlink() or not directory.is_dir():
-            return 0
-        paths = sorted(path for path in directory.iterdir() if path.name.endswith(".json"))
-    except OSError as exc:
-        logger.warning("Sync continuity migration could not list records", path=str(directory), error=str(exc))
-        return 0
-    migrated = 0
-    for path in paths:
-        try:
-            if not path.is_file(follow_symlinks=False) or path.with_suffix(".json.lock").is_symlink():
-                continue
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(payload, dict) and payload.get("version") == _RECORD_VERSION:
-                continue
-            SyncContinuityStore(storage_root, path.stem).load()
-            migrated += 1
-        except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("Sync continuity migration skipped a record", path=str(path), error_type=type(exc).__name__)
-    return migrated
+    """Converge legacy join fences using the current store's locked reader."""
+    return migrate_legacy_sync_continuity_records(
+        storage_root,
+        current_version=_RECORD_VERSION,
+        load_record=lambda root, stem: SyncContinuityStore(root, stem).load(),
+    )
 
 
 @dataclass(frozen=True)

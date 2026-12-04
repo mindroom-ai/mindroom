@@ -2046,10 +2046,10 @@ visibility = [
     "mindroom.oauth.discovery",
     "mindroom.oauth.google",
     "mindroom.oauth.legacy_requester_bindings",
+    "mindroom.oauth.legacy_spotify_credentials",
     "mindroom.oauth.providers",
     "mindroom.oauth.reset",
     "mindroom.oauth.service",
-    "mindroom.oauth.spotify",
     "mindroom.plugin_http",
     "mindroom.providers.credentials",
     "mindroom.reactive_triggers.github_pr",
@@ -2089,7 +2089,7 @@ expose = [
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
 expose = ["primary_runtime_credential_document_path", "verifiable_primary_runtime_agent_scopes"]
-visibility = ["mindroom.oauth.spotify"]
+visibility = ["mindroom.oauth.legacy_spotify_credentials"]
 
 [[interfaces]]
 from = ["mindroom.credentials.manager"]
@@ -2284,12 +2284,21 @@ expose = [
 
 [[modules]]
 path = "mindroom.oauth.legacy_spotify_credentials"
-depends_on = ["mindroom.oauth.providers", "mindroom.logging_config"]
+depends_on = [
+    "mindroom.background_tasks",
+    "mindroom.constants",
+    "mindroom.credentials.manager",
+    "mindroom.logging_config",
+    "mindroom.oauth.credential_lifecycle",
+    "mindroom.oauth.credential_store",
+    "mindroom.oauth.providers",
+    "mindroom.tool_system.worker_routing",
+]
 visibility = ["mindroom.oauth.spotify"]
 
 [[interfaces]]
 from = ["mindroom.oauth.legacy_spotify_credentials"]
-expose = ["LEGACY_SPOTIFY_CREDENTIALS"]
+expose = ["LEGACY_SPOTIFY_CREDENTIALS", "migrate_legacy_spotify_credentials_for_provider"]
 
 [[modules]]
 path = "mindroom.oauth.microsoft"
@@ -2440,17 +2449,7 @@ expose = [
 
 [[modules]]
 path = "mindroom.oauth.spotify"
-depends_on = [
-    "mindroom.background_tasks",
-    "mindroom.constants",
-    "mindroom.credentials.manager",
-    "mindroom.logging_config",
-    "mindroom.oauth.credential_lifecycle",
-    "mindroom.oauth.credential_store",
-    "mindroom.tool_system.worker_routing",
-    "mindroom.oauth.legacy_spotify_credentials",
-    "mindroom.oauth.providers",
-]
+depends_on = ["mindroom.oauth.legacy_spotify_credentials", "mindroom.oauth.providers"]
 visibility = ["mindroom.custom_tools.spotify", "mindroom.oauth.registry", "mindroom.orchestrator"]
 
 [[interfaces]]
@@ -2498,7 +2497,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.durable_write",
 ]
-visibility = ["mindroom.oauth.credential_lifecycle", "mindroom.oauth.spotify"]
+visibility = ["mindroom.oauth.credential_lifecycle", "mindroom.oauth.legacy_spotify_credentials"]
 
 [[modules]]
 path = "mindroom.oauth.legacy_requester_bindings"
@@ -2537,10 +2536,10 @@ visibility = [
     "mindroom.github_client",
     "mindroom.mcp.manager",
     "mindroom.oauth.client",
+    "mindroom.oauth.legacy_spotify_credentials",
     "mindroom.oauth.reset",
     "mindroom.oauth.reset_execution",
     "mindroom.oauth.service",
-    "mindroom.oauth.spotify",
     "mindroom.plugin_http",
     "mindroom.slack.event_source",
     "mindroom.custom_tools.config_manager",
@@ -6765,7 +6764,6 @@ depends_on = []
 [[modules]]
 path = "mindroom.matrix.sync_continuity"
 depends_on = [
-    "mindroom.logging_config",
     "mindroom.matrix.legacy_sync_continuity",
     "mindroom.durable_write",
     "mindroom.file_locks",
@@ -6777,7 +6775,7 @@ visibility = [
 
 [[modules]]
 path = "mindroom.matrix.legacy_sync_continuity"
-depends_on = []
+depends_on = ["mindroom.logging_config"]
 visibility = ["mindroom.matrix.sync_continuity"]
 
 [[modules]]

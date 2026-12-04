@@ -284,3 +284,33 @@ def migrate_schema(
     _migrate_accounts(connection)
     _migrate_lifecycle_accounting(connection)
     _migrate_user_authority(connection)
+
+
+# LEGACY_COMPAT: Gateway selections with agent names but no per-agent tool choices.
+# Legacy format: JSON arrays in gateway_selections.agents, in a v3 OAuth database.
+# Last legacy release: v2026.9.79; v2026.9.80 replaced arrays with tool selections by agent.
+# Handling: Convert arrays to objects with null (all tools) values; update byte charges via the existing trigger.
+# Coverage: tests/test_startup_convergence.py::test_storage_preparation_converts_released_v3_gateway_selections.
+_LEGACY_SELECTION = "json_type(agents) = 'array'"
+
+
+def has_legacy_selections(connection: sqlite3.Connection) -> bool:
+    """Detect released arrays, including in stores already on the current OAuth schema version."""
+    table_exists = connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'gateway_selections'",
+    ).fetchone()
+    return (
+        table_exists is not None
+        and connection.execute(
+            f"SELECT 1 FROM gateway_selections WHERE {_LEGACY_SELECTION} LIMIT 1",
+        ).fetchone()
+        is not None
+    )
+
+
+def migrate_legacy_selections(connection: sqlite3.Connection) -> None:
+    """Preserve old all-tools choices after the current selection table and triggers exist."""
+    # The update trigger adjusts byte accounting.
+    connection.execute(f"""UPDATE gateway_selections SET agents = (
+        SELECT json_group_object(value, NULL) FROM json_each(gateway_selections.agents)
+    ) WHERE {_LEGACY_SELECTION}""")
