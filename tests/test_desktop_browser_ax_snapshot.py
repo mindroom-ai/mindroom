@@ -505,7 +505,7 @@ async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elem
         ),
     )
 
-    # Direct CDP call returns None and cleanly detaches
+    # Direct CDP capture reports a timeout and cleanly detaches
     cdp_result = await capture_cdp_ax_snapshot(
         page,
         limit=50,
@@ -515,7 +515,7 @@ async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elem
         per_frame_timeout_s=0.05,
         total_timeout_s=0.1,
     )
-    assert cdp_result is None
+    assert cdp_result == "timeout"
     assert detached is True
 
     # End-to-end capture_snapshot falls back to SNAPSHOT_JS instead of returning 0 elements
@@ -535,13 +535,18 @@ async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elem
         ps.capture_cdp_ax_snapshot = orig  # type: ignore[assignment]
 
     assert detached is True
+    assert snap["status"] == "ok"
     assert snap["refCount"] == 1
     assert "[e1] button: Recovered Button" in str(snap["snapshot"])
+    assert snap["warning"] == (
+        "Accessibility snapshot unavailable (timeout). Frames, shadow DOM, and expanded/collapsed states "
+        "may be missing. A re-read may return the full tree."
+    )
 
 
 @pytest.mark.asyncio
 async def test_empty_cdp_ax_on_non_empty_dom_falls_back_to_dom_walk() -> None:
-    """If CDP returns 0 AX elements while DOMSnapshot sees real DOM content, return None to trigger DOM fallback."""
+    """An empty AX result on a non-empty page reports why DOM fallback was needed."""
 
     class _EmptyAXCDP:
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -580,7 +585,7 @@ async def test_empty_cdp_ax_on_non_empty_dom_falls_back_to_dom_walk() -> None:
         url="https://spa.example/",
         title=AsyncMock(return_value="SPA"),
     )
-    assert await capture_cdp_ax_snapshot(page, limit=50, depth=12, interactive_only=True) is None
+    assert await capture_cdp_ax_snapshot(page, limit=50, depth=12, interactive_only=True) == "empty"
 
 
 @pytest.mark.asyncio
@@ -602,21 +607,29 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
         title=AsyncMock(return_value="Fallback"),
         url="https://fallback.example/",
     )
-    assert await capture_cdp_ax_snapshot(no_cdp_page, limit=50, depth=12, interactive_only=True) is None
+    assert await capture_cdp_ax_snapshot(no_cdp_page, limit=50, depth=12, interactive_only=True) == "error"
     tab = BrowserTabState(target_id="t-fb", page=no_cdp_page)
     fallback_snap = await capture_snapshot(tab)
     assert fallback_snap["refCount"] == 1
     assert "AKIAIOSFODNN7EXAMPLE" not in str(fallback_snap["snapshot"])
     assert "secret" not in str(fallback_snap["snapshot"])
     assert REDACTED_VALUE in str(fallback_snap["snapshot"])
+    observation = await pc.capture_observation_snapshot(tab)
+    assert observation is not None
+    assert observation["snapshotWarning"] == fallback_snap["warning"]
+    with pytest.raises(pc.BrowserRefError, match="Fresh page snapshot") as stale:
+        await execute_act(tab, {"kind": "click", "ref": "e999"})
+    assert f"Warning: {fallback_snap['warning']}" in str(stale.value)
 
     detached = False
 
     class _FailingCDP:
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-            _ = (method, params)
-            msg = "CDP failed"
-            raise RuntimeError(msg)
+            _ = params
+            if method == "Page.getFrameTree":
+                msg = "CDP failed"
+                raise RuntimeError(msg)
+            return {}
 
         async def detach(self) -> None:
             nonlocal detached
@@ -624,7 +637,7 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
 
     failing_ctx = SimpleNamespace(new_cdp_session=AsyncMock(return_value=_FailingCDP()))
     failing_page: Any = SimpleNamespace(context=failing_ctx, url="https://fail.example/")
-    assert await capture_cdp_ax_snapshot(failing_page, limit=50, depth=12, interactive_only=True) is None
+    assert await capture_cdp_ax_snapshot(failing_page, limit=50, depth=12, interactive_only=True) == "error"
     assert detached is True
 
 
@@ -686,7 +699,7 @@ async def test_cdp_per_frame_timeout_skips_slow_child_frame_and_keeps_main_frame
         total_timeout_s=0.4,
     )
     assert detached is True
-    assert captured is not None
+    assert not isinstance(captured, str)
     assert len(captured.elements) == 1
     assert captured.elements[0].name == "Still Works"
     assert captured.elements[0].backend_dom_node_id == 42
@@ -903,7 +916,7 @@ async def test_cdp_snapshot_offloads_cpu_work_to_thread_and_bounds_detach_timeou
     captured = await capture_cdp_ax_snapshot(page, limit=50, depth=12, interactive_only=True)
     elapsed = time.perf_counter() - start
 
-    assert captured is not None
+    assert not isinstance(captured, str)
     assert [el.name for el in captured.elements] == ["Submit"]
     assert elapsed < 1.0
     assert index_thread_ids == [tid for tid in index_thread_ids if tid != loop_thread_id]
@@ -1641,7 +1654,7 @@ async def test_large_dom_snapshot_exceeding_node_cap_skips_indexing_and_ax_tree(
     )
 
     result = await capture_cdp_ax_snapshot(page, limit=200, depth=12, interactive_only=True)
-    assert result is None
+    assert result == "size limit"
     assert "DOMSnapshot.captureSnapshot" in called_methods
     assert "Accessibility.getFullAXTree" not in called_methods
     assert index_called is False
@@ -1686,7 +1699,7 @@ async def test_ax_timeout_detaches_cdp_session_asynchronously_without_stalling_f
     )
     elapsed = time.perf_counter() - start
 
-    assert result is None
+    assert result == "timeout"
     assert elapsed < 0.8
 
 
@@ -2026,6 +2039,7 @@ async def test_warm_cdp_session_reuses_recovers_releases_objects_and_cleans_up()
         warm_cdp=tab.cdp_session,
     )
     assert snap1["refCount"] == 1
+    assert "warning" not in snap1
     assert snap2["diff"] is True
     assert eval_val == "eval-result"
     assert len(created_sessions) == 1

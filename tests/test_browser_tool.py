@@ -319,6 +319,10 @@ async def test_host_snapshot_payload_by_format(
         "targetId": "tab-1",
         "title": "Page",
         "url": "https://example.com/",
+        "warning": (
+            "Accessibility snapshot unavailable (error). Frames, shadow DOM, and expanded/collapsed states "
+            "may be missing. A re-read may return the full tree."
+        ),
         **body,
     }
 
@@ -1290,7 +1294,12 @@ async def test_desktop_target_routes_snapshot_and_control_over_matrix(monkeypatc
                 request_id="observe",
                 session_id="session",
                 ok=True,
-                result={"action": "snapshot", "provider": "playwright_mcp_extension", "result": "plain-tree"},
+                result={
+                    "action": "snapshot",
+                    "provider": "local_playwright_extension",
+                    "snapshot": "plain-tree",
+                    "warning": "Accessibility snapshot unavailable (timeout).",
+                },
             ),
             DesktopResponse(
                 request_id="open",
@@ -1313,6 +1322,7 @@ async def test_desktop_target_routes_snapshot_and_control_over_matrix(monkeypatc
     tabs = await tool.browser_read(action="tabs")
 
     assert isinstance(plain_snapshot, str)
+    assert json.loads(plain_snapshot)["warning"] == "Accessibility snapshot unavailable (timeout)."
     assert isinstance(opened, str)
     assert json.loads(opened)["provider"] == "playwright_mcp_extension"
     assert json.loads(tabs)["result"] == "tab list"
@@ -2342,6 +2352,38 @@ async def test_act_fill_requires_at_least_one_valid_field(monkeypatch: pytest.Mo
             request={"kind": "fill", "fields": [{"value": "hello"}]},
             fallback_target_id=None,
         )
+
+
+@pytest.mark.asyncio
+async def test_host_partial_batch_preserves_retry_warning_with_dom_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A degraded recovery snapshot must not replace the warning about replaying a partial batch."""
+    tool = BrowserTools(TEST_RUNTIME_PATHS)
+    page = SimpleNamespace(
+        keyboard=SimpleNamespace(press=AsyncMock()),
+        wait_for_selector=AsyncMock(side_effect=TimeoutError("Confirmation did not appear")),
+        evaluate=AsyncMock(return_value=[{"selector": "#go", "role": "button", "name": "Go"}]),
+        title=AsyncMock(return_value="Page"),
+        url="https://example.com/",
+    )
+    tab = _BrowserTabState(target_id="tab-1", page=page)
+    monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
+    monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
+
+    payload = json.loads(
+        await tool.browser_control(
+            action="act",
+            target="host",
+            request={
+                "kind": "batch",
+                "steps": [{"kind": "press", "key": "Enter"}, {"kind": "wait", "text": "Confirmed"}],
+            },
+        ),
+    )
+
+    assert (payload["status"], payload["action_outcome"], payload["completedSteps"]) == ("error", "partial", 1)
+    assert payload["warning"] == "Do not retry the batch automatically. Inspect its effects first."
+    assert "Accessibility snapshot unavailable (error)." in payload["snapshotWarning"]
+    assert "[e1] button: Go" in payload["snapshot"]
 
 
 class _FakePage:

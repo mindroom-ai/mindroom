@@ -88,11 +88,12 @@ class BrowserRefError(ValueError):
         self.ref_count: int | None = (
             int(snapshot_obs["refCount"]) if snapshot_obs and "refCount" in snapshot_obs else None
         )
-        message = (
-            f"{reason}\n\nFresh page snapshot ({self.ref_count} refs):\n{self.snapshot}"
-            if self.snapshot is not None
-            else reason
-        )
+        message = reason
+        if self.snapshot is not None:
+            message += f"\n\nFresh page snapshot ({self.ref_count} refs):\n"
+            if snapshot_obs and (warning := snapshot_obs.get("snapshotWarning")):
+                message += f"Warning: {warning}\n"
+            message += self.snapshot
         super().__init__(message)
 
 
@@ -172,7 +173,7 @@ async def capture_observation_snapshot(
     timeout_seconds: float | None = _OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS,
     diff: bool = True,
 ) -> dict[str, Any] | None:
-    """Capture a compact post-action snapshot dict (``snapshot``, ``refCount``, ``url``, ``title``, ``diff``, ``revision``)."""
+    """Capture a compact post-action snapshot, carrying any dialog metadata or fallback warning."""
     is_closed = getattr(tab.page, "is_closed", None)
     if callable(is_closed) and is_closed():
         return None
@@ -193,6 +194,8 @@ async def capture_observation_snapshot(
     }
     if "dialog" in payload:
         obs["dialog"] = payload["dialog"]
+    if "warning" in payload:
+        obs["snapshotWarning"] = payload["warning"]
     return obs
 
 

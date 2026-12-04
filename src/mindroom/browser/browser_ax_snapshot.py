@@ -8,6 +8,7 @@ import time
 import weakref
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from mindroom.browser.browser_dom_snapshot import (
@@ -61,8 +62,25 @@ _IFRAME_CONTENT_BOX_ORIGIN_JS = """el => {
 }"""
 
 
+class _AXFailureReason(StrEnum):
+    TIMEOUT = "timeout"
+    ERROR = "error"
+    EMPTY = "empty"
+    SIZE_LIMIT = "size limit"
+
+
 class _MainFrameAXUnavailableError(RuntimeError):
-    """Raised when CDP AX capture is unavailable, oversized, or timed out so callers fall back to DOM walk."""
+    """Raised when CDP AX capture needs to fall back to a DOM walk."""
+
+    def __init__(self, reason: _AXFailureReason) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _ax_failure_reason(exc: Exception) -> _AXFailureReason:
+    if isinstance(exc, _MainFrameAXUnavailableError):
+        return exc.reason
+    return _AXFailureReason.TIMEOUT if isinstance(exc, TimeoutError) else _AXFailureReason.ERROR
 
 
 @dataclass(slots=True)
@@ -186,7 +204,7 @@ async def _cdp_call(
         if status is not None:
             status.timed_out = True
         if raise_on_timeout:
-            raise _MainFrameAXUnavailableError from exc
+            raise _MainFrameAXUnavailableError(_AXFailureReason.TIMEOUT) from exc
         return None
     except Exception as exc:
         if is_session_detach_error(exc):
@@ -229,7 +247,7 @@ async def _capture_dom_snapshot(
     if dom_snap is None:
         return {}, {}, {}
     if _count_dom_snapshot_nodes(dom_snap) > _MAX_CDP_AX_DOM_NODES:
-        raise _MainFrameAXUnavailableError
+        raise _MainFrameAXUnavailableError(_AXFailureReason.SIZE_LIMIT)
     with suppress(Exception):
         return await asyncio.to_thread(_index_dom_with_owners, dom_snap, base_offset=base_offset, is_oopif=is_oopif)
     return {}, {}, {}
@@ -287,7 +305,10 @@ async def _fetch_frame_tree(
         status=status,
         raise_on_timeout=True,
     )
-    return _walk_frame_tree((frame_tree or {}).get("frameTree") or {}, is_main=not is_oopif)
+    frames = _walk_frame_tree((frame_tree or {}).get("frameTree") or {}, is_main=not is_oopif)
+    if not frames and not is_oopif:
+        raise _MainFrameAXUnavailableError(_AXFailureReason.ERROR)
+    return frames
 
 
 def _owner_eligible(
@@ -331,7 +352,7 @@ async def _collect_session_frames(
 ) -> tuple[list[str], dict[str, dict[int, DomNodeInfo]]]:
     cfg = state.cfg
     if await _dom_element_count_exceeds_limit(cdp, cfg.budget(is_main=not is_oopif), status):
-        raise _MainFrameAXUnavailableError
+        raise _MainFrameAXUnavailableError(_AXFailureReason.SIZE_LIMIT)
 
     frames = (
         pre_frames if pre_frames is not None else await _fetch_frame_tree(cdp, cfg, is_oopif=is_oopif, status=status)
@@ -360,7 +381,7 @@ async def _collect_session_frames(
             continue
         if (rem := cfg.deadline - time.monotonic()) <= 0:
             if is_main:
-                raise _MainFrameAXUnavailableError
+                raise _MainFrameAXUnavailableError(_AXFailureReason.TIMEOUT)
             break
         owner = (
             root_owner
@@ -378,11 +399,12 @@ async def _collect_session_frames(
             {"frameId": frame_id},
             timeout_s=min(frame_cap, rem),
             status=status,
+            raise_on_timeout=is_main,
         )
         ax_nodes = ax_res.get("nodes") if ax_res else None
         if not isinstance(ax_nodes, list):
             if is_main:
-                raise _MainFrameAXUnavailableError
+                raise _MainFrameAXUnavailableError(_AXFailureReason.ERROR)
             continue
         state.frames[frame_id] = _FrameRecord(
             frame_id=frame_id,
@@ -620,7 +642,7 @@ async def _collect_all_frames(
     *,
     warm_cdp: WarmCDPSession | None,
     new_cdp_session: Any,  # noqa: ANN401 - callable BrowserContext.new_cdp_session or None
-) -> _CollectState | None:
+) -> _CollectState | _AXFailureReason:
     main_status = _SessionStatus()
 
     async def _run_main(cdp: CDPSession) -> tuple[_CollectState, dict[str, dict[int, DomNodeInfo]]]:
@@ -643,19 +665,19 @@ async def _collect_all_frames(
                 retry_on_detach=True,
                 can_retry=lambda: (cfg.deadline - time.monotonic()) > 0.05,
             )
-        except Exception:
+        except Exception as exc:
             if main_status.timed_out:
                 await warm_cdp.invalidate(fast=True)
-            return None
+            return _ax_failure_reason(exc)
         await _collect_root_oopifs(page, state, main_dom, lambda fid: _resolve_owner_via_warm(warm_cdp, fid, cfg))
         return state
 
     if not callable(new_cdp_session):
-        return None
+        return _AXFailureReason.ERROR
     try:
         cdp: CDPSession = await asyncio.wait_for(new_cdp_session(page), timeout=cfg.budget(is_main=True))
-    except Exception:
-        return None
+    except Exception as exc:
+        return _ax_failure_reason(exc)
     try:
         state, main_dom = await _run_main(cdp)
         await _collect_root_oopifs(
@@ -664,8 +686,8 @@ async def _collect_all_frames(
             main_dom,
             lambda fid: _get_frame_owner_bid(cdp, fid, timeout_s=cfg.budget()),
         )
-    except Exception:
-        return None
+    except Exception as exc:
+        return _ax_failure_reason(exc)
     else:
         return state
     finally:
@@ -683,11 +705,9 @@ async def capture_cdp_ax_snapshot(
     main_frame_timeout_s: float = DEFAULT_AX_MAIN_FRAME_TIMEOUT_SECONDS,
     per_frame_timeout_s: float = DEFAULT_AX_FRAME_TIMEOUT_SECONDS,
     total_timeout_s: float = DEFAULT_AX_TOTAL_TIMEOUT_SECONDS,
-) -> CapturedAXSnapshot | None:
-    """Capture a page snapshot via warm or transient CDP sessions; return ``None`` for DOM fallback."""
+) -> CapturedAXSnapshot | _AXFailureReason:
+    """Capture a page snapshot via CDP or return a short reason for DOM fallback."""
     new_cdp_session = getattr(getattr(page, "context", None), "new_cdp_session", None)
-    if warm_cdp is None and not callable(new_cdp_session):
-        return None
     cfg = _CollectConfig(
         deadline=time.monotonic() + total_timeout_s,
         main_frame_timeout_s=main_frame_timeout_s,
@@ -697,12 +717,12 @@ async def capture_cdp_ax_snapshot(
         selector=selector,
     )
     state = await _collect_all_frames(page, cfg, warm_cdp=warm_cdp, new_cdp_session=new_cdp_session)
-    if state is None:
-        return None
+    if isinstance(state, str):
+        return state
 
     elements = await asyncio.to_thread(_assemble_elements, state, limit=limit)
     if not elements and selector is None and state.dom_non_empty:
-        return None
+        return _AXFailureReason.EMPTY
 
     numbered = tuple(replace(el, ref=f"e{idx}") for idx, el in enumerate(elements, start=1))
     title = ""
