@@ -144,7 +144,12 @@ class _ResponseLifecycleReservation:
         """Wait until this place owns its lifecycle lock: in the queue it reserved early, or else right here."""
         wait_cm = (
             on_lock_wait()
-            if on_lock_wait is not None and not self._owns_lock and self._conversation.lock.locked()
+            if (
+                on_lock_wait is not None
+                and not self._owns_lock
+                and self._conversation.lock.locked()
+                and self._conversation.pins > 0
+            )
             else nullcontext()
         )
         async with wait_cm:

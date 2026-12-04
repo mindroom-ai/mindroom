@@ -1352,6 +1352,52 @@ async def test_non_human_turn_waiting_on_idle_compaction_does_not_publish_workin
 
 
 @pytest.mark.asyncio
+async def test_waiting_behind_normal_reply_lock_does_not_activate_lock_wait_cue(
+    idle_compaction_env: _Environment,
+) -> None:
+    """Waiting behind a normal reply lock (pins == 0) must not re-activate Working via on_lock_wait."""
+    case = idle_compaction_env
+    runner, publisher, published, _ = _make_runner(case)
+    first_entered, release_first, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first_req = _plain_request(_TARGET, source_event_id="$human-1")
+    second_req = _plain_request(_TARGET, source_event_id="$human-2")
+
+    async def hold_reply() -> Owned:
+        first_entered.set()
+        await release_first.wait()
+        return Owned()
+
+    async def second_reply() -> Owned:
+        second_started.set()
+        return Owned()
+
+    first_task = asyncio.create_task(
+        runner._run_locked_response_lifecycle(first_req, response_kind="ai", locked_operation=hold_reply),
+    )
+    try:
+        async with asyncio.timeout(5):
+            await first_entered.wait()
+            assert case.bot.lifecycle._conversation_for(_TARGET).pins == 0
+            second_task = asyncio.create_task(
+                runner._run_locked_response_lifecycle(second_req, response_kind="ai", locked_operation=second_reply),
+            )
+            await asyncio.sleep(0.02)
+            assert not second_started.is_set()
+            assert publisher.active_thread_ids_for_room(_ROOM) == frozenset()
+            assert published == []
+            release_first.set()
+            await asyncio.gather(first_task, second_task)
+    finally:
+        release_first.set()
+        publisher.cancel()
+
+    assert second_started.is_set()
+    assert published == []
+    assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
+    assert case.bot.response_admission_gate.close_if_idle()
+
+
+@pytest.mark.asyncio
 async def test_interactive_selection_waiting_on_idle_compaction_publishes_working(
     idle_compaction_env: _Environment,
     monkeypatch: pytest.MonkeyPatch,

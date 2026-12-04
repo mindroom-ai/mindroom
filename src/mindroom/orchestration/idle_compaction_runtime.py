@@ -322,6 +322,7 @@ class IdleCompactionService:
             )
 
             async def locked_compact() -> bool:
+                # Re-check sync_blocked() after awaiting journal_blocked() in case a blocker appeared during the await.
                 if sync_blocked() or await journal_blocked() or sync_blocked():
                     return True
                 before_request()
