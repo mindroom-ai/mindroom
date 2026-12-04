@@ -381,6 +381,7 @@ def click_background(
     target = _PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS))
     check((x, y))
     _activate_window(pid, window_id)
+    check((x, y))
     _post_pid_move(target, (x, y))
     time.sleep(0.015)
     if button == "left":
@@ -432,6 +433,7 @@ def drag_background(
     target = _PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS))
     check(start)
     _activate_window(pid, window_id)
+    check(start)
     _post_pid_move(target, start)
     time.sleep(0.015)
     if before_press is not None:

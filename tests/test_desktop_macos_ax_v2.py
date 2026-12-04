@@ -38,6 +38,7 @@ from mindroom.desktop.os_safety import UserInterruptedError
 from mindroom.desktop.protocol import (
     MAX_BATCH_TOTAL_WAIT_MS,
     DesktopProtocolError,
+    DesktopResponse,
     batch_duration_ms,
     validate_batch_steps,
 )
@@ -810,6 +811,51 @@ def test_escape_around_scroll_to_visible_reports_actual_ax_progress(
     assert services.performed_actions == ([] if before_scroll else [("button", "AXScrollToVisible")])
     assert exc.value.input_sent is not before_scroll
     assert exc.value.action_outcome == ("not_sent" if before_scroll else "partial")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["click_element", "scroll_element"])
+async def test_escape_after_scroll_to_visible_reports_partial_without_pointer_target(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """A successful viewport scroll is partial on Esc even if the wide row still does not fit."""
+    monkeypatch.setattr(sys, "platform", "linux")  # Keep the real Esc monitor and display guard inactive.
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace(screenshot=Mock()))
+    backend, services, _ = _batched_backend()
+    row = services.attributes["button"]
+    row.update(role="AXRow", position=SimpleNamespace(x=100, y=900), size=SimpleNamespace(width=1800, height=30))
+    services.actions["button"] = UserList(["AXScrollToVisible"])
+    state = backend.get_app_state(APP_ID)
+    args = {"direction": "down", "pages": 1} if action == "scroll_element" else {}
+    command = _command(action, parameters={"app": APP_ID, "state_id": state.state_id, "element_index": 1, **args})
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    controller = PinnedMatrixDevice("@controller:example.org", "CTRL", "ed25519key")
+    policy = DesktopBridgePolicy(
+        controller,
+        frozenset({command.requester_id}),
+        frozenset({command.agent_name}),
+        frozenset({APP_ID}),
+        allow_control=True,
+    )
+    bridge = DesktopBridge(client=Mock(), provider=provider, policy=policy, clock=lambda: 10.0)
+
+    def scroll_and_interrupt() -> None:
+        row["position"] = SimpleNamespace(x=100, y=500)
+        bridge._user_interrupted_event.set()
+
+    services.action_hooks["button", "AXScrollToVisible"] = scroll_and_interrupt
+    try:
+        key = controller_journal_key(controller)
+        bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+        receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+        assert isinstance(receipt, DesktopResponse)
+        assert not receipt.ok
+        assert receipt.result["interrupted_by_user"] is True
+        assert receipt.result["action_outcome"] == "partial"
+        assert services.performed_actions == [("button", "AXScrollToVisible")]
+    finally:
+        bridge.close()
 
 
 @pytest.mark.parametrize("phase", ["traversal_sheet", "traversal_popover", "press_opens_sheet"])

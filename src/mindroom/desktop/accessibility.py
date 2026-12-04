@@ -1422,7 +1422,7 @@ class MacAccessibilityBackend:
         ax_scroll_sent = False
         if needs_scroll:
             element, ax_scroll_sent = self._try_scroll_to_visible(current, reference, element, is_interrupted)
-        self._check_ax_dispatch(current, input_sent=ax_scroll_sent)
+        self._check_ax_dispatch(current, input_sent=ax_scroll_sent, is_interrupted=is_interrupted)
         if element.bounds is None or not rect_inside(element.bounds, current.public.window):
             msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
             raise AccessibilityError(msg)
@@ -1525,7 +1525,7 @@ class MacAccessibilityBackend:
             or not _element_inside_target_bounds(element.bounds, current.public.window, current.attached_sheets)
         ):
             element, ax_scroll_sent = self._try_scroll_to_visible(current, reference, element, is_interrupted)
-        self._check_ax_dispatch(current, input_sent=ax_scroll_sent)
+        self._check_ax_dispatch(current, input_sent=ax_scroll_sent, is_interrupted=is_interrupted)
         if element.bounds is not None and not _element_inside_target_bounds(
             element.bounds,
             current.public.window,

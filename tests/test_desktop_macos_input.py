@@ -280,7 +280,7 @@ def test_right_click_hover_scroll_and_cg_post_to_pid_fallback(
 
 @pytest.mark.parametrize(
     ("action", "delay", "expected_buttons"),
-    [("click", 0.015, 0), ("drag", 0.1, 2), ("drag", 0.001, 2)],
+    [("click", 0.05, 0), ("drag", 0.05, 0), ("click", 0.015, 0), ("drag", 0.1, 2), ("drag", 0.001, 2)],
 )
 def test_escape_during_background_pointer_setup_does_not_press_at_target(
     quartz: SimpleNamespace,
@@ -321,8 +321,8 @@ def test_escape_during_background_pointer_setup_does_not_press_at_target(
                 check=check,
             )
     assert quartz.posted == []
+    assert len(skylight.posts) == expected_buttons + (delay != 0.05)
     buttons = [event for _, event, _ in skylight.posts[1:]]
-    assert len(buttons) == expected_buttons
     assert all(event["win_loc"] == (-1.0, -1.0) for event in buttons)
     if buttons:
         assert [event["kind"] for event in buttons] == [quartz.kCGEventLeftMouseDown, quartz.kCGEventLeftMouseUp]
