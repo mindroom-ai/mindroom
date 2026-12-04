@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 from uuid import UUID, uuid4
@@ -281,11 +282,17 @@ async def login_desktop_client(
             response.access_token,
             cloudflare_access,
         )
+        try:
+            destination = select_paths(session) if select_paths is not None else runtime_paths
+        except Exception:
+            with suppress(Exception):
+                await credentials.logout()
+            raise
     finally:
         await credentials.close()
     owner = await _open_owned_session(
         session,
-        runtime_paths=select_paths(session) if select_paths is not None else runtime_paths,
+        runtime_paths=destination,
         http_headers=http_headers,
         allow_create=True,
     )

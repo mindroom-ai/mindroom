@@ -113,6 +113,7 @@ async def _assert_setup_headers(headers: object, *, access: bool, static: bool =
 def test_login_authenticates_with_configured_headers_and_saves_access_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     access: bool,
     origin: str | None,
     static: bool,
@@ -145,6 +146,7 @@ def test_login_authenticates_with_configured_headers_and_saves_access_mode(
     assert result["device_id"] == "LOCAL"
     assert "secret" not in repr(result)
     owner.close.assert_awaited_once()
+    assert ("MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN is not configured" in caplog.text) is (origin is None)
 
 
 @pytest.mark.parametrize(("saved_access", "requested_access"), [(False, True), (True, False), (False, None)])

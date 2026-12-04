@@ -258,7 +258,6 @@ class DesktopAccountSlots:
         bridge_dir = runtime_paths.storage_root / "desktop_bridge"
         self._accounts_dir = bridge_dir / "accounts"
         self._legacy_binding = bridge_dir / "legacy_account_key.json"
-        self._legacy_pinned = False
         self.accounts: dict[str, DesktopAccountSlot] = {}
         if self._accounts_dir.is_dir() and not self._accounts_dir.is_symlink():
             for path in sorted(self._accounts_dir.iterdir()):
@@ -271,7 +270,7 @@ class DesktopAccountSlots:
     def discover_legacy_identity(self, *, persist: bool = True) -> None:
         """Refresh inferred identities without relabeling a running or pinned legacy account."""
         slot = self.legacy
-        if slot.active or self._legacy_pinned:
+        if slot.active:
             return
         try:
             key = _load_legacy_binding(self._legacy_binding)
@@ -279,17 +278,13 @@ class DesktopAccountSlots:
                 self.bind(slot, key, persist=False, allow_unpinned_switch=True)
                 return
             state, identity = saved_session_identity(slot.runtime_paths) if slot._has_saved_data else ("missing", {})
-            if state != "ready":
-                self._clear_legacy_identity()
-                return
-            slot.refresh_config()
-            key = desktop_account_key(identity["homeserver"], identity["user_id"])
-            self.bind(
-                slot,
-                key,
-                persist=persist and bool(slot.config and slot.config.controllers),
-                allow_unpinned_switch=True,
-            )
+            if state == "ready":
+                key = desktop_account_key(identity["homeserver"], identity["user_id"])
+                self.bind(slot, key, persist=persist, allow_unpinned_switch=True)
+            else:
+                slot.refresh_config()
+                if not (slot.config and slot.config.controllers):
+                    self._clear_legacy_identity()
         except (OSError, ValueError) as exc:
             # A suspect legacy root must not get in the way of independently configured slots.
             slot._binding_error = NativeProtocolError("session_conflict", str(exc))
@@ -311,14 +306,13 @@ class DesktopAccountSlots:
     ) -> None:
         """Publish an account, optionally pinning its legacy root to this identity on disk."""
         if slot is self.legacy:
-            if persist:
+            slot.refresh_config()
+            if persist and slot.config is not None and slot.config.controllers:
                 with advisory_file_lock(self._legacy_binding.with_suffix(".lock")):
                     if self._check_legacy_binding(account_key, allow_unpinned_switch=allow_unpinned_switch) is None:
                         write_json_file_durable(self._legacy_binding, account_key, strict_atomic_replace=True)
-                self._legacy_pinned = True
             else:
-                bound_key = self._check_legacy_binding(account_key, allow_unpinned_switch=allow_unpinned_switch)
-                self._legacy_pinned |= bound_key is not None
+                self._check_legacy_binding(account_key, allow_unpinned_switch=allow_unpinned_switch)
             slot._binding_error = None
             if slot.account_key is not None and slot.account_key != account_key:
                 del self.accounts[slot.account_key]
@@ -333,9 +327,8 @@ class DesktopAccountSlots:
         different_session = slot.account_key not in (None, account_key)
         if (
             allow_unpinned_switch
-            and not self._legacy_pinned
             and bound_key in (None, account_key)
-            and (different_session or slot._binding_error is not None)
+            and (different_session or (slot.account_key is None and slot._binding_error is not None))
         ):
             # A stopped, controller-free legacy slot may follow a replacement session or binding.
             slot.refresh_config()
@@ -343,7 +336,11 @@ class DesktopAccountSlots:
                 return bound_key
             different_session = True
         if bound_key not in (None, account_key) or different_session:
-            raise NativeProtocolError("session_conflict", "The legacy storage is bound to another account.")
+            raise NativeProtocolError(
+                "session_conflict",
+                "The legacy storage is bound to another account.",
+                recovery="Revoke existing desktop access before switching accounts, or use an account-aware client.",
+            )
         return bound_key
 
     def release_legacy_binding(self) -> None:
@@ -355,7 +352,6 @@ class DesktopAccountSlots:
         self._clear_legacy_identity()
 
     def _clear_legacy_identity(self) -> None:
-        self._legacy_pinned = False
         key = self.legacy.account_key
         if key is not None:
             del self.accounts[key]
@@ -390,10 +386,20 @@ class DesktopAccountSlots:
             )
         return next(iter(configured), self.legacy)
 
-    def login_target(self, account_key: str) -> DesktopAccountSlot:
-        """Reuse an existing binding or reserve the unclaimed single-account root."""
-        if (slot := self.accounts.get(account_key)) is not None:
+    def login_target(self, account_key: str, *, scoped: bool, replace_existing: bool) -> DesktopAccountSlot:
+        """Select a slot without creating a second account for clients that cannot route to it."""
+        if not scoped:
+            slot = self.resolve(None)
+            if slot is self.legacy:
+                self._check_legacy_binding(account_key, allow_unpinned_switch=replace_existing)
+            elif slot.account_key != account_key:
+                raise NativeProtocolError(
+                    "session_conflict",
+                    "This client cannot switch to a different desktop account. Use an account-aware client.",
+                )
             return slot
+        if (existing := self.accounts.get(account_key)) is not None:
+            return existing
         if (
             self.legacy.account_key is None
             and self.legacy._binding_error is None

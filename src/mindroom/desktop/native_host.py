@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import stat
 import sys
@@ -69,6 +70,8 @@ if TYPE_CHECKING:
     from mindroom.desktop.session import DesktopMatrixSession
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
+
+logger = logging.getLogger(__name__)
 
 _CAPABILITIES = ("observe", "control", "browser", "files", "shell", "multi_account")
 _DEVICE_ACTIONS = frozenset({"status", "dashboard_configuration", "import_setup", "request_permission"})
@@ -672,6 +675,11 @@ class NativeDesktopHost:
         return saved
 
     async def _login_account(self, account_key: str | None, parameters: dict[str, object]) -> dict[str, object]:
+        _allow_keys(
+            parameters,
+            {"homeserver", "user_id", "method", "password", "login_token", "sso_idp", "replace", "cloudflare_access"},
+        )
+        cloudflare_access = _optional_bool(parameters, "cloudflare_access")
         homeserver = _required_text(parameters, "homeserver")
         user_id = _optional_text(parameters, "user_id")
         if user_id is None:
@@ -680,32 +688,37 @@ class NativeDesktopHost:
         if account_key is not None and expected_key != account_key:
             raise NativeProtocolError("invalid_request", "account_key does not match the requested Matrix account.")
         replace_existing = _optional_bool(parameters, "replace")
-        slot = self._slots.login_target(expected_key) if expected_key is not None else None
-
-        def select_paths(homeserver: str, user_id: str) -> RuntimePaths:
-            nonlocal slot
-            actual_key = desktop_account_key(homeserver, user_id)
-            if expected_key is not None and actual_key != expected_key:
-                raise NativeProtocolError("invalid_request", "Matrix login returned a different desktop account.")
-            if slot is None:
-                slot = self._slots.login_target(actual_key)
-                _check_login_destination(slot, replace_existing=replace_existing)
-            return slot.runtime_paths
+        scoped = account_key is not None
 
         with self._host_lock_guard():
-            # Fail before authentication when the destination is already known, or the only legacy root
-            # has an invalid file that must be repaired before it can accept a login.
-            if slot is not None:
-                _check_login_destination(slot, replace_existing=replace_existing)
-            elif not self._slots.accounts and not self._slots.legacy.active:
-                _check_login_destination(self._slots.legacy, replace_existing=replace_existing)
+            # An SSO login without a requested identity must still fit the single-account caller's slot.
+            slot = (
+                self._slots.resolve(None)
+                if expected_key is None
+                else self._slots.login_target(expected_key, scoped=scoped, replace_existing=replace_existing)
+            )
+            _check_login_destination(slot, replace_existing=replace_existing)
+
+            def select_paths(homeserver: str, user_id: str) -> RuntimePaths:
+                nonlocal slot
+                actual_key = desktop_account_key(homeserver, user_id)
+                if expected_key is None:
+                    slot = self._slots.login_target(actual_key, scoped=False, replace_existing=replace_existing)
+                elif actual_key != expected_key:
+                    raise NativeProtocolError("invalid_request", "Matrix login returned a different desktop account.")
+                return slot.runtime_paths
+
             try:
                 if self._dependencies.login is not None:
-                    paths = slot.runtime_paths if slot is not None else self._runtime_paths
-                    details = await self._dependencies.login(paths, parameters)
+                    details = await self._dependencies.login(slot.runtime_paths, parameters)
                     select_paths(_required_text(details, "homeserver"), _required_text(details, "user_id"))
                 else:
-                    details = await _login(self._runtime_paths, parameters, select_paths=select_paths)
+                    details = await _login(
+                        self._runtime_paths,
+                        parameters,
+                        select_paths=select_paths,
+                        cloudflare_access=cloudflare_access,
+                    )
             except NativeProtocolError:
                 raise
             except Exception as exc:
@@ -715,9 +728,8 @@ class NativeDesktopHost:
                     recovery="Check the account, homeserver, and login method, then retry.",
                     retryable=True,
                 ) from exc
-            assert slot is not None  # Login must select the storage root before opening its durable Matrix owner.
             actual_key = desktop_account_key(_required_text(details, "homeserver"), _required_text(details, "user_id"))
-            self._slots.bind(slot, actual_key)
+            self._slots.bind(slot, actual_key, allow_unpinned_switch=replace_existing and not scoped)
             slot.pairing_state = "unpaired"
         return {**_redacted_identity(details), "account_key": actual_key, "status": self.status()}
 
@@ -1132,6 +1144,7 @@ async def _login(
     parameters: dict[str, object],
     *,
     select_paths: Callable[[str, str], RuntimePaths],
+    cloudflare_access: bool,
 ) -> dict[str, object]:
     from mindroom.desktop.session import (
         client_ed25519_fingerprint,
@@ -1142,13 +1155,8 @@ async def _login(
     )
     from mindroom.desktop.sso import receive_sso_login_token
 
-    _allow_keys(
-        parameters,
-        {"homeserver", "user_id", "method", "password", "login_token", "sso_idp", "replace", "cloudflare_access"},
-    )
     homeserver = _required_text(parameters, "homeserver")
     user_id = _optional_text(parameters, "user_id")
-    cloudflare_access = _optional_bool(parameters, "cloudflare_access")
     try:
         requested = DesktopLoginMethod(str(parameters.get("method", "auto")))
     except ValueError as exc:
@@ -1611,7 +1619,12 @@ def _native_http_headers(
     # The device configuration, never the login request or a saved account, selects the trusted origin.
     # Compare via the same parser the transport uses, including the effective default port.
     scoped_path = None
-    if path and origin:
+    if path and not (origin and origin.strip()):
+        logger.warning(
+            "Ignoring MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE because "
+            "MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN is not configured.",
+        )
+    elif path and origin:
         trusted, target = URL(origin.strip()), URL(homeserver)
         if (
             trusted.scheme in {"http", "https"}

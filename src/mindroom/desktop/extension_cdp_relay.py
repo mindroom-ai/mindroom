@@ -99,6 +99,7 @@ class ExtensionCDPRelay:
         self._invalidated = False
         self._tab_sessions: dict[int, _TabSession] = {}
         self._attached_tab_ids: set[int] = set()
+        self._created_tab_ids: set[int] = set()
         self._retire_registration: Callable[[], tuple[set[int], ...]] | None = None
         self._session_to_tab: dict[str, int] = {}
         self._target_to_tab: dict[str, int] = {}
@@ -174,8 +175,7 @@ class ExtensionCDPRelay:
                 if not self._peer.connected:
                     return frozenset()
                 if others:
-                    await self._detach_own_tabs(others)
-                    return frozenset()
+                    return await self._detach_own_tabs(others, close_agent_tabs=close_agent_tabs)
                 return await self._detach_all(close_agent_tabs=close_agent_tabs)
         finally:
             self._unregister()
@@ -185,15 +185,20 @@ class ExtensionCDPRelay:
         retire, self._retire_registration = self._retire_registration, None
         return retire() if retire is not None else ()
 
-    async def _detach_own_tabs(self, others: tuple[set[int], ...]) -> None:
-        # Do not remove based on cached agent ownership: the user may have kept the tab in Chrome.
-        # The last relay's detachAll can safely ask the worker to close still-owned agent tabs.
+    async def _detach_own_tabs(self, others: tuple[set[int], ...], *, close_agent_tabs: bool) -> frozenset[int]:
+        closable = self._created_tab_ids if close_agent_tabs else set()
+        exclusive = (self._attached_tab_ids | closable).difference(*others)
+        removed: set[int] = set()
         with suppress(TimeoutError):
             async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
-                for tab_id in sorted(self._attached_tab_ids):
-                    if not any(tab_id in tabs for tabs in others):
-                        with suppress(ExtensionRPCError, OSError):
-                            await self._peer.request("tabs.detach", {"tabId": tab_id})
+                for tab_id in sorted(exclusive):
+                    with suppress(ExtensionRPCError, OSError):
+                        # Ask Chrome to check *current* ownership so keeping the tab beats cached ownership.
+                        params = {"tabId": tab_id, **({"closeAgentTab": True} if tab_id in closable else {})}
+                        result = await self._peer.request("tabs.detach", params)
+                        if isinstance(result, dict) and result.get("removedTabIds") == [tab_id]:
+                            removed.add(tab_id)
+        return frozenset(removed)
 
     async def _detach_all(self, *, close_agent_tabs: bool) -> frozenset[int]:
         # Older workers drop ownership before Chrome confirms removal. Detach only on those peers.
@@ -236,6 +241,7 @@ class ExtensionCDPRelay:
             mapping.clear()
         self._browser_sessions.clear()
         self._attached_tab_ids.clear()
+        self._created_tab_ids.clear()
 
     def _require_current(self) -> None:
         if self._stopped or self._invalidated or not self._peer.connected:
@@ -323,6 +329,8 @@ class ExtensionCDPRelay:
             return None
         # A sent attach can still complete during stop; own it for scoped cleanup without publishing a Page.
         self._attached_tab_ids.add(tab_id)
+        if method == "tabs.create":
+            self._created_tab_ids.add(tab_id)
         if self._stopped or self._invalidated:
             return None
         return self._attach_from_payload(result, announce=method == "tabs.create")
@@ -810,6 +818,7 @@ class ExtensionCDPRelay:
                 with suppress(Exception):
                     self._on_tab_detached(tab_id, str(params[1]) if len(params) >= 2 else "detached")
         elif method == "chrome.tabs.onRemoved" and _is_int(first):
+            self._created_tab_ids.discard(first)
             self._cleanup_and_detach_tab(first)
             if self._on_tab_removed is not None:
                 with suppress(Exception):

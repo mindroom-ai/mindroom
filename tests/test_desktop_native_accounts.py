@@ -24,7 +24,12 @@ from mindroom.desktop.native_host import (
     serve_native_stream,
 )
 from mindroom.desktop.native_protocol import NativeProtocolError
-from mindroom.desktop.session import DesktopMatrixSession, desktop_session_path, save_desktop_session
+from mindroom.desktop.session import (
+    DesktopMatrixSession,
+    desktop_session_path,
+    load_desktop_session,
+    save_desktop_session,
+)
 from mindroom.desktop.shell import DesktopShellError
 from tests.desktop_helpers import login_environment as login_environment  # noqa: PLC0414
 from tests.test_desktop_native_host import (
@@ -384,6 +389,82 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sso_identity_unknown", [False, True])
+async def test_unkeyed_login_replaces_controller_free_legacy_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sso_identity_unknown: bool,
+) -> None:
+    """Unkeyed clients can replace their only legacy login and keep using unkeyed configuration."""
+    code = "fixture-sso-code"
+    login = AsyncMock(
+        side_effect=[
+            nio.LoginResponse(_ALICE, "ALICE", "fixture-token"),
+            nio.LoginResponse(_BOB, "BOB", "fixture-token"),
+        ],
+    )
+    monkeypatch.setattr(nio.AsyncClient, "login", login)
+    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
+    paths = _paths(tmp_path)
+    host = NativeDesktopHost(paths, helper_version="1")
+    session_path = desktop_session_path(paths)
+    binding = session_path.with_name("legacy_account_key.json")
+    alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+
+    await host.handle(_request("login", homeserver=_HOME, user_id=_ALICE, method="sso", login_token=code))
+    assert _accounts(host).keys() == {alice}
+    assert not binding.exists()
+    identity = {} if sso_identity_unknown else {"user_id": _BOB}
+    replaced = await host.handle(
+        _request("login", homeserver=_HOME, method="sso", login_token=code, replace=True, **identity),
+    )
+    assert replaced["account_key"] == bob
+    assert _accounts(host).keys() == {bob}
+    assert load_desktop_session(session_path).user_id == _BOB
+    assert not binding.exists()
+    assert not (tmp_path / "desktop_bridge" / "accounts").exists()
+    await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
+    assert json.loads(binding.read_text()) == bob
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", ["legacy-controller", "named-only", "multiple"])
+async def test_unkeyed_replace_rejects_switches_that_would_break_existing_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing: str,
+) -> None:
+    """An unkeyed replace cannot adopt existing controllers or silently create an inaccessible account."""
+    login = AsyncMock()
+    monkeypatch.setattr(nio.AsyncClient, "login", login)
+    paths = _paths(tmp_path)
+    alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+    session_path = desktop_session_path(paths)
+    session = DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token")
+    if existing != "named-only":
+        save_desktop_session(session_path, session)
+    host = NativeDesktopHost(paths, helper_version="1")
+    if existing == "legacy-controller":
+        await host.handle(_request("configure", account_key=alice, expected_revision=0, config=_config_payload()))
+    else:
+        key = alice if existing == "named-only" else bob
+        await host.handle(_request("configure", account_key=key, expected_revision=0, config=_config_payload()))
+
+    code = "fixture-sso-code"
+    with pytest.raises(NativeProtocolError) as error:
+        await host.handle(
+            _request("login", homeserver=_HOME, user_id=_BOB, method="sso", login_token=code, replace=True),
+        )
+    assert error.value.code == ("account_key_required" if existing == "multiple" else "session_conflict")
+    login.assert_not_awaited()
+    assert _accounts(host).keys() == ({alice, bob} if existing == "multiple" else {alice})
+    if existing != "named-only":
+        assert load_desktop_session(session_path) == session
+    assert not desktop_session_path(_paths(tmp_path / "desktop_bridge" / "accounts" / bob)).exists()
+
+
+@pytest.mark.asyncio
 async def test_sso_chooses_storage_before_opening_crypto_and_refuses_running_account(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -406,7 +487,9 @@ async def test_sso_chooses_storage_before_opening_crypto_and_refuses_running_acc
         helper_version="1",
         dependencies=NativeHostDependencies(runtime_factory=lambda *_: FakeRuntime()),
     )
-    result = await host.handle(_request("login", homeserver=_HOME, method="sso", login_token=sso_code))
+    result = await host.handle(
+        _request("login", account_key=bob_key, homeserver=_HOME, method="sso", login_token=sso_code),
+    )
     assert result["account_key"] == bob_key
     assert result["user_id"] == _BOB
     assert issued not in repr(result)
@@ -424,7 +507,14 @@ async def test_sso_chooses_storage_before_opening_crypto_and_refuses_running_acc
         bob_before = session_path.read_bytes()
         with pytest.raises(NativeProtocolError, match="Stop the desktop bridge") as busy:
             await host.handle(
-                _request("login", homeserver=_HOME, method="sso", login_token=sso_code, replace=True),
+                _request(
+                    "login",
+                    account_key=bob_key,
+                    homeserver=_HOME,
+                    method="sso",
+                    login_token=sso_code,
+                    replace=True,
+                ),
             )
         assert busy.value.code == "busy"
         assert session_path.read_bytes() == bob_before
@@ -453,7 +543,9 @@ async def test_stop_bypasses_slow_login_and_retains_lock_for_its_write(tmp_path:
     )
     await host.handle(_request("configure", account_key=bob, expected_revision=0, config=_config_payload()))
     await host.handle(_request("start", account_key=bob))
-    logging_in = asyncio.create_task(host.handle(_request("login", homeserver=_HOME, user_id=_ALICE)))
+    logging_in = asyncio.create_task(
+        host.handle(_request("login", account_key=alice, homeserver=_HOME, user_id=_ALICE)),
+    )
     try:
         async with asyncio.timeout(2):
             await login_entered.wait()
@@ -525,6 +617,10 @@ async def test_resident_helper_keeps_a_pinned_legacy_account_on_external_replace
     with pytest.raises(NativeProtocolError) as conflict:
         await host.handle(_request("start", account_key=alice))
     assert conflict.value.code == "session_conflict"
+
+    binding.write_text(json.dumps(alice))
+    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
+    assert _accounts(host)[alice]["pairing"]["session_state"] == "ready"
 
 
 @pytest.mark.parametrize("rewrite", ["replace", "remove", "corrupt"])

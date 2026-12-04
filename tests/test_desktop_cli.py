@@ -1447,12 +1447,34 @@ def test_cli_replace_can_switch_accounts_after_full_legacy_revocation(
     assert result.exit_code == 0, result.output
     assert load_desktop_session(path).user_id == next_user
     new_key = desktop_account_key(SAVED_SESSION.homeserver, next_user)
-    assert json.loads(binding.read_text()) == new_key
+    assert not binding.exists()
     after = cast("dict[str, Any]", host.status()["accounts"])
     assert after.keys() == {new_key}
     assert after[new_key]["pairing"]["session_state"] == "ready"
     assert after[new_key]["pairing"]["user_id"] == next_user
     assert load_native_config(native_config_path(tmp_path)) == empty
+
+
+def test_cli_bare_login_can_be_replaced_without_revocation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Signing in without saved controllers must not pin the legacy root."""
+    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
+    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
+    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
+    args = ["login", "--homeserver", SAVED_SESSION.homeserver]
+    path = desktop_session_path(paths)
+    binding = path.with_name("legacy_account_key.json")
+    _stub_replacement_sso(monkeypatch, SAVED_SESSION.user_id)
+    first = runner.invoke(desktop_app, args)
+    assert first.exit_code == 0, first.output
+    assert load_desktop_session(path).user_id == SAVED_SESSION.user_id
+    assert not binding.exists()
+
+    next_user = "@other:example.org"
+    _stub_replacement_sso(monkeypatch, next_user)
+    replaced = runner.invoke(desktop_app, [*args, "--replace"])
+    assert replaced.exit_code == 0, replaced.output
+    assert load_desktop_session(path).user_id == next_user
+    assert not binding.exists()
 
 
 @pytest.mark.parametrize("bound", [False, True], ids=["named-collision", "legacy-binding"])
@@ -1539,5 +1561,5 @@ def test_failed_first_cli_login_does_not_bind_the_legacy_root(
     retried = runner.invoke(desktop_app, args)
     assert retried.exit_code == 0, retried.output
     assert load_desktop_session(path).user_id == next_user
-    assert json.loads(binding.read_text()) == desktop_account_key(SAVED_SESSION.homeserver, next_user)
+    assert not binding.exists()
     assert owner.close.await_count == 2

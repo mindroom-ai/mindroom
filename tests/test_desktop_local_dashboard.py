@@ -182,14 +182,14 @@ async def test_dashboard_configuration_does_not_wait_for_lifecycle_lock(tmp_path
     """A slow login or bridge start must not delay this local config read."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
     host = NativeDesktopHost(paths, helper_version="test")
-    await host._lock.acquire()
+    await host._setup_lock.acquire()
     try:
         result = await asyncio.wait_for(
             host.handle(NativeRequest(str(uuid4()), "dashboard_configuration", {})),
             timeout=0.1,
         )
     finally:
-        host._lock.release()
+        host._setup_lock.release()
     assert result == {"url": "http://127.0.0.1:8765", "api_key": None}
 
 

@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier, Event
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 from unittest.mock import AsyncMock
 
 import aiohttp
@@ -630,3 +630,33 @@ async def test_token_login_revokes_unexpected_account_before_adoption(
         )
     assert revoked == [("@wrong:example.org", "WRONG")]
     assert not desktop_transport_binding_path(runtime_paths, wrong_session).exists()
+
+
+@pytest.mark.asyncio
+async def test_rejected_sso_destination_logs_out_before_closing_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Rejecting an authenticated SSO identity revokes its newly created Matrix device."""
+    client = AsyncMock()
+    client.login.return_value = nio.LoginResponse("@desktop:example.org", "NEW", "fixture-token")
+    client.logout.side_effect = OSError("fixture logout transport failure")
+    monkeypatch.setattr(session_module, "create_matrix_http_client", lambda *_args, **_kwargs: client)
+    open_owned = AsyncMock()
+    monkeypatch.setattr(session_module, "_open_owned_session", open_owned)
+    rejection = DesktopSessionError("That account already has an active bridge.")
+
+    def reject(_session: DesktopMatrixSession) -> NoReturn:
+        raise rejection
+
+    with pytest.raises(DesktopSessionError, match="already has an active bridge") as error:
+        await login_desktop_client(
+            homeserver="https://matrix.example.org",
+            user_id=None,
+            login_token="fixture-sso",
+            runtime_paths=make_runtime_paths(tmp_path),
+            select_paths=reject,
+        )
+    assert error.value is rejection
+    assert [call[0] for call in client.mock_calls] == ["login", "logout", "close"]
+    open_owned.assert_not_awaited()

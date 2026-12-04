@@ -1890,6 +1890,31 @@ async def test_extension_service_worker_only_clears_ownership_for_confirmed_remo
 
 
 @pytest.mark.asyncio
+async def test_extension_service_worker_scoped_detach_respects_current_ownership() -> None:
+    """The browser removes only the requested agent tab, never a user-kept tab or an unrelated one."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  const e = createEnv();
+  const exclusive = (await e.api.handleRpc("tabs.create", { url: "https://exclusive.example" })).tabId;
+  const kept = (await e.api.handleRpc("tabs.create", { url: "https://kept.example" })).tabId;
+  const sibling = (await e.api.handleRpc("tabs.create", { url: "https://sibling.example" })).tabId;
+  await e.api.handleRpc("tabs.keep", { tabId: kept });
+  const result = await e.api.handleRpc("tabs.detach", { tabId: exclusive, closeAgentTab: true });
+  await e.api.handleRpc("tabs.detach", { tabId: kept, closeAgentTab: true });
+  assert.deepEqual(Array.from(result.removedTabIds), [exclusive]);
+  assert(!e.tabs.has(exclusive));
+  assert(e.tabs.has(kept));
+  assert(e.tabs.has(sibling));
+  assert.deepEqual(e.calls.detach, [exclusive, kept]);
+  console.log(JSON.stringify({ ok: true }));
+})().catch((err) => { console.error(err); process.exit(1); });
+""",
+    )
+
+
+@pytest.mark.asyncio
 async def test_extension_service_worker_restart_preserves_tab_ownership() -> None:
     """Persisted chrome.storage.session ownership survives MV3 service-worker restarts, prunes stale tabs, and respects Keep."""
     out = await _run_extension_js_harness(_BG_SW_RESTART_HARNESS)
@@ -2290,21 +2315,25 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_shared_peer_relay_stop_detaches_only_its_exclusive_tabs() -> None:
-    """The shared attachment and the second relay survive retirement of the first."""
+async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None:
+    """Keep user-owned tabs open and leave shared and sibling attachments untouched."""
     writer = Mock(is_closing=lambda: False, drain=AsyncMock())
-    peer = ExtensionPeer("shared", writer, extension_version="1.2.1")
+    peer = ExtensionPeer("shared", writer, extension_version="1.3.1")
     hub = BrowserExtensionHub()
     calls: list[tuple[str, dict[str, Any]]] = []
+    created = iter([1, 2, 4])
 
     def respond(frame: bytes) -> None:
         sent = json.loads(frame[4:])
         method, params = sent["method"], sent["params"]
         calls.append((method, params))
-        result = {}
-        if method == "tabs.attach":
-            tab_id = params["tabId"]
-            result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}}
+        result: dict[str, Any] = {}
+        if method in {"tabs.attach", "tabs.create"}:
+            tab_id = next(created) if method == "tabs.create" else params["tabId"]
+            result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}, "agentCreated": tab_id in {1, 2, 4}}
+        elif method == "tabs.detach" and params.get("closeAgentTab"):
+            # Chrome reports that tab 4 has since been kept by the user.
+            result = {"removedTabIds": [1] if params["tabId"] == 1 else []}
         peer.resolve_response(sent["id"], {"result": result})
 
     writer.write.side_effect = respond
@@ -2312,14 +2341,19 @@ async def test_shared_peer_relay_stop_detaches_only_its_exclusive_tabs() -> None
     try:
         await first.start()
         await second.start()
-        for relay, tabs in ((first, [1, 2]), (second, [2, 3])):
-            for tab_id in tabs:
-                await relay.attach_tab(tab_id, before_send=lambda: None)
+        for _ in range(3):
+            await first._attach_via_rpc("tabs.create", {"url": "about:blank"})
+        await first.attach_tab(5, before_send=lambda: None)
+        for tab_id in (2, 3):
+            await second.attach_tab(tab_id, before_send=lambda: None)
         calls.clear()
-        await first.stop(close_agent_tabs=True)
-        assert calls == [("tabs.detach", {"tabId": 1})]
-        await second.attach_tab(2, before_send=lambda: None)
-        assert calls == [("tabs.detach", {"tabId": 1})]  # The shared attachment needed no new RPC.
+        assert await first.stop(close_agent_tabs=True) == frozenset({1})
+        await second.attach_tab(2, before_send=lambda: None)  # The shared attachment needs no new RPC.
+        assert calls == [
+            ("tabs.detach", {"tabId": 1, "closeAgentTab": True}),
+            ("tabs.detach", {"tabId": 4, "closeAgentTab": True}),
+            ("tabs.detach", {"tabId": 5}),
+        ]
         await second.stop(close_agent_tabs=True)
         assert calls[-1] == ("tabs.detachAll", {"closeAgentTabs": True})
     finally:
