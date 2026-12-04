@@ -43,7 +43,7 @@ def test_default_provider_declares_per_user_atlassian_contract() -> None:
 
 
 def test_default_provider_requests_minimal_scopes_for_every_function() -> None:
-    """Classic scopes cover everything except Confluence writes, which exist only as v2 granular scopes."""
+    """Classic scopes cover everything except Confluence page and comment writes."""
     assert atlassian_oauth_provider().scopes == (
         "offline_access",
         "read:jira-work",
@@ -54,6 +54,7 @@ def test_default_provider_requests_minimal_scopes_for_every_function() -> None:
         "read:space:confluence",
         "write:page:confluence",
         "write:comment:confluence",
+        "write:confluence-file",
     )
 
 

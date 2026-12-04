@@ -340,7 +340,7 @@
       },
       {
         "name": "jira_write",
-        "description": "Create, update, comment on, or transition a Jira issue.\n- `create`: `project_key`, `summary` (optional: `issue_type` defaults to \"Task\", `description`, `fields`).\n- `update`: `issue_key` and at least one of `summary`, `description`, or `fields`.\n- `comment`: `issue_key`, `comment`.\n- `transition`: `issue_key`, `transition`.",
+        "description": "Create, update, comment on, transition, or attach a file to a Jira issue.\n- `create`: `project_key`, `summary` (optional: `issue_type` defaults to \"Task\", `description`, `fields`).\n- `update`: `issue_key` and at least one of `summary`, `description`, or `fields`.\n- `comment`: `issue_key`, `comment`.\n- `transition`: `issue_key`, `transition`.\n- `upload_attachment`: `issue_key`, `attachment_id` (optional: `filename`).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -350,9 +350,10 @@
                 "create",
                 "update",
                 "comment",
-                "transition"
+                "transition",
+                "upload_attachment"
               ],
-              "description": "Write operation (`create`, `update`, `comment`, or `transition`)."
+              "description": "Write operation."
             },
             "project_key": {
               "type": "string",
@@ -386,6 +387,14 @@
             "transition": {
               "type": "string",
               "description": "Transition ID from jira_read(action=\"get\") such as \"31\", or a transition or target status name."
+            },
+            "attachment_id": {
+              "type": "string",
+              "description": "MindRoom context attachment ID (att_...), not a file path."
+            },
+            "filename": {
+              "type": "string",
+              "description": "Optional name to use instead of the attachment's stored filename."
             }
           },
           "required": [
@@ -457,7 +466,7 @@
       },
       {
         "name": "confluence_write",
-        "description": "Create, update, or comment on a Confluence page.\n- `create`: `space_key`, `title`, `body_storage` (optional: `parent_page_id`).\n- `update`: `page_id`, `title`, `body_storage`, `version_number` (optional: `version_message`).\n- `comment`: `page_id`, `body_storage`.",
+        "description": "Create, update, comment on, or attach a file to a Confluence page.\n- `create`: `space_key`, `title`, `body_storage` (optional: `parent_page_id`).\n- `update`: `page_id`, `title`, `body_storage`, `version_number` (optional: `version_message`).\n- `comment`: `page_id`, `body_storage`.\n- `upload_attachment`: `page_id`, `attachment_id` (optional: `filename`, `comment`, `replace`).\n\nEmbed an attached image in `body_storage` with `<ac:image><ri:attachment ri:filename=\"...\" /></ac:image>`.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -466,9 +475,10 @@
               "enum": [
                 "create",
                 "update",
-                "comment"
+                "comment",
+                "upload_attachment"
               ],
-              "description": "Write operation (`create`, `update`, or `comment`)."
+              "description": "Write operation."
             },
             "body_storage": {
               "type": "string",
@@ -497,11 +507,26 @@
             "version_message": {
               "type": "string",
               "description": "Optional change note stored with the new version (for `update`)."
+            },
+            "attachment_id": {
+              "type": "string",
+              "description": "MindRoom context attachment ID (att_...), not a file path."
+            },
+            "filename": {
+              "type": "string",
+              "description": "Optional name to use instead of the attachment's stored filename."
+            },
+            "comment": {
+              "type": "string",
+              "description": "Plain-text attachment comment (for `upload_attachment` only)."
+            },
+            "replace": {
+              "type": "boolean",
+              "description": "If true, upload a new version of an existing same-name attachment, or create it if absent."
             }
           },
           "required": [
-            "action",
-            "body_storage"
+            "action"
           ]
         },
         "strict": false,

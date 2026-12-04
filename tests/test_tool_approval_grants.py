@@ -4339,9 +4339,9 @@ def test_malformed_personal_agent_user_override_keeps_template_error_path_with_a
     ("toolkit_name", "tool_name", "actions"),
     [
         ("atlassian", "jira_read", ("search", "get")),
-        ("atlassian", "jira_write", ("create", "update", "comment", "transition")),
+        ("atlassian", "jira_write", ("create", "update", "comment", "transition", "upload_attachment")),
         ("atlassian", "confluence_read", ("search", "get", "list_attachments", "download_attachment")),
-        ("atlassian", "confluence_write", ("create", "update", "comment")),
+        ("atlassian", "confluence_write", ("create", "update", "comment", "upload_attachment")),
         ("slack", "slack_read", ("search", "recent", "read", "download")),
         ("slack", "slack_send", ("post", "upload")),
         ("slack", "slack_manage", ("edit", "delete", "react")),

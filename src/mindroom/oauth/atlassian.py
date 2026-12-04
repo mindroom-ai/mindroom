@@ -50,6 +50,7 @@ _ATLASSIAN_FUNCTIONS = (
             "read:space:confluence",
             "write:page:confluence",
             "write:comment:confluence",
+            "write:confluence-file",
         ),
     ),
 )

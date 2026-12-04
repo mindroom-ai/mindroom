@@ -26,6 +26,7 @@ from mindroom.custom_tools.atlassian_client import (
     download,
     request_json,
     select_site,
+    upload_multipart,
 )
 from mindroom.custom_tools.atlassian_spaces import (
     CONFLUENCE_SPACE_KEY_PATTERN,
@@ -34,6 +35,7 @@ from mindroom.custom_tools.atlassian_spaces import (
     UnconfinableQueryError,
     space_limit_sentence,
 )
+from mindroom.custom_tools.attachments import read_context_attachment, resolve_context_attachment_record
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.llm.media import canonical_mime_type, named_mime_type
 from mindroom.logging_config import get_logger
@@ -75,6 +77,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
     from mindroom.oauth.providers import OAuthProvider
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 logger = get_logger(__name__)
@@ -271,6 +274,57 @@ def _mime_type(content_type: str | None, filename: str) -> str:
     if _MIME_TYPE_PATTERN.fullmatch(mime_type) and mime_type != "application/octet-stream":
         return mime_type
     return named_mime_type(filename) or "application/octet-stream"
+
+
+def _attachment_upload_args(attachment_id: str | None, filename: str | None) -> tuple[str, str | None]:
+    source_id = _required_text(attachment_id, "attachment_id").strip()
+    upload_name = _sanitized_filename(filename)
+    if filename is not None and upload_name is None:
+        msg = "filename must contain a non-empty filename after sanitization."
+        raise _InvalidArgumentError(msg)
+    return source_id, upload_name
+
+
+def _attachment_upload_context() -> ToolRuntimeContext:
+    context = get_tool_runtime_context()
+    if context is None or context.storage_path is None:
+        raise AtlassianError(
+            code="attachment_context_unavailable",
+            message="Attachment uploads require a conversation with MindRoom attachment storage.",
+        )
+    return context
+
+
+def _load_context_attachment(
+    context: ToolRuntimeContext,
+    attachment_id: str,
+    *,
+    filename_override: str | None = None,
+) -> tuple[str, bytes, str]:
+    source_id, upload_name = _attachment_upload_args(attachment_id, filename_override)
+    record = resolve_context_attachment_record(context, source_id)
+    if not isinstance(record, str):
+        limit_label = "Atlassian upload"
+        payload, error = read_context_attachment(
+            context,
+            source_id,
+            byte_limit=RETAINED_MEDIA_MAX_BYTES,
+            limit_label=limit_label,
+        )
+        if payload is not None:
+            upload_name = upload_name or _sanitized_filename(record.filename) or record.attachment_id
+            return upload_name, payload, _mime_type(record.mime_type, upload_name)
+        # The shared reader returns display text, including for a file that grew past the limit during the read.
+        if error and error.startswith(f"Attachment {record.attachment_id} exceeds {limit_label} size limit"):
+            raise AtlassianError(
+                code="attachment_too_large",
+                message=f"The attachment exceeds MindRoom's {RETAINED_MEDIA_MAX_BYTES}-byte upload limit.",
+                max_bytes=RETAINED_MEDIA_MAX_BYTES,
+            )
+    raise AtlassianError(
+        code="attachment_unavailable",
+        message="Use an attachment available in this conversation that has a stored file.",
+    )
 
 
 def _attachment_kind(mime_type: str) -> Literal["audio", "file", "image", "video"]:
@@ -819,10 +873,43 @@ class AtlassianToolkit(Toolkit):
 
         return transition_issue
 
+    def _jira_upload_op(self, issue_key: str | None, attachment_id: str | None, filename: str | None) -> _Operation:
+        key = _issue_key(issue_key)
+        source_id, _ = _attachment_upload_args(attachment_id, filename)
+        context = _attachment_upload_context()
+
+        async def upload(access_token: str, site: AtlassianSite) -> dict[str, object]:
+            await self._require_issue_space(access_token, site, key)
+            file = await asyncio.to_thread(_load_context_attachment, context, source_id, filename_override=filename)
+            items = await upload_multipart(
+                access_token,
+                site,
+                "jira",
+                "POST",
+                f"/rest/api/3/issue/{key}/attachments",
+                files={"file": file},
+                extra_headers={"X-Atlassian-Token": "no-check"},
+            )
+            if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+                raise AtlassianError(code="invalid_response", message="Jira did not return the uploaded attachment.")
+            item = items[0]
+            return {
+                "issue": _issue_reference({"key": key}, site),
+                "attachment": {
+                    "id": item.get("id"),
+                    "filename": item.get("filename"),
+                    "mime_type": item.get("mimeType"),
+                    "size_bytes": item.get("size"),
+                    "created": item.get("created"),
+                },
+            }
+
+        return upload
+
     @tool(offer_background_after=False, offer_output_path=False)
     async def jira_write(
         self,
-        action: Literal["create", "update", "comment", "transition"],
+        action: Literal["create", "update", "comment", "transition", "upload_attachment"],
         project_key: str | None = None,
         issue_key: str | None = None,
         summary: str | None = None,
@@ -831,16 +918,19 @@ class AtlassianToolkit(Toolkit):
         fields: dict | None = None,
         comment: str | None = None,
         transition: str | None = None,
+        attachment_id: str | None = None,
+        filename: str | None = None,
     ) -> str:
-        """Create, update, comment on, or transition a Jira issue.
+        """Create, update, comment on, transition, or attach a file to a Jira issue.
 
         - `create`: `project_key`, `summary` (optional: `issue_type` defaults to "Task", `description`, `fields`).
         - `update`: `issue_key` and at least one of `summary`, `description`, or `fields`.
         - `comment`: `issue_key`, `comment`.
         - `transition`: `issue_key`, `transition`.
+        - `upload_attachment`: `issue_key`, `attachment_id` (optional: `filename`).
 
         Args:
-            action: Write operation (`create`, `update`, `comment`, or `transition`).
+            action: Write operation.
             project_key: Project key such as PROJ.
             issue_key: Issue key such as PROJ-123, or a numeric issue ID.
             summary: Issue summary line.
@@ -849,6 +939,8 @@ class AtlassianToolkit(Toolkit):
             fields: Additional Jira fields keyed by field ID, for example {"labels": ["docs"]}.
             comment: Plain-text comment; blank lines separate paragraphs.
             transition: Transition ID from jira_read(action="get") such as "31", or a transition or target status name.
+            attachment_id: MindRoom context attachment ID (att_...), not a file path.
+            filename: Optional name to use instead of the attachment's stored filename.
 
         """
         return await self._dispatch(
@@ -865,6 +957,10 @@ class AtlassianToolkit(Toolkit):
                 ),
                 "comment": (("issue_key", "comment"), lambda: self._jira_comment_op(issue_key, comment)),
                 "transition": (("issue_key", "transition"), lambda: self._jira_transition_op(issue_key, transition)),
+                "upload_attachment": (
+                    ("issue_key", "attachment_id", "filename"),
+                    lambda: self._jira_upload_op(issue_key, attachment_id, filename),
+                ),
             },
             {
                 "project_key": project_key,
@@ -875,6 +971,8 @@ class AtlassianToolkit(Toolkit):
                 "fields": fields,
                 "comment": comment,
                 "transition": transition,
+                "attachment_id": attachment_id,
+                "filename": filename,
             },
         )
 
@@ -1103,7 +1201,7 @@ class AtlassianToolkit(Toolkit):
         self,
         space_key: str | None,
         title: str | None,
-        body_storage: str,
+        body_storage: str | None,
         parent_page_id: str | None,
     ) -> _Operation:
         if not isinstance(space_key, str) or not CONFLUENCE_SPACE_KEY_PATTERN.fullmatch(space_key):
@@ -1165,7 +1263,7 @@ class AtlassianToolkit(Toolkit):
         self,
         page_id: str | None,
         title: str | None,
-        body_storage: str,
+        body_storage: str | None,
         version_number: int | None,
         version_message: str | None,
     ) -> _Operation:
@@ -1198,7 +1296,7 @@ class AtlassianToolkit(Toolkit):
 
         return update
 
-    def _confluence_comment_op(self, page_id: str | None, body_storage: str) -> _Operation:
+    def _confluence_comment_op(self, page_id: str | None, body_storage: str | None) -> _Operation:
         page = _page_id(page_id)
         body = {"pageId": page, "body": _storage_body(_required_text(body_storage, "body_storage"))}
 
@@ -1218,26 +1316,77 @@ class AtlassianToolkit(Toolkit):
 
         return add_comment
 
+    def _confluence_upload_op(
+        self,
+        page_id: str | None,
+        attachment_id: str | None,
+        filename: str | None,
+        comment: str | None,
+        *,
+        replace: bool | None,
+    ) -> _Operation:
+        page = _page_id(page_id)
+        source_id, _ = _attachment_upload_args(attachment_id, filename)
+        comment_text = _required_text(comment, "comment") if comment is not None else None
+        if replace is not None and not isinstance(replace, bool):
+            msg = "replace must be a boolean."
+            raise _InvalidArgumentError(msg)
+        context = _attachment_upload_context()
+        # Confluence requires minorEdit, even when no attachment comment is sent.
+        fields = {"minorEdit": "false"}
+        if comment_text is not None:
+            fields["comment"] = comment_text
+
+        async def upload(access_token: str, site: AtlassianSite) -> dict[str, object]:
+            await self._require_page_space(access_token, site, page)
+            file = await asyncio.to_thread(_load_context_attachment, context, source_id, filename_override=filename)
+            response = await upload_multipart(
+                access_token,
+                site,
+                "confluence",
+                "PUT" if replace else "POST",
+                f"/wiki/rest/api/content/{page}/child/attachment",
+                files={"file": file},
+                data=fields,
+                extra_headers={"X-Atlassian-Token": "nocheck"},
+            )
+            items = _mapping(response).get("results")
+            if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+                raise AtlassianError(
+                    code="invalid_response",
+                    message="Confluence did not return the uploaded attachment.",
+                )
+            return {"page_id": page, "attachment": _attachment_summary(items[0])}
+
+        return upload
+
     @tool(offer_background_after=False, offer_output_path=False)
     async def confluence_write(
         self,
-        action: Literal["create", "update", "comment"],
-        body_storage: str,
+        action: Literal["create", "update", "comment", "upload_attachment"],
+        body_storage: str | None = None,
         space_key: str | None = None,
         page_id: str | None = None,
         title: str | None = None,
         parent_page_id: str | None = None,
         version_number: int | None = None,
         version_message: str | None = None,
+        attachment_id: str | None = None,
+        filename: str | None = None,
+        comment: str | None = None,
+        replace: bool | None = None,
     ) -> str:
-        """Create, update, or comment on a Confluence page.
+        """Create, update, comment on, or attach a file to a Confluence page.
 
         - `create`: `space_key`, `title`, `body_storage` (optional: `parent_page_id`).
         - `update`: `page_id`, `title`, `body_storage`, `version_number` (optional: `version_message`).
         - `comment`: `page_id`, `body_storage`.
+        - `upload_attachment`: `page_id`, `attachment_id` (optional: `filename`, `comment`, `replace`).
+
+        Embed an attached image in `body_storage` with `<ac:image><ri:attachment ri:filename="..." /></ac:image>`.
 
         Args:
-            action: Write operation (`create`, `update`, or `comment`).
+            action: Write operation.
             body_storage: Page or comment body in Confluence storage format (XHTML), for example "<p>Hello</p>".
             space_key: Key of the space to create the page in, such as DOCS.
             page_id: Numeric Confluence page ID.
@@ -1245,6 +1394,10 @@ class AtlassianToolkit(Toolkit):
             parent_page_id: Optional numeric ID of the parent page for `create`.
             version_number: Page's current version number from confluence_read(action="get") plus one (for `update`).
             version_message: Optional change note stored with the new version (for `update`).
+            attachment_id: MindRoom context attachment ID (att_...), not a file path.
+            filename: Optional name to use instead of the attachment's stored filename.
+            comment: Plain-text attachment comment (for `upload_attachment` only).
+            replace: If true, upload a new version of an existing same-name attachment, or create it if absent.
 
         """
         return await self._dispatch(
@@ -1252,11 +1405,11 @@ class AtlassianToolkit(Toolkit):
             action,
             {
                 "create": (
-                    ("space_key", "title", "parent_page_id"),
+                    ("space_key", "title", "body_storage", "parent_page_id"),
                     lambda: self._confluence_create_op(space_key, title, body_storage, parent_page_id),
                 ),
                 "update": (
-                    ("page_id", "title", "version_number", "version_message"),
+                    ("page_id", "title", "body_storage", "version_number", "version_message"),
                     lambda: self._confluence_update_op(
                         page_id,
                         title,
@@ -1265,15 +1418,24 @@ class AtlassianToolkit(Toolkit):
                         version_message,
                     ),
                 ),
-                "comment": (("page_id",), lambda: self._confluence_comment_op(page_id, body_storage)),
+                "comment": (("page_id", "body_storage"), lambda: self._confluence_comment_op(page_id, body_storage)),
+                "upload_attachment": (
+                    ("page_id", "attachment_id", "filename", "comment", "replace"),
+                    lambda: self._confluence_upload_op(page_id, attachment_id, filename, comment, replace=replace),
+                ),
             },
             {
+                "body_storage": body_storage,
                 "space_key": space_key,
                 "page_id": page_id,
                 "title": title,
                 "parent_page_id": parent_page_id,
                 "version_number": version_number,
                 "version_message": version_message,
+                "attachment_id": attachment_id,
+                "filename": filename,
+                "comment": comment,
+                "replace": replace,
             },
             hints={"create": {"page_id": "Use parent_page_id to create a child page."}},
         )
