@@ -153,6 +153,7 @@ def _live_bot(config: Config) -> SimpleNamespace:
         running=True,
         client=object(),
         first_sync_complete=True,
+        observes_room_members=True,
         accepting_work=True,
         ingestion_quiesced=False,
         matrix_id=MatrixID.parse("@research.live:example.org"),
@@ -184,11 +185,11 @@ async def test_owned_agents_waits_for_applied_ownership(ownership_client: httpx.
         (None, None),
         ("running", False),
         ("client", None),
-        ("first_sync_complete", False),
+        ("observes_room_members", False),  # First sync completed, but the receive loop exited.
         ("accepting_work", False),
         ("ingestion_quiesced", True),
     ],
-    ids=["missing", "not-running", "no-client", "first-sync-pending", "draining", "ingestion-quiesced"],
+    ids=["missing", "not-running", "no-client", "receive-loop-backoff", "draining", "ingestion-quiesced"],
 )
 async def test_owned_agents_retries_unready_owned_agents(
     ownership_client: httpx.AsyncClient,

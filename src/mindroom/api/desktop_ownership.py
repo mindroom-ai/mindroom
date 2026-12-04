@@ -76,7 +76,7 @@ def _discover_owned_agents(
             or bot is None
             or not bot.running
             or bot.client is None
-            or not bot.first_sync_complete
+            or not bot.observes_room_members
             or not bot.accepting_work
             or bot.ingestion_quiesced
         ):
