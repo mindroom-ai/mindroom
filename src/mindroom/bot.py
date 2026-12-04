@@ -6,6 +6,7 @@ import asyncio
 import random
 import time
 from contextvars import Context
+from dataclasses import asdict
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
@@ -1597,8 +1598,13 @@ class AgentBot:
         self._last_delivery_recovery_busy_prompt_rooms = outcome.busy_attempted_prompt_rooms
         if outcome.recovered:
             self.logger.info("Resent unacknowledged deliveries", deliveries=outcome.recovered)
-        if not outcome.complete:
-            self.logger.warning("Deliveries still unsent after recovery", deliveries=outcome.failed)
+        stuck = [item for item in outcome.unsent if item.reason != "busy"]
+        if stuck:
+            self.logger.warning(
+                "Deliveries still unsent after recovery",
+                deliveries=len(stuck),
+                stuck=[{key: str(value) for key, value in asdict(item).items() if value is not None} for item in stuck],
+            )
         return outcome.complete
 
     def _schedule_delivery_recovery(self) -> None:
