@@ -67,6 +67,8 @@ def _owed_json(owed: OwedWrite | None) -> str | None:
     payload: dict[str, Any] = {"span_id": owed.span_id, "note": owed.note, "text": owed.text}
     if owed.error_info is not None:
         payload["error_info"] = dict(owed.error_info)
+    if owed.silent_schedule is not None:
+        payload["silent_schedule"] = dict(owed.silent_schedule)
     return json.dumps(
         payload,
         separators=(",", ":"),
@@ -84,11 +86,13 @@ def _owed(stored: object) -> OwedWrite | None:
     data = cast("dict[str, object]", raw)
     text = data.get("text")
     raw_error_info = data.get("error_info")
+    raw_schedule = data.get("silent_schedule")
     return OwedWrite(
         span_id=str(data["span_id"]),
         note=NoteKind(str(data["note"])),
         text=text if isinstance(text, str) else None,
         error_info=dict(raw_error_info) if isinstance(raw_error_info, dict) else None,
+        silent_schedule=dict(raw_schedule) if isinstance(raw_schedule, dict) else None,
     )
 
 

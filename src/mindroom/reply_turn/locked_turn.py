@@ -636,6 +636,8 @@ class LockedTurns:
         telemetry: TurnTelemetry | None = None,
     ) -> ResponseLifecycle:
         """Build one request's response lifecycle, with the identity its hooks and delivery carry."""
+        if (handle := current_span()) is not None:
+            handle.silent_schedule = request.silent_schedule
         return ResponseLifecycle(
             ResponseLifecycleDeps(
                 response_hooks=self.deps.delivery_gateway.deps.response_hooks,
@@ -650,6 +652,7 @@ class LockedTurns:
                 turn_id=request.turn_id,
                 participating_agent_names=request.participating_agent_names or (self.deps.agent_name,),
                 contact_turn=request.contact is not None,
+                silent_schedule=request.silent_schedule,
             ),
             pipeline_timing=request.pipeline_timing,
             telemetry=telemetry,

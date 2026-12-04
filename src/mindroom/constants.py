@@ -1154,6 +1154,9 @@ PER_FIRE_THREAD_ROOT_EVENT_ID_KEY = "com.mindroom.per_fire_thread_root_event_id"
 SCHEDULED_HISTORY_LIMIT_KEY = "com.mindroom.history_limit"
 SCHEDULED_MODEL_KEY = "com.mindroom.scheduled_model"
 SILENT_SCHEDULE_EVENT_TYPE = "io.mindroom.scheduled.trigger"
+SILENT_SCHEDULE_RUN_EVENT_TYPE = "io.mindroom.scheduled.run"
+SILENT_SCHEDULE_RUN_CONTENT_KEY = "io.mindroom.scheduled_run"
+SILENT_SCHEDULE_CLEARTEXT_KEY = "io.mindroom.silent_scheduled"
 # The hidden event a room's steward sends to the responder it selected for a message that names nobody.
 # Its content holds, under this same key, the responder's Matrix ID as `entity`, optional team member IDs as `entities`, the person's events as
 # `event_ids` (the answer replies to the last), and the thread the answer belongs in as `thread_id`.

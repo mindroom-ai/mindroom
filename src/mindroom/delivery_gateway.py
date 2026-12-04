@@ -7,6 +7,7 @@ import json
 import time
 from collections.abc import Mapping
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from html import escape as html_escape
@@ -19,6 +20,7 @@ import nio
 from mindroom import constants, interactive
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, model_payload
+from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTE_EVENT_TYPE, SKIP_MENTIONS_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.error_handling import describe_reply_error, model_error_labels, with_error_fallback
@@ -76,6 +78,8 @@ from mindroom.matrix.large_messages import (
     MatrixEventTooLargeError,
     MatrixSidecarUploadError,
     fit_reasoning_to_ordinary_event,
+    fit_silent_run_content,
+    fits_one_event,
     prepare_large_message,
 )
 from mindroom.matrix.mentions import room_message_formatter
@@ -135,7 +139,7 @@ from mindroom.streaming import (
     send_streaming_response,
     stream_progress_edits,
 )
-from mindroom.tool_system.events import tool_markers_in_text
+from mindroom.tool_system.events import build_tool_trace_content, tool_markers_in_text
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
@@ -154,7 +158,7 @@ if TYPE_CHECKING:
         CompactionOutcome,
         PendingIdleCompaction,
     )
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks import MessageEnvelope, ResponseDraft
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.response_lifecycle import ResponseHookService
     from mindroom.response_sources import ResponseSources
@@ -293,6 +297,7 @@ def _ensure_terminal_ai_run_metadata(
     edited_existing: bool,
     stream: StreamCompletion | None,
     runtime_paths: RuntimePaths,
+    required: bool = False,
 ) -> None:
     """Guarantee that a finalized write never leaves ``io.mindroom.ai_run`` status-less or drops an earlier one."""
     ai_run = extra_content.get(constants.AI_RUN_METADATA_KEY)
@@ -310,8 +315,10 @@ def _ensure_terminal_ai_run_metadata(
             elif model is not None:
                 ai_run = {"model": model, **ai_run}
             ai_run = {**ai_run, "status": status}
-    elif edited_existing or (
-        stream is not None and (reply_model is not None or provisional is not None or failure is not None)
+    elif (
+        required
+        or edited_existing
+        or (stream is not None and (reply_model is not None or provisional is not None or failure is not None))
     ):
         extra_content.update(
             build_terminal_note_ai_run_metadata_content(
@@ -334,6 +341,41 @@ def _ensure_terminal_ai_run_metadata(
             ).to_wire(fallback=failure.text.strip())
     if isinstance(ai_run, dict):
         extra_content[constants.AI_RUN_METADATA_KEY] = ai_run
+
+
+type _SilentRunSnapshot = tuple[tuple[ToolTraceEntry, ...], dict[str, Any]]
+
+
+def _capture_silent_run(request: FinalDeliveryRequest) -> _SilentRunSnapshot:
+    """Capture data for the audit only, before a hook can change or suppress its presentation."""
+    if request.identity.silent_schedule is None:
+        return (), {}
+    stream = request.stream_completion
+    trace = stream.span.tool_trace if stream is not None else tuple(request.tool_trace or ())
+    trace = deepcopy(trace + request.hidden_tool_trace)
+    ai_run = (request.extra_content or {}).get(constants.AI_RUN_METADATA_KEY)
+    return trace, {constants.AI_RUN_METADATA_KEY: deepcopy(ai_run)} if isinstance(ai_run, dict) else {}
+
+
+async def _silent_run_trace(handle: SpanHandle, captured: tuple[ToolTraceEntry, ...]) -> dict[str, object]:
+    """Merge journaled executions with the outcomes and extra calls captured in the presentation."""
+    durable = await handle.runtime.reply_tool_calls(handle.reply_id)
+    known = {
+        (entry.tool_name, entry.tool_call_id): i for i, entry in enumerate(durable) if entry.tool_call_id is not None
+    }
+    trace = list(durable)
+    for entry in (*render_body(handle.base)[1], *captured):
+        if entry.tool_call_id is not None:
+            key = (entry.tool_name, entry.tool_call_id)
+            if (index := known.get(key)) is not None:
+                if trace[index].type == "tool_call_started" and entry.type == "tool_call_completed":
+                    trace[index] = entry
+                continue
+            known[key] = len(trace)
+        elif entry in trace:
+            continue
+        trace.append(entry)
+    return build_tool_trace_content(trace) or {}
 
 
 @dataclass(frozen=True)
@@ -421,6 +463,7 @@ class ResponseIdentity:
     participating_agent_names: tuple[str, ...] = ()
     # Set for a contact turn, whose answer is never shown.
     contact_turn: bool = False
+    silent_schedule: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -472,6 +515,7 @@ class FinalDeliveryRequest:  # noqa: D101
     extra_content: dict[str, Any] | None = None
     skip_mentions: bool = False
     live_checkpoint: Mapping[str, Any] | None = None
+    hidden_tool_trace: tuple[ToolTraceEntry, ...] = ()
     stream_completion: StreamCompletion | None = None
     allow_new_terminal_message: Callable[[], bool] | None = None
 
@@ -736,6 +780,7 @@ class DeliveryGateway:
             claimed.room_id,
             FrozenContent(content),
             operation=operation,
+            message_type=claimed.event_type,
             transaction_id=transaction_id,
             transient_failure_recoverable=True,
         )
@@ -856,6 +901,15 @@ class DeliveryGateway:
         """Use the same writer and exact locks for recovery and normal delivery."""
         return self._response_delivery(self._send_claimed_event, handoff=None)
 
+    def _silent_run_worker(self) -> MatrixDeliveryWorker:
+        """Audit rows use the same outbox but do not project or complete a visible response."""
+        return replace(
+            self._recovery_worker(),
+            event_type=constants.SILENT_SCHEDULE_RUN_EVENT_TYPE,
+            completes_turns=False,
+            observe_delivered=None,
+        )
+
     async def _delivered_under_a_previous_device(self, claimed: MatrixDelivery) -> str | None:
         """Return the exact marker-bearing event an earlier device delivered."""
         client = self._ready_client()
@@ -933,12 +987,12 @@ class DeliveryGateway:
         the returned outcome, which is how the caller knows to come back.
         Nothing escapes here.
         """
-        worker = self._recovery_worker()
-        outcome = await worker.recover()
+        outcome = await self._recovery_worker().recover()
+        audit = await self._silent_run_worker().recover()
         # Debt a crash or an earlier failure left: notes owed, events to redact.
-        failed = outcome.failed
-        busy_reply_debt = 0
-        stuck = list(outcome.stuck)
+        failed = outcome.failed + audit.failed
+        busy_reply_debt = outcome.busy_reply_debt + audit.busy_reply_debt
+        stuck = [*outcome.stuck, *audit.stuck]
         for reply in await self.deps.outbox.replies.with_pending_work():
             reason = await self._settle_reply_debt(reply.reply_id, failed_deliveries=outcome.failed_deliveries)
             if reason is None:
@@ -948,7 +1002,15 @@ class DeliveryGateway:
                 busy_reply_debt += 1
             else:
                 stuck.append(StuckDelivery(reason=reason, reply_id=reply.reply_id))
-        return replace(outcome, failed=failed, busy_reply_debt=busy_reply_debt, stuck=tuple(stuck))
+        return replace(
+            outcome,
+            recovered=outcome.recovered + audit.recovered,
+            failed=failed,
+            failed_deliveries=outcome.failed_deliveries | audit.failed_deliveries,
+            busy_deliveries=outcome.busy_deliveries | audit.busy_deliveries,
+            busy_reply_debt=busy_reply_debt,
+            stuck=tuple(stuck),
+        )
 
     async def _frozen_delivery(self, delivery_id: str, stage: DeliveryStage) -> MatrixDelivery | None:
         """Find a retry that no longer needs admission or preparation as a new response."""
@@ -1094,6 +1156,10 @@ class DeliveryGateway:
         prepared. A rule that writes no row raises ``ReplyWriteRefusedError``.
         The returned event is the one the reply shows on.
         """
+        handle = write.handle
+        schedule = handle.silent_schedule if handle is not None else write.silent_schedule
+        if schedule is not None and not write.placeholder_only:
+            content[constants.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
         prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
@@ -1501,6 +1567,7 @@ class DeliveryGateway:
         model_name: str | None = None,
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
+        silent_schedule: Mapping[str, str] | None = None,
     ) -> bool:
         """Show a failed approval's note on the reply it paused; ``text`` is an error note's.
 
@@ -1540,7 +1607,14 @@ class DeliveryGateway:
                 presentation = presentation.with_turn_restrictions(turn_restrictions)
             shown = _with_note(presentation, approval_note)
             state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
-            write = approval_note_write(reply, span, shown, approval_id=approval_id, state=state)
+            write = approval_note_write(
+                reply,
+                span,
+                shown,
+                approval_id=approval_id,
+                state=state,
+                silent_schedule=silent_schedule,
+            )
             live_model = matching_handle.reply_model if matching_handle is not None else None
             model = (
                 live_model
@@ -1945,6 +2019,105 @@ class DeliveryGateway:
             **log_context,
         )
 
+    async def _prepare_silent_run(
+        self,
+        request: FinalDeliveryRequest,
+        handle: SpanHandle,
+        reply: rl.Reply | None,
+        suppression: Suppression,
+        snapshot: _SilentRunSnapshot,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Build a fitted audit for an unshown schedule; the enqueue rechecks the locked reply."""
+        source = handle.silent_schedule
+        if (
+            source is None
+            or request.identity.contact_turn
+            or suppression not in (Suppression.SILENT_NO_REPORT, Suppression.HOOK)
+            or reply is None
+            or reply.event_id is not None
+            or reply.unapplied_stop
+        ):
+            return None
+        agent_name = self.deps.agent_name
+        room_id = request.target.room_id
+        metadata: dict[str, Any] = {
+            "version": 1,
+            **source,
+            "reply_id": handle.reply_id,
+            "agent_name": agent_name,
+            "outcome": "no_report" if suppression is Suppression.SILENT_NO_REPORT else "suppressed",
+            "started_at_ms": handle.reply.created_at_ns // 1_000_000,
+            "ended_at_ms": time.time_ns() // 1_000_000,
+        }
+        if prompt := request.identity.response_envelope.body[:200]:
+            metadata["prompt_preview"] = prompt
+        captured_trace, ai_run_content = snapshot
+        _ensure_terminal_ai_run_metadata(
+            ai_run_content,
+            reply_model=handle.reply_model,
+            provisional=handle.ai_run_progress.payload(fallback_model=handle.reply_model),
+            edited_existing=False,
+            stream=request.stream_completion,
+            runtime_paths=self.deps.runtime_paths,
+            required=True,
+        )
+        content = {
+            constants.SUPPRESS_PUSH_KEY: True,
+            constants.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+            constants.SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND,
+            constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: metadata,
+            **ai_run_content,
+            **await _silent_run_trace(handle, captured_trace),
+        }
+        if thread_id := source.get("thread_id"):
+            content["m.relates_to"] = {"rel_type": "m.reference", "event_id": thread_id}
+        client = self._ready_client()
+        # Namespace the outbox identity independently of the visible reply, using its logical trigger.
+        delivery_id = str(
+            uuid5(
+                NAMESPACE_URL,
+                json.dumps([constants.SILENT_SCHEDULE_RUN_EVENT_TYPE, room_id, source["trigger_event_id"], agent_name]),
+            ),
+        )
+        frozen = matrix_delivery_payload(self.deps.outbox.principal_id, delivery_id, DeliveryStage.FINAL, content)
+        return delivery_id, fit_silent_run_content(
+            frozen,
+            fits_wire=lambda value: fits_one_event(
+                client,
+                room_id,
+                value,
+                room_encrypted=True,  # A plaintext room may enable encryption before the row retries.
+                message_type=constants.SILENT_SCHEDULE_RUN_EVENT_TYPE,
+            ),
+        )
+
+    async def _settle_silent_run(
+        self,
+        handle: SpanHandle,
+        decide: Decide,
+        delivery_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Once settled, only the frozen outbox row may retry, never the model or its tools."""
+
+        async def record() -> bool:
+            applied, enqueued = await self.deps.outbox.settle_silent_run(
+                reply_id=handle.reply_id,
+                span_id=handle.span_id,
+                author_generation=handle.runtime.generation,
+                decide=decide,
+                delivery_id=delivery_id,
+                payload=payload,
+            )
+            await handle.runtime.committed(applied, handle)
+            return enqueued
+
+        if await run_coroutine_until_complete(record()):
+            try:
+                await self._silent_run_worker().flush(delivery_id=delivery_id, stage=DeliveryStage.FINAL)
+            except Exception:
+                self.deps.logger.exception("Silent schedule audit deferred to outbox recovery", delivery_id=delivery_id)
+
     async def deliver_final(
         self,
         request: FinalDeliveryRequest,
@@ -1980,6 +2153,7 @@ class DeliveryGateway:
         if handle is None or handle.exited:
             return _refused_reply_outcome(None, request, request.tool_trace, request.extra_content)
         handle.base = handle.base.with_turn_restrictions(request.identity.response_envelope.origin.restrictions)
+        handle.silent_schedule = request.identity.silent_schedule
         streamed_answer = stream if stream is not None and (stream.span.text.strip() or handle.base.segments) else None
         if streamed_answer is not None:
             answer = await self._prepare_streamed_answer(request, handle, streamed_answer)
@@ -2128,6 +2302,7 @@ class DeliveryGateway:
             if handle.base.show_tool_calls
             else None
         )
+        snapshot = _capture_silent_run(request)
         try:
             draft = await self.deps.response_hooks.apply_before_response(
                 identity=request.identity,
@@ -2159,20 +2334,13 @@ class DeliveryGateway:
             shown = constants.without_no_report_lines(draft.response_text)
             draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
         elif suppression_reason is not None:
-            self.deps.logger.info(
-                "Response suppressed",
-                response_kind=request.identity.response_kind,
-                source_event_id=request.identity.response_envelope.source_event_id,
-                correlation_id=request.identity.correlation_id,
-                suppression_reason=suppression_reason.value,
-            )
-            return await self._end_unshown(
+            return await self._suppress_final(
+                request,
                 handle,
-                await self.deps.outbox.replies.load(handle.reply_id),
-                suppress_decision(handle),
-                ending=Suppressed(suppression_reason),
-                tool_trace=draft.tool_trace,
-                extra_content=draft.extra_content,
+                draft,
+                suppression_reason,
+                snapshot=snapshot,
+                edited_event_id=edited_event_id,
             )
 
         interactive_response = interactive.parse_and_format_interactive(draft.response_text, extract_mapping=True)
@@ -2224,6 +2392,41 @@ class DeliveryGateway:
             frozen_display=frozen,
         )
 
+    async def _suppress_final(
+        self,
+        request: FinalDeliveryRequest,
+        handle: SpanHandle,
+        draft: ResponseDraft,
+        suppression_reason: Suppression,
+        *,
+        snapshot: _SilentRunSnapshot,
+        edited_event_id: str | None,
+    ) -> FinalDeliveryOutcome:
+        """Keep suppression in force even when preparing its silent audit fails."""
+        self.deps.logger.info(
+            "Response suppressed",
+            response_kind=request.identity.response_kind,
+            source_event_id=request.identity.response_envelope.source_event_id,
+            correlation_id=request.identity.correlation_id,
+            suppression_reason=suppression_reason.value,
+        )
+        reply = await self.deps.outbox.replies.load(handle.reply_id)
+        audit = None
+        if edited_event_id is None:
+            try:
+                audit = await self._prepare_silent_run(request, handle, reply, suppression_reason, snapshot)
+            except Exception:
+                self.deps.logger.exception("Could not prepare silent schedule audit", reply_id=handle.reply_id)
+        return await self._end_unshown(
+            handle,
+            reply,
+            suppress_decision(handle),
+            ending=Suppressed(suppression_reason),
+            tool_trace=draft.tool_trace,
+            extra_content=draft.extra_content,
+            audit=audit,
+        )
+
     async def _reply_hook_failed(
         self,
         request: FinalDeliveryRequest,
@@ -2260,9 +2463,14 @@ class DeliveryGateway:
         ending: Failed | Suppressed,
         tool_trace: list[ToolTraceEntry] | None,
         extra_content: dict[str, Any] | None,
+        audit: tuple[str, dict[str, Any]] | None = None,
     ) -> FinalDeliveryOutcome:
         """End a span whose answer is not shown; the outcome names what the reply showed before, if anything."""
-        await self.end_reply_span(handle, decide)
+        if audit is None:
+            await self.end_reply_span(handle, decide)
+        else:
+            await self._settle_silent_run(handle, decide, *audit)
+            await self.settle_reply_debt(handle.reply_id)
         event_id = None if reply is None or reply.placeholder_only else reply.event_id
         return FinalDeliveryOutcome(
             ending=ending,

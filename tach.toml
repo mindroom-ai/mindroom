@@ -682,6 +682,7 @@ depends_on = [
     "mindroom.response_sources",
     "mindroom.stop",
     "mindroom.tool_system.call_record",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.events",
     "mindroom.tool_system.tool_function",
     "mindroom.background_tasks",
@@ -4662,6 +4663,7 @@ depends_on = [
 path = "mindroom.delivery_gateway"
 depends_on = [
     "mindroom.ai_run_metadata",
+    "mindroom.background_tasks",
     "mindroom.live_frames.frames",
     "mindroom.matrix.provenance",
     "mindroom.response_lifecycle",
@@ -8910,6 +8912,7 @@ visibility = [
     "mindroom.agent_loop",
     "mindroom.approval.plugin_decisions",
     "mindroom.providers.registry",
+    "mindroom.reply_scope",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.invocation",
     "mindroom.tool_system.runtime_context",

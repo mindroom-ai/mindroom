@@ -16,7 +16,13 @@ import pytest
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.constants import SKIP_MENTIONS_KEY, STREAM_STATUS_KEY, SUPPRESS_PUSH_KEY
+from mindroom.constants import (
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_RUN_EVENT_TYPE,
+    SKIP_MENTIONS_KEY,
+    STREAM_STATUS_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, ResponseIdentity
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -290,6 +296,8 @@ def test_encryption_visible_metadata_hoists_suppress_push_only_when_true(monkeyp
     assert encryption_visible_metadata({}) == {}
     assert encryption_visible_metadata({SUPPRESS_PUSH_KEY: False}) == {}
     assert encryption_visible_metadata({SUPPRESS_PUSH_KEY: "true"}) == {}
+    assert encryption_visible_metadata({SUPPRESS_PUSH_KEY: True}) == {SUPPRESS_PUSH_KEY: True}
+    assert encryption_visible_metadata({SILENT_SCHEDULE_CLEARTEXT_KEY: "true"}) == {}
 
     def fake_encrypt(
         _client: nio.AsyncClient,
@@ -303,11 +311,11 @@ def test_encryption_visible_metadata_hoists_suppress_push_only_when_true(monkeyp
     client = MindRoomAsyncClient("https://example.com", "@mindroom_agent:example.com")
     event_type, encrypted = client.encrypt(
         "!room:example.com",
-        "m.room.message",
-        {"msgtype": "m.text", "body": "working", SUPPRESS_PUSH_KEY: True},
+        SILENT_SCHEDULE_RUN_EVENT_TYPE,
+        {SUPPRESS_PUSH_KEY: True, SILENT_SCHEDULE_CLEARTEXT_KEY: True},
     )
     assert event_type == "m.room.encrypted"
-    assert encrypted[SUPPRESS_PUSH_KEY] is True
+    assert encrypted[SUPPRESS_PUSH_KEY] is encrypted[SILENT_SCHEDULE_CLEARTEXT_KEY] is True
 
 
 @pytest.mark.asyncio
