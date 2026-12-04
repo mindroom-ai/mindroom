@@ -7159,6 +7159,7 @@ visibility = ["mindroom.cli.desktop", "mindroom.desktop.native_host"]
 [[modules]]
 path = "mindroom.desktop.configuration"
 depends_on = [
+    "mindroom.config.personal_agents",
     "mindroom.desktop.protocol",
     "mindroom.matrix.device_identity",
 ]

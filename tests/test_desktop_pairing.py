@@ -22,10 +22,16 @@ from mindroom.commands.desktop_commands import DesktopCommandScope, desktop_room
 from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import Command, CommandType
 from mindroom.config.generated_agents import GeneratedAgentInfo
+from mindroom.config.personal_agents import (
+    CreatedAgentEntry,
+    GeneratedAgentEdits,
+    PersonalAgentRoster,
+    personal_agent_roster_path,
+)
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.desktop.credentials import load_desktop_credentials, save_desktop_credentials
-from mindroom.desktop.identity import DesktopIdentityError
+from mindroom.desktop.identity import DesktopControllerIdentity, DesktopIdentityError
 from mindroom.desktop.pairing import (
     DesktopPairingError,
     claim_desktop_pairing,
@@ -69,6 +75,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.main import Config
+    from mindroom.constants import RuntimePaths
 
 
 def test_pairing_binds_claim_and_confirmation_to_requester_agent(tmp_path: Path) -> None:
@@ -1805,6 +1812,125 @@ async def test_legacy_dedicated_bridge_account_claim_requires_ownership_only_for
         ),
     )
     assert sent == []
+
+
+_OWNER = "@owner:example.org"
+_REVOKED_CO_OWNER = "@former:example.org"
+_NEW_CO_OWNER = "@new-owner:example.org"
+
+
+@pytest.fixture
+def stale_desktop_config(tmp_path: Path) -> tuple[RuntimePaths, Config]:
+    """Load the old generated agent while the roster on disk already has the new owners."""
+    paths = test_runtime_paths(tmp_path)
+    base_config = _desktop_config(paths)
+    base_config.agents["computer"].created_agents_per_owner = 1
+    entry = CreatedAgentEntry(
+        agent_name="research",
+        creator="computer",
+        owner=_OWNER,
+        co_owners=[_REVOKED_CO_OWNER],
+        edits=GeneratedAgentEdits(),
+    )
+    applied_roster = PersonalAgentRoster(created=[entry])
+    config = validate_config_with_runtime(base_config.authored_model_dump(), paths, roster=applied_roster)
+    roster = PersonalAgentRoster(created=[entry.model_copy(update={"co_owners": [_NEW_CO_OWNER]})])
+    path = personal_agent_roster_path(paths)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(roster.model_dump_json(), encoding="utf-8")
+    assert config.generated_agent_owners("research") == (_OWNER, _REVOKED_CO_OWNER)
+    return paths, config
+
+
+@pytest.mark.parametrize("roster_override", [None, "{}", "not JSON"], ids=["revoked", "missing-entry", "corrupt"])
+def test_desktop_commands_check_live_roster_before_reload(
+    stale_desktop_config: tuple[RuntimePaths, Config],
+    roster_override: str | None,
+) -> None:
+    """Only owners in both snapshots may pair; former owners can still disconnect."""
+    paths, config = stale_desktop_config
+    if roster_override is not None:
+        personal_agent_roster_path(paths).write_text(roster_override, encoding="utf-8")
+    controller = DesktopControllerIdentity("research", "@mindroom_research:example.org", "AGENT", "agent-key")
+    scope = DesktopCommandScope(config, paths, "research", _REVOKED_CO_OWNER, lambda _name: controller)
+    for args in ("setup", "rotate", "status", "confirm code verification"):
+        assert "Only this agent's owners" in handle_desktop_command(args, scope=scope)
+    new_scope = replace(scope, requester_id=_NEW_CO_OWNER)
+    assert "Only this agent's owners" in handle_desktop_command("setup", scope=new_scope)
+    if roster_override is None:
+        assert "Desktop pairing started" in handle_desktop_command("setup", scope=replace(scope, requester_id=_OWNER))
+
+    manager = get_runtime_credentials_manager(paths)
+    stored = {"device_user_id": _REVOKED_CO_OWNER, "device_id": "OLD", "device_ed25519": "old-key"}
+    save_desktop_credentials(manager, stored, requester_id=_REVOKED_CO_OWNER, agent_name="research")
+    assert "Desktop disconnected" in handle_desktop_command("disconnect confirm", scope=scope)
+    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name="research") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["setup", "self-claim", "bridge-claim", "confirm"])
+async def test_olm_pairing_checks_live_roster_before_reload(
+    stale_desktop_config: tuple[RuntimePaths, Config],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """Reject setup, both claim modes, and confirmation by a removed co-owner."""
+    paths, config = stale_desktop_config
+    agent = "research"
+    bridge = "@bridge:example.org"
+    devices = {
+        _REVOKED_CO_OWNER: {"CHAT": _olm_device("chat-key"), "LOCAL": _olm_device("local-key")},
+        bridge: {"LOCAL": _olm_device("local-key")},
+    }
+    receiver, sent = _olm_receiver(paths, monkeypatch, devices=devices, agent_name=agent, config=config)
+    sender, device, key = _REVOKED_CO_OWNER, "CHAT", "chat-key"
+    if operation == "setup":
+        event_type = DESKTOP_SETUP_REQUEST_EVENT_TYPE
+        content = DesktopSetupRequest(nonce="revoked-setup-01234", agent_name=agent).to_content()
+    else:
+        initiator = {} if operation == "bridge-claim" else {"initiator_device_id": device, "initiator_ed25519": key}
+        pending = create_desktop_pairing(paths, requester_id=_REVOKED_CO_OWNER, agent_name=agent, **initiator)
+        if operation == "confirm":
+            claim_desktop_pairing(
+                paths,
+                token=pending.token,
+                agent_name=agent,
+                device_user_id=sender,
+                device_id="LOCAL",
+                device_ed25519="local-key",
+            )
+            event_type = DESKTOP_PAIRING_CONFIRM_EVENT_TYPE
+            content = DesktopPairingConfirm(
+                nonce="revoked-confirm-01234",
+                token=pending.token,
+                verification=desktop_pairing_verification(pending.token, "local-key"),
+                device_id="LOCAL",
+                device_ed25519="local-key",
+            ).to_content()
+        else:
+            sender = bridge if operation == "bridge-claim" else sender
+            device, key = "LOCAL", "local-key"
+            event_type = DESKTOP_PAIRING_CLAIM_EVENT_TYPE
+            content = DesktopPairingClaim(pending.token).to_content()
+    event = _olm_event(sender=sender, device_id=device, ed25519=key, event_type=event_type, content=content)
+    await receiver.on_event(event)
+    assert sent == []
+
+    manager = get_runtime_credentials_manager(paths)
+    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) is None
+    stored = {"device_user_id": _REVOKED_CO_OWNER, "device_id": "OLD", "device_ed25519": "old-key"}
+    save_desktop_credentials(manager, stored, requester_id=_REVOKED_CO_OWNER, agent_name=agent)
+    await receiver.on_event(
+        _olm_event(
+            sender=_REVOKED_CO_OWNER,
+            device_id="CHAT",
+            ed25519="chat-key",
+            event_type=DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+            content=DesktopDisconnectRequest(nonce="revoked-disconnect-01234", agent_name=agent).to_content(),
+        ),
+    )
+    assert DesktopDisconnectConfirmed.from_content(sent.pop()[2]).ok
+    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) is None
 
 
 @pytest.mark.asyncio

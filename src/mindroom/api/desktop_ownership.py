@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 router = APIRouter(tags=["Desktop"])
 OWNED_AGENTS_PATH = "/v1/desktop/owned-agents"
+_NOT_READY_DETAIL = "Desktop agents are not ready yet. Please retry."
 
 
 class OwnedDesktopAgent(BaseModel):
@@ -59,6 +60,10 @@ def _discover_owned_agents(
             if _can_pair(config, name, user_id)
         ]
 
+    # A pending reload may introduce an agent the current snapshot cannot enumerate yet.
+    if embedded.response_admission_gate.closed or embedded.config_reload_status().status in {"unavailable", "pending"}:
+        raise HTTPException(503, _NOT_READY_DETAIL)
+
     agents = []
     for name in config.agents:
         bot = embedded.agent_bot(name)
@@ -95,7 +100,7 @@ def _discover_owned_agents(
             or bot.ingestion_quiesced
         ):
             # A 200 omission looks like a stable lack of ownership to clients.
-            raise HTTPException(503, "Desktop agents are not ready yet. Please retry.")
+            raise HTTPException(503, _NOT_READY_DETAIL)
         agents.append(OwnedDesktopAgent(user_id=bot.matrix_id.full_id, agent_name=name))
     return agents
 

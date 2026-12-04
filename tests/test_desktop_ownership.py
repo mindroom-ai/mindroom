@@ -21,9 +21,11 @@ from mindroom.config.personal_agents import (
     PersonalAgentRoster,
     PersonalAgentRosterEntry,
 )
+from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.identity import MatrixID
+from mindroom.response_admission import ResponseAdmissionGate
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime
 
@@ -158,6 +160,44 @@ def _live_bot(config: Config) -> SimpleNamespace:
         ingestion_quiesced=False,
         matrix_id=MatrixID.parse("@research.live:example.org"),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("closed", "status", "requester"),
+    [
+        (True, ConfigReloadStatus(status="applied"), _CO_OWNER),
+        (False, ConfigReloadStatus(status="pending"), "@new-owner:example.org"),
+        (False, ConfigReloadStatus(status="unavailable"), "@new-owner:example.org"),
+    ],
+    ids=["admission-closed", "reload-pending", "reload-unavailable"],
+)
+async def test_owned_agents_retries_until_runtime_is_ready(
+    ownership_client: httpx.AsyncClient,
+    status: ConfigReloadStatus,
+    requester: str,
+    *,
+    closed: bool,
+) -> None:
+    """Synced bots and an old snapshot cannot signal success during startup or reload."""
+    config = require_api_state(app).snapshot.runtime_config
+    assert config is not None
+    gate = ResponseAdmissionGate()
+    if closed:
+        gate.close()
+    bind_test_embedded_runtime(
+        app,
+        agent_bot={"research": _live_bot(config)}.get,
+        response_admission_gate=gate,
+        config_reload_status=lambda: status,
+    )
+
+    with aioresponses() as upstream:
+        upstream.get(_USERINFO_URL, payload={"sub": requester})
+        response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Desktop agents are not ready yet. Please retry."}
+    assert response.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.asyncio
