@@ -210,12 +210,16 @@ A `ToolBatchCall` has a `tool_call_id`, `tool_name`, zero-based original `index`
 You can decline a call with `call.decline(reason)` or raise its `stage` with `call.set_stage(non_negative_integer)`, but you cannot add calls or rewrite their arguments.
 Hooks run in priority order; each sees the earlier hooks' decisions, cannot reverse a decline or change its `decline_reason`, and can only raise a stage.
 If a planner fails, times out, or makes an invalid plan, the remaining calls are declined with a generic reason, and no later planner runs.
+Reaching the hook recursion limit also declines the batch rather than letting it run without planning.
 Declined calls use their tool budget slots, return failed results, and skip per-call hooks and failure-breaker accounting.
 
-Calls default to stage `0`; calls in the same stage can run concurrently, and higher-numbered stages wait for lower ones to finish.
-Stages are numeric waves, not a dependency graph: a tool error does not prevent a later wave.
+Calls default to stage `0`, and calls in the same stage can run concurrently.
+Later stages wait for earlier provider-facing calls to return, not for any detached background jobs they started to finish.
+Stages are numeric waves, not a dependency graph: neither a tool error nor `stop_after_call` skips later stages.
 Results from an uninterrupted batch reach the model in assistant call order.
-If a wave leaves an approval or other decision pending, later waves are skipped; the model must request those calls again after resume.
+Later stages are skipped if the run itself pauses for approval or another decision, including for a delegated team member.
+Returning a managed background job handle does not pause the run.
+After resume, the model must request any skipped calls again.
 
 ### Policy
 

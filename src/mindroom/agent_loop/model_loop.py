@@ -24,6 +24,7 @@ from mindroom.agent_loop.tools import (
     answered_tool_batch,
     count_tool_failures,
     count_tool_refusals,
+    decline_planned_call,
     dispatch_tool_calls,
     failed_answer,
     failing_tool_stop_text,
@@ -518,7 +519,7 @@ async def _run_tool_batch(
             failing_tools=record.failing_tools,
         )
         if hooks.plan_tool_batch is not None and batch.planned:
-            batch = await hooks.plan_tool_batch(state, batch)
+            batch = await _plan_with_hook(hooks.plan_tool_batch, state, batch)
     _record_batch(record, batch)
     _notify_usage_updated(hooks, state)
     planned = batch.planned
@@ -544,6 +545,20 @@ async def _run_tool_batch(
     progress.paused = batch.paused or _waits_for_decision(record)
     async for event in _settle_batch(batch.answers(executed), state, progress, hooks.after_tool_batch):
         yield event
+
+
+async def _plan_with_hook(plan: PlanToolBatchHook, state: LoopState, batch: ToolBatch) -> ToolBatch:
+    try:
+        return await plan(state, batch)
+    except asyncio.CancelledError:
+        # The assistant message is already in history. Record this batch so recovery cannot match a reused call ID
+        # to an earlier execution or treat a call we never dispatched as potentially having run.
+        reason = "Tool call not executed because the run was cancelled during batch planning."
+        calls = tuple(
+            decline_planned_call(call, reason) if isinstance(call, PlannedCall) else call for call in batch.calls
+        )
+        _record_batch(state.record, replace(batch, calls=calls))
+        raise
 
 
 async def _dispatch_waves(
