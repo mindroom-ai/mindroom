@@ -1350,6 +1350,25 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dom_fallback", [False, True])
+async def test_chromium_snapshot_redacts_names_before_clipping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dom_fallback: bool,
+) -> None:
+    """Neither snapshot source leaks the prefix of a credential spanning the name cap."""
+    if dom_fallback:
+        monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", AsyncMock(return_value="timeout"))
+    prefix = "x" * 129 + " "
+    label = prefix + "sk-live-1234567890abcdef1234"
+    async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        await page.set_content(f'<button aria-label="{label}">Go</button>')
+        result = await capture_snapshot(BrowserTabState(target_id="tab-label", page=page), snapshot_format="aria")
+    button = next(el for el in result["elements"] if el["role"] == "button")
+    assert button["name"] == prefix + REDACTED_VALUE
+
+
+@pytest.mark.asyncio
 async def test_chromium_password_otp_and_secret_redaction_in_snapshot(tmp_path: Path) -> None:
     """Real Chromium masks password inputs, OTP autocomplete inputs, and secret tokens as [REDACTED]."""
     server = _LocalHtmlServer(

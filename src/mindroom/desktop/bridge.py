@@ -741,10 +741,12 @@ class DesktopBridge:
                 entry = self._controllers.get(controller_key)
                 if entry is None:
                     continue
-                scoped_response = self._response_in_observation_scope(response, controller_key)
+                scoped_response, state_id = self._scope_observation_reply(response, controller_key)
                 if not await self._send_response(scoped_response, entry.controller):
                     failed_controllers.add(controller_key)
                     continue
+                if state_id is not None:
+                    self._observations.mark_delivered(state_id, controller_key=controller_key)
                 self._journal.mark_delivered(delivery_id)
                 self._capacity_available.set()
                 progressed = True
@@ -2176,6 +2178,7 @@ class DesktopBridge:
                 step_failure = await self._run_batch_step(
                     provider,
                     command,
+                    controller_key,
                     app_id=app_id,
                     step=step,
                     index=index,
@@ -2223,6 +2226,7 @@ class DesktopBridge:
         self,
         provider: DesktopProvider,
         command: DesktopCommand,
+        controller_key: str,
         *,
         app_id: str,
         step: ResolvedBatchStep,
@@ -2251,6 +2255,7 @@ class DesktopBridge:
                 monotonic_clock=self.monotonic_clock,
                 deadline_monotonic=deadline_monotonic,
                 pinned_window_id=pinned_window_id,
+                check_wait=lambda: self._wait_for_blocked_warning(app_id, command, controller_key),
             )
         except UserInterruptedError as exc:
             action_outcome = "unknown" if exc.input_sent else ("partial" if had_side_effect else "not_sent")
@@ -2819,27 +2824,32 @@ class DesktopBridge:
     def _observation_allowed(self, app_id: str, controller_key: str) -> bool:
         return app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))
 
-    def _result_observation_outside_scope(self, result: dict[str, object], controller_key: str) -> bool:
-        state = result.get("state")
-        app = state.get("app") if isinstance(state, dict) else None
-        app_id = app.get("id") if isinstance(app, dict) else None
-        return isinstance(app_id, str) and not self._observation_allowed(app_id, controller_key)
-
-    def _response_in_observation_scope(self, response: DesktopResponse, controller_key: str) -> DesktopResponse:
-        result = response.result
-        if self._result_observation_outside_scope(result, controller_key):
-            return replace(response, result=_without_app_observation(result), screenshot=None)
+    def _scope_observation_reply(
+        self,
+        response: DesktopResponse,
+        controller_key: str,
+    ) -> tuple[DesktopResponse, str | None]:
         # request_status can carry a journaled response inside the current reply.
+        result = response.result
         receipt = result.get("response")
-        if (
-            isinstance(receipt, dict)
-            and isinstance(recorded := receipt.get("result"), dict)
-            and self._result_observation_outside_scope(recorded, controller_key)
-        ):
-            withheld = {key: value for key, value in receipt.items() if key != "screenshot"}
-            withheld["result"] = _without_app_observation(recorded)
-            return replace(response, result={**result, "response": withheld})
-        return response
+        recorded = receipt.get("result") if isinstance(receipt, dict) else None
+        payload = recorded if isinstance(recorded, dict) else result
+        state = payload.get("state")
+        if not isinstance(state, dict):
+            return response, None
+        app = state.get("app")
+        if not isinstance(app, dict) or not isinstance(app_id := app.get("id"), str):
+            return response, None
+        if self._observation_allowed(app_id, controller_key):
+            state_id = state.get("state_id")
+            return response, state_id if isinstance(state_id, str) else None
+        withheld = _without_app_observation(payload)
+        if payload is result:
+            return replace(response, result=withheld, screenshot=None), None
+        assert isinstance(receipt, dict)
+        safe_receipt = {key: value for key, value in receipt.items() if key != "screenshot"}
+        safe_receipt["result"] = withheld
+        return replace(response, result={**result, "response": safe_receipt}), None
 
     def _finalize_app_response(
         self,
@@ -2854,11 +2864,11 @@ class DesktopBridge:
         include_bounds: bool = False,
         allow_diff: bool = True,
     ) -> DesktopResponse:
-        """Fit an app reply within the inline to-device budget and remember only the state sent."""
+        """Fit an app reply and retain only the state selected for delivery."""
         if observed_state is None:
-            if fits_inline(command, result, screenshot=screenshot):
-                return success_response(command, result=result, screenshot=screenshot)
-            return self._bounded_fallback_response(command, result, screenshot=screenshot)
+            if fits_inline(command, result):
+                return success_response(command, result=result)
+            return self._bounded_fallback_response(command, result)
 
         raw_fp = (
             state_fingerprint(observed_state)
@@ -2896,7 +2906,7 @@ class DesktopBridge:
             if not self._observation_allowed(observed_state.app_id, controller_key):
                 return success_response(command, result=_without_app_observation(result))
             if fitted is None:
-                return self._bounded_fallback_response(command, result, screenshot=screenshot)
+                return self._bounded_fallback_response(command, result)
             fitted_state, candidate, rendered_full = fitted
             self._observations.remember(
                 fitted_state,
@@ -2974,12 +2984,7 @@ class DesktopBridge:
         return (fitted_state, candidate, True) if fits_inline(command, candidate, screenshot=screenshot) else None
 
     @staticmethod
-    def _bounded_fallback_response(
-        command: DesktopCommand,
-        result: dict[str, object],
-        *,
-        screenshot: EncryptedDesktopMedia | None = None,
-    ) -> DesktopResponse:
+    def _bounded_fallback_response(command: DesktopCommand, result: dict[str, object]) -> DesktopResponse:
         preserved: dict[str, object] = {
             key: result[key]
             for key in (
@@ -2997,11 +3002,7 @@ class DesktopBridge:
             )
             if key in result
         }
-        bounded = {**preserved, "warning": _OMITTED_STATE_WARNING}
-        attached_screenshot = (
-            screenshot if screenshot is not None and fits_inline(command, bounded, screenshot=screenshot) else None
-        )
-        return success_response(command, result=bounded, screenshot=attached_screenshot)
+        return success_response(command, result={**preserved, "warning": _OMITTED_STATE_WARNING})
 
     def _observation_refused(
         self,

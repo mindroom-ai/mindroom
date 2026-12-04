@@ -317,6 +317,9 @@ def test_previous_state_returns_newest_complete_stable_observation() -> None:
     cache.remember(screenshot_only, COMMAND, screenshot_captured=True, tree_captured=False)
     other_cmd = replace(COMMAND, requester_id="@bob:example.org")
     cache.remember(other_caller_state, other_cmd)
+    assert cache.previous_state("com.example.Editor") is None
+    for state in (s2, other_app, truncated, unstable, screenshot_only, other_caller_state):
+        cache.mark_delivered(state.state_id)
 
     assert cache.previous_state("com.example.Other") is None
     assert cache.previous_state("com.example.Notes") == other_app
@@ -329,6 +332,7 @@ def test_previous_state_returns_newest_complete_stable_observation() -> None:
     # Diff-rendered observations (rendered_full=False) are skipped as diff bases and reject bare element_index.
     diff_only = replace(STATE, state_id="s-diff")
     cache.remember(diff_only, COMMAND, rendered_full=False)
+    cache.mark_delivered(diff_only.state_id)
     assert cache.previous_state("com.example.Editor", command=COMMAND) == s2
     with pytest.raises(DesktopProtocolError, match=r"element_ref.*full_state=True"):
         cache.resolve(
@@ -363,13 +367,16 @@ def test_previous_state_skips_filtered_and_checks_newest_base_include_bounds() -
     full_without_bounds = replace(STATE, state_id="s-plain")
 
     cache.remember(full_with_bounds, COMMAND, include_bounds=True)
+    cache.mark_delivered(full_with_bounds.state_id)
     cache.remember(filtered, COMMAND, include_bounds=True)
+    cache.mark_delivered(filtered.state_id)
     assert cache.previous_state("com.example.Editor", command=COMMAND) == full_with_bounds
     assert cache.previous_state("com.example.Editor", command=COMMAND, include_bounds=True) == full_with_bounds
 
     # A newer full unfiltered state rendered without passive bounds becomes the newest base;
     # asking for include_bounds=True must return None rather than jumping back to s-bounds.
     cache.remember(full_without_bounds, COMMAND, include_bounds=False)
+    cache.mark_delivered(full_without_bounds.state_id)
     assert cache.previous_state("com.example.Editor", command=COMMAND) == full_without_bounds
     assert cache.previous_state("com.example.Editor", command=COMMAND, include_bounds=True) is None
 
@@ -383,14 +390,18 @@ def test_previous_state_isolates_windows_pinning_and_filtered_reads() -> None:
     win_a_filtered = replace(STATE, state_id="a-filtered", window_id=101, window_title="Window A", filtered=True)
 
     cache.remember(win_a_unpinned, COMMAND, pinned_window_id=None)
+    cache.mark_delivered(win_a_unpinned.state_id)
     assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=101) == win_a_unpinned
     # Switching to another active window or explicitly pinning must not reuse the mismatched base.
     assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=202) is None
     assert cache.previous_state("com.example.Editor", command=COMMAND, window_id=101, pinned_window_id=101) is None
 
     cache.remember(win_a_pinned, COMMAND, pinned_window_id=101)
+    cache.mark_delivered(win_a_pinned.state_id)
     cache.remember(win_b_pinned, COMMAND, pinned_window_id=202)
+    cache.mark_delivered(win_b_pinned.state_id)
     cache.remember(win_a_filtered, COMMAND, pinned_window_id=101)
+    cache.mark_delivered(win_a_filtered.state_id)
 
     # Reading Window B or a filtered view of Window A never clobbers Window A's pinned base.
     assert (
@@ -404,6 +415,7 @@ def test_previous_state_isolates_windows_pinning_and_filtered_reads() -> None:
     # Even when state.window_id is None, distinct pinned_window_id values remain isolated.
     no_wid_101 = replace(STATE, state_id="no-wid-101", window_id=None)
     cache.remember(no_wid_101, COMMAND, pinned_window_id=101)
+    cache.mark_delivered(no_wid_101.state_id)
     assert (
         cache.previous_state("com.example.Editor", command=COMMAND, window_id=None, pinned_window_id=101) == no_wid_101
     )
@@ -696,6 +708,7 @@ def test_redact_accessibility_state_and_remember_scrub_secrets_and_preserve_secu
     observations = DesktopObservations(clock=lambda: 10.0)
     cmd = replace(COMMAND, parameters={"app": "com.example.Editor", "state_id": "snapshot-secrets", "element_index": 0})
     observations.remember(raw_state, cmd)
+    observations.mark_delivered(raw_state.state_id)
     # Retained state is redacted, while structural fingerprint still matches the unredacted backend snapshot.
     retained = observations.previous_state("com.example.Editor", command=cmd)
     assert retained is not None

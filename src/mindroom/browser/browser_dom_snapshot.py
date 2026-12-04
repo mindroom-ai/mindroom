@@ -595,7 +595,7 @@ SNAPSHOT_JS = """
     rows.push({
       selector: selectorFor(el),
       role: inferRole(el),
-      name: text.slice(0, 140),
+      name: text,
       tag: el.tagName.toLowerCase(),
       type: (el.getAttribute("type") || "").trim(),
     });

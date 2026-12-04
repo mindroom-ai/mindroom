@@ -37,6 +37,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityWindowChangedError,
     DesktopApp,
     DesktopRect,
+    DesktopWindowInfo,
     MacAccessibilityBackend,
     filter_accessibility_state,
 )
@@ -4296,14 +4297,23 @@ async def test_app_read_rechecks_live_scope_after_collection(
 
 
 @pytest.mark.asyncio
-async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(transport: AsyncMock) -> None:
+@pytest.mark.parametrize("oversized_metadata", [False, True])
+async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    oversized_metadata: bool,
+) -> None:
     """Delivery, including a request_status lookup, must use current scope, not journal admission scope."""
-    bridge = DesktopBridge(object(), FakeProvider(), _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    provider = FakeProvider()
+    if oversized_metadata:
+        collect = provider.get_app_state
+        windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
+        monkeypatch.setattr(provider, "get_app_state", lambda app, **kw: replace(collect(app, **kw), windows=windows))
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
     bridge.grant_local_control(computer=True)
     cmd = _command("get_app_state", request_id="pending-tree", sequence=1, parameters={"app": OTHER_APP_ID})
     await bridge.on_to_device_event(_event(cmd))
     await _execute(bridge)
-    assert bridge._observations._states
     # Queue a status reply while the observation is still in scope, then revoke before either delivery.
     status = _command("request_status", request_id="receipt", sequence=2, parameters={"request_id": cmd.request_id})
     await bridge.on_to_device_event(_event(status))
@@ -4316,7 +4326,16 @@ async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(tra
         assert response.ok
         assert "state" not in response.result
         assert response.screenshot is None
-        assert "Access to this application ended" in response.result["warning"]
+        warning = "inline reply size limit" if oversized_metadata else "Access to this application ended"
+        assert warning in response.result["warning"]
+    if not oversized_metadata:
+        bridge.grant_local_control(computer=True)
+        await _send(bridge, "get_app_state", 3, app=OTHER_APP_ID, observation="tree")
+        fresh = _response(transport).result["state"]
+        assert "diff" not in fresh
+        assert fresh["elements"]
+        await _send(bridge, "get_app_state", 4, app=OTHER_APP_ID, observation="tree")
+        assert _response(transport).result["state"]["diff"]["base_state_id"] == fresh["state_id"]
     bridge.close()
 
 
@@ -5992,6 +6011,46 @@ async def test_wait_for_does_not_poll_or_match_after_timeout_elapses(transport: 
     assert (resp3.ok, resp3.result["matched"], "state" in resp3.result) == (True, False, False)
     assert "expired" in str(resp3.result.get("warning", "")).lower()
     assert set(bridge._observations._states) == retained_before
+    bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_batch_wait_for_does_not_repoll_after_computer_scope_revoke(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A standalone batch wait cannot report a match from an app that left observation scope."""
+    provider = FakeProvider()
+    collect = provider.get_app_state
+
+    def poll(app: str, **kwargs: object) -> AccessibilityState:
+        state = collect(app, **kwargs)
+        return replace(state, elements=()) if provider.state_count == 1 else state
+
+    async def revoke_on_backoff(_seconds: float) -> None:
+        bridge.revoke_local_control()
+
+    monkeypatch.setattr(provider, "get_app_state", poll)
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        sleep=revoke_on_backoff,
+    )
+    bridge.grant_local_control(computer=True)
+    await _send(
+        bridge,
+        "batch",
+        1,
+        app=OTHER_APP_ID,
+        observation="none",
+        steps=[{"action": "wait_for", "text": "Save", "timeout_ms": 100}],
+    )
+    response = _response(transport)
+    assert not response.ok
+    assert "Access to this application ended" in (response.error or "")
+    assert provider.calls == [("get_app_state", OTHER_APP_ID)]
     bridge.close()
 
 

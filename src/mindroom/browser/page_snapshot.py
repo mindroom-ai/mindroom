@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Protocol
 from mindroom.browser.browser_ax_snapshot import capture_cdp_ax_snapshot
 from mindroom.browser.browser_dom_snapshot import SNAPSHOT_JS
 from mindroom.browser.browser_snapshot_models import (
+    MAX_SNAPSHOT_NAME_CHARS,
     REDACTED_VALUE,
     SnapshotElement,
     build_dialog_snapshot_elements,
@@ -537,7 +538,7 @@ def _fallback_rows_to_elements(rows: list[Any]) -> tuple[SnapshotElement, ...]:
             SnapshotElement(
                 ref=f"e{index}",
                 role=clean_str(row.get("role")) or "",
-                name=redact_secrets(clean_str(row.get("name")) or ""),
+                name=redact_secrets(clean_str(row.get("name")) or "")[:MAX_SNAPSHOT_NAME_CHARS],
                 value=value,
                 selector=selector_value,
                 tag=clean_str(row.get("tag")) or "",

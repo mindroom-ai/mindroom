@@ -1517,7 +1517,7 @@ class MacAccessibilityBackend:
                 msg = f"Accessibility element {element_index} has no readable text value."
                 raise AccessibilityError(msg)
             # A redaction marker does not map to selectable source characters.
-            location = -1 if _contains_redacted_sensitive_text(raw_value) else raw_value[:_MAX_TEXT_LENGTH].find(text)
+            location = -1 if _contains_redacted_sensitive_text(raw_value) else raw_value.find(text)
             if location < 0:
                 msg = "Requested text was not found in the target element."
                 raise AccessibilityError(msg)

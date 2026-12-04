@@ -428,7 +428,7 @@ def _replace_secret_assignment(match: re.Match[str]) -> str:
     quote = quoted or ""
     value = quoted_value if quoted else bare_value
     if (
-        value.startswith("[REDACTED_")
+        re.fullmatch(r"\[REDACTED_[A-Z_]+\]", value) is not None
         or value.lower() in _BENIGN_PLACEHOLDERS
         or set(value) <= _MASK_CHARS
         or _DOTTED_IDENT_RE.fullmatch(value) is not None
@@ -439,7 +439,8 @@ def _replace_secret_assignment(match: re.Match[str]) -> str:
     has_sep = "_" in value or "-" in value
     is_tight_eq = sep == "="
     looks_secret = (
-        has_digit
+        value.startswith("[REDACTED_")  # A token rule may have masked only a prefix of this assignment.
+        or has_digit
         or has_punct
         or (bool(quote) and (has_sep or len(value) >= 12 or any(ch.isspace() for ch in value)))
         or (is_tight_eq and (has_sep or len(value) >= 16))

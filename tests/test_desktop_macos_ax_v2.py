@@ -895,6 +895,15 @@ def test_select_text_via_ax_selected_text_range_and_security_guards(
     assert (range_emoji_calls[0].value.location, range_emoji_calls[0].value.length) == (9, 5)  # type: ignore[attr-defined]
     assert (range_emoji_calls[1].value.location, range_emoji_calls[1].value.length) == (0, 2)  # type: ignore[attr-defined]
 
+    # The display cap is not a selection limit for a non-sensitive draft.
+    backend.set_value(APP_ID, emoji_state.state_id, emoji_editor.index, "👋" + "x" * 160 + " final sentence")
+    long_state = backend.get_app_state(APP_ID)
+    assert not matches_wait_condition(long_state, text="final sentence")
+    backend.select_text(APP_ID, long_state.state_id, emoji_editor.index, text="final sentence")
+    _, attr, selected_range = services.set_attribute_calls[-1]
+    assert attr == "AXSelectedTextRange"
+    assert (selected_range.value.location, selected_range.value.length) == (163, 14)  # type: ignore[attr-defined]
+
 
 @pytest.mark.parametrize("drift", ["value", "identifier", "replacement", "disabled", "secure", "window"])
 def test_selection_after_edit_rejects_stale_or_replaced_target(drift: str) -> None:

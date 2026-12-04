@@ -747,6 +747,8 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
         ("ghu_1234567890abcdef1234", "[REDACTED_API_KEY]"),
         ("ghr_1234567890abcdef1234", "[REDACTED_API_KEY]"),
         ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature", "[REDACTED_JWT]"),
+        ("password=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signature:tail8", "password=[REDACTED_SECRET]"),
+        ('password="ghs_1234567890abcdef1234!tail8"', 'password="[REDACTED_SECRET]"'),
         ("DB_PASSWORD=topsecretvalue99", "DB_PASSWORD=[REDACTED_SECRET]"),
         (
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",

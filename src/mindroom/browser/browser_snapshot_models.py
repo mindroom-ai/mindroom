@@ -448,7 +448,7 @@ def _build_snapshot_element(
     raw_name = _ax_str(node.get("name")) or (
         _direct_child_text(str(node.get("nodeId", "")), by_id, children_by_id) if is_clickable_generic else ""
     )
-    name = redact_secrets(" ".join(raw_name.split())[:MAX_SNAPSHOT_NAME_CHARS])
+    name = redact_secrets(" ".join(raw_name.split()))[:MAX_SNAPSHOT_NAME_CHARS]
     ax_val = _ax_str(node.get("value"))
     raw_val = ax_val if ax_val != "" else (dom.raw_value if dom is not None else None)
     if not interactive_only and not name and not raw_val and not is_interactive:

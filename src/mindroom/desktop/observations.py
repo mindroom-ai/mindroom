@@ -54,6 +54,7 @@ class _Observation:
     pinned_window_id: int | None = None
     rendered_full: bool = True
     diff_base_eligible: bool = True
+    delivered: bool = False
     include_bounds: bool = False
     raw_fingerprint: str | None = None
 
@@ -208,6 +209,12 @@ class DesktopObservations:
         msg = "Desktop root_ref is unknown or expired; request get_app_state again."
         raise DesktopProtocolError(msg)
 
+    def mark_delivered(self, state_id: str, *, controller_key: str = "") -> None:
+        """Allow a retained full tree to become a diff base only once sent to its controller."""
+        observation = self._states.get(state_id)
+        if observation is not None and observation.scope[0] == controller_key and observation.diff_base_eligible:
+            self._states[state_id] = replace(observation, delivered=True)
+
     def invalidate_diff_bases(self, app_id: str) -> None:
         """Mark all retained observations for ``app_id`` ineligible as future diff bases."""
         for state_id, observation in list(self._states.items()):
@@ -224,7 +231,7 @@ class DesktopObservations:
         window_id: int | None = None,
         pinned_window_id: int | None = None,
     ) -> AccessibilityState | None:
-        """Return the newest eligible full-rendered, complete, unfiltered, stable retained state for ``app_id`` and window."""
+        """Return the newest delivered diff base for the same app and window."""
         self._prune()
         expected_scope = _scope(command, controller_key) if command is not None else None
         for observation in reversed(self._states.values()):
@@ -234,12 +241,8 @@ class DesktopObservations:
                 and (expected_scope is None or observation.scope == expected_scope)
                 and state.window_id == window_id
                 and observation.pinned_window_id == pinned_window_id
-                and observation.rendered_full
                 and observation.diff_base_eligible
-                and observation.tree_captured
-                and not state.truncated
-                and not state.filtered
-                and state.stability == "stable"
+                and observation.delivered
             ):
                 return state if (not include_bounds or observation.include_bounds) else None
         return None
