@@ -66,12 +66,14 @@ from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.matrix.room_membership import ensure_room_membership_synced
+from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.personal_agents import _write_personal_agent_roster
 from tests.access_schema_support import joined_members_response, refresh_memberships
-from tests.authorization_helpers import make_test_command_handler_context
+from tests.authorization_helpers import make_test_bot_for_entity, make_test_command_handler_context
 from tests.conftest import test_runtime_paths
-from tests.identity_helpers import persist_entity_accounts
+from tests.identity_helpers import entity_ids, persist_entity_accounts
+from tests.runtime_fixture_helpers import make_matrix_client_mock
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1253,16 +1255,6 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
     for args in ("setup dev", "rotate dev", "status dev", "confirm dev token code"):
         assert "Only this agent's owners" in await run_cmd(args)
 
-    # Alice loses ownership but can still revoke her preexisting credentials, not Bob's.
-    creds_manager = get_runtime_credentials_manager(runtime_paths)
-    bob_credentials = {"device_user_id": "@bob:localhost", "device_id": "BOB", "device_ed25519": "bob-key"}
-    save_desktop_credentials(creds_manager, bob_credentials, requester_id="@bob:localhost", agent_name="dev")
-    assert "/desktop disconnect dev confirm" in await run_cmd("disconnect dev")
-    assert load_desktop_credentials(creds_manager, requester_id="@alice:localhost", agent_name="dev") is not None
-    assert "Desktop disconnected" in await run_cmd("disconnect dev confirm")
-    assert load_desktop_credentials(creds_manager, requester_id="@alice:localhost", agent_name="dev") is None
-    assert load_desktop_credentials(creds_manager, requester_id="@bob:localhost", agent_name="dev") == bob_credentials
-
     # Adding a second human immediately causes /desktop setup dev to be refused.
     members_with_bob = [*members, "@bob:localhost"]
     room_with_bob = nio.MatrixRoom(room_id="!shared:localhost", own_user_id="@mindroom_dev:localhost")
@@ -1858,7 +1850,7 @@ def test_desktop_commands_check_live_roster_before_reload(
     stale_desktop_config: tuple[RuntimePaths, Config],
     roster_override: str | None,
 ) -> None:
-    """Only owners in both snapshots may pair; former owners can still disconnect."""
+    """Only owners in both snapshots may pair."""
     paths, config = stale_desktop_config
     roster_path = personal_agent_roster_path(paths)
     if roster_override == "":
@@ -1874,11 +1866,68 @@ def test_desktop_commands_check_live_roster_before_reload(
     if roster_override is None:
         assert "Desktop pairing started" in handle_desktop_command("setup", scope=replace(scope, requester_id=_OWNER))
 
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_former_co_owner_can_disconnect_through_chat_dispatch(
+    stale_desktop_config: tuple[RuntimePaths, Config],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A former co-owner denied normal replies can dispatch only a revocation of their own pairing."""
+    paths, old_config = stale_desktop_config
+    config = validate_config_with_runtime(old_config.authored_model_dump(), paths)
+    agent = "research"
+    user_id = entity_ids(config, paths)[agent].full_id
+    bot = make_test_bot_for_entity(agent, AgentMatrixUser(agent, user_id, "Research", None), config, paths)
+    client = make_matrix_client_mock(user_id=user_id)
+    bot.client = client
+    room = nio.MatrixRoom("!private:example.org", user_id)
+    for member in (user_id, _REVOKED_CO_OWNER):
+        room.add_member(member, None, None)
+    room.members_synced = True
+    client.rooms[room.room_id] = room
+    client.room_send.return_value = nio.RoomSendResponse("$reply", room.room_id)
+    assert not bot._turn_policy.can_reply_to_sender_in_room(_REVOKED_CO_OWNER, room.room_id)
+    hooks = AsyncMock(return_value=False)
+    monkeypatch.setattr(bot._ingress_hook_runner, "emit_message_received_hooks", hooks)
+
+    async def send(event_id: str, body: str) -> None:
+        event = nio.RoomMessageText.from_dict(
+            {
+                "type": "m.room.message",
+                "room_id": room.room_id,
+                "event_id": event_id,
+                "sender": _REVOKED_CO_OWNER,
+                "origin_server_ts": 1_000_000,
+                "content": {"msgtype": "m.text", "body": body},
+            },
+        )
+        await bot._turn_ingress.handle_text_event(room, event)
+
+    await send("$unpaired", "/desktop disconnect confirm")
     manager = get_runtime_credentials_manager(paths)
-    stored = {"device_user_id": _REVOKED_CO_OWNER, "device_id": "OLD", "device_ed25519": "old-key"}
-    save_desktop_credentials(manager, stored, requester_id=_REVOKED_CO_OWNER, agent_name="research")
-    assert "Desktop disconnected" in handle_desktop_command("disconnect confirm", scope=scope)
-    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name="research") is None
+    stored = {"device_user_id": "@bridge:example.org", "device_id": "DESKTOP", "device_ed25519": "desktop-key"}
+    for requester in (_OWNER, _REVOKED_CO_OWNER):
+        save_desktop_credentials(manager, stored, requester_id=requester, agent_name=agent)
+    await send("$setup", "/desktop setup")
+    await send("$other", "/help")
+    await send("$wrong-target", "/desktop disconnect computer confirm")
+    await send("$message", "Please answer me")
+    client.room_send.assert_not_awaited()
+
+    await send("$preview", "/desktop disconnect research")
+    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) == stored
+    client.room_send.assert_awaited_once()
+    assert "/desktop disconnect research confirm" in client.room_send.await_args.kwargs["content"]["body"]
+    client.room_send.reset_mock()
+    client.room_send.return_value = nio.RoomSendResponse("$confirmation", room.room_id)
+
+    await send("$disconnect", "/desktop disconnect research confirm")
+    assert load_desktop_credentials(manager, requester_id=_REVOKED_CO_OWNER, agent_name=agent) is None
+    assert load_desktop_credentials(manager, requester_id=_OWNER, agent_name=agent) == stored
+    client.room_send.assert_awaited_once()
+    assert "Desktop disconnected" in client.room_send.await_args.kwargs["content"]["body"]
+    hooks.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import bind_current_request_snapshot, rebind_current_request_snapshot
-from mindroom.desktop.configuration import desktop_pairing_error
+from mindroom.desktop.configuration import desktop_pairing_error, desktop_pairing_owners, read_desktop_pairing_roster
 from mindroom.entity_resolution import MissingManagedEntityAccountError, current_entity_id
 from mindroom.matrix_identifiers import has_agent_username
 from mindroom.matrix_openid import MatrixOpenIDError, verify_unbound_matrix_openid
@@ -43,26 +43,30 @@ def _require_human_requester(user_id: str, config: Config, paths: RuntimePaths) 
         raise HTTPException(403, "Only human Matrix accounts can discover owned Desktop agents.")
 
 
-def _can_pair(config: Config, name: str, user_id: str) -> bool:
-    return user_id in (config.generated_agent_owners(name) or ()) and desktop_pairing_error(config, name) is None
-
-
 def _discover_owned_agents(
     config: Config,
     paths: RuntimePaths,
     user_id: str,
     embedded: EmbeddedRuntime | None,
 ) -> list[OwnedDesktopAgent]:
+    # A pending reload may introduce an agent the current snapshot cannot enumerate yet.
+    if embedded is not None and (
+        embedded.response_admission_gate.closed or embedded.config_reload_status().status in {"unavailable", "pending"}
+    ):
+        raise HTTPException(503, _NOT_READY_DETAIL)
+
+    roster = read_desktop_pairing_roster(paths)
+
+    def can_pair(candidate: Config, name: str) -> bool:
+        owners = desktop_pairing_owners(candidate, name, paths, roster=roster)
+        return user_id in (owners or ()) and desktop_pairing_error(candidate, name) is None
+
     if embedded is None:
         return [
             OwnedDesktopAgent(user_id=current_entity_id(name, paths).full_id, agent_name=name)
             for name in config.agents
-            if _can_pair(config, name, user_id)
+            if can_pair(config, name)
         ]
-
-    # A pending reload may introduce an agent the current snapshot cannot enumerate yet.
-    if embedded.response_admission_gate.closed or embedded.config_reload_status().status in {"unavailable", "pending"}:
-        raise HTTPException(503, _NOT_READY_DETAIL)
 
     agents = []
     for name in config.agents:
@@ -71,10 +75,10 @@ def _discover_owned_agents(
         applied = bot.config if bot is not None else config
         if applied is not config:
             _require_human_requester(user_id, applied, paths)
-        applied_can_pair = _can_pair(applied, name, user_id)
+        applied_can_pair = can_pair(applied, name)
         if disabled:
             # Fleet-wide edits can also retry startup; source-only edits never do.
-            if not _can_pair(config, name, user_id) or (
+            if not can_pair(config, name) or (
                 bot is not None
                 and applied_can_pair
                 and (
@@ -86,7 +90,7 @@ def _discover_owned_agents(
                 )
             ):
                 continue
-        elif not applied_can_pair and (applied is config or not _can_pair(config, name, user_id)):
+        elif not applied_can_pair and (applied is config or not can_pair(config, name)):
             continue
         # A committed grant may still be pending, and fleet replacement quiesces ingestion before clearing running.
         if (

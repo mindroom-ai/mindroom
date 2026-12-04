@@ -23,11 +23,13 @@ from mindroom.config.personal_agents import (
     GeneratedAgentEdits,
     PersonalAgentRoster,
     PersonalAgentRosterEntry,
+    personal_agent_roster_path,
 )
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.matrix.identity import MatrixID
+from mindroom.personal_agents import _write_personal_agent_roster
 from mindroom.response_admission import ResponseAdmissionGate
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime
@@ -48,7 +50,7 @@ _OWNER = "@alice:example.org"
 _CO_OWNER = "@bob:example.org"
 
 
-def _ownership_config(paths: RuntimePaths, *, co_owners: tuple[str, ...] = (_CO_OWNER,)) -> Config:
+def _ownership_roster(co_owners: tuple[str, ...] = (_CO_OWNER,)) -> PersonalAgentRoster:
     child = CreatedAgentEntry(
         agent_name="research",
         creator="creator",
@@ -56,7 +58,7 @@ def _ownership_config(paths: RuntimePaths, *, co_owners: tuple[str, ...] = (_CO_
         co_owners=list(co_owners),
         edits=GeneratedAgentEdits(),
     )
-    roster = PersonalAgentRoster(
+    return PersonalAgentRoster(
         entries=[
             PersonalAgentRosterEntry(
                 template="studio",
@@ -74,6 +76,9 @@ def _ownership_config(paths: RuntimePaths, *, co_owners: tuple[str, ...] = (_CO_
             child.model_copy(update={"agent_name": "pending", "pending": True}),
         ],
     )
+
+
+def _ownership_config(paths: RuntimePaths, *, co_owners: tuple[str, ...] = (_CO_OWNER,)) -> Config:
     return validate_config_with_runtime(
         {
             "models": {"default": {"provider": "openai", "id": "test-model"}},
@@ -91,7 +96,7 @@ def _ownership_config(paths: RuntimePaths, *, co_owners: tuple[str, ...] = (_CO_
             },
         },
         paths,
-        roster=roster,
+        roster=_ownership_roster(co_owners),
     )
 
 
@@ -109,6 +114,7 @@ async def ownership_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> A
             "MINDROOM_COMPUTER_ALLOWED_ORIGINS": f'["{_ORIGIN}"]',
         },
     )
+    _write_personal_agent_roster(paths, _ownership_roster())
     config = _ownership_config(paths)
     persist_entity_accounts(config, paths, usernames={"creator": "service", "studio_alice": "z.alice.studio"})
     monkeypatch.setattr(
@@ -255,6 +261,35 @@ async def test_owned_agents_sees_agent_published_during_openid_verification(
     response = request.result()
     assert response.status_code == 200
     assert response.json() == {"owned_agents": [{"user_id": bot.matrix_id.full_id, "agent_name": "research"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True], ids=["revoked-co-owner", "missing-roster"])
+async def test_owned_agents_honors_live_revocation_after_failed_reload(
+    ownership_client: httpx.AsyncClient,
+    *,
+    missing: bool,
+) -> None:
+    """An eligible bot with stale ownership must not advertise pairing after the roster revokes it."""
+    snapshot = require_api_state(app).snapshot
+    config = snapshot.runtime_config
+    assert config is not None
+    paths = snapshot.runtime_paths
+    bind_test_embedded_runtime(
+        app,
+        agent_bot={"research": _live_bot(config)}.get,
+        config_reload_status=lambda: ConfigReloadStatus(status="failed"),
+    )
+    if missing:
+        personal_agent_roster_path(paths).unlink()
+    else:
+        _write_personal_agent_roster(paths, _ownership_roster(co_owners=()))
+
+    with aioresponses() as upstream:
+        upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER})
+        response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
+    assert response.status_code == 200
+    assert response.json() == {"owned_agents": []}
 
 
 @pytest.mark.asyncio

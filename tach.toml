@@ -6850,6 +6850,9 @@ visibility = [
 [[modules]]
 path = "mindroom.ingress_validation"
 depends_on = [
+    "mindroom.commands.desktop_commands",
+    "mindroom.commands.parsing",
+    "mindroom.dispatch_handoff",
     "mindroom.matrix.visible_body",
     "mindroom.constants",
     "mindroom.contacts.turns",
@@ -8632,6 +8635,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.commands.handler",
+    "mindroom.ingress_validation",
     "mindroom.turn_policy",
 ]
 
