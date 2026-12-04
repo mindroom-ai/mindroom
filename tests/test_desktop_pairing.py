@@ -26,6 +26,7 @@ from mindroom.config.personal_agents import (
     CreatedAgentEntry,
     GeneratedAgentEdits,
     PersonalAgentRoster,
+    PersonalAgentRosterEntry,
     personal_agent_roster_path,
 )
 from mindroom.config.runtime import validate_config_with_runtime
@@ -66,6 +67,7 @@ from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.message_target import MessageTarget
+from mindroom.personal_agents import _write_personal_agent_roster
 from tests.access_schema_support import joined_members_response, refresh_memberships
 from tests.authorization_helpers import make_test_command_handler_context
 from tests.conftest import test_runtime_paths
@@ -810,6 +812,15 @@ def _desktop_config(runtime_paths: object) -> Config:
     )
 
 
+def _record_created_desktop_owner(config: Config, paths: RuntimePaths, agent: str, owner: str) -> None:
+    config.record_generated_agents(
+        {agent: GeneratedAgentInfo(created=True, allowed_tools=("desktop",), owners=(owner,))},
+        added_agents_section=False,
+    )
+    entry = CreatedAgentEntry(agent_name=agent, creator="creator", owner=owner, edits=GeneratedAgentEdits())
+    _write_personal_agent_roster(paths, PersonalAgentRoster(created=[entry]))
+
+
 def _olm_receiver(
     runtime_paths: object,
     monkeypatch: pytest.MonkeyPatch,
@@ -1096,10 +1107,7 @@ async def test_olm_disconnect_deletes_credentials(
     devices = {"@alice:example.org": {"CHAT1": _olm_device("chat1-key")}}
     config = _desktop_config(runtime_paths)
     if generated:
-        config.record_generated_agents(
-            {"computer": GeneratedAgentInfo(created=True, allowed_tools=("desktop",), owners=("@bob:example.org",))},
-            added_agents_section=False,
-        )
+        _record_created_desktop_owner(config, runtime_paths, "computer", "@bob:example.org")
     receiver, sent = _olm_receiver(runtime_paths, monkeypatch, devices=devices, config=config)
 
     await receiver.on_event(
@@ -1241,10 +1249,7 @@ async def test_slash_desktop_setup_named_agent_in_multi_agent_room_and_rejects_o
     assert "Desktop paired" in await run_cmd(f"confirm dev {token} {verification}")
     assert "Desktop is configured" in await run_cmd("status dev")
 
-    config.record_generated_agents(
-        {"dev": GeneratedAgentInfo(created=True, allowed_tools=("desktop",), owners=("@bob:localhost",))},
-        added_agents_section=False,
-    )
+    _record_created_desktop_owner(config, runtime_paths, "dev", "@bob:localhost")
     for args in ("setup dev", "rotate dev", "status dev", "confirm dev token code"):
         assert "Only this agent's owners" in await run_cmd(args)
 
@@ -1606,10 +1611,20 @@ async def test_olm_pairing_receiver_rejects_unauthorized_pairing(
         runtime_paths,
     )
     if generated:
+        entry = PersonalAgentRosterEntry(
+            template="studio",
+            user_id="@alice:example.org",
+            username="alice",
+            agent_name="computer",
+            matrix_username=None,
+            user_display_name="Alice",
+            source_room_id="!lobby:example.org",
+        )
         config.record_generated_agents(
-            {"computer": GeneratedAgentInfo(created=False, allowed_tools=("desktop",), owners=("@alice:example.org",))},
+            {"computer": GeneratedAgentInfo(created=False, allowed_tools=("desktop",), owners=tuple(entry.owners))},
             added_agents_section=False,
         )
+        _write_personal_agent_roster(runtime_paths, PersonalAgentRoster(entries=[entry]))
     devices = {
         "@alice:example.org": {"CHAT_A": _olm_device("chat-a-key"), "HELP_A": _olm_device("help-a-key")},
         "@mallory:example.org": {"CHAT_M": _olm_device("chat-m-key"), "HELP_M": _olm_device("help-m-key")},
@@ -1760,15 +1775,9 @@ async def test_legacy_dedicated_bridge_account_claim_requires_ownership_only_for
         runtime_paths,
     )
 
-    def record_owner(user_id: str) -> None:
-        config.record_generated_agents(
-            {"computer": GeneratedAgentInfo(created=True, allowed_tools=("desktop",), owners=(user_id,))},
-            added_agents_section=False,
-        )
-
     owner, bridge = "@alice:example.org", "@bridge:example.org"
     if generated:
-        record_owner(owner)
+        _record_created_desktop_owner(config, runtime_paths, "computer", owner)
     devices = {bridge: {"BRIDGE1": _olm_device("bridge1-key")}}
     receiver, sent = _olm_receiver(runtime_paths, monkeypatch, devices=devices, agent_name="computer", config=config)
     legacy = create_desktop_pairing(runtime_paths, requester_id=owner, agent_name="computer")
@@ -1780,7 +1789,7 @@ async def test_legacy_dedicated_bridge_account_claim_requires_ownership_only_for
         content=DesktopPairingClaim(legacy.token).to_content(),
     )
     if generated:
-        record_owner("@bob:example.org")
+        _record_created_desktop_owner(config, runtime_paths, "computer", "@bob:example.org")
         await receiver.on_event(claim_event)
         assert sent == []
         with pytest.raises(DesktopPairingError, match="has not claimed"):
@@ -1791,7 +1800,7 @@ async def test_legacy_dedicated_bridge_account_claim_requires_ownership_only_for
                 agent_name="computer",
                 verification=desktop_pairing_verification(legacy.token, "bridge1-key"),
             )
-        record_owner(owner)
+        _record_created_desktop_owner(config, runtime_paths, "computer", owner)
 
     await receiver.on_event(claim_event)
     assert len(sent) == 1
@@ -1835,22 +1844,27 @@ def stale_desktop_config(tmp_path: Path) -> tuple[RuntimePaths, Config]:
     applied_roster = PersonalAgentRoster(created=[entry])
     config = validate_config_with_runtime(base_config.authored_model_dump(), paths, roster=applied_roster)
     roster = PersonalAgentRoster(created=[entry.model_copy(update={"co_owners": [_NEW_CO_OWNER]})])
-    path = personal_agent_roster_path(paths)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(roster.model_dump_json(), encoding="utf-8")
+    _write_personal_agent_roster(paths, roster)
     assert config.generated_agent_owners("research") == (_OWNER, _REVOKED_CO_OWNER)
     return paths, config
 
 
-@pytest.mark.parametrize("roster_override", [None, "{}", "not JSON"], ids=["revoked", "missing-entry", "corrupt"])
+@pytest.mark.parametrize(
+    "roster_override",
+    [None, "", "{}", "not JSON"],
+    ids=["revoked", "missing-file", "missing-entry", "corrupt"],
+)
 def test_desktop_commands_check_live_roster_before_reload(
     stale_desktop_config: tuple[RuntimePaths, Config],
     roster_override: str | None,
 ) -> None:
     """Only owners in both snapshots may pair; former owners can still disconnect."""
     paths, config = stale_desktop_config
-    if roster_override is not None:
-        personal_agent_roster_path(paths).write_text(roster_override, encoding="utf-8")
+    roster_path = personal_agent_roster_path(paths)
+    if roster_override == "":
+        roster_path.unlink()
+    elif roster_override is not None:
+        roster_path.write_text(roster_override, encoding="utf-8")
     controller = DesktopControllerIdentity("research", "@mindroom_research:example.org", "AGENT", "agent-key")
     scope = DesktopCommandScope(config, paths, "research", _REVOKED_CO_OWNER, lambda _name: controller)
     for args in ("setup", "rotate", "status", "confirm code verification"):

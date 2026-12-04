@@ -8,7 +8,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel
 
 from mindroom.api.app_state import app_state
-from mindroom.api.config_lifecycle import bind_current_request_snapshot
+from mindroom.api.config_lifecycle import bind_current_request_snapshot, rebind_current_request_snapshot
 from mindroom.desktop.configuration import desktop_pairing_error
 from mindroom.entity_resolution import MissingManagedEntityAccountError, current_entity_id
 from mindroom.matrix_identifiers import has_agent_username
@@ -115,13 +115,13 @@ async def owned_agents(
     if not token:
         raise HTTPException(401, "Missing Matrix OpenID token.")
 
-    snapshot = bind_current_request_snapshot(request)
-    paths = snapshot.runtime_paths
+    paths = bind_current_request_snapshot(request).runtime_paths
     try:
         user_id = await verify_unbound_matrix_openid(token, paths)
     except MatrixOpenIDError as error:
         raise HTTPException(error.status_code, error.detail) from None
 
+    snapshot = rebind_current_request_snapshot(request)
     config = snapshot.runtime_config
     if config is None:
         raise HTTPException(503, "Desktop ownership configuration is unavailable.")

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from mindroom.config.personal_agents import personal_agent_roster_path, read_personal_agent_roster_file
+from mindroom.config.personal_agents import read_personal_agent_roster_file
 from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 
@@ -110,12 +110,6 @@ def desktop_pairing_owners(config: Config, agent_name: str, runtime_paths: Runti
     applied = config.generated_agent_owners(agent_name)
     if applied is None:
         return None
-    try:
-        personal_agent_roster_path(runtime_paths).stat()
-    except FileNotFoundError:
-        return applied  # A config may have been built from an in-memory roster.
-    except OSError:
-        return ()
     try:
         roster = read_personal_agent_roster_file(runtime_paths)
     except (OSError, ValueError):

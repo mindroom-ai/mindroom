@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from threading import Lock
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -12,6 +14,7 @@ import pytest_asyncio
 from aiohttp import ClientConnectionError
 from aioresponses import aioresponses
 
+from mindroom.api import desktop_ownership
 from mindroom.api.app_state import ensure_app_state
 from mindroom.api.config_lifecycle import ApiSnapshot, ApiState, require_api_state
 from mindroom.api.main import app
@@ -198,6 +201,60 @@ async def test_owned_agents_retries_until_runtime_is_ready(
     assert response.status_code == 503
     assert response.json() == {"detail": "Desktop agents are not ready yet. Please retry."}
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_owned_agents_sees_agent_published_during_openid_verification(
+    ownership_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery reads the publication that finished while the homeserver verified the token."""
+    state = require_api_state(app)
+    published = state.snapshot
+    config = published.runtime_config
+    assert config is not None
+    before = validate_config_with_runtime(
+        config.authored_model_dump(),
+        published.runtime_paths,
+        roster=PersonalAgentRoster(),
+    )
+    state.snapshot = replace(published, runtime_config=before)
+    assert "research" not in before.agents
+
+    gate = ResponseAdmissionGate()
+    gate.close()
+    status = ConfigReloadStatus(status="pending")
+    bots: dict[str, SimpleNamespace] = {}
+    bind_test_embedded_runtime(
+        app,
+        agent_bot=bots.get,
+        response_admission_gate=gate,
+        config_reload_status=lambda: status,
+    )
+    verifying = asyncio.Event()
+    verified = asyncio.Event()
+
+    async def verify(token: str, paths: RuntimePaths) -> str:
+        assert token == _TOKEN
+        assert paths == published.runtime_paths
+        verifying.set()
+        await verified.wait()
+        return _CO_OWNER
+
+    monkeypatch.setattr(desktop_ownership, "verify_unbound_matrix_openid", verify)
+    bot = _live_bot(config)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        request = tasks.create_task(ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN}))
+        await verifying.wait()
+        state.snapshot = replace(published, generation=published.generation + 1, revision=published.revision + 1)
+        bots["research"] = bot
+        status = ConfigReloadStatus(status="applied")
+        gate.reopen()
+        verified.set()
+
+    response = request.result()
+    assert response.status_code == 200
+    assert response.json() == {"owned_agents": [{"user_id": bot.matrix_id.full_id, "agent_name": "research"}]}
 
 
 @pytest.mark.asyncio
