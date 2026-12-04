@@ -1373,7 +1373,7 @@ def test_desktop_run_accepts_jpeg_quality_20_and_rejects_19(
     assert bad.exit_code == 2
 
 
-@pytest.mark.parametrize("protection", ["invalid-config", "named-slot"])
+@pytest.mark.parametrize("protection", ["invalid-config", "named-slot", "multi-slot-switch"])
 def test_cli_replace_rejects_a_different_account_before_opening_crypto(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1388,8 +1388,9 @@ def test_cli_replace_rejects_a_different_account_before_opening_crypto(
     config = replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0)
     save_native_config(native_config_path(tmp_path), config, expected_revision=0)
     NativeDesktopHost(paths, helper_version="1")
-    if protection == "named-slot":
-        target_key = desktop_account_key(SAVED_SESSION.homeserver, next_user)
+    if protection != "invalid-config":
+        sibling_user = next_user if protection == "named-slot" else "@sibling:example.org"
+        target_key = desktop_account_key(SAVED_SESSION.homeserver, sibling_user)
         root = tmp_path / "desktop_bridge" / "accounts" / target_key
         save_native_config(native_config_path(root), config, expected_revision=0)
     else:
@@ -1402,8 +1403,12 @@ def test_cli_replace_rejects_a_different_account_before_opening_crypto(
     result = runner.invoke(desktop_app, ["login", "--replace", "--homeserver", SAVED_SESSION.homeserver])
 
     assert result.exit_code == 1
-    message = "multiple desktop accounts" if protection == "named-slot" else "Repair the legacy desktop configuration"
-    assert message in result.output
+    messages = {
+        "invalid-config": "Repair the legacy desktop configuration",
+        "named-slot": "matches a separate desktop account",
+        "multi-slot-switch": "multiple desktop accounts",
+    }
+    assert messages[protection] in result.output
     assert path.read_bytes() == original
     open_owned.assert_not_awaited()
 
@@ -1416,15 +1421,16 @@ def _stub_replacement_sso(monkeypatch: pytest.MonkeyPatch, user_id: str) -> None
     monkeypatch.setattr(nio.AsyncClient, "login", AsyncMock(return_value=login))
 
 
+@pytest.mark.parametrize("session_state", ["pinned", "unreadable", "missing"])
 def test_cli_replace_revokes_legacy_access_before_switching_accounts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    session_state: str,
 ) -> None:
     """Explicit replacement on a stopped, single-slot device does not inherit permissions."""
     paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
     monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
     path = desktop_session_path(paths)
-    save_desktop_session(path, SAVED_SESSION)
     config_path = native_config_path(tmp_path)
     config = replace(
         _run_config(roots=(tmp_path,), apps=("com.example.Editor",), shell_enabled=True),
@@ -1432,9 +1438,13 @@ def test_cli_replace_revokes_legacy_access_before_switching_accounts(
         browser=NativeBrowserConfig(enabled=True),
     )
     original = save_native_config(config_path, config, expected_revision=0)
+    if session_state == "pinned":
+        save_desktop_session(path, SAVED_SESSION)
+    elif session_state == "unreadable":
+        path.write_text("invalid")
     host = NativeDesktopHost(paths, helper_version="1")
     binding = path.with_name("legacy_account_key.json")
-    assert binding.exists()
+    assert binding.exists() is (session_state == "pinned")
     next_user = "@other:example.org"
     _stub_replacement_sso(monkeypatch, next_user)
     monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
@@ -1445,21 +1455,62 @@ def test_cli_replace_revokes_legacy_access_before_switching_accounts(
         locked = runner.invoke(desktop_app, [*args, "--replace"])
     assert locked.exit_code == 1
     assert "Another MindRoom app" in locked.output
-    assert load_desktop_session(path) == SAVED_SESSION
+    if session_state == "pinned":
+        assert load_desktop_session(path) == SAVED_SESSION
     assert load_native_config(config_path) == original
 
+    def save_replacement(path: Path, replacement: DesktopMatrixSession) -> None:
+        assert not binding.exists()
+        config = load_native_config(config_path)
+        assert not config.enabled
+        assert not config.controllers
+        assert not config.has_local_capability
+        assert config.browser == NativeBrowserConfig()
+        save_desktop_session(path, replacement)
+
+    monkeypatch.setattr("mindroom.desktop.session.save_desktop_session", save_replacement)
     result = runner.invoke(desktop_app, [*args, "--replace"])
     assert result.exit_code == 0, result.output
     assert load_desktop_session(path).user_id == next_user
     assert not binding.exists()
-    config = load_native_config(config_path)
-    assert not config.enabled
-    assert not config.controllers
-    assert not config.has_local_capability
-    assert config.browser == NativeBrowserConfig()
     assert cast("dict[str, object]", host.status()["accounts"]).keys() == {
         desktop_account_key(SAVED_SESSION.homeserver, next_user),
     }
+
+
+def test_cli_replace_rotates_same_legacy_account_with_named_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """CLI explicitly targets legacy storage and need not route to a sibling for rotation."""
+    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
+    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
+    path = desktop_session_path(paths)
+    save_desktop_session(path, SAVED_SESSION)
+    config = replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0)
+    config_path = native_config_path(tmp_path)
+    original = save_native_config(config_path, config, expected_revision=0)
+    NativeDesktopHost(paths, helper_version="1")
+    binding = path.with_name("legacy_account_key.json")
+    pinned = binding.read_bytes()
+    sibling = replace(SAVED_SESSION, user_id="@sibling:example.org", device_id="SIBLING")
+    sibling_root = path.parent / "accounts" / desktop_account_key(sibling.homeserver, sibling.user_id)
+    sibling_path = desktop_session_path(replace(paths, storage_root=sibling_root))
+    sibling_config = native_config_path(sibling_root)
+    save_desktop_session(sibling_path, sibling)
+    sibling_saved = save_native_config(sibling_config, config, expected_revision=0)
+    _stub_replacement_sso(monkeypatch, SAVED_SESSION.user_id)
+    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
+
+    result = runner.invoke(desktop_app, ["login", "--replace", "--homeserver", SAVED_SESSION.homeserver])
+
+    assert result.exit_code == 0, result.output
+    rotated = load_desktop_session(path)
+    assert (rotated.user_id, rotated.device_id) == (SAVED_SESSION.user_id, "NEW")
+    assert load_native_config(config_path) == original
+    assert binding.read_bytes() == pinned
+    assert load_desktop_session(sibling_path) == sibling
+    assert load_native_config(sibling_config) == sibling_saved
 
 
 def test_cli_replace_can_switch_accounts_after_full_legacy_revocation(

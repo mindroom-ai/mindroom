@@ -470,6 +470,7 @@ class SimulatedChromeExtension:
 
     async def _handle_send_command_rpc(self, req_id: str, params: dict[str, Any]) -> None:
         child_sid = params.get("sessionId")
+        target_sid: str | None
         if isinstance(child_sid, str) and child_sid:
             self.child_commands_routed += 1
             target_sid = child_sid
@@ -493,7 +494,7 @@ class SimulatedChromeExtension:
     async def _rpc_tabs_list(self, _params: dict[str, Any]) -> list[dict[str, Any]]:
         self.list_tabs_calls += 1
         targets = (await self._cdp_send("Target.getTargets", {})).get("targetInfos", [])
-        out = []
+        out: list[dict[str, Any]] = []
         for info in targets:
             if (tab_id := self._record_target(info)) is None:
                 continue
@@ -575,7 +576,14 @@ class SimulatedChromeExtension:
             return await self._rpc_tabs_create(params)
         if method == "tabs.detachAll":
             return await self._rpc_detach_all(params)
-        return await self._dispatch_tab_rpc(method, int(params["tabId"]))
+        tab_id = int(params["tabId"])
+        result = await self._dispatch_tab_rpc(method, tab_id)
+        if method == "tabs.detach" and params.get("closeAgentTab") is True and tab_id in self._agent_created_tabs:
+            await self._dispatch_tab_rpc("tabs.remove", tab_id)
+            self._agent_created_tabs.discard(tab_id)
+            self._chrome_tabs_ungroup(tab_id)
+            return {"removedTabIds": [tab_id]}
+        return result
 
     async def _dispatch_tab_rpc(self, method: str, tab_id: int) -> dict[str, Any]:
         if method == "tabs.attach":
@@ -631,6 +639,7 @@ async def extension_e2e_harness(
     initial_url: str = "about:blank",
     allow_private_networks: bool = True,
     filesystem: DesktopFilesystem | None = None,
+    scoped_cleanup: bool = False,
 ) -> AsyncIterator[tuple[BrowserExtensionHub, SimulatedChromeExtension, LocalPlaywrightDesktopBrowser]]:
     """Run real headless Chromium + SimulatedChromeExtension + BrowserExtensionHub + LocalPlaywrightDesktopBrowser."""
     proc, cdp_port = await launch_headless_chromium(tmp_path, initial_url=initial_url)
@@ -645,6 +654,7 @@ async def extension_e2e_harness(
             allow_loopback=allow_private_networks,
             filesystem=filesystem,
             extension_hub=hub,
+            scoped_extension_cleanup=scoped_cleanup,
         )
         try:
             await hub.start()

@@ -2266,7 +2266,8 @@ async def _keep_tab_with_dialog_and_stop(
 
 
 @pytest.mark.asyncio
-async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scoped_cleanup", [False, True], ids=["standalone", "native-account"])
+async def test_extension_e2e_reconnect_and_teardown_cleanup(tmp_path: Path, *, scoped_cleanup: bool) -> None:
     """E2E extension mode surfaces owned tabs, groups agent tabs, preserves user/kept tabs on disconnect, and cleans up on stop/close."""
     pages = {
         "/user": "<html><title>User</title><body>User</body></html>",
@@ -2277,7 +2278,11 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
     runner, port = await start_fixture_http_server(pages)
     base = f"http://127.0.0.1:{port}"
     try:
-        async with extension_e2e_harness(tmp_path, initial_url=f"{base}/user") as (hub, sim, provider):
+        async with extension_e2e_harness(
+            tmp_path,
+            initial_url=f"{base}/user",
+            scoped_cleanup=scoped_cleanup,
+        ) as (hub, sim, provider):
             user_tab = next(t for t in _listed_tabs(await provider.execute("tabs", {})) if "/user" in t["url"])
             user_id = str(user_tab["targetId"])
             temp_id = str((await provider.execute("open", {"targetUrl": f"{base}/agent-temp"})).payload["targetId"])
@@ -2304,9 +2309,12 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
             assert (temp_tab["owned"], temp_tab["attached"]) == (True, False)
             await provider.execute("snapshot", {"targetId": user_id})
             await provider.execute("snapshot", {"targetId": kept_id})
+            if scoped_cleanup:
+                # The account reattaches after reconnect; Chrome still owns the creation record.
+                await provider.execute("snapshot", {"targetId": temp_id})
 
             await _keep_tab_with_dialog_and_stop(sim, provider, kept_id, kept_cid)
-            assert sim.detach_all_close_flags[-1] is True
+            assert sim.detach_all_close_flags == ([] if scoped_cleanup else [True])
             await wait_for_condition(
                 lambda: not any("/agent-temp" in str(i.get("url")) for i in sim._target_infos.values()),
             )
@@ -2323,7 +2331,7 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
 
             await provider.execute("open", {"targetUrl": f"{base}/agent-teardown"})
             await provider.close()
-            assert sim.detach_all_close_flags[-1] is True
+            assert sim.detach_all_close_flags == ([] if scoped_cleanup else [True, True])
             await wait_for_condition(
                 lambda: not any("/agent-teardown" in str(i.get("url")) for i in sim._target_infos.values()),
             )
@@ -2335,12 +2343,13 @@ async def test_extension_e2e_tab_groups_owned_flag_and_teardown_cleanup(tmp_path
 
 @pytest.mark.asyncio
 async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None:
-    """Keep user-owned tabs open and leave shared and sibling attachments untouched."""
+    """Only the last account attached to an agent-created tab may close it."""
     writer = Mock(is_closing=lambda: False, drain=AsyncMock())
     peer = ExtensionPeer("shared", writer, extension_version="1.3.1")
     hub = BrowserExtensionHub()
     calls: list[tuple[str, dict[str, Any]]] = []
     created = iter([1, 2, 4])
+    open_tabs = {1, 2, 3, 4, 5}
 
     def respond(frame: bytes) -> None:
         sent = json.loads(frame[4:])
@@ -2350,13 +2359,14 @@ async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None
         if method in {"tabs.attach", "tabs.create"}:
             tab_id = next(created) if method == "tabs.create" else params["tabId"]
             result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}, "agentCreated": tab_id in {1, 2, 4}}
-        elif method == "tabs.detach" and params.get("closeAgentTab"):
-            # Chrome reports that tab 4 has since been kept by the user.
-            result = {"removedTabIds": [1] if params["tabId"] == 1 else []}
+        elif method == "tabs.detach" and params.get("closeAgentTab") and params["tabId"] in {1, 2}:
+            # Chrome reports that tab 4 has since been kept by the user; 3 and 5 were user tabs.
+            open_tabs.remove(params["tabId"])
+            result = {"removedTabIds": [params["tabId"]]}
         peer.resolve_response(sent["id"], {"result": result})
 
     writer.write.side_effect = respond
-    first, second = ExtensionCDPRelay(hub, peer), ExtensionCDPRelay(hub, peer)
+    first, second = (ExtensionCDPRelay(hub, peer, scoped_cleanup=True) for _ in range(2))
     try:
         await first.start()
         await second.start()
@@ -2368,13 +2378,10 @@ async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None
         calls.clear()
         assert await first.stop(close_agent_tabs=True) == frozenset({1})
         await second.attach_tab(2, before_send=lambda: None)  # The shared attachment needs no new RPC.
-        assert calls == [
-            ("tabs.detach", {"tabId": 1, "closeAgentTab": True}),
-            ("tabs.detach", {"tabId": 4, "closeAgentTab": True}),
-            ("tabs.detach", {"tabId": 5}),
-        ]
-        await second.stop(close_agent_tabs=True)
-        assert calls[-1] == ("tabs.detachAll", {"closeAgentTabs": True})
+        assert open_tabs == {2, 3, 4, 5}
+        assert await second.stop(close_agent_tabs=True) == frozenset({2})
+        assert calls == [("tabs.detach", {"tabId": tab_id, "closeAgentTab": True}) for tab_id in (1, 4, 5, 2, 3)]
+        assert open_tabs == {3, 4, 5}
     finally:
         await asyncio.gather(first.stop(), second.stop())
 
@@ -2422,13 +2429,9 @@ async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(sibling
             await second.attach_tab(3, before_send=lambda: None)
 
         calls.clear()
-        closed = (1, 2) if sibling == "shared-popup" else (1, 2, 3)
+        closed = (1, 2, 5, 6) if sibling == "shared-popup" else (1, 2, 3, 5, 6)
         assert await first.stop(close_agent_tabs=True) == frozenset(closed)
-        assert calls == [
-            *(("tabs.detach", {"tabId": tab_id, "closeAgentTab": True}) for tab_id in (*closed, 4)),
-            ("tabs.detach", {"tabId": 5}),
-            ("tabs.detach", {"tabId": 6}),
-        ]
+        assert calls == [("tabs.detach", {"tabId": tab_id, "closeAgentTab": True}) for tab_id in sorted((*closed, 4))]
     finally:
         await asyncio.gather(first.stop(), second.stop())
 

@@ -343,7 +343,6 @@ async def _login_and_save(
     from mindroom.desktop.account_key import desktop_account_key  # noqa: PLC0415
     from mindroom.desktop.native_host import desktop_host_lock  # noqa: PLC0415
     from mindroom.desktop.native_host_slots import DesktopAccountSlots  # noqa: PLC0415
-    from mindroom.desktop.native_protocol import NativeProtocolError  # noqa: PLC0415
     from mindroom.desktop.session import (  # noqa: PLC0415
         DesktopSessionError,
         client_ed25519_fingerprint,
@@ -359,11 +358,7 @@ async def _login_and_save(
 
         def select_paths(session: DesktopMatrixSession) -> RuntimePaths:
             key = desktop_account_key(session.homeserver, session.user_id)
-            slot = slots.login_target(key, scoped=False, replace_existing=replace_existing)
-            if slot is not slots.legacy:
-                msg = "This desktop account has a separate slot. Use an account-aware client."
-                raise NativeProtocolError("session_conflict", msg)
-            return slot.runtime_paths
+            return slots.legacy_login_target(key, replace_existing=replace_existing).runtime_paths
 
         owner, session = await login_desktop_client(
             homeserver=homeserver,
@@ -377,7 +372,7 @@ async def _login_and_save(
         )
         try:
             key = desktop_account_key(session.homeserver, session.user_id)
-            if replace_existing and slots.legacy.account_key not in (None, key):
+            if replace_existing and slots.legacy_login_needs_revocation(key):
                 slots.revoke_legacy_for_switch()
             save_desktop_session(session_path, session)
             slots.bind(slots.legacy, key, allow_unpinned_switch=replace_existing)

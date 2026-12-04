@@ -570,6 +570,65 @@ async def test_unkeyed_login_replaces_only_legacy_root(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("login_mode", ["replace", "scoped", "without-replace"])
+@pytest.mark.parametrize("session_state", ["missing", "unreadable"])
+async def test_login_never_adopts_unverified_legacy_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    login_mode: str,
+    session_state: str,
+) -> None:
+    """Only explicit unkeyed replacement may clear an unclaimed setup and reuse its root."""
+    paths = _paths(tmp_path)
+    session = desktop_session_path(paths)
+    config_path = native_config_path(tmp_path)
+    config = _config_payload() | {"files": {"roots": [str(tmp_path)]}, "shell": {"enabled": True}}
+    cast("dict[str, object]", config["browser"]).update(enabled=True, mode="profile")
+    saved = save_native_config(config_path, NativeDesktopConfig.from_payload(config), expected_revision=0)
+    if session_state == "unreadable":
+        session.write_text("invalid")
+    binding = session.with_name("legacy_account_key.json")
+    host = NativeDesktopHost(paths, helper_version="1")
+    assert _accounts(host) == {}
+    login = AsyncMock(return_value=nio.LoginResponse(_BOB, "BOB", "fixture-token"))
+    monkeypatch.setattr(nio.AsyncClient, "login", login)
+    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
+    bob = desktop_account_key(_HOME, _BOB)
+    args = {"homeserver": _HOME, "method": "sso", "login_token": "fixture-sso-code"}
+
+    if login_mode == "without-replace":
+        with pytest.raises(NativeProtocolError) as error:
+            await host.handle(_request("login", user_id=_BOB, **args))
+        assert error.value.code == "session_conflict"
+        login.assert_not_awaited()
+        assert load_native_config(config_path) == saved
+    elif login_mode == "scoped":
+        result = await host.handle(_request("login", account_key=bob, replace=True, **args))
+        named_root = session.parent / "accounts" / bob
+        assert result["account_key"] == bob
+        assert load_desktop_session(desktop_session_path(_paths(named_root))).user_id == _BOB
+        assert not native_config_path(named_root).exists()
+        assert load_native_config(config_path) == saved
+        assert session.exists() is (session_state == "unreadable")
+    else:
+
+        def save_replacement(path: Path, replacement: DesktopMatrixSession) -> None:
+            cleaned = load_native_config(config_path)
+            assert not cleaned.enabled
+            assert not cleaned.controllers
+            assert not cleaned.has_local_capability
+            assert cleaned.browser == NativeBrowserConfig()
+            save_desktop_session(path, replacement)
+
+        monkeypatch.setattr("mindroom.desktop.session.save_desktop_session", save_replacement)
+        result = await host.handle(_request("login", replace=True, **args))
+        assert result["account_key"] == bob
+        assert load_desktop_session(session).user_id == _BOB
+        assert _accounts(host)[bob]["config"]["controllers"] == []
+    assert not binding.exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("existing", ["no-replace", "invalid-config", "named-only", "multiple"])
 async def test_unkeyed_replace_rejects_switches_that_would_break_existing_setup(
     tmp_path: Path,

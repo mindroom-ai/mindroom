@@ -64,7 +64,12 @@ from mindroom.desktop.protocol import (
     EncryptedDesktopMedia,
     desktop_pairing_verification,
 )
-from mindroom.desktop.session import DesktopMatrixSession, load_desktop_session, save_desktop_session
+from mindroom.desktop.session import (
+    DesktopMatrixSession,
+    desktop_session_path,
+    load_desktop_session,
+    save_desktop_session,
+)
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.file_locks import advisory_file_lock, file_lock_is_held
 from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
@@ -2163,9 +2168,16 @@ def test_configure_repairs_supported_files_using_reported_revision(tmp_path: Pat
 def test_host_login_and_pair_never_echo_secrets(tmp_path: Path) -> None:
     calls: list[str] = []
 
-    async def login(_paths: object, _parameters: dict[str, object]) -> dict[str, object]:
+    async def login(paths: RuntimePaths, _parameters: dict[str, object]) -> dict[str, object]:
         calls.append("login")
-        return {"homeserver": "https://example.org", "user_id": "@me:example.org", "device_id": "LOCAL"}
+        session = DesktopMatrixSession("https://example.org", "@me:example.org", "LOCAL", "fixture-token")
+        save_desktop_session(desktop_session_path(paths), session)
+        return {
+            "homeserver": session.homeserver,
+            "user_id": session.user_id,
+            "device_id": session.device_id,
+            "access_token": session.access_token,
+        }
 
     async def pair(_paths: object, config: NativeDesktopConfig, _parameters: dict[str, object]) -> dict[str, object]:
         calls.append("pair")
@@ -2173,10 +2185,6 @@ def test_host_login_and_pair_never_echo_secrets(tmp_path: Path) -> None:
         return {"verification": "ABCD-EFGH", "confirmation_command": "!desktop confirm code ABCD-EFGH"}
 
     host = _host(tmp_path, FakeRuntime(), login=login, pair=pair)
-    configured = asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
-    reviewed = configured["status"]["config"]
-    path = native_config_path(tmp_path)
-    before_pair = path.read_bytes()
     login_result = asyncio.run(
         host.handle(
             _request(
@@ -2188,12 +2196,17 @@ def test_host_login_and_pair_never_echo_secrets(tmp_path: Path) -> None:
             ),
         ),
     )
+    configured = asyncio.run(host.handle(_request("configure", expected_revision=0, config=_config_payload())))
+    reviewed = cast("dict[str, Any]", configured["status"])["config"]
+    path = native_config_path(tmp_path)
+    before_pair = path.read_bytes()
     pair_result = asyncio.run(host.handle(_request("pair", code="code", expected_revision=reviewed["revision"])))
-    assert pair_result["status"]["config"] == reviewed
+    assert cast("dict[str, Any]", pair_result["status"])["config"] == reviewed
     assert path.read_bytes() == before_pair
     rendered = repr((login_result, pair_result, host.status()))
     assert "secret-value" not in rendered
-    assert pair_result["confirmation_command"].startswith("!desktop confirm")
+    assert "fixture-token" not in rendered
+    assert str(pair_result["confirmation_command"]).startswith("!desktop confirm")
     assert calls == ["login", "pair"]
 
 

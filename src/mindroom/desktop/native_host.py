@@ -710,7 +710,7 @@ class NativeDesktopHost:
                     not scoped
                     and replace_existing
                     and slot is self._slots.legacy
-                    and slot.account_key not in (None, key)
+                    and self._slots.legacy_login_needs_revocation(key)
                 )
 
             allow_active = switching_legacy(expected_key)

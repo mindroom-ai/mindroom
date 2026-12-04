@@ -427,22 +427,8 @@ class DesktopAccountSlots:
         if not scoped:
             slot = self.resolve(None)
             if slot is self.legacy:
-                slot.refresh_config()
-                if slot.config_error is not None:
-                    raise NativeProtocolError(
-                        "session_conflict",
-                        "Repair the legacy desktop configuration before signing in.",
-                    )
-                if (
-                    replace_existing
-                    and (old_key := slot.account_key) not in (None, account_key)
-                    and slot._binding_error is None
-                ):
-                    # Validate the old pin. A successful replacement must revoke it before saving the login.
-                    self._check_legacy_binding(old_key, allow_unpinned_switch=False)
-                    return slot
-                self._check_legacy_binding(account_key, allow_unpinned_switch=replace_existing)
-            elif slot.account_key != account_key:
+                return self.legacy_login_target(account_key, replace_existing=replace_existing)
+            if slot.account_key != account_key:
                 raise NativeProtocolError(
                     "session_conflict",
                     "This client cannot switch to a different desktop account. Use an account-aware client.",
@@ -450,9 +436,12 @@ class DesktopAccountSlots:
             return slot
         if (existing := self.accounts.get(account_key)) is not None:
             return existing
+        self.legacy.refresh_config()
         if (
             self.legacy.account_key is None
             and self.legacy._binding_error is None
+            and self.legacy.config_error is None
+            and not self.legacy_login_needs_revocation(account_key)
             and (
                 not self.accounts
                 or (self.legacy._has_saved_data and saved_session_identity(self.legacy.runtime_paths)[0] == "missing")
@@ -460,6 +449,36 @@ class DesktopAccountSlots:
         ):
             return self.legacy
         return self._new_slot(account_key)
+
+    def legacy_login_target(self, account_key: str, *, replace_existing: bool) -> DesktopAccountSlot:
+        """Validate an explicit legacy target, allowing same-account rotation with named siblings."""
+        slot = self.legacy
+        if (existing := self.accounts.get(account_key)) is not None and existing is not slot:
+            raise NativeProtocolError("session_conflict", "The legacy session matches a separate desktop account.")
+        if slot.account_key != account_key and any(sibling is not slot for sibling in self.accounts.values()):
+            raise NativeProtocolError(
+                "account_key_required",
+                "Cannot switch the legacy login with multiple desktop accounts.",
+            )
+        slot.refresh_config()
+        if slot.config_error is not None:
+            raise NativeProtocolError("session_conflict", "Repair the legacy desktop configuration before signing in.")
+        if self.legacy_login_needs_revocation(account_key) and not replace_existing:
+            raise NativeProtocolError(
+                "session_conflict",
+                "The saved legacy access cannot be carried over to this account.",
+                recovery="Explicitly replace the saved login to revoke that access.",
+            )
+        # Check the old pin if switching a known identity, before revoking it or the saved config.
+        self._check_legacy_binding(slot.account_key or account_key, allow_unpinned_switch=False)
+        return slot
+
+    def legacy_login_needs_revocation(self, account_key: str | None) -> bool:
+        """A different or unverified owner must not pass legacy access to a new login."""
+        slot = self.legacy
+        if slot.account_key is not None:
+            return slot.account_key != account_key
+        return bool(slot.config and slot.config.controllers)
 
     def revoke_legacy_for_switch(self) -> None:
         """Durably revoke prior authority before saving a different legacy login under the host lock."""
