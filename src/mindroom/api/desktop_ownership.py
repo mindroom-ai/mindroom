@@ -28,18 +28,40 @@ def _require_human_requester(user_id: str, config: Config, paths: RuntimePaths) 
         raise HTTPException(403, "Only human Matrix accounts can discover owned Desktop agents.")
 
 
+def _can_pair(config: Config, name: str, user_id: str) -> bool:
+    return user_id in (config.generated_agent_owners(name) or ()) and desktop_pairing_error(config, name) is None
+
+
 def _owned_agent_ids(config: Config, paths: RuntimePaths, user_id: str, embedded: EmbeddedRuntime | None) -> list[str]:
+    if embedded is None:
+        return sorted(
+            current_entity_id(name, paths).full_id for name in config.agents if _can_pair(config, name, user_id)
+        )
+
     ids = []
     for name in config.agents:
-        bot = embedded.agent_bot(name) if embedded is not None else None
-        if embedded is not None and (bot is None or not bot.running or bot.client is None):
+        if embedded.agent_is_disabled(name):
             continue
-        # A config can be committed while bots are still draining. The receiver reads the bot's applied config.
+        bot = embedded.agent_bot(name)
         applied = bot.config if bot is not None else config
         if applied is not config:
             _require_human_requester(user_id, applied, paths)
-        if user_id in (applied.generated_agent_owners(name) or ()) and desktop_pairing_error(applied, name) is None:
-            ids.append(bot.matrix_id.full_id if bot is not None else current_entity_id(name, paths).full_id)
+        applied_can_pair = _can_pair(applied, name, user_id)
+        if not applied_can_pair and (applied is config or not _can_pair(config, name, user_id)):
+            continue
+        # A committed grant may still be pending, and fleet replacement quiesces ingestion before clearing running.
+        if (
+            not applied_can_pair
+            or bot is None
+            or not bot.running
+            or bot.client is None
+            or not bot.first_sync_complete
+            or not bot.accepting_work
+            or bot.ingestion_quiesced
+        ):
+            # A 200 omission looks like a stable lack of ownership to clients.
+            raise HTTPException(503, "Desktop agents are not ready yet. Please retry.")
+        ids.append(bot.matrix_id.full_id)
     return sorted(ids)
 
 

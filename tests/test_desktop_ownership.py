@@ -140,36 +140,87 @@ async def test_owned_agents_accepts_unbound_openid(
     assert "access-control-allow-credentials" not in response.headers
 
 
-@pytest.mark.asyncio
-async def test_owned_agents_waits_for_the_live_pairing_receiver(ownership_client: httpx.AsyncClient) -> None:
-    """Do not advertise a new co-owner's agent until its ready bot applies the committed config."""
-    snapshot = require_api_state(app).snapshot
-    assert snapshot.runtime_config is not None
-    bots: dict[str, SimpleNamespace] = {}
-    bind_test_embedded_runtime(app, agent_bot=bots.get)
-    matrix_id = MatrixID.parse("@research.live:example.org")
-    bot = SimpleNamespace(
-        config=_ownership_config(snapshot.runtime_paths, co_owners=()),
+def _live_bot(config: Config) -> SimpleNamespace:
+    return SimpleNamespace(
+        config=config,
         running=True,
         client=object(),
-        matrix_id=matrix_id,
+        first_sync_complete=True,
+        accepting_work=True,
+        ingestion_quiesced=False,
+        matrix_id=MatrixID.parse("@research.live:example.org"),
     )
 
-    async def discover() -> list[str]:
-        response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
-        assert response.status_code == 200
-        return response.json()["owned_agent_user_ids"]
+
+@pytest.mark.asyncio
+async def test_owned_agents_waits_for_applied_ownership(ownership_client: httpx.AsyncClient) -> None:
+    """Discovery stays retryable until the ready bot applies newly committed ownership."""
+    snapshot = require_api_state(app).snapshot
+    assert snapshot.runtime_config is not None
+    bot = _live_bot(_ownership_config(snapshot.runtime_paths, co_owners=()))
+    bind_test_embedded_runtime(app, agent_bot={"research": bot}.get)
 
     with aioresponses() as upstream:
         upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER}, repeat=True)
-        assert await discover() == []  # No bot was created yet.
-        bots["research"] = bot
-        assert await discover() == []  # The receiver still sees the old config.
+        headers = {_OPENID_HEADER: _TOKEN}
+        assert (await ownership_client.get(_OWNED_AGENTS, headers=headers)).status_code == 503
         bot.config = snapshot.runtime_config
-        bot.running = False
-        assert await discover() == []  # The bot has not finished starting.
-        bot.running = True
-        assert await discover() == [matrix_id.full_id]
+        response = await ownership_client.get(_OWNED_AGENTS, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"owned_agent_user_ids": [bot.matrix_id.full_id]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        (None, None),
+        ("running", False),
+        ("client", None),
+        ("first_sync_complete", False),
+        ("accepting_work", False),
+        ("ingestion_quiesced", True),
+    ],
+    ids=["missing", "not-running", "no-client", "first-sync-pending", "draining", "ingestion-quiesced"],
+)
+async def test_owned_agents_retries_unready_owned_agents(
+    ownership_client: httpx.AsyncClient,
+    field: str | None,
+    value: bool | None,
+) -> None:
+    """A transiently unavailable eligible agent must not turn into a cacheable omission."""
+    config = require_api_state(app).snapshot.runtime_config
+    assert config is not None
+    bots: dict[str, SimpleNamespace] = {}
+    if field is not None:
+        bot = _live_bot(config)
+        setattr(bot, field, value)
+        bots["research"] = bot
+    bind_test_embedded_runtime(app, agent_bot=bots.get)
+
+    with aioresponses() as upstream:
+        upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER})
+        response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_owned_agents_omits_unowned_ineligible_and_permanently_disabled_agents(
+    ownership_client: httpx.AsyncClient,
+) -> None:
+    """Missing bots only matter if they can become pairing targets for this requester."""
+    config = require_api_state(app).snapshot.runtime_config
+    assert config is not None
+    bot = _live_bot(config)
+    bot.running = False
+    bind_test_embedded_runtime(app, agent_bot={"research": bot}.get, agent_is_disabled={"research"}.__contains__)
+
+    with aioresponses() as upstream:
+        upstream.get(_USERINFO_URL, payload={"sub": _CO_OWNER})
+        response = await ownership_client.get(_OWNED_AGENTS, headers={_OPENID_HEADER: _TOKEN})
+    assert response.status_code == 200
+    assert response.json() == {"owned_agent_user_ids": []}
 
 
 @pytest.mark.asyncio
