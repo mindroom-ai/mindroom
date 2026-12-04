@@ -291,6 +291,7 @@ def desktop_login(
                 password=password,
                 login_token=login_token,
                 session_path=session_path,
+                replace_existing=replace,
                 http_headers=http_headers,
                 cloudflare_access=cloudflare_access,
             ),
@@ -334,6 +335,7 @@ async def _login_and_save(
     password: str | None,
     login_token: str | None,
     session_path: Path,
+    replace_existing: bool,
     http_headers: Mapping[str, str] | None,
     cloudflare_access: bool,
 ) -> None:
@@ -346,7 +348,13 @@ async def _login_and_save(
     )
 
     def select_paths(session: DesktopMatrixSession) -> RuntimePaths:
-        bind_legacy_account(runtime_paths, session.homeserver, session.user_id, persist=False)
+        bind_legacy_account(
+            runtime_paths,
+            session.homeserver,
+            session.user_id,
+            persist=False,
+            allow_unpinned_switch=replace_existing,
+        )
         return runtime_paths
 
     with desktop_host_lock(runtime_paths.storage_root):

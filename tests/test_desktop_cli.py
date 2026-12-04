@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
@@ -39,7 +39,7 @@ from mindroom.desktop.native_config import (
     save_native_config,
 )
 from mindroom.desktop.native_host import NativeDesktopHost, desktop_host_lock
-from mindroom.desktop.native_protocol import NativeProtocolError
+from mindroom.desktop.native_protocol import NativeProtocolError, NativeRequest
 from mindroom.desktop.provider import DesktopProviderError
 from mindroom.desktop.session import (
     DesktopMatrixSession,
@@ -1355,35 +1355,101 @@ def test_desktop_run_accepts_jpeg_quality_20_and_rejects_19(
     assert bad.exit_code == 2
 
 
+@pytest.mark.parametrize("protection", ["controllers", "binding", "named-slot"])
 def test_cli_replace_rejects_a_different_account_before_opening_crypto(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    protection: str,
 ) -> None:
-    """Terminal SSO recovery cannot replace a bound account or retain its authority for another login."""
+    """Do not switch a pinned legacy root or shadow an existing named account."""
     paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
     monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
     path = desktop_session_path(paths)
     save_desktop_session(path, SAVED_SESSION)
-    save_native_config(
-        native_config_path(tmp_path),
-        replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0),
-        expected_revision=0,
-    )
+    next_user = "@other:example.org"
+    if protection == "binding":
+        bound_key = desktop_account_key(SAVED_SESSION.homeserver, SAVED_SESSION.user_id)
+        path.with_name("legacy_account_key.json").write_text(json.dumps(bound_key))
+    else:
+        root = tmp_path
+        if protection == "named-slot":
+            target_key = desktop_account_key(SAVED_SESSION.homeserver, next_user)
+            root = tmp_path / "desktop_bridge" / "accounts" / target_key
+        config = replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0)
+        save_native_config(native_config_path(root), config, expected_revision=0)
     original = path.read_bytes()
-    mock_discover = AsyncMock(return_value=DesktopLoginMethod.SSO)
-    monkeypatch.setattr("mindroom.desktop.session.resolve_desktop_login_method", mock_discover)
-    monkeypatch.setattr("mindroom.desktop.sso.receive_sso_login_token", lambda *_args, **_kwargs: "fixture-sso")
-    replacement = nio.LoginResponse("@other:example.org", "NEW", "fixture-auth")
-    monkeypatch.setattr(nio.AsyncClient, "login", AsyncMock(return_value=replacement))
+    _stub_replacement_sso(monkeypatch, next_user)
     open_owned = AsyncMock()
     monkeypatch.setattr("mindroom.desktop.session._open_owned_session", open_owned)
 
     result = runner.invoke(desktop_app, ["login", "--replace", "--homeserver", SAVED_SESSION.homeserver])
 
     assert result.exit_code == 1
-    assert "bound to another account" in result.output
+    message = "matches a separate desktop account" if protection == "named-slot" else "bound to another account"
+    assert message in result.output
     assert path.read_bytes() == original
     open_owned.assert_not_awaited()
+
+
+def _stub_replacement_sso(monkeypatch: pytest.MonkeyPatch, user_id: str) -> None:
+    discover = AsyncMock(return_value=DesktopLoginMethod.SSO)
+    monkeypatch.setattr("mindroom.desktop.session.resolve_desktop_login_method", discover)
+    monkeypatch.setattr("mindroom.desktop.sso.receive_sso_login_token", lambda *_args, **_kwargs: "fixture-sso")
+    login = nio.LoginResponse(user_id, "NEW", "fixture-auth")
+    monkeypatch.setattr(nio.AsyncClient, "login", AsyncMock(return_value=login))
+
+
+def test_cli_replace_can_switch_accounts_after_full_legacy_revocation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Exercise terminal replacement with the visible but unpinned session left by native revocation."""
+    paths = replace(make_runtime_paths(tmp_path), storage_root=tmp_path)
+    monkeypatch.setattr(desktop_cli, "activate_cli_runtime", lambda *_args, **_kwargs: paths)
+    path = desktop_session_path(paths)
+    binding = path.with_name("legacy_account_key.json")
+    save_desktop_session(path, SAVED_SESSION)
+    config = save_native_config(
+        native_config_path(tmp_path),
+        replace(_run_config(roots=(tmp_path,), shell_enabled=True), revision=0),
+        expected_revision=0,
+    )
+    old_key = desktop_account_key(SAVED_SESSION.homeserver, SAVED_SESSION.user_id)
+    host = NativeDesktopHost(paths, helper_version="1")
+    assert json.loads(binding.read_text()) == old_key
+    [controller] = config.controllers
+    asyncio.run(
+        host.handle(
+            NativeRequest(
+                "revoke",
+                "remove_controller",
+                {
+                    "account_key": old_key,
+                    "expected_revision": config.revision,
+                    "controller_key": controller_journal_key(controller.controller),
+                },
+            ),
+        ),
+    )
+    assert load_desktop_session(path) == SAVED_SESSION
+    assert old_key in cast("dict[str, object]", host.status()["accounts"])
+    assert not binding.exists()
+    empty = load_native_config(native_config_path(tmp_path))
+    assert not empty.controllers
+    assert not empty.has_local_capability
+
+    next_user = "@other:example.org"
+    _stub_replacement_sso(monkeypatch, next_user)
+    monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
+    result = runner.invoke(desktop_app, ["login", "--replace", "--homeserver", SAVED_SESSION.homeserver])
+
+    assert result.exit_code == 0, result.output
+    assert load_desktop_session(path).user_id == next_user
+    new_key = desktop_account_key(SAVED_SESSION.homeserver, next_user)
+    assert json.loads(binding.read_text()) == new_key
+    reopened = NativeDesktopHost(paths, helper_version="1")
+    assert cast("dict[str, object]", reopened.status()["accounts"]).keys() == {new_key}
+    assert load_native_config(native_config_path(tmp_path)) == empty
 
 
 @pytest.mark.parametrize("bound", [False, True], ids=["named-collision", "legacy-binding"])
