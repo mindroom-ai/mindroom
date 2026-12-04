@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import queue
-import select
+import selectors
 import socket
 import sys
 import threading
@@ -50,11 +50,14 @@ def _connect_verified_unix_socket(path: Path) -> socket.socket:
 
 
 def _read_socket_frame_interruptible(sock: socket.socket, stop_event: threading.Event) -> bytes | None:
-    while not stop_event.is_set():
-        # The writer shares this socket: idle polling must not shorten its send timeout.
-        readable, _, _ = select.select([sock], [], [], _SHIM_POLL_SECONDS)
-        if readable:
-            return read_frame(sock)
+    if stop_event.is_set():
+        return None
+    with selectors.DefaultSelector() as selector:
+        selector.register(sock, selectors.EVENT_READ)
+        while not stop_event.is_set():
+            # The writer shares this socket: idle polling must not shorten its send timeout.
+            if selector.select(timeout=_SHIM_POLL_SECONDS):
+                return read_frame(sock)
     return None
 
 

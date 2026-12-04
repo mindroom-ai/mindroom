@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -23,7 +24,7 @@ from PIL import Image
 from typer.testing import CliRunner
 
 from mindroom.cli.desktop import desktop_app
-from mindroom.desktop import browser_extension_install, native_entry, native_messaging_framing
+from mindroom.desktop import browser_extension_install, native_entry, native_messaging_framing, native_messaging_shim
 from mindroom.desktop.browser_extension_hub import (
     BrowserExtensionHub,
     ExtensionPeerDisconnectedError,
@@ -360,6 +361,26 @@ def test_native_entry_cli_validates_chrome_extension_origin(short_sock_dir: Path
         check=False,
     )
     assert invalid.returncode != 0
+
+
+def test_shim_reads_frame_with_high_fd() -> None:
+    """The shim reads from high-numbered sockets and stops without reading another frame."""
+    fcntl = pytest.importorskip("fcntl")
+    resource = pytest.importorskip("resource")
+    if 0 <= resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1024:
+        pytest.skip("requires a file descriptor at or above 1024")
+
+    writer, reader = socket.socketpair()
+    with writer, reader:
+        high_fd = fcntl.fcntl(reader.fileno(), fcntl.F_DUPFD_CLOEXEC, 1024)
+        with socket.socket(family=reader.family, type=reader.type, proto=reader.proto, fileno=high_fd) as sock:
+            assert sock.fileno() >= 1024
+            stop_event = threading.Event()
+            write_frame(writer, b"frame")
+            assert native_messaging_shim._read_socket_frame_interruptible(sock, stop_event) == b"frame"
+            stop_event.set()
+            write_frame(writer, b"unread")
+            assert native_messaging_shim._read_socket_frame_interruptible(sock, stop_event) is None
 
 
 async def _verify_shim_backpressure(hub: BrowserExtensionHub, stdin: asyncio.StreamWriter) -> None:
