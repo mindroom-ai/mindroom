@@ -23,7 +23,12 @@ from mindroom.providers.openai.adapter_common import (
     with_large_fields_untyped,
 )
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
-from mindroom.providers.openai.codex_auth import codex_account_id, codex_session_headers
+from mindroom.providers.openai.codex_auth import (
+    CODEX_BASE_URL,
+    codex_account_id,
+    codex_session_headers,
+    login_required_error,
+)
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
@@ -139,6 +144,7 @@ class ResponsesAdapter:
                 session = codex_session_headers(settings.session_id)
             if (
                 defaults is None
+                and settings.has_codex_home
                 and "default_headers" not in (settings.client_params or {})
                 and (account := codex_account_id(codex_home=settings.codex_home)) is not None
             ):
@@ -284,6 +290,30 @@ class ResponsesAdapter:
             failure.code = ENCRYPTED_REPLAY_REJECTED
         return failure
 
+    def _sdk_failure(
+        self,
+        error: Exception,
+        kwargs: dict[str, Any],
+        replay: ResponsesReplay | None,
+    ) -> ProviderError:
+        failure = self._marked(provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint))
+        if (
+            failure.status_code == 401
+            and self.settings.auth_scope == "user"
+            and self.identity.endpoint == CODEX_BASE_URL
+        ):
+            return login_required_error()
+        if replay is not None:
+            failure.rejected_media = rejected_media(
+                error,
+                kwargs,
+                replay.history[replay.sent_from :],
+                chat=False,
+                provider=self.identity.provider,
+                endpoint=self.identity.endpoint,
+            )
+        return failure
+
     def _request_args(self, request: ModelRequest, route: str | None = None) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route)
         return self._request_kwargs(request, replay), replay
@@ -362,19 +392,8 @@ class ResponsesAdapter:
                 async for event in events:
                     yield event
         except sdk_failures() as error:
-            failure = self._marked(
-                provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint),
-            )
-            if replay is not None:
-                failure.rejected_media = rejected_media(
-                    error,
-                    kwargs,
-                    replay.history[replay.sent_from :],
-                    chat=False,
-                    provider=self.identity.provider,
-                    endpoint=self.identity.endpoint,
-                )
-            raise failure from error
+            failure = self._sdk_failure(error, kwargs, replay)
+            raise failure from (None if self.settings.auth_scope == "user" else error)
         except ProviderError as failure:
             # A response that failed in its stream raises its own error (``ResponsesStream.add``).
             self._marked(failure)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.providers.extra_kwargs import SECRET
 from mindroom.providers.wire_options import (
@@ -30,8 +30,11 @@ __all__ = [
     "GROQ_FIELDS",
     "RESPONSES_FIELDS",
     "ChatSettings",
+    "CodexAuthScope",
     "ResponsesSettings",
 ]
+
+type CodexAuthScope = Literal["shared", "user"]
 
 _CLIENT_FIELDS = frozenset(
     {
@@ -240,10 +243,16 @@ class ResponsesSettings(_WireSettings):
     base_url: str | None = None
     timeout: float | None = None
     # Codex CLI login.
+    auth_scope: CodexAuthScope = "shared"
     codex_home: str | None = None
     prompt_cache_key: str | None = None
     session_id: str | None = None
     default_instructions: str | None = None
+
+    @property
+    def has_codex_home(self) -> bool:
+        """Shared Codex can use the default home; user-scoped Codex needs an explicit runtime home."""
+        return self.auth_scope == "shared" or self.codex_home is not None
 
     def request_fields(self) -> dict[str, Any]:
         """Return the request fields the Responses wire sends as configured, unset ones as None.
@@ -318,6 +327,7 @@ RESPONSES_FIELDS = _CLIENT_FIELDS | {
 # drops them.
 CODEX_REJECTED_FIELDS = frozenset({"max_output_tokens", "temperature"})
 CODEX_FIELDS = RESPONSES_FIELDS - CODEX_REJECTED_FIELDS | {
+    "auth_scope",
     "codex_home",
     "prompt_cache_key",
     "session_id",

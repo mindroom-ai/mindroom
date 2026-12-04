@@ -6,7 +6,13 @@ from typing import TYPE_CHECKING
 
 from mindroom.constants import ROUTER_AGENT_NAME, runtime_matrix_homeserver, runtime_mindroom_namespace
 from mindroom.logging_config import get_logger
-from mindroom.matrix.identity import MatrixID, managed_account_key, managed_account_user_id, matrix_account_user_id
+from mindroom.matrix.identity import (
+    MatrixID,
+    managed_account_key,
+    managed_account_user_id,
+    matrix_account_user_id,
+    try_parse_historical_matrix_user_id,
+)
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
 from mindroom.private_storage.private_instance_identity import private_instances_for_agent
@@ -207,6 +213,20 @@ def resolve_human_requester_alias(
     if not is_human_requester_id(canonical_user_id, config, runtime_paths):
         return user_id
     return canonical_user_id
+
+
+def canonical_human_requester_id(user_id: str | None, config: Config, runtime_paths: RuntimePaths) -> str | None:
+    """Resolve a human credential owner; never grant account access through a bot identity."""
+    if user_id is None or not (parsed := try_parse_historical_matrix_user_id(user_id.strip())):
+        return None
+    canonical = try_parse_historical_matrix_user_id(resolve_human_requester_alias(parsed, config, runtime_paths))
+    if (
+        canonical is None
+        or not is_human_requester_id(canonical, config, runtime_paths)
+        or any(is_historical_managed_entity_id(owner, config, runtime_paths) for owner in (parsed, canonical))
+    ):
+        return None
+    return canonical
 
 
 def is_platform_administrator(user_id: str, config: Config, runtime_paths: RuntimePaths) -> bool:

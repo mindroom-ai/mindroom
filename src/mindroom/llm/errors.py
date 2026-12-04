@@ -22,6 +22,8 @@ CONNECTION_ERROR = "connection_error"
 SAFEGUARD_REFUSAL = "refusal"
 # The marker of a request whose route has no credential at all, so the reply can say how to add one.
 MISSING_API_KEY = "missing_api_key"
+# This requester must connect their own account in Connections.
+PROVIDER_LOGIN_REQUIRED = "provider_login_required"
 # The marker of a request that alone exceeds the account's tokens-per-minute limit: it fails as a context-window error,
 # since only a smaller request passes, but its reply must not say the conversation outgrew the context window.
 TOKENS_PER_MINUTE = "tokens_per_minute"
@@ -210,6 +212,7 @@ __all__ = [
     "MALFORMED_TOOL_CALL",
     "MISSING_API_KEY",
     "MODEL_SAFEGUARD_REFUSAL_MESSAGE",
+    "PROVIDER_LOGIN_REQUIRED",
     "QUOTA_EXHAUSTED",
     "SAFEGUARD_REFUSAL",
     "STREAM_STALLED",

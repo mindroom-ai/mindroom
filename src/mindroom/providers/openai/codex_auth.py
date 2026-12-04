@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from mindroom.file_locks import advisory_file_lock
+from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed
 from mindroom.providers.errors import CliLoginError
+from mindroom.providers.names import provider_route
 from mindroom.providers.openai.cli_login import borrow_under_lock, post_token_refresh, write_private_json
 
 if TYPE_CHECKING:
     import httpx
+
+    from mindroom.config.models import ModelConfig
 
 __all__ = [
     "CODEX_BASE_URL",
@@ -24,6 +31,13 @@ __all__ = [
     "codex_installation_metadata",
     "codex_login_status",
     "codex_session_headers",
+    "delete_codex_auth",
+    "is_user_scoped_codex_model",
+    "login_required_error",
+    "read_codex_auth",
+    "user_codex_home",
+    "user_codex_scope_key",
+    "write_codex_auth",
 ]
 
 CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
@@ -38,6 +52,62 @@ class CodexAuthError(CliLoginError):
     """Raised when the local Codex CLI OAuth state cannot provide a usable token."""
 
 
+def user_codex_scope_key(user_id: str) -> str:
+    """Fingerprint the canonical Matrix owner without revealing their ID in paths or keys."""
+    return hashlib.sha256(user_id.strip().encode()).hexdigest()[:32]
+
+
+def user_codex_home(storage_root: Path, user_id: str) -> Path:
+    """Locate the user's Codex login in primary-only storage."""
+    return (
+        storage_root / "primary_runtime_scoped_credentials" / "model_accounts" / "codex" / user_codex_scope_key(user_id)
+    )
+
+
+def is_user_scoped_codex_model(model_config: ModelConfig) -> bool:
+    """Return whether a model borrows the requester's Codex login."""
+    return (
+        provider_route(model_config.provider) == "codex"
+        and (model_config.extra_kwargs or {}).get("auth_scope") == "user"
+    )
+
+
+def login_required_error() -> AuthenticationFailed:
+    """Return a sanitized error that directs this user to Connections."""
+    return AuthenticationFailed(
+        "Codex sign-in required",
+        provider="codex",
+        status_code=401,
+        code=PROVIDER_LOGIN_REQUIRED,
+    )
+
+
+def _mkdir_private(path: Path) -> None:
+    if not path.parent.exists():
+        _mkdir_private(path.parent)
+    path.mkdir(mode=0o700, exist_ok=True)
+
+
+def write_codex_auth(codex_home: Path, auth_payload: Mapping[str, Any]) -> None:
+    """Validate and atomically replace the user's OAuth login under the refresh lock."""
+    _validated_tokens(auth_payload)
+    _mkdir_private(codex_home)
+    with advisory_file_lock(codex_home / "auth.json.lock"):
+        write_private_json(codex_home / "auth.json", dict(auth_payload))
+
+
+def delete_codex_auth(codex_home: Path) -> bool:
+    """Delete the user's login without racing a refresh or replacing the lock's inode."""
+    auth_path = codex_home / "auth.json"
+    if not codex_home.is_dir():
+        return False
+    with advisory_file_lock(codex_home / "auth.json.lock"):
+        if not auth_path.exists():
+            return False
+        auth_path.unlink()
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class CodexLoginStatus:
     """Read-only status of the local Codex CLI ChatGPT login."""
@@ -49,7 +119,7 @@ class CodexLoginStatus:
 def codex_login_status(*, codex_home: str | Path | None) -> CodexLoginStatus:
     """Return whether ``auth.json`` holds a usable or refreshable ChatGPT login, without refreshing or writing."""
     tokens = _chatgpt_tokens(codex_home=codex_home)
-    if tokens is None or not isinstance(access_token := tokens.get("access_token"), str) or not access_token.strip():
+    if tokens is None:
         return CodexLoginStatus(signed_in=False)
     refresh_token = tokens.get("refresh_token")
     has_refresh = isinstance(refresh_token, str) and bool(refresh_token.strip())
@@ -68,16 +138,9 @@ def _chatgpt_tokens(*, codex_home: str | Path | None) -> dict[str, Any] | None:
     """Read the optional ChatGPT login shared by the static routing and login status probes."""
     auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
     try:
-        if not auth_path.is_file():
-            return None
-        with auth_path.open(encoding="utf-8") as auth_file:
-            auth = json.load(auth_file)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return read_codex_auth(auth_path)[1]
+    except CodexAuthError:
         return None
-    if not isinstance(auth, dict) or auth.get("auth_mode") != "chatgpt":
-        return None
-    tokens = auth.get("tokens")
-    return tokens if isinstance(tokens, dict) else None
 
 
 def borrow_codex_key(*, codex_home: str | Path | None) -> tuple[str, str | None]:
@@ -85,19 +148,19 @@ def borrow_codex_key(*, codex_home: str | Path | None) -> tuple[str, str | None]
     auth_path = _codex_auth_path(codex_home=codex_home)
     return borrow_under_lock(
         auth_path,
-        usable=lambda: _usable_access_token(_read_codex_auth(auth_path)[1]),
+        usable=lambda: _usable_access_token(read_codex_auth(auth_path)[1]),
         refresh=lambda: _refresh_codex_auth(auth_path),
     )
 
 
 def _refresh_codex_auth(auth_path: Path) -> tuple[str, str | None]:
-    auth, tokens = _read_codex_auth(auth_path)
+    auth, tokens = read_codex_auth(auth_path)
     refresh_token = tokens.get("refresh_token")
-    if not refresh_token:
+    if not isinstance(refresh_token, str) or not refresh_token.strip():
         msg = "No Codex refresh token found. Run `codex login` to re-authenticate."
         raise CodexAuthError(msg)
 
-    refreshed = _refresh_codex_tokens(str(refresh_token))
+    refreshed = _refresh_codex_tokens(refresh_token)
     if not refreshed.get("access_token"):
         msg = "Codex token refresh response did not include an access token."
         raise CodexAuthError(msg)
@@ -121,18 +184,26 @@ def _codex_home_path(*, codex_home: str | Path | None) -> Path:
     return Path(codex_home if codex_home is not None else "~/.codex").expanduser()
 
 
-def _read_codex_auth(auth_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return the ChatGPT login in ``auth.json`` and its tokens, which hold at least an access token."""
-    with auth_path.open(encoding="utf-8") as auth_file:
-        auth = json.load(auth_file)
-    if auth.get("auth_mode") != "chatgpt":
+def read_codex_auth(auth_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read a ChatGPT login and its tokens without refreshing or exposing its contents in errors."""
+    try:
+        with auth_path.open(encoding="utf-8") as auth_file:
+            auth = json.load(auth_file)
+    except (OSError, ValueError, RecursionError):
+        msg = "Cannot read Codex auth.json. Run `codex login` again."
+        raise CodexAuthError(msg) from None
+    return auth, _validated_tokens(auth)
+
+
+def _validated_tokens(auth: object) -> dict[str, Any]:
+    if not isinstance(auth, Mapping) or auth.get("auth_mode") != "chatgpt":
         msg = "Codex auth.json must use ChatGPT OAuth auth_mode. Run `codex login` first."
         raise CodexAuthError(msg)
     tokens = auth.get("tokens")
-    if not isinstance(tokens, dict) or not tokens.get("access_token"):
+    if not isinstance(tokens, dict) or not isinstance(access := tokens.get("access_token"), str) or not access.strip():
         msg = "No ChatGPT access token found in Codex auth.json. Run `codex login` first."
         raise CodexAuthError(msg)
-    return auth, tokens
+    return tokens
 
 
 def _usable_access_token(tokens: dict[str, Any]) -> tuple[str, str | None] | None:

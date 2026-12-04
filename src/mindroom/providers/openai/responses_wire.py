@@ -408,8 +408,10 @@ def _codex_params(params: dict[str, Any], settings: ResponsesSettings, wire: Res
         params.setdefault("prompt_cache_key", settings.prompt_cache_key)
     if settings.session_id:
         params["extra_headers"] = merge_headers(codex_session_headers(settings.session_id), params.get("extra_headers"))
-    if (settings.prompt_cache_key or settings.session_id) and (
-        client_metadata := codex_installation_metadata(codex_home=settings.codex_home)
+    if (
+        settings.has_codex_home
+        and (settings.prompt_cache_key or settings.session_id)
+        and (client_metadata := codex_installation_metadata(codex_home=settings.codex_home))
     ):
         extra_body = dict(params.get("extra_body") or {})
         existing = extra_body.get("client_metadata")

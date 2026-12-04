@@ -43,7 +43,13 @@ from mindroom.providers.names import provider_route
 from mindroom.providers.openai.adapter_common import SDKClients, uses_openai_local_tokenizer
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatWire, deepseek_request_thinks
-from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, CodexAuthError, borrow_codex_key
+from mindroom.providers.openai.codex_auth import (
+    CODEX_BASE_URL,
+    CodexAuthError,
+    borrow_codex_key,
+    login_required_error,
+    user_codex_home,
+)
 from mindroom.providers.openai.kimi_auth import KIMI_BASE_URL, KimiAuthError, borrow_kimi_token
 from mindroom.providers.openai.responses import ResponsesAdapter, recover_sticky_replay
 from mindroom.providers.openai.responses_wire import ResponsesWire
@@ -191,6 +197,7 @@ class ProviderRuntime:
     execution_identity: ToolExecutionIdentity | None
     codex_default_instructions: str
     http_client: httpx2.AsyncClient = MODEL_HTTP_CLIENT
+    codex_requester_id: str | None = None
 
 
 def _configured_key(route_key: str, model_config: ModelConfig, runtime: ProviderRuntime) -> str | None:
@@ -446,6 +453,7 @@ def _sends_system_updates(route_key: str, model_id: str, base_url: str, settings
 
 def check_extra_kwargs_values(extra_kwargs: Mapping[str, object]) -> None:
     """Validate OpenAI-family wire controls after unsupported keys have been rejected."""
+    _validate_codex_scope(extra_kwargs)
     value = extra_kwargs.get("replay_reasoning_content")
     if value is not None and not isinstance(value, bool):
         msg = f"extra_kwargs.replay_reasoning_content must be a boolean or null, not {type(value).__name__}"
@@ -546,6 +554,57 @@ def _native_compaction_supported(
     )
 
 
+def _validate_codex_scope(extra: Mapping[str, object]) -> None:
+    scope = extra.get("auth_scope", "shared")
+    if scope not in ("shared", "user"):
+        msg = 'auth_scope must be "shared" or "user"'
+        raise ValueError(msg)
+    if scope == "user" and extra.get("codex_home") is not None:
+        msg = 'auth_scope "user" cannot be combined with codex_home'
+        raise ValueError(msg)
+
+
+def _populate_codex_settings(extra_kwargs: dict[str, Any], runtime: ProviderRuntime) -> None:
+    _validate_codex_scope(extra_kwargs)
+    if extra_kwargs.get("auth_scope") == "user":
+        if runtime.execution_identity is not None and runtime.codex_requester_id is not None:
+            extra_kwargs["codex_home"] = str(
+                user_codex_home(runtime.runtime_paths.storage_root, runtime.codex_requester_id),
+            )
+    else:
+        _with_env_setting(extra_kwargs, "codex_home", "CODEX_HOME", runtime)
+    _with_agent_cache_key(extra_kwargs, runtime)
+    if runtime.execution_identity is not None:
+        extra_kwargs["session_id"] = derive_session_routing_key(
+            runtime.execution_identity,
+            storage_root=runtime.runtime_paths.storage_root,
+        )
+
+
+def _codex_clients(
+    settings: ResponsesSettings,
+    options: Mapping[str, Any],
+    http_client: httpx2.AsyncClient,
+    *,
+    provider: str,
+) -> SDKClients:
+    def codex_client() -> AsyncOpenAI:
+        if not settings.has_codex_home:
+            raise login_required_error()
+        try:
+            token, account_id = borrow_codex_key(codex_home=settings.codex_home)
+        except (CodexAuthError, OSError) as error:
+            if settings.auth_scope == "user":
+                raise login_required_error() from None
+            if isinstance(error, CodexAuthError):
+                raise _cli_login_error(error, provider=provider) from error
+            raise
+        headers = merge_headers(settings.default_headers, {"ChatGPT-Account-ID": account_id} if account_id else {})
+        return _openai_client(token, {**options, "default_headers": headers or None}, settings, http_client)
+
+    return SDKClients(codex_client, per_request=True)
+
+
 def _build_responses(
     route_key: _ResponsesRoute,
     model_config: ModelConfig,
@@ -553,13 +612,7 @@ def _build_responses(
 ) -> ResponsesAdapter:
     extra_kwargs = dict(model_config.extra_kwargs or {})
     if route_key == "codex":
-        _with_env_setting(extra_kwargs, "codex_home", "CODEX_HOME", runtime)
-        _with_agent_cache_key(extra_kwargs, runtime)
-        if runtime.execution_identity is not None:
-            extra_kwargs["session_id"] = derive_session_routing_key(
-                runtime.execution_identity,
-                storage_root=runtime.runtime_paths.storage_root,
-            )
+        _populate_codex_settings(extra_kwargs, runtime)
     settings = settings_from_extra_kwargs(
         ResponsesSettings,
         extra_kwargs,
@@ -612,16 +665,7 @@ def _build_responses(
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)
     if route_key == "codex":
-
-        def codex_client() -> AsyncOpenAI:
-            try:
-                token, account_id = borrow_codex_key(codex_home=settings.codex_home)
-            except CodexAuthError as error:
-                raise _cli_login_error(error, provider=identity.provider) from error
-            headers = merge_headers(settings.default_headers, {"ChatGPT-Account-ID": account_id} if account_id else {})
-            return _openai_client(token, {**options, "default_headers": headers or None}, settings, http_client)
-
-        clients = SDKClients(codex_client, per_request=True)
+        clients = _codex_clients(settings, options, http_client, provider=identity.provider)
     else:
         clients = SDKClients(
             _keyed_client_factory(

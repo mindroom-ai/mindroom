@@ -13157,6 +13157,7 @@ visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mi
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
+    "mindroom.requester_identity",
     "mindroom.providers.identity",
     "mindroom.token_counting.families",
     "mindroom.ai_policy",
@@ -15102,6 +15103,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_accounts"
 depends_on = [
+    "mindroom.providers.openai",
     "mindroom.config.schema_hints",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
