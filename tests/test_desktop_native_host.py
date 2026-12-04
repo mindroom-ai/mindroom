@@ -1878,7 +1878,7 @@ async def test_start_treats_only_a_saved_protected_app_as_no_app_selection(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["configure", "set_allowed_apps"])
-@pytest.mark.parametrize("allowed_ids", [pytest.param(["com.example.Editor"], id="mixed"), pytest.param([], id="empty")])
+@pytest.mark.parametrize("allowed_ids", [["com.example.Editor"], []], ids=["mixed", "empty"])
 async def test_app_save_drops_protected_password_managers(
     tmp_path: Path,
     action: str,
