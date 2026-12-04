@@ -1730,6 +1730,30 @@ async def test_a_transformed_final_only_replay_freezes_display_but_keeps_structu
     assert _body(final.payload) == turn.homeserver.bodies[-1] == display
 
 
+async def test_a_streamed_replay_keeps_the_newline_after_a_code_fence_for_the_transform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text a final transform appends stays outside the replay's closing code fence."""
+    running = asyncio.Event()
+    code = "```python\nx = 1\n```\n"
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        scripts={"default": [_streams_then_blocks("Earlier work.", running), answer(code)]},
+    )
+    await _shut_down_after_showing(turn, running, "Earlier work.")
+    await _restart_reply_runtime(turn)
+    turn.hooks.transform_suffix = "(checked)"
+
+    assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+
+    combined = f"Earlier work.\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{code}"
+    assert turn.homeserver.bodies[-1] == f"{combined}(checked)"
+    assert turn.hooks.payload("transform")["text"] == combined
+
+
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tools-hidden", "tools-shown"])
 @pytest.mark.parametrize("new_text", [None, "New work."], ids=["before-text", "after-text"])
 async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(

@@ -694,8 +694,19 @@ class StreamingResponse:
         return tuple(entry for segment in presentation.segments for entry in segment.tool_trace)
 
     def _body_and_trace(self, presentation: Presentation, span: Segment) -> tuple[str, tuple[ToolTraceEntry, ...]]:
-        # Ordinary streaming retains its raw input, including the whitespace at its open end.
-        body = render_body(presentation)[0] if self.base_presentation.segments else span.text
+        body = span.text
+        if self.base_presentation.segments:
+            body = render_body(presentation)[0]
+            # Keep the rendered tool numbering but restore whitespace at the active span's open end.
+            stripped = span.text.rstrip()
+            if (
+                presentation.trailing_note is None
+                and presentation.segments
+                and presentation.segments[-1] is span
+                and stripped
+                and stripped != presentation.placeholder
+            ):
+                body += span.text[len(stripped) :]
         return body, self._visible_trace(presentation)
 
     def _update(self, new_chunk: str) -> None:
