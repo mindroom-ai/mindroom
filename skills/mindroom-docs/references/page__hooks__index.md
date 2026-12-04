@@ -213,7 +213,8 @@ If a planner fails, times out, or makes an invalid plan, the remaining calls are
 Declined calls use their tool budget slots, return failed results, and skip per-call hooks and failure-breaker accounting.
 
 Calls default to stage `0`; calls in the same stage can run concurrently, and higher-numbered stages wait for lower ones to finish.
-Stages are numeric waves, not a dependency graph: a tool error does not prevent a later wave, and results still reach the model in assistant call order.
+Stages are numeric waves, not a dependency graph: a tool error does not prevent a later wave.
+Results from an uninterrupted batch reach the model in assistant call order.
 If a wave leaves an approval or other decision pending, later waves are skipped; the model must request those calls again after resume.
 
 ### Policy
@@ -257,8 +258,7 @@ async def keep_prices_private(ctx):
 | `room:member_left` | Observer | `RoomMemberLeftContext` | Once per leave, after a human leaves a room | None | 3000 |
 | `config:reloaded` | Observer | `ConfigReloadedContext` | After a new config is applied and affected entities restart or update in place | None | 5000 |
 | `tool:before_batch` | Planner | `ToolBeforeBatchContext` | After admission of a provider-issued batch, before any call dispatch | Per-call `decline()`, `set_stage()` | 200 |
-| `tool:before_call` | Gate | `ToolBeforeBatchContext` | `calls`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown` |
-| `ToolBeforeCallContext` | Immediately before each tool call | `decline()` | 200 |
+| `tool:before_call` | Gate | `ToolBeforeCallContext` | Immediately before each tool call | `decline()` | 200 |
 | `tool:environment` | Collector | `ToolEnvironmentContext` | Before each tool call runs, after `tool:before_call` hooks and any approval | `set_env()`, `unset_env()`, `pass_through()`, `prepend_path()`, `decline()` | 200 |
 | `tool:result_transform` | Transformer | `ToolResultTransformContext` | After a tool call returns a result, before the model and `tool:after_call` hooks read it | Return a `str` | 30000 |
 | `tool:after_call` | Observer | `ToolAfterCallContext` | After each tool call returns, raises, or is declined | None | 300 |

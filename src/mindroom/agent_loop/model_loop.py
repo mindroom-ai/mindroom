@@ -62,7 +62,6 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
-    from collections.abc import Set as AbstractSet
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_loop.tools import NestedToolHost, PreparedTools, ToolBatch
@@ -497,10 +496,9 @@ async def _run_tool_batch(
 ) -> AsyncIterator[ToolStarted | ToolProgress | ToolCompleted | TextDelta]:
     """Answer one assistant message's tool calls with what ``answer_tool_calls`` gives, else plan and run them.
 
-    Either way every call is recorded, and its start announced, in call order, and its answer reaches the model in
-    that order. A refused call's completion is announced next, since its answer already exists, and each call that
-    runs announces its completion as it finishes, so a stop that cuts the batch short finds each finished call
-    finished.
+    Either way every call is recorded and its start announced in call order; an uninterrupted batch answers in the
+    same order. Refused calls' completions are announced next, since their answers already exist. Calls that run
+    announce completion as they finish, so a stop that cuts the batch short finds each finished call recorded.
     """
     message = turn.message
     assert message.tool_calls
@@ -571,7 +569,9 @@ async def _dispatch_waves(
                 call, result = item
                 executed.append(result)
                 yield ToolCompleted(call.execution.call)
-        if any(call.execution.is_paused for call in wave) or _waits_for_decision(state.record, ignoring=native_gates):
+        if any(call.execution.is_paused for call in wave) or any(
+            id(req.tool_execution) not in native_gates and not req.is_resolved() for req in state.record.requirements
+        ):
             for later in planned:
                 if later.stage > stage:
                     executed.append(skip_later_stage(later))
@@ -675,8 +675,8 @@ def _entity(record: AnyRunRecord) -> str | None:
     return record.agent_id if isinstance(record, RunRecord) else record.team_id
 
 
-def _waits_for_decision(record: AnyRunRecord, *, ignoring: AbstractSet[int] = frozenset()) -> bool:
-    return any(id(req.tool_execution) not in ignoring and not req.is_resolved() for req in record.requirements)
+def _waits_for_decision(record: AnyRunRecord) -> bool:
+    return any(not requirement.is_resolved() for requirement in record.requirements)
 
 
 async def _answer_batch(
