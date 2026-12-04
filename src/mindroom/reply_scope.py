@@ -885,6 +885,7 @@ class ReplyWrite:
     placeholder_only: bool = False
     # The running span that renders this write, which learns what it committed.
     handle: SpanHandle | None = None
+    silent_schedule: Mapping[str, str] | None = None
     create: ReplyCreation | None = None
     # Records the row coupled to another durable step instead of on its own.
     enqueue: ReplyRowEnqueuer | None = None
@@ -1042,6 +1043,7 @@ def owed_note_write(reply: rl.Reply, span: rl.Span, shown: Presentation, *, span
         span=span,
         stage=rl.WriteStage.EDIT if span_has_final else rl.WriteStage.FINAL,
         shown=shown,
+        silent_schedule=None if reply.owed_write is None else reply.owed_write.silent_schedule,
         decide=lambda current, owner: rl.flush_owed_write(
             current,
             owner,
@@ -1060,6 +1062,7 @@ def approval_note_write(
     *,
     approval_id: str,
     state: rl.ReplyState,
+    silent_schedule: Mapping[str, str] | None = None,
 ) -> ReplyWrite:
     """Return the terminal note a failed approval shows on the reply it paused, before its finish ends the reply."""
     encoded = encode_presentation(shown)
@@ -1068,6 +1071,7 @@ def approval_note_write(
         span=span,
         stage=rl.WriteStage.FINAL,
         shown=shown,
+        silent_schedule=silent_schedule,
         decide=lambda current, owner: rl.approval_failure_note(
             current,
             owner,

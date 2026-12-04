@@ -817,6 +817,7 @@ class ResponseRunner:
                     span,
                     error_text=error_text,
                     error_info=error_info,
+                    silent_schedule=handle.silent_schedule,
                     now_ns=now_ns,
                 ),
             )
@@ -863,6 +864,7 @@ class ResponseRunner:
             # replays them, or the resolution of the reply's earlier writes retries them.
             return Owned()
         slot.handle = handle
+        handle.silent_schedule = request.silent_schedule
         if handle.span.kind in {rl.SpanKind.REPLAY, rl.SpanKind.REGENERATION}:
             # The retained answer can include inputs no longer present in the replayed source revision.
             envelope = request.response_envelope

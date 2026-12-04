@@ -68,7 +68,6 @@ from mindroom.matrix.client_delivery import (
     MatrixDeliveryFailureKind,
     MatrixSendOutcome,
     build_edit_event_content,
-    cached_room,
     edit_message_outcome,
     resolve_room_encryption_outcome,
     send_frozen_outcome,
@@ -162,7 +161,7 @@ if TYPE_CHECKING:
         CompactionOutcome,
         PendingIdleCompaction,
     )
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks import MessageEnvelope, ResponseDraft
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.response_lifecycle import ResponseHookService
     from mindroom.response_sources import ResponseSources
@@ -1168,8 +1167,9 @@ class DeliveryGateway:
         The returned event is the one the reply shows on.
         """
         handle = write.handle
-        if handle is not None and handle.silent_schedule is not None and not write.placeholder_only:
-            content[constants.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **handle.silent_schedule}
+        schedule = handle.silent_schedule if handle is not None else write.silent_schedule
+        if schedule is not None and not write.placeholder_only:
+            content[constants.SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"version": 1, **schedule}
         prepared = await self._capture_reply_row(write, target, content, new_text, result, provenance=provenance)
         if isinstance(prepared, MatrixDeliveryFailure):
             return prepared
@@ -1573,6 +1573,7 @@ class DeliveryGateway:
         model_name: str | None = None,
         error_info: Mapping[str, Any] | None = None,
         turn_restrictions: TurnRestrictions | None = None,
+        silent_schedule: Mapping[str, str] | None = None,
     ) -> bool:
         """Show a failed approval's note on the reply it paused; ``text`` is an error note's.
 
@@ -1612,7 +1613,14 @@ class DeliveryGateway:
                 presentation = presentation.with_turn_restrictions(turn_restrictions)
             shown = _with_note(presentation, approval_note)
             state = ReplyState.CANCELLED if shown_note is NoteKind.CANCELLED else ReplyState.FAILED
-            write = approval_note_write(reply, span, shown, approval_id=approval_id, state=state)
+            write = approval_note_write(
+                reply,
+                span,
+                shown,
+                approval_id=approval_id,
+                state=state,
+                silent_schedule=silent_schedule,
+            )
             live_model = matching_handle.reply_model if matching_handle is not None else None
             model = (
                 live_model
@@ -2009,6 +2017,7 @@ class DeliveryGateway:
         source = handle.silent_schedule
         if (
             source is None
+            or request.identity.contact_turn
             or suppression not in (Suppression.SILENT_NO_REPORT, Suppression.HOOK)
             or request.existing_event_id is not None
             or reply is None
@@ -2048,7 +2057,6 @@ class DeliveryGateway:
         if thread_id := source.get("thread_id"):
             content["m.relates_to"] = {"rel_type": "m.reference", "event_id": thread_id}
         client = self._ready_client()
-        room = cached_room(client, room_id)
         # Namespace the outbox identity independently of the visible reply, using its logical trigger.
         delivery_id = str(
             uuid5(
@@ -2063,7 +2071,7 @@ class DeliveryGateway:
                 client,
                 room_id,
                 value,
-                room_encrypted=room is None or room.encrypted,
+                room_encrypted=True,  # A plaintext room may enable encryption before the row retries.
                 message_type=constants.SILENT_SCHEDULE_RUN_EVENT_TYPE,
             ),
         )
@@ -2145,24 +2153,7 @@ class DeliveryGateway:
             shown = constants.without_no_report_lines(draft.response_text)
             draft.response_text = shown or note_segment(NoteKind.NOTHING_TO_SHOW).text
         elif suppression_reason is not None:
-            self.deps.logger.info(
-                "Response suppressed",
-                response_kind=request.identity.response_kind,
-                source_event_id=request.identity.response_envelope.source_event_id,
-                correlation_id=request.identity.correlation_id,
-                suppression_reason=suppression_reason.value,
-            )
-            reply = await self.deps.outbox.replies.load(handle.reply_id)
-            audit = await self._prepare_silent_run(request, handle, reply, suppression_reason, snapshot)
-            return await self._end_unshown(
-                handle,
-                reply,
-                suppress_decision(handle),
-                ending=Suppressed(suppression_reason),
-                tool_trace=draft.tool_trace,
-                extra_content=draft.extra_content,
-                audit=audit,
-            )
+            return await self._suppress_final(request, handle, draft, suppression_reason, snapshot=snapshot)
 
         interactive_response = interactive.parse_and_format_interactive(draft.response_text, extract_mapping=True)
         display_text = interactive_response.formatted_text
@@ -2247,6 +2238,39 @@ class DeliveryGateway:
             tool_trace=tuple(draft.tool_trace or ()),
             extra_content=delivery_extra_content,
             interactive_metadata=interactive_response.interactive_metadata,
+        )
+
+    async def _suppress_final(
+        self,
+        request: FinalDeliveryRequest,
+        handle: SpanHandle,
+        draft: ResponseDraft,
+        suppression_reason: Suppression,
+        *,
+        snapshot: _SilentRunSnapshot,
+    ) -> FinalDeliveryOutcome:
+        """Keep suppression in force even when preparing its silent audit fails."""
+        self.deps.logger.info(
+            "Response suppressed",
+            response_kind=request.identity.response_kind,
+            source_event_id=request.identity.response_envelope.source_event_id,
+            correlation_id=request.identity.correlation_id,
+            suppression_reason=suppression_reason.value,
+        )
+        reply = await self.deps.outbox.replies.load(handle.reply_id)
+        try:
+            audit = await self._prepare_silent_run(request, handle, reply, suppression_reason, snapshot)
+        except Exception:
+            self.deps.logger.exception("Could not prepare silent schedule audit", reply_id=handle.reply_id)
+            audit = None
+        return await self._end_unshown(
+            handle,
+            reply,
+            suppress_decision(handle),
+            ending=Suppressed(suppression_reason),
+            tool_trace=draft.tool_trace,
+            extra_content=draft.extra_content,
+            audit=audit,
         )
 
     async def _reply_hook_failed(

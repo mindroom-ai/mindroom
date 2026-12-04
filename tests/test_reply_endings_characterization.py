@@ -32,6 +32,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom import reply_lifecycle as rl
+from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
@@ -53,6 +54,7 @@ from mindroom.constants import (
     TOOL_TRACE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
+from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
@@ -85,6 +87,8 @@ from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.reply_presentation import TEAM_PLACEHOLDER, Presentation, decode_presentation, render_body
+from mindroom.reply_scope import ReplyRuntime
+from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.streaming import RESTART_INTERRUPTED_RESPONSE_NOTE, _flush_phase_boundary_if_needed
 from mindroom.tool_system.authoring import Toolkit
@@ -1227,13 +1231,13 @@ async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     assert len(await turn.bot.journal_principal().replies.tool_calls((span.span_id,))) == 1
 
 
-@pytest.mark.parametrize("encrypted", [False, True])
-async def test_silent_schedule_emits_one_audit_when_its_call_identities_alone_overflow(
+@pytest.mark.parametrize("encrypt_before_retry", [False, True])
+async def test_silent_schedule_bounds_frozen_audits_for_encrypted_delivery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    encrypted: bool,
+    encrypt_before_retry: bool,
 ) -> None:
-    """A large durable trace is bounded even without previews, including Megolm overhead."""
+    """Megolm bounds even a large trace frozen in a plaintext room that encrypts before retry."""
     entries = [
         {
             "type": "tool_call_completed",
@@ -1263,11 +1267,22 @@ async def test_silent_schedule_emits_one_audit_when_its_call_identities_alone_ov
         show_tool_calls=False,
         scripts={"default": [[Await(record_calls), *answer("NO_REPLY")]]},
     )
-    turn.bot.client.rooms[_ROOM].encrypted = encrypted
-    if encrypted:
+    turn.bot._sending_device_id = turn.bot.client.device_id
+    room = turn.bot.client.rooms[_ROOM]
+    room.encrypted = not encrypt_before_retry
+    if encrypt_before_retry:
+        turn.homeserver.audit_failure = "unavailable"
+    else:
         turn.bot.client.olm = MagicMock(device_id=turn.bot.client.device_id)
     request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
     assert await turn.runner.generate_response(request) == Owned()
+    if encrypt_before_retry:
+        assert not turn.homeserver.audits
+        room.encrypted = True
+        turn.bot.client.olm = MagicMock(device_id=turn.bot.client.device_id)
+        assert (await turn.bot._delivery_gateway.recover_deliveries()).recovered == 1
+        first, retry = turn.homeserver.audit_attempts
+        assert first == retry
     assert not await turn.pending()
     assert not turn.homeserver.writes
     [content] = turn.homeserver.audits.values()
@@ -1283,22 +1298,19 @@ async def test_silent_schedule_emits_one_audit_when_its_call_identities_alone_ov
         turn.bot.client,
         _ROOM,
         content,
-        room_encrypted=encrypted,
+        room_encrypted=True,
         message_type=SILENT_SCHEDULE_RUN_EVENT_TYPE,
     )
     # The next equally-sized error entry would not fit: prove which budget actually bound the test.
     more = content | {TOOL_TRACE_CONTENT_KEY: content[TOOL_TRACE_CONTENT_KEY] | {"events": [*retained, retained[0]]}}
-    if encrypted:
-        assert len(nio.Api.to_json(more).encode()) <= 49_152
-        assert not fits_one_event(
-            turn.bot.client,
-            _ROOM,
-            more,
-            room_encrypted=True,
-            message_type=SILENT_SCHEDULE_RUN_EVENT_TYPE,
-        )
-    else:
-        assert len(nio.Api.to_json(more).encode()) > 49_152
+    assert len(nio.Api.to_json(more).encode()) <= 49_152
+    assert not fits_one_event(
+        turn.bot.client,
+        _ROOM,
+        more,
+        room_encrypted=True,
+        message_type=SILENT_SCHEDULE_RUN_EVENT_TYPE,
+    )
 
 
 async def test_silent_schedule_audit_includes_calls_from_before_a_restart(
@@ -1343,6 +1355,47 @@ async def test_silent_schedule_audit_includes_calls_from_before_a_restart(
     assert "12" in events[1]["result_preview"]
 
 
+async def test_silent_schedule_audit_preparation_error_does_not_publish_a_visible_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed audit preparation leaves the run suppressed, without replay or a visible error."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": [answer("NO_REPLY")]})
+    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
+    with patch.object(ReplyRuntime, "reply_tool_calls", side_effect=RuntimeError("Trace temporarily unreadable")):
+        assert await turn.runner.generate_response(request) == Owned()
+    assert await turn.span_outcomes() == [rl.SpanOutcome.SUPPRESSED]
+    assert not await turn.pending()
+    assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
+    assert not turn.homeserver.audits
+    assert not turn.homeserver.writes
+
+
+async def test_silent_schedule_dispatch_error_keeps_attribution_when_the_owed_note_is_recovered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source can settle before its error is written; the owed note keeps the schedule attribution."""
+    turn = await _turn(tmp_path, monkeypatch, streaming=False, scripts={"default": []})
+    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
+    with (
+        patch.object(LockedTurns, "refresh_model_history", side_effect=RuntimeError("History unavailable")),
+        patch.object(DeliveryGateway, "settle_reply_debt", return_value=False),
+    ):
+        assert await turn.runner.generate_response(request) == Owned()
+    assert not await turn.pending()
+    assert (await turn.reply()).owed_write is not None
+    assert not turn.homeserver.writes
+
+    assert (await turn.bot._delivery_gateway.recover_deliveries()).complete
+    [content] = turn.homeserver.writes
+    assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **(request.silent_schedule or {})}
+    assert "History unavailable" in _body(content)
+    assert "m.relates_to" not in content
+    assert not turn.homeserver.audits
+    assert (await turn.reply()).owed_write is None
+
+
 async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team: bool = False) -> None:
     """Answer ``request``, whose ``echo`` call pauses for an approval the policy grants at once, so the reply resumes.
 
@@ -1357,6 +1410,40 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
     finally:
         await shutdown_approval_runtime()
+
+
+@pytest.mark.usefixtures("echo_tool")
+async def test_failed_silent_schedule_approval_stamps_the_terminal_edit_from_its_continuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The approval failure edit links to the schedule without a live reply write or a separate audit."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "call-1", text="hi"))]},
+    )
+    request = _auditable_schedule(_plain_request(MessageTarget.resolve(_ROOM, None, None)))
+    with patch.object(
+        ApprovalContinuationRunner,
+        "_run_claimed_approval_lifecycle",
+        side_effect=RuntimeError("Could not resume"),
+    ):
+        await _respond_auto_approved(turn, request)
+
+    pending, terminal = turn.homeserver.writes
+    assert pending[STREAM_STATUS_KEY] == "pending"
+    assert terminal["m.relates_to"]["rel_type"] == "m.replace"
+    assert terminal["m.relates_to"]["event_id"] == (await turn.reply()).event_id
+    assert terminal["m.new_content"][SILENT_SCHEDULE_RUN_CONTENT_KEY] == {
+        "version": 1,
+        **(request.silent_schedule or {}),
+    }
+    assert "Could not resume" in _body(terminal)
+    assert not turn.homeserver.audits
+    assert not await turn.pending()
 
 
 @pytest.mark.usefixtures("echo_tool")

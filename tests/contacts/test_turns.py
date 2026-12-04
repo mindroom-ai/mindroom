@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -47,12 +48,14 @@ from mindroom.delivery_gateway import ResponseIdentity
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Failed, FailureCause, Suppressed, Suppression
 from mindroom.hooks import (
+    EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_RECEIVED,
     EVENT_REACTION_RECEIVED,
     EVENT_TOOL_BEFORE_CALL,
+    BeforeResponseContext,
     HookRegistry,
     MessageEnvelope,
     MessageReceivedContext,
@@ -856,7 +859,7 @@ def _sent_after_eyes(bot: AgentBot) -> list[Any]:
     return rest
 
 
-async def _run(bot: AgentBot, room_id: str) -> _Turn:
+async def _run(bot: AgentBot, room_id: str, *, request: ResponseRequest | None = None) -> _Turn:
     """Run one turn in ``room_id`` in a room that streams."""
     turn = _Turn()
 
@@ -877,7 +880,7 @@ async def _run(bot: AgentBot, room_id: str) -> _Turn:
         stream_agent_response=record_context,
         create_mid_turn_gate=record_gate,
     ):
-        await bot._response_runner.generate_response(_request(room_id))
+        await bot._response_runner.generate_response(request or _request(room_id))
     return turn
 
 
@@ -1018,6 +1021,57 @@ async def test_a_silent_schedule_run_as_a_contact_turn_shows_no_eyes() -> None:
 
     receipt.assert_not_awaited()
     client.room_typing.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suppression", [Suppression.SILENT_NO_REPORT, Suppression.HOOK])
+async def test_a_silent_contact_schedule_leaves_no_audit_for_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suppression: Suppression,
+) -> None:
+    """A post-sync drain without the contact guard must have no payload to deliver."""
+    config, paths = _setup(tmp_path)
+    _contact(paths)
+    bot = _bot(config, paths)
+    text = "NO_REPLY" if suppression is Suppression.SILENT_NO_REPORT else "I found an answer."
+    install_model_providers(monkeypatch, {"default": ScriptedModel([answer(text)])})
+    request = _request(CONTACT_ROOM)
+    origin = message_origin(sender_id=CO_OWNER, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    request = replace(
+        request,
+        response_envelope=replace(request.response_envelope, origin=origin),
+        silent_schedule={"task_id": "poll", "trigger_event_id": EVENT_ID, "thread_id": THREAD_ID},
+    )
+    principal = bot.journal_principal()
+    await principal.admit(
+        InboundEvent(
+            event_id=EVENT_ID,
+            room_id=CONTACT_ROOM,
+            thread_id=THREAD_ID,
+            kind=EventKind.SCHEDULE_TRIGGER,
+            event_class=EventClass.ACTIONABLE,
+            sender=CO_OWNER,
+            origin_server_ts=1,
+            source={},
+        ),
+    )
+
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def before_response(ctx: BeforeResponseContext) -> None:
+        ctx.draft.suppress = suppression is Suppression.HOOK
+
+    bot.orchestrator.hook_registry_state.registry = HookRegistry.from_plugins(
+        [_hook_plugin("suppress", [before_response])],
+    )
+    [delivery] = (await _run(bot, CONTACT_ROOM, request=request)).ended
+    assert delivery.ending == Suppressed(suppression)
+    assert not await principal.is_pending(EVENT_ID)
+    bot.client.room_send.assert_not_awaited()
+    drained = await asyncio.create_task(bot._delivery_gateway.recover_deliveries(), context=Context())
+    assert drained.complete
+    assert drained.recovered == 0
+    bot.client.room_send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
