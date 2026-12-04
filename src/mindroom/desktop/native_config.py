@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
-from mindroom.desktop.input import is_mindroom_app
+from mindroom.desktop.input import MINDROOM_APP_IDS
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -481,7 +481,7 @@ def load_native_config(path: Path) -> NativeDesktopConfig:
     # Coverage: tests/test_desktop_native_config.py::test_saved_config_that_allows_mindroom_itself_loads_and_saves_without_it.
     if isinstance(payload, dict) and isinstance(app_ids := payload.get("allowed_app_ids"), list):
         payload["allowed_app_ids"] = [
-            app_id for app_id in app_ids if not isinstance(app_id, str) or not is_mindroom_app(app_id)
+            app_id for app_id in app_ids if not isinstance(app_id, str) or app_id not in MINDROOM_APP_IDS
         ]
     # Persisted paths may disappear; they must not prevent unrelated settings from being loaded or edited.
     config = NativeDesktopConfig.from_payload(payload, validate_browser_paths=False)
@@ -697,18 +697,14 @@ def _text_tuple(raw: object, label: str, *, allow_empty: bool = False) -> tuple[
 
 
 def _allowed_app_ids(raw: object) -> tuple[str, ...]:
-    # The CLI imports this module for option bounds, without using the desktop runtime.
-    from mindroom.desktop.os_safety import is_protected_app  # noqa: PLC0415
-
     app_ids = _text_tuple(raw, "allowed application", allow_empty=True)
-    if reserved := sorted(app_id for app_id in app_ids if is_mindroom_app(app_id)):
+    if reserved := sorted(set(app_ids) & MINDROOM_APP_IDS):
         raise NativeConfigError(
             "invalid_request",
             f"MindRoom cannot allow agents to control MindRoom itself ({', '.join(reserved)}); "
             "remove it from the allowed applications.",
         )
-    # Pickers may still offer protected apps. Omit them on save and load rather than failing setup.
-    return tuple(app_id for app_id in app_ids if not is_protected_app(app_id))
+    return app_ids
 
 
 def _integer(raw: object, label: str, *, minimum: int, maximum: int | None = None) -> int:

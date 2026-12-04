@@ -50,7 +50,7 @@ from mindroom.desktop.os_safety import (
     redact_sensitive_text,
     tag_macos_synthetic_event,
 )
-from mindroom.desktop.protocol import DESKTOP_COMMAND_EVENT_TYPE, DesktopCommand, DesktopResponse
+from mindroom.desktop.protocol import DESKTOP_APP_ACTIONS, DESKTOP_COMMAND_EVENT_TYPE, DesktopCommand, DesktopResponse
 from mindroom.desktop.provider import DesktopProviderError, PyAutoGuiDesktopProvider
 from mindroom.matrix.olm_to_device import PinnedMatrixDevice
 from tests.desktop_helpers import (
@@ -325,11 +325,12 @@ def test_find_visible_protected_security_app_handles_non_dict_mapping_bounds() -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("blocked_app", "error_label"),
+    ("blocked_app", "error_label", "computer_scope"),
     [
-        *((app_id, "macOS security app") for app_id in sorted(PROTECTED_SECURITY_APP_IDS)),
+        pytest.param("COM.1PASSWORD.1PASSWORD", "password manager", False, id="saved-1password"),
+        *((app_id, "macOS security app", True) for app_id in sorted(PROTECTED_SECURITY_APP_IDS)),
         *(
-            (app_id, "password manager")
+            (app_id, "password manager", True)
             for app_id in (
                 "com.1password.1password",
                 "com.1password.safari",
@@ -344,12 +345,13 @@ def test_find_visible_protected_security_app_handles_non_dict_mapping_bounds() -
         ),
     ],
 )
-async def test_bridge_blocks_protected_apps_even_under_computer_scope(
+async def test_bridge_blocks_protected_apps_in_saved_and_computer_scopes(
     monkeypatch: pytest.MonkeyPatch,
     blocked_app: str,
     error_label: str,
+    computer_scope: bool,
 ) -> None:
-    """Protected apps are refused for read/control and filtered out of list_apps under computer scope."""
+    """Even when in the saved selection, protected apps stay off the list and every direct action is refused."""
     transport = _stub_bridge_transport(monkeypatch)
     provider = FakeProvider(running_apps=[DesktopApp(blocked_app, "Security UI", True)])
     bridge = DesktopBridge(
@@ -363,7 +365,7 @@ async def test_bridge_blocks_protected_apps_even_under_computer_scope(
         ),
         clock=lambda: NOW_SECONDS,
     )
-    bridge.grant_local_control(computer=True)
+    bridge.grant_local_control(computer=computer_scope)
 
     await _handle(bridge, _event(_command("list_apps", request_id="r-list", sequence=1)))
     list_resp = _response(transport)
@@ -372,7 +374,7 @@ async def test_bridge_blocks_protected_apps_even_under_computer_scope(
     assert APP_ID in listed_ids
     assert blocked_app not in listed_ids
 
-    for seq, action in enumerate(("get_app_state", "launch_app"), start=2):
+    for seq, action in enumerate(sorted(DESKTOP_APP_ACTIONS), start=2):
         transport.reset_mock()
         await _handle(
             bridge,

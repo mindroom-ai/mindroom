@@ -14,7 +14,7 @@ from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopC
 from mindroom.desktop.command_journal import controller_journal_key, desktop_journal_path
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.native_config import require_supported_local_access
-from mindroom.desktop.os_safety import is_protected_app
+from mindroom.desktop.os_safety import is_protected_system_app
 from mindroom.desktop.provider import PyAutoGuiDesktopProvider
 from mindroom.desktop.session import open_desktop_client, prepare_desktop_client
 from mindroom.desktop.shell import DesktopShell
@@ -248,7 +248,7 @@ async def _build_bridge(
             filesystem=filesystem,
         )
         resources.push_async_callback(browser.close)
-    allowed_app_ids = frozenset(app_id for app_id in config.allowed_app_ids if not is_protected_app(app_id))
+    allowed_app_ids = frozenset(app_id for app_id in config.allowed_app_ids if not is_protected_system_app(app_id))
     if blocked_apps := sorted(set(config.allowed_app_ids) - allowed_app_ids):
         logger.warning("desktop_protected_security_apps_filtered", app_ids=blocked_apps)
     provider = (

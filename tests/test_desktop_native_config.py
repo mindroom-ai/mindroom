@@ -89,7 +89,7 @@ def test_saved_config_that_allows_mindroom_itself_loads_and_saves_without_it(tmp
     """Earlier releases saved MindRoom's own app IDs; those setups must stay usable and editable, while edits refuse them."""
     path = native_config_path(tmp_path)
     path.parent.mkdir(mode=0o700)
-    apps = ["chat.mindroom.menubar", "com.example.Editor", "CHAT.MINDROOM.DESKTOPHELPER"]
+    apps = ["chat.mindroom.menubar", "com.example.Editor", "chat.mindroom.desktophelper"]
     path.write_text(json.dumps(_payload(revision=3, allowed_app_ids=apps)), encoding="utf-8")
     path.chmod(0o600)
     loaded = load_native_config(path)

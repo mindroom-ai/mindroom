@@ -286,13 +286,13 @@ A pre-armed JavaScript dialog answer only runs under the same live control grant
 - **Control is local**: Applications are observe-only until a person at the computer grants a control lease in the macOS app's **Computer access** section or the local terminal, or turns on [full control](#full-control) in the macOS app.
 - **Exact identities**: The bridge accepts commands only from the paired cloud agent device, for locally allowed requesters, agents, and apps, and rejects expired or replayed commands.
 - **Local allowlists**: Subject to the exclusions below, MindRoom can only list, launch, inspect, capture, or control locally selected apps unless full control is live.
-  Local app pickers can show protected macOS security apps and password managers, but the helper drops their IDs when saving or loading app selections.
   An allowed app can still open a link or document in another app, which the bridge cannot then inspect or control unless that app is also allowlisted.
   Allowlisting a browser exposes whichever window and tab is selected, not one website.
 - **MindRoom is excluded**: MindRoom's own apps (`chat.mindroom.menubar`, `chat.mindroom.app`) and their helpers (`chat.mindroom.desktophelper`, `chat.mindroom.app.helper*`) can never be allowlisted or targeted under full control, because their windows grant shell auto-approval, control, and app access.
 - **Protected macOS security apps are excluded**: macOS authentication and credential UIs (`com.apple.SecurityAgent`, `com.apple.LocalAuthentication.UIAgent`, `com.apple.LocalAuthenticationRemoteService`, `com.apple.Passwords`, and `com.apple.keychainaccess`) are hard-blocked from listing, observation, and control, even under full control.
   `primary-screen` screenshots and input also fail closed whenever any of those protected security apps is frontmost or visible on screen.
 - **Third-party password managers are excluded from direct targeting**: Agents cannot list, launch, observe, or control supported versions of 1Password (including 1Password 7 and 1Password for Safari), Bitwarden, KeePassXC, Dashlane, Proton Pass, or Enpass by app ID, even under full control.
+  Local app pickers can still list and save password managers, and access can start with only password managers selected.
   A visible third-party password manager does not block `primary-screen` screenshots or input, so close or hide its windows if you do not want the agent to see or interact with them.
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
 - **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.
