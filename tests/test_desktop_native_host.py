@@ -766,7 +766,8 @@ async def test_running_bridge_reports_the_session_it_opened_not_a_later_saved_lo
 
     assert identity() == ("ready", "https://example.org", "@desktop:example.org", "LOCAL")
     await host.handle(_request("stop"))
-    assert identity() == ("ready", "https://other.example.org", "@other:example.org", "REPLACED")
+    assert identity() == ("invalid", None, None, None)
+    assert host.status()["bridge"]["last_error"]["code"] == "session_conflict"
 
 
 def _offline_host(tmp_path: Path, offline: _OfflineMatrix) -> NativeDesktopHost:

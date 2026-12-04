@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
+import os
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import nio
 import pytest
@@ -17,6 +21,7 @@ from mindroom.desktop.native_host import (
     NativeDesktopHost,
     NativeHostDependencies,
     desktop_host_lock,
+    serve_native_stream,
 )
 from mindroom.desktop.native_protocol import NativeProtocolError
 from mindroom.desktop.session import DesktopMatrixSession, desktop_session_path, save_desktop_session
@@ -29,6 +34,7 @@ from tests.test_desktop_native_host import (
     _enable_primary_screen_offline,
     _mock_macos_permissions,
     _request,
+    _wire_record,
     offline_session_deps,
 )
 from tests.test_desktop_shell import request as shell_request
@@ -464,3 +470,178 @@ async def test_stop_bypasses_slow_login_and_retains_lock_for_its_write(tmp_path:
     assert _accounts(host)[alice]["pairing"]["user_id"] == _ALICE
     with desktop_host_lock(tmp_path):
         assert _accounts(host).keys() == {alice, bob}
+
+
+@pytest.mark.asyncio
+async def test_legacy_session_replacement_does_not_adopt_existing_account(tmp_path: Path) -> None:
+    """A terminal session replacement cannot relabel a legacy config or shadow the named slot."""
+    paths = _paths(tmp_path)
+    alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+    legacy_session = desktop_session_path(paths)
+    save_desktop_session(legacy_session, DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
+    host = NativeDesktopHost(paths, helper_version="1")
+    for key, user in ((alice, _ALICE), (bob, _BOB)):
+        config = _config_payload() | {"controller": {"user_id": user, "device_id": "CTRL", "ed25519": "key"}}
+        await host.handle(_request("configure", account_key=key, expected_revision=0, config=config))
+    bob_paths = _paths(tmp_path / "desktop_bridge" / "accounts" / bob)
+    save_desktop_session(desktop_session_path(bob_paths), DesktopMatrixSession(_HOME, _BOB, "BOB", "fixture-token"))
+
+    save_desktop_session(legacy_session, DesktopMatrixSession(_HOME, _BOB, "CLI", "fixture-token"))
+    reopened = NativeDesktopHost(
+        paths,
+        helper_version="1",
+        dependencies=NativeHostDependencies(runtime_factory=lambda *_: FakeRuntime()),
+    )
+    with pytest.raises(NativeProtocolError) as conflict:
+        await reopened.handle(_request("start", account_key=alice))
+    assert conflict.value.code == "session_conflict"
+    status = _accounts(reopened)
+    assert status[alice]["config"]["controller_user_id"] == _ALICE
+    assert status[alice]["pairing"]["session_state"] == "invalid"
+    assert status[bob]["config"]["controller_user_id"] == _BOB
+    assert status[bob]["pairing"]["device_id"] == "BOB"
+    await reopened.handle(_request("start", account_key=bob))
+    await reopened.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_all_fences_a_start_queued_behind_a_slow_start(tmp_path: Path) -> None:
+    """A start admitted before Stop All cannot publish after a cancelled sibling startup."""
+    entered = asyncio.Event()
+    constructed: list[str] = []
+    alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+
+    class SlowStart(FakeRuntime):
+        async def start(self) -> None:
+            entered.set()
+            await asyncio.Future()
+
+    def make_runtime(paths: RuntimePaths, _config: NativeDesktopConfig) -> FakeRuntime:
+        key = paths.storage_root.name
+        constructed.append(key)
+        return SlowStart() if key == alice else FakeRuntime()
+
+    host = NativeDesktopHost(
+        _paths(tmp_path),
+        helper_version="1",
+        dependencies=NativeHostDependencies(runtime_factory=make_runtime),
+    )
+    for key in (alice, bob):
+        await host.handle(_request("configure", account_key=key, expected_revision=0, config=_config_payload()))
+    async with asyncio.timeout(5):
+        starting = asyncio.create_task(host.handle(_request("start", account_key=alice)))
+        await entered.wait()
+        queued = asyncio.create_task(host.handle(_request("start", account_key=bob)))
+        await asyncio.sleep(0)  # Let the second start queue on the lifecycle lock.
+        await host.handle(_request("stop", all=True))
+        results = await asyncio.gather(starting, queued, return_exceptions=True)
+    assert [result.code for result in results if isinstance(result, NativeProtocolError)] == ["not_running"] * 2
+    assert constructed == [alice]
+    await host.handle(_request("start", account_key=bob))
+    await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_stop_all_wire_request_bypasses_a_scoped_drain(tmp_path: Path) -> None:
+    """The scoped stop lane cannot reject a subsequent emergency Stop All as busy."""
+    alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+    drains = {key: asyncio.Event() for key in (alice, bob)}
+    release = asyncio.Event()
+
+    class SlowDrain(FakeRuntime):
+        def __init__(self, key: str) -> None:
+            super().__init__()
+            self.key = key
+
+        async def stop(self) -> None:
+            drains[self.key].set()
+            await release.wait()
+            await super().stop()
+
+    host = NativeDesktopHost(
+        _paths(tmp_path),
+        helper_version="1",
+        dependencies=NativeHostDependencies(runtime_factory=lambda paths, _config: SlowDrain(paths.storage_root.name)),
+    )
+    for key in (alice, bob):
+        await host.handle(_request("configure", account_key=key, expected_revision=0, config=_config_payload()))
+        await host.handle(_request("start", account_key=key))
+    read_fd, write_fd = os.pipe()
+    output = io.BytesIO()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        stream = asyncio.create_task(serve_native_stream(host, input_stream=reader, output_stream=output))
+        try:
+            async with asyncio.timeout(5):
+                writer.write(_wire_record("stop", {"account_key": alice}))
+                await drains[alice].wait()
+                stop_all = str(uuid4())
+                writer.write(_wire_record("stop", {"all": True}, request_id=stop_all))
+                await drains[bob].wait()
+        finally:
+            release.set()
+            writer.close()
+            await stream
+    frames = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [frame["ok"] for frame in frames if frame.get("request_id") == stop_all] == [True]
+
+
+@pytest.mark.asyncio
+async def test_shell_approval_blocks_input_on_a_gui_only_sibling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    login_environment: AsyncMock,  # noqa: ARG001 - portable login shell
+) -> None:
+    """A GUI-only runtime participates in the same interlock but has no shell authority."""
+    _enable_primary_screen_offline(monkeypatch)
+    runtimes: dict[str, NativeBridgeRuntime] = {}
+
+    def build_runtime(paths: RuntimePaths, config: NativeDesktopConfig, **kwargs: Any) -> NativeBridgeRuntime:  # noqa: ANN401
+        runtime = NativeBridgeRuntime(paths, config, offline_session_deps(FakeMatrixOwner()), **kwargs)
+        runtimes[paths.storage_root.name] = runtime
+        return runtime
+
+    monkeypatch.setattr("mindroom.desktop.native_host.NativeBridgeRuntime", build_runtime)
+    host = NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+    try:
+        for key, user in ((alice, _ALICE), (bob, _BOB)):
+            config = _config_payload() | {"files": {"roots": []}, "shell": {"enabled": key == alice}}
+            await host.handle(_request("configure", account_key=key, expected_revision=0, config=config))
+            scoped_paths = _paths(tmp_path / "desktop_bridge" / "accounts" / key)
+            save_desktop_session(
+                desktop_session_path(scoped_paths),
+                DesktopMatrixSession(_HOME, user, "LOCAL", "fixture-token"),
+            )
+            await host.handle(_request("start", account_key=key))
+        shell = runtimes[alice]._required_bridge().shell
+        gui = runtimes[bob]._required_bridge()
+        assert shell is not None
+        assert gui.shell is None
+        with gui._agent_input():
+            execution = asyncio.create_task(shell.execute(shell_request("pwd", tmp_path)))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert shell.status()["pending"] is None
+        try:
+            approval = await wait_pending(shell)
+            with pytest.raises(DesktopShellError, match="waiting for local approval"), gui._agent_input():
+                pytest.fail("Sibling GUI input was admitted while an approval was live")
+            await host.handle(
+                _request(
+                    "decide_shell",
+                    account_key=alice,
+                    approval_id=approval,
+                    approved=False,
+                    auto_approve_seconds=0,
+                ),
+            )
+            with pytest.raises(DesktopShellError, match="denied locally"):
+                await execution
+            with gui._agent_input():
+                pass
+        finally:
+            if not execution.done():
+                execution.cancel()
+                await asyncio.gather(execution, return_exceptions=True)
+    finally:
+        await host.shutdown()

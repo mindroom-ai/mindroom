@@ -32,13 +32,16 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _host(tmp_path: Path) -> NativeDesktopHost:
+def _host(tmp_path: Path, *, origin: str | None = "https://example.org") -> NativeDesktopHost:
     headers_path = tmp_path / "headers.json"
     headers_path.write_text(json.dumps({"x-static-header": "static-value"}))
     headers_path.chmod(0o600)
     paths = SimpleNamespace(
         storage_root=tmp_path,
-        env_value=lambda name: str(headers_path) if name == "MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE" else None,
+        env_value={
+            "MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE": str(headers_path),
+            "MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN": origin,
+        }.get,
     )
     return NativeDesktopHost(paths, helper_version="1")
 
@@ -84,33 +87,48 @@ def _fake_access(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-async def _assert_setup_headers(headers: object, *, access: bool) -> None:
-    assert headers["x-static-header"] == "static-value"
+async def _assert_setup_headers(headers: object, *, access: bool, static: bool = True) -> None:
     if access:
         assert isinstance(headers, CloudflareAccessHeaders)
         # The Matrix client prepares the token before every request.
         await headers.prepare()
         assert headers["cf-access-token"] == "access-token"
+        assert headers.get("x-static-header") == ("static-value" if static else None)
+    else:
+        assert headers is None
 
 
-@pytest.mark.parametrize("access", [False, True])
+@pytest.mark.parametrize(
+    ("access", "origin", "static"),
+    [
+        (False, "https://example.org", False),
+        (True, "HTTPS://EXAMPLE.ORG:443/", True),
+        (True, "https://other.example.org", False),
+        (True, "https://example.org:8443", False),
+        (True, "http://example.org", False),
+        (True, None, False),
+    ],
+)
 def test_login_authenticates_with_configured_headers_and_saves_access_mode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     access: bool,
+    origin: str | None,
+    static: bool,
 ) -> None:
-    host = _host(tmp_path)
+    host = _host(tmp_path, origin=origin)
     _fake_access(monkeypatch)
     owner = SimpleNamespace(client=object(), close=AsyncMock())
 
     async def resolve(requested: DesktopLoginMethod, **kwargs: object) -> DesktopLoginMethod:
         assert requested is DesktopLoginMethod.AUTO
-        await _assert_setup_headers(kwargs["http_headers"], access=access)
+        await _assert_setup_headers(kwargs["http_headers"], access=access, static=static)
         return DesktopLoginMethod.PASSWORD
 
     async def login(**kwargs: object) -> tuple[object, DesktopMatrixSession]:
         assert kwargs["cloudflare_access"] is access
-        assert kwargs["http_headers"]["x-static-header"] == "static-value"
+        await _assert_setup_headers(kwargs["http_headers"], access=access, static=static)
+        kwargs["select_paths"](DesktopMatrixSession("https://example.org", "@me:example.org", "LOCAL", "fixture"))
         return owner, DesktopMatrixSession("https://example.org", "@me:example.org", "LOCAL", "secret", access)
 
     monkeypatch.setattr("mindroom.desktop.session.resolve_desktop_login_method", resolve)

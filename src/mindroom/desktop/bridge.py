@@ -125,7 +125,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.accessibility import AccessibilityState
     from mindroom.desktop.command_journal import DesktopCommandJournalEntry
     from mindroom.desktop.protocol import EncryptedDesktopMedia
-    from mindroom.desktop.shell import DesktopShellRequest
+    from mindroom.desktop.shell import DesktopApprovalInterlock, DesktopShellRequest
 
 logger = get_logger(__name__)
 
@@ -335,6 +335,7 @@ class DesktopBridge:
     browser_provider: BrowserProvider | None = None
     filesystem: DesktopFilesystem | None = None
     shell: DesktopShell | None = None
+    approval_interlock: DesktopApprovalInterlock | None = None
     clock: Callable[[], float] = time.time
     monotonic_clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -2601,6 +2602,8 @@ class DesktopBridge:
 
     def _agent_input(self) -> AbstractContextManager[None]:
         """Keep app input and a shell approval card or prompt from ever being live at the same time."""
+        if self.approval_interlock is not None:
+            return self.approval_interlock.agent_input()
         return self.shell.agent_input() if self.shell is not None else nullcontext()
 
     def _required_gui_provider(self) -> DesktopProvider:

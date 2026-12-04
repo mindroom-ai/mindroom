@@ -13982,6 +13982,7 @@ depends_on = [
     "mindroom.desktop.pairing_client",
     "mindroom.desktop.protocol",
     "mindroom.desktop.session",
+    "mindroom.desktop.shell",
     "mindroom.desktop.sso",
     "mindroom.desktop.startup_errors",
     "mindroom.file_locks",
@@ -14000,6 +14001,8 @@ depends_on = [
     "mindroom.desktop.native_config",
     "mindroom.desktop.native_protocol",
     "mindroom.desktop.session",
+    "mindroom.durable_write",
+    "mindroom.file_locks",
 ]
 visibility = ["mindroom.desktop.native_host"]
 

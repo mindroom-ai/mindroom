@@ -15,6 +15,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast
 
+from yarl import URL
+
 from mindroom.desktop.account_key import desktop_account_key, is_desktop_account_key, normalize_homeserver_url
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
 from mindroom.desktop.command_journal import (
@@ -52,10 +54,11 @@ from mindroom.desktop.native_protocol import (
     parse_native_request,
 )
 from mindroom.desktop.protocol import DesktopSetupDescriptor
+from mindroom.desktop.shell import DesktopApprovalInterlock
 from mindroom.file_locks import async_exclusive_file_lock
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator, Mapping
 
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.bridge import DesktopBridge
@@ -114,6 +117,8 @@ class NativeDesktopHost:
         self._dependencies = dependencies or NativeHostDependencies()
         self._lock = asyncio.Lock()
         self._slots = DesktopAccountSlots(runtime_paths)
+        self._approval_interlock = DesktopApprovalInterlock()
+        self._stop_all_epoch = 0
         self._host_lock_fd: int | None = None
         self._config_mutations = 0
         self._shutting_down = False
@@ -192,7 +197,10 @@ class NativeDesktopHost:
         """Execute one request and return a redacted result."""
         if request.action in _IMMEDIATE_NATIVE_ACTIONS or request.action == "stop":
             return await self._handle_guarded(request)
+        start_epoch = self._stop_all_epoch
         async with self._lock:
+            if request.action == "start" and start_epoch != self._stop_all_epoch:
+                raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.")
             if self._shutting_down:
                 raise NativeProtocolError("not_running", "The native desktop helper is shutting down.")
             return await self._handle_guarded(request)
@@ -716,7 +724,12 @@ class NativeDesktopHost:
             runtime = (
                 self._dependencies.runtime_factory(slot.runtime_paths, config)
                 if self._dependencies.runtime_factory is not None
-                else NativeBridgeRuntime(slot.runtime_paths, config, extension_hub=self._extension_hub)
+                else NativeBridgeRuntime(
+                    slot.runtime_paths,
+                    config,
+                    extension_hub=self._extension_hub,
+                    approval_interlock=self._approval_interlock,
+                )
             )
             await runtime.start()
             slot.runtime = runtime
@@ -776,6 +789,7 @@ class NativeDesktopHost:
     async def _stop_all(self, account_key: str | None) -> None:
         if account_key is not None:
             raise NativeProtocolError("invalid_request", "Stop all cannot be combined with account_key.")
+        self._stop_all_epoch += 1
         await self._stop_slots(self._slots.configured())
 
     async def _stop_slots(self, slots: list[DesktopAccountSlot], *, require_active: bool = False) -> None:
@@ -791,7 +805,7 @@ class NativeDesktopHost:
         """Fence all slots immediately, then drain before closing the device hub."""
         self._shutting_down = True
         try:
-            await self._stop_slots(self._slots.configured())
+            await self._stop_all(None)
         finally:
             try:
                 async with self._lock:
@@ -851,10 +865,12 @@ class NativeBridgeRuntime:
         deps: DesktopBridgeSessionDeps | None = None,
         *,
         extension_hub: BrowserExtensionHub | None = None,
+        approval_interlock: DesktopApprovalInterlock | None = None,
     ) -> None:
         self._runtime_paths, self._config = runtime_paths, config
         self._deps = deps
         self._extension_hub = extension_hub
+        self._approval_interlock = approval_interlock
         self._session: DesktopBridgeSession | None = None
         self._opened_session: dict[str, str] = {}
         self._supervisor: asyncio.Task[None] | None = None
@@ -863,12 +879,12 @@ class NativeBridgeRuntime:
     async def start(self) -> None:
         """Open one observe-only bridge session."""
         from mindroom.desktop.bridge_session import start_desktop_bridge_session
-        from mindroom.desktop.session import desktop_http_headers, desktop_session_path, load_desktop_session
+        from mindroom.desktop.session import desktop_session_path, load_desktop_session
 
         session = load_desktop_session(desktop_session_path(self._runtime_paths))
-        http_headers = desktop_http_headers(
+        http_headers = _native_http_headers(
+            self._runtime_paths,
             session.homeserver,
-            _matrix_http_headers_path(self._runtime_paths),
             cloudflare_access=session.cloudflare_access,
         )
         self._opened_session = {
@@ -882,6 +898,7 @@ class NativeBridgeRuntime:
             runtime_paths=self._runtime_paths,
             http_headers=http_headers,
             extension_hub=self._extension_hub,
+            approval_interlock=self._approval_interlock,
             deps=self._deps,
         )
         self._supervisor = asyncio.create_task(self._supervise(self._session), name="native_desktop_supervisor")
@@ -1076,7 +1093,6 @@ async def _login(
 ) -> dict[str, object]:
     from mindroom.desktop.session import (
         client_ed25519_fingerprint,
-        desktop_http_headers,
         desktop_session_path,
         login_desktop_client,
         resolve_desktop_login_method,
@@ -1095,11 +1111,7 @@ async def _login(
         requested = DesktopLoginMethod(str(parameters.get("method", "auto")))
     except ValueError as exc:
         raise NativeProtocolError("invalid_request", "Login method must be auto, password, or sso.") from exc
-    http_headers = desktop_http_headers(
-        homeserver,
-        _matrix_http_headers_path(runtime_paths),
-        cloudflare_access=cloudflare_access,
-    )
+    http_headers = _native_http_headers(runtime_paths, homeserver, cloudflare_access=cloudflare_access)
     method = await resolve_desktop_login_method(
         requested,
         homeserver=homeserver,
@@ -1160,7 +1172,6 @@ async def _pair(
     from mindroom.desktop.pairing_client import send_desktop_pairing_claim
     from mindroom.desktop.session import (
         client_ed25519_fingerprint,
-        desktop_http_headers,
         desktop_session_path,
         load_desktop_session,
         open_desktop_client,
@@ -1171,9 +1182,9 @@ async def _pair(
     cloudflare_access = _optional_bool(parameters, "cloudflare_access")
     session_path = desktop_session_path(runtime_paths)
     session = load_desktop_session(session_path)
-    http_headers = desktop_http_headers(
+    http_headers = _native_http_headers(
+        runtime_paths,
         session.homeserver,
-        _matrix_http_headers_path(runtime_paths),
         cloudflare_access=cloudflare_access or session.cloudflare_access,
     )
     owner = await open_desktop_client(session, runtime_paths=runtime_paths, http_headers=http_headers)
@@ -1248,6 +1259,7 @@ async def serve_native_stream(
     watcher = asyncio.create_task(watch_status(), name="native_desktop_status")
     regular_tasks: set[asyncio.Task[None]] = set()
     stop_tasks: set[asyncio.Task[None]] = set()
+    stop_all_tasks: set[asyncio.Task[None]] = set()
 
     async def respond_error(request_id: str | None, error: NativeProtocolError) -> None:
         await emit(
@@ -1287,11 +1299,11 @@ async def serve_native_stream(
             if request.action in _IMMEDIATE_NATIVE_ACTIONS:
                 await answer(request)
                 continue
-            tasks, limit = (
-                (stop_tasks, _MAX_STOP_NATIVE_REQUESTS)
-                if request.action == "stop"
-                else (regular_tasks, _MAX_REGULAR_NATIVE_REQUESTS)
-            )
+            if request.action == "stop":
+                tasks = stop_all_tasks if request.parameters.get("all") is True else stop_tasks
+                limit = _MAX_STOP_NATIVE_REQUESTS
+            else:
+                tasks, limit = regular_tasks, _MAX_REGULAR_NATIVE_REQUESTS
             if len(tasks) >= limit:
                 await respond_error(
                     request.request_id,
@@ -1312,7 +1324,7 @@ async def serve_native_stream(
             task.cancel()
         shutdown = asyncio.create_task(host.shutdown(), name="native_desktop_shutdown")
         try:
-            await asyncio.gather(*regular_tasks, *stop_tasks, return_exceptions=True)
+            await asyncio.gather(*regular_tasks, *stop_tasks, *stop_all_tasks, return_exceptions=True)
         finally:
             unsubscribe_status()
             watcher.cancel()
@@ -1544,9 +1556,30 @@ def _redacted_identity(details: dict[str, object]) -> dict[str, object]:
     return {key: details[key] for key in ("homeserver", "user_id", "device_id", "ed25519") if key in details}
 
 
-def _matrix_http_headers_path(runtime_paths: RuntimePaths) -> Path | None:
-    value = runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE")
-    return Path(value) if value else None
+def _native_http_headers(
+    runtime_paths: RuntimePaths,
+    homeserver: str,
+    *,
+    cloudflare_access: bool,
+) -> Mapping[str, str] | None:
+    from mindroom.desktop.session import desktop_http_headers
+
+    if not cloudflare_access:
+        return None
+    path = runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE")
+    origin = runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN")
+    # The device configuration, never the login request or a saved account, selects the trusted origin.
+    # Compare via the same parser the transport uses, including the effective default port.
+    scoped_path = None
+    if path and origin:
+        trusted, target = URL(origin.strip()), URL(homeserver)
+        if (
+            trusted.scheme in {"http", "https"}
+            and trusted.raw_host
+            and (trusted.scheme, trusted.raw_host, trusted.port) == (target.scheme, target.raw_host, target.port)
+        ):
+            scoped_path = Path(path)
+    return desktop_http_headers(homeserver, scoped_path, cloudflare_access=True)
 
 
 if sys.platform == "win32":

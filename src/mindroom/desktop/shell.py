@@ -11,7 +11,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -22,7 +22,8 @@ from mindroom.shell.output import SpoolCapture, SpoolStream
 from mindroom.shell.registry import MAX_BACKGROUNDED, BackgroundProcess, ProcessRegistry
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+    from contextlib import AbstractContextManager
 
 _INLINE_WAIT_SAFETY_SECONDS = 10.0
 _MAX_COMMAND = 8_192
@@ -53,6 +54,45 @@ _INPUT_WHILE_PENDING = (
 
 class DesktopShellError(ValueError):
     """Invalid or unauthorized local shell execution."""
+
+
+class DesktopApprovalInterlock:
+    """Keep synthetic input and local approval prompts mutually exclusive on one device."""
+
+    def __init__(self, *, monotonic_clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = monotonic_clock
+        self._approvals = 0
+        self._inputs = 0
+        self._input_idle = asyncio.Event()
+        self._input_idle.set()
+        self._input_ended_at = -math.inf
+
+    @contextmanager
+    def agent_input(self) -> Iterator[None]:
+        """Admit input only while there are no pending or about-to-be-shown approvals."""
+        if self._approvals:
+            raise DesktopShellError(_INPUT_WHILE_PENDING)
+        self._inputs += 1
+        self._input_idle.clear()
+        try:
+            yield
+        finally:
+            self._inputs -= 1
+            if not self._inputs:
+                self._input_ended_at = self._clock()
+                self._input_idle.set()
+
+    @asynccontextmanager
+    async def approval(self) -> AsyncIterator[None]:
+        """Block new input and let in-flight events settle before showing an approval."""
+        self._approvals += 1
+        try:
+            await self._input_idle.wait()
+            settle = self._input_ended_at + _AGENT_INPUT_SETTLE_SECONDS - self._clock()
+            await asyncio.sleep(max(0.0, settle))
+            yield
+        finally:
+            self._approvals -= 1
 
 
 @dataclass(frozen=True)
@@ -180,6 +220,7 @@ class DesktopShell:
         environment: Mapping[str, str],
         clock: Callable[[], float] = time.time,
         monotonic_clock: Callable[[], float] = time.monotonic,
+        approval_interlock: DesktopApprovalInterlock | None = None,
     ) -> None:
         self._environment = dict(environment)
         self._clock = clock
@@ -196,10 +237,7 @@ class DesktopShell:
         self._cancel_event = asyncio.Event()
         self._finished = asyncio.Event()
         self._finished.set()
-        self._agent_inputs = 0
-        self._agent_input_idle = asyncio.Event()
-        self._agent_input_idle.set()
-        self._agent_input_ended_at = -math.inf
+        self._approval_interlock = approval_interlock or DesktopApprovalInterlock(monotonic_clock=monotonic_clock)
         self._used_ids: set[tuple[str, str]] = set()
         self._registry = ProcessRegistry()
         self._handles: dict[str, _ShellHandle] = {}
@@ -397,42 +435,24 @@ class DesktopShell:
             raise DesktopShellError(message)
         self._leases[controller_key] = lease_until
 
-    @contextmanager
-    def agent_input(self) -> Iterator[None]:
-        """Run agent-driven desktop input only while no request awaits approval, holding new approvals back.
-
-        Synthetic pointer and keyboard input could otherwise press an approval card's buttons or answer
-        the terminal prompt.
-        """
-        if self._awaiting_decision:
-            raise DesktopShellError(_INPUT_WHILE_PENDING)
-        self._agent_inputs += 1
-        self._agent_input_idle.clear()
-        try:
-            yield
-        finally:
-            self._agent_inputs -= 1
-            if not self._agent_inputs:
-                self._agent_input_ended_at = self._monotonic_clock()
-                self._agent_input_idle.set()
+    def agent_input(self) -> AbstractContextManager[None]:
+        """Admit synthetic input through the same gate this shell uses for approvals."""
+        return self._approval_interlock.agent_input()
 
     async def _await_approval(self, request: DesktopShellRequest, deadline: float) -> str:
-        # New agent input is refused from here on; input already in flight finishes and its events get time to
-        # reach their target before anyone can see, and answer, this request.
+        # The interlock may be shared, but cancellation and decisions belong only to this shell.
         self._awaiting_decision = True
         try:
-            await self._agent_input_idle.wait()
-            settle = self._agent_input_ended_at + _AGENT_INPUT_SETTLE_SECONDS - self._monotonic_clock()
-            await asyncio.sleep(max(0.0, settle))
-            if self._cancel_event.is_set():
-                return "cancelled"
-            if self._monotonic_clock() >= deadline:
-                message = "Shell approval expired."
-                raise DesktopShellError(message)
-            approval_id = f"approval:{uuid.uuid4().hex}"
-            self._pending = _PendingApproval(approval_id=approval_id, request=request, deadline=deadline)
-            self._decision = asyncio.get_running_loop().create_future()
-            return await asyncio.wait_for(self._decision, max(0, deadline - self._monotonic_clock()))
+            async with self._approval_interlock.approval():
+                if self._cancel_event.is_set():
+                    return "cancelled"
+                if self._monotonic_clock() >= deadline:
+                    message = "Shell approval expired."
+                    raise DesktopShellError(message)
+                approval_id = f"approval:{uuid.uuid4().hex}"
+                self._pending = _PendingApproval(approval_id=approval_id, request=request, deadline=deadline)
+                self._decision = asyncio.get_running_loop().create_future()
+                return await asyncio.wait_for(self._decision, max(0, deadline - self._monotonic_clock()))
         except TimeoutError as exc:
             message = "Shell approval expired."
             raise DesktopShellError(message) from exc

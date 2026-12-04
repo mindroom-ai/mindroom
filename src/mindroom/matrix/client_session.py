@@ -138,19 +138,30 @@ class MindRoomAsyncClient(nio.AsyncClient):
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
         custom_headers = self.config.custom_headers
-        if isinstance(custom_headers, _AsyncRequestHeaders):
+        scoped_headers = isinstance(custom_headers, _AsyncRequestHeaders)
+        if scoped_headers:
             await custom_headers.prepare()
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
         # nio retries connection errors while logging only "Timed out", so name the real cause here.
+        bound = self.config.request_timeout
+        no_total_timeout = timeout == 0 and not isinstance(timeout, bool) and bound > 0
         try:
-            if timeout == 0 and not isinstance(timeout, bool) and self.config.request_timeout > 0:
-                response = await self._send_without_total_timeout(
+            if scoped_headers or no_total_timeout:
+                request_timeout = (
+                    aiohttp.ClientTimeout(total=None, connect=bound, sock_connect=bound, sock_read=bound)
+                    if no_total_timeout
+                    else aiohttp.ClientTimeout(total=bound if timeout is None else timeout)
+                )
+                response = await self._send_with_transport_policy(
                     method,
                     path,
                     data=data,
                     headers=headers,
                     trace_context=trace_context,
+                    request_timeout=request_timeout,
+                    # aiohttp strips Authorization on cross-origin redirects, but not Access or other custom credentials.
+                    allow_redirects=not scoped_headers,
                 )
             else:
                 response = await super().send(method, path, data, headers, trace_context, timeout)
@@ -161,7 +172,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
         return response
 
     @client_session
-    async def _send_without_total_timeout(
+    async def _send_with_transport_policy(
         self,
         method: str,
         path: str,
@@ -169,19 +180,14 @@ class MindRoomAsyncClient(nio.AsyncClient):
         data: None | str | AsyncDataT,
         headers: dict[str, str] | None,
         trace_context: object,
+        request_timeout: aiohttp.ClientTimeout,
+        allow_redirects: bool,
     ) -> aiohttp.ClientResponse:
-        """Send one ``timeout=0`` request with no total cap while still bounding connect and read stalls."""
+        """Send with explicit timeout and redirect policy rather than nio defaults."""
         assert self.client_session is not None
         request_headers = dict(headers) if headers is not None else {}
         if self.config.custom_headers is not None:
             request_headers.update(self.config.custom_headers)
-        bound = self.config.request_timeout
-        request_timeout = aiohttp.ClientTimeout(
-            total=None,
-            connect=bound,
-            sock_connect=bound,
-            sock_read=bound,
-        )
         request_ssl = self.ssl if self.ssl is not None else True
         return await self.client_session.request(
             method,
@@ -191,6 +197,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
             headers=request_headers,
             trace_request_ctx=trace_context,
             timeout=request_timeout,
+            allow_redirects=allow_redirects,
         )
 
     @logged_in_async

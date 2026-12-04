@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+import stat
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -17,9 +19,12 @@ from mindroom.desktop.native_config import (
     native_config_path,
 )
 from mindroom.desktop.native_protocol import NativeProtocolError
+from mindroom.durable_write import write_json_file_durable
+from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
     import asyncio
+    from pathlib import Path
 
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -78,6 +83,7 @@ class DesktopAccountSlot:
     config: NativeDesktopConfig | None = None
     config_error: dict[str, object] | None = None
     config_error_revision: int = 0
+    _binding_error: NativeProtocolError | None = None
 
     @property
     def active(self) -> bool:
@@ -93,15 +99,22 @@ class DesktopAccountSlot:
         config_path = native_config_path(self.runtime_paths.storage_root)
         return any(path.exists() or path.is_symlink() for path in (session_path, config_path))
 
+    def _identity_error(self, state: str, identity: dict[str, str]) -> NativeProtocolError | None:
+        if self._binding_error is not None:
+            return self._binding_error
+        if self.account_key is None or state != "ready":
+            return None
+        try:
+            if desktop_account_key(identity["homeserver"], identity["user_id"]) == self.account_key:
+                return None
+        except ValueError:
+            pass
+        return NativeProtocolError("session_conflict", "The saved Matrix session belongs to another account.")
+
     def require_matching_session(self) -> None:
         """Do not serve a different Matrix identity under a keyed config after external edits."""
-        if self.account_key is not None:
-            state, identity = saved_session_identity(self.runtime_paths)
-            if (
-                state == "ready"
-                and desktop_account_key(identity["homeserver"], identity["user_id"]) != self.account_key
-            ):
-                raise NativeProtocolError("session_conflict", "The saved Matrix session belongs to another account.")
+        if (error := self._identity_error(*saved_session_identity(self.runtime_paths))) is not None:
+            raise error
 
     def refresh_config(self) -> None:
         """Follow terminal edits while stopped without changing a running bridge's authority."""
@@ -128,9 +141,12 @@ class DesktopAccountSlot:
         config = self.config
         session_state, session_identity = saved_session_identity(self.runtime_paths)
         runtime_status = self.runtime.status() if self.runtime is not None else {}
+        identity_error = None
         if isinstance(opened := runtime_status.get("session"), dict):
             # A running bridge keeps the session it opened, whatever a later login saved.
             session_state, session_identity = "ready", cast("dict[str, str]", opened)
+        elif (identity_error := self._identity_error(session_state, session_identity)) is not None:
+            session_state, session_identity = "invalid", {}
         gui_mode = str(runtime_status.get("gui_mode", "stopped"))
         bridge_state = (
             gui_mode if gui_mode in {"stopped", "observe_only", "control", "stopping", "faulted"} else "faulted"
@@ -192,7 +208,10 @@ class DesktopAccountSlot:
             "bridge": {
                 "state": bridge_state,
                 "active_action": runtime_status.get("active_action"),
-                "last_error": runtime_status.get("last_error", self.config_error or self.last_error),
+                "last_error": runtime_status.get(
+                    "last_error",
+                    identity_error.to_payload() if identity_error else self.config_error or self.last_error,
+                ),
             },
             "authority": {
                 "control_available": bool(runtime_status.get("control_available", False)),
@@ -236,28 +255,38 @@ class DesktopAccountSlots:
 
     def __init__(self, runtime_paths: RuntimePaths) -> None:
         self.legacy = DesktopAccountSlot(runtime_paths)
-        self._accounts_dir = runtime_paths.storage_root / "desktop_bridge" / "accounts"
+        bridge_dir = runtime_paths.storage_root / "desktop_bridge"
+        self._accounts_dir = bridge_dir / "accounts"
+        self._legacy_binding = bridge_dir / "legacy_account_key.json"
         self.accounts: dict[str, DesktopAccountSlot] = {}
-        self.discover_legacy_identity()
         if self._accounts_dir.is_dir() and not self._accounts_dir.is_symlink():
             for path in sorted(self._accounts_dir.iterdir()):
                 if is_desktop_account_key(path.name) and path.is_dir() and not path.is_symlink():
                     slot = self._new_slot(path.name)
                     if slot._has_saved_data:
-                        self.accounts.setdefault(path.name, slot)
+                        self.accounts[path.name] = slot
+        self.discover_legacy_identity()
 
     def discover_legacy_identity(self) -> None:
-        """Bind an unnamed legacy root after a CLI login, unless that account already has its own root."""
-        if self.legacy.account_key is not None or self.legacy.active or not self.legacy._has_saved_data:
+        """Remember the legacy account in place so terminal login cannot relabel its config."""
+        slot = self.legacy
+        if slot.account_key is not None or slot.active:
             return
-        state, identity = saved_session_identity(self.legacy.runtime_paths)
-        if state == "ready":
-            try:
+        try:
+            key = _load_legacy_binding(self._legacy_binding)
+            if key is None:
+                if not slot._has_saved_data:
+                    slot._binding_error = None
+                    return
+                state, identity = saved_session_identity(slot.runtime_paths)
+                if state != "ready":
+                    slot._binding_error = None
+                    return
                 key = desktop_account_key(identity["homeserver"], identity["user_id"])
-            except ValueError:
-                return
-            if key not in self.accounts:
-                self.bind(self.legacy, key)
+            self.bind(slot, key)
+        except (OSError, ValueError) as exc:
+            # A suspect legacy root must not get in the way of independently configured slots.
+            slot._binding_error = NativeProtocolError("session_conflict", str(exc))
 
     def _new_slot(self, account_key: str) -> DesktopAccountSlot:
         """Return a candidate slot without exposing it until a mutation succeeds."""
@@ -268,6 +297,17 @@ class DesktopAccountSlots:
 
     def bind(self, slot: DesktopAccountSlot, account_key: str) -> None:
         """Publish a successfully configured or authenticated slot."""
+        if slot is self.legacy:
+            if account_key in self.accounts and self.accounts[account_key] is not slot:
+                raise NativeProtocolError("session_conflict", "The legacy session matches a separate desktop account.")
+            if slot.account_key is None:
+                with advisory_file_lock(self._legacy_binding.with_suffix(".lock")):
+                    bound_key = _load_legacy_binding(self._legacy_binding)
+                    if bound_key is None:
+                        write_json_file_durable(self._legacy_binding, account_key, strict_atomic_replace=True)
+                    elif bound_key != account_key:
+                        raise NativeProtocolError("session_conflict", "The legacy storage is bound to another account.")
+            slot._binding_error = None
         slot.account_key = account_key
         self.accounts[account_key] = slot
 
@@ -303,12 +343,30 @@ class DesktopAccountSlots:
         """Reuse an existing binding or reserve the unclaimed single-account root."""
         if (slot := self.accounts.get(account_key)) is not None:
             return slot
-        if self.legacy.account_key is None and (
-            not self.accounts
-            or (self.legacy._has_saved_data and saved_session_identity(self.legacy.runtime_paths)[0] == "missing")
+        if (
+            self.legacy.account_key is None
+            and self.legacy._binding_error is None
+            and (
+                not self.accounts
+                or (self.legacy._has_saved_data and saved_session_identity(self.legacy.runtime_paths)[0] == "missing")
+            )
         ):
             return self.legacy
         return self._new_slot(account_key)
+
+
+def _load_legacy_binding(path: Path) -> str | None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(mode):
+        try:
+            if is_desktop_account_key(key := json.loads(path.read_text(encoding="utf-8"))):
+                return key
+        except ValueError:
+            pass
+    raise NativeProtocolError("session_conflict", "The legacy desktop account binding is invalid.")
 
 
 def _primary_controller(config: NativeDesktopConfig | None) -> PinnedMatrixDevice | None:
