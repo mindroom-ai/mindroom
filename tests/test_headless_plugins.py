@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -258,38 +259,97 @@ async def test_primary_owned_generation_is_borrowed_not_replaced(
     assert plugins.config_plugins(subset, paths).hooks is hooks
 
 
+@pytest.mark.parametrize("failure", ["tools", "hooks", "package-init", "parent-init"])
 async def test_headless_borrows_primary_plugins_with_an_optional_import_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
 ) -> None:
     """An unchanged optional skip can be borrowed, but a required or repaired plugin cannot."""
-    source, broken = _plugin(tmp_path / "greet"), _plugin(tmp_path / "chime")
+    source = _plugin(tmp_path / "greet")
+    python_package = failure.endswith("-init")
+    vendor = "headless_test_vendor"
+    root = tmp_path / vendor / "chime" if python_package else tmp_path / "chime"
+    tools = _plugin(root, **({"hooks_module": "hooks.py"} if failure == "hooks" else {}))
+    if python_package:
+        monkeypatch.syspath_prepend(str(tmp_path))
+        request.addfinalizer(lambda: sys.modules.pop(vendor, None))
+        (root / "__init__.py").touch()
+        (root.parent / "__init__.py").touch()
+    if failure == "hooks":
+        (root / "hooks.py").touch()
+    broken = {
+        "tools": tools,
+        "hooks": root / "hooks.py",
+        "package-init": root / "__init__.py",
+        "parent-init": root.parent / "__init__.py",
+    }[failure]
     original = broken.read_text()
-    broken.write_text("import missing_sample_dependency\n")
+    attempts = tmp_path / "attempts"
+    broken.write_text(
+        f"from pathlib import Path\nwith Path({str(attempts)!r}).open('a') as log: log.write('load\\n')\n"
+        "import missing_sample_dependency\n",
+    )
     data = _config_for(source, "chime")
-    data["plugins"].append({"path": str(broken.parent)})
+    data["plugins"].append({"path": f"python:{vendor}.chime" if python_package else str(root)})
     config = validate_config(data, agent="coder", storage=tmp_path)
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
     generation = plugins.prepare_plugins(config, paths)
     plugins.publish_plugins(generation)
-    assert [skip.root for skip in generation.skipped] == [broken.parent]
+    assert [skip.root for skip in generation.skipped] == [root]
+    attempts.unlink()
+    caplog.clear()
     assert plugins.load_headless_plugins(config, paths).generation is generation
-
-    provider = ScriptedProvider([[("greet", {})]])
-    provider.install(monkeypatch)
-    assert (await run_turn(data, agent="coder", prompt="go", storage=tmp_path)).completed
-    assert _last_tool_result(provider.requests[1]) == "greet:hello"
-    assert "chime" not in offered_tools(provider.requests[0])
 
     required = config.model_copy(
         update={
             "plugins": [config.plugins[0], config.plugins[1].model_copy(update={"required": True})],
         },
     )
-    with pytest.raises(PluginValidationError, match=r"Required plugin .* failed to load: .*missing_sample_dependency"):
+    required_message = r"Required plugin .* failed to load: .*missing_sample_dependency"
+    with pytest.raises(PluginValidationError, match=required_message):
         plugins.load_headless_plugins(required, paths)
+    assert not attempts.exists()  # Borrowing must not execute already-skipped modules again.
+    assert not caplog.records
+
+    provider = ScriptedProvider([[("greet", {})]])
+    provider.install(monkeypatch)
+    assert (await run_turn(data, agent="coder", prompt="go", storage=tmp_path)).completed
+    assert _last_tool_result(provider.requests[1]) == "greet:hello"
+    assert "chime" not in offered_tools(provider.requests[0])
+    if python_package:
+        with pytest.raises(PluginValidationError, match=required_message):
+            await run_turn({**data, "plugins": required.plugins}, agent="coder", prompt="go", storage=tmp_path)
+        assert not attempts.exists()
 
     broken.write_text(original)
+    with pytest.raises(HeadlessConfigError, match="separate process"):
+        await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
+    assert plugins._PUBLISHED is generation
+
+
+@pytest.mark.parametrize("invalid_manifest", [False, True], ids=["edited", "repaired"])
+async def test_headless_refuses_manifest_changes_for_a_skipped_primary_plugin(
+    tmp_path: Path,
+    invalid_manifest: bool,
+) -> None:
+    """Do not borrow a skipped plugin after editing its manifest, even if its tools still fail."""
+    broken = _plugin(tmp_path / "chime")
+    broken.write_text("import missing_sample_dependency\n")
+    manifest = broken.with_name("mindroom.plugin.json")
+    original = manifest.read_text()
+    if invalid_manifest:
+        manifest.write_text("{")
+    data = _config_for(broken)
+    config = validate_config(data, agent="coder", storage=tmp_path)
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path)
+    generation = plugins.prepare_plugins(config, paths)
+    plugins.publish_plugins(generation)
+    assert len(generation.skipped) == 1
+
+    manifest.write_text(original + "\n")
     with pytest.raises(HeadlessConfigError, match="separate process"):
         await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
     assert plugins._PUBLISHED is generation

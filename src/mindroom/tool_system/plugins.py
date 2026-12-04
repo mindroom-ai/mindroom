@@ -9,6 +9,7 @@ generations.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import itertools
 import json
@@ -634,22 +635,20 @@ def _can_borrow_primary_plugins(config: Config, paths: RuntimePaths, published: 
     raise_if_required_plugin_skipped(config, skipped)
     if any(plugin.root in published.plugins for plugin in skipped):
         return False
-    published_skipped_roots = {plugin.root for plugin in published.skipped if plugin.root is not None}
+    published_skips = {plugin.root: plugin for plugin in published.skipped if plugin.root is not None}
     for base, entry in bases:
         if (loaded := published.plugins.get(base.root)) is not None:
             if not _loaded_from_current_source(loaded, base) or _with_current_manifest(loaded, base) is not loaded:
                 return False
             continue
-        if base.root not in published_skipped_roots:
+        prior_skip = published_skips.get(base.root)
+        if prior_skip is None or prior_skip.source is None:
             return False
-        # A skipped plugin can still be borrowed as absent, but not if it is now loadable.
-        try:
-            _execute_candidate_plugin(plugin_imports._outside_other_plugins(base), {}, [])
-        except (Exception, SystemExit) as exc:
-            skipped.append(_skipped_plugin(entry, base, exc))
-            raise_if_required_plugin_skipped(config, skipped)
-        else:
+        # A candidate import does not execute a Python plugin's package initializers as the primary did.
+        if prior_skip.source != _skipped_plugin_source(plugin_imports._outside_other_plugins(base)):
             return False
+        skipped.append(SkippedPlugin(entry.path, prior_skip.error, base.root))
+        raise_if_required_plugin_skipped(config, skipped)
     return True
 
 
@@ -811,6 +810,36 @@ def _module_within(module: ModuleType, root: Path) -> bool:
     return isinstance(module_file, str) and Path(module_file).resolve().is_relative_to(root)
 
 
+def _skipped_plugin_source(plugin: plugin_imports._PluginBase) -> tuple[tuple[Path, bytes | None], ...] | None:
+    """Fingerprint the manifest, entry modules, and package initializers without importing them."""
+    paths = [plugin.manifest_path]
+    for module in (
+        plugin.tools_module_path,
+        plugin.hooks_module_path,
+        plugin.oauth_module_path,
+        plugin.routes_module_path,
+        plugin.origin_module_path,
+        plugin.lifecycle_module_path,
+    ):
+        if module is not None:
+            paths.append(module)
+            paths.extend(parent / "__init__.py" for parent in module.parents if parent.is_relative_to(plugin.root))
+    if plugin.package is not None:
+        package_dirs = (plugin.root, *plugin.root.parents)[: len(plugin.package.split("."))]
+        paths.extend(directory / "__init__.py" for directory in package_dirs)
+
+    source = []
+    for path in dict.fromkeys(paths):
+        try:
+            digest = hashlib.sha256(path.read_bytes()).digest()
+        except FileNotFoundError:
+            digest = None
+        except OSError:
+            return None
+        source.append((path, digest))
+    return tuple(source)
+
+
 def _skipped_plugin(
     entry: PluginEntryConfig,
     plugin: plugin_imports._PluginBase,
@@ -818,10 +847,10 @@ def _skipped_plugin(
 ) -> SkippedPlugin:
     """Log one plugin that failed to load and return the record of its skip."""
     plugin_imports._log_failed_plugin_entry(entry, plugin.root, exc)
-    if isinstance(exc, Exception):
-        return SkippedPlugin(entry.path, exc, plugin.root)
-    msg = f"Plugin materialization failed for {plugin.root}: {exc}"
-    return SkippedPlugin(entry.path, plugin_imports.PluginValidationError(msg), plugin.root)
+    if not isinstance(exc, Exception):
+        msg = f"Plugin materialization failed for {plugin.root}: {exc}"
+        exc = PluginValidationError(msg)
+    return SkippedPlugin(entry.path, exc, plugin.root, source=_skipped_plugin_source(plugin))
 
 
 def _add_plugin_tools(
