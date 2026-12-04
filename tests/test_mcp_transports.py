@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import socket
 import threading
 from contextlib import asynccontextmanager
@@ -384,6 +385,7 @@ async def test_open_streamable_http_rejects_metadata_transport_url(
     ("request_url", "reason"),
     [
         ("http://127.0.0.1:8000/mcp", "private_address"),
+        ("http://[::1]:8000/mcp", "blocked_address"),
         ("http://localhost:8000/mcp", "private_hostname"),
         ("http://mcp.localhost:8000/mcp", "private_hostname"),
         ("http://mcp.tools.svc.cluster.local:8000/mcp", "private_hostname"),
@@ -543,22 +545,135 @@ async def test_private_network_server_is_refused_unless_it_opts_in(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["sse", "streamable-http"])
 @pytest.mark.parametrize(
-    ("unsafe_address", "reason"),
+    ("host", "dialed_host", "allow_private_network"),
     [
-        ("127.0.0.1", "private_address"),
-        ("169.254.1.1", "blocked_address"),
-        ("169.254.169.254", "metadata_address"),
+        ("127.0.0.1", "127.0.0.1", False),
+        ("127.0.0.2", "127.0.0.2", False),
+        ("[::1]", "::1", False),
+        ("[::ffff:127.0.0.1]", "::ffff:127.0.0.1", False),
+        ("localhost", "127.0.0.1", False),
+        ("sub.localhost", "127.0.0.1", False),
+        ("localhost", "127.0.0.1", True),
+        ("10.0.0.5", "10.0.0.5", True),
+        ("[fc00::1]", "fc00::1", True),
     ],
 )
-async def test_opted_in_server_still_refuses_loopback_link_local_and_metadata(
+async def test_loopback_opt_in_admits_loopback_at_open_and_dial_time(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     transport: MCPTransport,
+    host: str,
+    dialed_host: str,
+    allow_private_network: bool,
+) -> None:
+    """The SDK dials loopback literals and names after opt-in, independently of private networks."""
+    dialed: list[tuple[str, int]] = []
+
+    async def record_connect(_backend: object, host: str, port: int, *_args: object, **_kwargs: object) -> object:
+        dialed.append((host, port))
+        msg = "connection refused"
+        raise httpcore2.ConnectError(msg)
+
+    monkeypatch.setattr(
+        "mindroom.server_fetch_url.socket.getaddrinfo",
+        lambda *_args, **_kwargs: _addrinfo("127.0.0.1"),
+    )
+    monkeypatch.setattr(AnyIOBackend, "connect_tcp", record_connect)
+    server_config = MCPServerConfig(
+        transport=transport,
+        url=_internal_url(transport, host),
+        allow_loopback=True,
+        allow_private_network=allow_private_network,
+    )
+    with pytest.raises(BaseException) as exc_info:  # noqa: PT011 - SSE raises directly, streamable HTTP in a group
+        await _initialize_over(build_transport_handle("demo", server_config, _runtime_paths(tmp_path)))
+
+    assert any(isinstance(exc, httpx2.ConnectError) for exc in _nested_exceptions(exc_info.value))
+    assert dialed == [(ipaddress.ip_address(dialed_host).compressed, 8000)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("host", "reason", "allow_private_network"),
+    [
+        ("10.0.0.5", "private_address", False),
+        ("192.168.1.1", "private_address", False),
+        ("[fc00::1]", "private_address", False),
+        ("169.254.1.1", "blocked_address", False),
+        ("[fe80::1]", "blocked_address", False),
+        ("169.254.169.254", "metadata_address", False),
+        ("[fd00:ec2::254]", "metadata_address", False),
+        ("[fd00:ec2::254]", "metadata_address", True),
+        ("0.0.0.0", "blocked_address", False),  # noqa: S104 - A URL to reject, not a bind address.
+        ("[::]", "blocked_address", False),
+        ("localhost.localdomain", "private_hostname", False),
+        ("mcp.local", "private_hostname", True),
+    ],
+)
+async def test_loopback_opt_in_still_refuses_unsafe_urls(
+    tmp_path: Path,
+    host: str,
+    reason: str,
+    allow_private_network: bool,
+) -> None:
+    """Opening a server and validating subsequent request URLs enforce the same address policy."""
+    url = _internal_url("streamable-http", host)
+    server_config = MCPServerConfig(
+        transport="streamable-http",
+        url=url,
+        allow_loopback=True,
+        allow_private_network=allow_private_network,
+    )
+    with pytest.raises(ServerFetchUrlError) as open_error:
+        async with build_transport_handle("demo", server_config, _runtime_paths(tmp_path)).opener():
+            pass
+    assert open_error.value.reason == reason
+
+    private_networks = transport_module._PRIVATE_NETWORKS if allow_private_network else ()
+    async with _server_fetch_mcp_http_client(allow_loopback=True, private_networks=private_networks) as client:
+        with pytest.raises(ServerFetchUrlError) as request_error:
+            await client.get(url)
+    assert request_error.value.reason == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "streamable-http"])
+@pytest.mark.parametrize(
+    ("host", "unsafe_address", "reason", "allow_private_network", "allow_loopback"),
+    [
+        ("internal-mcp", "127.0.0.1", "private_address", True, False),
+        ("internal-mcp", "169.254.1.1", "blocked_address", True, False),
+        ("internal-mcp", "169.254.169.254", "metadata_address", True, False),
+        ("evil.example", "127.0.0.1", "private_address", False, True),
+        ("evil.example", "127.0.0.1", "private_address", True, True),
+        ("localhost", "10.0.0.5", "private_hostname", False, True),
+        ("localhost", "93.184.216.34", "private_hostname", False, True),
+        ("localhost", "10.0.0.5", "private_hostname", True, True),
+        ("internal-mcp", "10.0.0.5", "private_address", False, True),
+        ("internal-mcp", "fc00::1", "private_address", False, True),
+        ("internal-mcp", "169.254.1.1", "blocked_address", False, True),
+        ("internal-mcp", "169.254.169.254", "metadata_address", False, True),
+        ("internal-mcp", "169.254.1.1", "blocked_address", True, True),
+        ("internal-mcp", "169.254.169.254", "metadata_address", True, True),
+    ],
+)
+async def test_opted_in_server_still_refuses_unsafe_dns_answers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    transport: MCPTransport,
+    host: str,
     unsafe_address: str,
     reason: str,
+    allow_private_network: bool,
+    allow_loopback: bool,
 ) -> None:
-    """`allow_private_network` opens private networks only, at open time and when the SDK dials."""
-    server_config = MCPServerConfig(transport=transport, url=_internal_url(transport), allow_private_network=True)
+    """An unsafe DNS answer is refused whether it arrives at open time or when the SDK dials."""
+    server_config = MCPServerConfig(
+        transport=transport,
+        url=_internal_url(transport, host),
+        allow_private_network=allow_private_network,
+        allow_loopback=allow_loopback,
+    )
     monkeypatch.setattr(
         "mindroom.server_fetch_url.socket.getaddrinfo",
         lambda *_args, **_kwargs: _addrinfo(unsafe_address),
@@ -570,10 +685,13 @@ async def test_opted_in_server_still_refuses_loopback_link_local_and_metadata(
 
     lookups: list[str] = []
     dialed: list[str] = []
+    initial_address = "10.0.0.5" if allow_private_network else "93.184.216.34"
+    if host == "localhost":
+        initial_address = "127.0.0.1"
 
     def rebinding_getaddrinfo(host: str, *_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
         lookups.append(host)
-        return _addrinfo("10.0.0.5" if len(lookups) == 1 else unsafe_address)
+        return _addrinfo(initial_address if len(lookups) == 1 else unsafe_address)
 
     async def record_connect(_backend: object, host: str, *_args: object, **_kwargs: object) -> object:
         dialed.append(host)
@@ -587,7 +705,7 @@ async def test_opted_in_server_still_refuses_loopback_link_local_and_metadata(
 
     errors = [exc for exc in _nested_exceptions(dial_error.value) if isinstance(exc, ServerFetchUrlError)]
     assert [error.reason for error in errors] == [reason]
-    assert lookups == ["internal-mcp", "internal-mcp"]
+    assert lookups == [host, host]
     assert dialed == []
 
 
@@ -724,22 +842,22 @@ async def _serve_large_result_server(transport: MCPTransport) -> AsyncIterator[s
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["sse", "streamable-http"])
 async def test_remote_transports_deliver_results_larger_than_one_mebibyte(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     transport: MCPTransport,
 ) -> None:
-    """Tool results are not cut off by the SDK's per-event SSE cap, which 1.x did not have."""
-    monkeypatch.setattr(transport_module, "validate_server_fetch_url", lambda url, **_kwargs: url)
-    monkeypatch.setattr(
-        transport_module,
-        "ServerFetchAsyncHTTPX2Transport",
-        lambda **_kwargs: httpx2.AsyncHTTPTransport(),
-    )
+    """Opting in enables a real loopback tool call without the SDK's per-event SSE cap."""
     async with _serve_large_result_server(transport) as url:
+        runtime_paths = _runtime_paths(tmp_path)
+        blocked = build_transport_handle("large", MCPServerConfig(transport=transport, url=url), runtime_paths)
+        with pytest.raises(ServerFetchUrlError) as exc_info:
+            async with blocked.opener():
+                pass
+        assert exc_info.value.reason == "private_address"
+
         handle = build_transport_handle(
             "large",
-            MCPServerConfig(transport=transport, url=url),
-            _runtime_paths(tmp_path),
+            MCPServerConfig(transport=transport, url=url, allow_loopback=True),
+            runtime_paths,
         )
         async with (
             asyncio.timeout(SETTLE_TIMEOUT_SECONDS),
