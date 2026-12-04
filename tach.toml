@@ -10363,6 +10363,8 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.providers.pipeline",
+    "mindroom.runtime_shutdown",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.llm",

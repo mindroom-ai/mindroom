@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["ChainModel", "fallback_stream"]
+__all__ = ["ChainModel", "clear_cooldowns_for_scope", "fallback_stream"]
 
 logger = get_logger(__name__)
 
@@ -119,6 +119,13 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
         return
     until = time.monotonic() + cooldown_seconds
     _COOLDOWN_UNTIL[key] = max(_COOLDOWN_UNTIL.get(key, 0.0), until)
+
+
+def clear_cooldowns_for_scope(scope_suffix: str) -> None:
+    """Forget cooldowns for the account whose credentials changed."""
+    for key in tuple(_COOLDOWN_UNTIL):
+        if key.endswith(scope_suffix):
+            _COOLDOWN_UNTIL.pop(key, None)
 
 
 def _clear_cooldown(key: str, seen_until: float | None) -> None:
