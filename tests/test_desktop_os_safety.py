@@ -365,7 +365,7 @@ async def test_bridge_blocks_protected_apps_in_saved_and_computer_scopes(
         ),
         clock=lambda: NOW_SECONDS,
     )
-    bridge.grant_local_control(computer=computer_scope)
+    bridge.grant_local_control(None if computer_scope else 60, computer=computer_scope)
 
     await _handle(bridge, _event(_command("list_apps", request_id="r-list", sequence=1)))
     list_resp = _response(transport)
