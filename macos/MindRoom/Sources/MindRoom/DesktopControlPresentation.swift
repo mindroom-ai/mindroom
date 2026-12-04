@@ -226,6 +226,10 @@ extension DesktopStatus {
         config.state == "ready" && config.enabled && pairing.sessionState == .ready
     }
 
+    var requiresLoginReplacementConfirmation: Bool {
+        pairing.sessionState != .missing || (config.controllers.map { !$0.isEmpty } ?? (effectiveControllers != nil))
+    }
+
     var hasRequiredPermissions: Bool {
         permissions.accessibility.state == "granted" && permissions.screenRecording.state == "granted"
     }

@@ -42,6 +42,8 @@ class ExtensionBrowserController:
         self._owns_hub = False
         self._call_timeout_seconds = call_timeout_seconds
         self._scoped_cleanup = scoped_cleanup
+        self._known_tab_ids: set[int] = set()
+        self._known_tab_browser: str | None = None
         self._is_closing = is_closing
         self.relay: ExtensionCDPRelay | None = None
         self.user_disconnected = False
@@ -108,11 +110,17 @@ class ExtensionBrowserController:
                 raise PlaywrightBrowserError(msg)
             check_browser_input()
 
+        # Tab IDs survive a transport reconnect, but are only unique within a browser instance.
+        browser = peer.instance_id or peer.peer_id
+        if browser != self._known_tab_browser:
+            self._known_tab_ids = set()
+            self._known_tab_browser = browser
         relay = ExtensionCDPRelay(
             self._hub,
             peer,
             rpc_timeout_seconds=self._call_timeout_seconds,
             scoped_cleanup=self._scoped_cleanup,
+            known_tab_ids=self._known_tab_ids if self._scoped_cleanup else None,
             on_tab_detached=lambda tab, _: self._drop_tab(relay, tab, retire=False),
             on_tab_removed=lambda tab: self._drop_tab(relay, tab),
             on_peer_disconnect=lambda: on_relay_invalidated(relay),

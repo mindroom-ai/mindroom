@@ -738,6 +738,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
             output_dir=tmp_path / "out",
             allow_loopback=True,
             extension_hub=hub,
+            scoped_extension_cleanup=True,
         )
         try:
             await hub.start()
@@ -749,8 +750,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
             assert hub.active_peer.browser_name == "Chrome"
 
             # 1. Provider targets Browser A initially and attaches a tab on Browser A.
-            tabs_a = _listed_tabs(await provider.execute("tabs", {}))
-            tab_a = next(t for t in tabs_a if "/browser-a" in t["url"])
+            tab_a = next(t for t in _listed_tabs(await provider.execute("tabs", {})) if "/browser-a" in t["url"])
             eval_a = await provider.execute(
                 "act",
                 {"targetId": tab_a["targetId"], "request": {"kind": "evaluate", "fn": "() => document.title"}},
@@ -766,6 +766,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
 
             # 3. Subsequent tabs/actions seamlessly target Browser B without touching Browser A.
             tabs_b = _listed_tabs(await provider.execute("tabs", {}))
+            assert not cast("ExtensionBrowserController", provider._extension)._known_tab_ids
             assert not any("/browser-a" in t["url"] for t in tabs_b)
             tab_b = next(t for t in tabs_b if "/browser-b" in t["url"])
             assert tab_b["targetId"] != tab_a["targetId"]
@@ -2339,6 +2340,44 @@ async def test_extension_e2e_reconnect_and_teardown_cleanup(tmp_path: Path, *, s
             assert {"/user", "/agent-kept"} <= remaining_paths
     finally:
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["pause", "reconnect"])
+async def test_scoped_stop_closes_agent_tabs_without_live_attachments(tmp_path: Path, interruption: str) -> None:
+    """Pause or reconnect can drop the attachment without ending the account's cleanup responsibility."""
+    async with extension_e2e_harness(tmp_path, scoped_cleanup=True) as (hub, sim, provider):
+        assert provider._extension is not None
+        first = await provider.open_tab(focus=True)
+        first_id = provider._extension._target_id_to_chrome_tab[first.target_id]
+        chrome_ids = {first_id}
+        original_relay = provider._extension.relay
+        original_peer = hub.active_peer
+        assert original_relay is not None
+        assert original_peer is not None
+
+        if interruption == "pause":
+            await sim.pause()
+            await wait_for_condition(lambda: original_peer.paused)
+            assert not sim.attached_tab_ids
+        else:
+            await sim.disconnect_uds()
+            await wait_for_condition(lambda: not provider.running)
+            await sim.connect_uds()
+            await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer is not original_peer)
+            second = await provider.open_tab(focus=True)
+            chrome_ids.add(provider._extension._target_id_to_chrome_tab[second.target_id])
+            assert len(chrome_ids) == 2
+            assert provider._extension.relay is not original_relay
+
+        relay = provider._extension.relay
+        assert relay is not None
+        assert first_id not in relay._attached_tab_ids
+        assert chrome_ids <= sim._agent_created_tabs
+        await provider.execute("stop", {})
+        await wait_for_condition(lambda: not chrome_ids.intersection(sim._tab_to_target))
+        assert sim.detach_all_calls == 0
+        assert not provider._extension._known_tab_ids
 
 
 @pytest.mark.asyncio

@@ -423,6 +423,14 @@ class SimulatedChromeExtension:
             {"t": "event", "method": "chrome.debugger.onDetach", "params": [{"tabId": tab_id}, "canceled_by_user"]},
         )
 
+    async def pause(self) -> None:
+        """Simulate Pause, which detaches debuggers without giving up ownership."""
+        for tab_id in self.attached_tab_ids:
+            await self.trigger_user_detach_tab(tab_id)
+        await self._uds_send(
+            {"t": "event", "method": "extension.stateChanged", "params": [{"paused": True, "attachedTabIds": []}]},
+        )
+
     async def attach_agent_popup(self, opener_tab_id: int, url: str) -> None:
         """Report a real popup using the extension's v1.2 ownership metadata."""
         assert opener_tab_id in self._agent_created_tabs

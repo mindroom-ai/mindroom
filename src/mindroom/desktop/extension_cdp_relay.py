@@ -83,6 +83,7 @@ class ExtensionCDPRelay:
         *,
         rpc_timeout_seconds: float = 30.0,
         scoped_cleanup: bool = False,
+        known_tab_ids: set[int] | None = None,
         on_tab_detached: Callable[[int, str], None] | None = None,
         on_tab_removed: Callable[[int], None] | None = None,
         on_peer_disconnect: Callable[[], None] | None = None,
@@ -101,6 +102,7 @@ class ExtensionCDPRelay:
         self._invalidated = False
         self._tab_sessions: dict[int, _TabSession] = {}
         self._attached_tab_ids: set[int] = set()
+        self._known_tab_ids = known_tab_ids if known_tab_ids is not None else set()
         self._retire_registration: Callable[[], tuple[set[int], ...]] | None = None
         self._session_to_tab: dict[str, int] = {}
         self._target_to_tab: dict[str, int] = {}
@@ -187,7 +189,8 @@ class ExtensionCDPRelay:
         return retire() if retire is not None else ()
 
     async def _detach_own_tabs(self, others: tuple[set[int], ...], *, close_agent_tabs: bool) -> frozenset[int]:
-        exclusive = self._attached_tab_ids.difference(*others)
+        candidates = self._attached_tab_ids | (self._known_tab_ids if close_agent_tabs else set())
+        exclusive = candidates.difference(*others)
         removed: set[int] = set()
         with suppress(TimeoutError):
             async with asyncio.timeout(_DETACH_ALL_STOP_TIMEOUT_SECONDS):
@@ -196,6 +199,8 @@ class ExtensionCDPRelay:
                         # Ask Chrome to check *current* ownership so keeping the tab beats cached ownership.
                         params = {"tabId": tab_id, **({"closeAgentTab": True} if close_agent_tabs else {})}
                         result = await self._peer.request("tabs.detach", params)
+                        if close_agent_tabs:
+                            self._known_tab_ids.discard(tab_id)
                         if isinstance(result, dict) and result.get("removedTabIds") == [tab_id]:
                             removed.add(tab_id)
         return frozenset(removed)
@@ -328,6 +333,7 @@ class ExtensionCDPRelay:
             return None
         # A sent attach can still complete during stop; own it for scoped cleanup without publishing a Page.
         self._attached_tab_ids.add(tab_id)
+        self._known_tab_ids.add(tab_id)
         if self._stopped or self._invalidated:
             return None
         return self._attach_from_payload(result, announce=method == "tabs.create")
@@ -452,6 +458,7 @@ class ExtensionCDPRelay:
         }
         session = _TabSession(chrome_tab_id, f"mr-tab-{uuid4().hex[:16]}", target_id, normalized, agent_created=owned)
         self._attached_tab_ids.add(chrome_tab_id)
+        self._known_tab_ids.add(chrome_tab_id)
         self._tab_sessions[chrome_tab_id] = session
         self._session_to_tab[session.session_id] = chrome_tab_id
         self._target_to_tab[target_id] = chrome_tab_id
@@ -815,6 +822,7 @@ class ExtensionCDPRelay:
                 with suppress(Exception):
                     self._on_tab_detached(tab_id, str(params[1]) if len(params) >= 2 else "detached")
         elif method == "chrome.tabs.onRemoved" and _is_int(first):
+            self._known_tab_ids.discard(first)
             self._cleanup_and_detach_tab(first)
             if self._on_tab_removed is not None:
                 with suppress(Exception):
