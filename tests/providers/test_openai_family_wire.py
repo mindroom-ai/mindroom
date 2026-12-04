@@ -76,6 +76,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes, v2_digest, wire_context_key
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.model_defaults import AZURE_OPENAI_API_VERSION_DEFAULT
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, checkpoint_items, native_compaction_route
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.openai import build as openai_build
@@ -96,7 +97,13 @@ from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
 from tests.history_helpers import stamp_request_identity
-from tests.providers.golden_support import PacedBytes, encoded_response, httpx2_transport, pipeline_provider
+from tests.providers.golden_support import (
+    PacedBytes,
+    encoded_response,
+    hide_provider_environment,
+    httpx2_transport,
+    pipeline_provider,
+)
 from tests.providers.openai_family_support import (
     golden_provider,
     openai_family_adapter,
@@ -1223,6 +1230,68 @@ def test_reasoning_content_replay_changes_chat_cache_identity(tmp_path: Path, pr
     assert default.context_key(request) == matching.context_key(request)
     assert enabled.cache_route_key != disabled.cache_route_key
     assert enabled.context_key(request) != disabled.context_key(request)
+
+
+@pytest.mark.parametrize(
+    ("provider", "replay", "preserves_key"),
+    [
+        ("openrouter", None, True),
+        ("deepseek", None, True),
+        ("kimi", None, True),
+        ("azure", None, True),
+        ("zai", None, True),
+        ("groq", None, True),
+        ("cerebras", None, True),
+        ("openai", None, True),
+        ("openai", False, True),
+        ("openai", True, False),
+        ("llama_cpp", False, True),
+        ("llama_cpp", None, False),
+        ("llama_cpp", True, False),
+    ],
+)
+def test_only_new_reasoning_replay_changes_the_old_cache_route_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    replay: bool | None,
+    preserves_key: bool,
+) -> None:
+    """Existing warm conversations retain their persisted cache key unless their replay format changes."""
+    hide_provider_environment(monkeypatch)
+    runtime = provider_runtime(resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}))
+    model = ModelConfig(
+        provider=provider,
+        api="chat_completions" if provider == "openai" else None,
+        id="m",
+        api_key="test-key",
+        extra_kwargs={"replay_reasoning_content": replay} if replay is not None else None,
+    )
+    adapter = build_provider(model, runtime)
+    identity = adapter.identity
+    old_key = v2_digest(
+        (
+            identity.id,
+            identity.provider,
+            identity.endpoint,
+            provider,
+            "developer" if provider == "openai" else "system",
+            (None, AZURE_OPENAI_API_VERSION_DEFAULT) if provider == "azure" else None,
+            identity.id,
+            {},  # headers
+            {},  # query
+            (None, None),  # cache key and user
+            None,  # cache retention
+            None,  # cache options
+            None,  # upstream provider
+            None,  # upstream models
+            None,  # upstream route
+            None,  # preset
+            (True, True) if provider == "openrouter" else None,
+        ),
+    )
+
+    assert (adapter.cache_route_key == old_key) is preserves_key
 
 
 @pytest.mark.asyncio

@@ -79,6 +79,7 @@ __all__ = [
     "accepted_extra_kwargs",
     "build_provider",
     "configured_openai_local_tokenizer",
+    "validate_extra_kwargs",
 ]
 
 logger = get_logger(__name__)
@@ -443,7 +444,9 @@ def _sends_system_updates(route_key: str, model_id: str, base_url: str, settings
     )
 
 
-def _validate_reasoning_content_replay(value: object) -> None:
+def validate_extra_kwargs(extra_kwargs: Mapping[str, object]) -> None:
+    """Validate OpenAI-family wire controls after unsupported keys have been rejected."""
+    value = extra_kwargs.get("replay_reasoning_content")
     if value is not None and not isinstance(value, bool):
         msg = f"extra_kwargs.replay_reasoning_content must be a boolean or null, not {type(value).__name__}"
         raise ValueError(msg)
@@ -463,7 +466,7 @@ def _build_chat(route_key: str, model_config: ModelConfig, runtime: ProviderRunt
         provider=model_config.provider,
         accepted=route.accepted,
     )
-    _validate_reasoning_content_replay(settings.replay_reasoning_content)
+    validate_extra_kwargs(extra_kwargs)
     api_key = _configured_key(route_key, model_config, runtime)
     if route_key in {"openrouter", "zai"} and not api_key:
         logger.warning("No API key found in environment or CredentialsManager", provider=route_key)
@@ -659,13 +662,10 @@ def _responses_route(model_config: ModelConfig, runtime_paths: RuntimePaths) -> 
 
 
 def accepted_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -> frozenset[str]:
-    """Return the route's accepted keys, checking the replay setting's type if the route accepts it."""
+    """Return the ``extra_kwargs`` keys the route that serves one OpenAI-family model accepts."""
     if (responses_route := _responses_route(model_config, runtime_paths)) is not None:
         return settings_keys(ResponsesSettings, _RESPONSES_ACCEPTED[responses_route])
-    accepted = settings_keys(ChatSettings, _CHAT_ROUTES[provider_route(model_config.provider)].accepted)
-    if "replay_reasoning_content" in accepted:
-        _validate_reasoning_content_replay((model_config.extra_kwargs or {}).get("replay_reasoning_content"))
-    return accepted
+    return settings_keys(ChatSettings, _CHAT_ROUTES[provider_route(model_config.provider)].accepted)
 
 
 def build_provider(model_config: ModelConfig, runtime: ProviderRuntime) -> ChatAdapter | ResponsesAdapter:

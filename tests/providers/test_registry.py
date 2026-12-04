@@ -44,7 +44,7 @@ from mindroom.providers.identity import model_identity
 from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.names import PROVIDER_ROUTES
 from mindroom.providers.ollama.adapter import OllamaProvider
-from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, build_provider
+from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
@@ -336,6 +336,20 @@ def test_invalid_reasoning_replay_settings_fail_validation_and_build(
 ) -> None:
     model = ModelConfig(**_ROUTES[route][0], extra_kwargs={"replay_reasoning_content": value})
 
+    with pytest.raises(ValueError, match=error):
+        check_extra_kwargs(model, runtime_paths)
+    with pytest.raises(ValueError, match=error):
+        build_provider(model, provider_runtime(runtime_paths))
+
+
+def test_unknown_openai_keys_are_reported_before_invalid_reasoning_replay(runtime_paths: RuntimePaths) -> None:
+    model = ModelConfig(
+        **_ROUTES["openai-chat-completions"][0],
+        extra_kwargs={"replay_reasoning_content": "false", "unknown_setting": True},
+    )
+
+    assert "replay_reasoning_content" in accepted_extra_kwargs(model, runtime_paths)
+    error = "Unsupported extra_kwargs for provider 'openai': unknown_setting"
     with pytest.raises(ValueError, match=error):
         check_extra_kwargs(model, runtime_paths)
     with pytest.raises(ValueError, match=error):

@@ -37,6 +37,7 @@ from mindroom.providers.openai.build import ENDPOINT_VARIABLES as OPENAI_ENDPOIN
 from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, ProviderRuntime, configured_openai_local_tokenizer
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
+from mindroom.providers.openai.build import validate_extra_kwargs as validate_openai_extra_kwargs
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -398,3 +399,5 @@ def check_extra_kwargs(model_config: ModelConfig, runtime_paths: RuntimePaths) -
     for level in model_config.reasoning.levels if model_config.reasoning else ():
         extra_kwargs.update(apply_reasoning_level(model_config.at_level(level)).extra_kwargs or {})
     reject_unsupported_extra_kwargs(extra_kwargs, allowed, provider=model_config.provider)
+    if provider in OPENAI_FAMILY_PROVIDERS:
+        validate_openai_extra_kwargs(extra_kwargs)
