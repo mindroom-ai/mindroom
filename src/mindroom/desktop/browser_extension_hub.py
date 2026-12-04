@@ -37,6 +37,7 @@ logger = get_logger(__name__)
 
 _DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 _MAX_PENDING_REQUESTS_PER_PEER = 256
+# Keep in sync with PAUSED_RPC_METHODS in browser_extension/background.js.
 _PAUSED_RPC_METHODS = frozenset(
     {"tabs.create", "tabs.attach", "tabs.keep", "tabs.remove", "tabs.activate", "debugger.sendCommand"},
 )

@@ -12018,6 +12018,7 @@ In extension mode, `tabs` lists open tabs without attaching the debugger, while 
 An agent does not need you to attach an eligible tab first.
 Mutating browser actions (`browser_control`) require an active local control lease.
 **Pause** in the extension toolbar detaches debugger sessions and blocks agents from closing or activating tabs, even during disconnect cleanup.
+Agent-owned tabs stay open and can continue running without the debugger request guards, which resume when the debugger reattaches.
 While paused, agents can list tabs only if the helper already has an active browser connection.
 **Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
 A timeout in the desktop app does not confirm that detachment has completed.

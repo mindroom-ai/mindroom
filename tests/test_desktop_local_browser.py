@@ -889,6 +889,7 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
     assert ("drag", "#submit", "#email") in page.actions
     assert ("select", "#country", ["NL"]) in page.actions
     assert ("resize", {"width": 1024, "height": 768}) in page.actions
+    assert ("wait_ms", 10) in page.actions
 
     # Conflicting targetIds fail closed before dispatch.
     with pytest.raises(PlaywrightBrowserError, match="Conflicting targetId"):
@@ -965,7 +966,9 @@ async def test_full_action_parity_act_dialog_console_snapshot_screenshot_pdf_nav
         ({"timeMs": 1.5}, "timeMs must be a non-negative integer"),
         ({"timeMs": 2**31}, "no greater than 2147483647"),
         ({"text": " "}, "text must be a non-empty string"),
-        ({"textGone": None}, "textGone must be a non-empty string"),
+        ({"textGone": 1}, "textGone must be a non-empty string"),
+        ({"textGone": None, "timeMs": None}, "wait requires one"),
+        ({}, "wait requires one"),
         ({"timeMs": 0, "text": "Ready"}, "accepts only one"),
         ({"text": "Ready", "textGone": "Loading"}, "accepts only one"),
     ],
@@ -996,8 +999,23 @@ async def test_wait_validation_rejects_bad_steps_before_batch_dispatch(
 
 
 @pytest.mark.asyncio
-async def test_timed_wait_can_exceed_selector_timeout(tmp_path: Path) -> None:
-    """A plain delay can use the whole browser call budget, not just the selector timeout."""
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        ({"timeMs": 45_000}, ("wait_ms", 45_000)),
+        (
+            {"timeMs": None, "text": "Ready", "textGone": None},
+            ("wait_selector", "text=Ready", "visible", pc.DEFAULT_TIMEOUT_MS),
+        ),
+    ],
+    ids=["delay-exceeds-selector-timeout", "null-fields-do-not-shadow-text"],
+)
+async def test_wait_dispatches_selected_condition(
+    tmp_path: Path,
+    condition: dict[str, object],
+    expected: tuple[object, ...],
+) -> None:
+    """A delay can exceed the selector timeout, and null fields don't shadow a predicate."""
     page = _FakePage()
     provider = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
     provider._context = _FakeContext([page])
@@ -1007,11 +1025,11 @@ async def test_timed_wait_can_exceed_selector_timeout(tmp_path: Path) -> None:
             "act",
             {
                 "targetId": next(iter(provider.registry.tabs)),
-                "request": {"kind": "wait", "timeMs": 45_000, "observation": "none"},
+                "request": {"kind": "wait", "observation": "none", **condition},
             },
         )
         assert result.payload["status"] == "ok"
-        assert ("wait_ms", 45_000) in page.actions
+        assert expected in page.actions
     finally:
         await provider.close()
 

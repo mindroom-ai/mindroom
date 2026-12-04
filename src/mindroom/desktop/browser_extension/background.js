@@ -523,7 +523,7 @@ async function detachTabDebugger(tabId, notifyHub = false) {
 
 async function detachAllTabs(notifyHub = false, { closeAgentTabs: shouldCloseAgentTabs = false } = {}) {
   const candidates = shouldCloseAgentTabs && !paused ? Array.from(agentCreatedTabs) : null;
-  const epoch = ++attachmentEpoch;
+  attachmentEpoch += 1;
   for (const pending of pendingAttachments.values()) pending.retired = true;
   const tabIds = Array.from(attachedTabs);
   attachedTabs.clear();
@@ -535,7 +535,7 @@ async function detachAllTabs(notifyHub = false, { closeAgentTabs: shouldCloseAge
       sendMessage({ t: "event", method: "chrome.debugger.onDetach", params: [{ tabId }, "canceled_by_user"] });
     }
   }
-  return candidates && !paused && epoch === attachmentEpoch ? removeOwnedTabs(candidates) : { removedTabIds: [] };
+  return candidates && !paused ? removeOwnedTabs(candidates) : { removedTabIds: [] };
 }
 
 async function activateTabAndWindow(tabId) {
@@ -545,6 +545,7 @@ async function activateTabAndWindow(tabId) {
   }
 }
 
+// Keep in sync with _PAUSED_RPC_METHODS in browser_extension_hub.py.
 const PAUSED_RPC_METHODS = new Set([
   "tabs.create", "tabs.attach", "tabs.keep", "tabs.remove", "tabs.activate", "debugger.sendCommand",
 ]);
@@ -582,7 +583,7 @@ async function handleRpc(method, params = {}) {
       const { tabId } = params;
       const owner = !paused && params.closeAgentTab === true && agentCreatedTabs.get(tabId);
       await detachTabDebugger(tabId);
-      return owner && !paused && epoch === attachmentEpoch ? removeOwnedTabs([[tabId, owner]]) : {};
+      return owner && !paused ? removeOwnedTabs([[tabId, owner]]) : {};
     }
     case "tabs.detachAll":
       return detachAllTabs(false, { closeAgentTabs: params?.closeAgentTabs === true });

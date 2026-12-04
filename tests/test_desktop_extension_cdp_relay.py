@@ -2021,6 +2021,33 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
 
 
 @pytest.mark.asyncio
+async def test_overlapping_detach_preserves_unpaused_close() -> None:
+    """A detach-only operation must not retire an in-flight request to close an owned tab."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  for (const method of ["tabs.detach", "tabs.detachAll"]) {
+    const { api, tabs, debugger: driver } = createEnv();
+    const { tabId } = await api.handleRpc("tabs.create");
+    let enter, release;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    driver.detach = async () => { enter(); await gate; };
+    const closing = api.handleRpc(method, { tabId, closeAgentTab: true, closeAgentTabs: true });
+    await entered;
+    await api.handleRpc("tabs.detachAll");
+    release();
+    assert.deepEqual(Array.from((await closing).removedTabIds), [tabId]);
+    assert(!tabs.has(tabId));
+  }
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
 async def test_extension_uses_hub_info_and_coalesces_debugger_attach() -> None:
     """Popup status follows hub connectivity; RPC and popup attach share one debugger operation."""
     await _run_extension_js_harness(

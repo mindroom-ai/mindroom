@@ -372,7 +372,10 @@ def _validate_wait(request: Mapping[str, Any]) -> None:
     if unknown := request.keys() - _WAIT_ALLOWED_KEYS:
         msg = f"wait has unsupported request keys: {', '.join(sorted(unknown))}; use timeMs, text, or textGone"
         raise ValueError(msg)
-    conditions = request.keys() & _WAIT_CONDITIONS
+    conditions = {key for key in _WAIT_CONDITIONS if request.get(key) is not None}
+    if not conditions:
+        msg = "wait requires one of request.timeMs, request.text, and request.textGone"
+        raise ValueError(msg)
     if len(conditions) > 1:
         msg = "wait accepts only one of request.timeMs, request.text, and request.textGone"
         raise ValueError(msg)
@@ -381,7 +384,7 @@ def _validate_wait(request: Mapping[str, Any]) -> None:
         if isinstance(delay, bool) or not isinstance(delay, int) or not 0 <= delay <= _MAX_PLAYWRIGHT_TIMER_MS:
             msg = f"wait request.timeMs must be a non-negative integer no greater than {_MAX_PLAYWRIGHT_TIMER_MS}"
             raise ValueError(msg)
-    elif conditions:
+    else:
         key = next(iter(conditions))
         if clean_str(request[key]) is None:
             msg = f"wait request.{key} must be a non-empty string"
