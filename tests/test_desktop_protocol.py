@@ -7,6 +7,8 @@ from dataclasses import replace
 
 import pytest
 
+from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
+from mindroom.desktop.gui_actions import execute_fallback_control, execute_semantic_control
 from mindroom.desktop.protocol import (
     BATCH_STEP_ACTIONS,
     DEFAULT_WAIT_FOR_TIMEOUT_MS,
@@ -15,8 +17,11 @@ from mindroom.desktop.protocol import (
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
+    DESKTOP_FALLBACK_CONTROL_ACTIONS,
+    DESKTOP_GUI_CONTROL_ACTIONS,
     DESKTOP_PAIRING_CONFIRM_EVENT_TYPE,
     DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE,
+    DESKTOP_SEMANTIC_CONTROL_ACTIONS,
     DESKTOP_SETUP_OFFER_EVENT_TYPE,
     DESKTOP_SETUP_REQUEST_EVENT_TYPE,
     MAX_BATCH_STEP_WAIT_MS,
@@ -49,8 +54,11 @@ from mindroom.desktop.protocol import (
     desktop_wait_for_timeout_ms,
     desktop_wait_state,
     desktop_window_id,
+    normalize_gui_control_action,
     validate_batch_steps,
 )
+from tests.desktop_helpers import APP_ID, FakeProvider
+from tests.desktop_helpers import _command as _helper_command
 
 
 def test_native_setup_descriptor_preserves_exact_pairing_scope() -> None:
@@ -674,3 +682,168 @@ def test_validate_batch_steps_normalizes_valid_steps_and_enforces_limits() -> No
     ):
         with pytest.raises(DesktopProtocolError, match=pattern):
             validate_batch_steps(bad_steps, settle_ms=settle_ms)
+
+
+_CONTRACT_VALID_CASES: tuple[tuple[str, dict[str, object], dict[str, object]], ...] = (
+    ("click_element", {"element_index": 0}, {"element_index": 0}),
+    (
+        "click_element",
+        {"element_index": 0, "click_count": 3, "modifiers": ["Command", "Option"]},
+        {"element_index": 0, "click_count": 3, "modifiers": ["cmd", "alt"]},
+    ),
+    ("set_value", {"element_index": 1, "value": ""}, {"element_index": 1, "value": ""}),
+    (
+        "scroll_element",
+        {"element_index": 2, "direction": "down"},
+        {"element_index": 2, "direction": "down", "pages": 1},
+    ),
+    (
+        "perform_action",
+        {"element_index": 0, "action_name": "AXPress"},
+        {"element_index": 0, "action_name": "AXPress"},
+    ),
+    ("select_text", {"element_index": 0, "text": "Save"}, {"element_index": 0, "text": "Save"}),
+    (
+        "select_text",
+        {"element_index": 0, "start": 0, "end": 5},
+        {"element_index": 0, "start": 0, "end": 5},
+    ),
+    (
+        "select_text",
+        {"element_index": 0, "start": 3, "end": 3},
+        {"element_index": 0, "start": 3, "end": 3},
+    ),
+    ("click", {"x": 10, "y": 20}, {"x": 10, "y": 20, "button": "left"}),
+    (
+        "click",
+        {"x": 10, "y": 20, "button": "right", "click_count": 2, "modifiers": ["Shift"]},
+        {"x": 10, "y": 20, "button": "right", "click_count": 2, "modifiers": ["shift"]},
+    ),
+    ("double_click", {"x": 10, "y": 20}, {"x": 10, "y": 20, "button": "left"}),
+    ("hover", {"x": 50, "y": 60}, {"x": 50, "y": 60}),
+    (
+        "drag",
+        {"start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4},
+        {"start_x": 1, "start_y": 2, "end_x": 3, "end_y": 4, "duration_ms": 500},
+    ),
+    ("type_text", {"text": "hello"}, {"text": "hello"}),
+    ("type_text", {"element_index": 0, "text": "line1\nline2"}, {"element_index": 0, "text": "line1\nline2"}),
+    ("paste", {"text": "a\nb\tc"}, {"text": "a\nb\tc", "format": "text"}),
+    (
+        "paste",
+        {"element_index": 0, "text": "**bold**", "format": "md"},
+        {"element_index": 0, "text": "**bold**", "format": "md"},
+    ),
+    ("scroll", {"element_index": 2}, {"element_index": 2}),
+    ("scroll", {"element_index": 2, "direction": "up"}, {"element_index": 2, "direction": "up", "pages": 1}),
+    ("scroll", {"direction": "down"}, {"direction": "down", "pages": 1}),
+    ("scroll", {"direction": "up", "pages": 2, "x": 5, "y": 6}, {"direction": "up", "pages": 2, "x": 5, "y": 6}),
+    ("keypress", {"keys": ["Return"]}, {"keys": ["return"]}),
+    (
+        "keypress",
+        {"element_index": 0, "keys": ["Command", "A"]},
+        {"element_index": 0, "keys": ["command", "a"]},
+    ),
+)
+
+_CONTRACT_INVALID_CASES: tuple[tuple[str, dict[str, object]], ...] = (
+    ("select_text", {"element_index": 0}),
+    ("select_text", {"element_index": 0, "text": "hi", "start": 0, "end": 2}),
+    ("select_text", {"element_index": 0, "text": "hi", "start": 0}),
+    ("select_text", {"element_index": 0, "start": 0}),
+    ("select_text", {"element_index": 0, "end": 4}),
+    ("select_text", {"element_index": 0, "start": 5, "end": 2}),
+    ("select_text", {"element_index": 0, "start": -1, "end": 2}),
+    ("select_text", {"element_index": 0, "text": ""}),
+    ("scroll", {"element_index": 0, "pages": 2}),
+    ("scroll", {"element_index": 0, "x": 10, "y": 20}),
+    ("scroll", {"element_index": 0, "direction": "down", "x": 10}),
+    ("scroll", {"direction": "down", "x": 10}),
+    ("scroll", {"direction": "down", "y": 20}),
+    ("scroll", {"pages": 2}),
+    ("scroll", {"direction": "diagonal"}),
+    ("scroll", {"direction": "down", "pages": 11}),
+    ("scroll", {"direction": "down", "x": 1001, "y": 0}),
+    ("click_element", {"element_index": 0, "click_count": 4}),
+    ("click_element", {"element_index": 0, "click_count": True}),
+    ("click_element", {"element_index": 0, "modifiers": ["cmd", "command"]}),
+    ("click_element", {"element_index": 0, "modifiers": ["super"]}),
+    ("click_element", {"element_index": 0, "x": 10}),
+    ("click", {"x": 10, "y": 20, "button": "back"}),
+    ("click", {"x": 1001, "y": 20}),
+    ("hover", {"x": 10, "y": 20, "button": "right"}),
+    ("drag", {"start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": 50}),
+    ("drag", {"start_x": 0, "start_y": 0, "end_x": 10, "end_y": 10, "duration_ms": True}),
+    ("type_text", {"text": "line1\nline2"}),
+    ("type_text", {"text": "bad\ttext"}),
+    ("paste", {"text": "bad\x00char"}),
+    ("paste", {"text": "ok", "format": "rtf"}),
+    ("keypress", {"keys": ["command", "tab"]}),
+)
+
+
+def _standalone_args(raw: dict[str, object]) -> _AppArguments:
+    kwargs: dict[str, object] = {"app": APP_ID, "state_id": "s1"}
+    for key, value in raw.items():
+        kwargs["paste_format" if key == "format" else key] = value
+    return _AppArguments(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_gui_control_action_contract_matches_across_standalone_batch_and_helper() -> None:
+    """Standalone tool, batch step, and gui_actions execution share identical normalization and rejection rules."""
+    assert DESKTOP_SEMANTIC_CONTROL_ACTIONS | DESKTOP_FALLBACK_CONTROL_ACTIONS == DESKTOP_GUI_CONTROL_ACTIONS
+    assert set(BATCH_STEP_ACTIONS) - {"wait", "wait_for"} == set(DESKTOP_GUI_CONTROL_ACTIONS)
+    assert len(DESKTOP_GUI_CONTROL_ACTIONS) == 13
+
+    for action, raw, expected in _CONTRACT_VALID_CASES:
+        assert normalize_gui_control_action(action, raw) == expected
+        assert _action_parameters(action, _standalone_args(raw)) == {"app": APP_ID, "state_id": "s1", **expected}
+        assert validate_batch_steps([{"action": action, **raw}]) == [{"action": action, **expected}]
+
+        provider = FakeProvider()
+        runner = execute_semantic_control if action in DESKTOP_SEMANTIC_CONTROL_ACTIONS else execute_fallback_control
+        cmd = _helper_command(action, parameters={"app": APP_ID, "state_id": "s1", **raw})
+        await runner(provider, cmd, app_id=APP_ID, state_id="s1")
+        assert len(provider.calls) == 1
+        assert provider.calls[0][0] == action
+
+    # element_ref works identically on standalone and batch (including control chars in element-targeted type_text).
+    for action, raw in (
+        ("click_element", {"element_ref": "ref-0"}),
+        ("scroll", {"element_ref": "ref-1"}),
+        ("type_text", {"element_ref": "ref-2", "text": "line1\nline2"}),
+    ):
+        assert normalize_gui_control_action(action, raw) == raw
+        assert _action_parameters(action, _standalone_args(raw)) == {"app": APP_ID, "state_id": "s1", **raw}
+        assert validate_batch_steps([{"action": action, **raw}]) == [{"action": action, **raw}]
+
+    # Wire-default invariants: standalone omits default click_count=1/modifiers=[], while explicit batch keys stay.
+    assert _action_parameters(
+        "click_element",
+        _AppArguments(app=APP_ID, state_id="s1", element_index=0, click_count=1, modifiers=[]),
+    ) == {"app": APP_ID, "state_id": "s1", "element_index": 0}
+    assert _action_parameters(
+        "click",
+        _AppArguments(app=APP_ID, state_id="s1", x=10, y=20, click_count=1, modifiers=[]),
+    ) == {"app": APP_ID, "state_id": "s1", "x": 10, "y": 20, "button": "left"}
+    assert validate_batch_steps([{"action": "click_element", "element_index": 0}]) == [
+        {"action": "click_element", "element_index": 0},
+    ]
+    assert validate_batch_steps(
+        [{"action": "click_element", "element_index": 0, "click_count": 1, "modifiers": []}],
+    ) == [{"action": "click_element", "element_index": 0, "click_count": 1, "modifiers": []}]
+
+    for action, raw in _CONTRACT_INVALID_CASES:
+        with pytest.raises(DesktopProtocolError):
+            normalize_gui_control_action(action, raw)
+        with pytest.raises(DesktopProtocolError):
+            _action_parameters(action, _standalone_args(raw))
+        with pytest.raises(DesktopProtocolError):
+            validate_batch_steps([{"action": action, **raw}])
+        provider = FakeProvider()
+        runner = execute_semantic_control if action in DESKTOP_SEMANTIC_CONTROL_ACTIONS else execute_fallback_control
+        cmd = _helper_command(action, parameters={"app": APP_ID, "state_id": "s1", **raw})
+        with pytest.raises(DesktopProtocolError):
+            await runner(provider, cmd, app_id=APP_ID, state_id="s1")
+        assert provider.calls == []

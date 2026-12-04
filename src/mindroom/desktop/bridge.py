@@ -78,6 +78,7 @@ from mindroom.desktop.protocol import (
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
     DESKTOP_RESPONSE_EVENT_TYPE,
+    DESKTOP_SEMANTIC_CONTROL_ACTIONS,
     DESKTOP_SHELL_ACTIONS,
     MAX_BATCH_STEPS,
     MAX_SETTLE_MS,
@@ -2064,7 +2065,7 @@ class DesktopBridge:
             return self._user_interrupted_response(command)
         with self._active_control_scope(controller_key):
             try:
-                if command.action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
+                if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
                     await execute_semantic_control(provider, command, app_id=app_id, state_id=state_id)
                 else:
                     await execute_fallback_control(

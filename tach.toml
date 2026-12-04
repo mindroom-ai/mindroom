@@ -7496,7 +7496,6 @@ path = "mindroom.desktop.gui_actions"
 depends_on = [
     "mindroom.desktop.accessibility",
     "mindroom.desktop.command_parameters",
-    "mindroom.desktop.input",
     "mindroom.desktop.os_safety",
     "mindroom.desktop.protocol",
 ]

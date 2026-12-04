@@ -6,7 +6,7 @@ import hashlib
 import json
 import unicodedata
 from dataclasses import asdict, dataclass, field
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit
 
 from mindroom.desktop.input import (
@@ -22,6 +22,9 @@ from mindroom.matrix.encrypted_file import (
     ENCRYPTED_FILE_VERSION,
     encrypted_file_content_from_values,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 DESKTOP_COMMAND_EVENT_TYPE = "io.mindroom.desktop.command.v2"
 DESKTOP_RESPONSE_EVENT_TYPE = "io.mindroom.desktop.response.v2"
@@ -63,24 +66,34 @@ BATCH_STEP_ACTIONS = (
     "wait_for",
 )
 _BATCH_STEP_ACTION_SET = frozenset(BATCH_STEP_ACTIONS)
-_BATCH_STEP_ALLOWED_KEYS: dict[str, frozenset[str]] = {
-    "click_element": frozenset({"action", "state_id", "element_ref", "element_index", "click_count", "modifiers"}),
-    "set_value": frozenset({"action", "state_id", "element_ref", "element_index", "value"}),
-    "scroll_element": frozenset({"action", "state_id", "element_ref", "element_index", "direction", "pages"}),
-    "perform_action": frozenset({"action", "state_id", "element_ref", "element_index", "action_name"}),
-    "select_text": frozenset({"action", "state_id", "element_ref", "element_index", "text", "start", "end"}),
-    "click": frozenset({"action", "state_id", "x", "y", "button", "click_count", "modifiers"}),
-    "double_click": frozenset({"action", "state_id", "x", "y", "button"}),
-    "hover": frozenset({"action", "state_id", "x", "y"}),
-    "drag": frozenset({"action", "state_id", "start_x", "start_y", "end_x", "end_y", "duration_ms"}),
-    "type_text": frozenset({"action", "state_id", "text", "element_ref", "element_index"}),
-    "paste": frozenset({"action", "state_id", "text", "format", "element_ref", "element_index"}),
-    "scroll": frozenset({"action", "state_id", "direction", "pages", "x", "y", "element_ref", "element_index"}),
-    "keypress": frozenset({"action", "state_id", "keys", "element_ref", "element_index"}),
+DESKTOP_SEMANTIC_CONTROL_ACTIONS = frozenset(
+    {"click_element", "set_value", "scroll_element", "perform_action", "select_text"},
+)
+DESKTOP_FALLBACK_CONTROL_ACTIONS = frozenset(
+    {"click", "double_click", "hover", "drag", "type_text", "paste", "scroll", "keypress"},
+)
+DESKTOP_GUI_CONTROL_ACTIONS = DESKTOP_SEMANTIC_CONTROL_ACTIONS | DESKTOP_FALLBACK_CONTROL_ACTIONS
+_GUI_ACTION_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "click_element": frozenset({"element_ref", "element_index", "click_count", "modifiers"}),
+    "set_value": frozenset({"element_ref", "element_index", "value"}),
+    "scroll_element": frozenset({"element_ref", "element_index", "direction", "pages"}),
+    "perform_action": frozenset({"element_ref", "element_index", "action_name"}),
+    "select_text": frozenset({"element_ref", "element_index", "text", "start", "end"}),
+    "click": frozenset({"x", "y", "button", "click_count", "modifiers"}),
+    "double_click": frozenset({"x", "y", "button"}),
+    "hover": frozenset({"x", "y"}),
+    "drag": frozenset({"start_x", "start_y", "end_x", "end_y", "duration_ms"}),
+    "type_text": frozenset({"text", "element_ref", "element_index"}),
+    "paste": frozenset({"text", "format", "element_ref", "element_index"}),
+    "scroll": frozenset({"direction", "pages", "x", "y", "element_ref", "element_index"}),
+    "keypress": frozenset({"keys", "element_ref", "element_index"}),
+}
+_BATCH_GUI_EXTRA_KEYS = frozenset({"action", "state_id"})
+_BATCH_NON_GUI_ALLOWED_KEYS: dict[str, frozenset[str]] = {
     "wait": frozenset({"action", "ms"}),
     "wait_for": frozenset({"action", "text", "role", "state", "timeout_ms", "window_id"}),
 }
-_BATCH_BUTTONS = frozenset({"left", "middle", "right"})
+_GUI_BUTTONS = frozenset({"left", "middle", "right"})
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 MAX_SHELL_OUTPUT_BYTES = 10 * 1024 * 1024
 SHELL_OUTPUT_MIME_TYPE = "text/plain"
@@ -123,26 +136,7 @@ type DesktopAction = Literal[
     "kill_shell",
 ]
 
-DESKTOP_CONTROL_ACTIONS = frozenset(
-    {
-        "launch_app",
-        "click_element",
-        "set_value",
-        "scroll_element",
-        "perform_action",
-        "select_text",
-        "click",
-        "double_click",
-        "hover",
-        "drag",
-        "type_text",
-        "paste",
-        "scroll",
-        "keypress",
-        "batch",
-        "browser_control",
-    },
-)
+DESKTOP_CONTROL_ACTIONS = frozenset({"launch_app", *DESKTOP_GUI_CONTROL_ACTIONS, "batch", "browser_control"})
 DESKTOP_BROWSER_ACTIONS = frozenset({"browser_observe", "browser_control"})
 DESKTOP_APP_CONTROL_ACTIONS = DESKTOP_CONTROL_ACTIONS - DESKTOP_BROWSER_ACTIONS
 DESKTOP_FILE_ACTIONS = frozenset({"list_folders", "list_directory", "read_file"})
@@ -354,6 +348,52 @@ def batch_duration_ms(steps: list[dict[str, object]], *, settle_ms: int = 0) -> 
     return step_ms + settle_ms
 
 
+@dataclass(frozen=True, slots=True)
+class _GuiParseContext:
+    allow_element_ref: bool
+    param_prefix: str
+    action_prefix: str
+    batch_step_index: int | None
+
+
+def _gui_parse_context(*, allow_element_ref: bool = True, batch_step_index: int | None = None) -> _GuiParseContext:
+    if batch_step_index is None:
+        return _GuiParseContext(allow_element_ref, "Desktop parameter ", "Desktop action ", None)
+    prefix = f"Batch step {batch_step_index} "
+    return _GuiParseContext(allow_element_ref, prefix, prefix, batch_step_index)
+
+
+def normalize_gui_control_action(
+    action: str,
+    parameters: Mapping[str, object],
+    *,
+    allow_element_ref: bool = True,
+    allowed_extra_keys: frozenset[str] = frozenset(),
+    batch_step_index: int | None = None,
+) -> dict[str, object]:
+    """Validate and normalize one desktop GUI control action for standalone, batch, or helper execution."""
+    allowed_base = _GUI_ACTION_ALLOWED_KEYS.get(action)
+    if allowed_base is None:
+        msg = f"Unsupported desktop GUI action: {action}."
+        raise DesktopProtocolError(msg)
+    allowed = (allowed_base if allow_element_ref else allowed_base - {"element_ref"}) | allowed_extra_keys
+    unexpected = sorted(set(parameters) - allowed)
+    if unexpected:
+        label = (
+            f"Unexpected parameters in batch step {batch_step_index} ({action})"
+            if batch_step_index is not None
+            else "Unexpected desktop parameters"
+        )
+        msg = f"{label}: {', '.join(unexpected)}."
+        raise DesktopProtocolError(msg)
+    ctx = _gui_parse_context(allow_element_ref=allow_element_ref, batch_step_index=batch_step_index)
+    if action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
+        return _normalize_semantic_gui_action(action, parameters, ctx)
+    if action in {"click", "double_click", "hover", "drag"}:
+        return _normalize_pointer_gui_action(action, parameters, ctx)
+    return _normalize_input_gui_action(action, parameters, ctx)
+
+
 def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str, object]]:
     """Validate declarative batch steps, their per-action parameters, and total timing budget."""
     if isinstance(settle_ms, bool) or not isinstance(settle_ms, int) or not 0 <= settle_ms <= MAX_SETTLE_MS:
@@ -362,25 +402,7 @@ def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str,
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_BATCH_STEPS:
         msg = f"Desktop batch steps must be a list of 1 to {MAX_BATCH_STEPS} step objects."
         raise DesktopProtocolError(msg)
-    normalized_steps: list[dict[str, object]] = []
-    for index, raw_step in enumerate(steps):
-        step = _object_mapping(raw_step, f"batch step {index}")
-        action = step.get("action")
-        if not isinstance(action, str) or action not in _BATCH_STEP_ACTION_SET:
-            msg = f"Unsupported batch step {index} action: {action}."
-            raise DesktopProtocolError(msg)
-        unexpected = sorted(set(step) - _BATCH_STEP_ALLOWED_KEYS[action])
-        if unexpected:
-            msg = f"Unexpected parameters in batch step {index} ({action}): {', '.join(unexpected)}."
-            raise DesktopProtocolError(msg)
-        if action == "wait":
-            ms = _batch_int(step, "ms", index, minimum=1, maximum=MAX_BATCH_STEP_WAIT_MS)
-            normalized_steps.append({"action": "wait", "ms": ms})
-            continue
-        if action == "wait_for":
-            normalized_steps.append(_validate_batch_wait_for_step(step, index))
-            continue
-        normalized_steps.append(_validate_batch_action_step(action, step, index))
+    normalized_steps = [_validate_batch_step(raw_step, index) for index, raw_step in enumerate(steps)]
     total_duration_ms = batch_duration_ms(normalized_steps, settle_ms=settle_ms)
     if total_duration_ms > MAX_BATCH_TOTAL_WAIT_MS:
         msg = (
@@ -391,237 +413,283 @@ def validate_batch_steps(steps: object, *, settle_ms: int = 0) -> list[dict[str,
     return normalized_steps
 
 
-def _validate_batch_wait_for_step(step: dict[str, object], index: int) -> dict[str, object]:
+def _validate_batch_step(raw_step: object, index: int) -> dict[str, object]:
+    step = _object_mapping(raw_step, f"batch step {index}")
+    action = step.get("action")
+    if not isinstance(action, str) or action not in _BATCH_STEP_ACTION_SET:
+        msg = f"Unsupported batch step {index} action: {action}."
+        raise DesktopProtocolError(msg)
+    ctx = _gui_parse_context(batch_step_index=index)
+    if action in _BATCH_NON_GUI_ALLOWED_KEYS:
+        unexpected = sorted(set(step) - _BATCH_NON_GUI_ALLOWED_KEYS[action])
+        if unexpected:
+            msg = f"Unexpected parameters in batch step {index} ({action}): {', '.join(unexpected)}."
+            raise DesktopProtocolError(msg)
+        if action == "wait":
+            return {"action": "wait", "ms": _gui_int(step, "ms", ctx, minimum=1, maximum=MAX_BATCH_STEP_WAIT_MS)}
+        return _validate_batch_wait_for_step(step, ctx)
+    normalized_action = normalize_gui_control_action(
+        action,
+        step,
+        allowed_extra_keys=_BATCH_GUI_EXTRA_KEYS,
+        batch_step_index=index,
+    )
+    normalized: dict[str, object] = {"action": action}
+    if "state_id" in step:
+        normalized["state_id"] = _gui_str(step, "state_id", ctx, max_length=256)
+    normalized.update(normalized_action)
+    return normalized
+
+
+def _validate_batch_wait_for_step(step: dict[str, object], ctx: _GuiParseContext) -> dict[str, object]:
     normalized: dict[str, object] = {"action": "wait_for"}
     if "text" in step:
-        normalized["text"] = _batch_str(step, "text", index, max_length=2_000)
+        normalized["text"] = _gui_str(step, "text", ctx, max_length=2_000)
     if "role" in step:
-        normalized["role"] = _batch_str(step, "role", index, max_length=256)
+        normalized["role"] = _gui_str(step, "role", ctx, max_length=256)
     if "text" not in normalized and "role" not in normalized:
-        msg = f"Batch step {index} wait_for requires at least one of text or role."
+        msg = f"{ctx.action_prefix}wait_for requires at least one of text or role."
         raise DesktopProtocolError(msg)
     normalized["state"] = desktop_wait_state(step.get("state", "present"))
-    normalized["timeout_ms"] = _batch_int(
+    normalized["timeout_ms"] = _gui_int(
         step,
         "timeout_ms",
-        index,
+        ctx,
         minimum=1,
         maximum=MAX_BATCH_STEP_WAIT_MS,
         default=MAX_BATCH_STEP_WAIT_MS,
     )
     if "window_id" in step:
-        normalized["window_id"] = _batch_int(step, "window_id", index, minimum=1, maximum=MAX_WINDOW_ID)
+        normalized["window_id"] = _gui_int(step, "window_id", ctx, minimum=1, maximum=MAX_WINDOW_ID)
     return normalized
 
 
-def _validate_batch_click_options(step: dict[str, object], index: int) -> dict[str, object]:
+def _normalize_click_options(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
     options: dict[str, object] = {}
-    if "click_count" in step:
-        options["click_count"] = _batch_int(step, "click_count", index, minimum=1, maximum=3)
-    if "modifiers" in step:
-        raw_modifiers = step["modifiers"]
+    if "click_count" in parameters:
+        options["click_count"] = _gui_int(parameters, "click_count", ctx, minimum=1, maximum=3)
+    if "modifiers" in parameters:
+        raw_modifiers = parameters["modifiers"]
         if not isinstance(raw_modifiers, list) or any(not isinstance(item, str) for item in raw_modifiers):
-            msg = f"Batch step {index} modifiers must be a list of cmd, shift, alt, or ctrl."
+            msg = f"{ctx.param_prefix}modifiers must be a list of cmd, shift, alt, or ctrl."
             raise DesktopProtocolError(msg)
         try:
             options["modifiers"] = list(normalize_click_modifiers(cast("list[str]", raw_modifiers)))
         except ValueError as exc:
-            msg = f"Batch step {index}: {exc}"
+            msg = f"Batch step {ctx.batch_step_index}: {exc}" if ctx.batch_step_index is not None else str(exc)
             raise DesktopProtocolError(msg) from exc
     return options
 
 
-def _validate_batch_action_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
-    base: dict[str, object] = {"action": action}
-    if "state_id" in step:
-        base["state_id"] = _batch_str(step, "state_id", index, max_length=256)
-    if action in {"click_element", "set_value", "scroll_element", "perform_action", "select_text"}:
-        return {**base, **_validate_batch_semantic_step(action, step, index)}
-    if action in {"click", "double_click", "hover", "drag"}:
-        return {**base, **_validate_batch_pointer_step(action, step, index)}
-    return {**base, **_validate_batch_input_step(action, step, index)}
-
-
-def _validate_batch_semantic_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
-    normalized = _batch_element_target(step, index, required=True)
+def _normalize_semantic_gui_action(
+    action: str,
+    parameters: Mapping[str, object],
+    ctx: _GuiParseContext,
+) -> dict[str, object]:
+    normalized = _gui_element_target(parameters, ctx, required=True)
     if action == "click_element":
-        normalized.update(_validate_batch_click_options(step, index))
+        normalized.update(_normalize_click_options(parameters, ctx))
     elif action == "set_value":
-        normalized["value"] = _batch_str(step, "value", index, max_length=2_000, allow_empty=True)
+        normalized["value"] = _gui_str(parameters, "value", ctx, max_length=2_000, allow_empty=True)
     elif action == "scroll_element":
-        normalized["direction"] = _batch_direction(step, index)
-        normalized["pages"] = _batch_int(step, "pages", index, minimum=1, maximum=10, default=1)
+        normalized["direction"] = _gui_direction(parameters, ctx)
+        normalized["pages"] = _gui_int(parameters, "pages", ctx, minimum=1, maximum=10, default=1)
     elif action == "perform_action":
-        normalized["action_name"] = _batch_str(step, "action_name", index, max_length=256)
+        normalized["action_name"] = _gui_str(parameters, "action_name", ctx, max_length=256)
     elif action == "select_text":
-        has_text = "text" in step
-        has_range = "start" in step or "end" in step
-        if has_text == has_range:
-            msg = f"Batch step {index} select_text requires either text or both start and end."
-            raise DesktopProtocolError(msg)
-        if has_text:
-            normalized["text"] = _batch_str(step, "text", index, max_length=2_000)
-        else:
-            start = _batch_int(step, "start", index, minimum=0)
-            end = _batch_int(step, "end", index, minimum=start)
-            normalized["start"] = start
-            normalized["end"] = end
+        normalized.update(_normalize_select_text_args(parameters, ctx))
     return normalized
 
 
-def _validate_batch_pointer_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
+def _normalize_select_text_args(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
+    has_text = "text" in parameters
+    has_range = "start" in parameters or "end" in parameters
+    if has_text == has_range:
+        msg = f"{ctx.action_prefix}select_text requires either text or both start and end."
+        raise DesktopProtocolError(msg)
+    if has_text:
+        return {"text": _gui_str(parameters, "text", ctx, max_length=2_000)}
+    start = _gui_int(parameters, "start", ctx, minimum=0)
+    end = _gui_int(parameters, "end", ctx, minimum=start)
+    return {"start": start, "end": end}
+
+
+def _normalize_pointer_gui_action(
+    action: str,
+    parameters: Mapping[str, object],
+    ctx: _GuiParseContext,
+) -> dict[str, object]:
     if action == "drag":
-        normalized: dict[str, object] = {
-            key: _batch_int(step, key, index, minimum=0, maximum=1_000)
-            for key in ("start_x", "start_y", "end_x", "end_y")
+        return {
+            **{
+                key: _gui_int(parameters, key, ctx, minimum=0, maximum=1_000)
+                for key in ("start_x", "start_y", "end_x", "end_y")
+            },
+            "duration_ms": _gui_int(parameters, "duration_ms", ctx, minimum=100, maximum=2_000, default=500),
         }
-        normalized["duration_ms"] = _batch_int(step, "duration_ms", index, minimum=100, maximum=2_000, default=500)
-        return normalized
-    normalized = {
-        "x": _batch_int(step, "x", index, minimum=0, maximum=1_000),
-        "y": _batch_int(step, "y", index, minimum=0, maximum=1_000),
+    normalized: dict[str, object] = {
+        "x": _gui_int(parameters, "x", ctx, minimum=0, maximum=1_000),
+        "y": _gui_int(parameters, "y", ctx, minimum=0, maximum=1_000),
     }
     if action != "hover":
-        button = step.get("button", "left")
-        if not isinstance(button, str) or button not in _BATCH_BUTTONS:
-            msg = f"Batch step {index} button must be left, middle, or right."
+        button = parameters.get("button", "left")
+        if not isinstance(button, str) or button not in _GUI_BUTTONS:
+            msg = f"{ctx.param_prefix}button must be left, middle, or right."
             raise DesktopProtocolError(msg)
         normalized["button"] = button
     if action == "click":
-        normalized.update(_validate_batch_click_options(step, index))
+        normalized.update(_normalize_click_options(parameters, ctx))
     return normalized
 
 
-def _validate_batch_paste_step(step: dict[str, object], index: int) -> dict[str, object]:
-    target = _batch_element_target(step, index, required=False)
-    text = _batch_str(step, "text", index, max_length=2_000)
+def _normalize_paste_action(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
+    target = _gui_element_target(parameters, ctx, required=False)
+    text = _gui_str(parameters, "text", ctx, max_length=2_000)
     if any(unicodedata.category(ch) == "Cc" and ch not in {"\n", "\r", "\t"} for ch in text):
-        msg = f"Batch step {index} paste text must not contain non-whitespace control characters."
+        msg = f"{ctx.action_prefix}paste text must not contain non-whitespace control characters."
         raise DesktopProtocolError(msg)
-    fmt = step.get("format", "text")
+    fmt = parameters.get("format", "text")
     if not isinstance(fmt, str) or fmt not in PASTE_FORMATS:
-        msg = f"Batch step {index} format must be text, md, or html."
+        msg = f"{ctx.param_prefix}format must be text, md, or html."
         raise DesktopProtocolError(msg)
     return {**target, "text": text, "format": fmt}
 
 
-def _validate_batch_scroll_step(step: dict[str, object], index: int) -> dict[str, object]:
-    target = _batch_element_target(step, index, required=False)
+def _normalize_scroll_action(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
+    target = _gui_element_target(parameters, ctx, required=False)
     if target:
-        if "x" in step or "y" in step:
-            msg = f"Batch step {index} scroll cannot combine element target with x or y coordinates."
+        if "x" in parameters or "y" in parameters:
+            msg = f"{ctx.action_prefix}scroll cannot combine element target with x or y coordinates."
             raise DesktopProtocolError(msg)
-        normalized_target: dict[str, object] = {**target}
-        if "direction" in step:
-            normalized_target["direction"] = _batch_direction(step, index)
-            normalized_target["pages"] = _batch_int(step, "pages", index, minimum=1, maximum=10, default=1)
-        elif "pages" in step:
-            msg = f"Batch step {index} scroll pages requires direction."
+        if "direction" in parameters:
+            return {
+                **target,
+                "direction": _gui_direction(parameters, ctx),
+                "pages": _gui_int(parameters, "pages", ctx, minimum=1, maximum=10, default=1),
+            }
+        if "pages" in parameters:
+            msg = f"{ctx.action_prefix}scroll pages requires direction."
             raise DesktopProtocolError(msg)
-        return normalized_target
+        return target
     normalized: dict[str, object] = {
-        "direction": _batch_direction(step, index),
-        "pages": _batch_int(step, "pages", index, minimum=1, maximum=10, default=1),
+        "direction": _gui_direction(parameters, ctx),
+        "pages": _gui_int(parameters, "pages", ctx, minimum=1, maximum=10, default=1),
     }
-    if ("x" in step) != ("y" in step):
-        msg = f"Batch step {index} scroll x and y must be supplied together."
+    if ("x" in parameters) != ("y" in parameters):
+        msg = f"{ctx.action_prefix}scroll x and y must be supplied together."
         raise DesktopProtocolError(msg)
-    if "x" in step:
-        normalized["x"] = _batch_int(step, "x", index, minimum=0, maximum=1_000)
-        normalized["y"] = _batch_int(step, "y", index, minimum=0, maximum=1_000)
+    if "x" in parameters:
+        normalized["x"] = _gui_int(parameters, "x", ctx, minimum=0, maximum=1_000)
+        normalized["y"] = _gui_int(parameters, "y", ctx, minimum=0, maximum=1_000)
     return normalized
 
 
-def _validate_batch_input_step(action: str, step: dict[str, object], index: int) -> dict[str, object]:
+def _normalize_keypress_action(parameters: Mapping[str, object], ctx: _GuiParseContext) -> dict[str, object]:
+    target = _gui_element_target(parameters, ctx, required=False)
+    raw_keys = parameters.get("keys")
+    if not isinstance(raw_keys, list) or any(not isinstance(item, str) for item in raw_keys):
+        msg = f"{ctx.param_prefix}keys must contain a safe app-local key chord."
+        raise DesktopProtocolError(msg)
+    try:
+        normalized_keys = list(normalize_key_chord(cast("list[str]", raw_keys)))
+    except ValueError as exc:
+        msg = f"Batch step {ctx.batch_step_index}: {exc}" if ctx.batch_step_index is not None else str(exc)
+        raise DesktopProtocolError(msg) from exc
+    return {**target, "keys": normalized_keys}
+
+
+def _normalize_input_gui_action(
+    action: str,
+    parameters: Mapping[str, object],
+    ctx: _GuiParseContext,
+) -> dict[str, object]:
     if action == "type_text":
-        target = _batch_element_target(step, index, required=False)
-        text = _batch_str(step, "text", index, max_length=2_000)
-        if not target and any(unicodedata.category(character) == "Cc" for character in text):
+        target = _gui_element_target(parameters, ctx, required=False)
+        text = _gui_str(parameters, "text", ctx, max_length=2_000)
+        if not target and any(unicodedata.category(ch) == "Cc" for ch in text):
             msg = (
-                f"Batch step {index} text without element_ref or element_index must not contain line breaks, "
+                f"{ctx.param_prefix}text without element_ref or element_index must not contain line breaks, "
                 "tabs, or other control characters; send Enter or Tab with keypress."
             )
             raise DesktopProtocolError(msg)
         return {**target, "text": text}
     if action == "paste":
-        return _validate_batch_paste_step(step, index)
+        return _normalize_paste_action(parameters, ctx)
     if action == "scroll":
-        return _validate_batch_scroll_step(step, index)
-    target = _batch_element_target(step, index, required=False)
-    raw_keys = step.get("keys")
-    if not isinstance(raw_keys, list) or any(not isinstance(item, str) for item in raw_keys):
-        msg = f"Batch step {index} keys must contain a safe app-local key chord."
-        raise DesktopProtocolError(msg)
-    try:
-        normalized_keys = list(normalize_key_chord(cast("list[str]", raw_keys)))
-    except ValueError as exc:
-        msg = f"Batch step {index}: {exc}"
-        raise DesktopProtocolError(msg) from exc
-    return {**target, "keys": normalized_keys}
+        return _normalize_scroll_action(parameters, ctx)
+    return _normalize_keypress_action(parameters, ctx)
 
 
-def _batch_element_target(step: dict[str, object], index: int, *, required: bool) -> dict[str, object]:
+def _gui_element_target(
+    parameters: Mapping[str, object],
+    ctx: _GuiParseContext,
+    *,
+    required: bool,
+) -> dict[str, object]:
+    if not ctx.allow_element_ref:
+        if required or "element_index" in parameters:
+            return {"element_index": _gui_int(parameters, "element_index", ctx, minimum=0)}
+        return {}
     target: dict[str, object] = {}
-    if "element_ref" in step:
-        target["element_ref"] = _batch_str(step, "element_ref", index, max_length=256)
-    if "element_index" in step:
-        target["element_index"] = _batch_int(step, "element_index", index, minimum=0)
+    if "element_ref" in parameters:
+        target["element_ref"] = _gui_str(parameters, "element_ref", ctx, max_length=256)
+    if "element_index" in parameters:
+        target["element_index"] = _gui_int(parameters, "element_index", ctx, minimum=0)
     if required and not target:
-        msg = f"Batch step {index} requires element_ref or element_index."
+        msg = f"{ctx.action_prefix}requires element_ref or element_index."
         raise DesktopProtocolError(msg)
     return target
 
 
-def _batch_int(
-    step: dict[str, object],
+def _gui_int(
+    parameters: Mapping[str, object],
     key: str,
-    index: int,
+    ctx: _GuiParseContext,
     *,
     minimum: int,
     maximum: int | None = None,
     default: int | None = None,
 ) -> int:
-    if key not in step:
+    if key not in parameters:
         if default is not None:
             return default
         value: object = None
     else:
-        value = step[key]
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < minimum
-        or (maximum is not None and value > maximum)
-    ):
+        value = parameters[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        suffix = f" between {minimum} and {maximum}" if maximum is not None else ""
+        msg = f"{ctx.param_prefix}{key} must be an integer{suffix}."
+        raise DesktopProtocolError(msg)
+    if value < minimum or (maximum is not None and value > maximum):
         bounds = f"between {minimum} and {maximum}" if maximum is not None else f">= {minimum}"
-        msg = f"Batch step {index} {key} must be an integer {bounds}."
+        msg = f"{ctx.param_prefix}{key} must be an integer {bounds}."
         raise DesktopProtocolError(msg)
     return value
 
 
-def _batch_str(
-    step: dict[str, object],
+def _gui_str(
+    parameters: Mapping[str, object],
     key: str,
-    index: int,
+    ctx: _GuiParseContext,
     *,
     max_length: int,
     allow_empty: bool = False,
 ) -> str:
-    value = step.get(key)
+    value = parameters.get(key)
     if not isinstance(value, str) or (not value and not allow_empty):
         qualifier = "a string" if allow_empty else "a non-empty string"
-        msg = f"Batch step {index} {key} must be {qualifier}."
+        msg = f"{ctx.param_prefix}{key} must be {qualifier}."
         raise DesktopProtocolError(msg)
     if len(value) > max_length:
-        msg = f"Batch step {index} {key} must not exceed {max_length} characters."
+        msg = f"{ctx.param_prefix}{key} must not exceed {max_length} characters."
         raise DesktopProtocolError(msg)
     return value
 
 
-def _batch_direction(step: dict[str, object], index: int) -> str:
-    value = step.get("direction")
+def _gui_direction(parameters: Mapping[str, object], ctx: _GuiParseContext) -> str:
+    value = parameters.get("direction")
     if not isinstance(value, str) or value not in DESKTOP_SCROLL_DIRECTIONS:
-        msg = f"Batch step {index} direction must be up, down, left, or right."
+        msg = f"{ctx.param_prefix}direction must be up, down, left, or right."
         raise DesktopProtocolError(msg)
     return value
 
@@ -1258,7 +1326,9 @@ __all__ = [
     "DESKTOP_CONTROL_ACTIONS",
     "DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE",
     "DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE",
+    "DESKTOP_FALLBACK_CONTROL_ACTIONS",
     "DESKTOP_FILE_ACTIONS",
+    "DESKTOP_GUI_CONTROL_ACTIONS",
     "DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE",
     "DESKTOP_PAIRING_CLAIM_EVENT_TYPE",
     "DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE",
@@ -1266,6 +1336,7 @@ __all__ = [
     "DESKTOP_PROTOCOL_VERSION",
     "DESKTOP_RESPONSE_EVENT_TYPE",
     "DESKTOP_SAFE_KEYS",
+    "DESKTOP_SEMANTIC_CONTROL_ACTIONS",
     "DESKTOP_SETUP_OFFER_EVENT_TYPE",
     "DESKTOP_SETUP_REQUEST_EVENT_TYPE",
     "DESKTOP_SHELL_ACTIONS",
@@ -1310,5 +1381,6 @@ __all__ = [
     "desktop_wait_state",
     "desktop_window_id",
     "event_content",
+    "normalize_gui_control_action",
     "validate_batch_steps",
 ]
