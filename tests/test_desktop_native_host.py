@@ -1222,11 +1222,11 @@ def test_shell_controls_bypass_lifecycle_lock_and_require_running_bridge(
             await host.handle(_request(action, **parameters))
         assert caught.value.code == "not_running"
         await host.handle(_request("start"))
-        await host._lock.acquire()
+        await host._setup_lock.acquire()
         try:
             await asyncio.wait_for(host.handle(_request(action, **parameters)), timeout=0.1)
         finally:
-            host._lock.release()
+            host._setup_lock.release()
         await host.shutdown()
         return runtime.shell_calls
 
@@ -2339,11 +2339,11 @@ def test_revoke_bypasses_slow_lifecycle_operation(tmp_path: Path) -> None:
         host = _host(tmp_path, runtime)
         await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
         await host.handle(_request("start"))
-        await host._lock.acquire()
+        await host._setup_lock.acquire()
         try:
             await asyncio.wait_for(host.handle(_request("revoke_control")), timeout=0.1)
         finally:
-            host._lock.release()
+            host._setup_lock.release()
         await host.shutdown()
         return runtime.revoked
 
@@ -2358,14 +2358,14 @@ def test_grant_does_not_queue_behind_slow_lifecycle_operation(tmp_path: Path) ->
         host = _host(tmp_path, runtime)
         await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
         await host.handle(_request("start"))
-        await host._lock.acquire()
+        await host._setup_lock.acquire()
         try:
             await asyncio.wait_for(
                 host.handle(_request("grant_control", until_revoked=True, scope="computer")),
                 timeout=0.1,
             )
         finally:
-            host._lock.release()
+            host._setup_lock.release()
         await host.shutdown()
         return runtime.grants
 

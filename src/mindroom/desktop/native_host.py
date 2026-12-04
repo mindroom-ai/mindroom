@@ -32,6 +32,8 @@ from mindroom.desktop.native_config import (
     NativeConfigError,
     NativeControllerEntry,
     NativeDesktopConfig,
+    NativeFilesConfig,
+    NativeShellConfig,
     load_native_config,
     merge_single_controller_update,
     native_config_path,
@@ -103,7 +105,7 @@ class NativeHostDependencies:
 
 
 class NativeDesktopHost:
-    """Serialize setup and local bridge authority operations."""
+    """Coordinate account setup and independent local bridge runtimes."""
 
     def __init__(
         self,
@@ -115,7 +117,8 @@ class NativeDesktopHost:
         self._runtime_paths = runtime_paths
         self._helper_version = helper_version
         self._dependencies = dependencies or NativeHostDependencies()
-        self._lock = asyncio.Lock()
+        self._setup_lock = asyncio.Lock()
+        self._extension_start_lock = asyncio.Lock()
         self._slots = DesktopAccountSlots(runtime_paths)
         self._approval_interlock = DesktopApprovalInterlock()
         self._stop_all_epoch = 0
@@ -148,10 +151,10 @@ class NativeDesktopHost:
 
     async def start_extension_hub(self) -> None:
         """Start the browser extension Unix socket hub so live status reflects connected browsers immediately."""
-        if self._extension_hub.running:
-            return
-        with suppress(OSError, RuntimeError):
-            await self._extension_hub.start()
+        async with self._extension_start_lock:
+            if not self._extension_hub.running:
+                with suppress(OSError, RuntimeError):
+                    await self._extension_hub.start()
 
     def add_status_change_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Subscribe to live status changes such as browser extension peer connect/disconnect/pause updates."""
@@ -195,15 +198,15 @@ class NativeDesktopHost:
 
     async def handle(self, request: NativeRequest) -> dict[str, object]:
         """Execute one request and return a redacted result."""
-        if request.action in _IMMEDIATE_NATIVE_ACTIONS or request.action == "stop":
+        if request.action in _IMMEDIATE_NATIVE_ACTIONS or request.action in {"start", "stop"}:
             return await self._handle_guarded(request)
-        start_epoch = self._stop_all_epoch
-        async with self._lock:
-            if request.action == "start" and start_epoch != self._stop_all_epoch:
-                raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.")
-            if self._shutting_down:
-                raise NativeProtocolError("not_running", "The native desktop helper is shutting down.")
+        async with self._setup_lock:
+            self._require_available()
             return await self._handle_guarded(request)
+
+    def _require_available(self) -> None:
+        if self._shutting_down:
+            raise NativeProtocolError("not_running", "The native desktop helper is shutting down.")
 
     async def _handle_guarded(self, request: NativeRequest) -> dict[str, object]:
         action, parameters = request.action, request.parameters
@@ -211,6 +214,8 @@ class NativeDesktopHost:
         try:
             if action in _DEVICE_ACTIONS:
                 return await self._dispatch_device(action, parameters)
+            if action == "start":
+                return await self._start_account(parameters)
             account_key, parameters = _split_account_key(parameters)
             self._slots.discover_legacy_identity()
             if action == "login":
@@ -278,6 +283,8 @@ class NativeDesktopHost:
         action: str,
         parameters: dict[str, object],
     ) -> dict[str, object]:
+        if slot.startup_task is not None and action not in _IMMEDIATE_NATIVE_ACTIONS and action != "stop":
+            raise NativeProtocolError("busy", "Wait for the desktop bridge to start, or stop it and retry.")
         slot.refresh_config()
         if action in {"configure", "set_allowed_apps", "set_browser_config", "set_local_access", "finish_setup"}:
             edited_keys = {
@@ -438,17 +445,28 @@ class NativeDesktopHost:
                 expected_revision = _required_int(parameters, "expected_revision", minimum=0)
                 removed_key = _required_text(parameters, "controller_key")
                 updated = slot.require_config().with_removed_controller(removed_key)
+                revoke_legacy = slot is self._slots.legacy and not updated.controllers
+                if revoke_legacy:
+                    updated = replace(
+                        updated,
+                        allowed_app_ids=(),
+                        browser=NativeBrowserConfig(),
+                        files=NativeFilesConfig(),
+                        shell=NativeShellConfig(),
+                    )
                 slot.config = save_native_config(
                     native_config_path(slot.runtime_paths.storage_root),
                     updated,
                     expected_revision=expected_revision,
                 )
                 runtime = slot.runtime
-                if runtime is not None and slot.runtime is runtime:
-                    if not slot.config.controllers:
-                        await self._stop_slots([slot])
-                    else:
-                        runtime.update_controllers(slot.config)
+                if not slot.config.controllers:
+                    await self._stop_slots([slot])
+                    slot.pairing_state = "unpaired"
+                    if revoke_legacy:
+                        self._slots.release_legacy_binding()
+                elif runtime is not None:
+                    runtime.update_controllers(slot.config)
             slot.last_error = None
             return {}
         if action == "pair":
@@ -500,10 +518,6 @@ class NativeDesktopHost:
                 ) from exc
             slot.pairing_state = "awaiting_chat_confirmation"
             return result
-        if action == "start":
-            _expect_keys(parameters, set())
-            await self._start_slot(slot)
-            return {}
         if action == "stop":
             _allow_keys(parameters, {"all"})
             await self._stop_slots([slot], require_active=True)
@@ -702,7 +716,28 @@ class NativeDesktopHost:
             slot.pairing_state = "unpaired"
         return {**_redacted_identity(details), "account_key": actual_key, "status": self.status()}
 
-    async def _start_slot(self, slot: DesktopAccountSlot) -> None:
+    async def _start_account(self, parameters: dict[str, object]) -> dict[str, object]:
+        account_key, parameters = _split_account_key(parameters)
+        _expect_keys(parameters, set())
+        epoch = self._stop_all_epoch
+        # Reserve the slot against setup edits, then release the lock before Matrix or browser startup.
+        async with self._setup_lock:
+            self._require_available()
+            if epoch != self._stop_all_epoch:
+                raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.")
+            self._slots.discover_legacy_identity()
+            slot = self._slots.resolve(account_key)
+            task = self._begin_slot_start(slot)
+        try:
+            await task
+        except asyncio.CancelledError as exc:
+            raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.") from exc
+        if epoch != self._stop_all_epoch or slot.runtime is None or slot.stop_task is not None:
+            raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.")
+        return {"status": self.status()}
+
+    def _begin_slot_start(self, slot: DesktopAccountSlot) -> asyncio.Task[None]:
+        slot.refresh_config()
         config = slot.require_config()
         if not config.enabled:
             raise NativeProtocolError("configuration_missing", "Enable Desktop Control before starting.")
@@ -717,48 +752,49 @@ class NativeDesktopHost:
         self._helper_stopped = False
         slot.state = "starting"
 
-        async def start_runtime() -> None:
-            if config.browser.enabled and config.browser.mode == "extension":
-                await self.start_extension_hub()
-            slot.require_matching_session()
-            runtime = (
-                self._dependencies.runtime_factory(slot.runtime_paths, config)
-                if self._dependencies.runtime_factory is not None
-                else NativeBridgeRuntime(
-                    slot.runtime_paths,
-                    config,
-                    extension_hub=self._extension_hub,
-                    approval_interlock=self._approval_interlock,
+        async def start() -> None:
+            try:
+                if config.browser.enabled and config.browser.mode == "extension":
+                    await self.start_extension_hub()
+                slot.require_matching_session()
+                runtime = (
+                    self._dependencies.runtime_factory(slot.runtime_paths, config)
+                    if self._dependencies.runtime_factory is not None
+                    else NativeBridgeRuntime(
+                        slot.runtime_paths,
+                        config,
+                        extension_hub=self._extension_hub,
+                        approval_interlock=self._approval_interlock,
+                    )
                 )
-            )
-            await runtime.start()
-            slot.runtime = runtime
-            if slot.stop_task is not None:
-                _fence_runtime(runtime)
+                await runtime.start()
+                slot.runtime = runtime
+                if slot.stop_task is not None:
+                    _fence_runtime(runtime)
+            except NativeProtocolError:
+                if slot.stop_task is None:
+                    slot.state = "faulted"
+                raise
+            except Exception as exc:
+                from mindroom.desktop.startup_errors import desktop_startup_error
 
-        slot.startup_task = asyncio.create_task(start_runtime(), name="native_desktop_start")
-        try:
-            await slot.startup_task
-        except asyncio.CancelledError as exc:
-            if slot.stop_task is None:
-                slot.state = "running"
-            raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.") from exc
-        except NativeProtocolError:
-            if slot.stop_task is None:
-                slot.state = "faulted"
-            raise
-        except Exception as exc:
-            from mindroom.desktop.startup_errors import desktop_startup_error
+                if slot.stop_task is None:
+                    slot.state = "faulted"
+                raise desktop_startup_error(exc) from exc
+            else:
+                if slot.stop_task is None:
+                    slot.state = "running"
 
-            if slot.stop_task is None:
-                slot.state = "faulted"
-            raise desktop_startup_error(exc) from exc
-        else:
-            if slot.stop_task is not None:
-                raise NativeProtocolError("not_running", "Desktop bridge startup was stopped.")
-            slot.state = "running"
-        finally:
+        slot.startup_task = asyncio.create_task(start(), name="native_desktop_start")
+        # Also runs if Stop All cancels the task before its coroutine first executes.
+        slot.startup_task.add_done_callback(lambda task: self._slot_start_finished(slot, task))
+        return slot.startup_task
+
+    def _slot_start_finished(self, slot: DesktopAccountSlot, task: asyncio.Task[None]) -> None:
+        if slot.startup_task is task:
             slot.startup_task = None
+            if task.cancelled() and slot.stop_task is None:
+                slot.state = "running"
             self._release_host_lock_if_idle()
 
     def _begin_slot_stop(self, slot: DesktopAccountSlot) -> asyncio.Task[None] | None:
@@ -789,6 +825,7 @@ class NativeDesktopHost:
     async def _stop_all(self, account_key: str | None) -> None:
         if account_key is not None:
             raise NativeProtocolError("invalid_request", "Stop all cannot be combined with account_key.")
+        # Admission and the whole fence are atomic on the event loop: neither yields before registering/cancelling tasks.
         self._stop_all_epoch += 1
         await self._stop_slots(self._slots.configured())
 
@@ -808,7 +845,7 @@ class NativeDesktopHost:
             await self._stop_all(None)
         finally:
             try:
-                async with self._lock:
+                async with self._setup_lock, self._extension_start_lock:
                     if self._owns_extension_hub:
                         await self._extension_hub.stop()
             finally:
@@ -1564,8 +1601,6 @@ def _native_http_headers(
 ) -> Mapping[str, str] | None:
     from mindroom.desktop.session import desktop_http_headers
 
-    if not cloudflare_access:
-        return None
     path = runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_FILE")
     origin = runtime_paths.env_value("MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN")
     # The device configuration, never the login request or a saved account, selects the trusted origin.
@@ -1579,7 +1614,7 @@ def _native_http_headers(
             and (trusted.scheme, trusted.raw_host, trusted.port) == (target.scheme, target.raw_host, target.port)
         ):
             scoped_path = Path(path)
-    return desktop_http_headers(homeserver, scoped_path, cloudflare_access=True)
+    return desktop_http_headers(homeserver, scoped_path, cloudflare_access=cloudflare_access)
 
 
 if sys.platform == "win32":

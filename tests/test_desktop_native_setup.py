@@ -95,13 +95,14 @@ async def _assert_setup_headers(headers: object, *, access: bool, static: bool =
         assert headers["cf-access-token"] == "access-token"
         assert headers.get("x-static-header") == ("static-value" if static else None)
     else:
-        assert headers is None
+        assert headers == ({"x-static-header": "static-value"} if static else None)
 
 
 @pytest.mark.parametrize(
     ("access", "origin", "static"),
     [
-        (False, "https://example.org", False),
+        (False, "HTTPS://EXAMPLE.ORG:443/", True),
+        (False, "https://other.example.org", False),
         (True, "HTTPS://EXAMPLE.ORG:443/", True),
         (True, "https://other.example.org", False),
         (True, "https://example.org:8443", False),

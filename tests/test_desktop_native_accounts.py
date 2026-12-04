@@ -15,7 +15,7 @@ import pytest
 
 from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key, normalize_homeserver_url
-from mindroom.desktop.native_config import native_config_path
+from mindroom.desktop.native_config import load_native_config, native_config_path, save_native_config
 from mindroom.desktop.native_host import (
     NativeBridgeRuntime,
     NativeDesktopHost,
@@ -505,16 +505,20 @@ async def test_legacy_session_replacement_does_not_adopt_existing_account(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_stop_all_fences_a_start_queued_behind_a_slow_start(tmp_path: Path) -> None:
-    """A start admitted before Stop All cannot publish after a cancelled sibling startup."""
-    entered = asyncio.Event()
+@pytest.mark.parametrize("queued", [False, True], ids=["parallel-startup", "queued-admission"])
+async def test_stop_all_fences_startup_without_serializing_network_io(tmp_path: Path, *, queued: bool) -> None:
+    """Healthy starts do not wait for a sibling's network; Stop All still fences queued and in-flight starts."""
+    entered, cancelled = asyncio.Event(), asyncio.Event()
     constructed: list[str] = []
     alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
 
     class SlowStart(FakeRuntime):
         async def start(self) -> None:
             entered.set()
-            await asyncio.Future()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
 
     def make_runtime(paths: RuntimePaths, _config: NativeDesktopConfig) -> FakeRuntime:
         key = paths.storage_root.name
@@ -531,12 +535,23 @@ async def test_stop_all_fences_a_start_queued_behind_a_slow_start(tmp_path: Path
     async with asyncio.timeout(5):
         starting = asyncio.create_task(host.handle(_request("start", account_key=alice)))
         await entered.wait()
-        queued = asyncio.create_task(host.handle(_request("start", account_key=bob)))
-        await asyncio.sleep(0)  # Let the second start queue on the lifecycle lock.
-        await host.handle(_request("stop", all=True))
-        results = await asyncio.gather(starting, queued, return_exceptions=True)
-    assert [result.code for result in results if isinstance(result, NativeProtocolError)] == ["not_running"] * 2
-    assert constructed == [alice]
+        if queued:
+            async with host._setup_lock:
+                sibling = asyncio.create_task(host.handle(_request("start", account_key=bob)))
+                await asyncio.sleep(0)
+                await host.handle(_request("stop", all=True))
+            with pytest.raises(NativeProtocolError, match="startup was stopped"):
+                await sibling
+            assert constructed == [alice]
+        else:
+            await host.handle(_request("start", account_key=bob))
+            assert not starting.done()
+            assert _accounts(host)[bob]["bridge"]["state"] == "observe_only"
+            await host.handle(_request("stop", all=True))
+        with pytest.raises(NativeProtocolError, match="startup was stopped"):
+            await starting
+        assert cancelled.is_set()
+    assert all(account["bridge"]["state"] == "stopped" for account in _accounts(host).values())
     await host.handle(_request("start", account_key=bob))
     await host.shutdown()
 
@@ -645,3 +660,54 @@ async def test_shell_approval_blocks_input_on_a_gui_only_sibling(
                 await asyncio.gather(execution, return_exceptions=True)
     finally:
         await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_last_legacy_controller_revocation_clears_binding_and_saved_access(tmp_path: Path) -> None:
+    """An empty legacy root can be reused after downgrade, but a partially revoked root is still account-bound."""
+    paths = _paths(tmp_path)
+    alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
+    session_path = desktop_session_path(paths)
+    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
+    host = NativeDesktopHost(paths, helper_version="1")
+    config_path = native_config_path(tmp_path)
+    folder = tmp_path / "selected"
+    folder.mkdir()
+    config = _config_payload() | {"files": {"roots": [str(folder)]}, "shell": {"enabled": True}}
+    await host.handle(_request("configure", account_key=alice, expected_revision=0, config=config))
+    await host.handle(
+        _request(
+            "upsert_controller",
+            account_key=alice,
+            expected_revision=1,
+            controller={"user_id": "@second-controller:example.org", "device_id": "CTRL", "ed25519": "key"},
+            allowed_requester_ids=[_ALICE],
+            allowed_agent_names=["computer"],
+        ),
+    )
+    [first, last] = _accounts(host)[alice]["config"]["controllers"]
+    await host.handle(
+        _request("remove_controller", account_key=alice, expected_revision=2, controller_key=first["controller_key"]),
+    )
+    binding = tmp_path / "desktop_bridge" / "legacy_account_key.json"
+    assert json.loads(binding.read_text()) == alice
+    before_revoked = load_native_config(config_path)
+    assert before_revoked.files.roots == (folder,)
+    await host.handle(
+        _request("remove_controller", account_key=alice, expected_revision=3, controller_key=last["controller_key"]),
+    )
+    assert not binding.exists()
+    empty = load_native_config(config_path)
+    assert not empty.controllers
+    assert not empty.has_local_capability
+    assert not empty.browser.enabled
+    assert not _accounts(NativeDesktopHost(paths, helper_version="1"))
+    assert not binding.exists()  # The old session alone must not immediately rebind the now-empty root.
+
+    # Emulate a downgraded helper pairing a new account at the same root.
+    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _BOB, "BOB", "fixture-token"))
+    configure = load_native_config(config_path).with_upserted_controller(before_revoked.controllers[0])
+    save_native_config(config_path, configure, expected_revision=empty.revision)
+    reopened = NativeDesktopHost(paths, helper_version="1")
+    assert _accounts(reopened)[bob]["pairing"]["user_id"] == _BOB
+    assert json.loads(binding.read_text()) == bob

@@ -138,16 +138,17 @@ class MindRoomAsyncClient(nio.AsyncClient):
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
         custom_headers = self.config.custom_headers
-        scoped_headers = isinstance(custom_headers, _AsyncRequestHeaders)
-        if scoped_headers:
+        if isinstance(custom_headers, _AsyncRequestHeaders):
             await custom_headers.prepare()
         if self._process_shutdown_transport_fenced:
             raise _MatrixTransportShutdownError
+        # aiohttp keeps custom headers (including machine credentials) on cross-origin redirects.
+        allow_redirects = not custom_headers
         # nio retries connection errors while logging only "Timed out", so name the real cause here.
         bound = self.config.request_timeout
         no_total_timeout = timeout == 0 and not isinstance(timeout, bool) and bound > 0
         try:
-            if scoped_headers or no_total_timeout:
+            if not allow_redirects or no_total_timeout:
                 request_timeout = (
                     aiohttp.ClientTimeout(total=None, connect=bound, sock_connect=bound, sock_read=bound)
                     if no_total_timeout
@@ -160,8 +161,7 @@ class MindRoomAsyncClient(nio.AsyncClient):
                     headers=headers,
                     trace_context=trace_context,
                     request_timeout=request_timeout,
-                    # aiohttp strips Authorization on cross-origin redirects, but not Access or other custom credentials.
-                    allow_redirects=not scoped_headers,
+                    allow_redirects=allow_redirects,
                 )
             else:
                 response = await super().send(method, path, data, headers, trace_context, timeout)

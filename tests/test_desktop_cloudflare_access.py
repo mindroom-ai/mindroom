@@ -265,7 +265,8 @@ def test_cloudflare_access_rejects_invalid_token_after_login(
 
 
 @pytest.mark.asyncio
-async def test_access_credentials_are_not_forwarded_to_a_redirect_origin() -> None:
+@pytest.mark.parametrize("interactive", [False, True])
+async def test_access_credentials_are_not_forwarded_to_a_redirect_origin(*, interactive: bool) -> None:
     """Even a trusted origin cannot redirect the Access and machine credentials to another host or port."""
     requests: list[web.Request] = []
 
@@ -284,7 +285,8 @@ async def test_access_credentials_are_not_forwarded_to_a_redirect_origin() -> No
         trusted = web.Application()
         trusted.router.add_get("/", redirect)
         async with TestServer(trusted) as trusted_origin:
-            headers = CloudflareAccessHeaders(_TestTokenProvider("fixture-jwt"), {"X-Machine-Credential": "fixture"})
+            static = {"X-Machine-Credential": "fixture"}
+            headers = CloudflareAccessHeaders(_TestTokenProvider("fixture-jwt"), static) if interactive else static
             client = MindRoomAsyncClient(
                 str(trusted_origin.make_url("")).rstrip("/"),
                 "@desktop:example.org",
@@ -296,5 +298,5 @@ async def test_access_credentials_are_not_forwarded_to_a_redirect_origin() -> No
             finally:
                 await client.close()
     [sent] = requests
-    assert sent.headers["cf-access-token"] == "fixture-jwt"
+    assert sent.headers.get("cf-access-token") == ("fixture-jwt" if interactive else None)
     assert sent.headers["X-Machine-Credential"] == "fixture"

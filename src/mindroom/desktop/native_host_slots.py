@@ -19,7 +19,7 @@ from mindroom.desktop.native_config import (
     native_config_path,
 )
 from mindroom.desktop.native_protocol import NativeProtocolError
-from mindroom.durable_write import write_json_file_durable
+from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 
 if TYPE_CHECKING:
@@ -282,6 +282,11 @@ class DesktopAccountSlots:
                 if state != "ready":
                     slot._binding_error = None
                     return
+                slot.refresh_config()
+                # Fully revoked roots may still have a session, but nothing left to bind to it.
+                if slot.config is not None and not slot.config.controllers and not slot.config.has_local_capability:
+                    slot._binding_error = None
+                    return
                 key = desktop_account_key(identity["homeserver"], identity["user_id"])
             self.bind(slot, key)
         except (OSError, ValueError) as exc:
@@ -298,6 +303,8 @@ class DesktopAccountSlots:
     def bind(self, slot: DesktopAccountSlot, account_key: str) -> None:
         """Publish a successfully configured or authenticated slot."""
         if slot is self.legacy:
+            if slot.account_key is not None and slot.account_key != account_key:
+                raise NativeProtocolError("session_conflict", "The legacy storage is bound to another account.")
             if account_key in self.accounts and self.accounts[account_key] is not slot:
                 raise NativeProtocolError("session_conflict", "The legacy session matches a separate desktop account.")
             if slot.account_key is None:
@@ -310,6 +317,18 @@ class DesktopAccountSlots:
             slot._binding_error = None
         slot.account_key = account_key
         self.accounts[account_key] = slot
+
+    def release_legacy_binding(self) -> None:
+        """Forget an empty legacy slot without deleting its session or crypto store."""
+        with advisory_file_lock(self._legacy_binding.with_suffix(".lock")):
+            if self._legacy_binding.exists() or self._legacy_binding.is_symlink():
+                self._legacy_binding.unlink()
+                fsync_directory_durable(self._legacy_binding.parent)
+        key = self.legacy.account_key
+        if key is not None:
+            del self.accounts[key]
+        self.legacy.account_key = None
+        self.legacy._binding_error = None
 
     def configured(self) -> list[DesktopAccountSlot]:
         """Return configured slots in deterministic primary-first order."""
@@ -353,6 +372,12 @@ class DesktopAccountSlots:
         ):
             return self.legacy
         return self._new_slot(account_key)
+
+
+def bind_legacy_account(runtime_paths: RuntimePaths, homeserver: str, user_id: str) -> None:
+    """Validate and bind CLI legacy storage using the same checks as the native helper."""
+    slots = DesktopAccountSlots(runtime_paths)
+    slots.bind(slots.legacy, desktop_account_key(homeserver, user_id))
 
 
 def _load_legacy_binding(path: Path) -> str | None:

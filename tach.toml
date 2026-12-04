@@ -8472,6 +8472,8 @@ depends_on = [
     "mindroom.desktop.command_journal",
     "mindroom.desktop.login_method",
     "mindroom.desktop.native_config",
+    "mindroom.desktop.native_host_slots",
+    "mindroom.desktop.native_protocol",
     "mindroom.desktop.pairing_client",
     "mindroom.desktop.provider",
     "mindroom.desktop.session",
@@ -14004,7 +14006,7 @@ depends_on = [
     "mindroom.durable_write",
     "mindroom.file_locks",
 ]
-visibility = ["mindroom.desktop.native_host"]
+visibility = ["mindroom.cli.desktop", "mindroom.desktop.native_host"]
 
 [[modules]]
 path = "mindroom.desktop.local_dashboard"
