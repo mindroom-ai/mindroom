@@ -477,14 +477,22 @@ def import_legacy_external_triggers(
             return 0
         # Snapshot pre-migration replay stems before committing so post-commit pruning can never delete
         # scopes created by triggers inserted concurrently after this migration commits.
-        candidate_stems = replay_store.snapshot_scope_stems()
+        try:
+            candidate_stems: set[str] | None = replay_store.snapshot_scope_stems()
+        except (DeliveryReplayStoreError, OSError):
+            logger.warning(
+                "Could not inspect legacy replay store before triggers.json migration; skipping orphan replay cleanup",
+                legacy_path=str(legacy_path),
+                exc_info=True,
+            )
+            candidate_stems = None
         with closing(connect_trigger_registry(db_path)) as conn, begun(conn, write=True):
             claimed, imported, live_scopes, expired_scopes = _insert_legacy_external_triggers(
                 conn,
                 records,
                 now=time.time(),
             )
-    except (TriggerRegistryError, DeliveryReplayStoreError, sqlite3.Error, OSError) as exc:
+    except (TriggerRegistryError, sqlite3.Error, OSError) as exc:
         if best_effort:
             logger.exception(
                 "Failed to migrate legacy external triggers JSON; direct triggers will fail closed until repaired",
@@ -495,7 +503,7 @@ def import_legacy_external_triggers(
             raise
         msg = "invalid external trigger store"
         raise TriggerRegistryError(msg) from exc
-    if claimed:
+    if claimed and candidate_stems is not None:
         _reconcile_legacy_replay_scopes(
             replay_store,
             db_path=db_path,

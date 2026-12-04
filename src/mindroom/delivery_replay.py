@@ -305,25 +305,15 @@ class DeliveryReplayStore:
         self,
         live_scopes: Collection[str],
         *,
-        candidate_stems: Collection[str] | None = None,
+        candidate_stems: Collection[str],
     ) -> None:
         """One-time cold-upgrade reconciliation removing orphaned pre-upgrade replay files not in ``live_scopes``."""
         live_scope_set = frozenset(live_scopes)
         live_stems = {_scope_file_stem(scope) for scope in live_scope_set}
-        stems_to_delete = None if candidate_stems is None else (frozenset(candidate_stems) - live_stems)
+        stems_to_delete = frozenset(candidate_stems) - live_stems
         try:
             self._split_legacy_store(keep_scopes=live_scope_set)
-            if stems_to_delete is not None:
-                self._unlink_matching_stems(stems_to_delete)
-            else:
-                try:
-                    entries = list(self.root.iterdir())
-                except FileNotFoundError:
-                    return
-                for path in entries:
-                    stem = path.name.partition(".")[0]
-                    if stem and stem not in live_stems:
-                        path.unlink(missing_ok=True)
+            self._unlink_matching_stems(stems_to_delete)
         except OSError as exc:
             msg = "delivery replay store is unavailable"
             raise DeliveryReplayStoreError(msg) from exc

@@ -28,7 +28,7 @@ from mindroom.config.personal_agents import (
 )
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
-from mindroom.delivery_replay import DeliveryEventClaim
+from mindroom.delivery_replay import DeliveryEventClaim, DeliveryReplayStoreError
 from mindroom.external_triggers import store as trigger_store
 from mindroom.external_triggers.auth import mint_trigger_capability
 from mindroom.external_triggers.store import (
@@ -1908,17 +1908,13 @@ def test_cold_upgrade_reconciles_orphaned_split_and_legacy_replay_without_touchi
         self: trigger_registry.DeliveryReplayStore,
         live_scopes: Iterable[str],
         *,
-        candidate_stems: Iterable[str] | None = None,
+        candidate_stems: Iterable[str],
     ) -> None:
         concurrent_record = _create(ExternalTriggerStore(paths), config, trigger_id="concurrent_new_hook")
         new_scope = f"{concurrent_record.uid}:1"
         concurrent_live_scopes.append(new_scope)
         assert replay_store.claim_nonce(new_scope, "n-new", now=1_000, ttl_seconds=300)
-        real_prune(
-            self,
-            frozenset(live_scopes),
-            candidate_stems=None if candidate_stems is None else frozenset(candidate_stems),
-        )
+        real_prune(self, frozenset(live_scopes), candidate_stems=frozenset(candidate_stems))
 
     monkeypatch.setattr(
         trigger_registry.DeliveryReplayStore,
@@ -1936,3 +1932,37 @@ def test_cold_upgrade_reconciles_orphaned_split_and_legacy_replay_without_touchi
     assert len(concurrent_live_scopes) == 1
     assert replay_store.claim_nonce(live_scope, "n-live", now=1_000, ttl_seconds=300) is False
     assert replay_store.claim_nonce(concurrent_live_scopes[0], "n-new", now=1_000, ttl_seconds=300) is False
+
+
+def test_corrupt_legacy_replay_json_does_not_block_triggers_json_import_or_disable(tmp_path: Path) -> None:
+    """Corrupt replay.json must not block triggers.json migration or listing/disabling webhooks, while delivery fails closed."""
+    config = _config()
+    seed_record = _create(ExternalTriggerStore(_runtime_paths(tmp_path / "seed")), config, trigger_id="live_hook")
+
+    paths = _runtime_paths(tmp_path / "live")
+    assert paths.control_state_root is not None
+    legacy_path = legacy_external_triggers_path(paths.control_state_root)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps({"version": 1, "triggers": {seed_record.trigger_id: seed_record.model_dump(mode="json")}}),
+        encoding="utf-8",
+    )
+    legacy_replay = paths.control_state_root / "external_triggers" / "replay.json"
+    legacy_replay.write_text("{corrupt replay json", encoding="utf-8")
+
+    store = ExternalTriggerStore(paths)
+    with capture_logs() as logs:
+        records = store.list_records()
+    assert [r.trigger_id for r in records] == ["live_hook"]
+    assert not legacy_path.exists()
+    assert legacy_path.with_name("triggers.json.migrated").is_file()
+    assert any(log.get("log_level") == "warning" and "triggers.json" in str(log.get("legacy_path", "")) for log in logs)
+
+    # Owners can still inspect and disable imported webhooks even while replay.json is corrupt.
+    disabled = store.set_enabled("live_hook", enabled=False, actor_user_id=_OWNER, config=config)
+    assert disabled.enabled is False
+
+    # Delivery replay itself continues to fail closed on corrupt replay.json.
+    replay_store = external_trigger_replay_store(paths.control_state_root)
+    with pytest.raises(DeliveryReplayStoreError, match="invalid delivery replay store JSON"):
+        replay_store.claim_nonce(f"{seed_record.uid}:1", "nonce-1", now=1_000, ttl_seconds=300)
