@@ -761,6 +761,94 @@ def test_click_element_calls_ax_scroll_to_visible_before_center_click_fallback(
     assert target.element.bounds == DesktopRect(100, 500, 200, 30)
 
 
+@pytest.mark.parametrize(
+    ("action", "before_scroll"),
+    [("click_element", False), ("scroll_element", False), ("click_element", True)],
+)
+def test_escape_around_scroll_to_visible_reports_actual_ax_progress(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    before_scroll: bool,
+) -> None:
+    """Esc after a viewport mutation is partial even if no click or wheel event left the guard."""
+    backend, services, _ = _batched_backend()
+    services.attributes["button"].update(role="AXRow", position=SimpleNamespace(x=100, y=900))
+    services.actions["button"] = UserList(["AXScrollToVisible"])
+    state = backend.get_app_state(APP_ID)
+    services.multi_calls.clear()
+    services.action_hooks["button", "AXScrollToVisible"] = lambda: services.attributes["button"].update(
+        position=SimpleNamespace(x=100, y=500),
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
+    monkeypatch.setattr(PyAutoGuiDesktopProvider, "_mapped_display", Mock())
+    monkeypatch.setattr(
+        "mindroom.desktop.provider._macos_input_target",
+        lambda *_args, **_kwargs: (42, 88, state.window),
+    )
+
+    def send(_pid: int, x: int, y: int, *, check: Callable[[tuple[int, int]], None], **_kwargs: object) -> None:
+        check((x, y))
+        pytest.fail("Escape did not stop pointer input")
+
+    monkeypatch.setattr(macos_input, "click_background", send)
+    monkeypatch.setattr(macos_input, "scroll_background", send)
+    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    args = {"direction": "down", "pages": 1} if action == "scroll_element" else {}
+    with pytest.raises(UserInterruptedError) as exc:
+        getattr(provider, action)(
+            app_id=APP_ID,
+            state_id=state.state_id,
+            element_index=1,
+            is_interrupted=lambda: bool(services.multi_calls if before_scroll else services.performed_actions),
+            **args,
+        )
+    assert services.performed_actions == ([] if before_scroll else [("button", "AXScrollToVisible")])
+    assert exc.value.input_sent is not before_scroll
+    assert exc.value.action_outcome == ("not_sent" if before_scroll else "partial")
+
+
+@pytest.mark.parametrize("phase", ["traversal_sheet", "traversal_popover", "press_opens_sheet"])
+def test_native_press_checks_current_sheet_before_dispatch(monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
+    """A late sheet blocks a press; a popover or a sheet opened by the press itself does not."""
+    backend, services, _ = _batched_backend()
+    state = backend.get_app_state(APP_ID)
+    window = services.attributes["window-1"]
+    services.attributes["modal"] = {"role": "AXPopover" if phase == "traversal_popover" else "AXSheet"}
+    read = services.AXUIElementCopyMultipleAttributeValues
+
+    def show_overlay() -> None:
+        window["children"] = UserList(["button", "modal"])
+
+    def read_during_walk(ref: object, attrs: list[str], options: int, unused: object) -> tuple[int, list[object]]:
+        if ref == "button" and phase != "press_opens_sheet":
+            show_overlay()
+        return read(ref, attrs, options, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyMultipleAttributeValues", read_during_walk)
+    services.action_hooks["button", "AXPress"] = show_overlay
+    if phase == "traversal_sheet":
+        with pytest.raises(AccessibilityError, match=r"blocking sheet.*No input"):
+            backend.click_element(APP_ID, state.state_id, 1)
+        assert not services.performed_actions
+    else:
+        assert backend.click_element(APP_ID, state.state_id, 1) is None
+        assert services.performed_actions == [("button", "AXPress")]
+
+
+def test_native_scroll_checks_for_a_sheet_between_pages() -> None:
+    """Only the first page is delivered if that page causes a sheet to appear."""
+    backend, services, _ = _batched_backend()
+    services.actions["button"] = UserList(["AXScrollDownByPage"])
+    state = backend.get_app_state(APP_ID)
+    services.action_hooks["button", "AXScrollDownByPage"] = lambda: services.attributes["window-1"].update(
+        sheets=["modal"],
+    )
+    with pytest.raises(AccessibilityError, match=r"blocking sheet.*may be partial"):
+        backend.scroll_element(APP_ID, state.state_id, 1, "down", 2)
+    assert services.performed_actions == [("button", "AXScrollDownByPage")]
+
+
 def test_native_ax_scroll_by_page_and_scroll_to_visible_with_wheel_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -829,6 +917,7 @@ async def test_escape_stops_native_ax_scroll_between_pages(monkeypatch: pytest.M
             is_interrupted=lambda: len(services.performed_actions) >= stop_after,
         )
     assert exc.value.input_sent == bool(stop_after)
+    assert exc.value.action_outcome == ("partial" if stop_after else "not_sent")
     assert services.performed_actions == [("button", "AXScrollDownByPage")] * stop_after
 
 

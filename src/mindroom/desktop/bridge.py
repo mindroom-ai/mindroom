@@ -2270,7 +2270,7 @@ class DesktopBridge:
                 check_wait=lambda: self._wait_for_blocked_warning(app_id, command, controller_key),
             )
         except UserInterruptedError as exc:
-            action_outcome = "unknown" if exc.input_sent else ("partial" if had_side_effect else "not_sent")
+            action_outcome = "partial" if had_side_effect and not exc.input_sent else exc.action_outcome
             return self._batch_interrupted_response(
                 command,
                 app_id=app_id,
@@ -2337,7 +2337,7 @@ class DesktopBridge:
             self._invalidate_app_diff_bases_for_command(command)
         return self._user_interrupted_response(
             command,
-            extra={"action": command.action, "action_outcome": "unknown"},
+            extra={"action": command.action, "action_outcome": exc.action_outcome},
         )
 
     def _batch_step_precheck_error(

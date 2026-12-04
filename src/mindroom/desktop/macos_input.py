@@ -184,9 +184,12 @@ def _post_pid_move(target: _PidTarget, point: tuple[int, int]) -> None:
 
 def _post_left_primer(target: _PidTarget) -> None:
     api = _quartz()
-    for kind, phase, delay in ((api.kCGEventLeftMouseDown, 1, 0.001), (api.kCGEventLeftMouseUp, 2, 0.1)):
-        _post_pid_mouse(target, kind, (-1, -1), api.kCGMouseButtonLeft, phase=phase, preserve_raw=True)
-        time.sleep(delay)
+    try:
+        _post_pid_mouse(target, api.kCGEventLeftMouseDown, (-1, -1), api.kCGMouseButtonLeft, phase=1, preserve_raw=True)
+        time.sleep(0.001)
+    finally:
+        _post_pid_mouse(target, api.kCGEventLeftMouseUp, (-1, -1), api.kCGMouseButtonLeft, phase=2, preserve_raw=True)
+    time.sleep(0.1)
 
 
 def _post_pid_key(
@@ -381,6 +384,7 @@ def click_background(
     _post_pid_move(target, (x, y))
     time.sleep(0.015)
     if button == "left":
+        check((x, y))
         _post_left_primer(target)
     for click_count in range(1, count + 1):
         check((x, y))
@@ -434,6 +438,7 @@ def drag_background(
         before_press()
     check(start)
     _post_left_primer(target)
+    check(start)
     point, pressed = start, False
     try:
         _post_pid_mouse(target, api.kCGEventLeftMouseDown, start, api.kCGMouseButtonLeft, subtype=0)

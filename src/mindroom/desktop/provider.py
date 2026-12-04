@@ -620,17 +620,13 @@ class PyAutoGuiDesktopProvider:
         count = _validated_click_count(click_count)
         normalized_modifiers = _validated_click_modifiers(modifiers)
         require_fallback = count > 1 or bool(normalized_modifiers)
-        if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=False)
-        if require_fallback:
-            fallback_target = self._accessibility.click_element(
-                app_id,
-                state_id,
-                element_index,
-                require_fallback=True,
-            )
-        else:
-            fallback_target = self._accessibility.click_element(app_id, state_id, element_index)
+        fallback_target = self._accessibility.click_element(
+            app_id,
+            state_id,
+            element_index,
+            require_fallback=require_fallback,
+            is_interrupted=is_interrupted,
+        )
         if fallback_target is None:
             return
         if fallback_target.process_id is None:
@@ -654,6 +650,7 @@ class PyAutoGuiDesktopProvider:
             input_window_id=fallback_target.input_window_id,
             allow_xpc_panel=fallback_target.allow_xpc_panel,
             is_interrupted=is_interrupted,
+            ax_scroll_sent=fallback_target.ax_scroll_sent,
         )
 
     def set_value(
@@ -709,6 +706,7 @@ class PyAutoGuiDesktopProvider:
             input_window_id=target.input_window_id,
             allow_xpc_panel=target.allow_xpc_panel,
             is_interrupted=is_interrupted,
+            ax_scroll_sent=target.ax_scroll_sent,
         )
 
     def perform_action(
@@ -874,9 +872,7 @@ class PyAutoGuiDesktopProvider:
                 msg = "element_index must be a nonnegative integer."
                 raise DesktopProviderError(msg)
             if direction is None:
-                if is_interrupted is not None and is_interrupted():
-                    raise UserInterruptedError(input_sent=False)
-                self._accessibility.scroll_to_visible(app_id, state_id, element_index)
+                self._accessibility.scroll_to_visible(app_id, state_id, element_index, is_interrupted=is_interrupted)
                 return
             self.scroll_element(
                 app_id=app_id,
@@ -1310,6 +1306,7 @@ class PyAutoGuiDesktopProvider:
         nothing_sent_message: str,
         is_interrupted: Callable[[], bool] | None = None,
         keyboard_target: KeyboardTarget | None = None,
+        ax_scroll_sent: bool = False,
     ) -> Callable[[], None]:
         """Verify the background target window still exists with the same PID/window_id/bounds, ignoring occlusion."""
         pointer_posted = False
@@ -1318,7 +1315,7 @@ class PyAutoGuiDesktopProvider:
             nonlocal pointer_posted
             posted = keyboard_target.input_started if keyboard_target is not None else pointer_posted
             if is_interrupted is not None and is_interrupted():
-                raise UserInterruptedError(input_sent=posted)
+                raise UserInterruptedError(input_sent=posted, partial=ax_scroll_sent and not posted)
             cause: DesktopProviderError | None = None
             try:
                 current: tuple[int, int, DesktopRect] | None = _macos_input_target(
@@ -1331,12 +1328,12 @@ class PyAutoGuiDesktopProvider:
             except DesktopProviderError as exc:
                 current, cause = None, exc
             if current != resolved_target:
-                if not posted:
+                if not (posted or ax_scroll_sent):
                     raise AccessibilityError(nothing_sent_message) from cause
                 msg = "The allowed application window changed; input stopped and its outcome may be partial."
                 raise AccessibilityActionOutcomeUnknownError(msg) from cause
             if is_interrupted is not None and is_interrupted():
-                raise UserInterruptedError(input_sent=posted)
+                raise UserInterruptedError(input_sent=posted, partial=ax_scroll_sent and not posted)
             if keyboard_target is None:
                 pointer_posted = True
 
@@ -1351,6 +1348,7 @@ class PyAutoGuiDesktopProvider:
         input_window_id: int | None = None,
         allow_xpc_panel: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
+        ax_scroll_sent: bool = False,
     ) -> _BackgroundPointerTarget:
         """Resolve the background pointer target and return a guard pinned to its PID, window ID, and bounds."""
         resolved_target = _macos_input_target(
@@ -1369,6 +1367,7 @@ class PyAutoGuiDesktopProvider:
             resolved_target=resolved_target,
             nothing_sent_message="The allowed application window changed before any input was sent; nothing was sent.",
             is_interrupted=is_interrupted,
+            ax_scroll_sent=ax_scroll_sent,
         )
         return _BackgroundPointerTarget(
             pid=resolved_target[0],
@@ -1416,8 +1415,9 @@ class PyAutoGuiDesktopProvider:
         input_window_id: int | None = None,
         allow_xpc_panel: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
+        ax_scroll_sent: bool = False,
     ) -> None:
-        check = _interruptible_pointer_check(is_interrupted)
+        check = _interruptible_pointer_check(is_interrupted, ax_scroll_sent=ax_scroll_sent)
         if sys.platform == "darwin":
             modifier_kwargs: dict[str, object] = {"modifiers": modifiers} if modifiers else {}
             if process_id is not None:
@@ -1428,6 +1428,7 @@ class PyAutoGuiDesktopProvider:
                     input_window_id=input_window_id,
                     allow_xpc_panel=allow_xpc_panel,
                     is_interrupted=is_interrupted,
+                    ax_scroll_sent=ax_scroll_sent,
                 )
                 macos_input.click_background(
                     bg.pid,
@@ -1447,7 +1448,7 @@ class PyAutoGuiDesktopProvider:
         pyautogui_modifiers = {"cmd": "command", "ctrl": "ctrl", "alt": "alt", "shift": "shift"}
         try:
             if is_interrupted is not None and is_interrupted():
-                raise UserInterruptedError(input_sent=False)
+                raise UserInterruptedError(partial=ax_scroll_sent)
             for modifier in modifiers:
                 key_name = pyautogui_modifiers[modifier]
                 self._pyautogui.keyDown(key_name)
@@ -1475,6 +1476,7 @@ class PyAutoGuiDesktopProvider:
         input_window_id: int | None = None,
         allow_xpc_panel: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
+        ax_scroll_sent: bool = False,
     ) -> None:
         if sys.platform == "darwin":
             if process_id is not None:
@@ -1485,6 +1487,7 @@ class PyAutoGuiDesktopProvider:
                     input_window_id=input_window_id,
                     allow_xpc_panel=allow_xpc_panel,
                     is_interrupted=is_interrupted,
+                    ax_scroll_sent=ax_scroll_sent,
                 )
                 macos_input.scroll_background(
                     bg.pid,
@@ -1502,11 +1505,11 @@ class PyAutoGuiDesktopProvider:
                     y,
                     clicks=clicks,
                     horizontal=direction in {"left", "right"},
-                    check=_interruptible_pointer_check(is_interrupted),
+                    check=_interruptible_pointer_check(is_interrupted, ax_scroll_sent=ax_scroll_sent),
                 )
             return
         if is_interrupted is not None and is_interrupted():
-            raise UserInterruptedError(input_sent=False)
+            raise UserInterruptedError(partial=ax_scroll_sent)
         operation = self._pyautogui.hscroll if direction in {"left", "right"} else self._pyautogui.scroll
         operation(clicks, x=x, y=y)
 
@@ -1899,6 +1902,8 @@ def _interruptible_input_guard(
 
 def _interruptible_pointer_check(
     is_interrupted: Callable[[], bool] | None,
+    *,
+    ax_scroll_sent: bool = False,
 ) -> Callable[[tuple[int, int]], None] | None:
     if is_interrupted is None:
         return None
@@ -1907,7 +1912,7 @@ def _interruptible_pointer_check(
     def check(_point: tuple[int, int]) -> None:
         nonlocal posted
         if is_interrupted():
-            raise UserInterruptedError(input_sent=posted)
+            raise UserInterruptedError(input_sent=posted, partial=ax_scroll_sent and not posted)
         posted = True
 
     return check

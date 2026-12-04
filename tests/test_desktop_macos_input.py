@@ -19,7 +19,7 @@ from mindroom.desktop.macos_input import (
     scroll_background,
     type_text_background,
 )
-from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA
+from mindroom.desktop.os_safety import MINDROOM_SYNTHETIC_EVENT_USER_DATA, UserInterruptedError
 
 WINDOW_RECT = DesktopRect(100, 200, 800, 600)
 
@@ -278,17 +278,64 @@ def test_right_click_hover_scroll_and_cg_post_to_pid_fallback(
     assert wheel_ev["sl_fields"][51] == 99
 
 
+@pytest.mark.parametrize(
+    ("action", "delay", "expected_buttons"),
+    [("click", 0.015, 0), ("drag", 0.1, 2), ("drag", 0.001, 2)],
+)
+def test_escape_during_background_pointer_setup_does_not_press_at_target(
+    quartz: SimpleNamespace,
+    skylight: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    action: str,
+    delay: float,
+    expected_buttons: int,
+) -> None:
+    """Escape before the primer or real press must not click the target; a started primer gets its mouse-up."""
+    interrupted = False
+
+    def sleep(seconds: float) -> None:
+        nonlocal interrupted
+        if seconds == delay:
+            interrupted = True
+            if delay == 0.001:
+                raise UserInterruptedError(input_sent=True)
+
+    def check(_point: tuple[int, int]) -> None:
+        if interrupted:
+            raise UserInterruptedError(input_sent=True)
+
+    monkeypatch.setattr("mindroom.desktop.macos_input.time.sleep", sleep)
+    if action == "click":
+        with pytest.raises(UserInterruptedError):
+            click_background(42, 150, 250, button="left", count=1, window_id=99, window_rect=WINDOW_RECT, check=check)
+    else:
+        with pytest.raises(UserInterruptedError):
+            drag_background(
+                42,
+                (150, 250),
+                (550, 450),
+                duration=0.2,
+                window_id=99,
+                window_rect=WINDOW_RECT,
+                check=check,
+            )
+    assert quartz.posted == []
+    buttons = [event for _, event, _ in skylight.posts[1:]]
+    assert len(buttons) == expected_buttons
+    assert all(event["win_loc"] == (-1.0, -1.0) for event in buttons)
+    if buttons:
+        assert [event["kind"] for event in buttons] == [quartz.kCGEventLeftMouseDown, quartz.kCGEventLeftMouseUp]
+
+
 def test_drag_background_uses_subtype_zero_and_releases_on_mid_drag_failure(
     quartz: SimpleNamespace,
     skylight: SimpleNamespace,
 ) -> None:
     """Background drag revalidates before primer/press, uses subtype=0, and releases mouse-up on interruption."""
-    checks = 0
 
     def check(_point: tuple[int, int]) -> None:
-        nonlocal checks
-        checks += 1
-        if checks == 4:
+        if any(event["kind"] == quartz.kCGEventLeftMouseDragged for _, event, _ in skylight.posts):
             msg = "window moved"
             raise RuntimeError(msg)
 
