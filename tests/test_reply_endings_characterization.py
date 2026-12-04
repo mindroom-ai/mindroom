@@ -41,12 +41,14 @@ from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    STREAM_STATUS_APPROVAL_PENDING,
     STREAM_STATUS_KEY,
+    STREAM_STATUS_STREAMING,
     TOOL_TRACE_CONTENT_KEY,
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Completed, Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
@@ -74,7 +76,13 @@ from mindroom.llm.usage import MessageMetrics
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
-from mindroom.reply_presentation import TEAM_PLACEHOLDER, Presentation, decode_presentation, render_body
+from mindroom.reply_presentation import (
+    AGENT_PLACEHOLDER,
+    TEAM_PLACEHOLDER,
+    Presentation,
+    decode_presentation,
+    render_body,
+)
 from mindroom.response_sources import Owned, SourceFate
 from mindroom.streaming import RESTART_INTERRUPTED_RESPONSE_NOTE, _flush_phase_boundary_if_needed
 from mindroom.tool_system.authoring import Toolkit
@@ -102,7 +110,7 @@ from tests.conftest import (
     unwrap_extracted_collaborator,
     wrap_extracted_collaborators,
 )
-from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.journal_helpers import admit_dispatch_event
 from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _plain_request, _target
@@ -1726,16 +1734,17 @@ async def test_a_transformed_final_only_replay_freezes_display_but_keeps_structu
     assert _body(final.payload) == turn.homeserver.bodies[-1] == display
 
 
-@pytest.mark.usefixtures("echo_tool")
 @pytest.mark.parametrize("show_tool_calls", [False, True], ids=["tools-hidden", "tools-shown"])
 @pytest.mark.parametrize("new_text", [None, "New work."], ids=["before-text", "after-text"])
 async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    echo_tool: type[_EchoTools],
     show_tool_calls: bool,
     new_text: str | None,
 ) -> None:
     """Pausing saves span-local work while the reply shows its whole body and tool sequence."""
+    resume = show_tool_calls and new_text is not None
     running = asyncio.Event()
     turn = await _turn(
         tmp_path,
@@ -1748,6 +1757,7 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
                 calls(tool_call("echo", "call-old", text="old")),
                 _streams_then_blocks("Earlier work.", running),
                 calls(tool_call("echo", "call-new", text="new"), content=new_text),
+                *([answer("Finished replay.")] if resume else []),
             ],
         },
     )
@@ -1756,11 +1766,26 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
     _require_echo_approval(turn)
     try:
         assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+        assert (await turn.reply()).state is rl.ReplyState.PAUSED
+        paused = await turn.presentation()
+        paused_wire = turn.homeserver.writes[-1]
+        if resume:
+            approvals = turn.bot.journal_principal().approvals
+            waiting = await approvals.approval_continuation_for_source(_SOURCE)
+            assert waiting is not None
+            await approvals.resolve_approval_call(
+                CallKey(waiting.approval_id, waiting.generation, "call-new"),
+                requested_status="approved",
+                reason=None,
+                metadata=ApprovalDecisionMetadata(resolved_by=_REQUESTER),
+            )
+            ready = await approvals.approval_continuation(waiting.approval_id)
+            assert ready is not None
+            await dispatch_approval(turn.runner.approvals, ready, target=_target())
     finally:
         await shutdown_approval_runtime()
 
-    assert (await turn.reply()).state is rl.ReplyState.PAUSED
-    assert turn.homeserver.statuses[-1] == "approval_pending"
+    assert paused_wire[STREAM_STATUS_KEY] == STREAM_STATUS_APPROVAL_PENDING
     prior = "🔧 `echo` [1]\n\nEarlier work." if show_tool_calls else "Earlier work."
     parts = [prior, RESTART_INTERRUPTED_RESPONSE_NOTE]
     if new_text is not None:
@@ -1768,9 +1793,22 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(
     if show_tool_calls:
         parts.append("🔧 `echo` [2] ⏳")
     body = "\n\n".join(parts)
-    assert render_body(await turn.presentation())[0] == body
-    assert turn.homeserver.bodies[-1].rstrip() == body
-    assert len(_trace_events(turn.homeserver.writes[-1])) == (2 if show_tool_calls else 0)
+    assert render_body(paused)[0] == body
+    assert _body(paused_wire).rstrip() == body
+    assert [event["tool_call_id"] for event in _trace_events(paused_wire)] == (
+        ["call-old", "call-new"] if show_tool_calls else []
+    )
+    if resume:
+        assert (await turn.reply()).state is rl.ReplyState.COMPLETED
+        assert echo_tool.calls == ["old", "new"]
+        work, _restart, answer_span = (await turn.presentation()).segments
+        assert [entry.tool_call_id for entry in work.tool_trace] == ["call-old"]
+        assert [entry.tool_call_id for entry in answer_span.tool_trace] == ["call-new"]
+        assert turn.homeserver.bodies[-1] == f"{body.removesuffix(' ⏳')}\n\nFinished replay."
+        assert [event["tool_call_id"] for event in _trace_events(turn.homeserver.writes[-1])] == [
+            "call-old",
+            "call-new",
+        ]
 
 
 @pytest.mark.parametrize("adaptive", [False, True], ids=["solo", "adaptive-multi-human"])
@@ -2107,6 +2145,43 @@ async def test_an_approval_pause_holds_the_reply(
     assert not is_interrupted_replay_run(run)
     assert run.content == "Before approval"
     assert await turn.pending()
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize(
+    ("text", "pause_body"),
+    [
+        pytest.param('```interactive\n{"question": "unfinished', AGENT_PLACEHOLDER, id="withheld-interactive"),
+        pytest.param(None, "Waiting for approval: `echo`", id="truly-empty"),
+    ],
+)
+async def test_a_hidden_tool_approval_pause_keeps_withheld_text_off_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str | None,
+    pause_body: str,
+) -> None:
+    """Pausing keeps an unfinished block in the span's saved answer, not in the approval edit."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=False,
+        tools=[_ECHO_TOOL],
+        scripts={"default": [calls(tool_call("echo", "call-1", text="hi"), content=text, metrics=usage(1, 1))]},
+    )
+    _require_echo_approval(turn)
+    try:
+        assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
+    finally:
+        await shutdown_approval_runtime()
+
+    assert (await turn.reply()).state is rl.ReplyState.PAUSED
+    saved_text = "".join(segment.text for segment in (await turn.presentation()).segments if segment.kind == "answer")
+    assert saved_text == (text or "")
+    writes = list(zip(turn.homeserver.statuses, turn.homeserver.bodies, strict=True))
+    assert (STREAM_STATUS_STREAMING, AGENT_PLACEHOLDER) in writes[:-1]
+    assert writes[-1] == (STREAM_STATUS_APPROVAL_PENDING, pause_body)
 
 
 @pytest.mark.parametrize("streaming", [True, False], ids=["streamed", "whole"])

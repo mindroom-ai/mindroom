@@ -726,6 +726,13 @@ class StreamingResponse:
             self._reasoning_segments[-1]["duration_ms"] = round(elapsed * 1000)
             self._reasoning_segment_started_at = None
 
+    def visible_tool_trace(self) -> tuple[ToolTraceEntry, ...]:
+        """Return the visible tool trace in reply order, including work from earlier spans."""
+        if not self.show_tool_calls:
+            return ()
+        presentation = self._presentation(self._span_answer())
+        return tuple(entry for segment in presentation.segments for entry in segment.tool_trace)
+
     def visible_tool_count(self) -> int:
         """Return how many tool calls the reply shows so far, where a new reasoning segment or compaction anchors."""
         if not self.show_tool_calls:
@@ -1544,6 +1551,7 @@ class StreamingResponse:
 
     def _mark_delivery_committed(self, committed_state: _CommittedDeliveryState) -> None:
         """Own the last non-terminal progress that actually reached Matrix."""
+        # Progress callbacks receive this capture's presentation and may retain its mutable trace and team state.
         span = deepcopy(committed_state.span)
         self._acknowledged_progress = replace(committed_state, span=span, presentation=self._presentation(span))
         self.placeholder_progress_sent = committed_state.placeholder_progress_sent
@@ -1652,9 +1660,11 @@ class StreamingResponse:
         ack = self._acknowledged_progress
         if ack is None:
             return StreamingPresentation(response_text="")
+        response_text = ack.span.text.rstrip()
+        # Keep a placeholder that withheld raw text; an empty one can give way to the approval wait message.
         return StreamingPresentation(
-            response_text=ack.span.text.rstrip(),
-            acknowledged_body=ack.rendered_body if ack.visible_body_state == "visible_body" else None,
+            response_text=response_text,
+            acknowledged_body=ack.rendered_body if ack.visible_body_state == "visible_body" or response_text else None,
             tool_trace=deepcopy(ack.span.tool_trace),
             state=self._committed_team_state(ack),
         )
@@ -2685,8 +2695,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
             transport_outcome = await streaming.finalize(client)
         finally:
             if tool_trace_collector is not None:
-                span = streaming._span_answer()
-                tool_trace_collector[:] = streaming._body_and_trace(streaming._presentation(span), span)[1]
+                tool_trace_collector[:] = streaming.visible_tool_trace()
             if compactions is not None:
                 compactions.unbind()
 
