@@ -26,7 +26,6 @@ from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.custom_tools.workflow_peers import workflow_peer_engine_scope
 from mindroom.event_journal import EventJournalStore
 from mindroom.file_locks import wait_for_exclusive_lock
-from mindroom.hooks import HookBindings
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at
 from mindroom.script_runs.broker import ScriptRuntimeWorkerAuthority, ScriptToolBroker, drain_script_tool_cleanup
@@ -389,7 +388,6 @@ async def execute_workflow(
     context = DetachedToolRuntime(
         replace(authority, turn_restrictions=authority.turn_restrictions.derived()),
         identity,
-        hooks=HookBindings(registry=plugins.hooks),
     )
     assert paths.control_state_root is not None
     directory = paths.control_state_root / "workflow_runs"

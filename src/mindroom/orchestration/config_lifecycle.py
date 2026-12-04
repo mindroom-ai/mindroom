@@ -40,9 +40,11 @@ _REPLACEMENT_DRAIN_WARNING_INTERVAL_SECONDS = 30.0
 _REPLACEMENT_DRAIN_FORCE_AFTER_SECONDS = 600.0
 
 
-def _effective_config_state(config: Config) -> tuple[dict[str, object], object]:
-    """Compare runtime config alongside approval rules so ``True`` vs ``1`` reloads without key-order churn."""
-    return config.runtime_model_dump(), config.tool_approval
+def _effective_config_state(config: Config) -> tuple[dict[str, object], object, tuple[object, ...]]:
+    """Compare runtime config, preserving typed approval rules and plugin settings."""
+    payload = config.runtime_model_dump()
+    payload.pop("plugins", None)
+    return payload, config.tool_approval, tuple(entry.reload_state() for entry in config.plugins)
 
 
 @dataclass

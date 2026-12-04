@@ -17,7 +17,7 @@ from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
 from mindroom.constants import RuntimePaths, resolve_config_relative_path
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata
-from mindroom.tool_system.plugin_identity import validate_plugin_name
+from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME, validate_plugin_name
 from mindroom.tool_system.registry import PLUGIN_MODULE_PREFIX, record_plugin_root
 
 if TYPE_CHECKING:
@@ -381,6 +381,23 @@ def _load_plugin_base(root: Path) -> _PluginBase:
     )
 
 
+def _manifest_name(name: object, path: Path) -> str:
+    if not isinstance(name, str):
+        msg = f"Plugin manifest missing valid string name ({path})"
+        logger.error("Plugin manifest missing valid string name", path=str(path))
+        raise PluginValidationError(msg)
+    try:
+        normalized_name = validate_plugin_name(name)
+    except ValueError as exc:
+        logger.error("Invalid plugin manifest name", path=str(path), plugin_name=name, error=str(exc))  # noqa: TRY400
+        msg = f"{exc} ({path})"
+        raise PluginValidationError(msg) from exc
+    if normalized_name == LOCAL_HOOK_PLUGIN_NAME:
+        msg = f"Plugin name {normalized_name!r} is reserved for in-process hooks ({path})"
+        raise PluginValidationError(msg)
+    return normalized_name
+
+
 def _parse_manifest(path: Path) -> _PluginManifest:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -394,17 +411,7 @@ def _parse_manifest(path: Path) -> _PluginManifest:
         logger.error("Plugin manifest must be a JSON object", path=str(path))
         raise PluginValidationError(msg)
 
-    name = data.get("name")
-    if not isinstance(name, str):
-        msg = f"Plugin manifest missing valid string name ({path})"
-        logger.error("Plugin manifest missing valid string name", path=str(path))
-        raise PluginValidationError(msg)
-    try:
-        normalized_name = validate_plugin_name(name)
-    except ValueError as exc:
-        logger.error("Invalid plugin manifest name", path=str(path), plugin_name=name, error=str(exc))  # noqa: TRY400
-        msg = f"{exc} ({path})"
-        raise PluginValidationError(msg) from exc
+    normalized_name = _manifest_name(data.get("name"), path)
     mindroom_plugin_api = _check_plugin_api(data.get("mindroom_plugin_api"), normalized_name, path)
 
     tools_module = _manifest_module(data, "tools_module", path)

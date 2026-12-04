@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import asynccontextmanager, closing
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -80,12 +80,12 @@ async def test_headless_attempt_recovery_rebinds_restrictions_for_cli_catalog(tm
     automation = TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY}))
     slack = TurnRestrictions(frozenset({SLACK_WRITE_CAPABILITY}))
     plugins = config_plugins(config, paths)
-    authority = replace(
-        headless._requester_context(config, paths, identity, plugins=plugins),
-        turn_restrictions=automation,
-    )
-    detached = DetachedToolRuntime(authority, identity)
-    with closing(WorkflowRunStore(tmp_path / "workflow.sqlite3")) as store:
+    async with AsyncExitStack() as stack:
+        scope = headless._requester_context(config, paths, identity, plugins=plugins)
+        requester_context = await stack.enter_async_context(scope)
+        authority = replace(requester_context, turn_restrictions=automation)
+        detached = DetachedToolRuntime(authority, identity)
+        store = stack.enter_context(closing(WorkflowRunStore(tmp_path / "workflow.sqlite3")))
         owner = _Owner(detached, store)
         scripts = ScriptRunStore(paths)
         broker = ScriptToolBroker(store=scripts, runtime_resolver=owner)

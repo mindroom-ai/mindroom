@@ -14,10 +14,12 @@ import pytest
 from mindroom import headless, logging_config, plugin_worker_services
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
+from mindroom.hooks import hook
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugin_imports, plugins
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.plugin_imports import PluginValidationError
 from mindroom.workflow_runs.models import WorkflowRunState
 from tests.conftest import install_model_providers
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks import ToolEnvironmentContext, ToolResultTransformContext
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.registry import ToolRegistry
 
@@ -144,6 +147,88 @@ async def test_turn_tools_skills_and_hooks(tmp_path: Path, monkeypatch: pytest.M
     assert next(storage.rglob("after.txt")).read_text() == "greet:hello"
     if mode == "standard":
         assert "from hook" in _last_tool_result(reply)
+
+
+@pytest.mark.parametrize("linked_config", [False, True], ids=["no-config", "symlinked-config"])
+async def test_config_dir_resolves_relative_plugins_and_dotenv_and_merges_local_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    linked_config: bool,
+) -> None:
+    """A mapping-backed turn uses the config dir without putting configuration files into storage."""
+    config_dir, storage = tmp_path / "config", tmp_path / "state"
+    source = _plugin(config_dir / "greet")
+    with source.open("a") as handle:
+        handle.write("""\
+
+from mindroom.plugin_api import automation
+
+@automation('sample_check')
+def sample_check(ctx):
+    pass
+
+@hook('tool:after_call')
+async def active(ctx):
+    if ctx.tool_name == 'greet':
+        (ctx.state_root / 'active.txt').write_text(str(ctx.is_active()))
+""")
+    (config_dir / ".env").write_text("SAMPLE_LABEL=from-config\n")
+    config_file = config_dir / "config.yaml"
+    if linked_config:
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        target_file = target_dir / "config.yaml"
+        target_file.write_text("{}\n")
+        (target_dir / ".env").write_text("SAMPLE_LABEL=from-target\n")
+        config_file.symlink_to(target_file)
+        assert resolve_runtime_paths(config_path=config_file).env_value("SAMPLE_LABEL") == "from-target"
+    config = _config_for(source, "shell")
+    config["plugins"][0].update(path="./greet", required=True)
+
+    @hook("tool:environment", priority=200)
+    async def shell_label(ctx: ToolEnvironmentContext) -> None:
+        if ctx.function_name == "run_shell_command":
+            ctx.set_env("SAMPLE_GREETING", ctx.runtime_paths.env_value("SAMPLE_LABEL") or "missing")
+
+    @hook("tool:result_transform", priority=50, rooms=["!room:localhost"])
+    async def room_only(_ctx: ToolResultTransformContext) -> str:
+        return "must not run without a room"
+
+    @hook("tool:result_transform", priority=200)
+    async def decorate(ctx: ToolResultTransformContext) -> str | None:
+        if ctx.tool_name != "greet":
+            return None
+        return f"local:{ctx.result}"
+
+    provider = ScriptedProvider([[("greet", {}), ("run_shell_command", {"args": 'printf "%s" "$SAMPLE_GREETING"'})]])
+    provider.install(monkeypatch)
+    callbacks = (shell_label, room_only, decorate)
+    with pytest.raises(HeadlessConfigError, match="conflicts with a registered tool"):
+        validate_config(config, agent="coder", storage=storage, config_dir=config_dir, toolkits=[Toolkit(name="greet")])
+    validated = validate_config(config, agent="coder", storage=storage, config_dir=config_dir, hooks=callbacks)
+    result = await run_turn(
+        config,
+        agent="coder",
+        prompt="go",
+        storage=storage,
+        config_dir=config_dir,
+        hooks=callbacks,
+    )
+    assert result.completed
+    reply = provider.requests[1]
+    assert "local:greet:hello" in [message.content for message in reply.messages if message.role == "tool"]
+    assert "from-config" in _last_tool_result(reply)
+    assert (storage / "plugins" / "greet" / "active.txt").read_text() == "True"
+    assert not (storage / "config.yaml").exists()
+    assert not (storage / "config.yaml").is_symlink()
+    assert config_file.is_symlink() is linked_config
+    assert config_file.exists() is linked_config
+    paths = resolve_runtime_paths(config_path=config_file, config_dir=config_dir, storage_path=storage)
+    base = plugins.config_plugins(validated, paths).hooks
+    assert base.automations.get("sample_check") is not None
+    assert base.with_callbacks(callbacks).automations is base.automations
+    assert all(entry.plugin_name == "greet" for entry in base.hooks_for("tool:result_transform"))
 
 
 @pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
