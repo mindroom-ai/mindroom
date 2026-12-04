@@ -706,7 +706,7 @@ async def test_the_runtime_merges_team_memory_with_its_loaded_config_before_it_s
         pass
 
     steps: list[str] = []
-    startup_config = object()
+    startup_config = Config()
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
 
     def merge(_paths: object, config: object) -> None:

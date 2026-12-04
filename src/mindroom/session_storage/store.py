@@ -21,7 +21,7 @@ import threading
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import astuple, dataclass, fields, replace
+from dataclasses import astuple, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from itertools import islice
 from time import time
@@ -46,9 +46,11 @@ from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.session_storage.codec import RunColumns, decode_json, run_columns, run_kind, run_record
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import (
+    LOG_VERSION,
     NON_VISIBLE_RUN_STATUS_SQL,
     NON_VISIBLE_RUN_STATUS_VALUES,
     TableNames,
+    layout_version,
     quote_identifier,
     usage_upsert_sql,
 )
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
 
 # How long an operation waits for another connection's write lock on the database, its conversion included.
 BUSY_TIMEOUT_SECONDS = 30.0
+_PREPARED_READ_TIMEOUT_SECONDS = 1.0
 _NON_VISIBLE = frozenset(NON_VISIBLE_RUN_STATUS_VALUES)
 # The run-row columns a run's stored dict fills: ``RunColumns``' fields, in their order.
 _RECORD_COLUMNS = tuple(field.name for field in fields(RunColumns))
@@ -108,16 +111,16 @@ def connect_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sql
     return _verify_database_path(connection, path, expected)
 
 
-def _connect_read_only_by_name(path: Path) -> sqlite3.Connection | None:
+def _connect_read_only_by_name(path: Path, *, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection | None:
     """Open an existing database without following links at the database or its sessions directory."""
     expected = _expected_database_path(path)
-    if not path.is_file():
+    if not path.is_file(follow_symlinks=False):
         return None
     uri = f"file:{quote(str(path), safe='/')}?mode=ro"
     try:
-        connection = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
+        connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
     except sqlite3.OperationalError:
-        if not path.is_file():
+        if not path.is_file(follow_symlinks=False):
             return None
         raise
     return _verify_database_path(connection, path, expected)
@@ -139,6 +142,24 @@ def _verify_database_path(connection: sqlite3.Connection, path: Path, expected: 
     return connection
 
 
+def open_prepared_conversation_store(path: Path) -> ConversationStore | None:
+    """Read a current, unambiguous progress scope without creating, archiving or upgrading files."""
+    # Legacy progress identifies the scope directory, not the DB name. Another agent's DB can remain after removal.
+    if path.parent.is_dir(follow_symlinks=False) and any(
+        sibling.suffix == ".db" and sibling.name != path.name for sibling in path.parent.iterdir()
+    ):
+        msg = f"Ambiguous conversation database: {path.parent} contains a sibling .db entry"
+        raise ValueError(msg)
+    connection = _connect_read_only_by_name(path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+    if connection is None:
+        return None
+    with closing(connection):
+        if layout_version(connection, TableNames.of_database(path)) != LOG_VERSION:
+            msg = f"Conversation database is not at the current layout: {path}"
+            raise ValueError(msg)
+    return ConversationStore(path, read_only=True)
+
+
 @dataclass(frozen=True, slots=True)
 class ConversationStore:
     """One conversation database; it holds no connection, so there is nothing to close.
@@ -147,6 +168,7 @@ class ConversationStore:
     """
 
     path: Path
+    read_only: bool = field(default=False, kw_only=True)
 
     @property
     def names(self) -> TableNames:
@@ -160,7 +182,17 @@ class ConversationStore:
         A write takes the write lock first, so rules that read the log before writing see what they change. A read
         is one snapshot.
         """
-        with closing(connect_conversation_database(self.path)) as connection, begun(connection, write=write):
+        connection: sqlite3.Connection | None
+        if not self.read_only:
+            connection = connect_conversation_database(self.path)
+        else:
+            if write:
+                msg = "Cannot write through a read-only conversation store"
+                raise ValueError(msg)
+            connection = _connect_read_only_by_name(self.path, timeout=_PREPARED_READ_TIMEOUT_SECONDS)
+            if connection is None:
+                raise FileNotFoundError(self.path)
+        with closing(connection), begun(connection, write=write):
             yield connection
 
     def read_session_metadata(self, session_id: str) -> dict[str, Any] | None:
@@ -1475,6 +1507,7 @@ __all__ = [
     "flag_folded",
     "is_removed",
     "logged_runs",
+    "open_prepared_conversation_store",
     "persist_to",
     "report_created_row",
     "runs_without",

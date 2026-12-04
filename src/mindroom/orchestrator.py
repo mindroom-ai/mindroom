@@ -43,6 +43,7 @@ from mindroom.delegation.recovery import cancel_approval_delegations
 from mindroom.desktop.identity import controller_identity_for_live_bot
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.embeddings.embedder_health import check_embedder_health, handle_embedder_config_reload
+from mindroom.event_journal.legacy_ledger import import_all_legacy_ledger_files
 from mindroom.event_loop_stall import (
     EventLoopStallDetector,
     shorten_gil_switch_interval,
@@ -66,6 +67,7 @@ from mindroom.integrations import bind_integrations, unbind_integrations
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
+from mindroom.knowledge_graph.ingestion import migrate_legacy_knowledge_graph_ingestion_state
 from mindroom.knowledge_graph.runtime import KnowledgeGraphRuntime
 from mindroom.listening.service import ListeningService
 from mindroom.matrix.health import reset_matrix_sync_health
@@ -76,7 +78,9 @@ from mindroom.matrix_rtc.call_manager import preload_matrix_call_dependencies
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
 from mindroom.memory import MemoryAutoFlushService
+from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
+from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.plugin_lifecycle import PluginLifespans
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_activity import ActiveResponseIdentity
@@ -1579,6 +1583,7 @@ class _MultiAgentOrchestrator:
             msg = "Another MindRoom runtime is already using this event journal"
             raise PermanentStartupError(msg)
         self._journal_held = True
+        await import_all_legacy_ledger_files(store, storage_path=self.runtime_paths.storage_root)
         # Every bot follows the paused replies of its principal from these on.
         await store.load_approval_signals()
         # Each paused turn ends as its approval does: the approval's end is the one place every paused turn ends.
@@ -2259,6 +2264,9 @@ async def _run_runtime(  # noqa: C901, PLR0915
             # Before the API serves and before the homeserver answers, so the dashboard has this one load meanwhile.
             startup_config = await load_startup_config(runtime_paths, api_enabled=api)
             await migrate_team_memory(runtime_paths, startup_config)
+            await migrate_legacy_spotify_credentials(runtime_paths, startup_config)
+            await migrate_legacy_auto_flush_state(runtime_paths, startup_config)
+            await migrate_legacy_knowledge_graph_ingestion_state(runtime_paths, startup_config)
 
         logger.info("Starting orchestrator...")
         orchestrator = _MultiAgentOrchestrator(

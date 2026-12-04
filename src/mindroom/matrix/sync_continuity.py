@@ -8,13 +8,25 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.durable_write import write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
-from mindroom.matrix.legacy_sync_continuity import normalize_legacy_sync_continuity_payload
+from mindroom.matrix.legacy_sync_continuity import (
+    migrate_legacy_sync_continuity_records,
+    normalize_legacy_sync_continuity_payload,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
 
 _RECORD_VERSION = "mindroom-sync-continuity-v4"
+
+
+def migrate_legacy_sync_continuity_files(storage_root: Path) -> int:
+    """Converge legacy join fences using the current store's locked reader."""
+    return migrate_legacy_sync_continuity_records(
+        storage_root,
+        current_version=_RECORD_VERSION,
+        load_record=lambda root, stem: SyncContinuityStore(root, stem).load(),
+    )
 
 
 @dataclass(frozen=True)

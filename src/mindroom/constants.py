@@ -111,6 +111,12 @@ WORKER_RUNTIME_PATH_ENV_NAMES = frozenset(
 WORKSPACE_HOME_CONTRACT_ENV_NAMES = _WORKSPACE_HOME_IDENTITY_ENV_NAMES | WORKER_RUNTIME_PATH_ENV_NAMES
 
 
+def normalize_worker_dir_part(value: str) -> str:
+    """Normalize a worker key or agent name for the directory naming scheme."""
+    normalized = re.sub(r"[^a-zA-Z0-9._@+-]+", "_", value.strip()).strip("_")
+    return normalized or "worker"
+
+
 def workspace_home_identity_env(workspace: Path | str) -> dict[str, str]:
     """Build the workspace HOME identity env fragment."""
     workspace_text = str(workspace)
