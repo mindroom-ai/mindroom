@@ -136,9 +136,19 @@ class _ResponseLifecycleReservation:
             raise RuntimeError(msg)
         self._consumed = True
 
-    async def wait_until_acquired(self) -> None:
+    async def wait_until_acquired(
+        self,
+        *,
+        on_lock_wait: Callable[[], AbstractAsyncContextManager[object]] | None = None,
+    ) -> None:
         """Wait until this place owns its lifecycle lock: in the queue it reserved early, or else right here."""
-        await (self._acquire_task or self._acquire())
+        wait_cm = (
+            on_lock_wait()
+            if on_lock_wait is not None and not self._owns_lock and self._conversation.lock.locked()
+            else nullcontext()
+        )
+        async with wait_cm:
+            await (self._acquire_task or self._acquire())
 
     def _consume_notice(self) -> None:
         if self._notice is None:
@@ -875,13 +885,7 @@ class ResponseLifecycleCoordinator:
             conversation = reservation._conversation
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_wait_start")
-            wait_cm = (
-                on_lock_wait()
-                if on_lock_wait is not None and not reservation._owns_lock and conversation.lock.locked()
-                else nullcontext()
-            )
-            async with wait_cm:
-                await reservation.wait_until_acquired()
+            await reservation.wait_until_acquired(on_lock_wait=on_lock_wait)
             if pipeline_timing is not None:
                 pipeline_timing.mark("lock_acquired")
             # Keep any stop on an ingress notice that shares the re-armed lock-wait entry.

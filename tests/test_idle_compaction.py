@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from structlog.contextvars import get_contextvars, merge_contextvars
 from structlog.testing import capture_logs
 
+from mindroom import interactive
 from mindroom.active_runs import ActiveRunPublisher
 from mindroom.ai_policy import AIPolicyError
 from mindroom.bot import AgentBot
@@ -47,13 +48,21 @@ from mindroom.history.storage import latest_summary_row_id, read_scope_state, re
 from mindroom.history.summary_fork import clear_fork_frames, remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_COMPACTION_AFTER, CompactionHookContext, HookBindings, HookRegistry, hook
+from mindroom.hooks import (
+    EVENT_COMPACTION_AFTER,
+    EVENT_COMPACTION_BEFORE,
+    CompactionHookContext,
+    HookBindings,
+    HookRegistry,
+    hook,
+)
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
 from mindroom.llm.provider import Capabilities, ModelRequest
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.matrix.event_types import ACTIVE_RUNS_EVENT_TYPE
 from mindroom.message_target import MessageTarget
 from mindroom.native_compaction import (
     AFTER_CHECKPOINT_KEY,
@@ -76,6 +85,13 @@ from mindroom.thread_tags import RESOLVED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import BackgroundOutcome
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
+from mindroom.turn_origin import SenderKind, TurnIntent
+from mindroom.turns.facts import IngressFacts
+from mindroom.turns.interactive_selection import (
+    InteractiveSelectionDispatch,
+    InteractiveSelections,
+    InteractiveSelectionsDeps,
+)
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -102,7 +118,7 @@ from tests.response_runner_helpers import _plain_request
 from tests.tool_job_helpers import start_job, tool_job_runtime, wait_for_status
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Coroutine, Iterator
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
@@ -1111,18 +1127,25 @@ async def test_fork_failure_never_tries_a_cold_model(
 
 def _make_runner(
     case: _Environment,
-    *,
-    on_typing: Callable[[bool], None] | None = None,
-) -> tuple[ResponseRunner, ActiveRunPublisher]:
+) -> tuple[ResponseRunner, ActiveRunPublisher, list[list[str | None]], asyncio.Event]:
     client = case.bot.client
+    published: list[list[str | None]] = []
+    state_written = asyncio.Event()
 
-    async def room_typing(room_id: str, typing: bool, _timeout_ms: int) -> nio.RoomTypingResponse:
-        if on_typing is not None:
-            on_typing(typing)
-        return nio.RoomTypingResponse(room_id)
+    async def room_put_state(
+        *,
+        room_id: str,
+        event_type: str,
+        content: dict[str, Any],
+        state_key: str,
+    ) -> nio.RoomPutStateResponse:
+        assert (room_id, event_type, state_key) == (_ROOM, ACTIVE_RUNS_EVENT_TYPE, "@mindroom_agent:example.org")
+        published.append([entry["thread_id"] for entry in content["threads"]])
+        state_written.set()
+        return nio.RoomPutStateResponse("$state", room_id)
 
-    client.room_typing = AsyncMock(side_effect=room_typing)
-    client.room_put_state_event = AsyncMock(return_value=nio.RoomPutStateResponse("$state", _ROOM))
+    client.room_typing = AsyncMock(return_value=nio.RoomTypingResponse(_ROOM))
+    client.room_put_state = AsyncMock(side_effect=room_put_state)
     publisher = ActiveRunPublisher(get_client=lambda: client, user_id="@mindroom_agent:example.org")
     deps = SimpleNamespace(
         agent_name="agent",
@@ -1138,7 +1161,7 @@ def _make_runner(
     runner = runner_for(cast("Any", deps))
     runner.lifecycle_coordinator = case.bot.lifecycle
     runner.active_runs = publisher
-    return runner, publisher
+    return runner, publisher, published, state_written
 
 
 @pytest.mark.asyncio
@@ -1177,48 +1200,39 @@ async def test_inflight_summary_cannot_overwrite_changed_history_or_bypass_block
     assert case.bot.response_admission_gate.close_if_idle()
 
 
+def _pause_idle_model(case: _Environment, summary: str) -> tuple[asyncio.Event, asyncio.Event]:
+    in_request, release_idle = asyncio.Event(), asyncio.Event()
+
+    async def pause() -> None:
+        in_request.set()
+        await release_idle.wait()
+
+    case.model.turns[:] = [[Await(pause), *summary_steps(summary)]]
+    case.note()
+    case.now += 204
+    return in_request, release_idle
+
+
 @pytest.mark.asyncio
 async def test_human_reply_waits_on_idle_compaction_with_waiter_owned_cue_and_idle_badge(
     idle_compaction_env: _Environment,
 ) -> None:
-    """Idle compaction stays silent while holding the lock; an arriving visible reply waits with Working + typing."""
+    """Idle compaction stays silent under lock; an arriving visible human reply publishes Working without typing I/O."""
     case = idle_compaction_env
     store = case.seed()
-    in_request, release_idle, reply_started, typing_started = (
-        asyncio.Event(),
-        asyncio.Event(),
-        asyncio.Event(),
-        asyncio.Event(),
-    )
-    runner, publisher = _make_runner(case, on_typing=lambda active: typing_started.set() if active else None)
-
-    async def pause_idle() -> None:
-        in_request.set()
-        await release_idle.wait()
-
-    case.model.turns[:] = [[Await(pause_idle), *summary_steps("Compacted project summary.")]]
-    case.note()
-    case.now += 204
+    in_request, release_idle = _pause_idle_model(case, "Compacted project summary.")
+    reply_started = asyncio.Event()
+    runner, publisher, published, state_written = _make_runner(case)
 
     visible_req = _plain_request(_TARGET, source_event_id="$user-msg")
-    quiet_origin = replace(visible_req.response_envelope.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
-    assert all(
-        runner._lock_wait_indicator(req) is None
-        for req in (
-            replace(visible_req, participation=ParticipationConfig()),
-            replace(visible_req, contact=cast("Any", (SimpleNamespace(), "a"))),
-            replace(visible_req, response_envelope=replace(visible_req.response_envelope, origin=quiet_origin)),
-        )
-    )
 
     recorder, notice = ReplyCompactions(), RecordingCompactionLifecycle()
     cue_released_before_turn: list[bool] = []
 
     async def run_reply() -> Owned:
         reply_started.set()
-        typing_states = [call.args[1] for call in case.bot.client.room_typing.await_args_list]
         cue_released_before_turn.append(
-            publisher.active_thread_ids_for_room(_ROOM) == frozenset() and typing_states == [True, False],
+            publisher.active_thread_ids_for_room(_ROOM) == frozenset() and case.bot.client.room_typing.await_count == 0,
         )
         await prepare_history_for_run_for_test(
             agent_name="agent",
@@ -1240,18 +1254,23 @@ async def test_human_reply_waits_on_idle_compaction_with_waiter_owned_cue_and_id
             assert case.bot.lifecycle._conversation_for(_TARGET).lock.locked()
             # Idle compaction itself emits zero Matrix messages, zero Working state, and zero typing.
             assert publisher.active_thread_ids_for_room(_ROOM) == frozenset()
+            assert published == []
             assert (case.bot.client.room_typing.await_count, case.bot.client.room_send.await_count) == (0, 0)
 
             reply_task = asyncio.create_task(
                 runner._run_locked_response_lifecycle(visible_req, response_kind="ai", locked_operation=run_reply),
             )
-            await typing_started.wait()
+            await state_written.wait()
             assert not reply_started.is_set()
             assert not idle_task.done()
             assert publisher.active_thread_ids_for_room(_ROOM) == frozenset({_THREAD})
+            assert published == [[_THREAD]]
+            assert case.bot.client.room_typing.await_count == 0
 
+            state_written.clear()
             release_idle.set()
             await asyncio.gather(idle_task, reply_task)
+            await state_written.wait()
     finally:
         release_idle.set()
         publisher.cancel()
@@ -1259,11 +1278,210 @@ async def test_human_reply_waits_on_idle_compaction_with_waiter_owned_cue_and_id
     summary, entries = _stored(store).summary, recorder.content()
     assert reply_started.is_set()
     assert cue_released_before_turn == [True]
+    assert published == [[_THREAD], []]
+    assert case.bot.client.room_typing.await_count == 0
     assert summary is not None
     assert summary.text == "Compacted project summary."
     assert entries is not None
     assert [entry["mode"] for entry in entries] == ["idle"]
     assert not notice.events
+    assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
+    assert case.bot.response_admission_gate.close_if_idle()
+
+
+@pytest.mark.asyncio
+async def test_non_human_turn_waiting_on_idle_compaction_does_not_publish_working(
+    idle_compaction_env: _Environment,
+) -> None:
+    """Managed-bot and non-human turns waiting on a busy conversation lock must not publish Working."""
+    case = idle_compaction_env
+    case.seed()
+    in_request, release_idle = _pause_idle_model(case, "Compacted summary.")
+    bot_started = asyncio.Event()
+    runner, publisher, published, _ = _make_runner(case)
+
+    base_req = _plain_request(_TARGET, source_event_id="$bot-msg")
+    bot_origin = replace(
+        base_req.response_envelope.origin,
+        requester_kind=SenderKind.MANAGED_ENTITY,
+        requester_id="@mindroom_other:example.org",
+    )
+    bot_req = replace(base_req, response_envelope=replace(base_req.response_envelope, origin=bot_origin))
+    quiet_origin = replace(base_req.response_envelope.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    scheduled_origin = replace(base_req.response_envelope.origin, intent=TurnIntent.SCHEDULED_FIRE)
+    assert bot_origin.active_human_requester_id is None
+    assert all(
+        runner._lock_wait_indicator(req) is None
+        for req in (
+            bot_req,
+            replace(base_req, participation=ParticipationConfig()),
+            replace(base_req, contact=cast("Any", (SimpleNamespace(), "a"))),
+            replace(base_req, response_envelope=replace(base_req.response_envelope, origin=quiet_origin)),
+            replace(base_req, response_envelope=replace(base_req.response_envelope, origin=scheduled_origin)),
+        )
+    )
+
+    async def run_bot_turn() -> Owned:
+        bot_started.set()
+        return Owned()
+
+    idle_task = asyncio.create_task(case.due())
+    try:
+        async with asyncio.timeout(5):
+            await in_request.wait()
+            bot_task = asyncio.create_task(
+                runner._run_locked_response_lifecycle(bot_req, response_kind="ai", locked_operation=run_bot_turn),
+            )
+            await asyncio.sleep(0.02)
+            assert not bot_started.is_set()
+            assert publisher.active_thread_ids_for_room(_ROOM) == frozenset()
+            assert published == []
+            assert case.bot.client.room_typing.await_count == 0
+
+            release_idle.set()
+            await asyncio.gather(idle_task, bot_task)
+    finally:
+        release_idle.set()
+        publisher.cancel()
+
+    assert bot_started.is_set()
+    assert published == []
+    assert case.bot.client.room_typing.await_count == 0
+    assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
+    assert case.bot.response_admission_gate.close_if_idle()
+
+
+@pytest.mark.asyncio
+async def test_interactive_selection_waiting_on_idle_compaction_publishes_working(
+    idle_compaction_env: _Environment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interactive selections publish Working while waiting on conversation.lock held by idle compaction."""
+    case = idle_compaction_env
+    case.seed()
+    in_request, release_idle = _pause_idle_model(case, "Compacted summary.")
+    selection_handled = asyncio.Event()
+    runner, publisher, published, state_written = _make_runner(case)
+
+    tracked_tasks: list[asyncio.Task[None]] = []
+    cue_released_on_acquire: list[bool] = []
+
+    def track_inbox(coro: Coroutine[Any, Any, None], **_kw: object) -> None:
+        tracked_tasks.append(asyncio.create_task(coro))
+
+    runner.inbox = cast("Any", SimpleNamespace(track_inbox_response=track_inbox))
+    selections = InteractiveSelections(
+        InteractiveSelectionsDeps(
+            logger=cast("Any", Mock()),
+            runtime_paths=case.paths,
+            agent_name="agent",
+            resolver=cast("Any", Mock()),
+            normalizer=cast("Any", Mock()),
+            ingress=cast("Any", Mock()),
+            response_runner=runner,
+            delivery_gateway=cast("Any", Mock()),
+            turn_store=cast(
+                "Any",
+                SimpleNamespace(
+                    attach_response_context=lambda record, **_kw: record,
+                    response_history_scope=lambda _action: SimpleNamespace(),
+                    response_recovery_ready=lambda _turn: True,
+                ),
+            ),
+            visible_responses=cast("Any", Mock()),
+            retry_dispatch_sources=Mock(),
+            settle_dispatch_sources=AsyncMock(),
+            dispatch_source_is_terminal=AsyncMock(return_value=False),
+            active_runs=publisher,
+            can_publish_active_run=lambda _room_id: True,
+        ),
+    )
+
+    async def handle_selection(*_args: object, **_kwargs: object) -> bool:
+        selection_handled.set()
+        cue_released_on_acquire.append(publisher.active_thread_ids_for_room(_ROOM) == frozenset())
+        return True
+
+    monkeypatch.setattr(selections, "_handle_interactive_selection", handle_selection)
+    room = nio.MatrixRoom(_ROOM, "@mindroom_agent:example.org")
+    dispatch = InteractiveSelectionDispatch(
+        selection=interactive.InteractiveSelection("$q1", "Choose", "1", "A", "a", _THREAD),
+        response_target=_TARGET,
+    )
+    facts = IngressFacts(
+        physical_sender="@user:example.org",
+        source_kind="message",
+        lane_requester_id="@user:example.org",
+    )
+
+    idle_task = asyncio.create_task(case.due())
+    try:
+        async with asyncio.timeout(5):
+            await in_request.wait()
+            await selections._start_interactive_selection(room, dispatch, facts=facts, source_event_id="$sel-1")
+            await state_written.wait()
+            assert not selection_handled.is_set()
+            assert not idle_task.done()
+            assert publisher.active_thread_ids_for_room(_ROOM) == frozenset({_THREAD})
+            assert published == [[_THREAD]]
+            assert case.bot.client.room_typing.await_count == 0
+
+            state_written.clear()
+            release_idle.set()
+            await asyncio.gather(idle_task, *tracked_tasks)
+            await state_written.wait()
+    finally:
+        release_idle.set()
+        publisher.cancel()
+
+    assert selection_handled.is_set()
+    assert cue_released_on_acquire == [True]
+    assert published == [[_THREAD], []]
+    assert case.bot.client.room_typing.await_count == 0
+    assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
+    assert case.bot.response_admission_gate.close_if_idle()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm_idle", ["text", "native"], indirect=True)
+@pytest.mark.parametrize("reason", ["shutdown", "disabled"])
+async def test_idle_aborts_before_write_when_stopped_or_disabled_during_before_hook(
+    warm_idle: _WarmIdle,
+    reason: str,
+) -> None:
+    """Revalidation after compaction:before aborts commit if shutdown or live idle opt-out happened during the hook."""
+    case, store, _, route = warm_idle
+    before_called: list[bool] = []
+    after_called: list[bool] = []
+
+    @hook(EVENT_COMPACTION_BEFORE)
+    async def before(_ctx: CompactionHookContext) -> None:
+        before_called.append(True)
+        if reason == "shutdown":
+            case.bot.accepting_work = False
+        else:
+            compaction = case.config.defaults.compaction
+            assert compaction is not None
+            assert compaction.idle is not None
+            compaction.idle.enabled = False
+
+    @hook(EVENT_COMPACTION_AFTER)
+    async def after(_ctx: CompactionHookContext) -> None:
+        after_called.append(True)
+
+    case.bot.hooks = HookBindings(registry=HookRegistry.from_plugins([_plugin("idle-recheck", [before, after])]))
+    case.note()
+    case.now += 204
+    await case.due()
+
+    session = _stored(store)
+    assert before_called == [True]
+    assert after_called == []
+    if route is None:
+        assert session.summary is None
+    else:
+        assert not after_checkpoint_items(session.runs[-1].messages[-1], route)
+    assert read_scope_state(session).pending_idle_compaction is None
     assert not case.bot.lifecycle.is_conversation_busy(_ROOM, _THREAD)
     assert case.bot.response_admission_gate.close_if_idle()
 

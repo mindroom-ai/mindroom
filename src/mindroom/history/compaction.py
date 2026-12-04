@@ -426,11 +426,12 @@ async def commit_compaction(
     write: Callable[[ConversationStore], bool],
     on_commit: Callable[[], None] | None = None,
     reload_session: ConversationSession | None = None,
+    before_commit: Callable[[], None] | None = None,
     hook_mode: CompactionMode | None = None,
     hook_run_count: int | None = None,
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]] | None = None,
 ) -> CompactionOutcome:
-    """Emit before-hook, commit once, drain reporting cleanly before releasing the lock, and return the outcome."""
+    """Emit before-hook, revalidate, commit once, drain reporting cleanly under the lock, and return the outcome."""
     effective_hook_mode = outcome.mode if hook_mode is None else hook_mode
     workspace_root = await emit_compaction_hook(
         event_name=EVENT_COMPACTION_BEFORE,
@@ -441,6 +442,8 @@ async def commit_compaction(
         kind=kind,
         mode=effective_hook_mode,
     )
+    if before_commit is not None:
+        before_commit()
 
     async def commit_and_report() -> CompactionOutcome:
         appended, _ = await _execute_storage_write(storage, write, reload_session=reload_session)
@@ -527,7 +530,13 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
     previous_summary = current_summary_text(persisted_session)
     remaining = list(runs)
 
-    async def _write(chunk: SummaryChunk, basis: StoredPrefixProof, remaining_after: Sequence[AnyRunRecord]) -> bool:
+    async def _write(
+        chunk: SummaryChunk,
+        basis: StoredPrefixProof,
+        remaining_after: Sequence[AnyRunRecord],
+        *,
+        is_terminal: bool,
+    ) -> bool:
         nonlocal last_chunk, previous_summary, remaining
         appended, cancelled = await _execute_storage_write(
             storage,
@@ -552,14 +561,10 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
         else:
             remaining = []
         if cancelled is not None:
-            # Drain terminal reporting only for a committed idle write or completed final chunk;
-            # an unfinished foreground /compact stays queued for recovery after restart/reload.
-            if fork_only or not remaining:
-                await run_coroutine_until_complete(report(chunk, len(runs) - len(remaining)))
             raise cancelled
         await after_persist(chunk, len(runs) - len(remaining), remaining)
-        if not remaining:
-            await run_coroutine_until_complete(report(chunk, len(runs)))
+        if is_terminal:
+            await report(chunk, len(runs) - len(remaining))
         return True
 
     while remaining:
@@ -594,13 +599,17 @@ async def _rewrite_working_session_for_compaction(  # noqa: C901
         remaining_after = remaining[len(chunk.included_runs) :]
         summarizer.check_request_allowed()
         await before_persist(chunk.included_runs)
-        commit = _write(chunk, basis, remaining_after)
-        if fork_only or not remaining_after:
+        summarizer.check_request_allowed()
+        is_terminal = fork_only or not remaining_after
+        commit = _write(chunk, basis, remaining_after, is_terminal=is_terminal)
+        if is_terminal:
             commit = run_coroutine_until_complete(commit)
         if not await commit:
             _stop_compaction(ConversationChangedError(), persisted_session.session_id, scope, compacted_run_count)
             break
-    if remaining and last_chunk is not None:
+        if is_terminal:
+            break
+    if remaining and last_chunk is not None and not fork_only:
         await run_coroutine_until_complete(report(last_chunk, len(runs) - len(remaining)))
 
 

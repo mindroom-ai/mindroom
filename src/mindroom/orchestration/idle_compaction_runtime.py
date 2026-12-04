@@ -278,7 +278,9 @@ class IdleCompactionService:
         def before_request() -> None:
             # The provider is bound to this config, including its AI policy and model destination.
             if (
-                self._pending.get(key) is not candidate
+                not bot.running
+                or not bot.accepting_work
+                or self._pending.get(key) is not candidate
                 or self.config_provider() is not config
                 or _enabled_history(config, entity) is None
             ):

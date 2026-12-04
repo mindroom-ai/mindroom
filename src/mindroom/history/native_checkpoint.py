@@ -310,6 +310,7 @@ async def compact_native_scope(
             checkpoint=checkpoint,
         ),
         reload_session=session,
+        before_commit=before_request,
         hook_run_count=None,
         complete=complete,
     )

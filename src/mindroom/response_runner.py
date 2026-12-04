@@ -696,20 +696,16 @@ class ResponseRunner:
         self,
         request: ResponseRequest,
     ) -> Callable[[], AbstractAsyncContextManager[object]] | None:
-        """Show Working and typing only while a visible human reply waits on a busy conversation lock."""
-        if request.quiet or request.participation is not None or request.contact is not None:
+        """Show Working only while a visible human reply waits on a busy conversation lock."""
+        if (
+            self.active_runs is None
+            or request.quiet
+            or request.participation is not None
+            or request.contact is not None
+            or request.response_envelope.origin.active_human_requester_id is None
+        ):
             return None
-        if (client := self.deps.runtime.client) is not None:
-            return partial(
-                response_typing_indicator,
-                client,
-                request,
-                response_run_id=None,
-                active_runs=self.active_runs,
-            )
-        if self.active_runs is not None:
-            return partial(self.active_runs.track, request.room_id, request.thread_id)
-        return None
+        return partial(self.active_runs.track, request.room_id, request.thread_id)
 
     async def _run_locked_ending_span(
         self,
