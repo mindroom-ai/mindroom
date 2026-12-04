@@ -172,6 +172,49 @@ async def test_stdio_mcp_reaps_a_server_that_ignores_eof_and_sigterm(tmp_path: P
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX signals")
+@pytest.mark.parametrize("phase", ["eof", "sigterm"])
+async def test_stdio_mcp_default_timeout_preserves_the_sdk_grace_periods(
+    tmp_path: Path,
+    mcp_script: Path,
+    phase: str,
+) -> None:
+    """Allow slow cooperative exits without escalating past EOF or SIGTERM unnecessarily."""
+    shutdown = textwrap.dedent("""\
+        def finish():
+            time.sleep(1.8)
+            Path(pidfile).with_suffix(".exited").touch()
+            sys.exit(0)
+
+        def handle_sigterm(*_):
+            Path(pidfile).with_suffix(".terminated").touch()
+            if value == "sigterm":
+                finish()
+
+        signal.signal(signal.SIGTERM, handle_sigterm)
+        server.run()
+        if value == "eof":
+            finish()
+        while True:
+            signal.pause()
+        """)
+    mcp_script.write_text("import signal\nimport time\n" + mcp_script.read_text().replace("server.run()", shutdown))
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = validate_config_with_runtime({"mcp_servers": {"echo": _stdio(mcp_script, pidfile, phase)}}, paths)
+    manager = MCPServerManager(paths)
+    try:
+        await manager.sync_servers(config)
+        assert manager.get_catalog("echo").tools
+    finally:
+        await manager.shutdown()
+
+    _assert_process_gone(pidfile)
+    assert pidfile.with_suffix(".exited").exists()
+    assert pidfile.with_suffix(".terminated").exists() == (phase == "sigterm")
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pipe and process-group semantics")
 async def test_stdio_mcp_closes_stdout_without_waiting_for_an_inheriting_helper(
     tmp_path: Path,

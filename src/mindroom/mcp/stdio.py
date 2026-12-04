@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 # As in the MCP SDK, cap the EOF and TERM waits even when the overall budget is large.
 _MAX_GRACE_SECONDS = 2.0
+_MAX_REAP_RESERVE_SECONDS = 0.5
 _EXIT_POLL_SECONDS = 0.01
 _PIPE_ERRORS = (anyio.ClosedResourceError, anyio.BrokenResourceError, OSError)
 
@@ -117,15 +118,17 @@ async def _stop_stdio_process(
     try:
         with suppress(*_PIPE_ERRORS):
             await stdin.aclose()
-        # Reserve time for both escalating the process group and reaping after the hard kill.
+        # Reserve time to reap after SIGKILL without shortening the SDK's grace periods on ordinary closes.
         now = loop.time()
-        eof_deadline = now + min(_MAX_GRACE_SECONDS, max(0.0, deadline - now) / 3)
+        remaining = max(0.0, deadline - now)
+        reap_reserve = min(_MAX_REAP_RESERVE_SECONDS, remaining / 3)
+        eof_deadline = now + min(_MAX_GRACE_SECONDS, (remaining - reap_reserve) / 2)
         if not await _wait_for_process_exit(process, eof_deadline):
             if sys.platform == "win32":
                 await terminate_windows_process_tree(process)
             else:
                 assert isinstance(process, Process)
-                term_grace = min(_MAX_GRACE_SECONDS, max(0.0, deadline - loop.time()) / 2)
+                term_grace = min(_MAX_GRACE_SECONDS, max(0.0, deadline - loop.time() - reap_reserve))
                 await terminate_posix_process_tree(process, term_grace)
             await _wait_for_process_exit(process, deadline)
     finally:
