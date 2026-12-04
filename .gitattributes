@@ -2,7 +2,6 @@
 src/mindroom/desktop/browser_extension/icons/*.png -filter -diff -merge binary
 assets/logo/*.svg linguist-generated=true
 assets/logo/app-glass-material.svg linguist-generated=false
-assets/logo/menu-bar.svg linguist-generated=false
 assets/logo/*.svgz binary linguist-generated=true
 frontend/public/logo.svg linguist-generated=true
 macos/MindRoom/Sources/MindRoom/Resources/logo.svg linguist-generated=true
