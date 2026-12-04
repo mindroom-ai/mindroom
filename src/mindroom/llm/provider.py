@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from mindroom.llm.errors import incomplete_stream_error
+from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, incomplete_stream_error
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
@@ -329,6 +329,9 @@ class ModelSelected:
     identity: ModelIdentity
     model_name: str
     capabilities: Capabilities
+    fallback_from_model: str | None = None
+    fallback_reason: str | None = None
+    fallback_provider: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -410,6 +413,7 @@ class StreamTracker:
     model_name: str | None = None
     capabilities: Capabilities | None = None
     answered: bool = False
+    login_fallback: ModelSelected | None = None
     reported: ReportedUsage = field(default_factory=ReportedUsage)
     prior_usage: list[tuple[ModelIdentity, MessageMetrics]] = field(default_factory=list)
 
@@ -423,6 +427,7 @@ class StreamTracker:
             self.model_name = event.model_name
             self.capabilities = event.capabilities
             self.answered = False
+            self.login_fallback = event if event.fallback_reason == PROVIDER_LOGIN_REQUIRED else None
         elif isinstance(event, UsageReported):
             self.reported.observe(event)
         elif isinstance(event, TextDelta | ReasoningDelta | ToolCallReady | TurnCompleted):

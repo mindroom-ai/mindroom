@@ -14,7 +14,13 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from mindroom.llm.errors import ProviderError, ProviderUnavailable, fails_over
+from mindroom.llm.errors import (
+    PROVIDER_LOGIN_REQUIRED,
+    AuthenticationFailed,
+    ProviderError,
+    ProviderUnavailable,
+    fails_over,
+)
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     DeferredTools,
@@ -209,7 +215,7 @@ def _in_turn(
     return [member for member in members if member not in cooling] + cooling
 
 
-async def fallback_stream(
+async def fallback_stream(  # noqa: C901 - one linear loop over attempts and their stream events
     inner: ModelProvider,
     request: ModelRequest,
     *,
@@ -232,6 +238,7 @@ async def fallback_stream(
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
+    login_failure: tuple[str, str | None] | None = None
     for member in members:
         is_fallback = member is not primary
         target = (
@@ -246,7 +253,15 @@ async def fallback_stream(
         committed = False
         usage = ReportedUsage()
         try:
-            yield ModelSelected(identity=provider.identity, model_name=member.name, capabilities=provider.capabilities)
+            from_model, from_provider = login_failure if is_fallback and login_failure is not None else (None, None)
+            yield ModelSelected(
+                identity=provider.identity,
+                model_name=member.name,
+                capabilities=provider.capabilities,
+                fallback_from_model=from_model,
+                fallback_reason=PROVIDER_LOGIN_REQUIRED if from_model is not None else None,
+                fallback_provider=from_provider,
+            )
             events = provider.stream(sent)
             async with closing_async_stream(events):
                 async for event in events:
@@ -267,6 +282,8 @@ async def fallback_stream(
             if committed or not can_fail_over:
                 raise
             failure = (member.name, error)
+            if isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
+                login_failure = login_failure or (member.name, error.provider)
         else:
             _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
             return

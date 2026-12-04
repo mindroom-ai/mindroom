@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from mindroom.media_inputs import MediaInputs
     from mindroom.owner_run_options import OwnerRun
     from mindroom.participation import ParticipationGate
+    from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
@@ -613,6 +614,7 @@ class CompletedAttempt:
     # attempts' (``TurnRunState.prior_usage``). Building prices the usage, so only a reader of it calls this.
     build_run_metadata: Callable[[], dict[str, Any]] | None = None
     status: RunStatus = RunStatus.completed
+    login_fallback: FallbackLoginNotice | None = None
 
 
 @dataclass(frozen=True)

@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.spec import RunContext
     from mindroom.agent_loop.tools import NestedToolHost, PreparedTools, ToolBatch
-    from mindroom.llm.provider import ModelIdentity, ModelProvider, StopReason, StreamEvent, ToolSpec
+    from mindroom.llm.provider import ModelIdentity, ModelProvider, ModelSelected, StopReason, StreamEvent, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import MessageMetrics, RunMetrics
     from mindroom.tool_system.invocation import ToolMiddleware
@@ -203,6 +203,7 @@ class LoopHooks:
       calls change — on mid-request ``UsageReported`` events (with a non-mutating projected state), after a completed
       turn is accepted, after a tool batch is recorded, and after a cut-off request's usage is kept. Errors raised by
       this telemetry hook are logged and ignored so they never disrupt a run.
+    - ``on_login_fallback``: reports the selected model once its login fallback actually completed a model turn.
     - ``on_loop_end``: called once when the loop ends without an exception, with the final state and the last
       request as sent, minus its run-local sink, when any was (the skill review's capture).
     """
@@ -219,6 +220,7 @@ class LoopHooks:
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
     on_usage_updated: TurnProgressHook | None = None
     on_loop_end: LoopEndHook | None = None
+    on_login_fallback: Callable[[ModelSelected], None] | None = None
 
 
 NO_HOOKS = LoopHooks()
@@ -340,6 +342,8 @@ async def run_model_loop(  # noqa: C901, PLR0912
         message = turn.message
         earlier_prose = earlier_prose or started_prose or bool(message.get_content_string().strip())
         _accept_turn(message, state, progress, tracker)
+        if hooks.on_login_fallback is not None and tracker.login_fallback is not None:
+            hooks.on_login_fallback(tracker.login_fallback)
         _notify_usage_updated(hooks, state)
         await _after_turn(hooks, state, request, message)
         if not message.tool_calls:

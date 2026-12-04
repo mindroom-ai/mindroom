@@ -891,6 +891,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
     "mindroom.constants",
@@ -5887,6 +5888,8 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
+    "mindroom.providers.login_notices",
+    "mindroom.requester_identity",
     "mindroom.matrix.provenance",
     "mindroom.teams.formation",
     "mindroom.ai_policy",
@@ -10395,6 +10398,10 @@ depends_on = [
     "mindroom.providers.openai.settings",
     "mindroom.providers.wire_options",
 ]
+
+[[modules]]
+path = "mindroom.providers.login_notices"
+depends_on = ["mindroom.origins"]
 
 [[modules]]
 path = "mindroom.providers.pipeline"
@@ -19395,6 +19402,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.error_handling"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.ai_policy",
     "mindroom.failure_text",
     "mindroom.llm",

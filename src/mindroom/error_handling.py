@@ -11,6 +11,7 @@ from mindroom.failure_text import failure_text
 from mindroom.llm.errors import (
     CONNECTION_ERROR,
     MISSING_API_KEY,
+    PROVIDER_LOGIN_REQUIRED,
     QUOTA_EXHAUSTED,
     STREAM_STALLED,
     TOKENS_PER_MINUTE,
@@ -24,6 +25,7 @@ from mindroom.llm.errors import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url
+from mindroom.providers.login_notices import connections_model_accounts_url
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
 from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.tool_system.runtime_context import current_execution_identity
@@ -365,6 +367,14 @@ def describe_reply_error(
             "Choose another model (/model list) or revise the prompt."
         )
         code = safe_provider_code
+    elif isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
+        kind = "authentication_failed"
+        provider_name = "Codex"
+        title = f"{provider_name} sign-in required"
+        url = connections_model_accounts_url(runtime_paths)
+        location = f"MindRoom Connections ({url})" if url else "MindRoom Connections"
+        summary = f"Connect your {provider_name} account in {location}, then retry."
+        safe_error = ""
     elif needs_provider_key(error):
         kind = "missing_api_key"
         title = "No AI provider key configured"

@@ -82,6 +82,11 @@ from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.login_notices import (
+    claim_disconnected_notice,
+    connections_model_accounts_url,
+    format_fallback_login_notice,
+)
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, Segment
 from mindroom.reply_scope import (
     ClaimRefused,
@@ -122,6 +127,7 @@ from mindroom.reply_turn.request import (
     response_typing_indicator,
 )
 from mindroom.reply_turn.workflow import stream_workflow_reply
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import (
     PausedAttempt,
@@ -195,6 +201,7 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
+    from mindroom.response_turn import CompletedAttempt
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -2432,7 +2439,14 @@ class ResponseRunner:
                 recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
+        completed_attempt: CompletedAttempt | None = None
+
+        def capture_completion(attempt: CompletedAttempt) -> None:
+            nonlocal completed_attempt
+            completed_attempt = attempt
+
         sinks = TurnSinks(
+            on_completed=capture_completion,
             turn_recorder=recorder,
             run_metadata_collector=run_metadata_content,
             on_model_resolved=note_resolved_model,
@@ -2498,7 +2512,45 @@ class ResponseRunner:
                 tool_trace=outcome.tool_trace,
                 extra_content=outcome.extra_content,
             )
+        await self._maybe_send_login_notice(turn, outcome, completed_attempt)
         return outcome
+
+    async def _maybe_send_login_notice(
+        self,
+        turn: _LockedTurn,
+        outcome: FinalDeliveryOutcome,
+        attempt: CompletedAttempt | None,
+    ) -> None:
+        request = turn.request
+        if (
+            attempt is None
+            or (notice := attempt.login_fallback) is None
+            or not outcome.delivered_substantive_content
+            or request.quiet
+            or request.participation is not None
+            or not request.response_envelope.origin.may_answer_interactive_prompt
+        ):
+            return
+        config, paths = self.deps.runtime.config, self.deps.runtime_paths
+        owner = canonical_human_requester_id(turn.execution_identity.requester_id, config, paths)
+        if owner is None or not claim_disconnected_notice(paths.storage_root, owner, notice.provider):
+            return
+        label, _provider = model_error_labels(model_payload(config, notice.fallback_model))
+        body = format_fallback_login_notice(
+            notice,
+            fallback_label=label or notice.fallback_model,
+            connections_url=connections_model_accounts_url(paths),
+        )
+        with suppress(Exception):  # A notice must never turn a delivered answer into a failure.
+            await self.deps.delivery_gateway.send_text(
+                SendTextRequest(
+                    turn.runtime.tool_context.target,
+                    body,
+                    provenance=UNRESTRICTED_OUTPUT,
+                    skip_mentions=True,
+                    extra_content={"msgtype": "m.notice"},
+                ),
+            )
 
     async def _deliver_streamed(
         self,

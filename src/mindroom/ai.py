@@ -85,6 +85,7 @@ from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import NO_OWNER_EFFECTS, resolve_owner_run, restore_owner_run
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.login_notices import FallbackLoginNotice
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.redaction import redact_sensitive_text
@@ -154,7 +155,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
     from mindroom.media_inputs import MediaInputs
@@ -301,6 +302,16 @@ class _StreamingAttemptState:
     finished: bool = False
     first_token_logged: bool = False
     error: Exception | None = None
+    login_fallback: FallbackLoginNotice | None = None
+
+    def note_login_fallback(self, selected: ModelSelected) -> None:
+        """Remember a completed model turn that used fallback after a sign-in failure."""
+        if selected.fallback_provider is not None and selected.fallback_from_model is not None:
+            self.login_fallback = FallbackLoginNotice(
+                selected.fallback_provider,
+                selected.fallback_from_model,
+                selected.model_name,
+            )
 
     @property
     def pending_tools(self) -> list[Any]:
@@ -631,6 +642,7 @@ async def _start_agent_run(
     terminal: TerminalRecord[RunRecord],
     include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
+    on_login_fallback: Callable[[ModelSelected], None] | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Run one attempt on the agent loop, storing its terminal record where the turn's scope stores.
 
@@ -657,7 +669,10 @@ async def _start_agent_run(
         ),
     )
     spec = prepared.spec
-    hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
+    hooks = replace(
+        _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated),
+        on_login_fallback=on_login_fallback if run_context.turn.delegation_depth == 0 else None,
+    )
     if build.surface.mode == "minimal":
         spec, hooks = await minimal_attempt(
             build,
@@ -1552,6 +1567,7 @@ async def _stream_agent_attempt_chunks(
                 terminal=state.terminal,
                 include_folded_tool_outputs=include_folded_tool_outputs,
                 on_usage_updated=on_usage_updated,
+                on_login_fallback=state.note_login_fallback,
             )
         events = stream_with_llm_request_log_context(run_events, request_context=request_context)
         chunks = _process_stream_events(
@@ -1789,6 +1805,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         yield AttemptResolved(
             CompletedAttempt(
                 status=final_status,
+                login_fallback=state.login_fallback,
                 replayable_text=state.assistant_text or final_text,
                 has_visible_content=bool(state.assistant_text or final_text),
                 is_empty=_is_empty_reply(state, record),
