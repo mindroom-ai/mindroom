@@ -16453,7 +16453,8 @@ An operator can lower the download limit with [`MINDROOM_ATTACHMENT_INLINE_SAVE_
 Connection and site results are described in [Configure The Default Connection](#configure-the-default-connection) and [Connect An Account](#connect-an-account).
 When Atlassian rejects the connection's access token, the result includes a reconnect link.
 `permission_denied` means the connected account lacks Atlassian access to that project, space, or item, which reconnecting does not fix.
-Other Atlassian errors may include Atlassian's message with URLs removed; upload errors never include provider messages.
+Other Atlassian errors may include Atlassian's message with URLs removed.
+Errors from the multipart upload endpoint never include provider error messages.
 
 ## Security Notes
 

@@ -301,11 +301,9 @@ def _attachment_upload_context() -> ToolRuntimeContext:
 
 def _load_context_attachment(
     context: ToolRuntimeContext,
-    attachment_id: str,
-    *,
-    filename_override: str | None = None,
+    source_id: str,
+    upload_name: str | None,
 ) -> tuple[str, bytes, str]:
-    source_id, upload_name = _attachment_upload_args(attachment_id, filename_override)
     loaded = read_context_attachment(
         context,
         source_id,
@@ -914,12 +912,12 @@ class AtlassianToolkit(Toolkit):
 
     def _jira_upload_op(self, issue_key: str | None, attachment_id: str | None, filename: str | None) -> _Operation:
         key = _issue_key(issue_key)
-        source_id, _ = _attachment_upload_args(attachment_id, filename)
+        source_id, upload_name = _attachment_upload_args(attachment_id, filename)
         context = _attachment_upload_context()
 
         async def upload(access_token: str, site: AtlassianSite) -> dict[str, object]:
             await self._require_issue_space(access_token, site, key)
-            file = await asyncio.to_thread(_load_context_attachment, context, source_id, filename_override=filename)
+            file = await asyncio.to_thread(_load_context_attachment, context, source_id, upload_name)
             items = await upload_multipart(
                 access_token,
                 site,
@@ -1365,7 +1363,7 @@ class AtlassianToolkit(Toolkit):
         replace: bool | None,
     ) -> _Operation:
         page = _page_id(page_id)
-        source_id, _ = _attachment_upload_args(attachment_id, filename)
+        source_id, upload_name = _attachment_upload_args(attachment_id, filename)
         comment_text = _required_text(comment, "comment") if comment is not None else None
         if replace is not None and not isinstance(replace, bool):
             msg = "replace must be a boolean."
@@ -1378,7 +1376,7 @@ class AtlassianToolkit(Toolkit):
 
         async def upload(access_token: str, site: AtlassianSite) -> dict[str, object]:
             await self._require_page_space(access_token, site, page)
-            file = await asyncio.to_thread(_load_context_attachment, context, source_id, filename_override=filename)
+            file = await asyncio.to_thread(_load_context_attachment, context, source_id, upload_name)
             try:
                 response = await upload_multipart(
                     access_token,

@@ -12,7 +12,7 @@ import yaml
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.main import config_validation_summary
-from mindroom.custom_tools.attachments import read_context_attachment
+from mindroom.custom_tools.attachments import AttachmentReadError, read_context_attachment
 from mindroom.media_delivery import MAX_SOURCE_BYTES
 from mindroom.personal_agents import (
     delete_created_agent,
@@ -207,13 +207,15 @@ class AgentManagerTools(Toolkit):
         if context.recipient != self.agent_name:
             msg = f"{self.agent_name} can change its avatar only when it answers as itself, not through {context.recipient}"
             raise ValueError(msg)
-        image, error = await asyncio.to_thread(
+        loaded = await asyncio.to_thread(
             read_context_attachment,
             context,
             attachment_id,
             byte_limit=MAX_SOURCE_BYTES,
             limit_label="avatar",
         )
-        if image is None:
-            raise ValueError(error)
-        return image
+        match loaded:
+            case AttachmentReadError(message=message):
+                raise ValueError(message)
+            case (_, image):
+                return image
