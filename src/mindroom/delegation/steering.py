@@ -1,4 +1,4 @@
-"""Primary-owned mailboxes for steering a managed subagent's current turn."""
+"""Bounded steering mailboxes for live turns and lookup for managed subagents."""
 
 from __future__ import annotations
 
@@ -90,6 +90,12 @@ class SteeringChannel:
             notes = tuple(self._pending)
             self._pending.clear()
             return notes
+
+    @property
+    def has_pending(self) -> bool:
+        """Whether a note is queued for the next request."""
+        with self._lock:
+            return bool(self._pending)
 
     def try_close_if_empty(self) -> bool:
         """Close only if the child has no unread steering it can still process."""

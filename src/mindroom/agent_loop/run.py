@@ -370,6 +370,8 @@ async def drive_run[R: AnyRunRecord](
             async for event in loop:
                 if isinstance(event, LoopEnded):
                     paused = event.paused
+                    if hooks.model_call_budget is not None:
+                        hooks.model_call_budget.stop_reason = event.stop_reason
                 else:
                     yield event
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)

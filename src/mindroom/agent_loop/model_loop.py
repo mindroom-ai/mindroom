@@ -16,7 +16,7 @@ import asyncio
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import chain
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.agent_loop.tools import (
     PlannedCall,
@@ -79,6 +79,29 @@ _EXTRA_MODEL_REQUESTS = 2
 EMPTY_REQUEST = ModelRequest(messages=())
 
 
+type LoopStopReason = Literal["max_model_calls", "max_tool_calls", "interrupted"]
+
+
+@dataclass(slots=True)
+class ModelCallBudget:
+    """Count logical model requests across the runs of one response turn."""
+
+    limit: int | None = None
+    started: int = 0
+    stop_reason: LoopStopReason | None = None
+
+    @property
+    def exhausted(self) -> bool:
+        """Whether starting another request would exceed the turn's limit."""
+        return self.limit is not None and self.started >= self.limit
+
+    def stop_if_exhausted(self) -> bool:
+        """Record why a retry or continuation cannot start, preserving any earlier stop."""
+        if self.stop_reason is None and self.exhausted:
+            self.stop_reason = "max_model_calls"
+        return self.stop_reason is not None
+
+
 @dataclass
 class LoopState:
     """What a loop hook sees and may change during a run.
@@ -100,12 +123,20 @@ class LoopState:
     request_index: int
     request_template: ModelRequest
     max_tool_calls_per_turn: int | None = None
+    model_call_budget: ModelCallBudget | None = None
 
     @property
     def can_request(self) -> bool:
         """Whether another request fits this run's request cap."""
+        return self.request_limit is None
+
+    @property
+    def request_limit(self) -> LoopStopReason | None:
+        """Which budget prevents another request, if any."""
+        if self.model_call_budget is not None and self.model_call_budget.exhausted:
+            return "max_model_calls"
         limit = self.max_tool_calls_per_turn
-        return limit is None or self.request_index < limit + _EXTRA_MODEL_REQUESTS
+        return "max_tool_calls" if limit is not None and self.request_index >= limit + _EXTRA_MODEL_REQUESTS else None
 
     @property
     def has_tool_budget(self) -> bool:
@@ -127,6 +158,8 @@ class SendRequest:
 @dataclass(frozen=True, slots=True)
 class EndRun:
     """End the loop before this request, as a completed run with the text produced so far."""
+
+    reason: LoopStopReason | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +196,7 @@ type LoopEndHook = Callable[[LoopState, ModelRequest], None]
 class StreamSteerHook:
     """Wait without side effects, confirm a winning steer, then save its usage separately from history."""
 
-    wait: Callable[[], Awaitable[None]]
+    wait: Callable[[], Awaitable[object]]
     confirm: Callable[[], bool]
     record_aborted_usage: Callable[[AnyRunRecord, Sequence[Message]], None]
 
@@ -219,6 +252,8 @@ class LoopHooks:
     on_resume_entry: tuple[AfterToolBatchHook, ...] = ()
     on_usage_updated: TurnProgressHook | None = None
     on_loop_end: LoopEndHook | None = None
+    model_call_budget: ModelCallBudget | None = None
+    interrupted: Callable[[], bool] | None = None
 
 
 NO_HOOKS = LoopHooks()
@@ -229,6 +264,7 @@ class LoopEnded:
     """The loop's last event; ``paused`` says a call waits for a decision, so the run is paused rather than complete."""
 
     paused: bool
+    stop_reason: LoopStopReason | None = None
 
 
 type LoopEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
@@ -290,14 +326,18 @@ async def run_model_loop(  # noqa: C901, PLR0912
             ),
         ),
         max_tool_calls_per_turn=max_tool_calls_per_turn,
+        model_call_budget=hooks.model_call_budget,
     )
     progress = _Progress()
+    stop_reason: LoopStopReason | None = None
     earlier_prose = False
     if resumed is not None:
         async for event in _answer_resumed(resumed, state, progress, hooks, nested_host):
             yield event
     while not (progress.stopped or progress.paused):
-        if not await _before_request(hooks, state):
+        decision = await _before_request(hooks, state)
+        if isinstance(decision, EndRun):
+            stop_reason = decision.reason
             break
         request = state.request()
         progress.last_request = request
@@ -310,6 +350,7 @@ async def run_model_loop(  # noqa: C901, PLR0912
             messages,
             state.record,
             tracker,
+            budget=state.model_call_budget,
             steer=hooks.stream_steer() if hooks.stream_steer is not None else None,
             on_usage=(
                 None
@@ -354,7 +395,9 @@ async def run_model_loop(  # noqa: C901, PLR0912
                 yield event
     if hooks.on_loop_end is not None and progress.last_request is not None:
         hooks.on_loop_end(state, replace(progress.last_request, provider_call_sink=None))
-    yield LoopEnded(paused=progress.paused)
+    if not progress.paused and _interrupted(hooks):
+        stop_reason = "interrupted"
+    yield LoopEnded(paused=progress.paused, stop_reason=stop_reason)
 
 
 def _end_for_failing_tool(tool_name: str, state: LoopState, progress: _Progress) -> TextDelta:
@@ -372,29 +415,42 @@ def _add_text(text: str, state: LoopState, progress: _Progress) -> None:
     state.record.content = joined_texts([state.record.carried_content or "", *progress.text_parts])
 
 
-async def _before_request(hooks: LoopHooks, state: LoopState) -> bool:
-    """Apply the request cap, then the pre-request hooks; return whether to send the request or end the loop."""
-    if not state.can_request:
-        logger.warning(
-            "tool_call_limit_reached",
-            entity=_entity(state.record),
-            budget=state.max_tool_calls_per_turn,
-            model_requests=state.request_index,
-        )
-        return False
+def _interrupted(hooks: LoopHooks) -> bool:
+    return hooks.interrupted is not None and hooks.interrupted()
+
+
+async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision:
+    """Apply request limits and interruption before invoking pre-request hooks."""
+    if _interrupted(hooks):
+        return EndRun("interrupted")
+    if (limit := state.request_limit) is not None:
+        if limit == "max_tool_calls":
+            logger.warning(
+                "tool_call_limit_reached",
+                entity=_entity(state.record),
+                budget=state.max_tool_calls_per_turn,
+                model_requests=state.request_index,
+            )
+        return EndRun(limit)
     for hook in hooks.before_request:
-        if isinstance(await hook(state), EndRun):
-            return False
-    return True
+        decision = await hook(state)
+        if isinstance(decision, EndRun):
+            return decision
+        if _interrupted(hooks):
+            return EndRun("interrupted")
+    return SendRequest()
 
 
 async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCompleted) -> bool:
+    if _interrupted(hooks):
+        return False
     for hook in hooks.continue_after_text:
         decision = await hook(state, turn)
         if isinstance(decision, PassText):
             continue
-        if isinstance(decision, ContinueText) and state.can_request:
-            if decision.notice is not None:
+        if isinstance(decision, ContinueText):
+            # Let the request boundary report the limit without appending a notice for a request it won't send.
+            if decision.notice is not None and state.can_request:
                 state.messages.append(decision.notice)
             return True
         break
@@ -743,15 +799,14 @@ async def _produce_request_events(
 
 
 async def _request_events(  # noqa: C901
-    model: ModelProvider,
-    request: ModelRequest,
+    stream: Callable[[], AsyncIterator[StreamEvent]],
     steer: StreamSteerHook,
 ) -> AsyncIterator[StreamEvent | _SteeredBeforeOutput]:
     """Race raw events against Steer without moving a provider's stream between tasks."""
     items = asyncio.Queue[_StreamItem](maxsize=1)
     advance, stopping = asyncio.Event(), asyncio.Event()
-    producer = asyncio.create_task(_produce_request_events(lambda: model.stream(request), items, advance, stopping))
-    waiter: asyncio.Future[None] | None = None
+    producer = asyncio.create_task(_produce_request_events(stream, items, advance, stopping))
+    waiter: asyncio.Future[object] | None = None
     pending: asyncio.Task[_StreamItem] | None = None
     try:
         waiter = asyncio.ensure_future(steer.wait())
@@ -796,6 +851,7 @@ async def _stream_turn(  # noqa: C901, PLR0912
     record: AnyRunRecord,
     tracker: StreamTracker,
     *,
+    budget: ModelCallBudget | None = None,
     steer: StreamSteerHook | None = None,
     on_usage: Callable[[StreamTracker, MessageMetrics], None] | None = None,
     on_unaccepted: Callable[[], None] | None = None,
@@ -809,12 +865,18 @@ async def _stream_turn(  # noqa: C901, PLR0912
     reported usage is kept under its billing identity and the run record updates its answering model whenever the active
     attempt emitted output or usage.
     """
+
+    def start_stream() -> AsyncIterator[StreamEvent]:
+        if budget is not None:
+            budget.started += 1
+        return model.stream(request)
+
     turn: TurnCompleted | None = None
     steered: _SteeredBeforeOutput | None = None
     handed_off = False
     shown: list[str] = []
     try:
-        events = model.stream(request) if steer is None else _request_events(model, request, steer)
+        events = start_stream() if steer is None else _request_events(start_stream, steer)
         async with closing_async_stream(events):
             async for event in events:
                 if isinstance(event, _SteeredBeforeOutput):
@@ -995,6 +1057,8 @@ __all__ = [
     "LoopEvent",
     "LoopHooks",
     "LoopState",
+    "LoopStopReason",
+    "ModelCallBudget",
     "PassText",
     "RequestDecision",
     "RewriteToolCalls",

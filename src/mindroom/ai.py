@@ -6,7 +6,7 @@ import asyncio
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
@@ -15,6 +15,7 @@ from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_turn, presented_build
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
@@ -142,7 +143,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState, TurnProgressHook
+    from mindroom.agent_loop.model_loop import LoopHooks, LoopState, LoopStopReason, TurnProgressHook
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.approval.resume import ResumeDecisions
     from mindroom.config.main import Config
@@ -363,6 +364,8 @@ class _AgentRunContext:
     runtime_paths: RuntimePaths
     # The turn's record, where the run's mid-turn compaction notes the calls a fold summarized.
     turn_recorder: TurnRecorder
+    model_call_budget: ModelCallBudget | None = None
+    configure_loop: Callable[[LoopHooks], LoopHooks] | None = None
 
     @property
     def agent_name(self) -> str:
@@ -658,6 +661,9 @@ async def _start_agent_run(
     )
     spec = prepared.spec
     hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
+    if run_context.configure_loop is not None:
+        hooks = run_context.configure_loop(hooks)
+    hooks = replace(hooks, model_call_budget=run_context.model_call_budget)
     if build.surface.mode == "minimal":
         spec, hooks = await minimal_attempt(
             build,
@@ -1170,6 +1176,8 @@ async def _prepare_agent_run_context(
     scope_context: ScopeSessionContext | None,
     turn_recorder: TurnRecorder,
     on_model_resolved: Callable[[str], None] | None = None,
+    model_call_budget: ModelCallBudget | None = None,
+    configure_loop: Callable[[LoopHooks], LoopHooks] | None = None,
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
     model_name = continuation.active_model_name or ctx.active_model_name
@@ -1237,6 +1245,8 @@ async def _prepare_agent_run_context(
         config=config,
         runtime_paths=runtime_paths,
         turn_recorder=turn_recorder,
+        model_call_budget=model_call_budget,
+        configure_loop=configure_loop,
     )
 
 
@@ -1389,6 +1399,8 @@ class TurnResult:
     failed: HandledAttempt | None = None
     # What the subagent turns whose results the turn received cost.
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
+    stop_reason: LoopStopReason | Literal["completed", "error"] = "completed"
+    model_calls: int = 0
 
     @cached_property
     def run_metadata(self) -> dict[str, Any]:
@@ -1421,8 +1433,10 @@ async def ai_response(
     failed: list[HandledAttempt] = []
     sinks = sinks or TurnSinks()
     subagent_cost = SubagentCost() if sinks.subagent_cost is None else sinks.subagent_cost
+    budget = sinks.model_call_budget or ModelCallBudget()
     reporting = replace(
         sinks,
+        model_call_budget=budget,
         run_metadata_collector=None,
         on_completed=completed.append,
         on_failed=failed.append,
@@ -1437,11 +1451,16 @@ async def ai_response(
             preview_limits=config.defaults.tool_trace_preview.to_limits(),
         ),
     )
+    completion = completed[-1] if completed else None
+    failure = failed[-1] if failed else None
+    is_error = failure is not None or (completion is not None and completion.status is RunStatus.error)
     return TurnResult(
         text=body,
-        completed=completed[-1] if completed else None,
-        failed=failed[-1] if failed else None,
+        completed=completion,
+        failed=failure,
         subagent_cost=subagent_cost,
+        stop_reason="error" if is_error else budget.stop_reason or "completed",
+        model_calls=budget.started,
     )
 
 
@@ -1673,6 +1692,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 scope_context=run.scope_context,
                 turn_recorder=run.record,
                 on_model_resolved=sinks.on_model_resolved,
+                model_call_budget=run.model_call_budget,
+                configure_loop=sinks.configure_loop,
             )
         except Exception as e:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="preparation_failed"):
@@ -1775,9 +1796,15 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             shown = state.assistant_text
             state.assistant_text = append_stream_text(shown, stopped, separate=True)
             yield TextDelta(state.assistant_text[len(shown) :])
-        completed_without_output = not reply_ended_for_follow_up() and _stream_completed_without_visible_output(
-            state,
-            record,
+        is_empty = _is_empty_reply(state, record)
+        budget = run.model_call_budget
+        explicit_stop = budget is not None and (
+            budget.stop_reason is not None or (is_empty and budget.stop_if_exhausted())
+        )
+        completed_without_output = (
+            not explicit_stop
+            and not reply_ended_for_follow_up()
+            and _stream_completed_without_visible_output(state, record)
         )
         final_status = RunStatus.error if completed_without_output else RunStatus.completed
         empty_error_info = (
@@ -1791,7 +1818,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 status=final_status,
                 replayable_text=state.assistant_text or final_text,
                 has_visible_content=bool(state.assistant_text or final_text),
-                is_empty=_is_empty_reply(state, record),
+                is_empty=is_empty,
                 run_id=record.run_id,
                 attempt_run_id=attempt.run_id,
                 usage=record.metrics,

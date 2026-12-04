@@ -181,9 +181,11 @@ async def test_run_turn_delegates_to_itself(tmp_path: Path, workdir: Path, monke
         prompt="go",
         storage=storage,
         workdir=workdir,
+        max_model_calls=2,
     )
 
     assert (result.text, result.tool_calls) == ("done", 1)
+    assert (result.stop_reason, result.model_calls) == ("completed", 2)
     assert len(provider.requests) == 4
     assert _last_tool_result(provider.requests[2]).splitlines()[-1] == str(workdir)
     assert _last_tool_result(provider.requests[3]).startswith("the child's answer")

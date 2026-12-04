@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.model_loop import LoopHooks, ModelCallBudget
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import SubagentPersona
@@ -506,6 +507,8 @@ class TurnSinks:
     subagent_cost: SubagentCost | None = None
     # Receives live provisional io.mindroom.ai_run updates for the reply owning this top-level turn.
     live_ai_run: ReplyAiRunProgress | None = None
+    model_call_budget: ModelCallBudget | None = None
+    configure_loop: Callable[[LoopHooks], LoopHooks] | None = None
 
 
 @dataclass(frozen=True)
@@ -571,6 +574,7 @@ class TurnRunState:
     # another; a replay's holds the attempts a restart cut short too.
     prior_completed_tools: tuple[ToolTraceEntry, ...] = ()
     prior_usage: dict[str, RunMetrics] = field(default_factory=dict)
+    model_call_budget: ModelCallBudget | None = None
     empty_response_retried: bool = False
     attempt: _LiveAttempt | None = None
 
@@ -978,6 +982,7 @@ async def _settle_failure(
                 provider=provider,
             ).to_wire(fallback=failure.reply.text.strip())
         publish_error_run_metadata(sinks, error_info=error_info)
+        failure = replace(failure, error_info=error_info)
     await _record_interrupted(ctx, adapter, sinks, run, continuation, RunStatus.error)
     if sinks.on_failed is not None:
         sinks.on_failed(failure)
@@ -1140,6 +1145,16 @@ def _settle_completed_attempt(
     if resolution.owner_run is not None:
         continuation = replace(continuation, owner_run=resolution.owner_run)
         run.run_metadata = owner_run_metadata(run.run_metadata, resolution.owner_run)
+    settled = _CompletionSettle(
+        keep_going=False,
+        continuation=continuation,
+        recorded_text=resolution.replayable_text,
+        recorded_tools=resolution.completed_tools,
+        response_text=resolution.response_text,
+    )
+    budget = run.model_call_budget
+    if budget is not None and budget.stop_reason is not None:
+        return settled
     if resolution.is_empty:
         if ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up():
             return _CompletionSettle(keep_going=False, continuation=continuation)
@@ -1157,7 +1172,7 @@ def _settle_completed_attempt(
         original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
         continuation_count=continuation_count,
     )
-    if decision.continuation is not None:
+    if decision.continuation is not None and (budget is None or not budget.stop_if_exhausted()):
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
@@ -1166,31 +1181,13 @@ def _settle_completed_attempt(
                 active_model_name=decision.continuation.model_name,
             ),
         )
-    recorded_text = resolution.replayable_text
-    response_text = resolution.response_text
     if decision.limit_message is not None:
         if not resolution.has_visible_content:
-            recorded_text = decision.limit_message
-            response_text = decision.limit_message
+            settled = replace(settled, recorded_text=decision.limit_message, response_text=decision.limit_message)
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
-        # An approval resume hands its final text over here, where a live attempt
-        # already streamed it. Tool presentation and fallback text are not
-        # semantic prose: the tool records remain part of the completed turn,
-        # but quiet delivery has no final assistant body to publish.
-        return _CompletionSettle(
-            keep_going=False,
-            continuation=continuation,
-            recorded_text=recorded_text,
-            recorded_tools=resolution.completed_tools,
-            reports_nothing=True,
-        )
-    return _CompletionSettle(
-        keep_going=False,
-        continuation=continuation,
-        recorded_text=recorded_text,
-        recorded_tools=resolution.completed_tools,
-        response_text=response_text,
-    )
+        # An approval resume already streamed its final text. Tool presentation is not semantic prose.
+        settled = replace(settled, response_text="", reports_nothing=True)
+    return settled
 
 
 @owned_tool_execution(enabled=lambda ctx, *_args, **_kwargs: ctx.background_tool_jobs)
@@ -1257,6 +1254,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     run = TurnRunState(
         record=sinks.turn_recorder or TurnRecorder(),
         prior_usage=prior_usage,
+        model_call_budget=sinks.model_call_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
     )
     run.record.start(

@@ -15026,6 +15026,7 @@ visibility = [
     "mindroom.session_storage.legacy_usage_totals",
     "mindroom.session_storage.store",
     "mindroom.helper_usage",
+    "mindroom.headless",
     "mindroom.history.mid_turn_compaction",
     "mindroom.history.run_checkpoint",
     "mindroom.history.summary_input",
@@ -19382,41 +19383,56 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.headless"
 depends_on = [
-    "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom._headless_config",
+    "mindroom._headless_gateway",
+    "mindroom._headless_workflow",
+    "mindroom.agent_loop",
     "mindroom.agent_reply_membership",
     "mindroom.ai",
-    "mindroom.config.runtime",
-    "mindroom.config.resolution",
-    "mindroom.config.tool_aliases",
+    "mindroom.ai_run_metadata",
+    "mindroom.background_tasks",
     "mindroom.constants",
     "mindroom.delegation.lifecycle",
+    "mindroom.delegation.steering",
     "mindroom.entity_resolution",
     "mindroom.hooks",
     "mindroom.llm",
-    "mindroom.logging_config",
-    "mindroom.matrix.state",
     "mindroom.mcp.errors",
     "mindroom.mcp.manager",
     "mindroom.mcp.toolkit",
     "mindroom.providers.model_http_client",
     "mindroom.response_turn",
+    "mindroom.script_runs.manager",
+    "mindroom.tool_jobs.instances",
+    "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.output_files",
+    "mindroom.tool_system.runtime_context",
+    "mindroom.turn_model",
+    "mindroom.usage.storage",
+    "mindroom.workflow_runs.store",
+]
+
+[[modules]]
+path = "mindroom._headless_config"
+depends_on = [
+    "mindroom._headless_workflow",
+    "mindroom.agent_cli.minimal_mode_preflight",
+    "mindroom.config.resolution",
+    "mindroom.config.runtime",
+    "mindroom.config.tool_aliases",
+    "mindroom.constants",
+    "mindroom.hooks",
+    "mindroom.logging_config",
+    "mindroom.matrix.state",
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.authoring",
-    "mindroom.tool_system.output_files",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.registry",
-    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.toolkits",
     "mindroom.tool_system.worker_routing",
-    "mindroom.turn_model",
-    "mindroom.background_tasks",
-    "mindroom._headless_gateway",
-    "mindroom._headless_workflow",
-    "mindroom.script_runs.manager",
-    "mindroom.tool_jobs.instances",
-    "mindroom.workflow_runs.store",
 ]
+visibility = ["mindroom.headless"]
 
 [[modules]]
 path = "mindroom.heap_probe"
@@ -19977,7 +19993,7 @@ depends_on = [
     "mindroom.workflow_runs.start",
     "mindroom.workflow_runs.store",
 ]
-visibility = ["mindroom.headless"]
+visibility = ["mindroom._headless_config", "mindroom.headless"]
 
 [[modules]]
 path = "mindroom.workflow_runs.start"

@@ -622,7 +622,7 @@ async def test_the_tool_call_limit_refuses_counted_calls_and_caps_the_requests()
     ]
     assert len(model.requests) == 3
     assert len(model.turns) == 1
-    assert events[-1] == LoopEnded(paused=False)
+    assert events[-1] == LoopEnded(paused=False, stop_reason="max_tool_calls")
     assert [entry for entry in logs if entry["event"] == "tool_call_limit_reached"] == [
         {
             "event": "tool_call_limit_reached",
