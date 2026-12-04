@@ -20730,7 +20730,7 @@ Keep in mind:
 
 `mindroom run` startup does not crash on a broken plugin unless its entry sets `required: true`, which stops startup with `Required plugin <path> failed to load: <reason>`.
 It logs `Failed to load plugin, skipping` (or `Plugin path does not exist, skipping`) and disables that plugin's tools.
-Only the primary process enforces `required`; a worker that cannot load the plugin skips it like any other.
+The primary process and headless runs enforce `required`; a worker that cannot load the plugin skips it like any other.
 If a broken tools module hides which tools it would have registered, unknown tool names in agent configs are also disabled with a warning.
 Agents keep a disabled tool in their config, including the tools a generated agent's owner chose, and offer it again once the plugin loads.
 Two plugins whose manifests share a `name` stop the whole configured plugin set from loading.
@@ -24922,7 +24922,6 @@ The checks cover the agent and every agent it can reach through `delegate_to`.
 | `shell` without `defaults.allow_shell_without_worker: true` | Without it, every command the agent runs returns an error. |
 | OAuth-backed [MCP](https://docs.mindroom.chat/mcp/) servers | A running MindRoom manages their OAuth connections. |
 | [`knowledge_bases`](https://docs.mindroom.chat/knowledge/), semantic file `memory_search`, and the [knowledge graph](https://docs.mindroom.chat/knowledge-graph/) | A running MindRoom indexes them. |
-| Enabled [`plugins`](https://docs.mindroom.chat/plugins/) | A running MindRoom loads them. |
 | A requester who is not in `administrators`, or no administrators | Without a room, only administrators pass every shared agent's responder access, which delegation checks. |
 | A `storage` holding Matrix account credentials, such as one `mindroom run` set up | Headless runs record accounts without credentials, which would stop that instance from starting. |
 
@@ -24935,6 +24934,15 @@ Headless turns can use non-OAuth [MCP](https://docs.mindroom.chat/mcp/) servers 
 Each turn connects only to enabled servers used by the lead or its reachable subagents and disconnects on exit, including on cancellation.
 If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
 `validate_config` checks the settings without connecting to any server.
+
+## Plugins
+
+`run_turn` and `run_workflow` load enabled [plugins](https://docs.mindroom.chat/plugins/) for their tools, skills, and tool hooks (`tool:before_call`, `tool:after_call`, `tool:result_transform`, and `tool:environment`), with settings and storage available through `current_plugin_context()`.
+If a `required: true` plugin fails to load, `validate_config`, `run_turn`, and `run_workflow` raise `PluginValidationError`; optional plugins log a warning and contribute no tools while unavailable.
+Plugin routes (`routes_module`), origins (`origin_module`), lifespans (`lifecycle_module`), OAuth flows, automations, worker services, and Matrix or daemon hooks such as `message:enrich` and `system:enrich` do not run headlessly.
+Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.
+Headless runs with enabled plugins cannot run in a process that already runs MindRoom-managed plugins; run them in a separate process (otherwise `run_turn` and `run_workflow` raise `HeadlessConfigError`).
+`validate_config` checks plugin manifests and tool placement without publishing the plugins.
 
 ## Subagents
 

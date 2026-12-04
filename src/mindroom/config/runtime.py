@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentTemplateConfig
     from mindroom.constants import RuntimePaths
+    from mindroom.tool_system.plugin_imports import SkippedPlugin
     from mindroom.tool_system.registry import ToolRegistry
 
 _APPROVED_EGRESS_ENABLED_ENV = "MINDROOM_APPROVED_EGRESS_ENABLED"
@@ -74,13 +75,29 @@ def validate_config_with_runtime(
 
     A candidate `roster` replaces the stored one, and generated agents it makes invalid raise instead of being left out.
     """
+    return validate_config_with_runtime_tools(
+        data,
+        runtime_paths,
+        tolerate_plugin_load_errors=tolerate_plugin_load_errors,
+        roster=roster,
+    )[0]
+
+
+def validate_config_with_runtime_tools(
+    data: object,
+    runtime_paths: RuntimePaths,
+    *,
+    tolerate_plugin_load_errors: bool = False,
+    roster: PersonalAgentRoster | None = None,
+) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
+    """Validate a config and retain the candidate tools and plugin skips for the config actually returned."""
     candidate = roster is not None
     try:
         roster = read_personal_agent_roster_file(runtime_paths) if roster is None else roster
         expansion = expand_personal_agents(data, roster.entries)
     except ValueError as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
-    config = _validate_runtime_data(
+    config, tools, skipped = _validate_runtime_data(
         expansion.data,
         runtime_paths,
         tolerate_plugin_load_errors=tolerate_plugin_load_errors,
@@ -110,7 +127,7 @@ def validate_config_with_runtime(
     generated_data, generated = expand_generated_agents(config, cast("dict[str, Any]", expansion.data), roster)
     if generated_data is not None:
         try:
-            config = _validate_runtime_data(
+            config, tools, skipped = _validate_runtime_data(
                 generated_data,
                 runtime_paths,
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
@@ -122,7 +139,7 @@ def validate_config_with_runtime(
             logger.warning("generated_agents_invalid", error=str(exc))
         config.record_personal_agent_expansion(expansion.instances, expansion.call_templates, expansion.call_agents)
     config.record_generated_agents(generated, added_agents_section=isinstance(data, dict) and "agents" not in data)
-    return config
+    return config, tools, skipped
 
 
 def _validate_runtime_data(
@@ -130,7 +147,7 @@ def _validate_runtime_data(
     runtime_paths: RuntimePaths,
     *,
     tolerate_plugin_load_errors: bool,
-) -> Config:
+) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
     config = Config.model_validate(data, context={"runtime_paths": runtime_paths})
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
     if not runtime_paths.env_flag(SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]):
@@ -140,14 +157,14 @@ def _validate_runtime_data(
     config.record_approved_egress(enabled=runtime_paths.env_flag(_APPROVED_EGRESS_ENABLED_ENV))
 
     try:
-        _validate_authored_tool_entries(
+        tools, skipped = _validate_authored_tool_entries(
             config,
             runtime_paths,
             tolerate_plugin_load_errors=tolerate_plugin_load_errors,
         )
     except (PluginValidationError, ToolConfigOverrideError, ToolMetadataValidationError) as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
-    return config
+    return config, tools, skipped
 
 
 def _validate_model_references(config: Config) -> None:
@@ -241,7 +258,7 @@ def _validate_authored_tool_entries(
     runtime_paths: RuntimePaths,
     *,
     tolerate_plugin_load_errors: bool,
-) -> None:
+) -> tuple[ToolRegistry, tuple[SkippedPlugin, ...]]:
     """Validate authored tool references against the tools this candidate config can build.
 
     A plugin that fails to load fails validation unless ``tolerate_plugin_load_errors``; then its tools stay
@@ -251,6 +268,7 @@ def _validate_authored_tool_entries(
     if skipped and not tolerate_plugin_load_errors:
         raise skipped[0].error
     _validate_tool_registry(config, tools)
+    return tools, skipped
 
 
 def validate_tool_registry(config: Config, tools: ToolRegistry) -> None:
