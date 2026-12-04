@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import time
 from contextlib import closing
 from typing import TYPE_CHECKING, Literal
@@ -34,6 +36,7 @@ _LEGACY_EXTERNAL_TRIGGERS_MIGRATED_FILENAME = "triggers.json.migrated"
 LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME = "external_triggers_json_v1"
 _LEGACY_EXTERNAL_TRIGGER_RECORDS_VERSION = 1
 _MAX_TRIGGER_ID_LENGTH = 64
+_PRIVATE_DB_FILE_MODE = 0o600
 
 type _TriggerKind = Literal["direct", "reactive"]
 
@@ -82,8 +85,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "trigger_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('direct', 'reactive')))",
     "CREATE TABLE IF NOT EXISTS direct_triggers ("
     "trigger_id TEXT PRIMARY KEY REFERENCES trigger_ids(trigger_id) ON DELETE CASCADE, "
-    "owner_user_id TEXT NOT NULL, owner_agent TEXT NOT NULL, room_id TEXT NOT NULL, "
-    "auth_mode TEXT NOT NULL, delivery_mode TEXT NOT NULL, enabled INTEGER NOT NULL, "
+    "owner_user_id TEXT NOT NULL, delivery_mode TEXT NOT NULL, enabled INTEGER NOT NULL, "
     "expires_at INTEGER, record_json TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS retired_replay_scopes (replay_scope TEXT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS reactive_triggers ("
@@ -128,7 +130,6 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     "created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(trigger_id, streak_id))",
     "CREATE TABLE IF NOT EXISTS applied_migrations (name TEXT PRIMARY KEY, applied_at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_direct_triggers_owner ON direct_triggers(owner_user_id)",
-    "CREATE INDEX IF NOT EXISTS idx_direct_triggers_room ON direct_triggers(room_id)",
     "CREATE INDEX IF NOT EXISTS idx_direct_triggers_expires "
     "ON direct_triggers(expires_at) WHERE expires_at IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_trigger_health_notices_due ON trigger_health_notices(next_retry_at, id)",
@@ -156,8 +157,40 @@ def legacy_external_triggers_path(control_state_root: Path) -> Path:
     return control_state_root / LEGACY_EXTERNAL_TRIGGERS_DIR / _LEGACY_EXTERNAL_TRIGGERS_FILENAME
 
 
+def _tighten_private_file_mode(path: Path) -> None:
+    """Restrict an existing regular file to ``0o600`` without touching files already at ``0o600``."""
+    try:
+        file_stat = path.stat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(file_stat.st_mode) and stat.S_IMODE(file_stat.st_mode) != _PRIVATE_DB_FILE_MODE:
+        path.chmod(_PRIVATE_DB_FILE_MODE)
+
+
+def _ensure_private_db_file(db_path: Path) -> None:
+    """Ensure ``db_path`` exists with mode ``0o600`` before SQLite opens it, tightening permissive files/sidecars."""
+    if os.name == "nt":
+        return
+    try:
+        file_stat = db_path.stat()
+    except FileNotFoundError:
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(db_path, flags, _PRIVATE_DB_FILE_MODE)
+        try:
+            if stat.S_IMODE(os.fstat(fd).st_mode) != _PRIVATE_DB_FILE_MODE:
+                os.fchmod(fd, _PRIVATE_DB_FILE_MODE)
+        finally:
+            os.close(fd)
+    else:
+        if stat.S_ISREG(file_stat.st_mode) and stat.S_IMODE(file_stat.st_mode) != _PRIVATE_DB_FILE_MODE:
+            db_path.chmod(_PRIVATE_DB_FILE_MODE)
+    for suffix in ("-wal", "-shm", "-journal"):
+        _tighten_private_file_mode(db_path.with_name(f"{db_path.name}{suffix}"))
+
+
 def connect_trigger_registry(db_path: Path) -> sqlite3.Connection:
     """Open one configured SQLite connection to the shared trigger registry."""
+    _ensure_private_db_file(db_path)
     conn = sqlite3.connect(db_path, timeout=10.0, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
@@ -229,7 +262,7 @@ def _apply_schema_upgrade(conn: sqlite3.Connection) -> None:
         # Legacy format: reactive_triggers.db schema v1..v6 without trigger_ids / direct_triggers tables.
         # Last legacy release: pre-unification release; replacement: schema v7 trigger_ids reservation table.
         # Handling: Idempotently reserve existing reactive trigger_ids during v1..v6 -> v7 upgrade.
-        # Coverage: tests/test_reactive_triggers_store.py::test_schema_v1_migrates_to_v7.
+        # Coverage: tests/test_reactive_triggers_store.py::test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version.
         conn.execute(
             "INSERT OR IGNORE INTO trigger_ids (trigger_id, kind) SELECT trigger_id, 'reactive' FROM reactive_triggers",
         )
@@ -459,9 +492,6 @@ def reserve_trigger_id(
 def _direct_trigger_values(record: ExternalTriggerRecord) -> tuple[object, ...]:
     return (
         record.owner_user_id,
-        record.target.agent,
-        record.target.room_id,
-        record.auth,
         record.delivery_mode,
         int(record.enabled),
         record.expires_at,
@@ -474,8 +504,8 @@ def insert_direct_trigger_row(conn: sqlite3.Connection, record: ExternalTriggerR
     reserve_trigger_id(conn, record.trigger_id, kind="direct")
     conn.execute(
         "INSERT INTO direct_triggers "
-        "(trigger_id, owner_user_id, owner_agent, room_id, auth_mode, delivery_mode, enabled, expires_at, record_json) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "(trigger_id, owner_user_id, delivery_mode, enabled, expires_at, record_json) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
         (record.trigger_id, *_direct_trigger_values(record)),
     )
 
@@ -484,8 +514,8 @@ def update_direct_trigger_row(conn: sqlite3.Connection, record: ExternalTriggerR
     """Update an existing direct trigger row in ``direct_triggers``."""
     return (
         conn.execute(
-            "UPDATE direct_triggers SET owner_user_id=?, owner_agent=?, room_id=?, auth_mode=?, "
-            "delivery_mode=?, enabled=?, expires_at=?, record_json=? WHERE trigger_id=?",
+            "UPDATE direct_triggers SET owner_user_id=?, delivery_mode=?, enabled=?, expires_at=?, record_json=? "
+            "WHERE trigger_id=?",
             (*_direct_trigger_values(record), record.trigger_id),
         ).rowcount
         > 0
@@ -546,8 +576,8 @@ def delete_expired_single_use_direct_triggers(
     *,
     now: int,
     trigger_id: str | None = None,
-) -> list[str]:
-    """Delete expired single-use direct trigger(s) and return their obsolete replay scopes."""
+) -> None:
+    """Delete expired single-use direct trigger(s) and durably queue their obsolete replay scopes."""
     sql = (
         "SELECT trigger_id, record_json FROM direct_triggers "
         "WHERE delivery_mode = 'single_use' AND expires_at IS NOT NULL AND expires_at <= ?"
@@ -558,24 +588,26 @@ def delete_expired_single_use_direct_triggers(
         params = (now, trigger_id)
     rows = conn.execute(sql, params).fetchall()
     if not rows:
-        return []
+        return
     scopes = [direct_replay_scope(_direct_trigger_from_row(row)) for row in rows]
     conn.executemany(
         "DELETE FROM trigger_ids WHERE trigger_id = ? AND kind = 'direct'",
         [(str(row["trigger_id"]),) for row in rows],
     )
-    return scopes
+    queue_retired_replay_scopes(conn, scopes)
 
 
 def queue_retired_replay_scopes(conn: sqlite3.Connection, scopes: Iterable[str]) -> None:
-    """Persist retired direct-trigger replay scopes for cleanup on the next direct trigger write."""
+    """Persist retired direct-trigger replay scopes for restart-safe post-commit file cleanup."""
     conn.executemany("INSERT OR IGNORE INTO retired_replay_scopes (replay_scope) VALUES (?)", [(s,) for s in scopes])
 
 
-def drain_retired_replay_scopes(conn: sqlite3.Connection) -> list[str]:
-    """Return and clear all queued retired replay scopes inside a write transaction."""
-    rows = conn.execute("SELECT replay_scope FROM retired_replay_scopes").fetchall()
-    if not rows:
-        return []
-    conn.execute("DELETE FROM retired_replay_scopes")
+def list_retired_replay_scopes(conn: sqlite3.Connection) -> list[str]:
+    """Return all queued retired direct-trigger replay scopes awaiting file deletion."""
+    rows = conn.execute("SELECT replay_scope FROM retired_replay_scopes ORDER BY replay_scope").fetchall()
     return [str(row["replay_scope"]) for row in rows]
+
+
+def ack_retired_replay_scopes(conn: sqlite3.Connection, scopes: Iterable[str]) -> None:
+    """Remove retired replay scopes after their on-disk replay files have been deleted."""
+    conn.executemany("DELETE FROM retired_replay_scopes WHERE replay_scope = ?", [(s,) for s in scopes])

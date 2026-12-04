@@ -341,7 +341,6 @@ def test_validate_source_with_deep_expression() -> None:
 
 def _downgrade_reactive_db_to_legacy_version(db_path: Path, legacy_version: int) -> None:
     with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute("DROP TRIGGER IF EXISTS trg_triggers_delete_reactive")
         conn.execute("DROP TRIGGER IF EXISTS trg_reactive_triggers_delete_id")
         conn.execute("DROP TABLE direct_triggers")
         conn.execute("DROP TABLE retired_replay_scopes")

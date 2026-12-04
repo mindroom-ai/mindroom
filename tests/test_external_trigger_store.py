@@ -5,7 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import sqlite3
+import stat
+from contextlib import closing
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -1488,3 +1491,217 @@ def test_targeted_replay_cleanup_preserves_concurrently_rotated_live_scope(
     assert replay_store.claim_nonce(scope_a1, "nonce-a1", now=1_000, ttl_seconds=300) is True
     assert replay_store.claim_nonce(scope_b1, "nonce-b1", now=1_000, ttl_seconds=300) is True
     assert replay_store.claim_nonce(f"{rec_b.uid}:2", "nonce-b2", now=1_000, ttl_seconds=300) is False
+
+
+def _create_permissive_pre_v7_wal_db(db_path: Path) -> tuple[Path, Path]:
+    """Create a 0644 pre-v7 WAL SQLite DB with 0644 -wal/-shm sidecars."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    shm_path = db_path.with_name(f"{db_path.name}-shm")
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        conn.executescript(
+            """
+            CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+            INSERT INTO schema_version (version) VALUES (6);
+            CREATE TABLE reactive_triggers (
+                trigger_id TEXT PRIMARY KEY, rule_uid TEXT NOT NULL, owner_user_id TEXT NOT NULL,
+                source_type TEXT NOT NULL, source_room_id TEXT, source_id TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1, disabled_reason TEXT, once INTEGER NOT NULL DEFAULT 0,
+                expires_at REAL, max_fires_per_hour INTEGER NOT NULL, cooldown_seconds INTEGER NOT NULL DEFAULT 0,
+                fire_count INTEGER NOT NULL DEFAULT 0, last_fired_at REAL, spec_json TEXT NOT NULL,
+                created_at REAL NOT NULL, updated_at REAL NOT NULL
+            );
+            CREATE TABLE applied_migrations (name TEXT PRIMARY KEY, applied_at REAL NOT NULL);
+            """,
+        )
+        conn.commit()
+    for path in (db_path, wal_path, shm_path):
+        assert path.exists()
+        path.chmod(0o644)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    return wal_path, shm_path
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not enforced on Windows")
+def test_fresh_trigger_registry_db_is_created_0600_and_reopen_is_write_free(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fresh DBs are pre-created 0600 before sqlite3 opens them, and reopening a 0600 DB calls no chmod or write."""
+    paths = _runtime_paths(tmp_path)
+    assert paths.control_state_root is not None
+    db_path = paths.control_state_root / "reactive_triggers.db"
+    modes_at_sqlite_open: list[int] = []
+    real_sqlite_connect = trigger_registry.sqlite3.connect
+
+    def _tracking_connect(
+        target: str | Path,
+        *,
+        timeout: float = 5.0,
+        isolation_level: str | None = "",
+    ) -> sqlite3.Connection:
+        if target == db_path:
+            assert db_path.exists()
+            modes_at_sqlite_open.append(stat.S_IMODE(db_path.stat().st_mode))
+        return real_sqlite_connect(target, timeout=timeout, isolation_level=isolation_level)
+
+    previous_umask = os.umask(0o022)
+    try:
+        with monkeypatch.context() as ctx:
+            ctx.setattr(trigger_registry.sqlite3, "connect", _tracking_connect)
+            created = _create(ExternalTriggerStore(paths), _config(), trigger_id="fresh_hook")
+    finally:
+        os.umask(previous_umask)
+
+    assert modes_at_sqlite_open
+    assert all(mode == 0o600 for mode in modes_at_sqlite_open)
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+    bytes_before_reopen = db_path.read_bytes()
+    chmod_calls: list[Path] = []
+    real_path_chmod = type(db_path).chmod
+
+    def _track_chmod(self: Path, mode: int, *, follow_symlinks: bool = True) -> None:
+        chmod_calls.append(self)
+        real_path_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(type(db_path), "chmod", _track_chmod)
+        ReactiveTriggerStore(paths)
+        assert ExternalTriggerStore(paths).get_record("fresh_hook") == created
+
+    assert chmod_calls == []
+    assert db_path.read_bytes() == bytes_before_reopen
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not enforced on Windows")
+def test_upgrading_0644_pre_v7_wal_db_tightens_permissions_before_direct_import(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upgrading a 0644 pre-v7 WAL DB tightens the DB and -wal/-shm sidecars to 0600 before direct JSON import."""
+    seed_record = _create(ExternalTriggerStore(_runtime_paths(tmp_path / "seed")), _config(), trigger_id="migrated")
+    paths = _runtime_paths(tmp_path / "upgrade")
+    assert paths.control_state_root is not None
+    db_path = paths.control_state_root / "reactive_triggers.db"
+    wal_path, shm_path = _create_permissive_pre_v7_wal_db(db_path)
+
+    legacy_path = legacy_external_triggers_path(paths.control_state_root)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps({"version": 1, "triggers": {seed_record.trigger_id: seed_record.model_dump(mode="json")}}),
+        encoding="utf-8",
+    )
+
+    modes_before_open: list[tuple[int, int | None, int | None]] = []
+    modes_before_insert: list[int] = []
+    real_sqlite_connect = trigger_registry.sqlite3.connect
+    real_insert_direct = trigger_registry.insert_direct_trigger_row
+
+    def _tracking_connect(
+        target: str | Path,
+        *,
+        timeout: float = 5.0,
+        isolation_level: str | None = "",
+    ) -> sqlite3.Connection:
+        if target == db_path:
+            modes_before_open.append(
+                (
+                    stat.S_IMODE(db_path.stat().st_mode),
+                    stat.S_IMODE(wal_path.stat().st_mode) if wal_path.exists() else None,
+                    stat.S_IMODE(shm_path.stat().st_mode) if shm_path.exists() else None,
+                ),
+            )
+        return real_sqlite_connect(target, timeout=timeout, isolation_level=isolation_level)
+
+    def _tracking_insert_direct(conn: sqlite3.Connection, record: ExternalTriggerRecord) -> None:
+        modes_before_insert.append(stat.S_IMODE(db_path.stat().st_mode))
+        real_insert_direct(conn, record)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(trigger_registry.sqlite3, "connect", _tracking_connect)
+        ctx.setattr(trigger_registry, "insert_direct_trigger_row", _tracking_insert_direct)
+        assert ExternalTriggerStore(paths).get_record("migrated") == seed_record
+
+    assert modes_before_open[0] == (0o600, 0o600, 0o600)
+    assert modes_before_insert == [0o600]
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    assert not wal_path.exists()
+    assert not shm_path.exists()
+
+
+def _queued_retired_scopes(db_path: Path) -> set[str]:
+    with closing(sqlite3.connect(db_path)) as conn:
+        return {row[0] for row in conn.execute("SELECT replay_scope FROM retired_replay_scopes").fetchall()}
+
+
+def test_retired_replay_scopes_survive_unlink_failure_and_restart_until_acked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retired scopes persist before commit, survive unlink/ack failures and restarts, and clean up idempotently."""
+    config = _config()
+    runtime_paths = _runtime_paths(tmp_path)
+    assert runtime_paths.control_state_root is not None
+    store = ExternalTriggerStore(runtime_paths)
+    replay_store = external_trigger_replay_store(runtime_paths.control_state_root)
+
+    rec_a = _create(store, config, trigger_id="hook_a")
+    rec_b = _create(store, config, trigger_id="hook_b")
+    rec_c = _create(store, config, trigger_id="hook_c")
+    scope_a1, scope_b1, scope_c1 = f"{rec_a.uid}:1", f"{rec_b.uid}:1", f"{rec_c.uid}:1"
+    for scope, nonce in ((scope_a1, "n-a1"), (scope_b1, "n-b1"), (scope_c1, "n-c1")):
+        assert replay_store.claim_nonce(scope, nonce, now=1_000, ttl_seconds=300)
+
+    replay_dir = runtime_paths.control_state_root / "external_triggers" / "replay"
+    original_unlink = type(replay_dir).unlink
+
+    def _failing_unlink(path: Path, *args: object, **kwargs: object) -> None:
+        if path.parent == replay_dir:
+            msg = "permission denied"
+            raise OSError(msg)
+        original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(type(replay_dir), "unlink", _failing_unlink)
+        with pytest.raises(ExternalTriggerStoreError, match="unavailable"):
+            store.delete_record("hook_a", actor_user_id=_OWNER, config=config)
+        assert store.get_record("hook_a") is None
+        assert _queued_retired_scopes(store.db_path) == {scope_a1}
+
+        new_key = base64.b64encode(b"C" * 32).decode("ascii")
+        with pytest.raises(ExternalTriggerStoreError, match="unavailable"):
+            store.rotate_key("hook_b", public_key=new_key, key_id="v2", actor_user_id=_OWNER, config=config)
+        assert _queued_retired_scopes(store.db_path) == {scope_a1, scope_b1}
+
+    # Retired replay files survived the failed unlinks; new rotated epoch is live.
+    scope_b2 = f"{rec_b.uid}:2"
+    assert replay_store.claim_nonce(scope_a1, "n-a1", now=1_000, ttl_seconds=300) is False
+    assert replay_store.claim_nonce(scope_b1, "n-b1", now=1_000, ttl_seconds=300) is False
+    assert replay_store.claim_nonce(scope_b2, "n-b2", now=1_000, ttl_seconds=300) is True
+
+    # Simulate a restart and an ack failure after delete_scopes already removed the files.
+    restarted = ExternalTriggerStore(runtime_paths)
+
+    def _failing_ack(_conn: sqlite3.Connection, _scopes: Iterable[str]) -> None:
+        msg = "transient lock"
+        raise sqlite3.OperationalError(msg)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(trigger_registry, "ack_retired_replay_scopes", _failing_ack)
+        with pytest.raises(ExternalTriggerStoreError, match="unavailable"):
+            restarted.set_enabled("hook_c", enabled=False, actor_user_id=_OWNER, config=config)
+
+    assert _queued_retired_scopes(store.db_path) == {scope_a1, scope_b1}
+    for scope in (scope_a1, scope_b1):
+        assert not list(replay_dir.glob(f"{hashlib.sha256(scope.encode()).hexdigest()}*"))
+
+    # Next drain retries delete_scopes idempotently (files already gone) and acks queued rows cleanly.
+    restarted.set_enabled("hook_c", enabled=True, actor_user_id=_OWNER, config=config)
+    assert _queued_retired_scopes(store.db_path) == set()
+    assert replay_store.claim_nonce(scope_a1, "n-a1", now=1_000, ttl_seconds=300) is True
+    assert replay_store.claim_nonce(scope_b1, "n-b1", now=1_000, ttl_seconds=300) is True
+    assert replay_store.claim_nonce(scope_b2, "n-b2", now=1_000, ttl_seconds=300) is False
+    assert replay_store.claim_nonce(scope_c1, "n-c1", now=1_000, ttl_seconds=300) is False

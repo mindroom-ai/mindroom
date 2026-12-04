@@ -42,11 +42,11 @@ from mindroom.trigger_registry import (
     TriggerRegistryError,
     delete_direct_trigger_row,
     delete_expired_single_use_direct_triggers,
-    drain_retired_replay_scopes,
     ensure_direct_trigger_store_ready,
     insert_direct_trigger_row,
     legacy_external_triggers_path,
     list_direct_trigger_rows,
+    list_retired_replay_scopes,
     queue_retired_replay_scopes,
     select_direct_trigger_row,
     trigger_registry_db_path,
@@ -183,7 +183,7 @@ class ExternalTriggerStore:
         return [record for record in records if not _is_expired_single_use(record, now=current_time)]
 
     def prune_expired_single_use_and_list(self, *, now: int | None = None) -> list[ExternalTriggerRecord]:
-        """Prune expired callbacks and avoid writes that would needlessly drop retained replay scopes."""
+        """Prune expired callbacks and return remaining records without writing when nothing expired."""
         if not self._ensure_ready_for_read():
             return []
         current_time = int(time.time()) if now is None else now
@@ -192,8 +192,8 @@ class ExternalTriggerStore:
             if not any(_is_expired_single_use(record, now=current_time) for record in records):
                 return records
 
-        with self._write_transaction() as (conn, obsolete_scopes):
-            obsolete_scopes.extend(delete_expired_single_use_direct_triggers(conn, now=current_time))
+        with self._write_transaction() as conn:
+            delete_expired_single_use_direct_triggers(conn, now=current_time)
             return list_direct_trigger_rows(conn)
 
     def create_record(
@@ -293,8 +293,8 @@ class ExternalTriggerStore:
         """Validate and durably insert one new direct trigger record in the shared registry."""
         self._validate_record_against_config(record, config)
         now = int(time.time())
-        with self._write_transaction() as (conn, obsolete_scopes):
-            obsolete_scopes.extend(delete_expired_single_use_direct_triggers(conn, now=now))
+        with self._write_transaction() as conn:
+            delete_expired_single_use_direct_triggers(conn, now=now)
             existing = conn.execute(
                 "SELECT 1 FROM trigger_ids WHERE trigger_id = ?",
                 (record.trigger_id,),
@@ -326,7 +326,7 @@ class ExternalTriggerStore:
         """Set or clear a heartbeat interval as the trigger owner."""
         self._require_store_for_mutation(trigger_id)
         now = int(time.time())
-        with self._write_transaction() as (conn, _obsolete_scopes):
+        with self._write_transaction() as conn:
             record = self._require_owned_record(
                 conn,
                 trigger_id,
@@ -361,7 +361,7 @@ class ExternalTriggerStore:
         """Enable or disable one trigger record."""
         self._require_store_for_mutation(trigger_id)
         now = int(time.time())
-        with self._write_transaction() as (conn, _obsolete_scopes):
+        with self._write_transaction() as conn:
             record = self._require_owned_record(
                 conn,
                 trigger_id,
@@ -394,7 +394,7 @@ class ExternalTriggerStore:
         normalized_public_key, public_key_bytes = _normalize_public_key(public_key)
         self._require_store_for_mutation(trigger_id)
         now = int(time.time())
-        with self._write_transaction() as (conn, obsolete_scopes):
+        with self._write_transaction() as conn:
             record = self._require_owned_record(
                 conn,
                 trigger_id,
@@ -424,7 +424,7 @@ class ExternalTriggerStore:
                 updated_at=now,
             )
             update_direct_trigger_row(conn, updated)
-            obsolete_scopes.append(direct_replay_scope(record))
+            queue_retired_replay_scopes(conn, (direct_replay_scope(record),))
         return updated
 
     def delete_record(
@@ -438,10 +438,10 @@ class ExternalTriggerStore:
         """Delete one trigger record."""
         self._require_store_for_mutation(trigger_id)
         now = int(time.time())
-        with self._write_transaction() as (conn, obsolete_scopes):
+        with self._write_transaction() as conn:
             record = self._require_owned_record(conn, trigger_id, actor_user_id, config, now=now, authorize=authorize)
             delete_direct_trigger_row(conn, trigger_id)
-            obsolete_scopes.append(direct_replay_scope(record))
+            queue_retired_replay_scopes(conn, (direct_replay_scope(record),))
 
     def record_fired(self, trigger_id: str, *, expected_uid: str, fired_at: int) -> bool:
         """Record successful delivery if the trigger still exists, returning whether it was quiet."""
@@ -454,7 +454,7 @@ class ExternalTriggerStore:
     def _record_activity(self, trigger_id: str, *, expected_uid: str, timestamp: int, heartbeat: bool) -> bool:
         if not self._has_any_store_file():
             return False
-        with self._write_transaction() as (conn, _obsolete_scopes):
+        with self._write_transaction() as conn:
             record = select_direct_trigger_row(conn, trigger_id)
             if record is None or record.uid != expected_uid:
                 return False
@@ -480,7 +480,7 @@ class ExternalTriggerStore:
         """Mark a quiet period alerted only if the enabled, armed trigger is unchanged."""
         if not self._has_any_store_file():
             return False
-        with self._write_transaction() as (conn, _obsolete_scopes):
+        with self._write_transaction() as conn:
             record = select_direct_trigger_row(conn, trigger_id)
             if (
                 record is None
@@ -500,7 +500,7 @@ class ExternalTriggerStore:
         """Delete the same single-use trigger that produced a delivery snapshot."""
         if not self._has_any_store_file():
             return
-        with self._write_transaction(drain_retired_scopes=False) as (conn, _obsolete_scopes):
+        with self._write_transaction(drain_retired_scopes=False) as conn:
             record = select_direct_trigger_row(conn, trigger_id)
             if record is None:
                 return
@@ -639,18 +639,15 @@ class ExternalTriggerStore:
             raise ExternalTriggerStoreError(msg) from exc
 
     @contextmanager
-    def _write_transaction(
-        self,
-        *,
-        drain_retired_scopes: bool = True,
-    ) -> Iterator[tuple[sqlite3.Connection, list[str]]]:
+    def _write_transaction(self, *, drain_retired_scopes: bool = True) -> Iterator[sqlite3.Connection]:
         self._ensure_ready_for_write()
-        obsolete_scopes: list[str] = []
+        pending_scopes: list[str] = []
         try:
-            with closing(trigger_registry.connect_trigger_registry(self._db_path)) as conn, begun(conn, write=True):
-                yield conn, obsolete_scopes
+            with closing(trigger_registry.connect_trigger_registry(self._db_path)) as conn:
+                with begun(conn, write=True):
+                    yield conn
                 if drain_retired_scopes:
-                    obsolete_scopes.extend(drain_retired_replay_scopes(conn))
+                    pending_scopes = list_retired_replay_scopes(conn)
         except ExternalTriggerStoreError:
             raise
         except TriggerRegistryError as exc:
@@ -658,13 +655,20 @@ class ExternalTriggerStore:
         except (sqlite3.Error, OSError) as exc:
             msg = "external trigger store is unavailable"
             raise ExternalTriggerStoreError(msg) from exc
-        if obsolete_scopes:
-            self._delete_replay_scopes(obsolete_scopes)
+        if pending_scopes:
+            self._retire_replay_scopes(pending_scopes)
 
-    def _delete_replay_scopes(self, scopes: Iterable[str]) -> None:
+    def _retire_replay_scopes(self, scopes: Iterable[str]) -> None:
+        pending = tuple(dict.fromkeys(scopes))
+        if not pending:
+            return
         try:
-            self._replay_store.delete_scopes(scopes)
-        except OSError as exc:
+            self._replay_store.delete_scopes(pending)
+            with closing(trigger_registry.connect_trigger_registry(self._db_path)) as conn, begun(conn, write=True):
+                trigger_registry.ack_retired_replay_scopes(conn, pending)
+        except TriggerRegistryError as exc:
+            raise ExternalTriggerStoreError(str(exc)) from exc
+        except (sqlite3.Error, OSError) as exc:
             msg = "external trigger store is unavailable"
             raise ExternalTriggerStoreError(msg) from exc
 

@@ -42,7 +42,6 @@ from mindroom.trigger_registry import (
     import_legacy_external_triggers,
     legacy_external_triggers_path,
     list_direct_trigger_rows,
-    queue_retired_replay_scopes,
     read_legacy_external_triggers_readonly,
     reserve_trigger_id,
     select_direct_trigger_row,
@@ -116,13 +115,7 @@ class ReactiveTriggerStore:
         """Atomically enforce quota, insert a trigger, and optionally initialize cursor or checkpoint."""
         self._sync_legacy_direct_triggers_best_effort()
         with self._write_transaction() as conn:
-            expired_scopes = delete_expired_single_use_direct_triggers(
-                conn,
-                now=int(time.time()),
-                trigger_id=record.trigger_id,
-            )
-            if expired_scopes:
-                queue_retired_replay_scopes(conn, expired_scopes)
+            delete_expired_single_use_direct_triggers(conn, now=int(time.time()), trigger_id=record.trigger_id)
             existing = conn.execute(
                 "SELECT 1 FROM trigger_ids WHERE trigger_id = ?",
                 (record.trigger_id,),
@@ -1533,13 +1526,7 @@ class ReactiveTriggerStore:
             skipped_ids: list[str] = []
             for record in triggers:
                 original_id = record.trigger_id
-                expired_scopes = delete_expired_single_use_direct_triggers(
-                    conn,
-                    now=int(current_time),
-                    trigger_id=original_id,
-                )
-                if expired_scopes:
-                    queue_retired_replay_scopes(conn, expired_scopes)
+                delete_expired_single_use_direct_triggers(conn, now=int(current_time), trigger_id=original_id)
                 existing = conn.execute(
                     "SELECT kind FROM trigger_ids WHERE trigger_id = ?",
                     (original_id,),

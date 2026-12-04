@@ -1279,6 +1279,9 @@ def test_schema_v1_migrates_to_v2_preserving_rows_and_rejects_unknown_version(tm
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 7
         assert conn.execute("SELECT trigger_id, kind FROM trigger_ids").fetchall() == [("legacy_msg", "reactive")]
+        direct_cols = {row[1] for row in conn.execute("PRAGMA table_info(direct_triggers)").fetchall()}
+        assert direct_cols == {"trigger_id", "owner_user_id", "delivery_mode", "enabled", "expires_at", "record_json"}
+        assert "idx_direct_triggers_room" not in _schema_objects(db_path)["index"]
 
     loaded = store.get_trigger("legacy_msg")
     assert loaded is not None
