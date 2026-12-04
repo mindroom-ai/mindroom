@@ -2884,8 +2884,12 @@ depends_on = [
 [[interfaces]]
 from = ["mindroom.external_triggers.executor"]
 expose = [
+    "build_trigger_health_notice_content",
+    "build_trigger_mention_message_content",
     "execute_external_trigger",
     "is_external_trigger_owner_joined_target_room",
+    "is_trigger_owner_joined_in_state",
+    "maybe_reopen_trigger_thread",
     "post_external_trigger_notice",
 ]
 
@@ -7813,7 +7817,6 @@ depends_on = [
     "mindroom.constants",
     "mindroom.credentials.manager",
     "mindroom.event_sources",
-    "mindroom.external_triggers.store",
     "mindroom.logging_config",
     "mindroom.matrix.client_visible_messages",
     "mindroom.matrix.event_types",
@@ -16266,13 +16269,15 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.reactive_triggers.models"
-depends_on = ["mindroom.config.judgment"]
+depends_on = [
+    "mindroom.config.judgment",
+    "mindroom.trigger_registry",
+]
 
 [[modules]]
 path = "mindroom.reactive_triggers.store"
 depends_on = [
     "mindroom.reactive_triggers.models",
-    "mindroom.file_locks",
     "mindroom.logging_config",
     "mindroom.sqlite_utils",
     "mindroom.trigger_registry",
@@ -16325,10 +16330,10 @@ depends_on = [
     "mindroom.reactive_triggers.models",
     "mindroom.reactive_triggers.store",
     "mindroom.thread_tags",
-    "mindroom.matrix.mentions",
     "mindroom.matrix.message_builder",
     "mindroom.authorization",
     "mindroom.dispatch_source",
+    "mindroom.external_triggers.executor",
     "mindroom.logging_config",
     "mindroom.requester_identity", "mindroom.external_triggers.policy", "mindroom.turn_restrictions",
 ]
@@ -16350,6 +16355,7 @@ depends_on = [
 path = "mindroom.reactive_triggers.script_check"
 depends_on = [
     "mindroom.approval.tool_approval",
+    "mindroom.external_triggers.executor",
     "mindroom.reactive_triggers.models",
     "mindroom.redaction",
     "mindroom.requester_identity",

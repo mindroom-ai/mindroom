@@ -8,9 +8,9 @@ import sqlite3
 import time
 from collections.abc import Iterable
 from contextlib import closing
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator, model_validator
 
 from mindroom.config.triggers import normalize_ed25519_public_key
 from mindroom.config.validation import non_empty_stripped
@@ -44,10 +44,10 @@ class TriggerRegistryError(RuntimeError):
     """Base error raised when the shared SQLite trigger registry cannot be read or updated."""
 
 
-class ExternalTriggerTarget(BaseModel):
-    """Resolved target for one external trigger."""
+class TriggerTargetPlacement(BaseModel):
+    """Shared Matrix room, thread, and entity target placement for direct and reactive triggers."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid")
 
     room_id: str = Field(description="Configured room key, that room's full alias, or Matrix room ID")
     thread_id: str | None = Field(default=None, description="Optional Matrix thread event ID")
@@ -60,9 +60,9 @@ class ExternalTriggerTarget(BaseModel):
 
     @field_validator("room_id", "agent")
     @classmethod
-    def validate_required_text(cls, value: str) -> str:
-        """Reject empty target fields."""
-        return non_empty_stripped(value, field_name="target")
+    def validate_required_text(cls, value: str, info: ValidationInfo) -> str:
+        """Reject empty room_id or agent values."""
+        return non_empty_stripped(value, field_name=str(info.field_name))
 
     @field_validator("thread_id")
     @classmethod
@@ -73,12 +73,18 @@ class ExternalTriggerTarget(BaseModel):
         return non_empty_stripped(value, field_name="thread_id")
 
     @model_validator(mode="after")
-    def validate_thread_placement(self) -> ExternalTriggerTarget:
+    def validate_thread_placement(self) -> Self:
         """Reject conflicting thread placement modes."""
         if self.new_thread and self.thread_id is not None:
             msg = "thread_id and new_thread are mutually exclusive"
             raise ValueError(msg)
         return self
+
+
+class ExternalTriggerTarget(TriggerTargetPlacement):
+    """Immutable target placement for one direct external trigger."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 def public_key_fingerprint_from_bytes(public_key_bytes: bytes) -> str:
@@ -206,6 +212,11 @@ class ExternalTriggerRecord(BaseModel):
             msg = "capability triggers must be single use"
             raise ValueError(msg)
         return self
+
+
+def is_expired_single_use_direct_trigger(record: ExternalTriggerRecord, *, now: int) -> bool:
+    """Return whether one direct trigger is a single-use callback whose expiry deadline has passed."""
+    return record.delivery_mode == "single_use" and record.expires_at is not None and now >= record.expires_at
 
 
 class _SerializedLegacyTriggerRecords(BaseModel):

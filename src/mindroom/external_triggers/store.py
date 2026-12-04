@@ -28,7 +28,6 @@ from mindroom.requester_identity import (
 from mindroom.sqlite_utils import begun
 from mindroom.trigger_registry import (
     LEGACY_EXTERNAL_TRIGGERS_DIR,
-    LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME,
     MAX_HEARTBEAT_INTERVAL_SECONDS,
     MIN_HEARTBEAT_INTERVAL_SECONDS,
     TRIGGER_ID_PATTERN,
@@ -38,16 +37,14 @@ from mindroom.trigger_registry import (
     delete_expired_single_use_direct_triggers,
     delete_registry_row,
     ensure_trigger_registry_database,
-    has_applied_migration,
     insert_direct_trigger_row,
+    is_expired_single_use_direct_trigger,
     legacy_external_triggers_path,
     list_direct_replay_scopes,
     list_direct_trigger_rows,
     normalize_trigger_public_key,
     public_key_fingerprint_from_bytes,
-    read_legacy_external_triggers_readonly,
     select_direct_trigger_row,
-    table_exists,
     trigger_registry_db_path,
     update_direct_trigger_row,
 )
@@ -73,7 +70,6 @@ __all__ = (
     "heartbeat_activity_anchor",
     "heartbeat_grace_seconds",
     "last_heartbeat_or_delivery_at",
-    "list_active_external_triggers_readonly",
     "public_key_fingerprint",
     "require_human_owner",
 )
@@ -97,7 +93,7 @@ def _is_external_trigger_expired(record: ExternalTriggerRecord, *, now: int | No
 
 
 def _is_expired_single_use(record: ExternalTriggerRecord, *, now: int | None = None) -> bool:
-    return record.delivery_mode == "single_use" and _is_external_trigger_expired(record, now=now)
+    return is_expired_single_use_direct_trigger(record, now=int(time.time()) if now is None else now)
 
 
 def heartbeat_grace_seconds(interval_seconds: int) -> int:
@@ -679,50 +675,6 @@ class ExternalTriggerStore:
         except OSError as exc:
             msg = "external trigger store is unavailable"
             raise ExternalTriggerStoreError(msg) from exc
-
-
-def _read_sqlite_active_direct_triggers_readonly(
-    db_path: Path,
-    *,
-    now: int,
-) -> tuple[dict[str, ExternalTriggerRecord], bool]:
-    if not db_path.is_file():
-        return {}, False
-    with closing(trigger_registry.connect_trigger_registry_readonly(db_path)) as conn:
-        records = (
-            {record.trigger_id: record for record in list_direct_trigger_rows(conn, only_active_at=now)}
-            if table_exists(conn, "direct_triggers")
-            else {}
-        )
-        legacy_migrated = has_applied_migration(conn, LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME)
-    return records, legacy_migrated
-
-
-def list_active_external_triggers_readonly(runtime_paths: RuntimePaths, *, now: int) -> list[ExternalTriggerRecord]:
-    """Read active direct triggers without creating files, taking write locks, or pruning records."""
-    root = runtime_paths.control_state_root
-    if root is None:
-        return []
-    db_path = trigger_registry_db_path(root)
-    legacy_path = legacy_external_triggers_path(root)
-    try:
-        records_by_id, legacy_migrated = _read_sqlite_active_direct_triggers_readonly(db_path, now=now)
-        if not legacy_migrated and legacy_path.is_file():
-            for record in read_legacy_external_triggers_readonly(legacy_path):
-                if (
-                    record.trigger_id not in records_by_id
-                    and record.enabled
-                    and not _is_external_trigger_expired(record, now=now)
-                ):
-                    records_by_id[record.trigger_id] = record
-    except ExternalTriggerStoreError:
-        raise
-    except TriggerRegistryError as exc:
-        raise ExternalTriggerStoreError(str(exc)) from exc
-    except (sqlite3.Error, OSError) as exc:
-        msg = "invalid external trigger store"
-        raise ExternalTriggerStoreError(msg) from exc
-    return list(records_by_id.values())
 
 
 def external_trigger_replay_store(control_state_root: Path) -> DeliveryReplayStore:

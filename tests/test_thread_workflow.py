@@ -358,8 +358,7 @@ async def test_active_trigger_counts_skip_a_corrupt_store(tmp_path: Path, corrup
         expected_counts: dict[str, int] = {}
         expected_facts: dict[str, dict[str, object]] = {"$done": {"is_resolved": True}}
         expected_logs = [
-            ("thread_workflow_reactive_triggers_unreadable", "warning"),
-            ("thread_workflow_external_triggers_unreadable", "warning"),
+            ("thread_workflow_triggers_unreadable", "warning"),
         ]
     else:
         ReactiveTriggerStore(paths).create_trigger(reactive_room_trigger("healthy", room_id, "$healthy"))
@@ -370,7 +369,7 @@ async def test_active_trigger_counts_skip_a_corrupt_store(tmp_path: Path, corrup
             "$healthy": {"active_trigger_count": 1},
         }
         expected_logs = [
-            ("thread_workflow_external_triggers_unreadable", "warning"),
+            ("thread_workflow_legacy_external_triggers_unreadable", "warning"),
         ]
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text("not a trigger store", encoding="utf-8")

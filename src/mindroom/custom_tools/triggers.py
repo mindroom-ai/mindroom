@@ -45,6 +45,7 @@ from mindroom.external_triggers.policy import is_external_trigger_administrator,
 from mindroom.external_triggers.store import (
     MAX_HEARTBEAT_INTERVAL_SECONDS,
     MIN_HEARTBEAT_INTERVAL_SECONDS,
+    ExternalTriggerDuplicateError,
     ExternalTriggerRecord,
     ExternalTriggerStore,
     ExternalTriggerStoreError,
@@ -107,7 +108,6 @@ from mindroom.reactive_triggers.store import (
     ReactiveTriggerLimitError,
     ReactiveTriggerStore,
     ReactiveTriggerStoreError,
-    trigger_id_creation_lock,
 )
 from mindroom.reactive_triggers.triage import evaluate_triage
 from mindroom.requester_identity import (
@@ -609,22 +609,13 @@ class TriggersTools(Toolkit):
         if not is_admin and resolved_room_id != current_room_id:
             msg = "Only external trigger admins can target a different room."
             raise ExternalTriggerStoreError(msg)
-        resolved_thread_id: str | None
-        if new_thread or target_thread_id == "room":
-            resolved_thread_id = None
-        elif target_thread_id is None:
-            resolved_thread_id = (
-                (context.resolved_thread_id or context.thread_id) if resolved_room_id == current_room_id else None
-            )
-        else:
-            if not target_thread_id.strip():
-                msg = "thread_id must not be empty"
-                raise ValueError(msg)
-            resolved_thread_id = await explicit_thread_root(
-                context,
-                room_id=resolved_room_id,
-                thread_id=target_thread_id,
-            )
+        resolved_thread_id = await _resolve_target_thread_id(
+            context,
+            target_thread_id=target_thread_id,
+            new_thread=new_thread,
+            resolved_room_id=resolved_room_id,
+            current_room_id=current_room_id,
+        )
         return ExternalTriggerTarget(
             room_id=raw_room_id,
             thread_id=resolved_thread_id,
@@ -718,27 +709,15 @@ class TriggersTools(Toolkit):
             room_state_cache=room_state_cache,
         )
 
-        resolved_thread_id: str | None
-        if new_thread or target_thread_id == "room":
-            resolved_thread_id = None
-        elif target_thread_id is None:
-            resolved_thread_id = (
-                default_thread_id(resolved_target_room_id)
-                if default_thread_id is not None
-                else (
-                    (context.resolved_thread_id or context.thread_id)
-                    if resolved_target_room_id == current_room_id
-                    else None
-                )
-            )
-        elif target_thread_id == "origin":
-            resolved_thread_id = "origin"
-        else:
-            resolved_thread_id = await explicit_thread_root(
-                context,
-                room_id=resolved_target_room_id,
-                thread_id=target_thread_id,
-            )
+        resolved_thread_id = await _resolve_target_thread_id(
+            context,
+            target_thread_id=target_thread_id,
+            new_thread=new_thread,
+            resolved_room_id=resolved_target_room_id,
+            current_room_id=current_room_id,
+            allow_origin=allow_origin,
+            default_thread_id=default_thread_id,
+        )
 
         return TriggerTargetSpec(
             agent=resolved_agent,
@@ -1092,18 +1071,14 @@ class TriggersTools(Toolkit):
         verify_before_create: Callable[[], None] | None = None,
     ) -> ReactiveTriggerRecord:
         validated_trigger_id, triage, expires_at, max_fires_per_hour, cooldown_seconds = common
-        external_store = ExternalTriggerStore(context.runtime_paths)
 
         def _create() -> ReactiveTriggerRecord:
             reactive_store = ReactiveTriggerStore(context.runtime_paths)
-            with trigger_id_creation_lock(context.runtime_paths):
-                resolved_trigger_id = _resolve_unique_trigger_id(
-                    validated_trigger_id,
-                    external_store=external_store,
-                    reactive_store=reactive_store,
-                )
+            attempts = 1 if validated_trigger_id is not None else 10
+            for _ in range(attempts):
+                candidate_id = validated_trigger_id if validated_trigger_id is not None else generate_trigger_id()
                 record = ReactiveTriggerRecord(
-                    trigger_id=resolved_trigger_id,
+                    trigger_id=candidate_id,
                     owner_user_id=context.requester_id,
                     description="" if args["description"] is None else args["description"],
                     source=source,
@@ -1118,16 +1093,22 @@ class TriggersTools(Toolkit):
                 )
                 if verify_before_create is not None:
                     verify_before_create()
-                return reactive_store.create_trigger(
-                    record,
-                    initial_cursor=initial_cursor,
-                    initial_checkpoint=initial_checkpoint,
-                    initial_github_pr_checkpoint=initial_github_pr_checkpoint,
-                    initial_script_check_checkpoint=initial_script_check_checkpoint,
-                    max_per_owner=policy.max_reactive_triggers_per_owner,
-                    max_github_pr_per_owner=max_github_pr_per_owner,
-                    max_script_check_per_owner=max_script_check_per_owner,
-                )
+                try:
+                    return reactive_store.create_trigger(
+                        record,
+                        initial_cursor=initial_cursor,
+                        initial_checkpoint=initial_checkpoint,
+                        initial_github_pr_checkpoint=initial_github_pr_checkpoint,
+                        initial_script_check_checkpoint=initial_script_check_checkpoint,
+                        max_per_owner=policy.max_reactive_triggers_per_owner,
+                        max_github_pr_per_owner=max_github_pr_per_owner,
+                        max_script_check_per_owner=max_script_check_per_owner,
+                    )
+                except ReactiveTriggerDuplicateError:
+                    if validated_trigger_id is not None:
+                        raise
+            msg = "Failed to generate a unique trigger_id."
+            raise ReactiveTriggerStoreError(msg)
 
         created = await run_blocking_until_complete(_create)
         self._notify_reactive_service(context)
@@ -1663,32 +1644,31 @@ class TriggersTools(Toolkit):
         target = await self._direct_target(context, args)
 
         def _create_direct() -> ExternalTriggerRecord:
-            reactive_store = ReactiveTriggerStore(context.runtime_paths)
-            with trigger_id_creation_lock(context.runtime_paths):
-                if requested_id is not None and reactive_store.get_trigger_row_identity(requested_id) is not None:
-                    msg = f"external trigger already exists: {requested_id}"
-                    raise ExternalTriggerStoreError(msg)
-                return external_store.create_record(
-                    trigger_id=requested_id
-                    or _resolve_unique_trigger_id(
-                        None,
-                        external_store=external_store,
-                        reactive_store=reactive_store,
-                    ),
-                    owner_user_id=context.requester_id,
-                    created_by_agent_name=context.agent_name,
-                    created_in_room_id=context.room_id,
-                    created_in_thread_id=context.resolved_thread_id or context.thread_id,
-                    target=target,
-                    public_key=resolved_public_key,
-                    key_id=resolved_key_id,
-                    description="" if args["description"] is None else args["description"],
-                    allowed_kinds=args["allowed_kinds"] or (),
-                    replay_window_seconds=args["replay_window_seconds"],
-                    max_body_bytes=args["max_body_bytes"],
-                    heartbeat_interval_seconds=interval,
-                    config=context.config,
-                )
+            attempts = 1 if requested_id is not None else 10
+            for _ in range(attempts):
+                candidate_id = requested_id if requested_id is not None else generate_trigger_id()
+                try:
+                    return external_store.create_record(
+                        trigger_id=candidate_id,
+                        owner_user_id=context.requester_id,
+                        created_by_agent_name=context.agent_name,
+                        created_in_room_id=context.room_id,
+                        created_in_thread_id=context.resolved_thread_id or context.thread_id,
+                        target=target,
+                        public_key=resolved_public_key,
+                        key_id=resolved_key_id,
+                        description="" if args["description"] is None else args["description"],
+                        allowed_kinds=args["allowed_kinds"] or (),
+                        replay_window_seconds=args["replay_window_seconds"],
+                        max_body_bytes=args["max_body_bytes"],
+                        heartbeat_interval_seconds=interval,
+                        config=context.config,
+                    )
+                except ExternalTriggerDuplicateError:
+                    if requested_id is not None:
+                        raise
+            msg = "Failed to generate a unique trigger_id."
+            raise ExternalTriggerStoreError(msg)
 
         record = await run_blocking_until_complete(_create_direct)
         return self._payload(
@@ -1713,15 +1693,10 @@ class TriggersTools(Toolkit):
             list[str],
         ]:
             reactive_store = ReactiveTriggerStore(context.runtime_paths)
-            ext = [
-                r
-                for r in ExternalTriggerStore(context.runtime_paths).list_records(now=int(now))
-                if visible(r) and (include_disabled or r.enabled)
-            ]
+            direct_all, reactive_all = reactive_store.list_all_triggers(now=int(now), include_disabled=include_disabled)
+            ext = [r for r in direct_all if visible(r)]
             reactive = [
-                r
-                for r in reactive_store.list_triggers(include_disabled=include_disabled)
-                if visible(r) and (include_disabled or effective_trigger_state(r, now=now)[0])
+                r for r in reactive_all if visible(r) and (include_disabled or effective_trigger_state(r, now=now)[0])
             ]
             checkpoints: dict[str, ScriptCheckCheckpoint] = {}
             for r in reactive:
@@ -3034,31 +3009,28 @@ def _normalize_watch_thread_tag(tag: str) -> str:
     return normalize_tag_name(tag.strip().replace("_", "-"))
 
 
-def _resolve_unique_trigger_id(
-    trigger_id: str | None,
+async def _resolve_target_thread_id(
+    context: ToolRuntimeContext,
     *,
-    external_store: ExternalTriggerStore,
-    reactive_store: ReactiveTriggerStore,
-) -> str:
-    if trigger_id is not None:
-        stripped = trigger_id.strip()
-        if not stripped or TRIGGER_ID_PATTERN.fullmatch(stripped) is None:
-            msg = "trigger_id must match ^[A-Za-z0-9_-]{1,64}$"
-            raise ValueError(msg)
-        if (
-            external_store.get_record(stripped) is not None
-            or reactive_store.get_trigger_row_identity(stripped) is not None
-        ):
-            msg = f"Trigger already exists: {stripped}"
-            raise ReactiveTriggerDuplicateError(msg)
-        return stripped
-
-    for _ in range(10):
-        candidate = generate_trigger_id()
-        if external_store.get_record(candidate) is None and reactive_store.get_trigger_row_identity(candidate) is None:
-            return candidate
-    msg = "Failed to generate a unique trigger_id."
-    raise ReactiveTriggerStoreError(msg)
+    target_thread_id: str | None,
+    new_thread: bool,
+    resolved_room_id: str,
+    current_room_id: str,
+    allow_origin: bool = False,
+    default_thread_id: Callable[[str], str | None] | None = None,
+) -> str | None:
+    if new_thread or target_thread_id == "room":
+        return None
+    if target_thread_id is None:
+        if default_thread_id is not None:
+            return default_thread_id(resolved_room_id)
+        return (context.resolved_thread_id or context.thread_id) if resolved_room_id == current_room_id else None
+    if allow_origin and target_thread_id == "origin":
+        return "origin"
+    if not target_thread_id.strip():
+        msg = "thread_id must not be empty"
+        raise ValueError(msg)
+    return await explicit_thread_root(context, room_id=resolved_room_id, thread_id=target_thread_id)
 
 
 def _build_triage_spec(

@@ -62,7 +62,6 @@ from mindroom.reactive_triggers.store import (
     ReactiveTriggerStore,
     ReactiveTriggerStoreError,
     RetryResult,
-    trigger_id_creation_lock,
 )
 from mindroom.reactive_triggers.triage import TriageOutcome, evaluate_triage
 
@@ -118,7 +117,6 @@ __all__ = (
     "is_source_subscriber_allowed",
     "matches_external_event",
     "matches_room_message",
-    "trigger_id_creation_lock",
     "validate_subscription_against_source",
     "verify_and_normalize_ed25519_event",
     "verify_and_normalize_github_webhook",

@@ -25,6 +25,8 @@ from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_tags import reopen_thread_if_resolved
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping
+
     import nio
 
     from mindroom.config.main import Config
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
     from mindroom.external_triggers.models import ExternalTriggerPayload
     from mindroom.external_triggers.store import TriggerDeliverySnapshot
     from mindroom.matrix.conversation_reads import ConversationReader
+    from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 
 logger = get_logger(__name__)
 
@@ -85,46 +88,143 @@ async def execute_external_trigger(
             thread_id=thread_event_id,
         )
 
-    plain_target, mentioned_user_ids, markdown_target = format_entity_mention(
-        snapshot.target.agent,
-        config,
-        runtime_paths,
-    )
-    plain_text = _build_external_trigger_text(plain_target, payload)
-    markdown_text = _build_external_trigger_text(markdown_target, payload)
-    content = build_message_content(
-        body=plain_text,
-        formatted_body=markdown_to_html(markdown_text),
-        mentioned_user_ids=mentioned_user_ids,
+    content = build_trigger_mention_message_content(
+        target_agent=snapshot.target.agent,
+        build_body=lambda target_text: _build_external_trigger_text(target_text, payload),
+        owner_user_id=snapshot.owner_user_id,
+        source_kind=EXTERNAL_TRIGGER_SOURCE_KIND,
         thread_event_id=thread_event_id,
         latest_thread_event_id=latest_thread_event_id,
-        extra_content=_external_trigger_content_metadata(
-            snapshot,
-            payload,
-            per_fire_root=snapshot.target.new_thread and continue_thread_event_id is None,
-        ),
+        per_fire_root=snapshot.target.new_thread and continue_thread_event_id is None,
+        extra_content={
+            _EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
+            _EXTERNAL_TRIGGER_KIND_KEY: payload.kind,
+            _EXTERNAL_TRIGGER_EVENT_ID_KEY: payload.event_id,
+        },
+        config=config,
+        runtime_paths=runtime_paths,
     )
-    if snapshot.target.reopen_on_fire and thread_event_id is not None:
-        try:
-            await reopen_thread_if_resolved(
-                client,
-                room_id,
-                thread_event_id,
-                requester_user_id=snapshot.owner_user_id,
-            )
-        except Exception:
-            logger.warning(
-                "Failed to auto-reopen resolved thread before external trigger delivery",
-                trigger_id=snapshot.trigger_id,
-                room_id=room_id,
-                thread_id=thread_event_id,
-                exc_info=True,
-            )
+    await maybe_reopen_trigger_thread(
+        client=client,
+        room_id=room_id,
+        thread_id=thread_event_id,
+        reopen_on_fire=snapshot.target.reopen_on_fire,
+        owner_user_id=snapshot.owner_user_id,
+        trigger_id=snapshot.trigger_id,
+        trigger_kind_label="external",
+    )
 
     delivered = await send_matrix_message(client, room_id, content, provenance=SYSTEM_OUTPUT)
     if delivered is None:
         return None
     return delivered.event_id
+
+
+def build_trigger_mention_message_content(
+    *,
+    target_agent: str,
+    build_body: Callable[[str], str],
+    owner_user_id: str,
+    source_kind: str,
+    thread_event_id: str | None,
+    latest_thread_event_id: str | None,
+    per_fire_root: bool,
+    extra_content: Mapping[str, Any],
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> dict[str, Any]:
+    """Build mention-formatted Matrix content for one direct or reactive trigger delivery."""
+    plain_target, mentioned_user_ids, markdown_target = format_entity_mention(target_agent, config, runtime_paths)
+    metadata: dict[str, Any] = {
+        ORIGINAL_SENDER_KEY: owner_user_id,
+        SOURCE_KIND_KEY: source_kind,
+        **extra_content,
+    }
+    if per_fire_root:
+        metadata[PER_FIRE_THREAD_ROOT_KEY] = True
+    return build_message_content(
+        body=build_body(plain_target),
+        formatted_body=markdown_to_html(build_body(markdown_target)),
+        mentioned_user_ids=mentioned_user_ids,
+        thread_event_id=thread_event_id,
+        latest_thread_event_id=latest_thread_event_id,
+        extra_content=metadata,
+    )
+
+
+async def maybe_reopen_trigger_thread(
+    *,
+    client: nio.AsyncClient,
+    room_id: str,
+    thread_id: str | None,
+    reopen_on_fire: bool,
+    owner_user_id: str,
+    trigger_id: str,
+    trigger_kind_label: str,
+    reopen_fn: Callable[..., Awaitable[object]] | None = None,
+) -> None:
+    """Best-effort auto-reopen of a resolved target thread before trigger delivery."""
+    if not reopen_on_fire or thread_id is None:
+        return
+    reopen = reopen_thread_if_resolved if reopen_fn is None else reopen_fn
+    try:
+        await reopen(client, room_id, thread_id, requester_user_id=owner_user_id)
+    except Exception:
+        logger.warning(
+            f"Failed to auto-reopen resolved thread before {trigger_kind_label} trigger delivery",
+            trigger_id=trigger_id,
+            room_id=room_id,
+            thread_id=thread_id,
+            exc_info=True,
+        )
+
+
+def build_trigger_health_notice_content(
+    *,
+    trigger_id: str,
+    status: Literal["failed", "recovered"],
+    body: str,
+    thread_event_id: str | None,
+    latest_thread_event_id: str | None,
+    extra_content: Mapping[str, Any],
+    error_code: str | None = None,
+    detail: str | None = None,
+    formatted_body: str | None = None,
+) -> dict[str, Any]:
+    """Build passive m.notice Matrix content for direct heartbeat and reactive health notices."""
+    health: dict[str, str] = {"status": status, "trigger_id": trigger_id}
+    if error_code:
+        health["error_code"] = error_code
+    if detail:
+        health["detail"] = detail
+    return build_message_content(
+        body=body,
+        formatted_body=formatted_body,
+        thread_event_id=thread_event_id,
+        latest_thread_event_id=latest_thread_event_id,
+        extra_content={
+            "msgtype": "m.notice",
+            SKIP_MENTIONS_KEY: True,
+            "m.mentions": {},
+            **extra_content,
+            SOURCE_KIND_KEY: TRIGGER_HEALTH_SOURCE_KIND,
+            TRIGGER_HEALTH_KEY: health,
+        },
+    )
+
+
+def is_trigger_owner_joined_in_state(
+    room_state: RoomStateSnapshot,
+    *,
+    owner_user_id: str,
+    config: Config,
+    runtime_paths: RuntimePaths,
+) -> bool:
+    """Return whether any equivalent Matrix ID for ``owner_user_id`` is joined in ``room_state``."""
+    return any(
+        room_state.events.get(("m.room.member", user_id), {}).get("membership") == "join"
+        for user_id in equivalent_requester_ids(owner_user_id, config, runtime_paths)
+    )
 
 
 async def post_external_trigger_notice(
@@ -146,24 +246,18 @@ async def post_external_trigger_notice(
         if thread_event_id is not None
         else None
     )
-    health = {"status": status, "trigger_id": snapshot.trigger_id}
-    if error_code:
-        health["error_code"] = error_code
-    if detail:
-        health["detail"] = detail
-    content = build_message_content(
+    content = build_trigger_health_notice_content(
+        trigger_id=snapshot.trigger_id,
+        status=status,
         body=text,
         thread_event_id=thread_event_id,
         latest_thread_event_id=latest_thread_event_id,
         extra_content={
-            "msgtype": "m.notice",
-            SKIP_MENTIONS_KEY: True,
-            "m.mentions": {},
             _EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
             _EXTERNAL_TRIGGER_KIND_KEY: HEARTBEAT_TRIGGER_KIND,
-            SOURCE_KIND_KEY: TRIGGER_HEALTH_SOURCE_KIND,
-            TRIGGER_HEALTH_KEY: health,
         },
+        error_code=error_code,
+        detail=detail,
     )
     # Reopening would emit a tag transition that can wake an agent through a reactive trigger.
     delivered = await send_matrix_message(
@@ -189,26 +283,9 @@ async def is_external_trigger_owner_joined_target_room(
     room_state = await read_room_state(client, snapshot.resolved_room_id)
     if room_state is None:
         return None
-    return any(
-        room_state.events.get(("m.room.member", user_id), {}).get("membership") == "join"
-        for user_id in equivalent_requester_ids(snapshot.owner_user_id, config, runtime_paths)
+    return is_trigger_owner_joined_in_state(
+        room_state,
+        owner_user_id=snapshot.owner_user_id,
+        config=config,
+        runtime_paths=runtime_paths,
     )
-
-
-def _external_trigger_content_metadata(
-    snapshot: TriggerDeliverySnapshot,
-    payload: ExternalTriggerPayload,
-    *,
-    per_fire_root: bool,
-) -> dict[str, Any]:
-    """Return Matrix content metadata for one external trigger dispatch."""
-    metadata: dict[str, Any] = {
-        SOURCE_KIND_KEY: EXTERNAL_TRIGGER_SOURCE_KIND,
-        ORIGINAL_SENDER_KEY: snapshot.owner_user_id,
-        _EXTERNAL_TRIGGER_ID_KEY: snapshot.trigger_id,
-        _EXTERNAL_TRIGGER_KIND_KEY: payload.kind,
-        _EXTERNAL_TRIGGER_EVENT_ID_KEY: payload.event_id,
-    }
-    if per_fire_root:
-        metadata[PER_FIRE_THREAD_ROOT_KEY] = True
-    return metadata

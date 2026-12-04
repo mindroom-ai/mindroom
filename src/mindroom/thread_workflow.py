@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, cast
 from mindroom.constants import ACTING_REQUESTER_KEY
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.event_sources import EventSourceContext, delivery_pause_reason
-from mindroom.external_triggers.store import ExternalTriggerStoreError, list_active_external_triggers_readonly
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import bundled_replacement_candidates
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
@@ -22,7 +21,7 @@ from mindroom.matrix.room_reconciliation import room_state_snapshot_from_events
 from mindroom.matrix.state import resolve_room_id
 from mindroom.reactive_triggers.management import can_view_reactive_trigger
 from mindroom.reactive_triggers.models import ReactiveTriggerRecord
-from mindroom.reactive_triggers.store import ReactiveTriggerStoreError, list_active_reactive_triggers_readonly
+from mindroom.reactive_triggers.store import ReactiveTriggerStoreError, list_active_triggers_readonly
 from mindroom.scheduling.tasks import task_records
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
@@ -143,17 +142,19 @@ def _visible_active_room_triggers(
     event_sources: EventSourceRegistry | None = None,
 ) -> list[tuple[str, TriggerRecord]]:
     """Find visible, active delivery targets, not the threads a trigger watches."""
-    # Reactive deadlines can be fractional seconds; external ones are always integers.
+
+    def _log_legacy_error(exc: Exception) -> None:
+        logger.warning("thread_workflow_legacy_external_triggers_unreadable", room_id=room_id, exc_info=exc)
+
     try:
-        reactive = list_active_reactive_triggers_readonly(runtime_paths, now=now / 1000.0)
+        reactive, external = list_active_triggers_readonly(
+            runtime_paths,
+            now_ms=now,
+            on_legacy_error=_log_legacy_error,
+        )
     except (ReactiveTriggerStoreError, OSError):
-        logger.warning("thread_workflow_reactive_triggers_unreadable", room_id=room_id, exc_info=True)
-        reactive = []
-    try:
-        external = list_active_external_triggers_readonly(runtime_paths, now=now // 1000)
-    except (ExternalTriggerStoreError, OSError):
-        logger.warning("thread_workflow_external_triggers_unreadable", room_id=room_id, exc_info=True)
-        external = []
+        logger.warning("thread_workflow_triggers_unreadable", room_id=room_id, exc_info=True)
+        reactive, external = [], []
     records: list[TriggerRecord] = [
         record for record in reactive if can_view_reactive_trigger(record, requester_ids, event_sources=event_sources)
     ]

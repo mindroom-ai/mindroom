@@ -3533,3 +3533,95 @@ async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> Non
         "!lobby:example.org",
         "watcher",
     )
+
+
+@pytest.mark.asyncio
+async def test_unified_registry_enforces_tool_id_uniqueness_without_lock_file_and_isolates_auth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct and reactive tool actions share atomic SQLite PK uniqueness with no lock file and isolated auth."""
+    _record_rooms(tmp_path)
+    config = _config()
+    config.triggers.admin_users = ["@admin:example.org"]
+    owner_ctx = _context(tmp_path, config=config)
+    admin_ctx = _context(tmp_path, config=config, requester_id="@admin:example.org")
+    tool = TriggersTools()
+
+    with tool_runtime_context(owner_ctx):
+        direct = _payload(
+            await tool.triggers_write(
+                action="create",
+                trigger_id="shared_tool_id",
+                public_key=_PUBLIC_KEY,
+                description="direct hook",
+            ),
+        )
+        assert direct["status"] == "ok", direct
+
+        colliding_reactive = _payload(
+            await tool.triggers_write(
+                action="watch_room",
+                trigger_id="shared_tool_id",
+                room_id="!lobby:example.org",
+                prompt="watch lobby",
+            ),
+        )
+        assert colliding_reactive["status"] == "error"
+        assert "already exists" in colliding_reactive["message"]
+
+        # Auto-generated reactive ID retries past a colliding direct trigger ID.
+        generated_ids = iter(["shared_tool_id", "fresh_watch_id"])
+        monkeypatch.setattr("mindroom.custom_tools.triggers.generate_trigger_id", lambda: next(generated_ids))
+        reactive = _payload(
+            await tool.triggers_write(
+                action="watch_room",
+                room_id="!lobby:example.org",
+                prompt="watch lobby",
+            ),
+        )
+        assert reactive["status"] == "ok", reactive
+        assert reactive["trigger"]["trigger_id"] == "fresh_watch_id"
+
+        colliding_direct = _payload(
+            await tool.triggers_write(
+                action="create",
+                trigger_id="fresh_watch_id",
+                public_key=_PUBLIC_KEY,
+                description="collides with reactive",
+            ),
+        )
+        assert colliding_direct["status"] == "error"
+        assert "already exists" in colliding_direct["message"]
+
+        listed = _payload(await tool.triggers_read(action="list"))
+        assert [item["trigger_id"] for item in listed["external_triggers"]] == ["shared_tool_id"]
+        assert [item["trigger_id"] for item in listed["reactive_triggers"]] == ["fresh_watch_id"]
+
+    # No cross-store creation lock file is created anywhere under control state.
+    assert owner_ctx.runtime_paths.control_state_root is not None
+    assert not (owner_ctx.runtime_paths.control_state_root / ".trigger_id_creation.lock").exists()
+
+    # Non-owner cannot mutate either direct or reactive triggers.
+    other_ctx = _context(tmp_path, config=config, requester_id="@other:example.org")
+    with tool_runtime_context(other_ctx):
+        other_direct = _payload(
+            await tool.triggers_write(action="set_enabled", trigger_id="shared_tool_id", enabled=False),
+        )
+        assert other_direct["status"] == "error"
+        other_reactive = _payload(
+            await tool.triggers_write(action="set_enabled", trigger_id="fresh_watch_id", enabled=False),
+        )
+        assert other_reactive["status"] == "error"
+
+    # Admin can toggle/update direct triggers, but cannot update another owner's reactive watch.
+    with tool_runtime_context(admin_ctx):
+        direct_toggled = _payload(
+            await tool.triggers_write(action="set_enabled", trigger_id="shared_tool_id", enabled=False),
+        )
+        assert direct_toggled["status"] == "ok", direct_toggled
+        reactive_update_denied = _payload(
+            await tool.triggers_write(action="update", trigger_id="fresh_watch_id", description="admin edit"),
+        )
+        assert reactive_update_denied["status"] == "error"
+        assert "owner" in reactive_update_denied["message"].lower()

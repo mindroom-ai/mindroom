@@ -12,15 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.config.triggers import GitHubEventSourceConfig
-from mindroom.constants import (
-    HOOK_SOURCE_KEY,
-    ORIGINAL_SENDER_KEY,
-    PER_FIRE_THREAD_ROOT_KEY,
-    SKIP_MENTIONS_KEY,
-    SOURCE_KIND_KEY,
-    TRIGGER_HEALTH_KEY,
-    TRIGGER_HEALTH_SOURCE_KIND,
-)
+from mindroom.constants import HOOK_SOURCE_KEY
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import configured_routable_entity_names_for_room
 from mindroom.event_sources import (
@@ -28,11 +20,16 @@ from mindroom.event_sources import (
     event_source_hook_source,
     github_pr_hook_source,
 )
+from mindroom.external_triggers.executor import (
+    build_trigger_health_notice_content,
+    build_trigger_mention_message_content,
+    is_trigger_owner_joined_in_state,
+    maybe_reopen_trigger_thread,
+)
 from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
-from mindroom.matrix.mentions import format_entity_mention
-from mindroom.matrix.message_builder import build_message_content, markdown_to_html
+from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access
@@ -49,10 +46,7 @@ from mindroom.reactive_triggers.models import (
     ScriptCheckSourceSpec,
     ThreadTagSourceSpec,
 )
-from mindroom.reactive_triggers.script_check import (
-    check_script_check_access,
-    is_owner_joined_in_state,
-)
+from mindroom.reactive_triggers.script_check import check_script_check_access
 from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError
 from mindroom.requester_identity import (
     is_historical_managed_entity_id,
@@ -250,7 +244,7 @@ async def _check_script_check_source_access(
     )
     if room_state is None:
         return DispatchResult(status="retry", reason="source_room_state_unreadable")
-    if not is_owner_joined_in_state(
+    if not is_trigger_owner_joined_in_state(
         room_state,
         owner_user_id=rule.owner_user_id,
         config=config,
@@ -352,7 +346,7 @@ async def _check_room_source_access(
     if room_state is None:
         return DispatchResult(status="retry", reason="source_room_state_unreadable")
 
-    if not is_owner_joined_in_state(
+    if not is_trigger_owner_joined_in_state(
         room_state,
         owner_user_id=rule.owner_user_id,
         config=config,
@@ -513,22 +507,16 @@ async def dispatch_reactive_trigger(
 
     latest_thread_event_id = await _latest_thread_event_id(target_bot, rule.target.room_id, thread_event_id)
 
-    if rule.target.reopen_on_fire and thread_event_id is not None:
-        try:
-            await reopen_thread_if_resolved(
-                target_bot.client,
-                rule.target.room_id,
-                thread_event_id,
-                requester_user_id=rule.owner_user_id,
-            )
-        except Exception:
-            logger.warning(
-                "Failed to auto-reopen resolved thread before reactive trigger delivery",
-                trigger_id=rule.trigger_id,
-                room_id=rule.target.room_id,
-                thread_id=thread_event_id,
-                exc_info=True,
-            )
+    await maybe_reopen_trigger_thread(
+        client=target_bot.client,
+        room_id=rule.target.room_id,
+        thread_id=thread_event_id,
+        reopen_on_fire=rule.target.reopen_on_fire,
+        owner_user_id=rule.owner_user_id,
+        trigger_id=rule.trigger_id,
+        trigger_kind_label="reactive",
+        reopen_fn=reopen_thread_if_resolved,
+    )
 
     content, provenance = _build_dispatch_content(
         rule=rule,
@@ -619,28 +607,24 @@ async def dispatch_reactive_trigger_health_notice(
         return DispatchResult(status="skipped", reason="unsupported_health_notice_source")
 
     body = f"✅ Trigger `{rule.trigger_id}` recovered."
-    health = {"status": kind, "trigger_id": rule.trigger_id}
+    error_code: str | None = None
+    detail: str | None = None
     if kind == "failed":
         body = f"⚠️ Trigger `{rule.trigger_id}` failed (`{notice.error_code}`)"
-        detail = " ".join((notice.error_message or "").split())
+        detail = " ".join((notice.error_message or "").split()) or None
         body += f": {detail}" if detail else "."
-        health["error_code"] = notice.error_code
-        if detail:
-            health["detail"] = detail
+        error_code = notice.error_code
     thread_id = None if rule.target.new_thread else rule.target.thread_id
-    content = build_message_content(
+    content = build_trigger_health_notice_content(
+        trigger_id=rule.trigger_id,
+        status=kind,
         body=body,
         formatted_body=markdown_to_html(body),
         thread_event_id=thread_id,
         latest_thread_event_id=await _latest_thread_event_id(target_bot, rule.target.room_id, thread_id),
-        extra_content={
-            "msgtype": "m.notice",
-            SKIP_MENTIONS_KEY: True,
-            "m.mentions": {},
-            REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
-            SOURCE_KIND_KEY: TRIGGER_HEALTH_SOURCE_KIND,
-            TRIGGER_HEALTH_KEY: health,
-        },
+        extra_content={REACTIVE_TRIGGER_ID_KEY: rule.trigger_id},
+        error_code=error_code,
+        detail=detail,
     )
     delivered = await send_matrix_message(
         target_bot.client,
@@ -694,7 +678,7 @@ async def check_reactive_target_access(
         room_states[rule.target.room_id] = target_room_state
     return (
         None
-        if is_owner_joined_in_state(
+        if is_trigger_owner_joined_in_state(
             target_room_state,
             owner_user_id=rule.owner_user_id,
             config=config,
@@ -780,26 +764,7 @@ def _build_dispatch_content(
     event_sources: EventSourceRegistry | None = None,
 ) -> tuple[dict[str, Any], TurnSource]:
     """Format a trigger message and return its trusted provenance separately."""
-    plain_target, mentioned_user_ids, markdown_target = format_entity_mention(
-        rule.target.agent,
-        config,
-        runtime_paths,
-    )
-    plain_text = build_reactive_trigger_body(
-        target_text=plain_target,
-        rule=rule,
-        event=firing.event,
-        triage_reason=triage_reason,
-    )
-    markdown_text = build_reactive_trigger_body(
-        target_text=markdown_target,
-        rule=rule,
-        event=firing.event,
-        triage_reason=triage_reason,
-    )
     extra_content: dict[str, Any] = {
-        ORIGINAL_SENDER_KEY: rule.owner_user_id,
-        SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
         REACTIVE_TRIGGER_ID_KEY: rule.trigger_id,
         REACTIVE_TRIGGER_DEDUPE_KEY: firing.dedupe_key,
     }
@@ -846,16 +811,22 @@ def _build_dispatch_content(
         ):
             denied |= DENY_ALL.denied
         restrictions = TurnRestrictions(denied=denied)
-    if per_fire_root:
-        extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
-
-    content = build_message_content(
-        body=plain_text,
-        formatted_body=markdown_to_html(markdown_text),
-        mentioned_user_ids=mentioned_user_ids,
+    content = build_trigger_mention_message_content(
+        target_agent=rule.target.agent,
+        build_body=lambda target_text: build_reactive_trigger_body(
+            target_text=target_text,
+            rule=rule,
+            event=firing.event,
+            triage_reason=triage_reason,
+        ),
+        owner_user_id=rule.owner_user_id,
+        source_kind=REACTIVE_TRIGGER_SOURCE_KIND,
         thread_event_id=thread_event_id,
         latest_thread_event_id=latest_thread_event_id,
+        per_fire_root=per_fire_root,
         extra_content=extra_content,
+        config=config,
+        runtime_paths=runtime_paths,
     )
     return content, TurnSource(restrictions)
 

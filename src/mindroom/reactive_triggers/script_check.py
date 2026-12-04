@@ -9,12 +9,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from mindroom.approval.tool_approval import tool_may_require_approval
+from mindroom.external_triggers.executor import is_trigger_owner_joined_in_state
 from mindroom.reactive_triggers.models import (
     ScriptCheckCheckpoint,
     TriggerEvent,
 )
 from mindroom.redaction import redact_sensitive_text
-from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.script_runs.manager import (
     unsupported_private_script_worker_scope_message,
     unsupported_script_worker_backend_message,
@@ -415,9 +416,11 @@ def is_owner_joined_in_state(
     runtime_paths: RuntimePaths,
 ) -> bool:
     """Return whether any equivalent Matrix ID for ``owner_user_id`` is joined in ``room_state``."""
-    return any(
-        room_state.events.get(("m.room.member", user_id), {}).get("membership") == "join"
-        for user_id in equivalent_requester_ids(owner_user_id, config, runtime_paths)
+    return is_trigger_owner_joined_in_state(
+        room_state,
+        owner_user_id=owner_user_id,
+        config=config,
+        runtime_paths=runtime_paths,
     )
 
 

@@ -18,7 +18,7 @@ from mindroom.api.config_lifecycle import bind_current_request_snapshot
 from mindroom.api.room_reads import read_in_room
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.event_sources import EventSourceContext, EventSourceRegistry, delivery_pause_reason
-from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTriggerStore, ExternalTriggerStoreError
+from mindroom.external_triggers.store import ExternalTriggerRecord, ExternalTriggerStoreError
 from mindroom.matrix.state import resolve_room_id
 from mindroom.plugin_http import ClientUser, client_rooms, require_client_user, require_room_member
 from mindroom.reactive_triggers.management import (
@@ -53,9 +53,9 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.external_triggers.store import ExternalTriggerTarget
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
-    from mindroom.reactive_triggers.models import ScriptCheckCheckpoint, TriggerTargetSpec
+    from mindroom.reactive_triggers.models import ScriptCheckCheckpoint
+    from mindroom.trigger_registry import TriggerTargetPlacement
 
 __all__ = [
     "ScriptCheckSummary",
@@ -231,10 +231,8 @@ def _load_trigger_matches(
     now: float,
 ) -> tuple[ReactiveTriggerStore, dict[str, list[_MatchedTrigger]]]:
     reactive_store = ReactiveTriggerStore(runtime_paths)
-    records: list[TriggerRecord] = [
-        *ExternalTriggerStore(runtime_paths).list_records(now=int(now)),
-        *reactive_store.list_triggers(include_disabled=True),
-    ]
+    direct, reactive = reactive_store.list_all_triggers(now=int(now), include_disabled=True)
+    records: list[TriggerRecord] = [*direct, *reactive]
     matched: dict[str, list[_MatchedTrigger]] = {}
     for record in records:
         if isinstance(record, ReactiveTriggerRecord) and not can_view_reactive_trigger(
@@ -425,7 +423,7 @@ async def _require_owned_room_trigger(
     return matched
 
 
-def _thread_mode(target: ExternalTriggerTarget | TriggerTargetSpec) -> _TriggerThreadMode:
+def _thread_mode(target: TriggerTargetPlacement) -> _TriggerThreadMode:
     if target.new_thread:
         return "new_thread"
     if target.thread_id == "origin":

@@ -36,7 +36,6 @@ from mindroom.external_triggers.store import (
     external_trigger_replay_store,
     heartbeat_activity_anchor,
     last_heartbeat_or_delivery_at,
-    list_active_external_triggers_readonly,
     public_key_fingerprint,
 )
 from mindroom.matrix.identity import managed_account_key
@@ -47,6 +46,7 @@ from mindroom.reactive_triggers.store import (
     ReactiveTriggerDuplicateError,
     ReactiveTriggerStore,
     ReactiveTriggerStoreError,
+    list_active_triggers_readonly,
 )
 from mindroom.trigger_registry import (
     LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME,
@@ -223,9 +223,16 @@ def test_readonly_active_triggers_do_not_create_lock_file(tmp_path: Path) -> Non
         store.db_path.with_name(f"{store.db_path.name}{suffix}") for suffix in ("-wal", "-shm", "-journal", ".lock")
     ]
 
-    active = list_active_external_triggers_readonly(paths, now=callback.expires_at - 1)
+    reactive_store = ReactiveTriggerStore(paths)
+    watch = reactive_store.create_trigger(_reactive_record("watch_live", created_at=float(reusable.created_at)))
+    original = store.db_path.read_bytes()
+
+    reactive_before, active = list_active_triggers_readonly(paths, now_ms=(callback.expires_at - 1) * 1000)
+    assert reactive_before == [watch]
     assert {record.trigger_id for record in active} == {reusable.trigger_id, callback.trigger_id}
-    assert list_active_external_triggers_readonly(paths, now=callback.expires_at) == [reusable]
+    reactive_after, active_after = list_active_triggers_readonly(paths, now_ms=callback.expires_at * 1000)
+    assert reactive_after == [watch]
+    assert active_after == [reusable]
     assert all(not sidecar.exists() for sidecar in sidecars)
     assert store.db_path.read_bytes() == original
 
@@ -699,8 +706,8 @@ def test_record_store_read_oserror_fails_closed(tmp_path: Path, monkeypatch: pyt
 
     with pytest.raises(ExternalTriggerStoreError, match="invalid"):
         store.list_records()
-    with pytest.raises(ExternalTriggerStoreError, match="invalid"):
-        list_active_external_triggers_readonly(paths, now=1)
+    with pytest.raises(ReactiveTriggerStoreError, match="active triggers"):
+        list_active_triggers_readonly(paths, now_ms=1000)
 
 
 def test_non_owner_cannot_modify_trigger_but_admin_can(tmp_path: Path) -> None:

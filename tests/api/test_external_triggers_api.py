@@ -51,6 +51,7 @@ from mindroom.external_triggers.store import (
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.state import MatrixState, resolve_room_id
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision
+from mindroom.trigger_registry import legacy_external_triggers_path
 from tests.access_schema_support import refresh_memberships
 from tests.identity_helpers import persist_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state
@@ -1933,3 +1934,72 @@ def test_trigger_endpoint_requires_live_human_equivalent_membership(
                 )
                 is not None
             )
+
+
+def test_legacy_json_import_preserves_http_contracts_and_single_use_rollback(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy triggers.json imports on first HTTP delivery with sync 202 event IDs and atomic single-use rollback."""
+    store = ExternalTriggerStore(trigger_api.runtime_paths)
+    ed25519_record = store.get_record("campground")
+    assert ed25519_record is not None
+    capability_token, capability_snapshot = _create_capability_record(trigger_api)
+    capability_record = store.get_record(capability_snapshot.trigger_id)
+    assert capability_record is not None
+
+    # Simulate an unmigrated installation containing only legacy triggers.json and no SQLite DB.
+    root = trigger_api.runtime_paths.control_state_root
+    assert root is not None
+    legacy_path = legacy_external_triggers_path(root)
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "triggers": {
+                    ed25519_record.trigger_id: ed25519_record.model_dump(mode="json"),
+                    capability_record.trigger_id: capability_record.model_dump(mode="json"),
+                },
+            },
+        ),
+        encoding="utf-8",
+    )
+    store.db_path.unlink()
+
+    delivery_outcomes: list[str | None] = ["$ed25519-evt", None, "$callback-evt"]
+
+    async def fake_execute(**_kwargs: object) -> str | None:
+        return delivery_outcomes.pop(0)
+
+    monkeypatch.setattr(external_triggers_api, "execute_external_trigger", fake_execute)
+
+    # 1. Signed Ed25519 delivery imports legacy JSON and synchronously returns 202 + matrix_event_id.
+    signed_response = _post_signed(trigger_api)
+    assert signed_response.status_code == 202
+    assert signed_response.json()["matrix_event_id"] == "$ed25519-evt"
+    assert not legacy_path.exists()
+    assert legacy_path.with_name("triggers.json.migrated").is_file()
+
+    # 2. Failed single-use capability delivery rolls back consumption (502), so retry succeeds (202) and consumes (404).
+    failed_cb = trigger_api.client.post(
+        f"/api/triggers/{capability_record.trigger_id}",
+        content=_body(event_id="cb-1"),
+        headers={"Authorization": f"Bearer {capability_token}"},
+    )
+    assert failed_cb.status_code == 502
+
+    succeeded_cb = trigger_api.client.post(
+        f"/api/triggers/{capability_record.trigger_id}",
+        content=_body(event_id="cb-1"),
+        headers={"Authorization": f"Bearer {capability_token}"},
+    )
+    assert succeeded_cb.status_code == 202
+    assert succeeded_cb.json()["matrix_event_id"] == "$callback-evt"
+
+    consumed_cb = trigger_api.client.post(
+        f"/api/triggers/{capability_record.trigger_id}",
+        content=_body(event_id="cb-2"),
+        headers={"Authorization": f"Bearer {capability_token}"},
+    )
+    assert consumed_cb.status_code == 404

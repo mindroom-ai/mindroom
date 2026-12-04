@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold, reject_disabled_judgment
+from mindroom.trigger_registry import TriggerTargetPlacement
 
 TRIGGER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -257,38 +258,28 @@ class TriageSpec(BaseModel):
         return reject_disabled_judgment(alias, message="Triage judgment cannot be 'disabled'.")
 
 
-class TriggerTargetSpec(BaseModel):
+class TriggerTargetSpec(TriggerTargetPlacement):
     """Wake-agent delivery target for a reactive trigger."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    agent: str
-    room_id: str
-    thread_id: str | None = None
-    new_thread: bool = False
     thread_key: str | None = Field(default=None, max_length=256)
     thread_key_from_event: bool = False
-    reopen_on_fire: bool = False
     prompt: str = Field(min_length=1, max_length=4000)
 
-    @field_validator("agent", "room_id", "prompt")
+    @field_validator("prompt")
     @classmethod
-    def validate_required_text(cls, value: str, info: ValidationInfo) -> str:
-        """Require non-empty agent, room_id, and prompt values."""
-        return _strip_non_empty(value, field_name=str(info.field_name))
+    def validate_non_empty_fields(cls, value: str) -> str:
+        """Require a non-empty prompt."""
+        return _strip_non_empty(value, field_name="prompt")
 
-    @field_validator("thread_id", "thread_key")
+    @field_validator("thread_key")
     @classmethod
-    def validate_optional_text(cls, value: str | None, info: ValidationInfo) -> str | None:
-        """Reject empty optional thread fields."""
-        return _strip_optional_non_empty(value, field_name=str(info.field_name))
+    def validate_thread_key(cls, value: str | None) -> str | None:
+        """Reject empty optional thread_key values."""
+        return _strip_optional_non_empty(value, field_name="thread_key")
 
     @model_validator(mode="after")
-    def validate_thread_placement(self) -> TriggerTargetSpec:
-        """Reject conflicting thread placement options."""
-        if self.new_thread and self.thread_id is not None:
-            msg = "thread_id and new_thread are mutually exclusive"
-            raise ValueError(msg)
+    def _validate_spec(self) -> TriggerTargetSpec:
+        """Reject conflicting thread_key placement options."""
         if self.thread_key is not None and not self.new_thread:
             msg = "thread_key requires new_thread=True"
             raise ValueError(msg)

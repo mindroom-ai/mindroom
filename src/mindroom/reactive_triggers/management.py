@@ -1,4 +1,4 @@
-"""Shared trigger ownership, re-enable refresh, and cross-store toggle/delete helpers."""
+"""Shared trigger ownership, re-enable refresh, and unified registry toggle/delete helpers."""
 
 from __future__ import annotations
 
@@ -67,25 +67,10 @@ def can_view_reactive_trigger(
     return True
 
 
-def _get_trigger_with_store(
-    runtime_paths: RuntimePaths,
-    trigger_id: str,
-) -> tuple[ExternalTriggerStore, ExternalTriggerRecord] | tuple[ReactiveTriggerStore, ReactiveTriggerRecord] | None:
-    external_store = ExternalTriggerStore(runtime_paths)
-    external = external_store.get_record(trigger_id)
-    if external is not None:
-        return external_store, external
-    reactive_store = ReactiveTriggerStore(runtime_paths)
-    reactive = reactive_store.get_trigger(trigger_id)
-    if reactive is not None:
-        return reactive_store, reactive
-    return None
-
-
 def get_trigger_record(runtime_paths: RuntimePaths, trigger_id: str) -> TriggerRecord | None:
-    """Return one webhook or reactive trigger by ID, checking the external store first."""
-    loaded = _get_trigger_with_store(runtime_paths, trigger_id)
-    return None if loaded is None else loaded[1]
+    """Return one direct or reactive trigger by ID from the unified SQLite registry."""
+    entry = ReactiveTriggerStore(runtime_paths).lookup_registry_entry(trigger_id, now=int(time.time()))
+    return entry if isinstance(entry, (ExternalTriggerRecord, ReactiveTriggerRecord)) else None
 
 
 async def read_thread_tag_present(client: nio.AsyncClient, source: ThreadTagSourceSpec) -> bool:
@@ -124,21 +109,6 @@ def _not_found(trigger_id: str) -> ExternalTriggerStoreError:
     return ExternalTriggerStoreError(f"external trigger not found: {trigger_id}")
 
 
-def _load_trigger_for_mutation(
-    runtime_paths: RuntimePaths,
-    trigger_id: str,
-    authorize_reactive: Callable[[ReactiveTriggerRecord], None],
-) -> ExternalTriggerStore | tuple[ReactiveTriggerStore, ReactiveTriggerRecord]:
-    match _get_trigger_with_store(runtime_paths, trigger_id):
-        case None:
-            raise _not_found(trigger_id)
-        case (ExternalTriggerStore() as external_store, _):
-            return external_store
-        case (ReactiveTriggerStore() as reactive_store, ReactiveTriggerRecord() as record):
-            authorize_reactive(record)
-            return reactive_store, record
-
-
 def set_trigger_enabled_sync(
     runtime_paths: RuntimePaths,
     config: Config,
@@ -150,19 +120,23 @@ def set_trigger_enabled_sync(
     authorize_external: Callable[[ExternalTriggerRecord], None] | None = None,
     refreshed_tag_present: bool | None = None,
 ) -> TriggerRecord:
-    """Enable or disable a webhook or reactive trigger across both stores."""
-    loaded = _load_trigger_for_mutation(runtime_paths, trigger_id, authorize_reactive)
-    if isinstance(loaded, ExternalTriggerStore):
-        return loaded.set_enabled(
+    """Enable or disable a direct or reactive trigger via the unified SQLite registry."""
+    now = time.time()
+    reactive_store = ReactiveTriggerStore(runtime_paths)
+    entry = reactive_store.lookup_registry_entry(trigger_id, now=int(now))
+    if isinstance(entry, ExternalTriggerRecord):
+        return ExternalTriggerStore(runtime_paths).set_enabled(
             trigger_id,
             enabled=enabled,
             actor_user_id=actor_user_id,
             config=config,
             authorize=authorize_external,
         )
+    if not isinstance(entry, ReactiveTriggerRecord):
+        raise _not_found(trigger_id)
 
-    reactive_store, record = loaded
-    now = time.time()
+    record = entry
+    authorize_reactive(record)
     if enabled and record.expires_at is not None and now >= record.expires_at:
         raise ReactiveTriggerLimitError(EXPIRED_TRIGGER_REENABLE_ERROR)
     if enabled and not record.enabled:
@@ -200,30 +174,28 @@ def delete_trigger_sync(
     authorize_external: Callable[[ExternalTriggerRecord], None] | None = None,
     authorize_unreadable_owner: Callable[[str], None] | None = None,
 ) -> None:
-    """Delete a webhook or reactive trigger; callers may opt into owner-only metadata for unreadable rows."""
+    """Delete a direct or reactive trigger; callers may opt into owner-only metadata for unreadable rows."""
+    reactive_store = ReactiveTriggerStore(runtime_paths)
     authorize: Callable[[ReactiveTriggerRecord], None] | None
-    match _get_trigger_with_store(runtime_paths, trigger_id):
-        case (ExternalTriggerStore() as external_store, _):
-            external_store.delete_record(
+    match reactive_store.lookup_registry_entry(trigger_id, now=int(time.time())):
+        case ExternalTriggerRecord():
+            ExternalTriggerStore(runtime_paths).delete_record(
                 trigger_id,
                 actor_user_id=actor_user_id,
                 config=config,
                 authorize=authorize_external,
             )
             return
-        case (ReactiveTriggerStore() as reactive_store, ReactiveTriggerRecord() as record):
+        case ReactiveTriggerRecord() as record:
             authorize = authorize_reactive
             rule_uid = record.rule_uid
-        case None:
+        case (rule_uid, owner_user_id):
             if authorize_unreadable_owner is None:
                 raise _not_found(trigger_id)
-            reactive_store = ReactiveTriggerStore(runtime_paths)
-            identity = reactive_store.get_trigger_row_identity(trigger_id)
-            if identity is None:
-                raise _not_found(trigger_id)
-            rule_uid, owner_user_id = identity
             authorize_unreadable_owner(owner_user_id)
             authorize = None
+        case None:
+            raise _not_found(trigger_id)
 
     if not reactive_store.delete_trigger(trigger_id, expected_rule_uid=rule_uid, authorize=authorize):
         raise _not_found(trigger_id)

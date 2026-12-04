@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 import time
 from contextlib import closing, contextmanager
 from typing import TYPE_CHECKING, Literal
@@ -13,7 +12,6 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from mindroom import trigger_registry
-from mindroom.file_locks import advisory_file_lock
 from mindroom.logging_config import get_logger
 from mindroom.reactive_triggers.models import (
     DisabledReason,
@@ -34,13 +32,21 @@ from mindroom.reactive_triggers.models import (
 )
 from mindroom.sqlite_utils import begun
 from mindroom.trigger_registry import (
+    LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME,
+    ExternalTriggerRecord,
     TriggerRegistryError,
     delete_expired_single_use_direct_trigger,
     delete_registry_row,
     ensure_trigger_registry_database,
     has_applied_migration,
     insert_reactive_registry_row,
+    is_expired_single_use_direct_trigger,
+    legacy_external_triggers_path,
+    list_direct_trigger_rows,
+    read_legacy_external_triggers_readonly,
+    select_direct_trigger_row,
     set_registry_health_alerted_at,
+    table_exists,
     trigger_registry_db_path,
     update_reactive_registry_row,
     update_reactive_registry_state,
@@ -54,7 +60,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-_TRIGGER_ID_LOCK_FILENAME = ".trigger_id_creation.lock"
 _FINISHED_FIRING_STATUSES = ("triaged_no", "delivered", "failed", "skipped")
 type _PrDue = tuple[ReactiveTriggerRecord, GitHubPRCheckpoint | None]
 type _ScriptCheckDue = tuple[ReactiveTriggerRecord, ScriptCheckCheckpoint]
@@ -67,9 +72,6 @@ ClaimResult = Literal["claimed", "disabled", "expired", "cooldown", "rate_limite
 ClaimCheckResult = Literal["ok", "disabled", "expired", "cooldown", "rate_limited", "missing", "rule_replaced"]
 RetryResult = Literal["retrying", "failed"]
 
-_CREATION_THREAD_LOCKS_GUARD = threading.Lock()
-_CREATION_THREAD_LOCKS: dict[Path, threading.Lock] = {}
-
 
 class ReactiveTriggerStoreError(TriggerRegistryError):
     """Base error raised when the reactive trigger store cannot read or persist state."""
@@ -81,20 +83,6 @@ class ReactiveTriggerDuplicateError(ReactiveTriggerStoreError):
 
 class ReactiveTriggerLimitError(ReactiveTriggerStoreError):
     """Raised when creating a trigger would exceed the owner's configured quota."""
-
-
-@contextmanager
-def trigger_id_creation_lock(runtime_paths: RuntimePaths) -> Iterator[None]:
-    """Serialize cross-store trigger_id reservation across direct and reactive trigger stores."""
-    control_root = runtime_paths.control_state_root
-    if control_root is None:
-        msg = "Trigger ID creation lock requires primary control state"
-        raise ReactiveTriggerStoreError(msg)
-    lock_path = (control_root / _TRIGGER_ID_LOCK_FILENAME).resolve()
-    with _CREATION_THREAD_LOCKS_GUARD:
-        thread_lock = _CREATION_THREAD_LOCKS.setdefault(lock_path, threading.Lock())
-    with thread_lock, advisory_file_lock(lock_path, exclusive=True):
-        yield
 
 
 class ReactiveTriggerStore:
@@ -175,6 +163,62 @@ class ReactiveTriggerStore:
                 (trigger_id,),
             ).fetchone()
         return _try_record_from_row(row) if row is not None else None
+
+    def lookup_registry_entry(
+        self,
+        trigger_id: str,
+        *,
+        now: int,
+    ) -> ExternalTriggerRecord | ReactiveTriggerRecord | tuple[str, str] | None:
+        """Fetch one direct or reactive trigger (or unreadable reactive identity) in a single SQLite read."""
+        try:
+            with self._read_connection() as conn:
+                header = conn.execute(
+                    "SELECT kind FROM triggers WHERE trigger_id = ?",
+                    (trigger_id,),
+                ).fetchone()
+                if header is None:
+                    return None
+                if str(header["kind"]) == "direct":
+                    direct = select_direct_trigger_row(conn, trigger_id)
+                    return None if direct is None or is_expired_single_use_direct_trigger(direct, now=now) else direct
+                row = conn.execute(
+                    "SELECT * FROM reactive_triggers WHERE trigger_id = ?",
+                    (trigger_id,),
+                ).fetchone()
+        except ReactiveTriggerStoreError:
+            raise
+        except TriggerRegistryError as exc:
+            raise ReactiveTriggerStoreError(str(exc)) from exc
+        if row is None:
+            return None
+        record = _try_record_from_row(row)
+        return record if record is not None else (str(row["rule_uid"]), str(row["owner_user_id"]))
+
+    def list_all_triggers(
+        self,
+        *,
+        now: int,
+        include_disabled: bool = True,
+    ) -> tuple[list[ExternalTriggerRecord], list[ReactiveTriggerRecord]]:
+        """List direct (excluding expired single-use callbacks) and reactive triggers in one SQLite read."""
+        reactive_where = "" if include_disabled else " WHERE enabled = 1"
+        reactive_query = f"SELECT * FROM reactive_triggers{reactive_where} ORDER BY created_at ASC, trigger_id ASC"  # noqa: S608
+        try:
+            with self._read_connection() as conn:
+                direct_rows = list_direct_trigger_rows(conn)
+                reactive_rows = conn.execute(reactive_query).fetchall()
+        except ReactiveTriggerStoreError:
+            raise
+        except TriggerRegistryError as exc:
+            raise ReactiveTriggerStoreError(str(exc)) from exc
+        direct = [
+            record
+            for record in direct_rows
+            if not is_expired_single_use_direct_trigger(record, now=now) and (include_disabled or record.enabled)
+        ]
+        reactive = [record for row in reactive_rows if (record := _try_record_from_row(row)) is not None]
+        return direct, reactive
 
     def get_trigger_row_identity(self, trigger_id: str) -> tuple[str, str] | None:
         """Return the rule UID and owner even if the stored spec cannot be read."""
@@ -1588,24 +1632,64 @@ def reactive_trigger_db_path(control_state_root: Path) -> Path:
     return trigger_registry_db_path(control_state_root)
 
 
-def list_active_reactive_triggers_readonly(runtime_paths: RuntimePaths, *, now: float) -> list[ReactiveTriggerRecord]:
-    """Read active rules without creating or migrating the database."""
-    if runtime_paths.control_state_root is None:
-        return []
-    path = reactive_trigger_db_path(runtime_paths.control_state_root)
+def _read_active_triggers_from_sqlite_readonly(
+    db_path: Path,
+    *,
+    now_ms: int,
+) -> tuple[list[ReactiveTriggerRecord], dict[str, ExternalTriggerRecord], bool]:
+    if not db_path.is_file():
+        return [], {}, False
+    now_sec = now_ms // 1000
+    with closing(trigger_registry.connect_trigger_registry_readonly(db_path)) as conn:
+        reactive_rows = conn.execute(
+            "SELECT * FROM reactive_triggers "
+            "WHERE enabled = 1 AND disabled_reason IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            (now_ms / 1000.0,),
+        ).fetchall()
+        direct_by_id = (
+            {record.trigger_id: record for record in list_direct_trigger_rows(conn, only_active_at=now_sec)}
+            if table_exists(conn, "direct_triggers")
+            else {}
+        )
+        legacy_migrated = has_applied_migration(conn, LEGACY_EXTERNAL_TRIGGERS_MIGRATION_NAME)
+    reactive = [record for row in reactive_rows if (record := _try_record_from_row(row)) is not None]
+    return reactive, direct_by_id, legacy_migrated
+
+
+def list_active_triggers_readonly(
+    runtime_paths: RuntimePaths,
+    *,
+    now_ms: int,
+    on_legacy_error: Callable[[Exception], None] | None = None,
+) -> tuple[list[ReactiveTriggerRecord], list[ExternalTriggerRecord]]:
+    """Read active reactive and direct triggers in one read-only SQLite open without creating files."""
+    root = runtime_paths.control_state_root
+    if root is None:
+        return [], []
+    db_path = trigger_registry_db_path(root)
     try:
-        if not path.is_file():
-            return []
-        with closing(trigger_registry.connect_trigger_registry_readonly(path)) as conn:
-            rows = conn.execute(
-                "SELECT * FROM reactive_triggers "
-                "WHERE enabled = 1 AND disabled_reason IS NULL AND (expires_at IS NULL OR expires_at > ?)",
-                (now,),
-            ).fetchall()
-    except (sqlite3.Error, OSError) as exc:
-        msg = "Could not read active reactive triggers"
+        reactive, direct_by_id, legacy_migrated = _read_active_triggers_from_sqlite_readonly(db_path, now_ms=now_ms)
+    except (TriggerRegistryError, sqlite3.Error, OSError) as exc:
+        msg = "Could not read active triggers"
         raise ReactiveTriggerStoreError(msg) from exc
-    return [record for row in rows if (record := _try_record_from_row(row)) is not None]
+
+    legacy_path = legacy_external_triggers_path(root)
+    if not legacy_migrated and legacy_path.is_file():
+        now_sec = now_ms // 1000
+        try:
+            for record in read_legacy_external_triggers_readonly(legacy_path):
+                if (
+                    record.trigger_id not in direct_by_id
+                    and record.enabled
+                    and (record.expires_at is None or now_sec < record.expires_at)
+                ):
+                    direct_by_id[record.trigger_id] = record
+        except (TriggerRegistryError, OSError) as exc:
+            if on_legacy_error is None:
+                raise ReactiveTriggerStoreError(str(exc)) from exc
+            on_legacy_error(exc)
+
+    return reactive, list(direct_by_id.values())
 
 
 def active_triage_judgments(control_state_root: Path) -> dict[str, tuple[str | None, str | None]] | None:
