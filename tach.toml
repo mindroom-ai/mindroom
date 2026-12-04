@@ -13655,6 +13655,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.api.desktop_ownership"
 depends_on = [
+    "mindroom.api.app_state",
     "mindroom.api.config_lifecycle",
     "mindroom.desktop.configuration",
     "mindroom.entity_resolution",
