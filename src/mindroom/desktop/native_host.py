@@ -1236,7 +1236,7 @@ async def _login(
                 announce=lambda message: print(message, file=sys.stderr, flush=True),
                 idp_id=_optional_text(parameters, "sso_idp"),
             )
-    destination: RuntimePaths
+    destination: RuntimePaths | None = None
 
     def authenticated(session: DesktopMatrixSession) -> RuntimePaths:
         nonlocal destination
@@ -1254,7 +1254,8 @@ async def _login(
         select_paths=authenticated,
     )
     try:
-        save_desktop_session(desktop_session_path(destination), session)
+        target_paths = destination if destination is not None else select_paths(session.homeserver, session.user_id)
+        save_desktop_session(desktop_session_path(target_paths), session)
         return {
             "homeserver": session.homeserver,
             "user_id": session.user_id,
