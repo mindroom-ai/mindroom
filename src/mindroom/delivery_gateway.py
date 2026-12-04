@@ -350,12 +350,13 @@ class _NoteRow:
 
 @dataclass(frozen=True)
 class _SentNote:
-    """A note row the reply's rule took or refused."""
+    """What happened to a note row's send attempt."""
 
     row: _NoteRow
     # The reply's event the row shows on; ``None`` when its delivery failed or the rule wrote no row.
     event_id: str | None
     refused: bool
+    skipped_busy: bool = False
 
 
 def _shown_before(reply: rl.Reply, handle: SpanHandle | None) -> Presentation:
@@ -400,6 +401,10 @@ class _DeliveryRefusedError(RuntimeError):
 
 class _DeliveryObservationError(RuntimeError):
     """Matrix did not provide authoritative metadata for a delivered event."""
+
+
+class _ReplySendBusyError(RuntimeError):
+    """Carry a skipped recovery write through the shared send/edit path to debt settlement."""
 
 
 @dataclass(frozen=True)
@@ -1134,6 +1139,8 @@ class DeliveryGateway:
                 and recorded
             ):
                 await self._acknowledge_reply_compactions(write.handle.compactions, recorded[0])
+        if delivery.skipped_busy:
+            raise _ReplySendBusyError
         if delivery.enqueue is not None:
             await self._run_reply_effects(delivery.enqueue.applied.post_commit)
             if delivery.enqueue.delivery_id is None:
@@ -1314,6 +1321,8 @@ class DeliveryGateway:
                     provisional=row.provisional,
                     failed_deliveries=failed_deliveries,
                 )
+            except _ReplySendBusyError:
+                return _SentNote(row, event_id=None, refused=False, skipped_busy=True)
             except ReplyWriteRefusedError as refused:
                 if refused.transition.outcome is ReplyOutcome.RECOMPUTE:
                     # The reply changed after this note was rendered; render it again.
@@ -1694,13 +1703,14 @@ class DeliveryGateway:
                     reply_id,
                     lambda current: rl.redactions_done(current, tuple(done), now_ns=time.time_ns()),
                 )
-            note_settled = reply.owed_write is None or await self._flush_owed_write(
-                reply_id,
-                failed_deliveries=failed_deliveries,
+            note_failure = (
+                None
+                if reply.owed_write is None
+                else await self._flush_owed_write(reply_id, failed_deliveries=failed_deliveries)
             )
             if len(done) != len(reply.redaction_pending):
                 return "redaction_pending"
-            return None if note_settled else "owed_write"
+            return note_failure
 
     async def _redact_owed(self, room_id: str, event_id: str) -> bool:
         """Redact one event a reply owes removed; a failed attempt stays owed for the next settlement."""
@@ -1718,8 +1728,13 @@ class DeliveryGateway:
         # Gone already, with `M_NOT_FOUND`, is what the redaction was for.
         return True
 
-    async def _flush_owed_write(self, reply_id: str, *, failed_deliveries: _FailedDeliveries | None = None) -> bool:
-        """Send the owed note; return whether it was resolved or no longer needs sending."""
+    async def _flush_owed_write(
+        self,
+        reply_id: str,
+        *,
+        failed_deliveries: _FailedDeliveries | None,
+    ) -> Literal["busy", "owed_write"] | None:
+        """Send the owed note; return why it still needs sending, if it does."""
 
         async def compose() -> _NoteRow | None:
             reply = await self.deps.outbox.replies.load(reply_id)
@@ -1746,23 +1761,25 @@ class DeliveryGateway:
 
         sent = await self._send_note(compose, failed_deliveries=failed_deliveries)
         if sent is None:
-            return True
+            return None
         current = await self.deps.outbox.replies.load(reply_id)
         if current is None:
-            return True
+            return None
+        failure = "busy" if sent.skipped_busy else "owed_write"
         if current.owed_write is None:
             # Enqueue clears owed_write before the upload or send. A newly queued note
             # that is still unresolved will not have been counted by this pass's outbox scan.
-            return sent.event_id is not None or not await self.deps.outbox.unresolved_reply_rows(reply_id)
+            settled = sent.event_id is not None or not await self.deps.outbox.unresolved_reply_rows(reply_id)
+            return None if settled else failure
 
         owed = sent.row.reply.owed_write
         if sent.refused or owed is None or current.owed_write != owed:
-            return False
+            return failure
         if await self.deps.outbox.turn_membership_is_current(
             turn_id=sent.row.write.span.delivery_id,
             room_id=current.room_id,
         ):
-            return False
+            return failure
         # A note the outbox refuses because the room's membership ended is never sent.
         self.deps.logger.warning("reply_owed_write_refused", reply_id=reply_id, note=owed.note)
         cleared = await self.deps.outbox.replies.update(
@@ -1770,7 +1787,7 @@ class DeliveryGateway:
             lambda latest: rl.owed_write_refused(latest, owed, now_ns=time.time_ns()),
         )
         remaining = None if cleared is None else cleared.transition.reply
-        return remaining is None or remaining.owed_write is None
+        return None if remaining is None or remaining.owed_write is None else failure
 
     async def send_text(self, request: SendTextRequest) -> str | None:
         """Send one response message to a room."""

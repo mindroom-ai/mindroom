@@ -73,6 +73,7 @@ class ReplyRowDelivery:
     enqueue: ReplyRowEnqueue | None
     # The event the row resolved to, when it was decided, sent, and acknowledged.
     event_id: str | None = None
+    skipped_busy: bool = False
 
 
 def _reply_lock_key(reply_id: str) -> str:
@@ -361,7 +362,7 @@ class MatrixDeliveryWorker:
         lock = self._delivery_lock(_reply_lock_key(request.reply_id))
         if cancellation.for_recovery and lock.locked():
             # Leave the note owed rather than waiting behind a live upload.
-            return ReplyRowDelivery(enqueue=None)
+            return ReplyRowDelivery(enqueue=None, skipped_busy=True)
         async with lock:
             enqueued = await cancellation.finish(record())
             if enqueued is None or enqueued.delivery_id is None or enqueued.stage is None or cancellation.stopping():

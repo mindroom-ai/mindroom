@@ -2582,6 +2582,58 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert (await gateway.recover_deliveries()).complete
         assert not await alice.replies.with_pending_work()
 
+    @pytest.mark.parametrize("redactions", [(), ("$gone",)], ids=["only-note", "with-failed-redaction"])
+    async def test_recovery_classifies_owed_note_behind_live_send_as_busy(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        redactions: tuple[str, ...],
+    ) -> None:
+        """The sending lock defers an owed note, but does not hide a failed redaction."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        sending = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send(**_kwargs: object) -> nio.RoomSendResponse:
+            sending.set()
+            await release.wait()
+            return nio.RoomSendResponse("$original", _ROOM_ID)
+
+        async def deliver() -> None:
+            async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID):
+                await gateway.deliver_final(self._final_request("Answer"))
+
+        client.room_send.side_effect = send
+        client.room_redact.return_value = nio.RoomRedactError("temporary error", status_code="M_UNKNOWN")
+        live = asyncio.create_task(deliver())
+        try:
+            await asyncio.wait_for(sending.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            final = await _turn_row(alice, DeliveryStage.FINAL)
+            assert final.reply_id is not None
+            assert final.span_id is not None
+            owed = rl.OwedWrite(final.span_id, NoteKind.RESTART)
+            await alice.replies.update(
+                final.reply_id,
+                lambda reply: rl.Transition(
+                    outcome=rl.Outcome.APPLIED,
+                    reply=replace(reply, owed_write=owed, redaction_pending=redactions),
+                ),
+            )
+
+            outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert not outcome.complete
+            assert outcome.failed == 2
+            assert outcome.busy_deliveries == {("$cause", DeliveryStage.FINAL)}
+            assert outcome.failed_deliveries == outcome.busy_deliveries
+            assert outcome.busy_reply_debt == (0 if redactions else 1)
+            stuck = ({"reply_id": final.reply_id, "reason": "redaction_pending"},) if redactions else ()
+            assert outcome.stuck == stuck
+            client.room_send.assert_awaited_once()
+        finally:
+            release.set()
+            await asyncio.wait_for(live, timeout=SETTLE_TIMEOUT_SECONDS)
+
     async def test_recovery_does_not_retry_a_blocked_initial_twice(
         self,
         tmp_path: Path,
