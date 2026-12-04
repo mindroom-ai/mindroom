@@ -33,8 +33,6 @@ from mindroom.desktop.native_config import (
     NativeConfigError,
     NativeControllerEntry,
     NativeDesktopConfig,
-    NativeFilesConfig,
-    NativeShellConfig,
     load_native_config,
     merge_single_controller_update,
     native_config_path,
@@ -450,13 +448,7 @@ class NativeDesktopHost:
                 updated = slot.require_config().with_removed_controller(removed_key)
                 revoke_legacy = slot is self._slots.legacy and not updated.controllers
                 if revoke_legacy:
-                    updated = replace(
-                        updated,
-                        allowed_app_ids=(),
-                        browser=NativeBrowserConfig(),
-                        files=NativeFilesConfig(),
-                        shell=NativeShellConfig(),
-                    )
+                    updated = updated.without_access()
                 slot.config = save_native_config(
                     native_config_path(slot.runtime_paths.storage_root),
                     updated,
@@ -464,10 +456,12 @@ class NativeDesktopHost:
                 )
                 runtime = slot.runtime
                 if not slot.config.controllers:
-                    await self._stop_slots([slot])
-                    slot.pairing_state = "unpaired"
-                    if revoke_legacy:
-                        self._slots.release_legacy_binding()
+                    try:
+                        if revoke_legacy:
+                            self._slots.release_legacy_binding()
+                    finally:
+                        await self._stop_slots([slot])
+                        slot.pairing_state = "unpaired"
                 elif runtime is not None:
                     runtime.update_controllers(slot.config)
             slot.last_error = None
@@ -703,35 +697,58 @@ class NativeDesktopHost:
         scoped = account_key is not None
 
         with self._host_lock_guard():
+            self._slots.discover_legacy_identity()
             # An SSO login without a requested identity must still fit the single-account caller's slot.
             slot = (
                 self._slots.resolve(None)
                 if expected_key is None
                 else self._slots.login_target(expected_key, scoped=scoped, replace_existing=replace_existing)
             )
-            _check_login_destination(slot, replace_existing=replace_existing)
+
+            def switching_legacy(key: str | None) -> bool:
+                return (
+                    not scoped
+                    and replace_existing
+                    and slot is self._slots.legacy
+                    and slot.account_key not in (None, key)
+                )
+
+            allow_active = switching_legacy(expected_key)
+            _check_login_destination(slot, replace_existing=replace_existing, allow_active=allow_active)
+            switch_on_save = False
 
             def select_paths(homeserver: str, user_id: str) -> RuntimePaths:
-                nonlocal slot
+                nonlocal slot, switch_on_save
                 actual_key = desktop_account_key(homeserver, user_id)
                 if expected_key is None:
                     slot = self._slots.login_target(actual_key, scoped=False, replace_existing=replace_existing)
                 elif actual_key != expected_key:
                     raise NativeProtocolError("invalid_request", "Matrix login returned a different desktop account.")
+                switch_on_save = switching_legacy(actual_key)
+                if allow_active and not switch_on_save:
+                    # SSO can reveal the same account, which still requires a stopped bridge.
+                    _check_login_destination(slot, replace_existing=replace_existing)
                 return slot.runtime_paths
+
+            async def before_save() -> None:
+                if switch_on_save:
+                    await self._stop_slots([slot])
+                    self._slots.revoke_legacy_for_switch()
 
             try:
                 if self._dependencies.login is not None:
                     details = await self._dependencies.login(slot.runtime_paths, parameters)
                     select_paths(_required_text(details, "homeserver"), _required_text(details, "user_id"))
+                    await before_save()
                 else:
                     details = await _login(
                         self._runtime_paths,
                         parameters,
                         select_paths=select_paths,
+                        before_save=before_save,
                         cloudflare_access=cloudflare_access,
                     )
-            except NativeProtocolError:
+            except (NativeConfigError, NativeProtocolError):
                 raise
             except Exception as exc:
                 raise NativeProtocolError(
@@ -1126,10 +1143,10 @@ class NativeBridgeRuntime:
         await session.close()
 
 
-def _check_login_destination(slot: DesktopAccountSlot, *, replace_existing: bool) -> None:
+def _check_login_destination(slot: DesktopAccountSlot, *, replace_existing: bool, allow_active: bool = False) -> None:
     from mindroom.desktop.session import desktop_session_path
 
-    if slot.active:
+    if slot.active and not allow_active:
         raise NativeProtocolError("busy", "Stop the desktop bridge before replacing its Matrix session.")
     session_path = desktop_session_path(slot.runtime_paths)
     try:
@@ -1156,6 +1173,7 @@ async def _login(
     parameters: dict[str, object],
     *,
     select_paths: Callable[[str, str], RuntimePaths],
+    before_save: Callable[[], Awaitable[None]],
     cloudflare_access: bool,
 ) -> dict[str, object]:
     from mindroom.desktop.session import (
@@ -1213,6 +1231,7 @@ async def _login(
         select_paths=authenticated,
     )
     try:
+        await before_save()
         save_desktop_session(desktop_session_path(destination), session)
         return {
             "homeserver": session.homeserver,

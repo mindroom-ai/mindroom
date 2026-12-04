@@ -235,6 +235,7 @@ def desktop_login(
     """Log in once, create an Olm device, and save its access token privately."""
     from mindroom.constants import runtime_matrix_homeserver  # noqa: PLC0415
     from mindroom.desktop.cloudflare_access import CloudflareAccessError  # noqa: PLC0415
+    from mindroom.desktop.native_config import NativeConfigError  # noqa: PLC0415
     from mindroom.desktop.native_protocol import NativeProtocolError  # noqa: PLC0415
     from mindroom.desktop.session import (  # noqa: PLC0415
         DesktopSessionError,
@@ -296,7 +297,7 @@ def desktop_login(
                 cloudflare_access=cloudflare_access,
             ),
         )
-    except (CloudflareAccessError, DesktopSessionError, DesktopSsoError, NativeProtocolError) as exc:
+    except (CloudflareAccessError, DesktopSessionError, DesktopSsoError, NativeConfigError, NativeProtocolError) as exc:
         print_literal("[red]Desktop login failed:[/red] ", exc, console=_error_console)
         raise typer.Exit(1) from None
 
@@ -339,25 +340,31 @@ async def _login_and_save(
     http_headers: Mapping[str, str] | None,
     cloudflare_access: bool,
 ) -> None:
+    from mindroom.desktop.account_key import desktop_account_key  # noqa: PLC0415
     from mindroom.desktop.native_host import desktop_host_lock  # noqa: PLC0415
-    from mindroom.desktop.native_host_slots import bind_legacy_account  # noqa: PLC0415
+    from mindroom.desktop.native_host_slots import DesktopAccountSlots  # noqa: PLC0415
+    from mindroom.desktop.native_protocol import NativeProtocolError  # noqa: PLC0415
     from mindroom.desktop.session import (  # noqa: PLC0415
+        DesktopSessionError,
         client_ed25519_fingerprint,
         login_desktop_client,
         save_desktop_session,
     )
 
-    def select_paths(session: DesktopMatrixSession) -> RuntimePaths:
-        bind_legacy_account(
-            runtime_paths,
-            session.homeserver,
-            session.user_id,
-            persist=False,
-            allow_unpinned_switch=replace_existing,
-        )
-        return runtime_paths
-
     with desktop_host_lock(runtime_paths.storage_root):
+        if session_path.exists() and not replace_existing:
+            msg = f"Session already exists at {session_path}. Use --replace explicitly."
+            raise DesktopSessionError(msg)
+        slots = DesktopAccountSlots(runtime_paths, persist_legacy=False)
+
+        def select_paths(session: DesktopMatrixSession) -> RuntimePaths:
+            key = desktop_account_key(session.homeserver, session.user_id)
+            slot = slots.login_target(key, scoped=False, replace_existing=replace_existing)
+            if slot is not slots.legacy:
+                msg = "This desktop account has a separate slot. Use an account-aware client."
+                raise NativeProtocolError("session_conflict", msg)
+            return slot.runtime_paths
+
         owner, session = await login_desktop_client(
             homeserver=homeserver,
             user_id=user_id,
@@ -369,8 +376,11 @@ async def _login_and_save(
             select_paths=select_paths,
         )
         try:
+            key = desktop_account_key(session.homeserver, session.user_id)
+            if replace_existing and slots.legacy.account_key not in (None, key):
+                slots.revoke_legacy_for_switch()
             save_desktop_session(session_path, session)
-            bind_legacy_account(runtime_paths, session.homeserver, session.user_id)
+            slots.bind(slots.legacy, key, allow_unpinned_switch=replace_existing)
             fingerprint = client_ed25519_fingerprint(owner.client)
             _print_device_identity(session, fingerprint=fingerprint, session_path=session_path)
         finally:

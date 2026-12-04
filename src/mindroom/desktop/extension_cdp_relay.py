@@ -82,12 +82,14 @@ class ExtensionCDPRelay:
         peer: ExtensionPeer,
         *,
         rpc_timeout_seconds: float = 30.0,
+        scoped_cleanup: bool = False,
         on_tab_detached: Callable[[int, str], None] | None = None,
         on_tab_removed: Callable[[int], None] | None = None,
         on_peer_disconnect: Callable[[], None] | None = None,
     ) -> None:
         self._hub, self._peer = hub, peer
         self._rpc_timeout_seconds = rpc_timeout_seconds
+        self._scoped_cleanup = scoped_cleanup
         self._on_tab_detached, self._on_tab_removed = on_tab_detached, on_tab_removed
         self._on_peer_disconnect = on_peer_disconnect
         self._token = secrets.token_urlsafe(32)
@@ -174,7 +176,7 @@ class ExtensionCDPRelay:
                 others = self._unregister()
                 if not self._peer.connected:
                     return frozenset()
-                if others:
+                if self._scoped_cleanup or others:
                     return await self._detach_own_tabs(others, close_agent_tabs=close_agent_tabs)
                 return await self._detach_all(close_agent_tabs=close_agent_tabs)
         finally:
@@ -823,8 +825,18 @@ class ExtensionCDPRelay:
             if self._on_tab_removed is not None:
                 with suppress(Exception):
                     self._on_tab_removed(first)
-        elif method in {"chrome.tabs.onPopupAttached", "extension.userAttachTab"} and isinstance(first, dict):
+        elif method == "chrome.tabs.onPopupAttached" and isinstance(first, dict):
+            self._attach_popup(first)
+        elif method == "extension.userAttachTab" and isinstance(first, dict):
             self._attach_from_payload(first)
+
+    def _attach_popup(self, payload: dict[str, Any]) -> None:
+        # The hub broadcasts popup events; only relays attached to the opener share the popup.
+        opener_id = payload.get("openerTabId")
+        if not _is_int(opener_id) or opener_id not in self._tab_sessions:
+            return
+        if (session := self._attach_from_payload(payload)) is not None and opener_id in self._created_tab_ids:
+            self._created_tab_ids.add(session.chrome_tab_id)
 
     def _handle_debugger_event(self, source: dict[str, Any], cdp_method: str, cdp_params: dict[str, Any]) -> None:
         tab_id = source.get("tabId")
@@ -852,9 +864,6 @@ class ExtensionCDPRelay:
         opener_id = payload.get("openerTabId")
         opener = self._tab_sessions.get(opener_id) if _is_int(opener_id) else None
         session = self._register_tab_session(tab_id, payload, opener_target_id=opener.target_id if opener else None)
-        if _is_int(opener_id) and opener_id in self._created_tab_ids:
-            # Only inherit creation from this relay; Chrome rechecks ownership at cleanup.
-            self._created_tab_ids.add(tab_id)
         if announce or self._auto_attach:
             self._emit_attached(session)
         return session

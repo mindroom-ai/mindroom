@@ -243,6 +243,7 @@ class NativeDesktopConfig:
         version = payload.get("v")
         keys = set(payload)
         base_keys = keys - {"pairing_id"}
+        controllers: tuple[NativeControllerEntry, ...]
         if type(version) is int and version == 1 and base_keys in {_V1_TOP_LEVEL_KEYS, _V1_EXTENDED_KEYS}:
             controllers = (_controller_entry_from_fields(payload),)
         elif type(version) is int and version == 2 and keys in {_V2_TOP_LEVEL_KEYS, _V2_EXTENDED_KEYS}:
@@ -348,6 +349,18 @@ class NativeDesktopConfig:
         if not remaining:
             return replace(self, enabled=False, controllers=())
         return replace(self, controllers=remaining)
+
+    def without_access(self) -> NativeDesktopConfig:
+        """Retain non-authority settings but revoke all controller and local access."""
+        return replace(
+            self,
+            enabled=False,
+            controllers=(),
+            allowed_app_ids=(),
+            browser=NativeBrowserConfig(),
+            files=NativeFilesConfig(),
+            shell=NativeShellConfig(),
+        )
 
     def to_payload(self) -> dict[str, object]:
         """Serialize as v1 for a single controller and v2 for zero or multiple controllers."""

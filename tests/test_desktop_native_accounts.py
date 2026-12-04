@@ -15,6 +15,7 @@ import pytest
 
 from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key, normalize_homeserver_url
+from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
     NativeDesktopConfig,
@@ -501,12 +502,14 @@ async def test_remove_controller_validates_the_legacy_selector(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_controllers", [False, True])
 @pytest.mark.parametrize("sso_identity_unknown", [False, True])
-async def test_unkeyed_login_replaces_controller_free_legacy_root(
+async def test_unkeyed_login_replaces_only_legacy_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     sso_identity_unknown: bool,
+    with_controllers: bool,
 ) -> None:
     """Unkeyed clients can replace their only legacy login and keep using unkeyed configuration."""
     code = "fixture-sso-code"
@@ -519,7 +522,12 @@ async def test_unkeyed_login_replaces_controller_free_legacy_root(
     monkeypatch.setattr(nio.AsyncClient, "login", login)
     monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
     paths = _paths(tmp_path)
-    host = NativeDesktopHost(paths, helper_version="1")
+    runtime = FakeRuntime()
+    host = NativeDesktopHost(
+        paths,
+        helper_version="1",
+        dependencies=NativeHostDependencies(runtime_factory=lambda *_: runtime),
+    )
     session_path = desktop_session_path(paths)
     binding = session_path.with_name("legacy_account_key.json")
     alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
@@ -527,6 +535,17 @@ async def test_unkeyed_login_replaces_controller_free_legacy_root(
     await host.handle(_request("login", homeserver=_HOME, user_id=_ALICE, method="sso", login_token=code))
     assert _accounts(host).keys() == {alice}
     assert not binding.exists()
+    revision = 0
+    if with_controllers:
+        config = _config_payload()
+        browser = cast("dict[str, object]", config["browser"])
+        browser.update(enabled=True, mode="profile")
+        config["files"] = {"roots": [str(tmp_path)]}
+        config["shell"] = {"enabled": True}
+        await host.handle(_request("configure", expected_revision=0, config=config))
+        assert json.loads(binding.read_text()) == alice
+        await host.handle(_request("start"))
+        revision = 2
     identity = {} if sso_identity_unknown else {"user_id": _BOB}
     replaced = await host.handle(
         _request("login", homeserver=_HOME, method="sso", login_token=code, replace=True, **identity),
@@ -536,12 +555,22 @@ async def test_unkeyed_login_replaces_controller_free_legacy_root(
     assert load_desktop_session(session_path).user_id == _BOB
     assert not binding.exists()
     assert not (tmp_path / "desktop_bridge" / "accounts").exists()
-    await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
+    if with_controllers:
+        assert runtime.stopped == 1
+        saved = load_native_config(native_config_path(tmp_path))
+        assert not saved.enabled
+        assert not saved.controllers
+        assert not saved.has_local_capability
+        assert saved.browser == NativeBrowserConfig()
+        assert _accounts(host)[bob]["config"]["controllers"] == []
+    await host.handle(
+        _request("configure", expected_revision=revision, config=_config_payload() | {"revision": revision}),
+    )
     assert json.loads(binding.read_text()) == bob
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("existing", ["legacy-controller", "named-only", "multiple"])
+@pytest.mark.parametrize("existing", ["no-replace", "invalid-config", "named-only", "multiple"])
 async def test_unkeyed_replace_rejects_switches_that_would_break_existing_setup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -557,8 +586,10 @@ async def test_unkeyed_replace_rejects_switches_that_would_break_existing_setup(
     if existing != "named-only":
         save_desktop_session(session_path, session)
     host = NativeDesktopHost(paths, helper_version="1")
-    if existing == "legacy-controller":
+    if existing in {"no-replace", "invalid-config"}:
         await host.handle(_request("configure", account_key=alice, expected_revision=0, config=_config_payload()))
+        if existing == "invalid-config":
+            native_config_path(tmp_path).write_text("invalid")
     else:
         key = alice if existing == "named-only" else bob
         await host.handle(_request("configure", account_key=key, expected_revision=0, config=_config_payload()))
@@ -566,7 +597,14 @@ async def test_unkeyed_replace_rejects_switches_that_would_break_existing_setup(
     code = "fixture-sso-code"
     with pytest.raises(NativeProtocolError) as error:
         await host.handle(
-            _request("login", homeserver=_HOME, user_id=_BOB, method="sso", login_token=code, replace=True),
+            _request(
+                "login",
+                homeserver=_HOME,
+                user_id=_BOB,
+                method="sso",
+                login_token=code,
+                replace=existing != "no-replace",
+            ),
         )
     assert error.value.code == ("account_key_required" if existing == "multiple" else "session_conflict")
     login.assert_not_awaited()
@@ -943,6 +981,62 @@ async def _login_other_account(host: NativeDesktopHost, monkeypatch: pytest.Monk
     await host.handle(
         _request("login", account_key=key, homeserver=_HOME, method="sso", login_token=code, replace=False),
     )
+
+
+def test_discovery_releases_an_interrupted_controller_free_legacy_binding(tmp_path: Path) -> None:
+    """A stale pin must not trap a controller-free legacy slot after restart."""
+    paths = _paths(tmp_path)
+    session_path = desktop_session_path(paths)
+    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _BOB, "BOB", "fixture-token"))
+    config = NativeDesktopConfig.from_payload(_config_payload())
+    config = config.with_removed_controller(controller_journal_key(config.controller))
+    save_native_config(native_config_path(tmp_path), config, expected_revision=0)
+    binding = session_path.with_name("legacy_account_key.json")
+    binding.write_text(json.dumps(desktop_account_key(_HOME, _ALICE)))
+
+    host = NativeDesktopHost(paths, helper_version="1")
+    bob = desktop_account_key(_HOME, _BOB)
+    assert _accounts(host).keys() == {bob}
+    assert _accounts(host)[bob]["pairing"]["session_state"] == "ready"
+    assert not binding.exists()
+
+
+@pytest.mark.asyncio
+async def test_last_legacy_revocation_unpins_before_runtime_drains(tmp_path: Path) -> None:
+    """Revocation persists before an interrupted drain while the live slot retains its identity."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowDrain(FakeRuntime):
+        async def stop(self) -> None:
+            entered.set()
+            await release.wait()
+            await super().stop()
+
+    paths = _paths(tmp_path)
+    session_path = desktop_session_path(paths)
+    save_desktop_session(session_path, DesktopMatrixSession(_HOME, _ALICE, "ALICE", "fixture-token"))
+    host = NativeDesktopHost(
+        paths,
+        helper_version="1",
+        dependencies=NativeHostDependencies(runtime_factory=lambda *_: SlowDrain()),
+    )
+    await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
+    alice = desktop_account_key(_HOME, _ALICE)
+    [controller] = _accounts(host)[alice]["config"]["controllers"]
+    binding = session_path.with_name("legacy_account_key.json")
+    assert binding.exists()
+    await host.handle(_request("start"))
+    revoke = _request("remove_controller", expected_revision=1, controller_key=controller["controller_key"])
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(host.handle(revoke))
+        try:
+            await entered.wait()
+            assert not binding.exists()
+            assert not load_native_config(native_config_path(tmp_path)).controllers
+            assert _accounts(host)[alice]["bridge"]["state"] == "stopping"
+        finally:
+            release.set()
+    assert _accounts(host)[alice]["bridge"]["state"] == "stopped"
 
 
 @pytest.mark.asyncio

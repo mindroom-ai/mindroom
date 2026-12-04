@@ -97,6 +97,7 @@ class LocalPlaywrightDesktopBrowser:
         headless: bool = False,
         filesystem: DesktopFilesystem | None = None,
         extension_hub: BrowserExtensionHub | None = None,
+        scoped_extension_cleanup: bool = False,
     ) -> None:
         if mode not in _LOCAL_BROWSER_MODES:
             msg = "Local desktop browser mode must be 'extension', 'profile', or 'cdp'."
@@ -141,6 +142,7 @@ class LocalPlaywrightDesktopBrowser:
             ExtensionBrowserController(
                 self.registry,
                 extension_hub=extension_hub,
+                scoped_cleanup=scoped_extension_cleanup,
                 call_timeout_seconds=self._call_timeout_seconds,
                 is_closing=self.is_closing,
             )
@@ -377,7 +379,11 @@ class LocalPlaywrightDesktopBrowser:
         pc.give_chromium_a_short_tmpdir(launch_kwargs)
         context = await dispatch_browser_input(playwright.chromium.launch_persistent_context, **launch_kwargs)
         self._context = context
-        context.on("close", lambda _ctx=None: self._on_external_disconnect(expected=context, current=self._context))
+
+        def on_close(_context: BrowserContext) -> None:
+            self._on_external_disconnect(expected=context, current=self._context)
+
+        context.on("close", on_close)
         await self._attach_profile_context(context)
         if not self.registry.tabs:
             page = await dispatch_browser_input(context.new_page)
@@ -903,6 +909,7 @@ def build_desktop_browser_provider(
     *,
     output_dir: Path,
     extension_hub: BrowserExtensionHub | None = None,
+    scoped_extension_cleanup: bool = False,
     filesystem: DesktopFilesystem | None = None,
 ) -> BrowserProvider:
     """Build the configured stable-targeted desktop browser provider for extension, profile, or CDP mode."""
@@ -917,6 +924,7 @@ def build_desktop_browser_provider(
         allow_loopback=config.allow_loopback,
         filesystem=filesystem,
         extension_hub=extension_hub,
+        scoped_extension_cleanup=scoped_extension_cleanup,
     )
 
 

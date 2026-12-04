@@ -17,6 +17,7 @@ from mindroom.desktop.native_config import (
     NativeDesktopConfig,
     load_native_config,
     native_config_path,
+    save_native_config,
 )
 from mindroom.desktop.native_protocol import NativeProtocolError
 from mindroom.durable_write import fsync_directory_durable, write_json_file_durable
@@ -275,8 +276,12 @@ class DesktopAccountSlots:
         try:
             key = _load_legacy_binding(self._legacy_binding)
             if key is not None:
-                self.bind(slot, key, persist=False, allow_unpinned_switch=True)
-                return
+                slot.refresh_config()
+                if slot.config_error is None and not (slot.config and slot.config.controllers):
+                    key = self._discard_stale_legacy_binding()
+                if key is not None:
+                    self.bind(slot, key, persist=False, allow_unpinned_switch=True)
+                    return
             state, identity = saved_session_identity(slot.runtime_paths) if slot._has_saved_data else ("missing", {})
             if state == "ready":
                 key = desktop_account_key(identity["homeserver"], identity["user_id"])
@@ -343,13 +348,28 @@ class DesktopAccountSlots:
             )
         return bound_key
 
-    def release_legacy_binding(self) -> None:
-        """Unpin legacy storage on disk and let status rediscover its saved identity."""
+    def _discard_stale_legacy_binding(self) -> str | None:
+        slot = self.legacy
         with advisory_file_lock(self._legacy_binding.with_suffix(".lock")):
-            if self._legacy_binding.exists() or self._legacy_binding.is_symlink():
-                self._legacy_binding.unlink()
-                fsync_directory_durable(self._legacy_binding.parent)
+            key = _load_legacy_binding(self._legacy_binding)
+            slot.refresh_config()
+            if slot.config_error is not None or (slot.config and slot.config.controllers):
+                return key
+            self._unlink_legacy_binding()
         self._clear_legacy_identity()
+        return None
+
+    def _unlink_legacy_binding(self) -> None:
+        if self._legacy_binding.exists() or self._legacy_binding.is_symlink():
+            self._legacy_binding.unlink()
+            fsync_directory_durable(self._legacy_binding.parent)
+
+    def release_legacy_binding(self) -> None:
+        """Unpin legacy storage immediately, keeping an active runtime's identity through drain."""
+        with advisory_file_lock(self._legacy_binding.with_suffix(".lock")):
+            self._unlink_legacy_binding()
+        if not self.legacy.active:
+            self._clear_legacy_identity()
 
     def _clear_legacy_identity(self) -> None:
         key = self.legacy.account_key
@@ -407,6 +427,20 @@ class DesktopAccountSlots:
         if not scoped:
             slot = self.resolve(None)
             if slot is self.legacy:
+                slot.refresh_config()
+                if slot.config_error is not None:
+                    raise NativeProtocolError(
+                        "session_conflict",
+                        "Repair the legacy desktop configuration before signing in.",
+                    )
+                if (
+                    replace_existing
+                    and (old_key := slot.account_key) not in (None, account_key)
+                    and slot._binding_error is None
+                ):
+                    # Validate the old pin. A successful replacement must revoke it before saving the login.
+                    self._check_legacy_binding(old_key, allow_unpinned_switch=False)
+                    return slot
                 self._check_legacy_binding(account_key, allow_unpinned_switch=replace_existing)
             elif slot.account_key != account_key:
                 raise NativeProtocolError(
@@ -427,23 +461,33 @@ class DesktopAccountSlots:
             return self.legacy
         return self._new_slot(account_key)
 
+    def revoke_legacy_for_switch(self) -> None:
+        """Durably revoke prior authority before saving a different legacy login under the host lock."""
+        slot = self.legacy
+        slot.refresh_config()
+        if slot.config_error is not None:
+            raise NativeProtocolError(
+                "session_conflict",
+                "Repair the legacy desktop configuration before switching accounts.",
+            )
+        if (config := slot.config) is not None and (revoked := config.without_access()) != config:
+            slot.config = save_native_config(
+                native_config_path(slot.runtime_paths.storage_root),
+                revoked,
+                expected_revision=config.revision,
+            )
+        self.release_legacy_binding()
+        slot.pairing_state = "unpaired"
+
 
 def bind_legacy_account(
     runtime_paths: RuntimePaths,
     homeserver: str,
     user_id: str,
-    *,
-    persist: bool = True,
-    allow_unpinned_switch: bool = False,
 ) -> None:
-    """Validate CLI legacy storage and optionally persist its successfully saved identity."""
+    """Validate and pin CLI run to the exact saved legacy identity."""
     slots = DesktopAccountSlots(runtime_paths, persist_legacy=False)
-    slots.bind(
-        slots.legacy,
-        desktop_account_key(homeserver, user_id),
-        persist=persist,
-        allow_unpinned_switch=allow_unpinned_switch,
-    )
+    slots.bind(slots.legacy, desktop_account_key(homeserver, user_id))
 
 
 def _load_legacy_binding(path: Path) -> str | None:

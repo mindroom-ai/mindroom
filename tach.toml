@@ -8464,6 +8464,7 @@ depends_on = [
 path = "mindroom.cli.desktop"
 depends_on = [
     "mindroom.cli.config",
+    "mindroom.desktop.account_key",
     "mindroom.desktop.browser_extension_install",
     "mindroom.cli.help_format",
     "mindroom.constants",

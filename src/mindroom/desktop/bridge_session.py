@@ -244,6 +244,7 @@ async def _build_bridge(
             config.browser,
             output_dir=runtime_paths.storage_root / "desktop-browser",
             extension_hub=resolved_hub,
+            scoped_extension_cleanup=extension_hub is not None,
             filesystem=filesystem,
         )
         resources.push_async_callback(browser.close)

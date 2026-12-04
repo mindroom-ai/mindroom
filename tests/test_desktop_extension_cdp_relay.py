@@ -2380,9 +2380,9 @@ async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("share_popup", [False, True], ids=["idle-sibling", "shared-popup"])
-async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(*, share_popup: bool) -> None:
-    """Scoped stop closes locally created popups opened before a sibling relay joins."""
+@pytest.mark.parametrize("sibling", ["idle-before", "idle-after", "shared-popup"])
+async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(sibling: str) -> None:
+    """Scoped stop closes locally created popups, even with an idle sibling already connected."""
     writer = Mock(is_closing=lambda: False, drain=AsyncMock())
     peer = ExtensionPeer("shared", writer, extension_version="1.3.1")
     hub = BrowserExtensionHub()
@@ -2405,6 +2405,8 @@ async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(*, shar
     first, second = ExtensionCDPRelay(hub, peer), ExtensionCDPRelay(hub, peer)
     try:
         await first.start()
+        if sibling == "idle-before":
+            await second.start()
         await first._handle_root_command("Target.createTarget", {"url": "about:blank"})
         await first.attach_tab(5, before_send=lambda: None)  # Agent-created in Chrome, but not by this relay.
         for tab_id, opener_id in ((2, 1), (3, 2), (4, 1), (6, 5)):
@@ -2416,16 +2418,59 @@ async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(*, shar
             }
             hub._handle_peer_event(peer, "chrome.tabs.onPopupAttached", [popup])
         await second.start()
-        if share_popup:
+        if sibling == "shared-popup":
             await second.attach_tab(3, before_send=lambda: None)
 
         calls.clear()
-        closed = (1, 2) if share_popup else (1, 2, 3)
+        closed = (1, 2) if sibling == "shared-popup" else (1, 2, 3)
         assert await first.stop(close_agent_tabs=True) == frozenset(closed)
         assert calls == [
             *(("tabs.detach", {"tabId": tab_id, "closeAgentTab": True}) for tab_id in (*closed, 4)),
             ("tabs.detach", {"tabId": 5}),
             ("tabs.detach", {"tabId": 6}),
         ]
+    finally:
+        await asyncio.gather(first.stop(), second.stop())
+
+
+@pytest.mark.asyncio
+async def test_scoped_relay_stop_does_not_close_tabs_left_by_an_earlier_relay() -> None:
+    """A sole surviving account must not clean up another account's disconnected tabs."""
+    writer = Mock(is_closing=lambda: False, drain=AsyncMock())
+    peer = ExtensionPeer("shared", writer, extension_version="1.3.1")
+    hub = BrowserExtensionHub()
+    calls: list[tuple[str, dict[str, Any]]] = []
+    open_tabs: set[int] = set()
+    created = iter((1, 2))
+
+    def respond(frame: bytes) -> None:
+        sent = json.loads(frame[4:])
+        method, params = sent["method"], sent["params"]
+        calls.append((method, params))
+        result: dict[str, Any] = {}
+        if method == "tabs.create":
+            tab_id = next(created)
+            open_tabs.add(tab_id)
+            result = {"tabId": tab_id, "targetInfo": {"targetId": f"tab-{tab_id}"}, "agentCreated": True}
+        elif method == "tabs.detach" and params.get("closeAgentTab"):
+            open_tabs.remove(params["tabId"])
+            result = {"removedTabIds": [params["tabId"]]}
+        elif method == "tabs.detachAll" and params["closeAgentTabs"]:
+            result = {"removedTabIds": list(open_tabs)}
+            open_tabs.clear()
+        peer.resolve_response(sent["id"], {"result": result})
+
+    writer.write.side_effect = respond
+    first = ExtensionCDPRelay(hub, peer, scoped_cleanup=True)
+    second = ExtensionCDPRelay(hub, peer, scoped_cleanup=True)
+    try:
+        for relay in (first, second):
+            await relay.start()
+            await relay._handle_root_command("Target.createTarget", {"url": "about:blank"})
+        await second.stop()
+        calls.clear()
+        assert await first.stop(close_agent_tabs=True) == frozenset({1})
+        assert calls == [("tabs.detach", {"tabId": 1, "closeAgentTab": True})]
+        assert open_tabs == {2}
     finally:
         await asyncio.gather(first.stop(), second.stop())
