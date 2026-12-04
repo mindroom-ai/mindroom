@@ -16,7 +16,7 @@ import pytest
 from PIL import Image
 
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
-from mindroom.desktop import macos_capture, macos_input, macos_paste
+from mindroom.desktop import macos_capture, macos_input, macos_paste, os_safety
 from mindroom.desktop.accessibility import (
     MAX_ACCESSIBILITY_ELEMENTS,
     AccessibilityActionOutcomeUnknownError,
@@ -26,6 +26,8 @@ from mindroom.desktop.accessibility import (
     DesktopRect,
     KeyboardTarget,
     MacAccessibilityBackend,
+    _bounded_public_text,
+    _contains_redacted_sensitive_text,
     matches_wait_condition,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
@@ -536,19 +538,26 @@ def test_title_ui_element_linking_and_flatten_into_selectable_ancestor(
     assert any(el.role == "AXStaticText" and el.value == "Status OK" for el in stored.public.elements)
 
 
+@pytest.mark.parametrize("grafted", [False, True])
 def test_focus_tree_preserved_under_truncation_and_ignores_foreign_window_focus(
     monkeypatch: pytest.MonkeyPatch,
+    grafted: bool,
 ) -> None:
-    """When BFS hits MAX_ACCESSIBILITY_ELEMENTS, AXFocusedUIElement and its ancestors are preserved inside the cap."""
+    """Fitting keeps AXFocusedUIElement whether collected in breadth order or grafted."""
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     backend, services, _ = _batched_backend()
     services.app_attribute_errors["AXManualAccessibility"] = -25205
 
-    many_children = [f"item-{i}" for i in range(MAX_ACCESSIBILITY_ELEMENTS + 20)]
+    breadth = MAX_ACCESSIBILITY_ELEMENTS + 20 if grafted else MAX_ACCESSIBILITY_ELEMENTS // 2
+    many_children = [f"item-{i}" for i in range(breadth)]
     many_children.append("deep-container")
     services.attributes["window-1"]["children"] = UserList(many_children)
-    for i in range(MAX_ACCESSIBILITY_ELEMENTS + 20):
-        services.attributes[f"item-{i}"] = {"role": "AXButton", "title": f"Item {i}", "parent": "window-1"}
+    for i in range(breadth):
+        services.attributes[f"item-{i}"] = {
+            "role": "AXButton",
+            "title": f"Item {i} " + "🌿" * 140,
+            "parent": "window-1",
+        }
     services.attributes["deep-container"] = {
         "role": "AXGroup",
         "title": "Composer",
@@ -564,8 +573,8 @@ def test_focus_tree_preserved_under_truncation_and_ignores_foreign_window_focus(
     services.focused_element = "focused-editor"
 
     stored = backend._collect_app_state("com.example.Editor", state_id="s-trunc")
-    assert stored.public.truncated is True
-    assert len(stored.public.elements) == MAX_ACCESSIBILITY_ELEMENTS
+    assert stored.public.truncated is grafted
+    assert len(stored.public.elements) == min(breadth + 3, MAX_ACCESSIBILITY_ELEMENTS)
     # Referential integrity: every index matches its position and every parent_index < index.
     for position, el in enumerate(stored.public.elements):
         assert el.index == position
@@ -574,7 +583,17 @@ def test_focus_tree_preserved_under_truncation_and_ignores_foreign_window_focus(
 
     composer = next(el for el in stored.public.elements if el.name == "Composer")
     focused_el = next(el for el in stored.public.elements if el.name == "Message Body")
-    assert focused_el.focused is True
+    fitted = DesktopBridge._fit_observed_state(
+        _command("get_app_state", parameters={"app": APP_ID}),
+        {},
+        observed_state=stored.public,
+        mode="tree",
+        screenshot=None,
+    )
+    assert fitted is not None
+    assert len(fitted[0].elements) < len(stored.public.elements)
+    assert any(el.index == focused_el.index and el.focused for el in fitted[0].elements)
+    assert composer in fitted[0].elements
     assert focused_el.parent_index == composer.index
     assert composer.parent_index == 0
     assert stored.references[focused_el.index] == "focused-editor"
@@ -787,6 +806,20 @@ def test_native_ax_scroll_by_page_and_scroll_to_visible_with_wheel_fallback(
     fallback = backend.scroll_element("com.example.Editor", state.state_id, child_el.index, "up", 1)
     assert fallback is not None
     assert fallback.element.name == "Post 1"
+
+
+def test_ax_display_redaction_stops_at_line_boundary_but_selection_checks_full_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Display work is bounded by the clipped line, not the size of the draft."""
+    first_line = "x" * 160 + " rest of the line"
+    draft = first_line + "\n" + "later line\n" * 1024 + "password: pink-sample-1234"
+    redact = Mock(wraps=os_safety.redact_sensitive_text)
+    monkeypatch.setattr(os_safety, "redact_sensitive_text", redact)
+    assert _bounded_public_text(draft) == "x" * 160
+    assert redact.call_args_list[0].args == (first_line,)
+    assert _contains_redacted_sensitive_text(draft)
+    assert redact.call_args.args == (draft,)
 
 
 def test_ax_text_is_redacted_before_clipping_and_matching() -> None:

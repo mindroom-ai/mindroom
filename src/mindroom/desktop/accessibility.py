@@ -75,6 +75,7 @@ _MAX_RAW_ACCESSIBILITY_DEPTH = 40
 _MAX_VISITED_ELEMENTS = 2_000
 _OPEN_APPLICATION_TIMEOUT_SECONDS = 5.0
 _MAX_TEXT_LENGTH = 160
+_LINE_BREAK_RE = re.compile(r"[\r\n]")
 _STATE_STABILIZATION_DELAY_SECONDS = 0.05
 _STATE_STABILIZATION_MATCHES = 2
 _STABILIZATION_BACKOFF_SECONDS = (0.04, 0.08, 0.12, 0.2)
@@ -2699,13 +2700,14 @@ class MacAccessibilityBackend:
             )
         if sheet_queue or queue or visited >= _MAX_VISITED_ELEMENTS:
             truncated = True
-        if truncated and app_element is not None and elements:
+        if app_element is not None and elements:
             elements, references, identities = self._preserve_focus_tree(
                 app_element,
                 root,
                 elements,
                 references,
                 identities,
+                graft=truncated,
             )
         return tuple(elements), tuple(references), tuple(identities), truncated, root_title
 
@@ -2716,6 +2718,8 @@ class MacAccessibilityBackend:
         elements: list[AccessibilityElement],
         references: list[object],
         identities: list[_MacElementIdentity],
+        *,
+        graft: bool,
     ) -> tuple[list[AccessibilityElement], list[object], list[_MacElementIdentity]]:
         chain_result = collect_focus_ancestor_chain(
             self._services,
@@ -2730,6 +2734,11 @@ class MacAccessibilityBackend:
         try:
             anchor_index = references.index(anchor_ref)
         except ValueError:
+            return elements, references, identities
+
+        if not missing_chain or not graft:
+            if not missing_chain and not elements[anchor_index].focused:
+                elements[anchor_index] = replace(elements[anchor_index], focused=True)
             return elements, references, identities
 
         pending_nodes: list[tuple[object, tuple[object, ...], int, tuple[Any, ...], bool | None]] = []
@@ -3859,6 +3868,9 @@ def _bounded_text(value: object) -> str | None:
 
 
 def _bounded_public_text(text: str) -> str:
+    # Include the rest of the clipped line so secrets spanning the cap can still match.
+    if (line_end := _LINE_BREAK_RE.search(text, _MAX_TEXT_LENGTH)) is not None:
+        text = text[: line_end.start()]
     redacted = os_safety.redact_sensitive_text(text)
     if len(redacted) <= _MAX_TEXT_LENGTH:
         return redacted

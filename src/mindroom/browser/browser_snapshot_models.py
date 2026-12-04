@@ -193,6 +193,12 @@ def redact_secrets(text: str) -> str:
     return _CARD_CANDIDATE_RE.sub(_redact_card_match, cleaned)
 
 
+def bounded_snapshot_name(text: str) -> str:
+    """Redact a normalized name before clipping and again at the new token boundary."""
+    name = redact_secrets(" ".join(text.split()))[:MAX_SNAPSHOT_NAME_CHARS]
+    return redact_secrets(name)
+
+
 def is_sensitive_field(
     *,
     input_type: str = "",
@@ -448,7 +454,7 @@ def _build_snapshot_element(
     raw_name = _ax_str(node.get("name")) or (
         _direct_child_text(str(node.get("nodeId", "")), by_id, children_by_id) if is_clickable_generic else ""
     )
-    name = redact_secrets(" ".join(raw_name.split()))[:MAX_SNAPSHOT_NAME_CHARS]
+    name = bounded_snapshot_name(raw_name)
     ax_val = _ax_str(node.get("value"))
     raw_val = ax_val if ax_val != "" else (dom.raw_value if dom is not None else None)
     if not interactive_only and not name and not raw_val and not is_interactive:
@@ -542,6 +548,7 @@ __all__ = [
     "DialogActionKind",
     "FrameAXContext",
     "SnapshotElement",
+    "bounded_snapshot_name",
     "build_dialog_snapshot_elements",
     "extract_ax_elements",
     "format_dialog_snapshot_text",

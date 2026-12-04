@@ -18,6 +18,7 @@ from mindroom.browser.browser_snapshot_models import (
     MAX_SNAPSHOT_NAME_CHARS,
     REDACTED_VALUE,
     SnapshotElement,
+    bounded_snapshot_name,
     build_dialog_snapshot_elements,
     format_dialog_snapshot_text,
     is_sensitive_field,
@@ -538,7 +539,7 @@ def _fallback_rows_to_elements(rows: list[Any]) -> tuple[SnapshotElement, ...]:
             SnapshotElement(
                 ref=f"e{index}",
                 role=clean_str(row.get("role")) or "",
-                name=redact_secrets(clean_str(row.get("name")) or "")[:MAX_SNAPSHOT_NAME_CHARS],
+                name=bounded_snapshot_name(clean_str(row.get("name")) or ""),
                 value=value,
                 selector=selector_value,
                 tag=clean_str(row.get("tag")) or "",
@@ -558,7 +559,13 @@ async def _capture_dom_fallback(
 ) -> tuple[str, str, tuple[SnapshotElement, ...]]:
     rows = await tab.page.evaluate(
         SNAPSHOT_JS,
-        {"depth": depth, "interactiveOnly": interactive_only, "limit": limit, "selector": selector},
+        {
+            "depth": depth,
+            "interactiveOnly": interactive_only,
+            "limit": limit,
+            "nameLimit": MAX_SNAPSHOT_NAME_CHARS,
+            "selector": selector,
+        },
     )
     title = await tab.page.title()
     return str(tab.page.url), title, _fallback_rows_to_elements(rows if isinstance(rows, list) else [])

@@ -4297,23 +4297,33 @@ async def test_app_read_rechecks_live_scope_after_collection(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("oversized_metadata", [False, True])
+@pytest.mark.parametrize("variant", ["tree", "oversized_tree", "oversized_wait", "legacy_screenshot"])
 async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
-    oversized_metadata: bool,
+    variant: str,
 ) -> None:
     """Delivery, including a request_status lookup, must use current scope, not journal admission scope."""
     provider = FakeProvider()
+    oversized_metadata = variant.startswith("oversized_")
     if oversized_metadata:
         collect = provider.get_app_state
         windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
         monkeypatch.setattr(provider, "get_app_state", lambda app, **kw: replace(collect(app, **kw), windows=windows))
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
     bridge.grant_local_control(computer=True)
-    cmd = _command("get_app_state", request_id="pending-tree", sequence=1, parameters={"app": OTHER_APP_ID})
-    await bridge.on_to_device_event(_event(cmd))
-    await _execute(bridge)
+    parameters = {"app": OTHER_APP_ID}
+    action = "get_app_state"
+    if variant == "oversized_wait":
+        action = "wait_for"
+        parameters.update({"text": "Save", "observation": "tree"})
+    cmd = _command(action, request_id="pending-tree", sequence=1, parameters=parameters)
+    if variant == "legacy_screenshot":
+        legacy = DesktopResponse(cmd.request_id, cmd.session_id, True, {"action": action}, screenshot=MEDIA)
+        bridge._journal.remember_response(cmd, "legacy", legacy, controller_journal_key(CONTROLLER))
+    else:
+        await bridge.on_to_device_event(_event(cmd))
+        await _execute(bridge)
     # Queue a status reply while the observation is still in scope, then revoke before either delivery.
     status = _command("request_status", request_id="receipt", sequence=2, parameters={"request_id": cmd.request_id})
     await bridge.on_to_device_event(_event(status))
@@ -4326,9 +4336,10 @@ async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
         assert response.ok
         assert "state" not in response.result
         assert response.screenshot is None
+        assert "matched" not in response.result
         warning = "inline reply size limit" if oversized_metadata else "Access to this application ended"
         assert warning in response.result["warning"]
-    if not oversized_metadata:
+    if variant == "tree":
         bridge.grant_local_control(computer=True)
         await _send(bridge, "get_app_state", 3, app=OTHER_APP_ID, observation="tree")
         fresh = _response(transport).result["state"]

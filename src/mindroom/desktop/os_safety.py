@@ -80,9 +80,11 @@ _ASSIGNMENT_NAME_PATTERN = (
     r"auth[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret)"
     r"(?:[_-](?:key|token|value|val|hash|pass|pwd|secret|access_key|id))?"
 )
+# If the closing quote opens a nested assignment, redact through the end of that line.
 _SECRET_ASSIGN_RE = re.compile(
     rf"(?i)(\b{_ASSIGNMENT_NAME_PATTERN}(\s*[:=]\s*))"
-    r"(?:([\"'])((?:(?!\3)[^\r\n]){8,})\3|([^\s\"'`,;}{]{8,}))",
+    rf"(?:([\"'])((?:(?!\3)[^\r\n])*?(?P<nested>\b{_ASSIGNMENT_NAME_PATTERN}[^\S\r\n]*[:=][^\S\r\n]*)|"
+    r"(?:(?!\3)[^\r\n]){8,})\3(?(nested)[^\r\n]*)|([^\s\"'`,;}{]{8,}))",
 )
 _DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _CREDIT_CARD_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d[ -]?){12,18}\d(?![0-9A-Za-z])")
@@ -424,7 +426,7 @@ def _is_luhn_valid(digits: str) -> bool:
 
 
 def _replace_secret_assignment(match: re.Match[str]) -> str:
-    prefix, sep, quoted, quoted_value, bare_value = match.groups()
+    prefix, sep, quoted, quoted_value, nested, bare_value = match.groups()
     quote = quoted or ""
     value = quoted_value if quoted else bare_value
     if (
@@ -439,7 +441,8 @@ def _replace_secret_assignment(match: re.Match[str]) -> str:
     has_sep = "_" in value or "-" in value
     is_tight_eq = sep == "="
     looks_secret = (
-        "[REDACTED_" in value  # A token rule may have masked only part of this assignment.
+        nested is not None
+        or "[REDACTED_" in value  # A token rule may have masked only part of this assignment.
         or has_digit
         or has_punct
         or (bool(quote) and (has_sep or len(value) >= 12 or any(ch.isspace() for ch in value)))

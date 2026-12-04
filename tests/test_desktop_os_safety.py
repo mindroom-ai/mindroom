@@ -741,6 +741,7 @@ async def test_bridge_holds_display_sleep_assertion_only_during_control_executio
             "AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]",
         ),
         ('DB_PASSWORD="super_secret_password"', 'DB_PASSWORD="[REDACTED_SECRET]"'),
+        ('DB_PASSWORD="$(helper --api-key="sample-secret-1234")"', 'DB_PASSWORD="[REDACTED_SECRET]"'),
         ("password='four plain words here'", "password='[REDACTED_SECRET]'"),
         ('password="four plain words here"', 'password="[REDACTED_SECRET]"'),
         ("ghs_1234567890abcdef1234", "[REDACTED_API_KEY]"),

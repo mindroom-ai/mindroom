@@ -2835,14 +2835,20 @@ class DesktopBridge:
         recorded = receipt.get("result") if isinstance(receipt, dict) else None
         payload = recorded if isinstance(recorded, dict) else result
         state = payload.get("state")
-        if not isinstance(state, dict):
-            return response, None
-        app = state.get("app")
-        if not isinstance(app, dict) or not isinstance(app_id := app.get("id"), str):
-            return response, None
-        if self._observation_allowed(app_id, controller_key):
-            state_id = state.get("state_id")
-            return response, state_id if isinstance(state_id, str) else None
+        app = state.get("app") if isinstance(state, dict) else None
+        if isinstance(state, dict) and isinstance(app, dict) and isinstance(app_id := app.get("id"), str) and app_id:
+            if self._observation_allowed(app_id, controller_key):
+                state_id = state.get("state_id")
+                return response, state_id if isinstance(state_id, str) else None
+        else:
+            nested = receipt if isinstance(receipt, dict) and payload is not result else None
+            if (nested.get("screenshot") if nested is not None else response.screenshot) is None:
+                return response, None
+            request_id = nested.get("request_id") if nested is not None else response.request_id
+            entry = self._journal.get(request_id, controller_key) if isinstance(request_id, str) else None
+            # Browser images intentionally have no app state.
+            if entry is not None and entry.command is not None and entry.command.action in DESKTOP_BROWSER_ACTIONS:
+                return response, None
         withheld = _without_app_observation(payload)
         if payload is result:
             return replace(response, result=withheld, screenshot=None), None
@@ -2991,7 +2997,6 @@ class DesktopBridge:
                 "action",
                 "action_completed",
                 "action_outcome",
-                "matched",
                 "elapsed_ms",
                 "completed_steps",
                 "total_steps",

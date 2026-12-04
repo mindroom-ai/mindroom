@@ -31,7 +31,7 @@ from mindroom.browser.browser_ax_snapshot import (
     redact_secrets,
 )
 from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
-from mindroom.browser.browser_snapshot_models import FrameAXContext, extract_ax_elements
+from mindroom.browser.browser_snapshot_models import MAX_SNAPSHOT_NAME_CHARS, FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
 from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
 from mindroom.browser.input_authority import (
@@ -1351,16 +1351,22 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dom_fallback", [False, True])
-async def test_chromium_snapshot_redacts_names_before_clipping(
+@pytest.mark.parametrize(
+    ("secret", "visible_chars"),
+    [("sk-live-1234567890abcdef1234", 10), ("4532015112830366 12/29", 16)],
+)
+async def test_chromium_snapshot_redacts_names_at_clip_boundary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     dom_fallback: bool,
+    secret: str,
+    visible_chars: int,
 ) -> None:
-    """Neither snapshot source leaks the prefix of a credential spanning the name cap."""
+    """Check both a secret split by clipping and a card exposed only after clipping."""
     if dom_fallback:
         monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", AsyncMock(return_value="timeout"))
-    prefix = "x" * 129 + " "
-    label = prefix + "sk-live-1234567890abcdef1234"
+    prefix = "x" * (MAX_SNAPSHOT_NAME_CHARS - visible_chars - 1) + " "
+    label = prefix + secret
     async with _launch_headless_chromium(tmp_path) as (_, _, page):
         await page.set_content(f'<button aria-label="{label}">Go</button>')
         result = await capture_snapshot(BrowserTabState(target_id="tab-label", page=page), snapshot_format="aria")
@@ -1848,6 +1854,16 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
 
 
 @pytest.mark.asyncio
+async def test_chromium_dom_fallback_bounds_names_before_transfer(tmp_path: Path) -> None:
+    """Containers do not each ship a copy of a long page's text."""
+    async with _launch_headless_chromium(tmp_path) as (_, _, page):
+        long_text = "x" * (10 * MAX_SNAPSHOT_NAME_CHARS)
+        await page.set_content(f"<main><section>{long_text}</section></main>")
+        rows = await page.evaluate(bds.SNAPSHOT_JS, {"nameLimit": MAX_SNAPSHOT_NAME_CHARS})
+    assert max(len(row["name"]) for row in rows) == 2 * MAX_SNAPSHOT_NAME_CHARS
+
+
+@pytest.mark.asyncio
 async def test_chromium_dom_fallback_selectors_and_depth(tmp_path: Path) -> None:
     """The JS fallback preserves selectors and depth, including through non-HTML ancestors."""
     async with _launch_headless_chromium(tmp_path) as (_, _, page):
@@ -1862,7 +1878,7 @@ async def test_chromium_dom_fallback_selectors_and_depth(tmp_path: Path) -> None
         )
         rows = await page.evaluate(
             bds.SNAPSHOT_JS,
-            {"selector": r"#panel\:actions", "depth": 3, "interactiveOnly": True},
+            {"selector": r"#panel\:actions", "depth": 3, "interactiveOnly": True, "nameLimit": MAX_SNAPSHOT_NAME_CHARS},
         )
         assert [(row["name"], row["selector"]) for row in rows] == [
             ("First", r"#panel\:actions > button:nth-of-type(1)"),
@@ -2833,7 +2849,13 @@ async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_pat
             # Fallback JS walk matches the same visibility rules.
             rows = await page.evaluate(
                 bds.SNAPSHOT_JS,
-                {"selector": None, "limit": 100, "depth": 12, "interactiveOnly": True},
+                {
+                    "selector": None,
+                    "limit": 100,
+                    "depth": 12,
+                    "interactiveOnly": True,
+                    "nameLimit": MAX_SNAPSHOT_NAME_CHARS,
+                },
             )
             fb_selectors = {row["selector"] for row in rows}
             assert {"#todo-1", "#todo-2", "#plan-pro", "#avatar-file", "#dark-switch"} <= fb_selectors
