@@ -156,7 +156,17 @@ def checkpoint_items(message: Message, route: str | None) -> list[dict[str, Any]
     """Prefer the checkpoint that consumed this answer over the one that produced it."""
     if route is None:
         return []
-    return next((items for _, item_route, _, items in _checkpoints(message) if item_route == route), [])
+    return next(
+        (items for _, item_route, basis, items in _checkpoints(message) if item_route == route and basis != ""),
+        [],
+    )
+
+
+def _has_incomplete_checkpoint(message: Message, route: str | None) -> bool:
+    """Return whether ``message`` carries a checkpoint on ``route`` explicitly marked with incomplete coverage."""
+    return route is not None and any(
+        item_route == route and basis == "" for _, item_route, basis, _ in _checkpoints(message)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,10 +208,10 @@ def request_replay_basis(
     *,
     require_known_basis: bool = False,
 ) -> str:
-    """Return the replay basis, or empty if a checkpoint cannot cover the requested history.
+    """Return the replay basis, or empty if any checkpoint on ``route`` cannot cover the requested history.
 
-    Normal replay accepts a legacy checkpoint with a missing basis. A whole-scope compaction requires proof,
-    including for older checkpoints on the route that the newest checkpoint could have built on.
+    Normal replay accepts a legacy checkpoint with a missing basis, unless any checkpoint on ``route`` records a
+    mismatched or empty basis. Whole-scope compaction requires known proof for every checkpoint on ``route``.
     """
     for index in range(len(runs) - 1, -1, -1):
         for message in reversed(runs[index].messages):
@@ -212,8 +222,6 @@ def request_replay_basis(
                     require_known_basis or recorded is not None
                 ):
                     return ""
-                if not require_known_basis:
-                    return replay_basis(summary, runs)
     return replay_basis(summary, runs)
 
 
@@ -260,9 +268,12 @@ def native_replay(
     """
     if stripped:
         return _NativeReplay(list(messages), encrypted_from=len(messages), boundary=len(messages))
+    active_route = (
+        None if route is not None and any(_has_incomplete_checkpoint(message, route) for message in messages) else route
+    )
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if checkpoint_items(message, route):
+        if checkpoint_items(message, active_route):
             return _NativeReplay(checkpoint_tail(messages, index), boundary=index)
         if (
             reset_scope is not None

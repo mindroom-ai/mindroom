@@ -30,8 +30,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.history.run_visibility import replays_in_scope, run_in_scope
@@ -259,23 +260,54 @@ def _legacy_summary_may_contain(
     return event_id in legacy_event_ids or legacy_source_event_id in legacy_event_ids
 
 
+class _Unset(Enum):
+    VALUE = "unset"
+
+
+_UNSET: Final = _Unset.VALUE
+
+
 def set_force_compaction(
     storage: ConversationStore,
     *,
     session: ConversationSession,
     forced: bool,
     focus: str | None = None,
+    intent_id: str | None = None,
+    expected_intent_id: str | None | _Unset = _UNSET,
+    expected_focus: str | None | _Unset = _UNSET,
 ) -> None:
     """Store whether the next run of the scope owning ``session`` compacts first.
 
-    The request and its optional focus change together in the stored row, and ``session`` holds that metadata.
+    The request, its optional focus, and its optional intent id change together in the stored row, and ``session``
+    holds that metadata. When clearing (``forced=False``), passing ``expected_intent_id`` (including ``None`` for a
+    legacy request lacking an intent id) or ``expected_focus`` performs a compare-and-clear so a newer queued request
+    is preserved.
     """
+    target_focus = focus if forced else None
+    target_intent_id = intent_id if forced else None
 
     def change(metadata: dict[str, Any] | None) -> dict[str, Any] | None:
         state = history_scope_state_from_metadata(metadata)
-        if state.force_compact_before_next_run == forced and state.compaction_focus == (focus if forced else None):
+        if not forced:
+            if not state.force_compact_before_next_run:
+                return metadata
+            if expected_intent_id is not _UNSET and state.compaction_intent_id != expected_intent_id:
+                return metadata
+            if expected_focus is not _UNSET and state.compaction_focus != expected_focus:
+                return metadata
+        elif (
+            state.force_compact_before_next_run
+            and state.compaction_focus == target_focus
+            and state.compaction_intent_id == target_intent_id
+        ):
             return metadata
-        return with_force_compaction_flag(metadata, forced=forced, focus=focus)
+        return with_force_compaction_flag(
+            metadata,
+            forced=forced,
+            focus=target_focus,
+            intent_id=target_intent_id,
+        )
 
     storage.update_metadata(session, change)
 

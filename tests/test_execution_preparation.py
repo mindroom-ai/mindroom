@@ -49,10 +49,13 @@ from mindroom.history.conversation_text import _own_thread_message_text
 from mindroom.history.policy import _resolve_history_execution_plan
 from mindroom.history.request_size import RequestFrame, request_sizer
 from mindroom.history.runtime import PreparedScopeHistory
+from mindroom.history.session_context import ScopeSessionContext
+from mindroom.history.storage import read_scope_state, set_force_compaction
 from mindroom.history.types import (
     CompactionDecision,
     HistoryPolicy,
     HistoryPreparationInputs,
+    HistoryScope,
     PreparedHistoryState,
     ResolvedReplayPlan,
 )
@@ -60,6 +63,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TokenCounter
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.timestamp_formatting import format_timestamp_ms
 from mindroom.tool_system.events import ToolTraceEntry, build_tool_trace_content
@@ -68,11 +72,14 @@ from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 from tests.conftest import (
     bind_runtime_paths,
     build_unseen_context_messages_for_test,
+    install_model_providers,
     make_turn_context,
     make_visible_message,
+    seed_session,
     unstored_team_scope_context,
 )
 from tests.fakes.scripted_model import ScriptedModel
+from tests.fakes.summary_model import summary_model
 from tests.fakes.token_counter import quarter_tokens
 from tests.history_helpers import _runtime_paths, replay_settings
 from tests.turn_model_helpers import turn_model
@@ -753,6 +760,188 @@ async def test_scheduled_history_limit_zero_yields_prompt_only_context() -> None
     assert prepared.turn.context == ()
     assert prepared.turn.in_request_order() == (prepared.turn.prompt,)
     assert "Current request" in str(prepared.turn.prompt.content)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_history_limit_zero_skips_durable_compaction_and_preserves_manual_force(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scheduled history_limit=0 turn against a populated store does not compact or clear a manual force flag."""
+    runtime_paths = _runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"test_agent": {"display_name": "Test Agent", "tools": []}},
+                "defaults": {
+                    "tools": [],
+                    "compaction": {"enabled": True, "threshold_tokens": 1_000, "reserve_tokens": 200},
+                },
+                "models": {
+                    "default": {"provider": "openai", "id": "test-model", "context_window": 4_000},
+                },
+            },
+        ),
+        runtime_paths,
+    )
+    install_model_providers(monkeypatch, {"default": summary_model()})
+    storage = create_agent_state_storage("test_agent", tmp_path)
+    scope = HistoryScope(kind="agent", scope_id="test_agent")
+    oversized_runs = [
+        RunRecord(
+            run_id=f"run-{index}",
+            agent_id="test_agent",
+            session_id="session-1",
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content=f"Large request {index} " + ("word " * 1_500)),
+                Message(role="assistant", content=f"Large answer {index} " + ("detail " * 1_500)),
+            ],
+        )
+        for index in range(3)
+    ]
+    session = seed_session(
+        storage,
+        ConversationSession(session_id="session-1", kind="agent", owner_id="test_agent", runs=oversized_runs),
+    )
+    set_force_compaction(
+        storage,
+        session=session,
+        forced=True,
+        focus="Keep release notes",
+        intent_id="intent-keep",
+    )
+    scope_context = ScopeSessionContext(scope, storage, session, "session-1", lambda: storage)
+    build = _build(config, runtime_paths)
+    summarize_mock = AsyncMock(return_value="Unexpected summary")
+
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize_mock):
+        prepared = await _prepare_agent_execution_context_for_test(
+            make_turn_context(
+                "test_agent",
+                reply_to_event_id="$current",
+                scheduled_history_budget=ScheduledHistoryBudget(limit=0, source_event_id="$current"),
+            ),
+            scope_context=scope_context,
+            build=build,
+            system_messages=prompt_for_turn(build),
+            prompt="Scheduled check",
+            thread_history=[
+                make_visible_message(sender="@alice:localhost", body="older context", event_id="$older"),
+                make_visible_message(sender="@alice:localhost", body="Scheduled check", event_id="$current"),
+            ],
+            runtime_paths=runtime_paths,
+            config=config,
+            resolved_runtime_model=TurnModel(
+                model_name="default",
+                requested_model_name="default",
+                context_window=4_000,
+                overridden=False,
+            ),
+        )
+
+    summarize_mock.assert_not_called()
+    assert prepared.prepared_history.replays_persisted_history is False
+    assert prepared.prepared_history.compaction_decision.mode == "none"
+    assert prepared.prepared_history.compaction_reply_outcome == "none"
+    assert prepared.turn.context == ()
+    stored = storage.load_session("session-1")
+    assert stored is not None
+    assert stored.summary is None
+    assert len(stored.runs) == 3
+    state = read_scope_state(stored)
+    assert state.force_compact_before_next_run is True
+    assert state.compaction_focus == "Keep release notes"
+    assert state.compaction_intent_id == "intent-keep"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_history_positive_limit_sizes_only_replayed_messages_before_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A positive scheduled history limit sizes only the capped persisted messages instead of older unplayed runs."""
+    runtime_paths = _runtime_paths(tmp_path)
+    config = bind_runtime_paths(
+        Config.model_validate(
+            {
+                "agents": {"test_agent": {"display_name": "Test Agent", "tools": []}},
+                "defaults": {
+                    "tools": [],
+                    "compaction": {"enabled": True, "threshold_tokens": 1_000, "reserve_tokens": 200},
+                },
+                "models": {
+                    "default": {"provider": "openai", "id": "test-model", "context_window": 4_000},
+                },
+            },
+        ),
+        runtime_paths,
+    )
+    install_model_providers(monkeypatch, {"default": summary_model()})
+    storage = create_agent_state_storage("test_agent", tmp_path)
+    scope = HistoryScope(kind="agent", scope_id="test_agent")
+    runs = [
+        RunRecord(
+            run_id="run-old-huge",
+            agent_id="test_agent",
+            session_id="session-1",
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content="Older huge prompt " + ("word " * 3_000)),
+                Message(role="assistant", content="Older huge answer " + ("detail " * 3_000)),
+            ],
+        ),
+        RunRecord(
+            run_id="run-recent-small",
+            agent_id="test_agent",
+            session_id="session-1",
+            status=RunStatus.completed,
+            messages=[
+                Message(role="user", content="Small recent question"),
+                Message(role="assistant", content="Small recent answer"),
+            ],
+        ),
+    ]
+    session = seed_session(
+        storage,
+        ConversationSession(session_id="session-1", kind="agent", owner_id="test_agent", runs=runs),
+    )
+    scope_context = ScopeSessionContext(scope, storage, session, "session-1", lambda: storage)
+    build = _build(config, runtime_paths)
+    summarize_mock = AsyncMock(return_value="Unexpected summary")
+
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize_mock):
+        prepared = await _prepare_agent_execution_context_for_test(
+            make_turn_context(
+                "test_agent",
+                reply_to_event_id="$current",
+                scheduled_history_budget=ScheduledHistoryBudget(limit=2, source_event_id="$current"),
+            ),
+            scope_context=scope_context,
+            build=build,
+            system_messages=prompt_for_turn(build),
+            prompt="Scheduled check",
+            thread_history=[
+                make_visible_message(sender="@alice:localhost", body="Scheduled check", event_id="$current"),
+            ],
+            runtime_paths=runtime_paths,
+            config=config,
+            resolved_runtime_model=TurnModel(
+                model_name="default",
+                requested_model_name="default",
+                context_window=4_000,
+                overridden=False,
+            ),
+        )
+
+    summarize_mock.assert_not_called()
+    assert prepared.prepared_history.replays_persisted_history is True
+    assert prepared.prepared_history.compaction_decision.mode == "none"
+    assert prepared.prepared_history.replay_plan is not None
+    assert prepared.prepared_history.replay_plan.num_history_messages == 2
+    stored = storage.load_session("session-1")
+    assert stored is not None
+    assert stored.summary is None
 
 
 @pytest.mark.asyncio

@@ -2618,6 +2618,105 @@ async def test_a_storage_failure_while_folding_costs_no_reply(
     assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["stale-basis", "rejected-append"])
+async def test_transient_conversation_changed_does_not_permanently_disable_mid_turn_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    summary_calls: SummaryCalls,
+    conflict: str,
+) -> None:
+    """A transient stale basis or rejected CAS append skips that attempt without disabling later mid-turn retries."""
+    config, paths = _config(tmp_path)
+    storage = seeded_storage(config, paths)
+    model = ToolLoopModel(tool_rounds=5)
+    real_read_fold_basis = mid_turn_compaction.read_fold_basis
+    real_append_fold = compaction.append_fold
+    conflicts = 0
+
+    def fail_first_basis(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal conflicts
+        if conflicts == 0:
+            conflicts += 1
+            return None
+        return real_read_fold_basis(*args, **kwargs)
+
+    def reject_first_append(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
+        nonlocal conflicts
+        if conflicts == 0:
+            conflicts += 1
+            return False
+        return real_append_fold(*args, **kwargs)
+
+    if conflict == "stale-basis":
+        monkeypatch.setattr(mid_turn_compaction, "read_fold_basis", fail_first_basis)
+    else:
+        monkeypatch.setattr(compaction, "append_fold", reject_first_append)
+
+    output = await _run(_scoped_agent(model, config, paths, storage), "Do the task")
+
+    assert conflicts == 1
+    assert output.status is RunStatus.completed
+    assert str(output.content).endswith("done")
+    # Later requests in the same run retried and succeeded instead of staying permanently disabled.
+    assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) >= 1
+    assert any(is_scope_summary(message) for request in model.requests for message in request.messages)
+    assert len(summary_calls.inputs) >= (1 if conflict == "stale-basis" else 2)
+
+
+@pytest.mark.asyncio
+async def test_failed_manual_compact_context_does_not_disable_automatic_mid_turn_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed explicit compact_context request must not set stopped=True for automatic mid-turn compaction."""
+    config, paths = _config(tmp_path, enabled=True, context_window=4000)
+    storage = seeded_storage(config, paths)
+    install_model_providers(monkeypatch, {"summary": summary_model()})
+    calls_seen = 0
+
+    async def fail_then_succeed(*_args: object, **_kwargs: object) -> str:
+        nonlocal calls_seen
+        calls_seen += 1
+        if calls_seen == 1:
+            msg = "transient summary provider outage"
+            raise RuntimeError(msg)
+        return "Automatic summary after earlier manual failure."
+
+    monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", fail_then_succeed)
+    model = ScriptedModel(
+        [
+            calls(tool_call("compact_context", "call-compact")),
+            calls(tool_call("probe", "call-probe-1")),
+            calls(tool_call("probe", "call-probe-2")),
+            calls(tool_call("probe", "call-probe-3")),
+            calls(tool_call("probe", "call-probe-4")),
+            answer("Completed after automatic recovery."),
+        ],
+    )
+    hook_context, _observed = _observed_compaction_hooks(config, paths)
+
+    with tool_runtime_context(hook_context):
+        output = await _run(
+            _scoped_agent(
+                model,
+                config,
+                paths,
+                storage,
+                tools=[probe],
+                extra_toolkits=(_compact_context_toolkit(config, paths),),
+            ),
+            "Try manual compact then gather tool results",
+        )
+
+    assert output.status is RunStatus.completed
+    assert output.content == "Completed after automatic recovery."
+    # First call failed during manual compact_context; automatic mid-turn compaction still ran later in the same turn.
+    assert calls_seen >= 2
+    assert len(summary_rows_of(storage, TEST_AGENT_SCOPE.key)) >= 1
+    assert any(is_scope_summary(message) for request in model.requests[2:] for message in request.messages)
+
+
 _NATIVE_ROUTE = "test-route"
 
 
@@ -2792,7 +2891,7 @@ def guard(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> st
         raise sqlite3.OperationalError(msg)
 
     if request.param == "mark write failure":
-        monkeypatch.setattr(mid_turn_compaction, "update_pruned_tool_outputs", fail)
+        monkeypatch.setattr("mindroom.history.runtime.update_pruned_tool_outputs", fail)
     return str(request.param)
 
 

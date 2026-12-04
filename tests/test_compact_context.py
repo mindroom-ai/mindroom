@@ -25,7 +25,7 @@ from mindroom.history.storage import (
     with_force_compaction,
 )
 from mindroom.history.summary_message import is_scope_summary
-from mindroom.history.types import HistoryScope
+from mindroom.history.types import HistoryScope, with_force_compaction_flag
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.message_target import MessageTarget
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -270,7 +270,14 @@ async def test_compact_context_saves_only_the_scope_metadata(tmp_path: Path) -> 
     assert stored is not None
     assert [run.run_id for run in stored.runs] == ["run-1"]
     assert stored.session_state == {"tool": "state"}
-    assert stored.metadata == with_force_compaction({"other": "kept"})
+    queued_state = read_scope_state(stored)
+    assert queued_state.force_compact_before_next_run is True
+    assert queued_state.compaction_intent_id is not None
+    assert stored.metadata == with_force_compaction_flag(
+        {"other": "kept"},
+        forced=True,
+        intent_id=queued_state.compaction_intent_id,
+    )
 
 
 @pytest.mark.asyncio
@@ -552,7 +559,14 @@ async def test_a_request_survives_the_requesting_runs_terminal_save_and_a_concur
     stored = storage.load_session("session-1")
     assert stored is not None
     assert stored.session_state == {"tool": "state"}
-    assert stored.metadata == with_force_compaction({"other": "kept"})
+    queued_state = read_scope_state(stored)
+    assert queued_state.force_compact_before_next_run is True
+    assert queued_state.compaction_intent_id is not None
+    assert stored.metadata == with_force_compaction_flag(
+        {"other": "kept"},
+        forced=True,
+        intent_id=queued_state.compaction_intent_id,
+    )
     install_model_providers(monkeypatch, {"default": summary_model()})
     with patch("mindroom.history.summarizer.generate_compaction_summary", new=AsyncMock(return_value="summary")):
         prepared = await prepare_history_for_run_for_test(
@@ -610,6 +624,68 @@ async def test_a_requested_compaction_keeps_metadata_another_writer_stored_meanw
     assert stored.metadata == {"other": "kept"}
     assert stored.summary is not None
     assert not has_queued_force_compaction(storage, "session-1")
+
+
+@pytest.mark.asyncio
+async def test_in_flight_compaction_preserves_newer_manual_request_with_different_focus(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finishing one manual compaction clears only its own intent and preserves a newer request queued in flight."""
+    config, runtime_paths = _make_config(tmp_path)
+    identity = _execution_identity()
+    storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=identity)
+    seed_session(storage, _session("session-1", runs=[_completed_run("run-1", agent_id="test_agent")]))
+    tool = CompactContextTools(
+        agent_name="test_agent",
+        config=config,
+        runtime_paths=runtime_paths,
+        execution_identity=identity,
+    )
+
+    assert await tool.compact_context(focus="Keep API details") == COMPACT_CONTEXT_SUCCESS
+    first_stored = storage.load_session("session-1")
+    assert first_stored is not None
+    first_intent_id = read_scope_state(first_stored).compaction_intent_id
+    assert first_intent_id is not None
+
+    prompts_seen: list[str] = []
+
+    async def summarize_while_newer_request_arrives(
+        *_args: object,
+        summary_prompt: str,
+        **_kwargs: object,
+    ) -> str:
+        prompts_seen.append(summary_prompt)
+        # While compaction #1 is summarizing, a newer manual request arrives with a different focus.
+        assert await tool.compact_context(focus="Keep deployment checklist") == COMPACT_CONTEXT_SUCCESS
+        return "Summary for first request."
+
+    install_model_providers(monkeypatch, {"default": summary_model()})
+    with patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize_while_newer_request_arrives):
+        prepared = await prepare_history_for_run_for_test(
+            agent_name="test_agent",
+            full_prompt="Current question",
+            session_id="session-1",
+            runtime_paths=runtime_paths,
+            config=config,
+            execution_identity=None,
+            storage=storage,
+        )
+
+    assert prepared.compaction_reply_outcome == "success"
+    assert len(prompts_seen) == 1
+    assert "Keep API details" in prompts_seen[0]
+    after = storage.load_session("session-1")
+    assert after is not None
+    assert after.summary is not None
+    assert after.summary.text == "Summary for first request."
+    assert has_queued_force_compaction(storage, "session-1") is True
+    queued_state = read_scope_state(after)
+    assert queued_state.force_compact_before_next_run is True
+    assert queued_state.compaction_focus == "Keep deployment checklist"
+    assert queued_state.compaction_intent_id is not None
+    assert queued_state.compaction_intent_id != first_intent_id
 
 
 @pytest.mark.asyncio

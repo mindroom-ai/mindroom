@@ -42,6 +42,7 @@ from mindroom.history.runtime import (
     PreparedScopeHistory,
     finalize_history_preparation,
     prepare_scope_history,
+    prepare_unreplayed_scope_history,
 )
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
@@ -842,6 +843,62 @@ def _turn_tokens(model: ModelProvider, frame: Callable[[TurnMessages], RequestFr
     return model.request_tokens(frame(turn).request())
 
 
+async def _prepare_scope_history_and_final_messages(
+    *,
+    replays_scope_history: bool,
+    sizer: RequestSizer,
+    frame: RequestFrame,
+    resolved_inputs: HistoryPreparationInputs,
+    runtime_paths: RuntimePaths,
+    config: Config,
+    scope_context: ScopeSessionContext | None,
+    compaction_lifecycle: CompactionLifecycle | None,
+    pipeline_timing: DispatchPipelineTiming | None,
+    allow_native_and_pruning: bool,
+    scheduled_persisted_limit: int | None,
+    pruned_tool_output_version: int,
+    raw_provisional_messages: TurnMessages,
+    provisional_messages: TurnMessages,
+    provisional_unseen_event_ids: list[str],
+    turn_messages: Callable[[set[str]], tuple[TurnMessages, list[str]]],
+    omission_note: str | None,
+    refresh_seen_event_ids: bool,
+) -> tuple[PreparedScopeHistory, TurnMessages, TurnMessages, list[str]]:
+    """Prepare durable scope history when the turn may replay it, otherwise build an unreplayed scope state."""
+    if not replays_scope_history:
+        prepared_scope_history = await prepare_unreplayed_scope_history(
+            sizer=sizer,
+            frame=frame,
+            resolved_inputs=resolved_inputs,
+            pruned_tool_output_version=pruned_tool_output_version,
+        )
+        return prepared_scope_history, raw_provisional_messages, provisional_messages, provisional_unseen_event_ids
+    prepared_scope_history = await prepare_scope_history(
+        sizer=sizer,
+        frame=frame,
+        resolved_inputs=resolved_inputs,
+        runtime_paths=runtime_paths,
+        config=config,
+        scope_context=scope_context,
+        compaction_lifecycle=compaction_lifecycle,
+        pipeline_timing=pipeline_timing,
+        allow_native_compaction=allow_native_and_pruning,
+        allow_tool_output_pruning=allow_native_and_pruning,
+        pruned_tool_output_version=pruned_tool_output_version,
+        max_persisted_messages=scheduled_persisted_limit,
+    )
+    seen_event_ids = (
+        await run_blocking_until_complete(_scope_seen_event_ids, scope_context) if refresh_seen_event_ids else set()
+    )
+    raw_final_messages, unseen_event_ids = turn_messages(seen_event_ids)
+    return (
+        prepared_scope_history,
+        raw_final_messages,
+        _with_prompt_note(raw_final_messages, omission_note),
+        unseen_event_ids,
+    )
+
+
 async def _prepare_execution_context_common(
     ctx: ResponseTurnContext,
     *,
@@ -879,8 +936,6 @@ async def _prepare_execution_context_common(
     held = set(ctx.prompt_source_event_ids) - {history_boundary_event_id}
     thread_history = thread_history and [message for message in thread_history if message.event_id not in held]
     active_event_ids = ctx.active_event_ids
-    # Compacted history's seen ids are read from the summary rows; keep that SQLite read off the loop.
-    seen_event_ids = await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
     scheduled_history_budget = ctx.scheduled_history_budget
     if scheduled_history_budget is not None:
         thread_history = _thread_history_with_scheduled_budget(
@@ -889,6 +944,12 @@ async def _prepare_execution_context_common(
             source_event_id=scheduled_history_budget.source_event_id,
             history_limit=scheduled_history_budget.limit,
         )
+    # Compacted history's seen ids are read from the summary rows; keep that SQLite read off the loop.
+    seen_event_ids = (
+        set()
+        if scheduled_history_budget is not None and scheduled_history_budget.limit <= 0
+        else await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
+    )
 
     def turn_messages(seen_event_ids: set[str]) -> tuple[TurnMessages, list[str]]:
         """Return the turn, with the thread's unseen context when it has a history boundary, and the unseen ids."""
@@ -924,7 +985,13 @@ async def _prepare_execution_context_common(
             member_display_names=member_display_names,
         )
 
-    provisional_messages, _ = turn_messages(seen_event_ids)
+    raw_provisional_messages, provisional_unseen_event_ids = turn_messages(seen_event_ids)
+    scheduled_persisted_limit = (
+        max(0, scheduled_history_budget.limit - len(raw_provisional_messages.context))
+        if scheduled_history_budget is not None
+        else None
+    )
+    replays_scope_history = scheduled_persisted_limit is None or scheduled_persisted_limit > 0
     raw_media = ctx.media or MediaInputs()
     limit = resolved_inputs.execution_plan.limit_tokens
     media, omission_note, replay_frame = await asyncio.to_thread(
@@ -932,12 +999,18 @@ async def _prepare_execution_context_common(
         sizer.model,
         frame,
         raw_media,
-        provisional_messages,
+        raw_provisional_messages,
         limit,
-        scope_context,
+        scope_context if replays_scope_history else None,
     )
-    provisional_messages = _with_prompt_note(provisional_messages, omission_note)
-    prepared_scope_history = await prepare_scope_history(
+    provisional_messages = _with_prompt_note(raw_provisional_messages, omission_note)
+    (
+        prepared_scope_history,
+        raw_final_messages,
+        final_messages,
+        unseen_event_ids,
+    ) = await _prepare_scope_history_and_final_messages(
+        replays_scope_history=replays_scope_history,
         sizer=sizer,
         frame=replay_frame(provisional_messages),
         resolved_inputs=resolved_inputs,
@@ -946,16 +1019,16 @@ async def _prepare_execution_context_common(
         scope_context=scope_context,
         compaction_lifecycle=compaction_lifecycle,
         pipeline_timing=pipeline_timing,
-        allow_native_compaction=scheduled_history_budget is None,
-        allow_tool_output_pruning=scheduled_history_budget is None,
+        allow_native_and_pruning=scheduled_history_budget is None,
+        scheduled_persisted_limit=scheduled_persisted_limit,
         pruned_tool_output_version=pruned_tool_output_version,
+        raw_provisional_messages=raw_provisional_messages,
+        provisional_messages=provisional_messages,
+        provisional_unseen_event_ids=provisional_unseen_event_ids,
+        turn_messages=turn_messages,
+        omission_note=omission_note,
+        refresh_seen_event_ids=bool(history_boundary_event_id and thread_history),
     )
-    raw_final_messages, unseen_event_ids = turn_messages(
-        await run_blocking_until_complete(_scope_seen_event_ids, scope_context)
-        if history_boundary_event_id and thread_history
-        else set(),
-    )
-    final_messages = _with_prompt_note(raw_final_messages, omission_note)
 
     prepared_history = await _finalize_prepared_history(
         prepared_scope_history=prepared_scope_history,

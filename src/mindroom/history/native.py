@@ -59,7 +59,9 @@ def configure_native_history(
     )
     if native is not None:
         summary = current_summary_text(session) if session is not None else None
-        native = replace(native, basis=request_replay_basis(summary, runs, native.route))
+        basis = request_replay_basis(summary, runs, native.route)
+        # Never replay from a route whose checkpoint is known to skip intervening runs.
+        native = replace(native, basis=basis) if basis else None
     return NativeHistory(native_compaction=native, portable_replay=limit is not None)
 
 
@@ -94,7 +96,7 @@ def restore_native_history(
     )
     if native is not None and saved is not None:
         # The continuation replays at least what the paused request did, so its checkpoints cover that history.
-        native = replace(native, basis=saved.basis) if native.route == saved.route else None
+        native = replace(native, basis=saved.basis) if native.route == saved.route and saved.basis != "" else None
     return NativeHistory(native_compaction=native, portable_replay=_restored_portable_replay(latest))
 
 

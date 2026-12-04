@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from mindroom.history.policy import describe_compaction_unavailability, resolve_history_preparation_inputs
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
@@ -106,6 +107,7 @@ async def schedule_compaction_before_next_reply(
             session=new_scope_session(session_id=session_id, scope=scope),
             forced=True,
             focus=focus,
+            intent_id=uuid4().hex,
         ),
     )
     logger.info(
