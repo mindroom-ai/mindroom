@@ -1854,13 +1854,18 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
 
 
 @pytest.mark.asyncio
-async def test_chromium_dom_fallback_bounds_names_before_transfer(tmp_path: Path) -> None:
-    """Containers do not each ship a copy of a long page's text."""
+async def test_chromium_dom_fallback_redacts_card_after_long_bearer_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing a long token must not reveal a partial card introduced by a transfer cap."""
+    monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", AsyncMock(return_value="timeout"))
+    label = f"Bearer {'x' * 260} 4532015112830366"
     async with _launch_headless_chromium(tmp_path) as (_, _, page):
-        long_text = "x" * (10 * MAX_SNAPSHOT_NAME_CHARS)
-        await page.set_content(f"<main><section>{long_text}</section></main>")
-        rows = await page.evaluate(bds.SNAPSHOT_JS, {"nameLimit": MAX_SNAPSHOT_NAME_CHARS})
-    assert max(len(row["name"]) for row in rows) == 2 * MAX_SNAPSHOT_NAME_CHARS
+        await page.set_content(f"<button>{label}</button>")
+        result = await capture_snapshot(BrowserTabState(target_id="tab-label", page=page), snapshot_format="aria")
+    button = next(el for el in result["elements"] if el["role"] == "button")
+    assert button["name"] == f"Bearer {REDACTED_VALUE} {REDACTED_VALUE}"
 
 
 @pytest.mark.asyncio
@@ -1878,7 +1883,7 @@ async def test_chromium_dom_fallback_selectors_and_depth(tmp_path: Path) -> None
         )
         rows = await page.evaluate(
             bds.SNAPSHOT_JS,
-            {"selector": r"#panel\:actions", "depth": 3, "interactiveOnly": True, "nameLimit": MAX_SNAPSHOT_NAME_CHARS},
+            {"selector": r"#panel\:actions", "depth": 3, "interactiveOnly": True},
         )
         assert [(row["name"], row["selector"]) for row in rows] == [
             ("First", r"#panel\:actions > button:nth-of-type(1)"),
@@ -2849,13 +2854,7 @@ async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_pat
             # Fallback JS walk matches the same visibility rules.
             rows = await page.evaluate(
                 bds.SNAPSHOT_JS,
-                {
-                    "selector": None,
-                    "limit": 100,
-                    "depth": 12,
-                    "interactiveOnly": True,
-                    "nameLimit": MAX_SNAPSHOT_NAME_CHARS,
-                },
+                {"selector": None, "limit": 100, "depth": 12, "interactiveOnly": True},
             )
             fb_selectors = {row["selector"] for row in rows}
             assert {"#todo-1", "#todo-2", "#plan-pro", "#avatar-file", "#dark-switch"} <= fb_selectors

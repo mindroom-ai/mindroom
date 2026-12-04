@@ -16,7 +16,7 @@ import pytest
 from PIL import Image
 
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
-from mindroom.desktop import macos_capture, macos_input, macos_paste, os_safety
+from mindroom.desktop import macos_capture, macos_input, macos_paste
 from mindroom.desktop.accessibility import (
     MAX_ACCESSIBILITY_ELEMENTS,
     AccessibilityActionOutcomeUnknownError,
@@ -27,7 +27,6 @@ from mindroom.desktop.accessibility import (
     KeyboardTarget,
     MacAccessibilityBackend,
     _bounded_public_text,
-    _contains_redacted_sensitive_text,
     matches_wait_condition,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
@@ -808,18 +807,11 @@ def test_native_ax_scroll_by_page_and_scroll_to_visible_with_wheel_fallback(
     assert fallback.element.name == "Post 1"
 
 
-def test_ax_display_redaction_stops_at_line_boundary_but_selection_checks_full_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Display work is bounded by the clipped line, not the size of the draft."""
-    first_line = "x" * 160 + " rest of the line"
-    draft = first_line + "\n" + "later line\n" * 1024 + "password: pink-sample-1234"
-    redact = Mock(wraps=os_safety.redact_sensitive_text)
-    monkeypatch.setattr(os_safety, "redact_sensitive_text", redact)
-    assert _bounded_public_text(draft) == "x" * 160
-    assert redact.call_args_list[0].args == (first_line,)
-    assert _contains_redacted_sensitive_text(draft)
-    assert redact.call_args.args == (draft,)
+def test_ax_display_redacts_multiline_quoted_secret_before_clipping() -> None:
+    """The newline at the display cap must not hide the assignment's closing quote from redaction."""
+    prefix = "x" * 131 + " "
+    text = prefix + 'secret="sample-prefix Bearer\nsample-token-1234"'
+    assert _bounded_public_text(text) == prefix + 'secret="[REDACTED_SECRET]"'
 
 
 def test_ax_text_is_redacted_before_clipping_and_matching() -> None:

@@ -464,7 +464,7 @@ def collect_descendant_bids(root_bid: int, parent_bids: dict[int, int]) -> set[i
 
 
 SNAPSHOT_JS = """
-({ selector, limit, depth, interactiveOnly, nameLimit }) => {
+({ selector, limit, depth, interactiveOnly }) => {
   const root = selector ? document.querySelector(selector) : (document.body || document.documentElement);
   if (!root) return [];
 
@@ -595,8 +595,7 @@ SNAPSHOT_JS = """
     rows.push({
       selector: selectorFor(el),
       role: inferRole(el),
-      // Leave enough context past the display cap for server-side redaction.
-      name: text.slice(0, 2 * nameLimit),
+      name: text,
       tag: el.tagName.toLowerCase(),
       type: (el.getAttribute("type") || "").trim(),
     });

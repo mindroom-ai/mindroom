@@ -75,7 +75,6 @@ _MAX_RAW_ACCESSIBILITY_DEPTH = 40
 _MAX_VISITED_ELEMENTS = 2_000
 _OPEN_APPLICATION_TIMEOUT_SECONDS = 5.0
 _MAX_TEXT_LENGTH = 160
-_LINE_BREAK_RE = re.compile(r"[\r\n]")
 _STATE_STABILIZATION_DELAY_SECONDS = 0.05
 _STATE_STABILIZATION_MATCHES = 2
 _STABILIZATION_BACKOFF_SECONDS = (0.04, 0.08, 0.12, 0.2)
@@ -3868,9 +3867,6 @@ def _bounded_text(value: object) -> str | None:
 
 
 def _bounded_public_text(text: str) -> str:
-    # Include the rest of the clipped line so secrets spanning the cap can still match.
-    if (line_end := _LINE_BREAK_RE.search(text, _MAX_TEXT_LENGTH)) is not None:
-        text = text[: line_end.start()]
     redacted = os_safety.redact_sensitive_text(text)
     if len(redacted) <= _MAX_TEXT_LENGTH:
         return redacted

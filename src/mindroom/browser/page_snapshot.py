@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Protocol
 from mindroom.browser.browser_ax_snapshot import capture_cdp_ax_snapshot
 from mindroom.browser.browser_dom_snapshot import SNAPSHOT_JS
 from mindroom.browser.browser_snapshot_models import (
-    MAX_SNAPSHOT_NAME_CHARS,
     REDACTED_VALUE,
     SnapshotElement,
     bounded_snapshot_name,
@@ -559,13 +558,7 @@ async def _capture_dom_fallback(
 ) -> tuple[str, str, tuple[SnapshotElement, ...]]:
     rows = await tab.page.evaluate(
         SNAPSHOT_JS,
-        {
-            "depth": depth,
-            "interactiveOnly": interactive_only,
-            "limit": limit,
-            "nameLimit": MAX_SNAPSHOT_NAME_CHARS,
-            "selector": selector,
-        },
+        {"depth": depth, "interactiveOnly": interactive_only, "limit": limit, "selector": selector},
     )
     title = await tab.page.title()
     return str(tab.page.url), title, _fallback_rows_to_elements(rows if isinstance(rows, list) else [])
