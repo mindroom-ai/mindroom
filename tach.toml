@@ -3712,6 +3712,39 @@ depends_on = [
     "mindroom.script_runs.transport",
 ]
 
+[[interfaces]]
+from = ["mindroom.workflow"]
+expose = [
+    "AgentError",
+    "PartialFailure",
+    "Session",
+    "ShellResult",
+    "ToolError",
+    "WorkflowError",
+    "agent",
+    "ask_user",
+    "describe_tool",
+    "foreach",
+    "inbox",
+    "list_tools",
+    "log",
+    "now",
+    "parallel",
+    "phase",
+    "random",
+    "record_inline_calls",
+    "run",
+    "run_workflow",
+    "search_tools",
+    "send",
+    "shell",
+    "sleep",
+    "sleep_until",
+    "spawn",
+    "state",
+    "tool",
+]
+
 [[modules]]
 path = "mindroom.agent_cli.workflow_bridge"
 depends_on = ["mindroom.agent_cli.client"]
@@ -6688,6 +6721,81 @@ visibility = [
     "mindroom.prompt_templates",
 ]
 
+[[interfaces]]
+from = ["mindroom.prompts"]
+expose = [
+    "AGENT_IDENTITY_CONTEXT_TEMPLATE",
+    "AVATAR_AGENT_SYSTEM_PROMPT",
+    "AVATAR_CHARACTER_STYLE",
+    "AVATAR_ROOM_STYLE",
+    "AVATAR_ROOM_SYSTEM_PROMPT",
+    "AVATAR_TEAM_SYSTEM_PROMPT",
+    "BACKGROUND_JOBS_CONTINUED_NOTICE",
+    "BACKGROUND_JOBS_ENDED_NOTICE",
+    "BACKGROUND_JOBS_FOLLOW_UP_PROMPT",
+    "BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT",
+    "CODEX_DEFAULT_INSTRUCTIONS",
+    "COMPACTION_SUMMARY_PROMPT",
+    "CROSS_ROOM_THREAD_FORK_CONTEXT_TEMPLATE",
+    "CURRENT_MESSAGE_PROMPT_INTRO",
+    "DATETIME_CONTEXT_TEMPLATE",
+    "DELEGATE_BACKGROUND_JOB_INSTRUCTIONS",
+    "DELEGATE_TOOLKIT_INSTRUCTIONS_TEMPLATE",
+    "DREAMING_PROMPT_TEMPLATE",
+    "DREAMING_VERIFY_TEMPLATE",
+    "DYNAMIC_TOOLING_INSTRUCTION_TEMPLATE",
+    "EGRESS_CREDENTIALS_PROMPT",
+    "EXPLORATION_FIX_EXCEPTION",
+    "EXPLORATION_FIX_STEP",
+    "EXPLORATION_PROMPT_TEMPLATE",
+    "FILE_MEMORY_ENTRYPOINT_HEADER_TEMPLATE",
+    "FILE_MEMORY_ENTRYPOINT_KEPT_COPY_NOTICE",
+    "HEADLESS_AGENT_IDENTITY_CONTEXT_TEMPLATE",
+    "HIDDEN_TOOL_CALLS_PROMPT",
+    "INLINE_MEDIA_FALLBACK_PROMPT",
+    "INTERACTIVE_QUESTION_PROMPT",
+    "IN_PROGRESS_PARTIAL_REPLY_HEADER",
+    "MEMORY_AUTO_FLUSH_EXTRACT_PROMPT_TEMPLATE",
+    "MEMORY_CONTEXT_PROMPT_TEMPLATE",
+    "MEMORY_EXISTING_SNIPPETS_TEMPLATE",
+    "MEMORY_NO_EXISTING_SNIPPETS",
+    "NATIVE_TOOL_SEARCH_INSTRUCTION_TEMPLATE",
+    "OPENAI_COMPAT_AGENT_IDENTITY_CONTEXT_TEMPLATE",
+    "OPENAI_COMPAT_HISTORY_GUIDANCE",
+    "OPENAI_COMPAT_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE",
+    "OUTPUT_REDIRECT_PROMPT",
+    "PERSONALITY_CONTEXT_SECTION_HEADING",
+    "PRELOAD_FILE_CUT_MARKER_TEMPLATE",
+    "PROMPT_CURATION_PROMPT_TEMPLATE",
+    "PROMPT_CURATION_RECHECK_TEMPLATE",
+    "PROMPT_DEFAULTS",
+    "PROMPT_DEFAULT_NAMES",
+    "PROMPT_TEMPLATE_FIELDS",
+    "QUEUED_MESSAGE_NOTICE_TEXT",
+    "ROOM_INSTRUCTIONS_TEMPLATE",
+    "ROUTER_AGENT_SELECTION_PROMPT_TEMPLATE",
+    "ROUTER_THREAD_CONTEXT_HEADER",
+    "SECRET_TOOLS_PROMPT",
+    "SKILLS_TOOL_USAGE_PROMPT",
+    "SKILL_REVIEW_PROMPT",
+    "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE",
+    "SUBAGENT_RESTART_CONTINUATION_PROMPT",
+    "SUBAGENT_UPDATE_FOLLOW_UP_PROMPT",
+    "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE",
+    "TEAM_MODE_SELECTION_PROMPT_TEMPLATE",
+    "TEMPORARY_SECRETS_PROMPT",
+    "THREAD_FORK_CONTEXT_TEMPLATE",
+    "THREAD_HISTORY_OMITTED_MARKER_TEMPLATE",
+    "THREAD_SUMMARY_CURRENT_TITLE_TEMPLATE",
+    "THREAD_SUMMARY_INSTRUCTIONS",
+    "THREAD_SUMMARY_KEEP_INSTRUCTIONS",
+    "THREAD_SUMMARY_REJECTED_TITLE_TEMPLATE",
+    "THREAD_SUMMARY_ROOM_INSTRUCTIONS_TEMPLATE",
+    "THREAD_SUMMARY_USER_PROMPT_TEMPLATE",
+    "VOICE_TRANSCRIPTION_NORMALIZER_PROMPT_TEMPLATE",
+    "WORKSPACE_SKILL_AUTHORING_PROMPT",
+]
+
 [[modules]]
 path = "mindroom.topic_generator"
 depends_on = [
@@ -9152,6 +9260,16 @@ depends_on = [
 ]
 # Plugins' own test suites import it; MindRoom never does.
 visibility = []
+
+[[interfaces]]
+from = ["mindroom.plugin_testing"]
+expose = [
+    "LoadedPlugin",
+    "Room",
+    "SentMessage",
+    "TurnRefused",
+    "load_plugin",
+]
 
 [[modules]]
 path = "mindroom.plugin_check"
@@ -13796,6 +13914,35 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.steward_duties",
     "mindroom.terminal.resolution",
+]
+
+[[interfaces]]
+from = ["mindroom.plugin_http"]
+expose = [
+    "AgentWorkspace",
+    "ClientUser",
+    "RoomHistory",
+    "RoomMessenger",
+    "RoomModes",
+    "RoomPower",
+    "RoomReader",
+    "TerminalError",
+    "WorkerRelay",
+    "WorkerTerminals",
+    "client_origins",
+    "client_rooms",
+    "client_stream",
+    "client_user_oauth_access_token",
+    "event_source_emitter",
+    "plugin_context",
+    "plugin_origin_url",
+    "require_client_user",
+    "require_platform_administrator",
+    "require_room_member",
+    "require_room_messenger",
+    "require_room_reader",
+    "stream_room_reader",
+    "worker_relay",
 ]
 
 # The room access check the worker Computer and plugin routes share, and the agent workspaces it opens.
@@ -19460,6 +19607,20 @@ depends_on = [
     "mindroom.script_runs.manager",
     "mindroom.tool_jobs.instances",
     "mindroom.workflow_runs.store",
+]
+
+[[interfaces]]
+from = ["mindroom.headless"]
+expose = [
+    "HeadlessConfigError",
+    "HeadlessResult",
+    "HeadlessRun",
+    "HeadlessWorkflowNode",
+    "HeadlessWorkflowResult",
+    "HeadlessWorkflowUsage",
+    "run_turn",
+    "run_workflow",
+    "validate_config",
 ]
 
 [[modules]]
