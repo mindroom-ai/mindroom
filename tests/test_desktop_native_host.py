@@ -1855,6 +1855,47 @@ def test_start_refuses_a_saved_browser_without_apps_folders_or_shell(tmp_path: P
     assert not runtime.running
 
 
+@pytest.mark.asyncio
+async def test_start_treats_only_a_saved_protected_app_as_no_app_selection(tmp_path: Path) -> None:
+    """An existing setup with no usable apps must not start or advertise an available app."""
+    runtime = FakeRuntime()
+    host = _host(tmp_path, runtime)
+    path = native_config_path(_account_root(tmp_path))
+    path.parent.mkdir(mode=0o700)
+    path.write_text(json.dumps(_config_payload() | {"allowed_app_ids": ["COM.1PASSWORD.1PASSWORD"]}), encoding="utf-8")
+    path.chmod(0o600)
+
+    with pytest.raises(NativeProtocolError, match="at least one local capability") as caught:
+        await host.handle(_request("start"))
+
+    assert caught.value.code == "configuration_missing"
+    assert not runtime.running
+    status = _account_status(host)
+    assert status["config"]["state"] == "ready"
+    assert status["config"]["allowed_app_ids"] == []
+    assert status["apps"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["configure", "set_allowed_apps"])
+async def test_app_save_rejects_protected_password_manager(tmp_path: Path, action: str) -> None:
+    """Both configuration writes refuse protected apps while keeping the saved selection."""
+    host = _host(tmp_path)
+    await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
+    app_ids = ["com.example.Editor", "IN.SINEW.ENPASS-DESKTOP"]
+    parameters = (
+        {"config": _config_payload() | {"revision": 1, "allowed_app_ids": app_ids}}
+        if action == "configure"
+        else {"allowed_app_ids": app_ids}
+    )
+    with pytest.raises(NativeProtocolError, match="protected password manager") as caught:
+        await host.handle(_request(action, expected_revision=1, **parameters))
+
+    assert caught.value.code == "invalid_request"
+    config = _account_status(host)["config"]
+    assert (config["revision"], config["allowed_app_ids"]) == (1, ["com.example.Editor"])
+
+
 @pytest.mark.parametrize(
     "app_ids",
     [

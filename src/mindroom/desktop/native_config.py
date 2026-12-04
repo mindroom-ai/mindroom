@@ -15,6 +15,7 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from mindroom.desktop.input import is_mindroom_app
+from mindroom.desktop.os_safety import is_protected_app, protected_security_app_error
 from mindroom.durable_write import create_directory_durable, write_json_file_durable
 from mindroom.file_locks import advisory_file_lock
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -479,9 +480,16 @@ def load_native_config(path: Path) -> NativeDesktopConfig:
     # Last legacy release: v2026.9.378; replacement: v2026.9.379 refuses both IDs in every edit and run override.
     # Handling: loading drops both IDs, so the rest of the setup stays usable and editable and the next save writes it without them; edits still refuse them.
     # Coverage: tests/test_desktop_native_config.py::test_saved_config_that_allows_mindroom_itself_loads_and_saves_without_it.
+    # LEGACY_COMPAT: Saved desktop setups that select a protected app.
+    # Legacy format: `allowed_app_ids` can contain protected Apple security apps or third-party password managers.
+    # Last legacy release: v2026.12.148 at the branch base; replacement: this change refuses new saves.
+    # Handling: loading omits protected IDs so they do not count as usable access; other selections remain editable.
+    # Coverage: tests/test_desktop_native_host.py::test_start_treats_only_a_saved_protected_app_as_no_app_selection.
     if isinstance(payload, dict) and isinstance(app_ids := payload.get("allowed_app_ids"), list):
         payload["allowed_app_ids"] = [
-            app_id for app_id in app_ids if not isinstance(app_id, str) or not is_mindroom_app(app_id)
+            app_id
+            for app_id in app_ids
+            if not isinstance(app_id, str) or not (is_mindroom_app(app_id) or is_protected_app(app_id))
         ]
     # Persisted paths may disappear; they must not prevent unrelated settings from being loaded or edited.
     config = NativeDesktopConfig.from_payload(payload, validate_browser_paths=False)
@@ -704,6 +712,8 @@ def _allowed_app_ids(raw: object) -> tuple[str, ...]:
             f"MindRoom cannot allow agents to control MindRoom itself ({', '.join(reserved)}); "
             "remove it from the allowed applications.",
         )
+    if blocked := next((app_id for app_id in app_ids if is_protected_app(app_id)), None):
+        raise NativeConfigError("invalid_request", protected_security_app_error(blocked))
     return app_ids
 
 
