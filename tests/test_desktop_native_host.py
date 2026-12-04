@@ -1878,22 +1878,38 @@ async def test_start_treats_only_a_saved_protected_app_as_no_app_selection(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["configure", "set_allowed_apps"])
-async def test_app_save_rejects_protected_password_manager(tmp_path: Path, action: str) -> None:
-    """Both configuration writes refuse protected apps while keeping the saved selection."""
-    host = _host(tmp_path)
-    await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
-    app_ids = ["com.example.Editor", "IN.SINEW.ENPASS-DESKTOP"]
-    parameters = (
-        {"config": _config_payload() | {"revision": 1, "allowed_app_ids": app_ids}}
-        if action == "configure"
-        else {"allowed_app_ids": app_ids}
-    )
-    with pytest.raises(NativeProtocolError, match="protected password manager") as caught:
-        await host.handle(_request(action, expected_revision=1, **parameters))
+@pytest.mark.parametrize("allowed_ids", [pytest.param(["com.example.Editor"], id="mixed"), pytest.param([], id="empty")])
+async def test_app_save_drops_protected_password_managers(
+    tmp_path: Path,
+    action: str,
+    allowed_ids: list[str],
+) -> None:
+    """Both save routes drop protected apps from disk and status without rejecting the selection."""
+    runtime = FakeRuntime()
+    host = _host(tmp_path, runtime)
+    app_ids = ["IN.SINEW.ENPASS-DESKTOP", *allowed_ids]
+    if action == "configure":
+        config = _config_payload() | {"allowed_app_ids": app_ids}
+        result = await host.handle(_request(action, expected_revision=0, config=config))
+    else:
+        await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
+        result = await host.handle(_request(action, expected_revision=1, allowed_app_ids=app_ids))
 
-    assert caught.value.code == "invalid_request"
-    config = _account_status(host)["config"]
-    assert (config["revision"], config["allowed_app_ids"]) == (1, ["com.example.Editor"])
+    path = native_config_path(_account_root(tmp_path))
+    assert json.loads(path.read_text(encoding="utf-8"))["allowed_app_ids"] == allowed_ids
+    for status in (_result_account(result), _account_status(host)):
+        assert status["config"]["allowed_app_ids"] == allowed_ids
+        assert [app["id"] for app in status["apps"]] == allowed_ids
+
+    if allowed_ids:
+        await host.handle(_request("start"))
+        assert runtime.running
+        await host.shutdown()
+    else:
+        with pytest.raises(NativeProtocolError, match="at least one local capability") as caught:
+            await host.handle(_request("start"))
+        assert caught.value.code == "configuration_missing"
+        assert not runtime.running
 
 
 @pytest.mark.parametrize(
