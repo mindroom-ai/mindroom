@@ -59,7 +59,7 @@ _SK_PREFIXED = r"sk-(?:proj-|ant-|svcacct-|live-|test-)(?=[A-Za-z0-9_-]*[0-9])[A
 _SK_BARE = r"sk-(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,}"
 _API_KEY_BODY = (
     rf"{_SK_PREFIXED}|{_SK_BARE}|sk_(?:live|test)_[A-Za-z0-9]{{16,}}"
-    r"|gh[po]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}"
 )
 _PEM_KEY_RE = (
     r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?"
@@ -70,13 +70,20 @@ _STATIC_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(rf"(?i)\bBearer\s+(?:{_BEARER_VALUE})"), "[REDACTED_BEARER]"),
     (re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])"), "[REDACTED_AWS_KEY]"),
     (re.compile(rf"(?<![A-Za-z0-9_-])(?:{_API_KEY_BODY})(?![A-Za-z0-9_-])"), "[REDACTED_API_KEY]"),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])"),
+        "[REDACTED_JWT]",
+    ),
 )
 _ASSIGNMENT_NAME_PATTERN = (
     r"(?:[A-Z0-9]+[_-])*(?:password|passwd|secret|api[_-]?key|access[_-]?token|"
     r"auth[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret)"
     r"(?:[_-](?:key|token|value|val|hash|pass|pwd|secret|access_key|id))?"
 )
-_SECRET_ASSIGN_RE = re.compile(rf"(?i)(\b{_ASSIGNMENT_NAME_PATTERN}(\s*[:=]\s*))([\"']?)([^\s\"'`,;}}{{]{{8,}})\3")
+_SECRET_ASSIGN_RE = re.compile(
+    rf"(?i)(\b{_ASSIGNMENT_NAME_PATTERN}(\s*[:=]\s*))"
+    r"(?:([\"'])((?:(?!\3)[^\r\n]){8,})\3|([^\s\"'`,;}{]{8,}))",
+)
 _DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _CREDIT_CARD_RE = re.compile(r"(?<![0-9A-Za-z])(?:\d[ -]?){12,18}\d(?![0-9A-Za-z])")
 _BENIGN_PLACEHOLDERS = frozenset(
@@ -417,7 +424,9 @@ def _is_luhn_valid(digits: str) -> bool:
 
 
 def _replace_secret_assignment(match: re.Match[str]) -> str:
-    prefix, sep, quote, value = match.group(1), match.group(2), match.group(3), match.group(4)
+    prefix, sep, quoted, quoted_value, bare_value = match.groups()
+    quote = quoted or ""
+    value = quoted_value if quoted else bare_value
     if (
         value.startswith("[REDACTED_")
         or value.lower() in _BENIGN_PLACEHOLDERS
@@ -432,7 +441,7 @@ def _replace_secret_assignment(match: re.Match[str]) -> str:
     looks_secret = (
         has_digit
         or has_punct
-        or (bool(quote) and (has_sep or len(value) >= 12))
+        or (bool(quote) and (has_sep or len(value) >= 12 or any(ch.isspace() for ch in value)))
         or (is_tight_eq and (has_sep or len(value) >= 16))
     )
     return f"{prefix}{quote}[REDACTED_SECRET]{quote}" if looks_secret else match.group(0)

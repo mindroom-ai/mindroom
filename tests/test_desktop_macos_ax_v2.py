@@ -26,6 +26,7 @@ from mindroom.desktop.accessibility import (
     DesktopRect,
     KeyboardTarget,
     MacAccessibilityBackend,
+    matches_wait_condition,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
@@ -557,7 +558,6 @@ def test_focus_tree_preserved_under_truncation_and_ignores_foreign_window_focus(
     services.attributes["focused-editor"] = {
         "role": "AXTextArea",
         "title": "Message Body",
-        "focused": True,
         "settable": True,
         "parent": "deep-container",
     }
@@ -787,6 +787,41 @@ def test_native_ax_scroll_by_page_and_scroll_to_visible_with_wheel_fallback(
     fallback = backend.scroll_element("com.example.Editor", state.state_id, child_el.index, "up", 1)
     assert fallback is not None
     assert fallback.element.name == "Post 1"
+
+
+def test_ax_text_is_redacted_before_clipping_and_matching() -> None:
+    """AX replies and predicates must not disclose a clipped prefix of a recognized secret."""
+    backend, services, _ = _batched_backend()
+    services.app_attribute_errors["AXManualAccessibility"] = -25205
+    # A synthetic, Luhn-valid number starts inside the field cap and ends beyond it.
+    card = "4532015112830366"
+    prefix = "Draft " + "x" * 140 + " "
+    raw = prefix + card
+    services.attributes["window-1"]["title"] = raw
+    services.attributes["window-1"]["children"] = UserList(["editor"])
+    services.attributes["editor"] = {
+        "role": "AXTextArea",
+        "title": "Notes",
+        "value": raw,
+        "description": raw,
+        "placeholder": raw,
+        "enabled": True,
+    }
+    services.settable_attributes["editor"] = {"value", "AXSelectedTextRange"}
+    state = backend.get_app_state(APP_ID)
+    editor = next(element for element in state.elements if element.name == "Notes")
+    for public in (state.window_title, editor.value, editor.description, editor.placeholder):
+        assert isinstance(public, str)
+        assert public.startswith(prefix + "[REDACTED")
+        assert len(public) == 160
+    assert not backend.get_app_state(APP_ID, query=card[:6]).elements
+    assert backend.get_app_state(APP_ID, query="[redacted").elements
+    assert not matches_wait_condition(state, text=card[:6])
+    assert matches_wait_condition(state, text="[redacted")
+    services.set_attribute_calls.clear()
+    with pytest.raises(AccessibilityError, match="not found"):
+        backend.select_text(APP_ID, state.state_id, editor.index, text=card[:6])
+    assert not services.set_attribute_calls
 
 
 def test_select_text_via_ax_selected_text_range_and_security_guards(
@@ -1137,8 +1172,11 @@ def test_expanded_safe_shortcuts_and_background_keycodes(monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-async def test_batch_supports_wait_for_paste_select_text_and_prevalidates_budget() -> None:
+async def test_batch_supports_wait_for_paste_select_text_and_prevalidates_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """wait_for, paste, and select_text are pre-validated in protocol and execute cleanly inside batch steps."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     steps = validate_batch_steps(
         [
             {"action": "click_element", "element_index": 0, "click_count": 3, "modifiers": ["cmd"]},
@@ -1277,9 +1315,13 @@ def test_imageio_jpeg_fast_path_handles_landscape_portrait_and_pillow_fallback(
         assert count == 1
         return buffer, uti, count
 
+    encoded_dimensions = iter([(320, 178), (319, 573), (800, 600), (800, 600)])
+
     def add_image(dest: tuple[_FakeMutableData, str, int], _cg: object, props: dict[object, object]) -> None:
         recorded_props.append(dict(props))
-        dest[0].payload.extend(b"\xff\xd8\xffimageio-jpeg")
+        buffer = io.BytesIO()
+        Image.new("RGB", next(encoded_dimensions)).save(buffer, format="JPEG")
+        dest[0].payload.extend(buffer.getvalue())
 
     fake_imageio = SimpleNamespace(
         CGImageDestinationCreateWithData=create_dest,
@@ -1298,19 +1340,14 @@ def test_imageio_jpeg_fast_path_handles_landscape_portrait_and_pillow_fallback(
     monkeypatch.setitem(sys.modules, "Quartz", fake_quartz)
     monkeypatch.setitem(sys.modules, "Foundation", fake_foundation)
 
-    # Landscape Retina 3200x1800 -> resized to 1600x900 with max_pixel_size=1600.
-    landscape = macos_capture.encode_cgimage_to_jpeg({"w": 3200, "h": 1800}, max_width=1600, jpeg_quality=80)
-    assert landscape is not None
-    assert landscape.content == b"\xff\xd8\xffimageio-jpeg"
-    assert (landscape.source_width, landscape.source_height) == (3200, 1800)
-    assert (landscape.image_width, landscape.image_height) == (1600, 900)
-    assert recorded_props[-1] == {"quality": 0.8, "max_pixel_size": 1600}
-
-    # Portrait Retina 2000x3000 -> target 1600x2400 -> max_pixel_size MUST be max(1600, 2400) = 2400!
-    portrait = macos_capture.encode_cgimage_to_jpeg({"w": 2000, "h": 3000}, max_width=1600, jpeg_quality=75)
-    assert portrait is not None
-    assert (portrait.image_width, portrait.image_height) == (1600, 2400)
-    assert recorded_props[-1] == {"quality": 0.75, "max_pixel_size": 2400}
+    # ImageIO can produce a dimension one pixel smaller than predicted on either axis.
+    for source, longest_edge, actual in [((901, 503), 320, (320, 178)), ((503, 901), 573, (319, 573))]:
+        capture = macos_capture.encode_cgimage_to_jpeg({"w": source[0], "h": source[1]}, max_width=320, jpeg_quality=20)
+        assert capture is not None
+        assert (capture.source_width, capture.source_height) == source
+        with Image.open(io.BytesIO(capture.content)) as jpeg:
+            assert (capture.image_width, capture.image_height) == jpeg.size == actual
+        assert recorded_props[-1] == {"quality": 0.2, "max_pixel_size": longest_edge}
 
     # Already within max_width -> omits max_pixel_size so no upscaling/resampling happens.
     small = macos_capture.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=85)

@@ -150,6 +150,7 @@ _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
     "get_app_state": frozenset({"app", "full_state", "window_id", *DESKTOP_APP_STATE_FILTER_PARAMETERS}),
     "screenshot": frozenset({"app", "window_id"}),
 }
+_OBSERVATION_ACCESS_ENDED = "Access to this application ended before the observation could be returned."
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
 _CHROMIUM_BROWSER_HINT = (
     "Stable-targeted desktop browser control is enabled on this bridge; prefer "
@@ -730,7 +731,7 @@ class DesktopBridge:
                     self._retired_interruptions.remove(controller_key)
 
     async def deliver_pending(self) -> bool:
-        """Retry exact recorded results without running desktop work again."""
+        """Retry recorded results without rerunning desktop work or disclosing out-of-scope observations."""
         progressed = False
         async with self._delivery_lock:
             failed_controllers: set[str] = set()
@@ -740,7 +741,8 @@ class DesktopBridge:
                 entry = self._controllers.get(controller_key)
                 if entry is None:
                     continue
-                if not await self._send_response(response, entry.controller):
+                scoped_response = self._response_in_observation_scope(response, controller_key)
+                if not await self._send_response(scoped_response, entry.controller):
                     failed_controllers.add(controller_key)
                     continue
                 self._journal.mark_delivered(delivery_id)
@@ -1244,10 +1246,9 @@ class DesktopBridge:
             return success_response(command, result=execution.result)
         return self._observation_refused(
             command,
-            execution,
+            execution.result,
             execution.capture_app,
             controller_key,
-            mode=effective_mode,
         ) or await self._capture_response(
             command,
             result=execution.result,
@@ -1350,10 +1351,9 @@ class DesktopBridge:
             )
         refused = self._observation_refused(
             command,
-            replace(execution, observed_state=None),
+            execution.result,
             app_id,
             controller_key,
-            mode=mode,
         )
         if refused is not None:
             return refused
@@ -1528,7 +1528,6 @@ class DesktopBridge:
         command: DesktopCommand,
         *,
         result: dict[str, object],
-        observed_state: AccessibilityState | None,
         mode: DesktopObservationMode,
         controller_key: str,
         app_id: str,
@@ -1537,50 +1536,18 @@ class DesktopBridge:
         original_error: AccessibilityWindowChangedError,
     ) -> DesktopResponse:
         """Re-observe and screenshot once on post-action window/geometry change within remaining command TTL."""
-        if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+        if refused := self._observation_refused(command, result, app_id, controller_key):
             self._observations.invalidate_diff_bases(app_id)
-            ended_warning = _follow_up_warning(
-                result,
-                partial="Access to this application ended before a new observation; none was taken.",
-                completed="Access to this application ended before a new observation; none was taken.",
-            )
-            response = self._finalize_app_response(
-                command,
-                {**result, "warning": ended_warning},
-                observed_state=observed_state,
-                mode=mode,
-                controller_key=controller_key,
-                pinned_window_id=pinned_window_id,
-                include_bounds=include_bounds,
-                allow_diff=False,
-            )
-            self._observations.invalidate_diff_bases(app_id)
-            return response
+            return refused
         obs = await self._observe_follow_up_state(
             app_id,
             include_elements=mode != "screenshot",
             pinned_window_id=pinned_window_id,
             deadline_monotonic=self._poll_deadline_monotonic(command, mode=mode),
         )
-        if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
+        if refused := self._observation_refused(command, result, app_id, controller_key):
             self._observations.invalidate_diff_bases(app_id)
-            ended_warning = _follow_up_warning(
-                result,
-                partial="Access to this application ended before a new observation; none was taken.",
-                completed="Access to this application ended before a new observation; none was taken.",
-            )
-            response = self._finalize_app_response(
-                command,
-                {**result, "warning": ended_warning},
-                observed_state=None,
-                mode=mode,
-                controller_key=controller_key,
-                pinned_window_id=pinned_window_id,
-                include_bounds=include_bounds,
-                allow_diff=False,
-            )
-            self._observations.invalidate_diff_bases(app_id)
-            return response
+            return refused
         retry_result = (
             {
                 **result,
@@ -1649,7 +1616,6 @@ class DesktopBridge:
                 return await self._retry_follow_up_capture(
                     command,
                     result=result,
-                    observed_state=observed_state,
                     mode=mode,
                     controller_key=controller_key,
                     app_id=app_id,
@@ -1657,6 +1623,8 @@ class DesktopBridge:
                     include_bounds=include_bounds,
                     original_error=exc,
                 )
+            if refused := self._observation_refused(command, result, app_id, controller_key):
+                return refused
             screenshot = await upload_encrypted_media(
                 self.client,
                 capture.content,
@@ -2594,6 +2562,8 @@ class DesktopBridge:
         command: DesktopCommand,
         controller_key: str,
     ) -> str | None:
+        if os_safety.is_macos_screen_locked():
+            return SCREEN_LOCKED_ERROR
         if not app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
             return "Access to this application ended before a new observation; none was taken."
         if round(self.clock() * 1000) >= command.expires_at_ms:
@@ -2846,6 +2816,31 @@ class DesktopBridge:
             self.provider.set_all_apps(all_apps)
         return all_apps
 
+    def _observation_allowed(self, app_id: str, controller_key: str) -> bool:
+        return app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._computer_scope(controller_key))
+
+    def _result_observation_outside_scope(self, result: dict[str, object], controller_key: str) -> bool:
+        state = result.get("state")
+        app = state.get("app") if isinstance(state, dict) else None
+        app_id = app.get("id") if isinstance(app, dict) else None
+        return isinstance(app_id, str) and not self._observation_allowed(app_id, controller_key)
+
+    def _response_in_observation_scope(self, response: DesktopResponse, controller_key: str) -> DesktopResponse:
+        result = response.result
+        if self._result_observation_outside_scope(result, controller_key):
+            return replace(response, result=_without_app_observation(result), screenshot=None)
+        # request_status can carry a journaled response inside the current reply.
+        receipt = result.get("response")
+        if (
+            isinstance(receipt, dict)
+            and isinstance(recorded := receipt.get("result"), dict)
+            and self._result_observation_outside_scope(recorded, controller_key)
+        ):
+            withheld = {key: value for key, value in receipt.items() if key != "screenshot"}
+            withheld["result"] = _without_app_observation(recorded)
+            return replace(response, result={**result, "response": withheld})
+        return response
+
     def _finalize_app_response(
         self,
         command: DesktopCommand,
@@ -2897,20 +2892,23 @@ class DesktopBridge:
             previous=previous,
             include_bounds=include_bounds,
         )
-        if fitted is None:
-            return self._bounded_fallback_response(command, result, screenshot=screenshot)
-        fitted_state, candidate, rendered_full = fitted
-        self._observations.remember(
-            fitted_state,
-            command,
-            controller_key=controller_key,
-            screenshot_captured=screenshot is not None,
-            tree_captured=mode != "screenshot",
-            pinned_window_id=pinned_window_id,
-            rendered_full=rendered_full,
-            include_bounds=include_bounds,
-            raw_fingerprint=None if fitted_state.truncated else raw_fp,
-        )
+        with self._control_lock:
+            if not self._observation_allowed(observed_state.app_id, controller_key):
+                return success_response(command, result=_without_app_observation(result))
+            if fitted is None:
+                return self._bounded_fallback_response(command, result, screenshot=screenshot)
+            fitted_state, candidate, rendered_full = fitted
+            self._observations.remember(
+                fitted_state,
+                command,
+                controller_key=controller_key,
+                screenshot_captured=screenshot is not None,
+                tree_captured=mode != "screenshot",
+                pinned_window_id=pinned_window_id,
+                rendered_full=rendered_full,
+                include_bounds=include_bounds,
+                raw_fingerprint=None if fitted_state.truncated else raw_fp,
+            )
         if command.action in _READ_STATE_PARAMETERS:
             with self._interruption_boundary():
                 self._clear_interruption(controller_key, "native")
@@ -2956,10 +2954,13 @@ class DesktopBridge:
         if total == 0:
             return None
 
+        drop_order = _focus_preserving_drop_order(observed_state)
+
         def state_with_dropped(dropped: int) -> AccessibilityState:
+            omitted = set(drop_order[:dropped])
             return replace(
                 observed_state,
-                elements=elements[: total - dropped],
+                elements=tuple(element for element in elements if element.index not in omitted),
                 truncated=True,
                 stability="truncated",
             )
@@ -3005,30 +3006,14 @@ class DesktopBridge:
     def _observation_refused(
         self,
         command: DesktopCommand,
-        execution: _Execution,
+        result: dict[str, object],
         app_id: str,
         controller_key: str,
-        *,
-        mode: DesktopObservationMode,
     ) -> DesktopResponse | None:
-        """Return the receipt alone when the app left the live scope before a new observation of it began."""
+        """Return the receipt alone if the app is no longer in scope."""
         if app_targetable(app_id, self.policy.allowed_app_ids, all_apps=self._live_scope(controller_key)):
             return None
-        warning = _follow_up_warning(
-            execution.result,
-            partial="Access to this application ended before a new observation; none was taken.",
-            completed="Access to this application ended before a new observation; none was taken.",
-        )
-        return self._finalize_app_response(
-            command,
-            {**execution.result, "warning": warning},
-            observed_state=execution.observed_state,
-            mode=mode,
-            controller_key=controller_key,
-            pinned_window_id=execution.pinned_window_id,
-            include_bounds=execution.include_bounds,
-            allow_diff=execution.allow_diff,
-        )
+        return success_response(command, result=_without_app_observation(result))
 
     def _capture_error_response(
         self,
@@ -3187,6 +3172,41 @@ def _is_security_block_error(error: str) -> bool:
         or "protected macOS security app" in error
         or "whether a protected security app is visible" in error
     )
+
+
+def _focus_preserving_drop_order(state: AccessibilityState) -> list[int]:
+    elements = state.elements
+    by_index = {element.index: element for element in elements}
+    focus_path: set[int] = set()
+    for element in elements:
+        if not element.focused:
+            continue
+        index: int | None = element.index
+        while index is not None and index in by_index and index not in focus_path:
+            focus_path.add(index)
+            index = by_index[index].parent_index
+    # Parents precede their children, so reverse order removes breadth leaves first.
+    # Keep the original indices: they address the provider's retained AX elements.
+    drop_order = [el.index for el in reversed(elements) if el.index not in focus_path]
+    drop_order.extend(el.index for el in reversed(elements) if el.index in focus_path)
+    return drop_order
+
+
+def _without_app_observation(result: dict[str, object]) -> dict[str, object]:
+    observation_fields = {"state", "metrics", "app_hint", "browser_hint", "screen", "capture", "image", "coordinates"}
+    receipt = {key: value for key, value in result.items() if key not in observation_fields}
+    if "matched" in receipt:
+        receipt["matched"] = False
+    warning = _OBSERVATION_ACCESS_ENDED
+    receipt["warning"] = _follow_up_warning(result, partial=warning, completed=warning)
+    metrics = result.get("metrics")
+    if isinstance(metrics, dict) and isinstance(elapsed := metrics.get("elapsed_ms"), int):
+        receipt["metrics"] = response_metrics(
+            elapsed_ms=elapsed,
+            structured_bytes=len(json.dumps(receipt, ensure_ascii=False).encode()),
+            screenshot_bytes=0,
+        )
+    return receipt
 
 
 def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str) -> str:

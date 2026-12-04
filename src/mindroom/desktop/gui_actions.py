@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
+from mindroom.desktop import os_safety
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityError,
@@ -402,6 +403,8 @@ async def _execute_batch_wait_for(
     last_state: AccessibilityState | None = None
     while True:
         _raise_if_interrupted(is_interrupted)
+        if os_safety.is_macos_screen_locked():
+            raise AccessibilityError(os_safety.SCREEN_LOCKED_ERROR)
         if last_state is not None and monotonic_clock() >= wait_deadline:
             break
         polled = await asyncio.to_thread(
@@ -413,6 +416,8 @@ async def _execute_batch_wait_for(
             replace_state_id=None if last_state is None else last_state.state_id,
         )
         _raise_if_interrupted(is_interrupted)
+        if os_safety.is_macos_screen_locked():
+            raise AccessibilityError(os_safety.SCREEN_LOCKED_ERROR)
         last_state = polled
         if matches_wait_condition(last_state, text=text, role=role, absent=absent):
             return
