@@ -91,13 +91,14 @@ def _server_fetch_mcp_http_client(
     timeout: httpx2.Timeout | None = None,
     auth: httpx2.Auth | None = None,
     authorization_tracker: _MCPHTTPAuthorizationTracker | None = None,
+    allow_loopback: bool = False,
     private_networks: tuple[_IPNetwork, ...] = (),
     **_ignored: object,
 ) -> httpx2.AsyncClient:
     """Create an MCP HTTP client that validates requests, redirects, and dialed addresses."""
     kwargs: dict[str, Any] = {
         "follow_redirects": True,
-        "transport": ServerFetchAsyncHTTPX2Transport(private_networks=private_networks),
+        "transport": ServerFetchAsyncHTTPX2Transport(allow_loopback=allow_loopback, private_networks=private_networks),
     }
     if timeout is not None:
         kwargs["timeout"] = timeout
@@ -113,6 +114,8 @@ def _server_fetch_mcp_http_client(
 def _tracked_mcp_http_client_factory(
     authorization_tracker: _MCPHTTPAuthorizationTracker,
     private_networks: tuple[_IPNetwork, ...],
+    *,
+    allow_loopback: bool,
 ) -> Callable[..., httpx2.AsyncClient]:
     """Bind one response-status latch and one server's network policy to one deferred remote transport."""
 
@@ -127,6 +130,7 @@ def _tracked_mcp_http_client_factory(
             timeout=timeout,
             auth=auth,
             authorization_tracker=authorization_tracker,
+            allow_loopback=allow_loopback,
             private_networks=private_networks,
             **kwargs,
         )
@@ -218,13 +222,19 @@ async def _open_remote_transport(
     transport: MCPTransport,
     client: _RemoteTransportClient,
     httpx_client_factory: Callable[..., httpx2.AsyncClient],
+    allow_loopback: bool,
     private_networks: tuple[_IPNetwork, ...],
     extra_headers: Mapping[str, str] | None = None,
 ) -> AsyncIterator[_TransportStreams]:
     if server_config.url is None:
         msg = f"{transport} MCP servers require url"
         raise ValueError(msg)
-    url = await asyncio.to_thread(validate_server_fetch_url, server_config.url, private_networks=private_networks)
+    url = await asyncio.to_thread(
+        validate_server_fetch_url,
+        server_config.url,
+        allow_loopback=allow_loopback,
+        private_networks=private_networks,
+    )
     headers = {
         **_interpolate_mcp_headers(server_config.headers, runtime_paths),
         **(dict(extra_headers) if extra_headers is not None else {}),
@@ -255,6 +265,7 @@ def build_transport_handle(
     if server_config.transport == "stdio":
         return _MCPTransportHandle(transport="stdio", opener=lambda: _open_stdio(server_config, runtime_paths))
     private_networks = _PRIVATE_NETWORKS if server_config.allow_private_network else ()
+    allow_loopback = server_config.allow_loopback
     if server_config.transport == "sse":
         authorization_tracker = _MCPHTTPAuthorizationTracker()
         return _MCPTransportHandle(
@@ -264,7 +275,12 @@ def build_transport_handle(
                 runtime_paths,
                 transport="sse",
                 client=sse_client,
-                httpx_client_factory=_tracked_mcp_http_client_factory(authorization_tracker, private_networks),
+                httpx_client_factory=_tracked_mcp_http_client_factory(
+                    authorization_tracker,
+                    private_networks,
+                    allow_loopback=allow_loopback,
+                ),
+                allow_loopback=allow_loopback,
                 private_networks=private_networks,
                 extra_headers=extra_headers,
             ),
@@ -279,7 +295,12 @@ def build_transport_handle(
                 runtime_paths,
                 transport="streamable-http",
                 client=_streamable_http_client,
-                httpx_client_factory=_tracked_mcp_http_client_factory(authorization_tracker, private_networks),
+                httpx_client_factory=_tracked_mcp_http_client_factory(
+                    authorization_tracker,
+                    private_networks,
+                    allow_loopback=allow_loopback,
+                ),
+                allow_loopback=allow_loopback,
                 private_networks=private_networks,
                 extra_headers=extra_headers,
             ),

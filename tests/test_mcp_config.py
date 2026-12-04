@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.mcp.config import MCPTransport
 
 
 def _runtime_paths(tmp_path: Path) -> RuntimePaths:
@@ -39,6 +40,9 @@ def test_mcp_server_config_rejects_invalid_transport_mix() -> None:
     with pytest.raises(ValueError, match="stdio MCP servers do not allow allow_private_network"):
         MCPServerConfig(transport="stdio", command="npx", allow_private_network=True)
 
+    with pytest.raises(ValueError, match="stdio MCP servers do not allow allow_loopback"):
+        MCPServerConfig(transport="stdio", command="npx", allow_loopback=True)
+
 
 def test_mcp_server_config_keeps_private_networks_closed_by_default() -> None:
     """Remote servers reach private networks only when they opt in."""
@@ -48,6 +52,14 @@ def test_mcp_server_config_keeps_private_networks_closed_by_default() -> None:
         url="http://internal:8000/sse",
         allow_private_network=True,
     ).allow_private_network
+
+
+@pytest.mark.parametrize("transport", ["sse", "streamable-http"])
+def test_mcp_server_config_keeps_loopback_closed_by_default(transport: MCPTransport) -> None:
+    """Remote servers reach loopback only when they opt in."""
+    url = "http://localhost:8000"
+    assert MCPServerConfig(transport=transport, url=url).allow_loopback is False
+    assert MCPServerConfig(transport=transport, url=url, allow_loopback=True).allow_loopback is True
 
 
 def test_mcp_server_config_rejects_overlapping_filters() -> None:

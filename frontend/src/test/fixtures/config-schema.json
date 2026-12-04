@@ -4291,6 +4291,12 @@
           "title": "Allow Private Network",
           "type": "boolean"
         },
+        "allow_loopback": {
+          "default": false,
+          "description": "Let a remote server's URL reach loopback (localhost, *.localhost, 127.0.0.0/8, ::1), such as a local sidecar; private networks require a separate opt-in, and link-local and cloud metadata stay blocked",
+          "title": "Allow Loopback",
+          "type": "boolean"
+        },
         "headers": {
           "additionalProperties": {
             "type": "string"
