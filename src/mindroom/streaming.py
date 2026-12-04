@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, Protocol
 
 from mindroom import interactive
 from mindroom.ai_run_metadata import streaming_ai_run_content
@@ -115,7 +115,6 @@ __all__ = [
     "ProgressState",
     "ProgressStream",
     "ProgressWriteAhead",
-    "ReplacementStreamingResponse",
     "StreamCompletion",
     "StreamingDeliveryError",
     "StreamingLifecycleSuspensionError",
@@ -431,8 +430,6 @@ class ProgressStream:
 class StreamingResponse:
     """Manages a streaming response with incremental message updates."""
 
-    # Whether a text chunk replaces the reply's body, as a team's whole documents do, instead of continuing it.
-    replaces_text: ClassVar[bool] = False
     target: MessageTarget
     config: Config
     runtime_paths: RuntimePaths
@@ -452,6 +449,8 @@ class StreamingResponse:
     max_idle: float = 2.0
     latest_thread_event_id: str | None = None  # For MSC3440 compliance
     show_tool_calls: bool = True  # When False, omit inline tool call text and tool-trace metadata
+    # Teams yield whole snapshots rather than deltas that continue the body.
+    replaces_text: bool = field(default=False, kw_only=True)
     _presentation: CollectedStreamPresentation = field(init=False, repr=False)
     provenance: TurnOutput = field(kw_only=True)
     extra_content: Mapping[str, Any] | None = None
@@ -1378,17 +1377,6 @@ class StreamingResponse:
         return False
 
 
-class ReplacementStreamingResponse(StreamingResponse):
-    """StreamingResponse variant that replaces content instead of appending.
-
-    Useful for structured live rendering where the full document is rebuilt
-    on each tick and we want the message to reflect the latest full view,
-    not incremental concatenation.
-    """
-
-    replaces_text: ClassVar[bool] = True
-
-
 def _merge_prior_delta_at(existing: float | None, incoming: float | None) -> float | None:
     """Keep the oldest unsent delta timestamp across merged delivery requests."""
     if existing is None:
@@ -1972,7 +1960,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     initial_send: InitialSend,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
-    streaming_cls: type[StreamingResponse] = StreamingResponse,
+    replaces_text: bool = False,
     existing_event_id: str | None = None,
     adopt_existing_placeholder: bool = False,
     show_tool_calls: bool = True,
@@ -1999,12 +1987,13 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     ``compactions`` records the reply's automatic compactions, which every write and frame of the stream shows.
     """
     sc = config.defaults.streaming
-    streaming = streaming_cls(
+    streaming = StreamingResponse(
         target=target,
         config=config,
         runtime_paths=runtime_paths,
         latest_thread_event_id=latest_thread_event_id,
         show_tool_calls=show_tool_calls,
+        replaces_text=replaces_text,
         provenance=provenance,
         extra_content=extra_content,
         update_interval=sc.update_interval,

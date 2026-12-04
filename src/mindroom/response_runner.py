@@ -136,10 +136,6 @@ from mindroom.run_telemetry import TurnTelemetry, prior_provider_calls
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.scheduling.scheduled_run_records import record_silent_schedule_started_if_needed
 from mindroom.skill_learning.capture import SkillReviewCapture
-from mindroom.streaming import (
-    ReplacementStreamingResponse,
-    StreamingResponse,
-)
 from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.formation import select_ad_hoc_team_mode
 from mindroom.teams.members import allow_direct_private_team_agents
@@ -426,7 +422,6 @@ class _LockedTurn:
     execution_identity: ToolExecutionIdentity
     runtime: PreparedResponseRuntime
     run_id: str
-    streaming_cls: type[StreamingResponse]
     # The entity's response stream for one generation, given the runtime the turn delivers with, the room's live
     # replies, its compaction lifecycle, and what the turn writes back.
     stream: Callable[
@@ -434,6 +429,7 @@ class _LockedTurn:
         AsyncIterator[StreamInputChunk],
     ]
     post_response_deps: Callable[[], PostResponseEffectsDeps]
+    replaces_text: bool = False
     team_member_names: tuple[str, ...] = ()
     team_mode: str | None = None
     collect_only: bool = False
@@ -2264,7 +2260,7 @@ class ResponseRunner:
             execution_identity=execution_identity,
             runtime=runtime,
             run_id=run_id,
-            streaming_cls=ReplacementStreamingResponse,
+            replaces_text=True,
             stream=stream,
             post_response_deps=lambda: self.locked.post_response_deps(
                 request,
@@ -2542,7 +2538,7 @@ class ResponseRunner:
                             merge_response_extra_content(None, request.attachment_ids) or {},
                             run_metadata_content,
                         ),
-                        streaming_cls=turn.streaming_cls,
+                        replaces_text=turn.replaces_text,
                         pipeline_timing=request.pipeline_timing,
                         visible_event_id_callback=progress.note_delivery_started,
                         visible_progress_callback=self.lifecycle_coordinator.visible_progress_callback(
@@ -2611,7 +2607,7 @@ class ResponseRunner:
             presentation = CollectedStreamPresentation(
                 show_tool_calls=runtime.show_tool_calls,
                 track_hidden_tools=True,
-                replaces_text=turn.streaming_cls.replaces_text,
+                replaces_text=turn.replaces_text,
                 preview_limits=runtime.tool_context.config.defaults.tool_trace_preview.to_limits(),
             )
             # A compaction sits where the collected reply stands; the one final message carries the entries.
@@ -2951,7 +2947,6 @@ class ResponseRunner:
             execution_identity=execution_identity,
             runtime=runtime,
             run_id=run_id,
-            streaming_cls=StreamingResponse,
             stream=stream
             if selection is None
             else partial(

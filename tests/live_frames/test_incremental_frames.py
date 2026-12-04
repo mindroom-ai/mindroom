@@ -28,7 +28,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
-from mindroom.streaming import ReplacementStreamingResponse, StreamingResponse
+from mindroom.streaming import StreamingResponse
 from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry
 from mindroom.tool_system.runtime_context import WorkerProgressEvent
 from mindroom.workers.models import WorkerReadyProgress
@@ -56,7 +56,7 @@ def _streaming(
     tmp_path: Path,
     *,
     encrypted: bool = False,
-    cls: type[StreamingResponse] = StreamingResponse,
+    replaces_text: bool = False,
 ) -> StreamingResponse:
     async def _noop(*_args: object, **_kwargs: object) -> DeliveredMatrixEvent:
         return DeliveredMatrixEvent(event_id="$reply", content_sent={})
@@ -66,10 +66,11 @@ def _streaming(
     runtime_paths = runtime_paths_for(config)
     compactions = ReplyCompactions()
     hooks = FakeReplyRecords(send=_noop).hooks()
-    streaming = cls(
+    streaming = StreamingResponse(
         target,
         config,
         runtime_paths,
+        replaces_text=replaces_text,
         provenance=UNRESTRICTED_OUTPUT,
         event_id="$reply",
         compactions=compactions,
@@ -576,7 +577,7 @@ async def test_every_mutation_path_updates_live_frame(tmp_path: Path, monkeypatc
     """Every streaming mutation path invalidates caches and emits an updated live frame."""
     harness = _Harness(monkeypatch)
     monkeypatch.setattr(publisher_module, "_SNAPSHOT_INTERVAL_SECONDS", 9999.0)
-    replacement = _streaming(tmp_path, cls=ReplacementStreamingResponse)
+    replacement = _streaming(tmp_path, replaces_text=True)
     await harness.check(replacement, expect=True)
     replacement.apply_chunk("replaced body")
     await harness.check(replacement, expect=True)

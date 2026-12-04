@@ -34,7 +34,6 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.streaming import (
-    ReplacementStreamingResponse,
     StreamingResponse,
     send_streaming_response,
 )
@@ -631,7 +630,7 @@ async def test_structured_stream_chunk_adds_tool_trace_metadata() -> None:
         config=config,
         runtime_paths=_runtime_paths(),
         response_stream=stream(),
-        streaming_cls=ReplacementStreamingResponse,
+        replaces_text=True,
         **reply_hooks(),
     )
 
@@ -662,7 +661,7 @@ async def test_streaming_with_extra_content_metadata() -> None:
         config=config,
         runtime_paths=_runtime_paths(),
         response_stream=stream(),
-        streaming_cls=ReplacementStreamingResponse,
+        replaces_text=True,
         extra_content=extra_content,
         **reply_hooks(),
     )
@@ -696,7 +695,7 @@ async def test_structured_stream_chunk_does_not_drop_trace_on_stale_snapshot() -
         config=config,
         runtime_paths=_runtime_paths(),
         response_stream=stream(),
-        streaming_cls=ReplacementStreamingResponse,
+        replaces_text=True,
         **reply_hooks(),
     )
 
@@ -709,7 +708,7 @@ async def test_structured_stream_chunk_does_not_drop_trace_on_stale_snapshot() -
 
 @pytest.mark.asyncio
 async def test_replacement_streaming_preserves_text_on_tool_completion() -> None:
-    """A completed tool event through ReplacementStreamingResponse must not wipe accumulated_text."""
+    """A completed tool event in a replacement stream must not wipe accumulated_text."""
     client = MockClient()
     config = MockConfig()
 
@@ -728,7 +727,7 @@ async def test_replacement_streaming_preserves_text_on_tool_completion() -> None
         config=config,
         runtime_paths=_runtime_paths(),
         response_stream=stream(),
-        streaming_cls=ReplacementStreamingResponse,
+        replaces_text=True,
         **reply_hooks(),
     )
 
@@ -759,7 +758,7 @@ async def test_replacement_streaming_tool_start_preserves_prior_visible_text() -
         config=config,
         runtime_paths=_runtime_paths(),
         response_stream=stream(),
-        streaming_cls=ReplacementStreamingResponse,
+        replaces_text=True,
         **reply_hooks(),
     )
     accumulated = outcome.span.text
@@ -796,7 +795,7 @@ async def test_replacement_streaming_preserves_visible_tool_marker_across_snapsh
         config=config,
         runtime_paths=_runtime_paths(),
         response_stream=stream(),
-        streaming_cls=ReplacementStreamingResponse,
+        replaces_text=True,
         **reply_hooks(),
     )
     accumulated = outcome.span.text

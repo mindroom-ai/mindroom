@@ -61,7 +61,6 @@ from mindroom.streaming import (
     RESTART_INTERRUPTED_RESPONSE_NOTE,
     PausePresentationError,
     ProgressPermission,
-    ReplacementStreamingResponse,
     StreamCompletion,
     StreamingDeliveryError,
     StreamingPresentation,
@@ -825,7 +824,8 @@ class TestStreamingBehavior:
 
     def test_replacement_streaming_tracks_chars_since_last_update(self) -> None:
         """Replacement streams should still advance char-trigger counters."""
-        streaming = ReplacementStreamingResponse(
+        streaming = StreamingResponse(
+            replaces_text=True,
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1396,16 +1396,16 @@ class TestStreamingBehavior:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("show_tool_calls", "streaming_cls", "event_id"),
+        ("show_tool_calls", "replaces_text", "event_id"),
         [
-            pytest.param(False, StreamingResponse, "$hidden_tool_start_backpressure", id="hidden"),
-            pytest.param(True, ReplacementStreamingResponse, "$visible_tool_start_backpressure", id="visible"),
+            pytest.param(False, False, "$hidden_tool_start_backpressure", id="hidden"),
+            pytest.param(True, True, "$visible_tool_start_backpressure", id="visible"),
         ],
     )
     async def test_tool_start_does_not_block_subsequent_stream_events_on_matrix_send(
         self,
         show_tool_calls: bool,
-        streaming_cls: type[StreamingResponse],
+        replaces_text: bool,
         event_id: str,
     ) -> None:
         """Tool-start capture waits should not block later stream events while Matrix I/O is in flight."""
@@ -1425,7 +1425,8 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = slow_room_send
 
-        streaming = streaming_cls(
+        streaming = StreamingResponse(
+            replaces_text=replaces_text,
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1703,7 +1704,8 @@ class TestStreamingBehavior:
         """A team snapshot that replaces the body during an edit counts in full toward the next edit."""
         mock_client = _make_matrix_client_mock()
         first_send_landed = asyncio.Event()
-        streaming = ReplacementStreamingResponse(
+        streaming = StreamingResponse(
+            replaces_text=True,
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2936,6 +2938,7 @@ class TestStreamingBehavior:
             yield " world"
 
         with (
+            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
             pytest.raises(StreamingDeliveryError, match="edit blew up") as exc_info,
         ):
@@ -2948,7 +2951,6 @@ class TestStreamingBehavior:
                 response_stream=stream(),
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
-                streaming_cls=_ImmediateStreamingResponse,
                 **FakeReplyRecords().hooks(),
             )
 
@@ -2984,6 +2986,7 @@ class TestStreamingBehavior:
             stream_finished.set()
 
         with (
+            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
             pytest.raises(StreamingDeliveryError, match="late edit blew up") as exc_info,
         ):
@@ -2996,7 +2999,6 @@ class TestStreamingBehavior:
                 response_stream=stream(),
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
-                streaming_cls=_ImmediateStreamingResponse,
                 **FakeReplyRecords().hooks(),
             )
 
@@ -3026,7 +3028,10 @@ class TestStreamingBehavior:
             yield "hello"
 
         records = FakeReplyRecords()
-        with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
+        with (
+            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
+            patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
+        ):
             outcome = await send_streaming_response(
                 provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
@@ -3036,7 +3041,6 @@ class TestStreamingBehavior:
                 response_stream=stream(),
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
-                streaming_cls=_ImmediateStreamingResponse,
                 **records.hooks(),
             )
 
@@ -3085,7 +3089,10 @@ class TestStreamingBehavior:
             await wait_for_edits(3)
 
         records = FakeReplyRecords()
-        with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
+        with (
+            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
+            patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
+        ):
             outcome = await send_streaming_response(
                 provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
@@ -3095,7 +3102,6 @@ class TestStreamingBehavior:
                 response_stream=stream(),
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
-                streaming_cls=_ImmediateStreamingResponse,
                 **records.hooks(),
             )
 
@@ -3254,7 +3260,8 @@ class TestStreamingBehavior:
         mock_response.event_id = "$merged_force_refresh"
         mock_client.room_send.return_value = mock_response
 
-        streaming = ReplacementStreamingResponse(
+        streaming = StreamingResponse(
+            replaces_text=True,
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -3340,7 +3347,6 @@ class TestStreamingBehavior:
                 response_stream=_aiter(),
                 existing_event_id="$stream",
                 adopt_existing_placeholder=True,
-                streaming_cls=RecordingStreamingResponse,
                 **FakeReplyRecords().hooks(),
             )
 
@@ -3349,6 +3355,7 @@ class TestStreamingBehavior:
                 "mindroom.streaming._consume_stream_with_progress_supervision",
                 new=pause_after_buffering_tool,
             ),
+            patch("mindroom.streaming.StreamingResponse", new=RecordingStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=edit),
         ):
             if flush_succeeds:
@@ -3470,7 +3477,10 @@ class TestStreamingBehavior:
             asyncio.get_running_loop().call_later(0.05, release_warmup_edit.set)
             yield "hello"
 
-        with patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)):
+        with (
+            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
+            patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
+        ):
             await send_streaming_response(
                 provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
@@ -3480,7 +3490,6 @@ class TestStreamingBehavior:
                 response_stream=stream(),
                 existing_event_id="$thinking_123",
                 adopt_existing_placeholder=True,
-                streaming_cls=_ImmediateStreamingResponse,
                 **FakeReplyRecords().hooks(),
             )
 
@@ -4371,16 +4380,16 @@ class TestStreamingConfig:
                 super().__init__(**kwargs)
                 captured.append(self)
 
-        outcome = await send_streaming_response(
-            provenance=UNRESTRICTED_OUTPUT,
-            client=mock_client,
-            target=MessageTarget.resolve("!r:localhost", None, "$orig", room_mode=True),
-            config=config,
-            runtime_paths=runtime_paths,
-            response_stream=empty_stream(),
-            streaming_cls=CapturingStreamingResponse,
-            **reply_hooks(),
-        )
+        with patch("mindroom.streaming.StreamingResponse", new=CapturingStreamingResponse):
+            outcome = await send_streaming_response(
+                provenance=UNRESTRICTED_OUTPUT,
+                client=mock_client,
+                target=MessageTarget.resolve("!r:localhost", None, "$orig", room_mode=True),
+                config=config,
+                runtime_paths=runtime_paths,
+                response_stream=empty_stream(),
+                **reply_hooks(),
+            )
 
         event_id = outcome.event_id
         text = outcome.acknowledged_body
@@ -4770,7 +4779,8 @@ async def test_tool_marker_edge_cases_hidden_progress_replacement_and_teams(tmp_
 
     # 3. Replacement-mode snapshot quoting a pending marker inline still appends and completes the real marker line.
     inline_sentence = "What does 🔧 `read` [1] ⏳ mean?"
-    replacement = ReplacementStreamingResponse(
+    replacement = StreamingResponse(
+        replaces_text=True,
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
@@ -4891,7 +4901,8 @@ async def test_a_replacement_snapshot_holds_its_pending_call_as_one_marker_parag
 ) -> None:
     """A snapshot that only quotes its pending call's marker gets the call's own, which alone the completion marks."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    replacement = ReplacementStreamingResponse(
+    replacement = StreamingResponse(
+        replaces_text=True,
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,

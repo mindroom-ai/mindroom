@@ -470,7 +470,7 @@ async def test_response_runner_and_approval_continuation_stamp_resolved_in_turn(
     turn = MagicMock(
         response_kind="ai",
         run_id="r1",
-        streaming_cls=StreamingResponse,
+        replaces_text=False,
         stream=MagicMock(side_effect=lambda *_a: resolving_stream()),
         request=MagicMock(
             room_id=ROOM,

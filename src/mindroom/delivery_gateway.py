@@ -130,7 +130,6 @@ from mindroom.streaming import (
     USER_STOP_CANCEL_MSG,
     ProgressPermission,
     ProgressState,
-    StreamingResponse,
     current_task_is_process_shutdown,
     send_streaming_response,
     stream_progress_edits,
@@ -546,7 +545,7 @@ class StreamingDeliveryRequest:
     existing_event_id: str | None = None
     adopt_existing_placeholder: bool = False
     extra_content: MutableMapping[str, Any] | None = None
-    streaming_cls: type[StreamingResponse] = StreamingResponse
+    replaces_text: bool = False
     pipeline_timing: DispatchPipelineTiming | None = None
     visible_event_id_callback: Callable[[str], None] | None = None
     visible_progress_callback: Callable[[str, Sequence[ToolTraceEntry]], None] | None = None
@@ -2468,7 +2467,7 @@ class DeliveryGateway:
             config,
             self.deps.runtime_paths,
             request.response_stream,
-            streaming_cls=request.streaming_cls,
+            replaces_text=request.replaces_text,
             show_tool_calls=handle.base.show_tool_calls,
             existing_event_id=request.existing_event_id,
             adopt_existing_placeholder=request.adopt_existing_placeholder,
