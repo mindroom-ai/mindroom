@@ -840,6 +840,10 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
                 bridge._user_interrupted_event.set()
 
         monkeypatch.setattr(macos_input.time, "sleep", sleep)
+    else:
+        post.side_effect = pytest.fail.Exception("Esc should prevent pointer dispatch")
+        pointer_method = "_scroll_input" if action == "scroll_element" else "_click_point"
+        monkeypatch.setattr(PyAutoGuiDesktopProvider, pointer_method, post)
 
     def scroll_to_visible() -> None:
         row["position"] = SimpleNamespace(x=100, y=500)

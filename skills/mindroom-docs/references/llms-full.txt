@@ -12149,7 +12149,9 @@ A timeout returns the original `request_id` and an unknown outcome; the action m
 Call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
 Only the requester and agent that sent the action can read its outcome; other callers get `not_found`, and `not_found` does not prove that the action never ran.
 Do not repeat an uncertain action automatically; observe current state first, because some apps change their UI and still report an error.
-Work interrupted by a bridge restart is never replayed and can report `unknown`. Live Esc interrupts report `not_sent`, `partial`, or `unknown` depending on how far delivery got.
+Work interrupted by a bridge restart is never replayed and can report `unknown`.
+For live app input, pressing Esc can report `not_sent`, `partial`, or `unknown` depending on how far delivery got.
+A browser action interrupted before dispatch can omit `action_outcome`.
 Never resubmit or rephrase a rejected or expired shell command.
 
 ## Require Matrix Approval for App Control
