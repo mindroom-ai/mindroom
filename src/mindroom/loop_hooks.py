@@ -236,6 +236,13 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     )
 
 
+def _model_route_key(config: Config, name: str) -> tuple[object, ...] | None:
+    """Identify the primary route without settings that cannot invalidate its replay state."""
+    if (model := config.models.get(name)) is None:
+        return None
+    return model.provider, model.id, model.api, model.host, model.api_key, model.extra_kwargs, model.reasoning
+
+
 def _loop_hooks(
     turn: HookTurn,
     *,
@@ -299,12 +306,8 @@ def _loop_hooks(
                     execution_identity=turn.execution_identity,
                     purpose="judgment",
                 )
-            previous = turn.config.models.get(turn.model_name)
-            route_changed = config is not turn.config and (
-                previous is None
-                or config.models[turn.model_name].model_copy(update={"tags": [], "fallbacks": []})
-                != previous.model_copy(update={"tags": [], "fallbacks": []})
-            )
+            route = _model_route_key(config, turn.model_name)
+            route_changed = config is not turn.config and route != _model_route_key(turn.config, turn.model_name)
             return rebuilt, route_changed
 
         before_request.append(participation_hook(participation, model, judgment_model=judgment_model))

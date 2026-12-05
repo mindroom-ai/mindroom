@@ -407,13 +407,13 @@ async def test_participation_builds_judgment_model_from_live_config(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["unchanged", "policy-rebuild", "metadata-only", "new-route"])
+@pytest.mark.parametrize("change", ["unchanged", "policy-rebuild", "metadata-only", "cosmetic-and-budget", "new-route"])
 async def test_participation_judgment_resets_replay_only_when_primary_route_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
-    """Rebuilding a provider for policy, tags, or fallbacks does not invalidate the primary route's state."""
+    """Rebuilding a provider without a primary route change does not invalidate its replay state."""
     config = Config.model_validate(
         {
             "models": {
@@ -424,11 +424,14 @@ async def test_participation_judgment_resets_replay_only_when_primary_route_chan
     )
     if change == "policy-rebuild":
         config.ai_policy = AIPolicyConfig(default=["approved"])
-    live = config.model_copy(deep=True) if change in {"metadata-only", "new-route"} else config
+    live = config.model_copy(deep=True) if change not in {"unchanged", "policy-rebuild"} else config
     if change == "metadata-only":
         live.models["default"].tags = ["local"]
         live.models["default"].fallbacks = ["backup"]
-    if change == "new-route":
+    elif change == "cosmetic-and-budget":
+        live.models["default"].display_name = "Renamed model"
+        live.models["default"].context_window = 32_000
+    elif change == "new-route":
         live.models["default"].id = "replacement"
     decision = answer('{"action":"respond","reason":"Can help"}')
     reply = answer("Pinned reply")

@@ -286,7 +286,7 @@ def _chat_message(
         # encrypted details pass unchanged.
         # Coverage: tests/providers/test_openai_family_wire.py::test_a_reply_v2026_11_389_stored_sends_its_reasoning_details_whole
         joined = _joined_reasoning_details(reasoning_details)
-        if strip_encrypted_replay or message.meta.fallback_model != fallback_model:
+        if (strip_encrypted_replay and fallback_model is None) or message.meta.fallback_model != fallback_model:
             joined = [
                 detail
                 for detail in joined
