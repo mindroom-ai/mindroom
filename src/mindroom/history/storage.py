@@ -365,12 +365,6 @@ def latest_summary_row_id(storage: ConversationStore, session: ConversationSessi
     return _latest_summary_row(storage, session)[0]
 
 
-def latest_summary_text(storage: ConversationStore, *, session_id: str, scope: HistoryScope) -> str | None:
-    """Return the scope's latest stored summary text as replay reads it, or None when absent."""
-    latest = summary_rows.latest_row(storage, session_id=session_id, scope_key=scope.key)
-    return None if latest is None else replayed_summary_text(latest.summary)
-
-
 def read_chunk_basis(
     storage: ConversationStore,
     session: ConversationSession,

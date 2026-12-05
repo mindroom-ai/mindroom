@@ -121,17 +121,6 @@ def build_summary_input(
     return _compose_summary_input(summary_block, oversized_excerpt), [compacted_runs[0]]
 
 
-def minimum_focused_input_tokens(
-    previous_summary: str | None,
-    token_estimator: Callable[[str], int],
-) -> int:
-    """Return the minimum input budget needed to fit ``previous_summary`` and at least one run envelope."""
-    summary_block = _previous_summary_block(previous_summary)
-    if not summary_block:
-        return 0
-    return token_estimator(_compose_summary_input(summary_block, "")) + _WRAPPER_OVERHEAD_TOKENS
-
-
 def minimum_summary_input_tokens(
     *,
     previous_summary: str | None,
