@@ -1387,39 +1387,15 @@ class MacAccessibilityBackend:
             if error not in self._unsupported_ax_action_errors():
                 msg = f"macOS accessibility action returned error {error}; the outcome is unknown."
                 raise AccessibilityActionOutcomeUnknownError(msg)
-        return self._click_fallback_target(
-            observed,
-            current,
-            current_index,
-            element_index,
-            press_action,
-            reference=reference,
-            allow_text_roles=require_fallback,
-            is_interrupted=is_interrupted,
-        )
-
-    def _click_fallback_target(
-        self,
-        observed: _StoredMacState,
-        current: _StoredMacState,
-        current_index: int,
-        element_index: int,
-        press_action: str,
-        *,
-        reference: object,
-        allow_text_roles: bool = False,
-        is_interrupted: Callable[[], bool] | None = None,
-    ) -> ElementActionTarget:
         if observed.raw_window_title is not None and current.raw_window_title != observed.raw_window_title:
             self._states.pop(observed.public.state_id, None)
             msg = "Accessibility target window title changed; request get_app_state again before acting."
             raise AccessibilityWindowChangedError(msg)
         self._require_same_attached_sheets(observed, current.attached_sheets)
-        element = current.public.elements[current_index]
         if _is_secure_role(element.role, element.subrole):
             msg = "Secure text fields cannot be clicked through fallback coordinates."
             raise AccessibilityError(msg)
-        clickable = _is_clickable_fallback_element(element) or (allow_text_roles and element.role in _TEXT_FIELD_ROLES)
+        clickable = _is_clickable_fallback_element(element) or (require_fallback and element.role in _TEXT_FIELD_ROLES)
         if not clickable:
             msg = f"Accessibility element {element_index} does not advertise action {press_action!r}."
             raise AccessibilityError(msg)

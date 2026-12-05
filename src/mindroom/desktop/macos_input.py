@@ -182,6 +182,13 @@ def _post_pid_move(target: _PidTarget, point: tuple[int, int]) -> None:
     _post_pid_mouse(target, api.kCGEventMouseMoved, point, api.kCGMouseButtonLeft, phase=2, click_state=0)
 
 
+def _settle_pointer(target: _PidTarget, point: tuple[int, int], on_post: Callable[[], None] | None) -> None:
+    _post_pid_move(target, point)
+    if on_post is not None:
+        on_post()
+    time.sleep(0.015)
+
+
 def _post_left_primer(target: _PidTarget) -> None:
     api = _quartz()
     try:
@@ -383,10 +390,7 @@ def click_background(
     check((x, y))
     _activate_window(pid, window_id)
     check((x, y))
-    _post_pid_move(target, (x, y))
-    if on_post is not None:
-        on_post()
-    time.sleep(0.015)
+    _settle_pointer(target, (x, y), on_post)
     if button == "left":
         check((x, y))
         _post_left_primer(target)
@@ -438,10 +442,7 @@ def drag_background(
     check(start)
     _activate_window(pid, window_id)
     check(start)
-    _post_pid_move(target, start)
-    if on_post is not None:
-        on_post()
-    time.sleep(0.015)
+    _settle_pointer(target, start, on_post)
     if before_press is not None:
         before_press()
     check(start)
@@ -481,10 +482,7 @@ def scroll_background(
     """Deliver a line-based wheel event directly to one app without moving the physical cursor."""
     api = _quartz()
     check((x, y))
-    _post_pid_move(_PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS)), (x, y))
-    if on_post is not None:
-        on_post()
-    time.sleep(0.015)
+    _settle_pointer(_PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS)), (x, y), on_post)
     check((x, y))
     event = api.CGEventCreateScrollWheelEvent(
         None,
