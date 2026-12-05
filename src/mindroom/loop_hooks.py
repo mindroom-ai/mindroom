@@ -29,6 +29,7 @@ from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
+from mindroom.config.judgment_resolution import participation as live_participation
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
@@ -276,6 +277,14 @@ def _loop_hooks(
         before_request.append(job_definitions_hook(job_definitions))
     if participation is not None:
 
+        def participation_enabled() -> bool:
+            config = live_runtime_config() or turn.config
+            return (
+                config is turn.config
+                or scope.scope_id not in config.agents
+                or live_participation(config, scope.scope_id) is not None
+            )
+
         async def judgment_model() -> ModelProvider:
             config = live_runtime_config() or turn.config
             with refresh_active_ai_policy_scope(config):
@@ -290,7 +299,9 @@ def _loop_hooks(
                     purpose="judgment",
                 )
 
-        before_request.append(participation_hook(participation, model, judgment_model=judgment_model))
+        before_request.append(
+            participation_hook(participation, model, judgment_model=judgment_model, is_enabled=participation_enabled),
+        )
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
     before_request.extend(before_compaction)

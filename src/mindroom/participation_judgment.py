@@ -52,9 +52,9 @@ def create_participation_decider(
 
     def bind(
         current_config: Config,
-        settings: ParticipationConfig | None,
+        settings: ParticipationConfig,
     ) -> tuple[JudgmentConfig, Callable[[JudgmentRequest], Awaitable[JudgmentResult[bool]]], str] | None:
-        if settings is None or (backend := participation_judgment(current_config, settings)) is None:
+        if (backend := participation_judgment(current_config, settings)) is None:
             return None
         with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(current_config):
             evaluate = create_judgment_evaluator(
@@ -85,6 +85,8 @@ def create_participation_decider(
             settings = (
                 live_participation(current_config, agent_name) if agent_name in current_config.agents else participation
             )
+            if settings is None:
+                return ParticipationDecision(action="stay_silent", reason="participation_disabled")
             judge = bind(current_config, settings)
         if judge is None:
             return "no_judgment_backend"
@@ -100,8 +102,10 @@ def create_participation_decider(
             max_context_messages=len(messages) - 1,
             agent_ids=agents,
         )
-        if request is None:
-            return "essential_input_redacted"
-        return _participation_result(backend, request, await evaluate(request))
+        return (
+            "essential_input_redacted"
+            if request is None
+            else _participation_result(backend, request, await evaluate(request))
+        )
 
     return decide

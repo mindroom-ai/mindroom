@@ -414,7 +414,12 @@ async def test_configured_participation_judge_uses_live_config(
         assert len(judge.requests) == 1
         assert "The assistant is Reloaded Helper." in str(judge.requests[0].messages)
     else:
-        assert outcome == ("policy_blocked" if change == "narrow-caps" else "no_judgment_backend")
+        expected = {
+            "disable": ParticipationDecision(action="stay_silent", reason="participation_disabled"),
+            "narrow-caps": "policy_blocked",
+            "remove-backend": "no_judgment_backend",
+        }
+        assert outcome == expected[change]
         build.assert_not_called()
         assert not judge.requests
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,6 +21,7 @@ from mindroom.ai_runtime import (
 )
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.participation import ParticipationConfig
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.types import HistoryScope
@@ -43,7 +45,7 @@ from mindroom.llm.runs import FailingTool, RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
-from mindroom.participation import ParticipationGate
+from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.providers import registry as provider_registry
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 from mindroom.run_storage import RunStorage
@@ -351,7 +353,7 @@ async def test_participation_builds_judgment_model_from_live_config(
     paths = test_runtime_paths(tmp_path)
     config = Config.model_validate(
         {
-            "agents": {"general": {"display_name": "General"}},
+            "agents": {"general": {"display_name": "General", "participation": {}}},
             "ai_policy": {"default": ["cloud"]} if change == "model-id" else None,
             "models": {"default": {"provider": "synthetic", "id": "old", "tags": ["cloud"]}},
         },
@@ -403,6 +405,48 @@ async def test_participation_builds_judgment_model_from_live_config(
         assert gate.decision.reason == "policy_blocked"
         assert not built
         assert not model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_judge", "content"),
+    [
+        pytest.param(False, "Need a hand", id="no-judge"),
+        pytest.param(True, "Need a hand", id="configured-judge"),
+        pytest.param(True, "Please check [Inline file attachment omitted] audit.csv", id="unreadable-reference"),
+    ],
+)
+async def test_reloading_disabled_participation_ends_an_admitted_turn(
+    tmp_path: Path,
+    *,
+    has_judge: bool,
+    content: str,
+) -> None:
+    """Opting out stops a pending adaptive turn before either the dedicated or fallback judge runs."""
+    config = Config.model_validate({"agents": {"general": {"display_name": "General", "participation": {}}}})
+    model = ScriptedModel([answer('{"action":"respond","reason":"Can help"}'), answer("Unsolicited reply")])
+    build = _agent_build(model)
+    turn = HookTurn(
+        config=config,
+        runtime_paths=test_runtime_paths(tmp_path),
+        model_name="default",
+        storage=None,
+        replay_plan=None,
+        prompt_id=None,
+    )
+    judge = AsyncMock(return_value=ParticipationDecision(action="respond", reason="Can help"))
+    gate = ParticipationGate(decider=judge if has_judge else None)
+    hooks = agent_loop_hooks(build, turn, participation=gate)
+    reloaded = config.model_copy(deep=True)
+    reloaded.agents["general"].participation = ParticipationConfig(enabled=False)
+
+    with live_config_context(lambda: reloaded):
+        events, _ = await run_loop(build.spec, [Message(role="user", content=content)], hooks=hooks)
+
+    assert events == [LoopEnded(paused=False)]
+    assert gate.decision == ParticipationDecision(action="stay_silent", reason="participation_disabled")
+    judge.assert_not_awaited()
+    assert not model.requests
 
 
 def _batch(call_id: str, *, answered: bool) -> list[Message]:

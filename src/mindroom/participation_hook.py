@@ -196,7 +196,10 @@ async def _request_decision(
     gate: ParticipationGate,
     state: LoopState,
     judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
+    is_enabled: Callable[[], bool] | None = None,
 ) -> ParticipationDecision:
+    if is_enabled is not None and not is_enabled():
+        return ParticipationDecision(action="stay_silent", reason="participation_disabled")
     fallback = "no_judgment_backend"
     if gate.decider is not None:
         conversation = _external_decision_messages(state.messages)
@@ -244,15 +247,16 @@ def participation_hook(
     model: ModelProvider,
     *,
     judgment_model: Callable[[], Awaitable[ModelProvider]] | None = None,
+    is_enabled: Callable[[], bool] | None = None,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that ends the run before its first request when the gate decides to stay silent.
 
     The gate decides once per reply, so the hook sends every later request unchecked. A cancelled decision keeps its
-    cancellation: the run is stopped, not silenced.
+    cancellation: the run is stopped, not silenced. A live opt-out silences an undecided gate without asking a model.
     """
 
     async def hook(state: LoopState) -> RequestDecision:
-        if await gate.check(lambda: _request_decision(model, gate, state, judgment_model)):
+        if await gate.check(lambda: _request_decision(model, gate, state, judgment_model, is_enabled)):
             return SendRequest()
         return EndRun()
 
