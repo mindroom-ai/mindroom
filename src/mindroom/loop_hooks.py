@@ -27,13 +27,7 @@ from mindroom import ai_runtime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
 from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
-from mindroom.ai_policy import (
-    AIPolicyScope,
-    allowed_tags,
-    rebind_ai_policy_scope,
-    refresh_active_ai_policy_scope,
-    restricted_ai_policy_scope,
-)
+from mindroom.ai_policy import refresh_active_ai_policy_scope, require_tags_allowed, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
@@ -284,27 +278,27 @@ def _loop_hooks(
 
         async def judgment_model() -> ModelProvider:
             config = live_runtime_config() or turn.config
-            has_live_model = turn.model_name in config.models
-            # An unchanged primary can still reference fallback models whose definitions changed.
-            reloaded = config is not turn.config and has_live_model
             with refresh_active_ai_policy_scope(config):
-                if not reloaded and not config.ai_policy and restricted_ai_policy_scope() is None:
-                    return model
-                # A removed alias needs its saved route, but that config must not bypass live instance policy.
-                live_scope = (
-                    AIPolicyScope(allowed_tags(config.ai_policy, "judgment"), label="live judgment policy")
-                    if not has_live_model and config.ai_policy
-                    else None
-                )
-                with rebind_ai_policy_scope(live_scope):
-                    return await asyncio.to_thread(
-                        provider_registry.build_model_provider,
-                        config if has_live_model else turn.config,
-                        turn.runtime_paths,
-                        turn.model_name,
-                        execution_identity=turn.execution_identity,
+                if turn.model_name not in config.models:
+                    # A removed alias has no live tag attestation; fail closed under any judgment restriction.
+                    require_tags_allowed(
+                        config.ai_policy,
                         purpose="judgment",
+                        destination=f"models.{turn.model_name}",
+                        tags=(),
                     )
+                    return model
+                if config is turn.config and not config.ai_policy and restricted_ai_policy_scope() is None:
+                    return model
+                # Even an unchanged primary can reference models whose definitions changed on reload.
+                return await asyncio.to_thread(
+                    provider_registry.build_model_provider,
+                    config,
+                    turn.runtime_paths,
+                    turn.model_name,
+                    execution_identity=turn.execution_identity,
+                    purpose="judgment",
+                )
 
         before_request.append(participation_hook(participation, model, judgment_model=judgment_model))
     before_request.append(approval_receipt_hook)

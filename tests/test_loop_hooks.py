@@ -404,48 +404,47 @@ async def test_participation_builds_judgment_model_from_live_config(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("restriction", ["none", "principal", "instance"])
-async def test_participation_judges_with_pinned_model_when_live_alias_is_removed(
+@pytest.mark.parametrize("restriction", ["no-policy", "other-purpose", "principal", "instance"])
+async def test_participation_requires_live_attestation_for_removed_alias(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     restriction: str,
 ) -> None:
-    """A removed reply alias can still judge under the live principal and instance policy restrictions."""
+    """A removed alias may judge only when unrestricted, regardless of its old approved tag."""
     config = Config.model_validate(
         {
             "agents": {"general": {"display_name": "General", "participation": {}}},
-            "models": {"default": {"provider": "synthetic", "id": "old", "tags": ["cloud"]}},
-            "ai_policy": {"default": ["cloud"]},
+            "models": {"default": {"provider": "synthetic", "id": "old", "tags": ["approved"]}},
+            "ai_policy": {"default": "any", "purposes": {"summary": ["approved"]}},
         },
     )
     live = config.model_copy(deep=True)
     del live.models["default"]
-    if restriction == "principal":
-        live.agents["general"].allow_ai_tags = ["local"]
+    if restriction == "no-policy":
+        live.ai_policy = None
+    elif restriction == "principal":
+        live.agents["general"].allow_ai_tags = ["approved"]
     elif restriction == "instance":
-        live.ai_policy = AIPolicyConfig(default=["cloud"], purposes={"judgment": []})
-    judge = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
-    adapter = Mock(return_value=judge)
-    monkeypatch.setattr(provider_registry, "_build_adapter", adapter)
+        live.ai_policy = AIPolicyConfig(default="any", purposes={"judgment": ["approved"]})
+    model = ScriptedModel([answer('{"action":"respond","reason":"Can help"}'), answer("Pinned reply")])
+    build_provider = Mock(wraps=provider_registry.build_model_provider)
+    monkeypatch.setattr(provider_registry, "build_model_provider", build_provider)
+    monkeypatch.setattr(provider_registry, "_build_adapter", Mock(return_value=model))
     gate = ParticipationGate()
-    model = ScriptedModel([answer("Pinned reply")])
     build = _agent_build(model)
     turn = _hook_turn(config, test_runtime_paths(tmp_path))
     hooks = agent_loop_hooks(build, turn, participation=gate)
     with agent_ai_policy_scope(config, "general"), live_config_context(lambda: live):
         _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
 
-    if restriction == "none":
-        [call] = adapter.call_args_list
-        assert call.args[1] is config
-        assert len(judge.requests) == 1
+    if restriction in {"no-policy", "other-purpose"}:
+        assert len(model.requests) == 2
         assert gate.approved
         assert record.content == "Pinned reply"
     else:
         assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
-        adapter.assert_not_called()
-        assert not judge.requests
         assert not model.requests
+    build_provider.assert_not_called()
 
 
 @pytest.mark.asyncio
