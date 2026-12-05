@@ -9102,6 +9102,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugin_room_access",
     "mindroom.tool_system.plugins",
+    "mindroom.tool_system.progress",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
@@ -9399,6 +9400,7 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 path = "mindroom.tool_system.progress"
 depends_on = ["mindroom.redaction"]
 visibility = [
+    "mindroom.plugin_api",
     "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.turn",
     "mindroom.tool_system.agent_tool_calls",
