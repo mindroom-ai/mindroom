@@ -396,7 +396,6 @@ _.validate_trigger_id  # Pydantic field validator (src/mindroom/reactive_trigger
 _.validate_rule_uid  # Pydantic field validator (src/mindroom/reactive_triggers/models.py)
 _.validate_origin_target  # Pydantic model validator (src/mindroom/reactive_triggers/models.py)
 _.validate_source_digest  # Pydantic field validator (src/mindroom/reactive_triggers/models.py)
-_._get_github_pr_checkpoint  # Store inspection method exercised by tests (src/mindroom/reactive_triggers/store.py)
 _._validate_spec  # Pydantic model validator (src/mindroom/reactive_triggers/models.py)
 _._general_configs  # Docker APIClient general config cleared to isolate DOCKER_CONFIG (src/mindroom/tools/docker.py)
 _._proxy_configs  # Docker APIClient proxy config cleared to isolate DOCKER_CONFIG (src/mindroom/tools/docker.py)

@@ -246,13 +246,11 @@ def _is_direct_access(
     module: str,
     name: str,
     definitions: dict[str, set[str]],
-    documented: dict[str, frozenset[str]],
 ) -> bool:
-    """Allow definitions, real submodules, and the pinned external compatibility names."""
+    """Allow definitions, real submodules, and names supplied by Python."""
     return (
         name in {"__dict__", "__file__", "__name__", "__path__"}  # Supplied by Python.
         or name in definitions[module]
-        or name in documented.get(module, ())
         or f"{module}.{name}" in definitions
     )
 
@@ -267,10 +265,6 @@ def test_mindroom_symbol_imports_use_defining_modules() -> None:
     }
     facades = {
         module for module, path in sources.items() if path.relative_to(MINDROOM_SOURCE).as_posix() in SDK_FACADES
-    }
-    documented = {
-        module: DOCUMENTED_PLUGIN_REEXPORTS.get(path.relative_to(MINDROOM_SOURCE).as_posix(), frozenset())
-        for module, path in sources.items()
     }
     # The root exposes a lazy __version__ via __getattr__, not a module-scope assignment.
     definitions["mindroom"].add("__version__")
@@ -289,10 +283,10 @@ def test_mindroom_symbol_imports_use_defining_modules() -> None:
                 violations.extend(
                     (source, alias.lineno, module, alias.name)
                     for alias in node.names
-                    if not _is_direct_access(module, alias.name, definitions, documented)
+                    if not _is_direct_access(module, alias.name, definitions)
                 )
             for node, module in module_attribute_reads(tree, package, sources):
-                if module not in facades and not _is_direct_access(module, node.attr, definitions, documented):
+                if module not in facades and not _is_direct_access(module, node.attr, definitions):
                     violations.append((source, node.lineno, module, node.attr))
     messages = [
         f"{source.relative_to(REPO_ROOT)}:{line}: {name} is not defined in {module}"
