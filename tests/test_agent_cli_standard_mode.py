@@ -199,6 +199,53 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
     assert _tool_output(provider) == "42.0"
 
 
+def test_mixed_route_nested_toolkit_partitions_functions_by_actual_route(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Mixed-route toolkits split functions across headings so no route advertises a rejected function."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    desktop_desc = builtin_tool_registry().entries["desktop"].description
+    prefix = "Discover and call these toolkits only through "
+
+    def _route_blocks(tools: list[str | ToolConfigEntry], *, agent_cli_in_shell: bool) -> list[str]:
+        runtime.config.agents["helper"].tools = tools
+        build = agents.create_agent(
+            "helper",
+            runtime.config,
+            runtime.runtime_paths,
+            execution_identity=runtime.execution_identity,
+            outside_matrix=False,
+            knowledge=None,
+            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+            provider=ScriptedModel([]),
+            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+            agent_cli_in_shell=agent_cli_in_shell,
+        )
+        return [block for block in system_text(prompt_for_turn(build)).split("\n\n") if block.startswith(prefix)]
+
+    mixed_blocks = _route_blocks(
+        ["shell", "code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=True,
+    )
+    assert mixed_blocks == [
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
+        f"or `mindroom-agent python` in the shell:\n"
+        f"- desktop [desktop_read, desktop_control] - {desktop_desc}",
+        f"{prefix}`mindroom-agent` in the shell:\n- desktop [run_desktop_shell] - {desktop_desc}",
+    ]
+
+    monty_only_blocks = _route_blocks(
+        ["code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=False,
+    )
+    assert monty_only_blocks == [
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`):\n"
+        f"- desktop [desktop_read, desktop_control] - {desktop_desc}",
+    ]
+    assert all("run_desktop_shell" not in block for block in monty_only_blocks)
+
+
 @pytest.mark.asyncio
 async def test_a_shell_a_preset_brings_in_calls_the_preset_s_tools_through_mindroom_agent(
     tmp_path: Path,

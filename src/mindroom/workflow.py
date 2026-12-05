@@ -20,7 +20,6 @@ import time
 import traceback
 import types
 import urllib.parse
-from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -37,7 +36,7 @@ from mindroom.script_runs.transport import (
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from contextlib import AbstractContextManager
     from typing import Any
 
@@ -561,9 +560,13 @@ def parallel(
     if durable:
         _current_lane()
     not_functions = _NOT_FUNCTIONS if durable else _NOT_FUNCTIONS_INLINE
-    if extra or isinstance(fns, (str, bytes)) or not isinstance(fns, Iterable):
+    if extra or isinstance(fns, (str, bytes, bytearray)):
         raise WorkflowError(not_functions)
-    calls = list(fns)
+    try:
+        iterator = iter(fns)
+    except TypeError:
+        raise WorkflowError(not_functions) from None
+    calls = list(iterator)
     if not all(callable(call) for call in calls):
         raise WorkflowError(not_functions)
     captured: dict[tuple[object, ...], object] = {}

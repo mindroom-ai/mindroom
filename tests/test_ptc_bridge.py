@@ -719,7 +719,16 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
             gateway = stack.enter_context(FakeWorkflowGateway(tmp_path / "capability"))
             sdk_env(monkeypatch, gateway)
             stack.enter_context(_workflow_lane())
+
+        class _GetItemSequence:
+            def __init__(self, items: list[object]) -> None:
+                self._items = items
+
+            def __getitem__(self, index: int) -> object:
+                return self._items[index]
+
         assert workflow.parallel([first, second], max_concurrent=2) == [1, 2]
+        assert workflow.parallel(_GetItemSequence([lambda: 10, lambda: 20]), max_concurrent=2) == [10, 20]  # type: ignore[arg-type]
         with pytest.raises(workflow.PartialFailure) as caught:
             workflow.foreach([3, 0, 2], divide)
         assert caught.value.items == [3, 0, 2]
@@ -735,6 +744,7 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
             lambda: workflow.parallel([("calculator.calculate", {"a": 1})]),  # type: ignore[list-item]
             lambda: workflow.parallel(divide, [1, 2]),  # type: ignore[arg-type]
             lambda: workflow.parallel(first),  # type: ignore[arg-type]
+            lambda: workflow.parallel(bytearray(b"ab")),  # type: ignore[arg-type]
         ):
             with pytest.raises(workflow.WorkflowError, match=expected):
                 bad_call()
