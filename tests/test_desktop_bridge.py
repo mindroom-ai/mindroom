@@ -64,6 +64,7 @@ from mindroom.desktop.command_journal import (
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
 from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser_runtime import write_pdf_artifact
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
 from mindroom.desktop.os_safety import DisplaySleepAssertion, EscapeInterruptMonitor, protected_security_app_error
 from mindroom.desktop.protocol import (
@@ -1922,8 +1923,8 @@ async def _run_browser_bridge(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("action", "dispatched"),
-    [("tabs", False), ("start", False), ("start", True)],
-    ids=["observe", "before-handoff", "after-handoff"],
+    [("tabs", False), ("start", False), ("start", True), ("pdf", True)],
+    ids=["observe", "before-handoff", "after-handoff", "pdf-after-attach"],
 )
 async def test_provider_owned_browser_cancellation_settles_and_executor_keeps_serving(
     transport: AsyncMock,
@@ -1955,9 +1956,10 @@ async def test_provider_owned_browser_cancellation_settles_and_executor_keeps_se
         reply = await replies.get()
         reason = "Desktop browser operation was cancelled."
         assert reply.request_id == "request-1"
-        assert reply.ok is dispatched  # Unknown controls use a wire-OK safety warning.
-        assert reply.result.get("action_outcome") == ("unknown" if dispatched else None)
-        assert str(reply.result.get("warning") if dispatched else reply.error).startswith(reason)
+        unknown = dispatched and action != "pdf"
+        assert reply.ok is unknown  # Unknown controls use a wire-OK safety warning.
+        assert reply.result.get("action_outcome") == ("unknown" if unknown else None)
+        assert str(reply.result.get("warning") if unknown else reply.error).startswith(reason)
         await bridge.on_to_device_event(cancelled)
         assert await replies.get() == reply  # Replay the settled receipt, not the provider call.
         await bridge.on_to_device_event(_event(_browser_action("tabs", 2)))
@@ -2637,6 +2639,65 @@ async def test_browser_capture_during_prompt_is_a_failed_bridge_call(
     page.screenshot.assert_not_awaited()
     page.pdf.assert_not_awaited()
     upload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pdf_write_failure_is_a_definite_bridge_error(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rendering a PDF does not make an output directory failure an unknown mutation."""
+    (tmp_path / "pdfs").touch()
+    page = _FakePage()
+    browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, page)
+    bridge = browser_bridge(browser)
+    started = await browser.execute("start", {})
+
+    await _handle(bridge, _event(_browser_action("pdf", targetId=started.payload["activeTargetId"])))
+
+    response = _response(transport)
+    assert not response.ok
+    assert "Could not save the desktop browser PDF" in (response.error or "")
+    assert ("pdf",) in page.actions
+    assert "action_outcome" not in response.result
+    assert "path" not in response.result
+
+
+@pytest.mark.asyncio
+async def test_escape_during_pdf_write_removes_the_artifact(
+    transport: AsyncMock,
+    browser_bridge: partial[DesktopBridge],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted PDF write must not leave an artifact that the agent never receives."""
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def blocked_write(output_dir: Path, content: bytes) -> Path:
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return write_pdf_artifact(output_dir, content)
+
+    monkeypatch.setattr("mindroom.desktop.local_browser_actions.write_pdf_artifact", blocked_write)
+    browser, _ = _fake_playwright_browser(monkeypatch, tmp_path, _FakePage())
+    bridge = browser_bridge(browser)
+    started = await browser.execute("start", {})
+    event = _event(_browser_action("pdf", targetId=started.payload["activeTargetId"]))
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(_handle(bridge, event))
+        try:
+            await entered.wait()
+            await asyncio.to_thread(bridge._on_physical_escape)
+        finally:
+            release.set()
+
+    response = _response(transport)
+    assert not response.ok
+    assert response.result["interrupted_by_user"] is True
+    assert not list((tmp_path / "pdfs").glob("*.pdf"))
 
 
 @pytest.mark.asyncio
