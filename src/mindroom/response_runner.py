@@ -326,7 +326,7 @@ def _participation_for_request(
     )
     if config_provider is not None:
         gate.is_enabled = lambda: (
-            live_participation_settings(initial_participation, config_provider(), agent_name) is not None
+            live_participation_settings(initial_participation, config, config_provider(), agent_name) is not None
         )
     if request.existing_event_id is not None:
         gate.approve_existing_response()

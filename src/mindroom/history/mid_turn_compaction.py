@@ -184,8 +184,11 @@ class _MidTurnCompaction:
             )
             name = inputs.execution_plan.compaction_model_name
             # A removed model cannot summarize, and a replacement cannot inherit the pinned provider's window.
-            has_summary_window = name in config.models and (
-                config.get_model_context_window(name) is not None or config.models[name] == self.config.models.get(name)
+            model = config.models.get(name)
+            pinned = self.config.models.get(name)
+            has_summary_window = model is not None and (
+                model.context_window is not None
+                or (pinned is not None and model.configured_destination() == pinned.configured_destination())
             )
             policy = self._policy_for(inputs, config) if has_summary_window else None
         self._live = config, policy

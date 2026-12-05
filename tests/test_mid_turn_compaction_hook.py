@@ -239,6 +239,9 @@ def _reloaded_compaction_config(config: Config, change: str) -> Config:
     if change == "remove-alias":
         del reloaded.models["local"]
         return reloaded
+    if change == "retag-active":
+        reloaded.models["local"].tags = ["local"]
+        return reloaded
     if change in {"replace-without-window", "inherit-runtime-window"}:
         reloaded.models["local"].context_window = None
     else:
@@ -270,6 +273,7 @@ def _reloaded_compaction_config(config: Config, change: str) -> Config:
         "explicit-window",
         "replace-without-window",
         "inherit-runtime-window",
+        "retag-active",
         "ad-hoc-team",
         "deny-local-fold",
         "deny-scoped-fold",
@@ -281,7 +285,13 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
     change: str,
 ) -> None:
     """Reload during a tool call, before the next request needs a fold."""
-    window = {"enable": None, "explicit-window": 48_000, "inherit-runtime-window": None}.get(change, 8_000)
+    window = {
+        "enable": None,
+        "explicit-window": 48_000,
+        "inherit-runtime-window": None,
+        "retag-active": None,
+    }.get(change, 8_000)
+    uses_pinned_window = change in {"explicit-window", "inherit-runtime-window", "retag-active"}
     compaction = CompactionConfig(
         reserve_tokens=500,
         fallback_model="backup",
@@ -330,7 +340,7 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         config=config,
         history_settings=settings,
         active_model_name="local",
-        active_context_window=8_000 if change in {"explicit-window", "inherit-runtime-window"} else None,
+        active_context_window=8_000 if uses_pinned_window else None,
     )
     storage = replay = None
     if change in {"scoped-fold", "deny-scoped-fold"}:
@@ -370,8 +380,8 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         assert not summaries
     else:
         assert built == [
-            "old-primary" if change in {"explicit-window", "inherit-runtime-window"} else "new-primary",
-            "team-backup" if change == "ad-hoc-team" else "new-backup",
+            "old-primary" if uses_pinned_window else "new-primary",
+            {"ad-hoc-team": "team-backup", "retag-active": "old-backup"}.get(change, "new-backup"),
         ]
         assert len(primary.requests) == 1
         assert backup.requests

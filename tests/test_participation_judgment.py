@@ -363,7 +363,10 @@ async def test_dedicated_llm_uses_same_gate_without_calling_reply_model_for_deci
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["model-id", "remove-backend", "disable", "narrow-caps", "initially-unconfigured"])
+@pytest.mark.parametrize(
+    "change",
+    ["model-id", "remove-backend", "remove-agent", "disable", "narrow-caps", "initially-unconfigured"],
+)
 async def test_configured_participation_judge_uses_live_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -384,6 +387,8 @@ async def test_configured_participation_judge_uses_live_config(
     reloaded.agents["helper"].display_name = "Reloaded Helper"
     if change == "remove-backend":
         reloaded.judgments.clear()
+    elif change == "remove-agent":
+        del reloaded.agents["helper"]
     elif change == "disable":
         reloaded.agents["helper"].participation = ParticipationConfig(enabled=False)
     elif change == "narrow-caps":
@@ -406,13 +411,14 @@ async def test_configured_participation_judge_uses_live_config(
 
     assert decide is not None
     outcome = await decide((JudgmentMessage("user", "Any ideas?"),))
-    if change in {"model-id", "initially-unconfigured"}:
+    if change in {"model-id", "initially-unconfigured", "remove-agent"}:
         assert isinstance(outcome, ParticipationDecision)
         assert outcome.action == "respond"
         [adapter_call] = build.call_args_list
         assert adapter_call.args[0].id == "new-judge"
         assert len(judge.requests) == 1
-        assert "The assistant is Reloaded Helper." in str(judge.requests[0].messages)
+        display_name = "Helper" if change == "remove-agent" else "Reloaded Helper"
+        assert f"The assistant is {display_name}." in str(judge.requests[0].messages)
     else:
         expected = {
             "disable": ParticipationDecision(action="error", reason="participation_disabled"),

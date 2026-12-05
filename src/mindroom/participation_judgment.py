@@ -28,11 +28,18 @@ __all__ = ["create_participation_decider", "live_participation_settings"]
 
 def live_participation_settings(
     participation: ParticipationConfig,
-    config: Config,
+    initial_config: Config,
+    current_config: Config,
     agent_name: str,
 ) -> ParticipationConfig | None:
-    """Resolve an admitted turn's adaptive settings, preserving synthetic agents' explicit settings."""
-    return live_participation(config, agent_name) if agent_name in config.agents else participation
+    """Refresh participation on reload only when it was configured at admission and the agent still exists."""
+    if (
+        current_config is initial_config
+        or agent_name not in current_config.agents
+        or live_participation(initial_config, agent_name) is None
+    ):
+        return participation
+    return live_participation(current_config, agent_name)
 
 
 def create_participation_decider(
@@ -62,7 +69,12 @@ def create_participation_decider(
                 threshold=settings.threshold,
             )
         # The judge knows the agent's name, so a message naming it reads as addressed to it.
-        instructions = f"The assistant is {current_config.entity_display_name(agent_name)}. {settings.instructions}"
+        display_name = (
+            current_config.entity_display_name(agent_name)
+            if agent_name in current_config.agents
+            else config.entity_display_name(agent_name)
+        )
+        instructions = f"The assistant is {display_name}. {settings.instructions}"
         return (backend, evaluate, instructions.strip()) if evaluate is not None else None
 
     initial = bind(config, participation) if config_provider is None else None
@@ -76,7 +88,7 @@ def create_participation_decider(
         judge = initial
         if config_provider is not None:
             current_config = config_provider()
-            settings = live_participation_settings(participation, current_config, agent_name)
+            settings = live_participation_settings(participation, config, current_config, agent_name)
             if settings is None:
                 return ParticipationDecision(action="error", reason="participation_disabled")
             judge = bind(current_config, settings)

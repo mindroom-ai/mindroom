@@ -76,7 +76,6 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
-    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
@@ -240,10 +239,6 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     )
 
 
-def _model_destination(model: ModelConfig) -> tuple[object, ...]:
-    return model.provider, model.id, model.api, model.host, model.api_key, model.extra_kwargs
-
-
 def _pinned_models_with_live_policy(pinned: Config, live: Config) -> Config:
     """Apply live tags only to matching destinations, without changing pinned routes or fallbacks."""
     models = {
@@ -251,7 +246,7 @@ def _pinned_models_with_live_policy(pinned: Config, live: Config) -> Config:
             update={
                 "tags": list(live_model.tags)
                 if (live_model := live.models.get(name)) is not None
-                and _model_destination(live_model) == _model_destination(model)
+                and live_model.configured_destination() == model.configured_destination()
                 else [],
             },
         )
