@@ -496,13 +496,234 @@ async def test_compact_context_after_hot_reload_enabling_compaction_never_drops_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload_kind", ["replay_window", "window_removed"])
-async def test_compact_context_mid_turn_hook_runs_after_compaction_reload_when_active_policy_valid(
+@pytest.mark.parametrize(
+    "reload_kind",
+    ["replace_and_remove_alias", "edit_summary_model_in_place", "change_replay_window"],
+)
+async def test_compact_context_after_compaction_or_summary_model_reload_never_calls_stale_provider(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reload_kind: str,
 ) -> None:
-    """When the active run's hook has a valid policy, mid-turn compaction still runs after a compaction/model reload."""
+    """Replacing or editing the compaction model/policy mid-turn keeps the turn alive and schedules under live_config."""
+    initial = Config(
+        agents={
+            "helper": AgentConfig(
+                display_name="Helper",
+                tools=["calculator", "compact_context"],
+                model="default",
+            ),
+        },
+        defaults=DefaultsConfig(
+            tools=[],
+            compaction=CompactionConfig(model="old_summary", replay_window_tokens=16_000, reserve_tokens=500),
+        ),
+        memory=MemoryConfig(backend="none"),
+        models={
+            "default": ModelConfig(provider="openai", id="chat-model", context_window=48_000),
+            "old_summary": ModelConfig(provider="openai", id="old-model", context_window=48_000),
+        },
+    )
+    initial.background_tool_jobs.enabled = False
+    runtime = _runtime_context(tmp_path, config=initial)
+    paths = runtime.runtime_paths
+
+    reloaded = runtime.config.model_copy(deep=True)
+    if reload_kind == "replace_and_remove_alias":
+        del reloaded.models["old_summary"]
+        reloaded.models["new_summary"] = ModelConfig(provider="anthropic", id="new-model", context_window=48_000)
+        reloaded.defaults.compaction = CompactionConfig(
+            model="new_summary",
+            replay_window_tokens=16_000,
+            reserve_tokens=500,
+        )
+        expected_next_alias = "new_summary"
+    elif reload_kind == "edit_summary_model_in_place":
+        reloaded.models["old_summary"] = ModelConfig(
+            provider="anthropic",
+            id="replaced-model",
+            host="https://new.example.test",
+            context_window=48_000,
+        )
+        expected_next_alias = "old_summary"
+    else:
+        reloaded.defaults.compaction = CompactionConfig(
+            model="old_summary",
+            replay_window_tokens=32_000,
+            reserve_tokens=500,
+        )
+        expected_next_alias = "old_summary"
+
+    # Subagent stays alive across the reload (catalog authority does not change).
+    assert tool_owners._catalog_authority(reloaded, "helper") == tool_owners._catalog_authority(
+        runtime.config,
+        "helper",
+    )
+    live_runtime = replace(runtime, config_provider=lambda: reloaded)
+    catalog = _catalog(live_runtime)
+    assert (
+        tool_owners.check_prepared_catalog_authority(catalog, key=ToolKey("compact_context", "compact_context"))
+        is reloaded
+    )
+
+    chat_model = ScriptedModel(
+        [
+            calls(tool_call("calculate", "calc-1", action="add", a=20, b=22)),
+            calls(tool_call("compact_context", "compact-1", focus="Keep migration plan")),
+            answer("All done."),
+        ],
+    )
+    stale_provider = summary_model(
+        AssertionError("stale summary provider must not be called mid-turn"),
+        model_id="old-model",
+        provider="openai",
+        default=None,
+    )
+    install_model_providers(monkeypatch, {"default": chat_model, "old_summary": stale_provider})
+    turn_ctx = replace(
+        make_turn_context(
+            "helper",
+            session_id="session-1",
+            room_id="!room:example.test",
+            thread_id="$thread:example.test",
+            requester_id="@alice:example.test",
+        ),
+        prompt="Compute then compact",
+        execution_identity=live_runtime.execution_identity,
+    )
+
+    with tool_runtime_context(live_runtime):
+        result = await ai.ai_response(turn_ctx, paths, runtime.config)
+
+    assert result.text.endswith("All done.")
+    assert stale_provider.requests == []
+    [tool_message] = [m for m in chat_model.requests[-1].messages if m.tool_call_id == "compact-1"]
+    assert tool_message.get_content_string() == "Compaction will run before the next reply in this conversation scope."
+
+    storage = create_session_storage(
+        "helper",
+        reloaded,
+        paths,
+        execution_identity=live_runtime.execution_identity,
+    )
+    assert has_queued_force_compaction(storage, "session-1")
+    stored = storage.load_session("session-1")
+    assert stored is not None
+    assert read_scope_state(stored).compaction_focus == "Keep migration plan"
+
+    # Next reply runs under reloaded config and sends history only to the replacement summary model.
+    replacement_provider = summary_model("summary from reloaded provider", model_id="new-model", provider="anthropic")
+    install_model_providers(
+        monkeypatch,
+        {
+            "default": chat_model,
+            expected_next_alias: replacement_provider,
+            **({"old_summary": stale_provider} if expected_next_alias != "old_summary" else {}),
+        },
+    )
+    prepared = await prepare_history_for_run_for_test(
+        agent_name="helper",
+        full_prompt="Next question",
+        session_id="session-1",
+        runtime_paths=paths,
+        config=reloaded,
+        execution_identity=live_runtime.execution_identity,
+        storage=storage,
+    )
+
+    assert prepared.compaction_reply_outcome == "success"
+    assert stale_provider.requests == []
+    assert len(replacement_provider.requests) == 1
+    assert any("Keep migration plan" in str(m.content) for m in replacement_provider.requests[0].messages)
+    after = storage.load_session("session-1")
+    assert after is not None
+    assert after.summary is not None
+    assert after.summary.text == "summary from reloaded provider"
+    assert not has_queued_force_compaction(storage, "session-1")
+
+
+@pytest.mark.asyncio
+async def test_compact_context_after_hot_reload_removing_compaction_budget_returns_live_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a hot-reload removes the summary model and context window, `compact_context` refuses without calling the old provider."""
+    initial = Config(
+        agents={
+            "helper": AgentConfig(
+                display_name="Helper",
+                tools=["calculator", "compact_context"],
+                model="default",
+            ),
+        },
+        defaults=DefaultsConfig(
+            tools=[],
+            compaction=CompactionConfig(model="old_summary", reserve_tokens=500),
+        ),
+        memory=MemoryConfig(backend="none"),
+        models={
+            "default": ModelConfig(provider="openai", id="chat-model", context_window=48_000),
+            "old_summary": ModelConfig(provider="openai", id="old-model", context_window=48_000),
+        },
+    )
+    initial.background_tool_jobs.enabled = False
+    runtime = _runtime_context(tmp_path, config=initial)
+    paths = runtime.runtime_paths
+
+    reloaded = runtime.config.model_copy(deep=True)
+    del reloaded.models["old_summary"]
+    reloaded.defaults.compaction = CompactionConfig()
+    reloaded.models["default"] = ModelConfig(provider="openai", id="chat-model", context_window=None)
+    live_runtime = replace(runtime, config_provider=lambda: reloaded)
+
+    chat_model = ScriptedModel(
+        [
+            calls(tool_call("calculate", "calc-1", action="add", a=1, b=2)),
+            calls(tool_call("compact_context", "compact-1", focus="Keep notes")),
+            answer("Handled."),
+        ],
+    )
+    stale_provider = summary_model(
+        AssertionError("removed summary provider must not be called"),
+        model_id="old-model",
+        provider="openai",
+        default=None,
+    )
+    install_model_providers(monkeypatch, {"default": chat_model, "old_summary": stale_provider})
+    turn_ctx = replace(
+        make_turn_context(
+            "helper",
+            session_id="session-1",
+            room_id="!room:example.test",
+            thread_id="$thread:example.test",
+            requester_id="@alice:example.test",
+        ),
+        prompt="Compute then try compacting",
+        execution_identity=live_runtime.execution_identity,
+    )
+
+    with tool_runtime_context(live_runtime):
+        result = await ai.ai_response(turn_ctx, paths, runtime.config)
+
+    assert result.text.endswith("Handled.")
+    assert stale_provider.requests == []
+    [tool_message] = [m for m in chat_model.requests[-1].messages if m.tool_call_id == "compact-1"]
+    assert "no context_window is configured on the active model" in tool_message.get_content_string()
+    storage = create_session_storage(
+        "helper",
+        reloaded,
+        paths,
+        execution_identity=live_runtime.execution_identity,
+    )
+    assert not has_queued_force_compaction(storage, "session-1")
+
+
+@pytest.mark.asyncio
+async def test_compact_context_mid_turn_hook_still_runs_after_unrelated_non_catalog_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrelated non-catalog reloads (timezone, judgments, unrelated models) still allow immediate mid-turn compaction."""
     initial = Config(
         agents={
             "helper": AgentConfig(
@@ -526,21 +747,11 @@ async def test_compact_context_mid_turn_hook_runs_after_compaction_reload_when_a
     paths = runtime.runtime_paths
 
     reloaded = runtime.config.model_copy(deep=True)
-    if reload_kind == "replay_window":
-        reloaded.defaults.compaction = CompactionConfig(
-            model="summary",
-            replay_window_tokens=32_000,
-            reserve_tokens=500,
-        )
-    else:
-        reloaded.defaults.compaction = CompactionConfig()
-        reloaded.models["default"] = ModelConfig(provider="openai", id="chat-model", context_window=None)
-    assert tool_owners._catalog_authority(reloaded, "helper") == tool_owners._catalog_authority(
-        runtime.config,
-        "helper",
-    )
-
+    reloaded.timezone = "America/Los_Angeles"
+    reloaded.judgments["fast"] = LLMJudgmentConfig(provider="llm", model="default")
+    reloaded.models["unrelated"] = ModelConfig(provider="openai", id="other-model", context_window=16_000)
     live_runtime = replace(runtime, config_provider=lambda: reloaded)
+
     chat_model = ScriptedModel(
         [
             calls(tool_call("calculate", "calc-1", action="add", a=20, b=22)),
@@ -548,8 +759,8 @@ async def test_compact_context_mid_turn_hook_runs_after_compaction_reload_when_a
             answer("All done."),
         ],
     )
-    install_model_providers(monkeypatch, {"default": chat_model, "summary": summary_model()})
-    summarize = AsyncMock(return_value="mid-turn summary after reload")
+    summary_provider = summary_model("mid-turn summary after unrelated reload")
+    install_model_providers(monkeypatch, {"default": chat_model, "summary": summary_provider})
     turn_ctx = replace(
         make_turn_context(
             "helper",
@@ -562,17 +773,14 @@ async def test_compact_context_mid_turn_hook_runs_after_compaction_reload_when_a
         execution_identity=live_runtime.execution_identity,
     )
 
-    with (
-        tool_runtime_context(live_runtime),
-        patch("mindroom.history.summarizer.generate_compaction_summary", new=summarize),
-    ):
+    with tool_runtime_context(live_runtime):
         result = await ai.ai_response(turn_ctx, paths, runtime.config)
 
     assert result.text.endswith("All done.")
-    assert summarize.await_count == 1
-    assert "Keep decisions" in summarize.await_args.kwargs["summary_prompt"]
+    assert len(summary_provider.requests) == 1
+    assert any("Keep decisions" in str(m.content) for m in summary_provider.requests[0].messages)
     assert any(
-        is_scope_summary(message) and "mid-turn summary after reload" in str(message.content)
+        is_scope_summary(message) and "mid-turn summary after unrelated reload" in str(message.content)
         for message in chat_model.requests[-1].messages
     )
     storage = create_session_storage(
@@ -584,7 +792,7 @@ async def test_compact_context_mid_turn_hook_runs_after_compaction_reload_when_a
     persisted = storage.load_session("session-1")
     assert persisted is not None
     assert persisted.summary is not None
-    assert persisted.summary.text == "mid-turn summary after reload"
+    assert persisted.summary.text == "mid-turn summary after unrelated reload"
     assert not has_queued_force_compaction(storage, "session-1")
 
 

@@ -14,7 +14,26 @@ from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
+    from mindroom.history.types import HistoryPreparationInputs
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+
+def _compaction_execution_fingerprint(config: Config, inputs: HistoryPreparationInputs) -> tuple[object, ...]:
+    """Return the compaction policy, summary model definitions, and prompt that execution depends on."""
+    plan = inputs.execution_plan
+    primary_model = config.models.get(plan.compaction_model_name)
+    fallback_model = (
+        config.models.get(plan.compaction_fallback_model_name)
+        if plan.compaction_fallback_model_name is not None
+        else None
+    )
+    return (
+        inputs,
+        primary_model.model_dump() if primary_model is not None else None,
+        fallback_model.model_dump() if fallback_model is not None else None,
+        config.get_prompt("COMPACTION_SUMMARY_PROMPT"),
+    )
+
 
 logger = get_logger(__name__)
 _MAX_FOCUS_CHARS = 1_000
@@ -73,13 +92,16 @@ class CompactContextTools(Toolkit):
         room_id = runtime_context.room_id if runtime_context is not None else None
         thread_id = runtime_context.resolved_thread_id if runtime_context is not None else None
 
-        live_config = runtime_context.current_config if runtime_context is not None else self._config
+        live_config = (
+            runtime_context.current_config
+            if runtime_context is not None and runtime_context.config_provider is not None
+            else self._config
+        )
         compaction_requests = call.context.compaction_requests if call is not None else None
         if compaction_requests is not None:
-            # Mid-turn compaction runs in the enclosing loop's hook, whose policy was captured from self._config at run
-            # start. Validate mid-turn admission against that same config; if a hot-reload made compaction available
-            # only under live_config, fall through to schedule durable compaction before the next reply instead of
-            # queuing a mid-turn request that the active hook cannot execute.
+            # Mid-turn compaction runs in the enclosing loop's hook, whose policy and summarizer config were captured
+            # from self._config at run start. Admit immediate mid-turn compaction only when self._config can execute it
+            # and live_config still resolves the exact same compaction policy, summary models, and summary prompt.
             plan = resolve_manual_compaction_plan(
                 scope,
                 self._config,
@@ -90,13 +112,29 @@ class CompactContextTools(Toolkit):
                 active_model_name,
                 focus=focus,
             )
-            if not isinstance(plan, str):
+            if isinstance(plan, str):
+                if live_config is self._config:
+                    return f"Error: Compaction is unavailable for this scope because {plan}."
+            elif live_config is self._config or self._live_compaction_matches_active(
+                live_config=live_config,
+                active_inputs=plan[1],
+                scope=scope,
+                room_id=room_id,
+                thread_id=thread_id,
+                active_model_name=active_model_name,
+                focus=focus,
+            ):
                 compaction_requests[scope] = focus
                 logger.info("Mid-turn compaction requested", agent=self._agent_name, scope=scope.key)
                 return "Compaction will run now before the next model request in this scope."
-            if live_config is self._config:
-                return f"Error: Compaction is unavailable for this scope because {plan}."
 
+        next_reply_model = (
+            None
+            if live_config is not self._config
+            and active_model_name is not None
+            and active_model_name not in live_config.models
+            else active_model_name
+        )
         unavailable = await schedule_compaction_before_next_reply(
             scope=scope,
             agent_name=self._agent_name,
@@ -104,7 +142,7 @@ class CompactContextTools(Toolkit):
             runtime_paths=self._runtime_paths,
             config=live_config,
             execution_identity=self._execution_identity,
-            active_model_name=active_model_name,
+            active_model_name=next_reply_model,
             room_id=room_id,
             thread_id=thread_id,
             focus=focus,
@@ -112,3 +150,31 @@ class CompactContextTools(Toolkit):
         if unavailable is not None:
             return f"Error: Compaction is unavailable for this scope because {unavailable}."
         return "Compaction will run before the next reply in this conversation scope."
+
+    def _live_compaction_matches_active(
+        self,
+        *,
+        live_config: Config,
+        active_inputs: HistoryPreparationInputs,
+        scope: HistoryScope,
+        room_id: str | None,
+        thread_id: str | None,
+        active_model_name: str | None,
+        focus: str | None,
+    ) -> bool:
+        live_plan = resolve_manual_compaction_plan(
+            scope,
+            live_config,
+            self._runtime_paths,
+            room_id,
+            thread_id,
+            None,
+            active_model_name,
+            focus=focus,
+        )
+        if isinstance(live_plan, str):
+            return False
+        return _compaction_execution_fingerprint(self._config, active_inputs) == _compaction_execution_fingerprint(
+            live_config,
+            live_plan[1],
+        )
