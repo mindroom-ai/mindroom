@@ -238,7 +238,7 @@ def test_mindroom_symbol_imports_use_defining_modules() -> None:
     }
 
     violations = set()
-    for tree_root in ("src", "tests", "scripts", "evals", "cluster"):
+    for tree_root in ("src", "tests", "scripts", "evals", "cluster", "test_plugin"):
         for source in sorted((REPO_ROOT / tree_root).rglob("*.py")):
             tree = trees.get(source) or ast.parse(source.read_bytes(), filename=str(source))
             package = source_package(source, MINDROOM_SOURCE) if source in trees else None

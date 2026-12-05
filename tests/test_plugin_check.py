@@ -16,6 +16,7 @@ from mindroom.tool_system import plugin_imports
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.registry import builtin_tool_registry
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 runner = CliRunner()
 
 
@@ -88,6 +89,13 @@ def _valid_plugin(root: Path) -> Path:
             "skills/demo/SKILL.md": "# Demo\n",
         },
     )
+
+
+def test_check_plugin_discovers_live_test_plugin_hooks() -> None:
+    """The repository's live-test plugin loads and exposes both tool interception hooks."""
+    result = check_plugin(REPO_ROOT / "test_plugin")
+
+    assert result.hook_names == ("decline_secret_read_file", "record_tool_outcome")
 
 
 def test_check_plugin_validates_all_registration_surfaces_and_restores_state(tmp_path: Path) -> None:
