@@ -27,7 +27,6 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND
 from mindroom.event_journal.models import (
     AdmissionResult,
-    DeliveryStage,
     DepartureSource,
     EventClass,
     EventKind,
@@ -46,6 +45,7 @@ from mindroom.hooks import (
 from mindroom.ingress_validation import IngressValidator
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_sources import Owned, ResponseSources

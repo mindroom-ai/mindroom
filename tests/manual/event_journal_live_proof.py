@@ -38,10 +38,11 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import nio
 
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

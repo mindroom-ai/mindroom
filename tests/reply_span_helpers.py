@@ -10,9 +10,10 @@ from uuid import uuid4
 
 from mindroom import reply_lifecycle as rl
 from mindroom.event_journal import replies
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import Failed
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, Presentation, Segment, encode_presentation
 from mindroom.reply_scope import ReplyRuntime, SpanHandle, initial_write
 from mindroom.response_sources import ResponseSources

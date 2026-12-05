@@ -34,7 +34,6 @@ from mindroom.event_journal.matrix_delivery import (
     SendDelivery,
     StuckDelivery,
 )
-from mindroom.event_journal.models import DeliveryStage, MatrixDelivery
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
 from mindroom.event_journal.replies import (
@@ -91,6 +90,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import Outcome as ReplyOutcome
 from mindroom.reply_lifecycle import ProgressConfirmation as ReplyProgressConfirmation
 from mindroom.reply_lifecycle import ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     NoteKind,
     Presentation,
@@ -139,6 +139,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.event_journal.matrix_delivery import RecoveryReason
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.event_journal.replies import Decide, PostCommitEffect
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.history.reply_compactions import ReplyCompactions

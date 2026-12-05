@@ -9,7 +9,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_store import TurnClaim

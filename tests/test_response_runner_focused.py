@@ -79,7 +79,7 @@ from mindroom.error_handling import _ReplyErrorInfo
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
 from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.replies import ReplyStore
 from mindroom.final_delivery import (
@@ -113,6 +113,7 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
     INTERRUPTED_RESPONSE_NOTE,

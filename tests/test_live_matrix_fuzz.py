@@ -26,10 +26,11 @@ from nio.durable.store import DurableStore
 
 from mindroom.config.main import Config
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from scripts.testing import fuzz_live_matrix
 from scripts.testing.fuzz_live_matrix import (
     DEFAULT_ROOT_FANOUT,

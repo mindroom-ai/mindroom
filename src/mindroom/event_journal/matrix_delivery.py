@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from weakref import WeakValueDictionary
 
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.event_journal.models import DeliveryStage, UnreadableMatrixDelivery
+from mindroom.event_journal.models import UnreadableMatrixDelivery
 from mindroom.logging_config import get_logger
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Mapping

@@ -13,7 +13,6 @@ from mindroom.approval.manager import ToolApprovalTransportError
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
@@ -31,6 +30,7 @@ from mindroom.matrix.message_builder import build_matrix_edit_content, build_mes
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
 from mindroom.matrix_identifiers import storable_text
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

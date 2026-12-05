@@ -31,7 +31,7 @@ from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import approval_signals
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.approval_signals import PausedReply
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import ReplyStore
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.storage import new_scope_session, read_scope_state
@@ -42,6 +42,7 @@ from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     NoteKind,
     Segment,

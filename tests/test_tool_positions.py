@@ -32,7 +32,7 @@ from mindroom.custom_tools.matrix_conversation_operations import _message_payloa
 from mindroom.custom_tools.matrix_user_reads import _message_lines
 from mindroom.delivery_gateway import SendTextRequest, _reply_row_wire_content
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
-from mindroom.event_journal.models import ConversationPage, DeliveryStage, MatrixDelivery, ReplyRowFacts, VisibleMessage
+from mindroom.event_journal.models import ConversationPage, MatrixDelivery, ReplyRowFacts, VisibleMessage
 from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.execution_preparation import _context_body_from_visible_message
 from mindroom.judgment.conversation import conversation_context_before_sources, message_judgment_text
@@ -75,6 +75,7 @@ from mindroom.matrix.room_history_reads import (
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation
 from mindroom.reply_scope import initial_write, terminal_write
 from mindroom.tool_system import events

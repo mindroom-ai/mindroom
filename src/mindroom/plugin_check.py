@@ -33,8 +33,8 @@ __all__ = ["OutsideImport", "check_plugin", "imports_outside_plugin_api", "resol
 # `mindroom` module can change in any release.
 _PLUGIN_API = (
     "mindroom.custom_tools.google_service.GoogleCloudToolkit",
-    "mindroom.memory.file_backend.refresh_agent_memory_search",
-    "mindroom.memory.file_backend.write_scope_markdown_file",
+    "mindroom.memory.refresh_agent_memory_search",
+    "mindroom.memory.write_scope_markdown_file",
     "mindroom.plugin_api",
     "mindroom.plugin_http",
     "mindroom.script_sdk",

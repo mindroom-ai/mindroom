@@ -41,7 +41,6 @@ from mindroom.constants import (
 from mindroom.delivery_gateway import (
     DeliveryGateway,
     DeliveryGatewayDeps,
-    DeliveryStage,
     EditTextRequest,
     FinalDeliveryRequest,
     ResponseIdentity,
@@ -85,6 +84,7 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import NoteKind, Presentation, ProgressPermission, Segment, note_segment
 from mindroom.reply_scope import current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses

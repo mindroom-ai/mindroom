@@ -17,10 +17,10 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch, run_ingestion_pump
 from mindroom.reply_lifecycle import ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation
 from mindroom.reply_scope import terminal_write
 from tests.reply_span_helpers import reply_span

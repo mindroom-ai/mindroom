@@ -13,11 +13,12 @@ import pytest
 
 from mindroom.bot import AgentBot
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.types import ConversationSession

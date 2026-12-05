@@ -26,9 +26,9 @@ from mindroom.event_journal.legacy_ledger import (
     import_legacy_ledger_file,
     legacy_summary_sources,
 )
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_record import PreparedVoiceSource, TurnRecord
 from tests import test_event_journal_store as journal_tests

@@ -87,7 +87,6 @@ from mindroom.event_journal import journal, turn_rows
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import (
     ConversationPage,
-    DeliveryStage,
     EventClass,
     EventKind,
     InboundEvent,
@@ -134,6 +133,7 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.thread_membership import ThreadMembershipLookupError
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError

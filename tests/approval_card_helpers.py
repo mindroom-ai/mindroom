@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalCardView, RecordedApprovalDecision
-from mindroom.event_journal.models import DeliveryStage
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import DecisionStatus

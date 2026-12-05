@@ -56,9 +56,9 @@ def _hooks_plugin(root: Path, hooks_module: str) -> Path:
         ),
         pytest.param("from mindroom import hooks, plugin_api\n", ["module.py:1: mindroom.hooks"], id="submodule-names"),
         pytest.param(
-            "from mindroom.memory.file_backend import (\n    FileMemoryBackend,\n    write_scope_markdown_file,\n)\n"
+            "from mindroom.memory import (\n    MemoryNotFound,\n    write_scope_markdown_file,\n)\n"
             "import mindroom.plugin_api, \\\n    mindroom.hooks\n",
-            ["module.py:2: mindroom.memory.file_backend.FileMemoryBackend", "module.py:6: mindroom.hooks"],
+            ["module.py:2: mindroom.memory.MemoryNotFound", "module.py:6: mindroom.hooks"],
             id="each-name-on-its-line",
         ),
         pytest.param(
@@ -270,7 +270,7 @@ def test_plugins_check_cli_strict_accepts_a_plugin_that_imports_only_the_plugin_
     plugin_root = _hooks_plugin(
         tmp_path / "plugin",
         "from mindroom.custom_tools.google_service import GoogleCloudToolkit\n"
-        "from mindroom.memory.file_backend import refresh_agent_memory_search, write_scope_markdown_file\n"
+        "from mindroom.memory import refresh_agent_memory_search, write_scope_markdown_file\n"
         "from mindroom.plugin_api import hook\n"
         "from mindroom.plugin_http import ClientUser, require_client_user, require_room_member\n",
     )

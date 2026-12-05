@@ -43,7 +43,6 @@ from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.email_invites import store as email_invite_store
 from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.hooks import HookRegistry, HookRegistryState
 from mindroom.integrations import bind_integrations
 from mindroom.journal_dispatch import JournalDispatcher
@@ -73,6 +72,7 @@ from mindroom.orchestration.runtime import (
     sync_forever_with_restart,
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.inbox import InboxResponses, _InboxResponseOwnership
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,

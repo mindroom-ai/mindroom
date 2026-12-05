@@ -58,7 +58,6 @@ from mindroom.event_journal.identity import delivery_transaction_id
 from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
 from mindroom.event_journal.models import (
     DeliveryAcknowledgement,
-    DeliveryStage,
     DepartureSource,
     EventClass,
     EventKind,
@@ -74,6 +73,7 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.tools import approved_egress as _approved_egress  # noqa: F401 - registers the approval exemption
 from mindroom.tools import config_manager as _config_manager  # noqa: F401 - registers the approval exemptions

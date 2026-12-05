@@ -22,7 +22,6 @@ from mindroom.delivery_gateway import (
     ResponseIdentity,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.final_delivery import Completed, Failed, FailureCause, Owed, Suppressed, Suppression
 from mindroom.hooks import MessageEnvelope
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
@@ -38,6 +37,7 @@ from mindroom.post_response_effects import (
     ResponseOutcome,
     apply_post_response_effects,
 )
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Segment
 from mindroom.response_sources import ResponseSources
 from mindroom.streaming import StreamCompletion, send_streaming_response

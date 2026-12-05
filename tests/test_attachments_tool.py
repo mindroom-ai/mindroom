@@ -1928,7 +1928,10 @@ async def test_inline_image_rejects_unusable_media(tmp_path: Path, case: str) ->
             "mindroom.custom_tools.attachments.upload_media_bytes_as_mxc_outcome",
             new=AsyncMock(return_value=upload_result),
         ) as upload,
-        patch("mindroom.custom_tools.attachments.MAX_SOURCE_BYTES", 1 if case == "read-limit" else 20 * 1024 * 1024),
+        patch(
+            "mindroom.custom_tools.attachments.MAX_IMAGE_SOURCE_BYTES",
+            1 if case == "read-limit" else 20 * 1024 * 1024,
+        ),
         tool_runtime_context(context),
     ):
         payload = json.loads(await AttachmentTools().attachment("inline_image", attachment_id=record.attachment_id))

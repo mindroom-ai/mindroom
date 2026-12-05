@@ -29,7 +29,6 @@ from mindroom.event_journal.approval_cards import (
 )
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.event_journal.scheduled_approvals import (
     SCHEDULED_APPROVAL_WINDOW_NS,
     ScheduledCall,
@@ -40,6 +39,7 @@ from mindroom.event_journal.scheduled_approvals import (
 from mindroom.logging_config import get_logger
 from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 from mindroom.redaction import nests_beyond_redaction_depth, redact_sensitive_data, truncate_review_text
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import (
     AUTO_APPROVE_OPTIONS,
     EXACT_ARGUMENTS,

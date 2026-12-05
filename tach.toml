@@ -866,6 +866,7 @@ depends_on = [
     "mindroom.event_journal",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.reply_lifecycle",
 ]
 visibility = [
     "mindroom.approval.manager",
@@ -1583,6 +1584,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.tool_approval_grants",
+    "mindroom.reply_lifecycle",
 ]
 visibility = [
     "mindroom.orchestrator",
@@ -1620,6 +1622,7 @@ depends_on = [
     "mindroom.matrix.message_builder",
     "mindroom.logging_config",
     "mindroom.matrix_identifiers",
+    "mindroom.reply_lifecycle",
 ]
 visibility = ["mindroom.orchestrator"]
 
@@ -6458,6 +6461,12 @@ visibility = [
     "mindroom.memory._mem0_backend",
 ]
 
+# The documented plugin compatibility facade has no internal callers.
+[[modules]]
+path = "mindroom.memory"
+depends_on = ["mindroom.memory.file_backend"]
+visibility = []
+
 [[modules]]
 path = "mindroom.memory._policy"
 depends_on = ["mindroom.config.resolution"]
@@ -6624,6 +6633,7 @@ depends_on = [
     "mindroom.timing",
 ]
 visibility = [
+    "mindroom.memory",
     "mindroom.memory._backend",
     "mindroom.memory.functions",
     "mindroom.memory.legacy_team_memory",
@@ -9943,7 +9953,6 @@ path = "mindroom.media_delivery"
 depends_on = ["mindroom.file_access", "mindroom.llm", "mindroom.tool_system.tool_function"]
 visibility = [
     "mindroom.api.sandbox_runner",
-    "mindroom.custom_tools.agent_manager",
     "mindroom.custom_tools.attachments",
     "mindroom.custom_tools.browser",
     "mindroom.custom_tools.filesystem",
@@ -18032,7 +18041,7 @@ path = "mindroom.custom_tools.agent_manager"
 depends_on = [
     "mindroom.config.main",
     "mindroom.custom_tools.attachments",
-    "mindroom.media_delivery",
+    "mindroom.llm",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
@@ -19662,6 +19671,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.matrix.avatar",
     "mindroom.media_delivery",
+    "mindroom.llm",
 ]
 
 [[modules]]

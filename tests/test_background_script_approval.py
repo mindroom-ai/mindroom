@@ -15,8 +15,9 @@ from mindroom.config.agent import AgentConfig
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalCardView
 from mindroom.event_journal.approval_store import ApprovalStore
-from mindroom.event_journal.models import DeliveryStage, DepartureSource, MatrixDelivery
+from mindroom.event_journal.models import DepartureSource, MatrixDelivery
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.script_runs.broker import ScriptToolBroker, ScriptToolCallRequest
 from mindroom.script_runs.models import ScriptCallState, ScriptToolGrant
 from tests.approval_card_helpers import card_is_terminal, wait_for_pending_card

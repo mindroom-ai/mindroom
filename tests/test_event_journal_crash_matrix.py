@@ -29,11 +29,12 @@ import nio
 import pytest
 
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
-from mindroom.event_journal.models import DeliveryStage, DepartureSource, EventClass, EventKind
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.event_journal.views import _DEFAULT_UNACKNOWLEDGED_LIMIT as _UNACKNOWLEDGED_BATCH
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.pending_event_worker import PendingEventWorker
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from tests.conftest import (
     CrashError,
     DiesAfterAcknowledgement,

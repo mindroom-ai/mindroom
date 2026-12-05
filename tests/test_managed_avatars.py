@@ -613,7 +613,7 @@ def test_a_photo_is_turned_upright_before_it_is_cropped() -> None:
 
 def test_an_image_with_too_many_pixels_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     """An image that would decode to far more pixels than an avatar needs is refused before it is decoded."""
-    monkeypatch.setattr(managed_avatars, "MAX_DECODED_PIXELS", 100)
+    monkeypatch.setattr(managed_avatars, "MAX_IMAGE_DECODED_PIXELS", 100)
 
     with pytest.raises(ValueError, match="Avatar image exceeds the 100-pixel decoded limit"):
         managed_avatars.normalized_avatar_png(_image_bytes(size=(11, 10)))

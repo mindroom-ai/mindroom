@@ -790,8 +790,8 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.custom_tools.google_service.GoogleCloudToolkit": (
         "(*, name, tools, runtime_paths, credentials_manager, worker_target, runtime_config, **kwargs)"
     ),
-    "mindroom.memory.file_backend.refresh_agent_memory_search": "(agent_name, root, config, runtime_paths, execution_identity)",
-    "mindroom.memory.file_backend.write_scope_markdown_file": "(scope_path, relative_path, payload)",
+    "mindroom.memory.refresh_agent_memory_search": "(agent_name, root, config, runtime_paths, execution_identity)",
+    "mindroom.memory.write_scope_markdown_file": "(scope_path, relative_path, payload)",
     "mindroom.plugin_http.AgentWorkspace": (
         "(name, user_id, display_name, private, root, files, terminal, worker_target, config)"
     ),
@@ -824,8 +824,8 @@ _ELSEWHERE_SIGNATURES = {
     "mindroom.tool_system.invocation.CallResult": "(status, value, error)",
 }
 
-# Keep the SDK version: moving the two memory helpers to their defining module does not change the SDK facades.
-_PINNED_VERSION = ((1, 55), "2986cdced13a28992ef7f864fbcc53ce3492f9fc4b394848f4f211ec9355491b")
+# The plugin API version these pins describe, and their digest.
+_PINNED_VERSION = ((1, 55), "9adb936282f6060c84f46e46c90f079c64881cbe40544ea9c533853d255957a2")
 
 
 def _is_enum(obj: object) -> bool:

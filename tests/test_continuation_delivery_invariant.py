@@ -28,7 +28,7 @@ import nio
 import pytest
 
 from mindroom.config.models import ModelConfig
-from mindroom.event_journal.models import DeliveryStage
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from tests.conftest import install_model_providers, unwrap_extracted_collaborator
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call

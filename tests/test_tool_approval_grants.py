@@ -26,7 +26,7 @@ from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprov
 from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
 from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent, MatrixDelivery
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, MatrixDelivery
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
@@ -34,6 +34,7 @@ from mindroom.matrix.large_messages import content_fits_normal_event
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS, ApprovalOperation, grant_operation
 from mindroom.tool_system.registry import builtin_tool_registry

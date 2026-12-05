@@ -18,7 +18,6 @@ from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.models import (
     RUNTIME_SOURCE_KINDS,
-    DeliveryStage,
     DepartureSource,
     EventClass,
     EventKind,
@@ -46,6 +45,7 @@ from mindroom.reply_lifecycle import (
     SpanKind,
     SpanOutcome,
 )
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry

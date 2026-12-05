@@ -47,9 +47,9 @@ from mindroom.delegation.sessions import (
 )
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, DelegationState, child_card_id
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_turn import pending_approval_requirements
 from mindroom.tool_jobs.control import (
     JobControl,

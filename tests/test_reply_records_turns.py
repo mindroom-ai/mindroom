@@ -33,7 +33,7 @@ from mindroom.constants import (
 )
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal.models import DeliveryStage, DepartureSource, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import ReplyStore
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.runtime import run_scope_compaction_with_lifecycle
@@ -53,6 +53,7 @@ from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
 from mindroom.reactive_triggers.matching import observed_room_message_denials
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
     _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
     _RESTART_INTERRUPTED_RESPONSE_NOTE,

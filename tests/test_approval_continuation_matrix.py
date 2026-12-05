@@ -28,7 +28,6 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal import replies
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_continuations import ApprovalFailure
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -42,6 +41,7 @@ from mindroom.final_delivery import (
     TurnProgress,
 )
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, Segment, encode_presentation
 from tests.approval_continuation_helpers import (
     admit_approval_source,

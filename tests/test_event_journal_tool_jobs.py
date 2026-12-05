@@ -14,9 +14,9 @@ import pytest
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalCardReservation
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.event_journal.schema import TOOL_JOB_METADATA_COLUMNS
 from mindroom.event_journal.tool_jobs import ToolJobExistsError, ToolJobSnapshotUpdate, _ToolJobOwnershipLostError
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database

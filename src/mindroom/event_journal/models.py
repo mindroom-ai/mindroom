@@ -7,14 +7,13 @@ from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
-from mindroom.reply_lifecycle import WriteStage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from typing import Any
     from uuid import UUID
 
-    from mindroom.reply_lifecycle import Reply
+    from mindroom.reply_lifecycle import Reply, WriteStage
     from mindroom.turn_record import TurnRecord
 
     from .projection import ProjectedEvent
@@ -29,7 +28,6 @@ __all__ = [
     "ConversationPage",
     "DeliveryAcknowledgement",
     "DeliveryProjectionPendingError",
-    "DeliveryStage",
     "DepartureSource",
     "EventClass",
     "EventKind",
@@ -190,10 +188,6 @@ class DeliveryProjectionPendingError(RuntimeError):
         """Record which room is blocked, when known."""
         super().__init__(message)
         self.room_id = room_id
-
-
-# The delivery points that must survive a crash: one durable write's stage, as the reply rules name it.
-DeliveryStage = WriteStage
 
 
 class DepartureSource(StrEnum):
@@ -476,7 +470,7 @@ class MatrixDelivery:
     """One claimed, immutable Matrix delivery."""
 
     delivery_id: str
-    stage: DeliveryStage
+    stage: WriteStage
     room_id: str
     membership_epoch: int
     thread_id: str | None
@@ -539,7 +533,7 @@ class UnreadableMatrixDelivery:
     """Durable delivery debt whose frozen payload cannot be decoded."""
 
     delivery_id: str
-    stage: DeliveryStage
+    stage: WriteStage
     room_id: str
     created_at_ns: int
     error: str

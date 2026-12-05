@@ -33,6 +33,7 @@ if TYPE_CHECKING:
         HistoryRecoveryOutcome,
         RoomHistoryRecovery,
     )
+    from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
     from .approval_signals import ApprovalSignals
     from .interactive_questions import InteractiveSelection
@@ -41,7 +42,6 @@ if TYPE_CHECKING:
         ConversationCursor,
         ConversationPage,
         DeliveryAcknowledgement,
-        DeliveryStage,
         FinalAnswerEnqueue,
         HydrationCoverage,
         IngestionBatchAdmission,

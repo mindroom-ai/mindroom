@@ -67,7 +67,6 @@ from mindroom.event_journal.models import (
     AdmissionResult,
     ConversationCursor,
     DeliveryAcknowledgement,
-    DeliveryStage,
     DepartureSource,
     EventClass,
     EventKind,
@@ -94,6 +93,7 @@ from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_record import TurnRecord

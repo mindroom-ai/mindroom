@@ -14,7 +14,6 @@ from structlog.testing import capture_logs
 
 from mindroom.delivery_gateway import _matrix_delivery_failure_reason
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, PermanentDeliveryError
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -31,6 +30,7 @@ from mindroom.matrix.client_delivery import (
 from mindroom.matrix.large_messages import _MATRIX_EVENT_HARD_LIMIT, _calculate_delivery_event_size
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Callable

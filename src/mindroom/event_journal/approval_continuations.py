@@ -16,6 +16,7 @@ from mindroom.dispatch_source import (
 from mindroom.history.types import HistoryScope
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload, serialize_tool_execution_identity
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import (
@@ -26,7 +27,6 @@ from mindroom.turn_restrictions import (
 )
 
 from . import approval_calls, approval_signals, membership_state, outbox, reply_messages, reply_spans
-from .models import DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

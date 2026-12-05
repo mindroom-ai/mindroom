@@ -13,13 +13,13 @@ from typing import TYPE_CHECKING
 
 from mindroom import reply_lifecycle as rl
 from mindroom.constants import SILENT_SCHEDULE_RUN_EVENT_TYPE
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import journal, outbox, replies, reply_messages, reply_spans, turn_rows
 from .identity import agent_of_principal
 from .membership_state import claim_active_membership_epoch, claim_membership_epoch
 from .models import (
     DeliveryAcknowledgement,
-    DeliveryStage,
     FinalAnswerEnqueue,
     PermanentDeliveryFailure,
     ReplyRowFacts,

@@ -121,7 +121,6 @@ from mindroom.event_journal.models import (
     AdmissionResult,
     ConversationPage,
     DeliveryAcknowledgement,
-    DeliveryStage,
     EventClass,
     EventKind,
     FinalAnswerEnqueue,
@@ -182,6 +181,7 @@ from mindroom.providers.pipeline import connectivity as connectivity_pipeline
 from mindroom.providers.pipeline import media as media_pipeline
 from mindroom.providers.pipeline import webp as webp_pipeline
 from mindroom.reaction_dispatch import ReactionDispatcher
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation

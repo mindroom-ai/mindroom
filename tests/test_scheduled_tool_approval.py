@@ -37,7 +37,7 @@ from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import ApprovalCall, CallKey, approval_arguments_digest
 from mindroom.event_journal.identity import journal_principal_id
-from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent, MatrixDelivery
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, MatrixDelivery
 from mindroom.event_journal.scheduled_approvals import ScheduledCallClaim, scheduled_call_run_id
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -52,6 +52,7 @@ from mindroom.llm.media import Image  # noqa: TC001 - tool schema reads annotati
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_sources import ResponseSources
 from mindroom.scheduling.errors import SchedulingError
 from mindroom.scheduling.executor import ScheduledWorkflowOutcome

@@ -16,7 +16,6 @@ import pytest
 
 from mindroom.event_journal import turn_rows, upgrades
 from mindroom.event_journal.models import (
-    DeliveryStage,
     EventClass,
     EventKind,
     IngestionBatchAdmission,
@@ -24,6 +23,7 @@ from mindroom.event_journal.models import (
     IngestionRecordDisposition,
 )
 from mindroom.event_journal.store import EventJournalStore
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from tests.conftest import postgres_journal_schema_url
 from tests.test_event_journal_store import admit, message
 
