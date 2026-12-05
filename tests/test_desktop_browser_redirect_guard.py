@@ -13,7 +13,7 @@ import pytest
 from mindroom.browser.fetch_guard import browser_redirect_hop_blocked
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
-from tests.desktop_extension_sim import extension_e2e_harness
+from tests.desktop_extension_sim import extension_e2e_harness, wait_for_condition
 from tests.test_desktop_local_browser import _launch_cdp_chromium, _patch_fake_dns, _probe_page_fetch
 
 if TYPE_CHECKING:
@@ -311,3 +311,47 @@ async def test_extension_owned_tab_blocks_redirect_hops_to_loopback_in_real_chro
         [[f"open:{_PRIVATE_TITLE}", "fetch:ok:200", f"navigate:{_PRIVATE_TITLE}"]] * 4,
         ["/secret"] * 12,
     )
+
+
+@pytest.mark.asyncio
+async def test_cdp_owned_popup_landing_on_blocked_destination_is_blanked_in_real_chromium(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A popup's first load still runs unguarded, but an owned popup that lands on a blocked page is blanked."""
+    hits: list[str] = []
+    server = await asyncio.start_server(_make_redirect_handler(hits), "127.0.0.1", 0)
+    public = f"http://{_PUBLIC_HOST}:{server.sockets[0].getsockname()[1]}"
+    _patch_fake_dns(monkeypatch, {_PUBLIC_HOST: "93.184.216.34"})
+    final_urls: dict[bool, str] = {}
+    try:
+        async with _launch_cdp_chromium(tmp_path, "about:blank", name="popup", extra_args=(_host_rule(),)) as cdp_url:
+            for allow_loopback in (False, True):
+                provider = _LocalPlaywrightDesktopBrowser(
+                    mode="cdp",
+                    output_dir=tmp_path / f"popup-out-{allow_loopback}",
+                    cdp_url=cdp_url,
+                    allow_loopback=allow_loopback,
+                )
+                try:
+                    await provider.execute("start", {})
+                    opened = await provider.execute("open", {"targetUrl": f"{public}/opener"})
+                    opener = provider.registry.tabs[str(opened.payload["targetId"])].page
+                    hits.clear()
+                    async with opener.expect_popup() as popup_info:
+                        await opener.evaluate("(url) => { window.open(url); }", f"{public}/r302")
+                    popup = await popup_info.value
+                    await wait_for_condition(lambda popup=popup, provider=provider: popup in provider.owned_pages)
+                    if not allow_loopback:
+                        await wait_for_condition(lambda popup=popup: popup.url == "about:blank")
+                    final_urls[allow_loopback] = popup.url
+                    assert _secret_hits(hits) == ["/secret"]
+                finally:
+                    await provider.close()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert final_urls[False] == "about:blank"
+    # Permissive control: the same popup keeps its loopback destination.
+    assert final_urls[True].endswith("/secret")
