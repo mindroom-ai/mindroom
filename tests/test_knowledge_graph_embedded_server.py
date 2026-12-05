@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
+from itertools import count
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import psutil
 import pytest
@@ -13,7 +15,8 @@ from falkordb.asyncio import FalkorDB
 from redis.asyncio import Redis
 from redis.exceptions import BusyLoadingError
 
-from mindroom.knowledge_graph.embedded_server import start_embedded_server
+from mindroom.knowledge_graph import embedded_server
+from mindroom.knowledge_graph.embedded_server import EmbeddedServer, start_embedded_server
 
 
 async def _query(socket_path: str, query: str) -> list[list[object]]:
@@ -88,3 +91,66 @@ async def test_a_server_still_loading_its_data_is_waited_for(tmp_path: Path) -> 
         assert server.process.returncode is None
     finally:
         await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("persisted", "growing_log", "ready_at", "expected_seconds"),
+    [
+        (True, False, 21, None),
+        (False, True, 21, None),
+        (False, False, None, 15),
+        (True, False, None, 120),
+        (False, True, None, 300),
+    ],
+)
+async def test_startup_waits_for_the_socket_but_is_bounded(
+    tmp_path: Path,
+    persisted: bool,
+    growing_log: bool,
+    ready_at: int | None,
+    expected_seconds: int | None,
+) -> None:
+    """Persisted data or active logs buy time before the socket exists; neither allows an endless wait."""
+    socket = tmp_path / "falkordb.sock"
+    log_path = tmp_path / "server.log"
+    process = Mock(spec=asyncio.subprocess.Process, returncode=None)
+    server = EmbeddedServer(process=process, socket_path=str(socket))
+    ticks = count()
+
+    def tick() -> float:
+        now = next(ticks)
+        if growing_log and now % 10 == 0:
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write("* Loading append-only file\n")
+        if now == ready_at:
+            socket.touch()
+        return float(now)
+
+    with (
+        patch.object(embedded_server, "monotonic", side_effect=tick),
+        patch.object(embedded_server, "_POLL_SECONDS", 0),
+        patch.object(Redis, "ping", AsyncMock(return_value=True)) as ping,
+    ):
+        if expected_seconds is None:
+            await embedded_server._wait_until_ready(server, log_path, has_persisted_data=persisted)
+            ping.assert_awaited_once()
+        else:
+            with pytest.raises(RuntimeError, match=f"did not start within {expected_seconds} seconds"):
+                await embedded_server._wait_until_ready(server, log_path, has_persisted_data=persisted)
+            ping.assert_not_awaited()
+            assert next(ticks) == expected_seconds + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warning", ["redis # Bad file format reading the append only file", ""])
+async def test_early_exit_includes_the_log_path_and_reason(tmp_path: Path, warning: str) -> None:
+    """Read only the recent log, preferring a warning to a trailing status line."""
+    log_path = tmp_path / "server.log"
+    log_path.write_text(f"redis # Old warning\n{' ' * 4096}\n{warning}\nredis * Exiting\n\n", encoding="utf-8")
+    process = Mock(spec=asyncio.subprocess.Process, returncode=1)
+    server = EmbeddedServer(process=process, socket_path=str(tmp_path / "missing.sock"))
+    with pytest.raises(RuntimeError, match="exited at startup") as failure:
+        await embedded_server._wait_until_ready(server, log_path, has_persisted_data=True)
+    assert (warning or "redis * Exiting") in str(failure.value)
+    assert str(log_path) in str(failure.value)

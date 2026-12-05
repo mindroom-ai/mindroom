@@ -12,6 +12,8 @@ import os
 import re
 import threading
 from dataclasses import dataclass
+from math import ceil
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.ai_policy import require_embedder_allowed, require_tags_allowed, retained_destination
@@ -56,6 +58,8 @@ __all__ = [
 type EpisodeKind = Literal["conversation", "tool_results"]
 
 _DOTENV_DISABLED = "PYTHON_DOTENV_DISABLED"
+_FIRST_STARTUP_RETRY_SECONDS = 5
+_MAX_STARTUP_RETRY_SECONDS = 300
 # RediSearch rejects a fulltext query holding a word that is only a control character or an underscore, both of which
 # Graphiti's FalkorDB sanitizer keeps (getzep/graphiti#1820); a tool's colored output carries such characters.
 _CONTROL_CHARACTERS = str.maketrans(dict.fromkeys([*range(0x20), *range(0x7F, 0xA0)], " "))
@@ -284,20 +288,32 @@ class _GraphLoop:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    async def stop(self) -> None:
-        """Cancel the work still on the loop, close its model connections, then stop it and wait for its thread."""
-        await run_on_loop(self.loop, _cancel_other_tasks())
-        await run_on_loop(self.loop, aclose_model_http_client())
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        await asyncio.to_thread(self._thread.join)
-        self.loop.close()
+    async def stop(self, close_client: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        """Drain graph work before closing its clients and stopping the loop."""
+
+        async def shutdown() -> None:
+            # In particular, cancel startup before waiting for its lock; a disk load can take minutes.
+            await _cancel_other_tasks()
+            try:
+                await close_client()
+            finally:
+                await aclose_model_http_client()
+
+        try:
+            await run_on_loop(self.loop, shutdown())
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            await asyncio.to_thread(self._thread.join)
+            self.loop.close()
 
 
 async def _cancel_other_tasks() -> None:
     current = asyncio.current_task()
     tasks = [task for task in asyncio.all_tasks() if task is not current]
     for task in tasks:
-        task.cancel()
+        # A cancelled caller may already have started reaping its subprocess.
+        if not task.cancelling():
+            task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
@@ -319,6 +335,7 @@ class GraphitiStore:
         # The runtime's loop, which extraction calls go back to; taken from the owner, not from whoever calls first.
         self._runtime_loop = runtime_loop
         self._graph_loop: _GraphLoop | None = None
+        self._closing = False
         self._lock: asyncio.Lock | None = None
         # Edits run one at a time: two merges in one batch of tool calls would each move a fact between their
         # duplicates and then delete the other's copy with their own duplicate.
@@ -326,9 +343,17 @@ class GraphitiStore:
         self._graphiti: Graphiti | None = None
         self._signature: str | None = None
         self._embedded_server: EmbeddedServer | None = None
+        self._startup_backoff_until: float
+        self._startup_failures: int
+        self._last_startup_error: str
+        self._reset_startup_backoff()
 
     async def _run[T](self, coroutine: Coroutine[Any, Any, T]) -> T:
         """Run ``coroutine`` on the graph loop, starting it on first use."""
+        if self._closing:
+            coroutine.close()
+            msg = "The knowledge graph store is closing"
+            raise RuntimeError(msg)
         if self._graph_loop is None:
             self._graph_loop = _GraphLoop()
             self._lock = asyncio.Lock()
@@ -346,18 +371,37 @@ class GraphitiStore:
         return await self._run(locked())
 
     async def _graphiti_client(self) -> Graphiti:
-        config = self._config_provider()
-        signature = embedder_client_signature(config, self._runtime_paths)
         assert self._lock is not None, "the client is only used on the graph loop"
         async with self._lock:
+            config = self._config_provider()
+            signature = embedder_client_signature(config, self._runtime_paths)
+            if self._signature != signature:
+                self._reset_startup_backoff()
             # A server that died, for example from running out of memory, is replaced rather than failing every call.
             server_alive = self._embedded_server is not None and self._embedded_server.process.returncode is None
             if self._graphiti is not None and self._signature == signature and server_alive:
                 return self._graphiti
+            remaining = self._startup_backoff_until - monotonic()
+            if remaining > 0:
+                msg = f"Knowledge graph startup failed; retry in {ceil(remaining)}s: {self._last_startup_error}"
+                raise RuntimeError(msg)
             await self._close_unlocked()
-            self._graphiti = await self._build(config)
             self._signature = signature
+            try:
+                self._graphiti = await self._build(config)
+            except Exception as exc:
+                self._startup_failures += 1
+                delay = _FIRST_STARTUP_RETRY_SECONDS * 2 ** min(self._startup_failures - 1, 6)
+                self._startup_backoff_until = monotonic() + min(_MAX_STARTUP_RETRY_SECONDS, delay)
+                self._last_startup_error = str(exc) or type(exc).__name__
+                raise
+            self._reset_startup_backoff()
             return self._graphiti
+
+    def _reset_startup_backoff(self) -> None:
+        self._startup_backoff_until = 0.0
+        self._startup_failures = 0
+        self._last_startup_error = ""
 
     async def _build(self, config: Config) -> Graphiti:
         await asyncio.to_thread(ensure_tool_deps, ["graphiti-core"], "knowledge_graph", self._runtime_paths)
@@ -384,14 +428,19 @@ class GraphitiStore:
             return await asyncio.to_thread(create_configured_embedder, config, self._runtime_paths)
 
         server = await start_embedded_server(self._runtime_paths.storage_root / "knowledge_graph")
+        try:
+            driver = MindRoomFalkorDriver(falkor_db=FalkorDB(unix_socket_path=server.socket_path))
+            graphiti = Graphiti(
+                graph_driver=driver,
+                llm_client=MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop),
+                embedder=MindRoomEmbedder(load_embedder, check_policy=check_embedder),
+                cross_encoder=UnusedCrossEncoder(),
+            )
+        except Exception:
+            await server.stop()
+            raise
         self._embedded_server = server
-        driver = MindRoomFalkorDriver(falkor_db=FalkorDB(unix_socket_path=server.socket_path))
-        return Graphiti(
-            graph_driver=driver,
-            llm_client=MindRoomLLMClient(self._config_provider, self._runtime_paths, self._runtime_loop),
-            embedder=MindRoomEmbedder(load_embedder, check_policy=check_embedder),
-            cross_encoder=UnusedCrossEncoder(),
-        )
+        return graphiti
 
     async def add_episode(self, scope: GraphScope, episode: EpisodeInput, usage: UsageTarget) -> None:
         """Extract an episode into the scope's graph, charging extraction to ``usage``."""
@@ -576,23 +625,34 @@ class GraphitiStore:
 
     async def close(self) -> None:
         """Close the client, stop the embedded database server, and stop the graph loop."""
-        graph_loop, self._graph_loop = self._graph_loop, None
-        if graph_loop is None:
+        graph_loop = self._graph_loop
+        if graph_loop is None or self._closing:
             return
+        self._closing = True
+        shutdown = asyncio.create_task(graph_loop.stop(self._close_on_graph_loop))
         try:
-            await run_on_loop(graph_loop.loop, self._close_on_graph_loop())
+            await asyncio.shield(shutdown)
+        except asyncio.CancelledError:
+            # Don't stop the loop while it is still reaping the subprocess.
+            await shutdown
+            raise
         finally:
-            await graph_loop.stop()
+            self._graph_loop = None
+            self._closing = False
 
     async def _close_on_graph_loop(self) -> None:
         assert self._lock is not None, "the client is only used on the graph loop"
         async with self._lock:
+            self._signature = None
+            self._reset_startup_backoff()
             await self._close_unlocked()
 
     async def _close_unlocked(self) -> None:
         graphiti, server = self._graphiti, self._embedded_server
-        self._graphiti, self._embedded_server, self._signature = None, None, None
-        if graphiti is not None:
-            await graphiti.close()
-        if server is not None:
-            await server.stop()
+        self._graphiti, self._embedded_server = None, None
+        try:
+            if graphiti is not None:
+                await graphiti.close()
+        finally:
+            if server is not None:
+                await server.stop()

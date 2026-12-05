@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -24,6 +25,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.knowledge_graph import embedded_server
 from mindroom.knowledge_graph import store as store_module
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, extraction_instructions
@@ -34,12 +36,13 @@ from mindroom.knowledge_graph.usage import UsageTarget, current_usage_target
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-    from pathlib import Path
 
     from falkordb.query_result import QueryResult
     from graphiti_core.driver.driver import GraphDriver
     from graphiti_core.prompts.models import Message
     from pydantic import BaseModel
+
+    from mindroom.knowledge_graph.embedded_server import EmbeddedServer
 
 ALPHA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "a" * 24)
 BETA = GraphScope(agent_name="mind", execution_identity=None, graph_name="kg_" + "b" * 24)
@@ -848,6 +851,72 @@ async def test_a_crashed_database_server_is_started_again(store: GraphitiStore) 
     facts = await store.search_facts(ALPHA, "Alice Project Atlas", limit=5)
 
     assert [fact.fact for fact in facts] == ["Alice leads Project Atlas"]
+
+
+@pytest.mark.asyncio
+async def test_startup_failures_back_off_until_the_database_recovers(store: GraphitiStore) -> None:
+    """Even calls across multiple graph scopes share the same capped cooldown."""
+    now = 100.0
+    error = "Bad file format reading the append only file"
+    with (
+        patch.object(store_module, "monotonic", side_effect=lambda: now),
+        patch.object(embedded_server, "start_embedded_server", AsyncMock(side_effect=RuntimeError(error))) as start,
+    ):
+        for attempts, delay in enumerate((5, 10, 20, 40, 80, 160, 300, 300), start=1):
+            with pytest.raises(RuntimeError, match=rf"^{error}$"):
+                await store.delete_fact(ALPHA, "missing")
+            with pytest.raises(RuntimeError, match=f"retry in {delay}s: {error}"):
+                await store.delete_fact(BETA, "missing")
+            assert start.await_count == attempts
+            now += delay
+
+    assert await store.delete_fact(ALPHA, "missing") is None
+    assert (store._startup_failures, store._startup_backoff_until, store._last_startup_error) == (0, 0, "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset_by", ["close", "new signature"])
+async def test_startup_backoff_resets_on_close_or_config_change(store: GraphitiStore, reset_by: str) -> None:
+    """The same store makes a new attempt immediately and starts the backoff again at five seconds."""
+    with (
+        patch.object(store_module, "monotonic", return_value=100.0),
+        patch.object(embedded_server, "start_embedded_server", AsyncMock(side_effect=RuntimeError("bad AOF"))) as start,
+    ):
+        with pytest.raises(RuntimeError, match=r"^bad AOF$"):
+            await store.delete_fact(ALPHA, "missing")
+        if reset_by == "close":
+            await store.close()
+        else:
+            store._config_provider().memory.embedder.config.dimensions = 256
+        with pytest.raises(RuntimeError, match=r"^bad AOF$"):
+            await store.delete_fact(ALPHA, "missing")
+        with pytest.raises(RuntimeError, match="retry in 5s: bad AOF"):
+            await store.delete_fact(ALPHA, "missing")
+        assert start.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_startup_and_stops_the_loading_database(store: GraphitiStore) -> None:
+    """Closing cannot wait minutes on the startup lock or leave a spawned server behind."""
+    started = threading.Event()
+    servers: list[EmbeddedServer] = []
+
+    async def wait(server: EmbeddedServer, _log_path: Path, *, has_persisted_data: bool) -> None:
+        del has_persisted_data
+        servers.append(server)
+        started.set()
+        await asyncio.Future()
+
+    with patch.object(embedded_server, "_wait_until_ready", wait):
+        lookup = asyncio.create_task(store.delete_fact(ALPHA, "missing"))
+        assert await asyncio.to_thread(started.wait, 10)
+        await asyncio.wait_for(store.close(), timeout=15)
+        with pytest.raises(RuntimeError, match="cancelled on the other event loop"):
+            await lookup
+
+    (server,) = servers
+    assert server.process.returncode is not None
+    assert not Path(server.socket_path).parent.exists()
 
 
 @pytest.mark.asyncio
