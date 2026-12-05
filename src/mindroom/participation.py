@@ -24,11 +24,18 @@ logger = get_logger(__name__)
 PARTICIPATION_QUESTION = JudgmentQuestion(
     id="participation",
     instructions=(
-        "You have already participated in this thread. Decide whether to reply again now. Multiple humans are talking "
-        "and nobody explicitly addressed the assistant in the latest messages."
+        "The assistant has already participated in this multi-human thread. "
+        "Do the latest messages call for a reply from the assistant now?"
     ),
-    when_true="Add clear value: answer an open question, provide requested help, or correct a consequential misunderstanding.",
-    when_false="Acknowledgements, human-to-human coordination, unfinished thoughts, already answered questions, or repeating yourself.",
+    when_true=(
+        "Someone addresses the assistant (including by name in plain text), answers a question the assistant asked, "
+        "requests a next step on its work, or raises an unanswered question or consequential error the assistant "
+        "can usefully address."
+    ),
+    when_false=(
+        "A message is aimed at another person, humans are talking to each other, the assistant is mentioned only "
+        "in passing, or the message is just thanks, an unfinished thought, or already answered."
+    ),
 )
 
 

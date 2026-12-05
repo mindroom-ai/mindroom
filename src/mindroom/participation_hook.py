@@ -128,26 +128,39 @@ def _used(names: Sequence[object]) -> str:
 
 def _external_decision_messages(messages: Sequence[Message]) -> tuple[JudgmentMessage, ...] | str:
     """Project room text with tool calls and files as placeholders, or say why the reply model must judge."""
-    conversation = [
+    conversation: list[Message] = []
+    compacted_without_assistant_reply = False
+    for message in messages:
+        # A compaction summary may retell tool results. Only the reply model can use it to tell what was already said.
+        if is_compaction_summary(message):
+            compacted_without_assistant_reply = True
+            continue
+        if (
+            message.role not in {"user", "assistant"}
+            or message.is_turn_context
+            or is_media_follow_up(message)
+            or is_consumable_runtime_event(message)
+            or is_queued_notice_message(message)
+        ):
+            continue
         # The agent's own thread message, which the reply model reads as a tagged message, is the assistant's here.
-        spoken_message(message)
-        for message in messages
-        # A compaction summary retells earlier tool results, and a media follow-up is the loop's, not a person's.
-        if message.role in {"user", "assistant"}
-        and not message.is_turn_context
-        and not is_compaction_summary(message)
-        and not is_media_follow_up(message)
-        and not is_consumable_runtime_event(message)
-        and not is_queued_notice_message(message)
-    ]
+        spoken = spoken_message(message)
+        conversation.append(spoken)
+        if spoken.role == "assistant":
+            compacted_without_assistant_reply = False
+    if compacted_without_assistant_reply:
+        return "compacted_history"
     # The judge reads the last eight messages, counting a run of agent messages, such as one reply's tool calls, as one.
     starts = [
         index
         for index, message in enumerate(conversation)
         if index == 0 or message.role == "user" or conversation[index - 1].role == "user"
     ]
-    conversation = conversation[starts[-8] if len(starts) >= 8 else 0 :]
-    projected = []
+    return _project_external_decision_messages(conversation[starts[-8] if len(starts) >= 8 else 0 :])
+
+
+def _project_external_decision_messages(conversation: Sequence[Message]) -> tuple[JudgmentMessage, ...] | str:
+    projected: list[JudgmentMessage] = []
     for message in conversation:
         if not isinstance(message.content, str | None):
             # Content blocks can hold media or provider data no placeholder describes.

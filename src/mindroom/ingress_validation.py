@@ -41,14 +41,13 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_info import EventInfo, reply_to_event_id_from_content
 from mindroom.matrix.guarded_rooms import guarded_room
-from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.requester_identity import (
     is_access_checked_requester_id,
     is_historical_managed_entity_id,
     is_human_requester_id,
     resolve_human_requester_alias,
 )
-from mindroom.thread_utils import explicit_mentioned_user_ids, mentions_owner_alone
+from mindroom.thread_utils import command_mention_names, mentions_owner_alone
 from mindroom.turn_origin import requester_id_from_trusted_original_sender
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
@@ -253,16 +252,7 @@ class IngressValidator:
         )
 
     def _mention_names(self, content: Mapping[str, object]) -> tuple[str, ...]:
-        """Return the display name, entity name and Matrix ID of each agent and team an event's pills mention."""
-        config = self.deps.runtime.config
-        user_ids = explicit_mentioned_user_ids(visible_content_from_content(content)) or ()
-        registry = entity_identity_registry(config, self.deps.runtime_paths)
-        return tuple(
-            name
-            for user_id in user_ids
-            if (entity := registry.current_entity_name_for_user_id(user_id, include_router=False)) is not None
-            for name in (config.entity_display_name(entity), entity, user_id[1:], user_id[1:].partition(":")[0])
-        )
+        return command_mention_names(content, self.deps.runtime.config, self.deps.runtime_paths)
 
     def _is_access_checked(self, user_id: str) -> bool:
         return is_access_checked_requester_id(user_id, self.deps.runtime.config, self.deps.runtime_paths)

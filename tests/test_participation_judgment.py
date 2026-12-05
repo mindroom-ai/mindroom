@@ -819,6 +819,71 @@ async def test_interrupted_tool_context_and_summaries_reach_the_judge_without_to
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["summary_only", "older_reply", "runtime_followups"])
+async def test_compaction_without_a_new_assistant_reply_falls_back_to_the_reply_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    history: str,
+) -> None:
+    """Without a reply after the summary, the external judge cannot see what the assistant already said."""
+    gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.05)
+    summary = compaction_summary_message("The assistant found the handbook.", run_local=False)
+    messages = [summary]
+    if history == "older_reply":
+        messages.insert(0, Message(role="assistant", content="I can look for it."))
+    if history == "runtime_followups":
+        messages.extend(
+            [
+                Message(role="user", content="Check the job status.", meta=MessageMeta(runtime_event="wake")),
+                Message(role="user", content=MEDIA_FOLLOW_UP_TEXT, images=[Image(content=b"mockup")]),
+            ],
+        )
+    else:
+        messages.append(Message(role="user", content=_msg("@alice:example.org", "Where did you find it?")))
+    model = ScriptedModel([answer(_RESPOND), answer("On the wiki.")])
+
+    with capture_logs() as logs:
+        record = await _reply(model, gate, messages)
+
+    assert posted == []
+    assert record.content == "On the wiki."
+    assert len(model.requests) == 2
+    assert model.requests[0].tool_choice == "none"
+    assert any(message.content == summary.content for message in model.requests[0].messages)
+    judged = [entry for entry in logs if entry["event"] == "Participation judged"]
+    assert [(entry["judge"], entry["fallback"]) for entry in judged] == [("reply_model", "compacted_history")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tagged", [False, True], ids=["assistant", "own-thread-reply"])
+async def test_external_judgment_resumes_once_the_assistant_replies_after_compaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tagged: bool,
+) -> None:
+    """Both normal and tagged assistant replies restore external judgment without leaking the summary."""
+    gate, ids, posted = _decisions(tmp_path, monkeypatch, 0.9)
+    body = "The handbook is on the wiki."
+    messages = [
+        compaction_summary_message("Earlier the assistant looked for the handbook.", run_local=False),
+        own_thread_message(_msg(ids["helper"], body)) if tagged else Message(role="assistant", content=body),
+        Message(role="user", content=_msg("@bob:example.org", "Which section covers travel?")),
+    ]
+    model = ScriptedModel([answer("See the travel section.")])
+
+    record = await _reply(model, gate, messages)
+
+    assert record.content == "See the travel section."
+    assert len(model.requests) == len(posted) == 1
+    assert "Earlier the assistant looked for the handbook." not in json.dumps(posted[0])
+    assert [message["content"] for message in posted[0]["input"]] == [
+        f"assistant: {body}",
+        'user: <msg from="speaker_1"><![CDATA[Which section covers travel?]]></msg>',
+    ]
+
+
+@pytest.mark.asyncio
 async def test_people_talking_after_a_tool_reply_reach_the_judge_as_people(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
