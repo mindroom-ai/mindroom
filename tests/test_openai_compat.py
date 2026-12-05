@@ -58,7 +58,14 @@ from mindroom.ai_run_metadata import build_ai_run_metadata_content, build_prepar
 from mindroom.api import config_lifecycle, openai_compat
 from mindroom.api.app_state import app_state
 from mindroom.api.main import initialize_api_app
-from mindroom.api.openai_request_parsing import ChatMessage, _extract_content_text, convert_messages, derive_session_id
+from mindroom.api.openai_request_parsing import (
+    ChatMessage,
+    _extract_content_text,
+    convert_messages,
+    derive_session_id,
+    openai_incompatible_agents,
+)
+from mindroom.api.openai_streaming_protocol import OpenAIJSONResponse, OpenAIStreamingResponse, error_response
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.budgets.monitor import BudgetMonitor
@@ -103,9 +110,8 @@ from mindroom.memory.functions import MemoryPromptParts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
 from mindroom.routing_judgment import ResponderSelection
-from mindroom.teams import leader as leader_module
 from mindroom.teams.envelope import PreparedTeamExecution
-from mindroom.teams.runtime import MemberEvent
+from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec
 from mindroom.tool_system.authoring import Toolkit, current_call
 from mindroom.tool_system.context_scope import current_tool_call, get_detached_requester_context
@@ -613,7 +619,7 @@ def test_chat_completions_keeps_auth_runtime_bound_across_runtime_swap(test_conf
         initialize_api_app(client.app, runtime_b)
         return openai_compat._AuthenticatedCaller(session_namespace="old-key-namespace", requester_id=None)
 
-    completion = AsyncMock(return_value=openai_compat.OpenAIJSONResponse({"ok": True}))
+    completion = AsyncMock(return_value=OpenAIJSONResponse({"ok": True}))
     with (
         patch("mindroom.api.openai_compat._authenticate_request", side_effect=_authenticate_and_swap),
         patch("mindroom.api.openai_compat._non_stream_completion", new=completion),
@@ -753,8 +759,8 @@ def test_openai_incompatible_agents_is_order_independent_for_cycles() -> None:
         router=RouterConfig(model="default"),
     )
 
-    assert openai_compat.openai_incompatible_agents(["a", "b"], config) == ["a", "b"]
-    assert openai_compat.openai_incompatible_agents(["b", "a"], config) == ["b", "a"]
+    assert openai_incompatible_agents(["a", "b"], config) == ["a", "b"]
+    assert openai_incompatible_agents(["b", "a"], config) == ["b", "a"]
 
 
 # ---------------------------------------------------------------------------
@@ -1975,7 +1981,7 @@ class TestStreamingCompletion:
                 openai_compat._CompletionCost(),
             )
 
-        assert isinstance(response, openai_compat.OpenAIStreamingResponse)
+        assert isinstance(response, OpenAIStreamingResponse)
         sent: list[bytes] = []
 
         async def receive() -> dict[str, object]:
@@ -2127,7 +2133,7 @@ class TestStreamingCompletion:
                 runtime_paths,
                 openai_compat._CompletionCost(),
             )
-            assert isinstance(response, openai_compat.OpenAIStreamingResponse)
+            assert isinstance(response, OpenAIStreamingResponse)
             body = [cast("str", chunk) async for chunk in response.body_iterator]
 
         contents = [
@@ -2543,7 +2549,7 @@ async def test_openai_completion_lock_releases_after_response_background() -> No
         assert not completion_lock.locked()
         events.append("background")
 
-    response = openai_compat.OpenAIJSONResponse(
+    response = OpenAIJSONResponse(
         content={"ok": True},
         background=BackgroundTask(existing_background),
     )
@@ -2610,7 +2616,7 @@ async def test_openai_stream_response_runs_background_when_client_closes_after_d
     async def background() -> None:
         events.append("background")
 
-    response = openai_compat.OpenAIStreamingResponse(
+    response = OpenAIStreamingResponse(
         body(),
         media_type="text/event-stream",
         background=BackgroundTask(background),
@@ -2652,7 +2658,7 @@ async def test_openai_stream_response_skips_background_when_client_closes_before
     async def background() -> None:
         events.append("background")
 
-    streaming_response = openai_compat.OpenAIStreamingResponse(
+    streaming_response = OpenAIStreamingResponse(
         body(),
         media_type="text/event-stream",
         background=BackgroundTask(background),
@@ -2705,7 +2711,7 @@ async def test_a_stream_the_client_left_closes_while_its_session_is_still_held(s
         finally:
             held_at_close.append(completion_lock.locked())
 
-    streaming_response = openai_compat.OpenAIStreamingResponse(body(), media_type="text/event-stream")
+    streaming_response = OpenAIStreamingResponse(body(), media_type="text/event-stream")
     streaming_response.completion_predicate = lambda: False
     response = openai_compat._attach_openai_completion_lock_release(
         streaming_response,
@@ -2746,7 +2752,7 @@ async def test_a_stream_whose_headers_never_reached_the_client_closes_while_its_
     async def close_stream() -> None:
         held_at_close.append(completion_lock.locked())
 
-    streaming_response = openai_compat.OpenAIStreamingResponse(body(), media_type="text/event-stream")
+    streaming_response = OpenAIStreamingResponse(body(), media_type="text/event-stream")
     streaming_response.completion_predicate = lambda: False
     streaming_response.close_stream = close_stream
     response = openai_compat._attach_openai_completion_lock_release(
@@ -2856,7 +2862,7 @@ async def test_openai_stream_response_skips_background_on_asgi20_disconnect_befo
     async def background() -> None:
         events.append("background")
 
-    streaming_response = openai_compat.OpenAIStreamingResponse(
+    streaming_response = OpenAIStreamingResponse(
         body(),
         media_type="text/event-stream",
         background=BackgroundTask(background),
@@ -2900,7 +2906,7 @@ async def test_openai_json_response_skips_background_when_send_fails() -> None:
         events.append("background")
 
     response = openai_compat._attach_openai_completion_lock_release(
-        openai_compat.OpenAIJSONResponse(
+        OpenAIJSONResponse(
             content={"ok": True},
             background=BackgroundTask(background),
         ),
@@ -2935,7 +2941,7 @@ async def test_openai_error_response_releases_lock_when_send_fails() -> None:
     completion_lock = asyncio.Lock()
     await completion_lock.acquire()
     response = openai_compat._attach_openai_completion_lock_release(
-        openai_compat.error_response(500, "failed", error_type="server_error"),
+        error_response(500, "failed", error_type="server_error"),
         completion_lock,
         MagicMock(spec=BudgetMonitor),
         None,
@@ -3453,7 +3459,7 @@ class _TeamRunCall:
 def _recorded_team_runs() -> Iterator[list[_TeamRunCall]]:
     """Run the real team loop while recording what the bridge hands it."""
     recorded: list[_TeamRunCall] = []
-    real_run_team = leader_module.run_team
+    real_run_team = run_team
 
     def recording_run_team(
         spec: TeamSpec,
@@ -4316,7 +4322,7 @@ class TestTeamCompletion:
                 cost=openai_compat._CompletionCost(),
             )
 
-        assert isinstance(response, openai_compat.OpenAIStreamingResponse)
+        assert isinstance(response, OpenAIStreamingResponse)
         # The response closes the team stream too, for a body that never started.
         assert response.close_stream is not None
         body_iterator = response.body_iterator

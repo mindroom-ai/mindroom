@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from importlib import util
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -313,7 +314,7 @@ def test_prepare_module_restores_package_chain_on_spec_failure(
     ]
     existing_package = ModuleType(package_names[0])
     sys.modules[package_names[0]] = existing_package
-    monkeypatch.setattr(plugin_imports.util, "spec_from_file_location", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(util, "spec_from_file_location", lambda *_args, **_kwargs: None)
 
     try:
         module_execution = plugin_imports._prepare_module(

@@ -33,6 +33,9 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import auth, main
 from mindroom.api import oauth as oauth_api
 from mindroom.api.credentials_oauth_flows import _PendingOAuthState
+from mindroom.api.credentials_oauth_flows import (
+    issue_pending_oauth_state as credentials_oauth_flows_issue_pending_oauth_state,
+)
 from mindroom.api.credentials_target import RequestCredentialsTarget
 from mindroom.api.oauth import router as oauth_router
 from mindroom.config.main import Config
@@ -6157,7 +6160,7 @@ def test_callback_exchanges_code_only_at_token_endpoint_bound_during_connect(tmp
 
     provider = replace(_fake_provider(), token_exchanger=unexpected_exchange)
     providers = {provider.id: provider}
-    issue_pending_oauth_state = oauth_api.issue_pending_oauth_state
+    issue_pending_oauth_state = credentials_oauth_flows_issue_pending_oauth_state
 
     def issue_state_without_token_endpoint(*args: Any, **kwargs: Any) -> str:  # noqa: ANN401
         return issue_pending_oauth_state(*args, **{**kwargs, "token_url": None})

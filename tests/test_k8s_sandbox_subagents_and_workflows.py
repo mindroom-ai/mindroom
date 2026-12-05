@@ -761,7 +761,7 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     await finish_child_turn(done_child, config=cfg, runtime_paths=paths, status="completed", reason="done")
     tools = DelegateTools("leader", paths, cfg, ws, ctx_owner, delegation_depth=0)
     # Revoking the self-copy grant refuses the follow-up without checking the retained mount.
-    mount_resolver = MagicMock(wraps=delegation_workers.resolve_worker_sandbox_mount)
+    mount_resolver = MagicMock(wraps=resolve_worker_sandbox_mount)
     with monkeypatch.context() as patch, tool_runtime_context(ctx):
         patch.setattr(cfg.agents["leader"], "delegate_to", ["helper"])
         patch.setattr(delegation_workers, "resolve_worker_sandbox_mount", mount_resolver)

@@ -22,9 +22,9 @@ from mindroom.contacts.store import update_contacts
 from mindroom.history import session_runs
 from mindroom.knowledge_graph import ingestion, legacy_ingestion
 from mindroom.knowledge_graph.async_support import UnusableExtractionError
-from mindroom.knowledge_graph.episodes import RUN_DONE
+from mindroom.knowledge_graph.episodes import RUN_DONE, render_episodes
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker, wake_knowledge_graph_ingestion
-from mindroom.knowledge_graph.scope import graph_scope
+from mindroom.knowledge_graph.scope import graph_scope, graph_scopes
 from mindroom.knowledge_graph.store import knowledge_graph_failure, record_knowledge_graph_failure
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
@@ -514,7 +514,7 @@ async def test_one_failing_agent_does_not_stop_the_others(tmp_path: Path) -> Non
     config.agents["pal"] = AgentConfig(display_name="Pal", knowledge_graph=True)
     paths, store = _paths(tmp_path), _FakeStore()
     _seed(config, paths, "!room:x:$t1", ["r1"])
-    real = ingestion.create_session_storage
+    real = create_session_storage
 
     def storage(agent_name: str, *args: object, **kwargs: object) -> object:
         if agent_name == "pal":
@@ -1092,7 +1092,7 @@ async def test_a_look_lists_the_maintained_graphs_once_however_many_passes_follo
         _seed(config, paths, f"!room:x:${agent}", [f"r-{agent}"], at=int(time.time()) - 10, agent=agent)
     worker = _worker(config, paths, store)
     listings = 0
-    real_scopes = ingestion.graph_scopes
+    real_scopes = graph_scopes
 
     def counted_scopes(config: Config, runtime_paths: RuntimePaths) -> list[GraphScope]:
         nonlocal listings
@@ -1324,7 +1324,7 @@ async def test_a_graph_that_recovers_with_nothing_to_add_stops_keeping_health_fa
     config.agents["pal"] = AgentConfig(display_name="Pal", knowledge_graph=True)
     paths, store = _paths(tmp_path), _FakeStore()
     _seed(config, paths, "!room:x:$t1", ["r1"])
-    real = ingestion.create_session_storage
+    real = create_session_storage
 
     def storage(agent_name: str, *args: object, **kwargs: object) -> object:
         if agent_name == "pal":
@@ -1553,7 +1553,7 @@ async def test_episodes_are_rendered_off_the_event_loop(tmp_path: Path) -> None:
     config, paths, store = _config(), _paths(tmp_path), _FakeStore()
     _seed(config, paths, "!room:x:$t1", ["r1"])
     rendered_on: list[threading.Thread] = []
-    real = ingestion.render_episodes
+    real = render_episodes
 
     def render(*args: object, **kwargs: object) -> list[RenderedEpisode]:
         rendered_on.append(threading.current_thread())

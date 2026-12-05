@@ -10,6 +10,7 @@ from threading import Barrier, Thread
 
 import pytest
 
+from mindroom.durable_write import create_directory_durable
 from mindroom.private_storage import private_instance_identity_store
 from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstance,
@@ -133,7 +134,7 @@ def test_ensure_uses_durable_directory_creation_for_namespace_and_scope(
     """First materialization must durably publish both directory entries before writing metadata."""
     worker_key = "v1:tenant-a:user:~requester-a"
     scope_root = _scope_root(tmp_path, worker_key)
-    original_create_directory = private_instance_identity_store.create_directory_durable
+    original_create_directory = create_directory_durable
     created_directories: list[tuple[Path, int]] = []
 
     def record_durable_directory(path: Path, *, mode: int) -> None:
@@ -157,7 +158,7 @@ def test_ensure_concurrently_creates_the_same_private_scope_idempotently(
     """Concurrent first materialization of one owner must return the same persisted identity."""
     worker_key = "v1:tenant-a:user:~requester-a"
     scope_root = _scope_root(tmp_path, worker_key)
-    original_create_directory = private_instance_identity_store.create_directory_durable
+    original_create_directory = create_directory_durable
     scope_creation_barrier = Barrier(2)
 
     def synchronize_scope_creation(path: Path, *, mode: int) -> None:

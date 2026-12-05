@@ -55,6 +55,7 @@ from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
 from mindroom.workflow_runs.models import NodeRequest, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.recovery import AUTO_RESUME_REASONS
+from mindroom.workflow_runs.start import workflow_limits
 from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunNotFoundError, WorkflowRunStoreError
 from tests.access_schema_support import with_responder_access
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
@@ -1625,7 +1626,7 @@ async def test_stored_workflow_settings_apply_to_admit_without_reading_on_author
         {"max_tool_calls_per_minute": 42, "max_runtime_hours": 12},
     )
     reads = 0
-    real_limits = workflow_runtime.workflow_limits
+    real_limits = workflow_limits
 
     def counted_limits(context: ToolRuntimeContext, agent_name: str) -> WorkflowLimits:
         nonlocal reads

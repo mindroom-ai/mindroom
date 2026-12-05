@@ -21,6 +21,7 @@ from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import start_auto_approve
+from mindroom.approval.response import plan_approval_calls
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
@@ -706,7 +707,7 @@ async def test_a_stop_before_the_job_posts_its_card_leaves_no_card(
     The job posts no card, and a call the policy approves without one does not run either.
     """
     planning, plan = asyncio.Event(), asyncio.Event()
-    original_plan = approvals_module.plan_approval_calls
+    original_plan = plan_approval_calls
 
     async def slow_plan(*args: object, **kwargs: object) -> object:
         planning.set()

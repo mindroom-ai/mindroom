@@ -1114,7 +1114,7 @@ async def test_cli_register_agent_messages_match_service_models(
 
     real_async_client = httpx.AsyncClient
     monkeypatch.setattr(
-        matrix_provisioning.httpx,
+        httpx,
         "AsyncClient",
         lambda **kwargs: real_async_client(transport=httpx.MockTransport(_handle), **kwargs),
     )

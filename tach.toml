@@ -8213,6 +8213,7 @@ depends_on = [
     "mindroom.message_target",
     "mindroom.session_ids",
     "mindroom.timing",
+    "mindroom.matrix.event_types",
 ]
 
 [[modules]]
@@ -8324,6 +8325,7 @@ depends_on = [
     "mindroom.matrix_rtc.frame_keys",
     "mindroom.background_tasks",
     "mindroom.logging_config",
+    "mindroom.matrix.event_types",
 ]
 
 [[modules]]
@@ -8345,6 +8347,7 @@ depends_on = [
     "mindroom.matrix_rtc.events",
     "mindroom.logging_config",
     "mindroom.matrix.device_identity",
+    "mindroom.matrix.event_types",
 ]
 
 [[modules]]

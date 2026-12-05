@@ -323,7 +323,7 @@ async def test_child_with_a_started_unrecorded_call_is_indeterminate(
 
     monkeypatch.setattr(recovery, "paused_for_approval", unloadable)
     await gated.kill()
-    read = continuation.read_child_run
+    read = read_child_run
 
     async def with_open_call(*args: object, **options: object) -> object:
         run = await read(*args, **options)  # type: ignore[arg-type]

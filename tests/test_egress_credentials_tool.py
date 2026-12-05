@@ -40,6 +40,7 @@ from mindroom.egress_broker.user_services import (
     save_user_service,
 )
 from mindroom.event_journal.approval_calls import ApprovalDecision, tool_job_run_id
+from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.runs import RunStatus
 from mindroom.message_target import MessageTarget
@@ -1851,7 +1852,7 @@ async def _edit_through_operator_policy(
 
 async def _settle_edit(approvals: ApprovalManager, card: ApprovalCardView, decision: str) -> None:
     if decision == "expired":
-        await approvals.expire_cards(lambda *_: True, reason=approval_manager.TIMEOUT_REASON)
+        await approvals.expire_cards(lambda *_: True, reason=TIMEOUT_REASON)
         return
     resolved = await handle_card_response_for_test(
         approvals,
@@ -2022,7 +2023,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
                     await _settle_edit(approvals, card, "denied" if decision == "policy-only" else decision)
                     result = await asyncio.wait_for(reply, JOB_TEST_TIMEOUT)
                     if decision in {"denied", "policy-only", "expired"}:
-                        reason = approval_manager.TIMEOUT_REASON if decision == "expired" else "Not this time."
+                        reason = TIMEOUT_REASON if decision == "expired" else "Not this time."
                         assert result == {"status": "declined", "message": reason}
                     else:
                         assert result["status"] == ("saved" if should_save else "error")

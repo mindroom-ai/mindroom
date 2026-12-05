@@ -41,7 +41,7 @@ def _patch_stt(
         return respond(request)
 
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(transport=httpx.MockTransport(handle), timeout=timeout),
     )
@@ -271,7 +271,7 @@ async def test_transcribe_speech_reuses_http_client_without_closing_it(
         raise AssertionError(msg)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as pooled:
-        monkeypatch.setattr(voice_handler.httpx, "AsyncClient", unexpected_client)
+        monkeypatch.setattr(httpx, "AsyncClient", unexpected_client)
         transcript = await voice_handler.transcribe_speech(
             b"audio",
             _config(),

@@ -21,6 +21,8 @@ from structlog.testing import capture_logs
 
 from mindroom import ai, loop_hooks, response_turn
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
+from mindroom.agent_loop.run import run_agent
+from mindroom.agents import create_agent
 from mindroom.ai import ai_response, stream_agent_response
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval.receipt_readers import approval_receipt_context
@@ -34,7 +36,8 @@ from mindroom.delegation.lifecycle import running_child_run
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome
-from mindroom.history.interrupted_replay import is_interrupted_replay_run
+from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import CompactionOutcome, HistoryScope
@@ -1433,7 +1436,7 @@ async def test_a_next_turn_model_switch_is_answered_in_the_run_that_made_it(
     large = ScriptedModel([])
     install_model_providers(monkeypatch, {"large": large})
 
-    with patch.object(ai, "create_agent", wraps=ai.create_agent) as build:
+    with patch.object(ai, "create_agent", wraps=create_agent) as build:
         chunks = await _stream(reply, prompt="Use the large model from now on.")
 
     assert "".join(streamed_text(chunks)).endswith("Switched.")
@@ -1601,7 +1604,7 @@ async def test_the_hooks_of_a_reply_are_installed_in_their_documented_order(
     """
     reply = _reply(tmp_path, monkeypatch, [answer('{"action":"respond","reason":"Yes."}'), answer("ok")])
     captured: dict[str, Any] = {}
-    original = ai.run_agent
+    original = run_agent
 
     def capturing(spec: Any, run_input: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         captured.update(kwargs)
@@ -1686,7 +1689,7 @@ async def test_mid_turn_compaction_folds_into_the_scope_only_when_the_turn_repla
     """
     reply = _reply(tmp_path, monkeypatch, [answer("ok")])
     bound: dict[str, Any] = {}
-    original = loop_hooks.mid_turn_compaction_hook
+    original = mid_turn_compaction_hook
 
     def capturing(**kwargs: Any) -> Any:  # noqa: ANN401
         bound.update(kwargs)
@@ -1996,7 +1999,7 @@ async def _respond_through_runner(
 def _runs_under_interrupted_records(monkeypatch: pytest.MonkeyPatch, storage: ConversationStore) -> list[RunRecord]:
     """Record the run the loop stored that each interrupted-turn record the turn driver writes replaces."""
     runs: list[RunRecord] = []
-    original = response_turn.persist_interrupted_replay_snapshot
+    original = persist_interrupted_replay_snapshot
 
     def spy(**kwargs: Any) -> None:  # noqa: ANN401
         stored = storage.get_run(kwargs["run_id"])

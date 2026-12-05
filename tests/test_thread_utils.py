@@ -21,6 +21,7 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
+from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_utils import (
     analyze_message_mentions,
     get_agents_in_thread,
@@ -144,7 +145,7 @@ def test_internal_account_excludes_persisted_and_configured_identity(config: Con
 def test_long_thread_classifies_each_sender_once(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     """Classification runs per distinct sender, not per message, so long threads stay cheap."""
     classified: list[str] = []
-    classify = mindroom.thread_utils.is_human_requester_id
+    classify = is_human_requester_id
 
     def counting_classify(user_id: str, *args: object) -> bool:
         classified.append(user_id)
@@ -174,7 +175,7 @@ def test_mention_check_builds_registry_once_and_caps_mentioned_ids(
 ) -> None:
     """One registry classifies every mentioned ID, and IDs past the cap are not considered."""
     builds = 0
-    build_registry = mindroom.thread_utils.entity_identity_registry
+    build_registry = entity_identity_registry
 
     def counting_build_registry(*args: object) -> EntityIdentityRegistry:
         nonlocal builds

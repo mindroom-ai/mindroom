@@ -42,6 +42,7 @@ from mindroom.knowledge.registry import (
     resolve_published_index_key,
 )
 from mindroom.knowledge.status import get_knowledge_index_status
+from mindroom.runtime_resolution import shared_knowledge_path
 from tests.api.conftest import publish_api_config
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.knowledge_test_support import seed_collection
@@ -625,7 +626,7 @@ def test_knowledge_files_use_the_checked_root_instead_of_resolving_it_again(
     docs.mkdir(parents=True)
     (docs / "own.md").write_text("own notes", encoding="utf-8")
     publish_api_config(client.app, _knowledge_config(docs))
-    checked = knowledge_api.shared_knowledge_path
+    checked = shared_knowledge_path
 
     def check_then_swap(raw_path: str, runtime_paths: RuntimePaths) -> Path:
         root = checked(raw_path, runtime_paths)

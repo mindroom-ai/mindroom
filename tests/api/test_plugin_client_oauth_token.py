@@ -36,6 +36,7 @@ from mindroom.oauth.credential_lifecycle import (
     resolve_oauth_credential_context,
 )
 from mindroom.oauth.service import lookup_oauth_connect_token
+from mindroom.oauth.state import issue_opaque_oauth_state
 from mindroom.plugin_api import OAuthConnectionRequired, OAuthProviderError
 from mindroom.plugin_http import ClientUser, client_user_oauth_access_token
 from mindroom.runtime_resolution import resolve_agent_execution
@@ -297,7 +298,7 @@ def _record_store_opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 def _record_links_minted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Record the kind of each one-time OAuth link token minted from now on; each is still minted as it would be."""
     minted: list[str] = []
-    issue = oauth_service.issue_opaque_oauth_state
+    issue = issue_opaque_oauth_state
 
     def recording(runtime_paths: RuntimePaths, **fields: Any) -> str:  # noqa: ANN401 - the state's own fields
         minted.append(fields["kind"])

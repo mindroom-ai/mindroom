@@ -34,6 +34,7 @@ from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolS
 from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.provider import TextDelta as ProviderTextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
@@ -1310,7 +1311,7 @@ async def test_ticks_of_an_unchanged_reply_render_its_markdown_once(
 ) -> None:
     """Each 100 ms tick builds the reply's live state, so an unchanged reply reuses its rendered Markdown."""
     rendered: list[str] = []
-    render = streaming_module.visible_markdown
+    render = visible_markdown
 
     def counting(
         config: Config,

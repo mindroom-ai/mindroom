@@ -22,6 +22,7 @@ from mindroom.constants import (
     resolve_runtime_paths,
 )
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.durable_write import write_json_file_durable
 from mindroom.history import session_runs
 from mindroom.hooks import EnrichmentItem, render_enrichment_block
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError
@@ -411,7 +412,7 @@ async def test_a_retry_after_a_failed_progress_write_never_writes_a_note_twice(
     session = _thread("t1")
     first = _run("r1", session, T0 + 10)
     _seed(config, session, [first])
-    real_write = auto_flush.write_json_file_durable
+    real_write = write_json_file_durable
     failed = False
 
     def first_progress_write_fails(path: Path, payload: object, **kwargs: object) -> None:

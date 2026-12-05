@@ -936,7 +936,7 @@ def test_delivery_snapshot_read_runs_off_event_loop(
 ) -> None:
     """Blocking trigger-store snapshot reads should not run on the event loop."""
     to_thread_calls: list[str] = []
-    real_to_thread = external_triggers_api.asyncio.to_thread
+    real_to_thread = asyncio.to_thread
 
     async def record_to_thread(call: _NamedThreadCall, *args: object, **kwargs: object) -> object:
         to_thread_calls.append(call.__name__)
@@ -945,7 +945,7 @@ def test_delivery_snapshot_read_runs_off_event_loop(
     async def execute_external_trigger(**_kwargs: object) -> str:
         return "$matrix-event"
 
-    monkeypatch.setattr(external_triggers_api.asyncio, "to_thread", record_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", record_to_thread)
     monkeypatch.setattr("mindroom.api.external_triggers.execute_external_trigger", execute_external_trigger)
 
     response = _post_signed(trigger_api)
@@ -1253,7 +1253,7 @@ def test_webhook_delivery_records_last_fired_at_only_on_non_duplicate_success(
     assert first_fired_at is not None
 
     later = first_fired_at + 10
-    monkeypatch.setattr(external_triggers_api.time, "time", lambda: float(later))
+    monkeypatch.setattr(time, "time", lambda: float(later))
     duplicate = trigger_api.client.post(
         "/api/triggers/campground",
         content=body,

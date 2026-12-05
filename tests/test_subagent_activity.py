@@ -33,6 +33,7 @@ from mindroom.delegation.activity import (
     _SubagentActivity,
     _SubagentItem,
 )
+from mindroom.delegation.audit import record_child_event
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, SubagentPersona
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
@@ -1633,7 +1634,7 @@ async def test_observe_child_event_forwards_tool_progress_without_auditing(
 ) -> None:
     """`ToolProgress` updates the child's activity feed without writing transient events to the child audit."""
     audit_events: list[object] = []
-    orig_record = lifecycle.record_child_event
+    orig_record = record_child_event
 
     async def spy_record(audit: Any, event: Any) -> None:  # noqa: ANN401
         audit_events.append(event)

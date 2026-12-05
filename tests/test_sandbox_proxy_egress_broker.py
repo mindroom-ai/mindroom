@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import unquote, urlsplit
 
+import httpx
 import pytest
 
 import mindroom.egress_broker
@@ -166,7 +167,7 @@ def payloads(monkeypatch: pytest.MonkeyPatch, current_static_runner: None) -> li
 
     monkeypatch.setattr(sandbox_proxy_module, "lease_primary_worker_manager", lease)
     monkeypatch.setattr(_RecordingClient, "payloads", recorded, raising=False)
-    monkeypatch.setattr(sandbox_proxy_module.httpx, "Client", _RecordingClient)
+    monkeypatch.setattr(httpx, "Client", _RecordingClient)
     return recorded
 
 

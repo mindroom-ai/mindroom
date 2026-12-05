@@ -41,6 +41,7 @@ from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, ToolJobRuntime, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.output_files import finalize_tool_output_file
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolValue
@@ -541,8 +542,8 @@ async def test_wait_output_redirect_preserves_concurrent_sync_sibling_session_st
     sibling_started = threading.Event()
     finalize_entered = threading.Event()
     sibling_wrote = threading.Event()
-    original_read = consumption_module.read_result_payload
-    original_finalize = job_module.finalize_tool_output_file
+    original_read = read_result_payload
+    original_finalize = finalize_tool_output_file
 
     def sync_sibling() -> str:
         sibling_started.set()
@@ -622,8 +623,8 @@ async def test_collect_output_redirect_coalesces_chained_deltas_and_preserves_sy
     sibling_started = threading.Event()
     finalize_entered = threading.Event()
     sibling_wrote = threading.Event()
-    original_read = consumption_module.read_result_payload
-    original_finalize = job_module.finalize_tool_output_file
+    original_read = read_result_payload
+    original_finalize = finalize_tool_output_file
 
     def sync_sibling() -> str:
         sibling_started.set()

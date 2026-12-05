@@ -72,7 +72,6 @@ import mindroom.knowledge.refresh_scheduler as knowledge_refresh_scheduler_modul
 import mindroom.live_frames.subagents as subagent_frames_module
 import mindroom.managed_avatars as managed_avatars_module
 import mindroom.matrix.client_room_admin as client_room_admin_module
-import mindroom.matrix.rooms as matrix_rooms_module
 import mindroom.reply_turn.locked_turn as locked_turn_module
 import mindroom.reply_turn.request as reply_request_module
 import mindroom.response_runner as response_runner_module
@@ -115,8 +114,8 @@ from mindroom.dispatch_handoff import (
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.edit_regenerator import EditRegenerator
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-from mindroom.event_journal import reads as journal_reads
 from mindroom.event_journal import turn_rows
+from mindroom.event_journal.membership_state import claim_membership_epoch
 from mindroom.event_journal.models import (
     AdmissionResult,
     ConversationPage,
@@ -162,7 +161,7 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content
-from mindroom.matrix.client_room_admin import RoomJoinOutcome
+from mindroom.matrix.client_room_admin import RoomJoinOutcome, leave_room
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config, olm_store_dir
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -534,7 +533,7 @@ async def membership_epoch_is_active(store: PrincipalStore, room_id: str, epoch:
     """Probe the journal's row-locked active-membership predicate."""
     # This is deliberately white-box: production callers use higher-level store guards.
     return await store._backend.write(
-        lambda transaction: journal_reads.claim_membership_epoch(
+        lambda transaction: claim_membership_epoch(
             transaction,
             store._principal_id,
             room_id=room_id,
@@ -2465,7 +2464,7 @@ def install_runtime_journal_support(bot: RuntimeBot) -> RuntimeBot:
                     client.invited_rooms.pop(room_id, None)
             return joined
         if target_membership == "leave":
-            return await matrix_rooms_module.leave_room(client, room_id)
+            return await leave_room(client, room_id)
         msg = f"Unsupported test room membership target: {target_membership}"
         raise ValueError(msg)
 

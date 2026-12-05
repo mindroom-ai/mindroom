@@ -11,6 +11,7 @@ import asyncio
 import itertools
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -36,6 +37,7 @@ from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix import message_builder
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import (
@@ -656,7 +658,7 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
 
     loop_thread_id = threading.get_ident()
     format_thread_ids: list[int] = []
-    original_format = streaming_mod.format_message_with_mentions
+    original_format = format_message_with_mentions
 
     def recording_format(
         config: Config,
@@ -1139,7 +1141,7 @@ async def test_trace_only_progress_samples_the_clock_only_for_a_visible_body(con
         async with _progress_edits(config) as publish:
             await publish(StructuredStreamChunk(content=body))
             await gateway.wait_for_ops(1)
-            with patch("mindroom.streaming.time.time", wraps=streaming_mod.time.time) as clock:
+            with patch("mindroom.streaming.time.time", wraps=time.time) as clock:
                 await publish(StructuredStreamChunk(content=body, tool_trace=trace))
             assert clock.call_count == int(bool(body))
             if body:

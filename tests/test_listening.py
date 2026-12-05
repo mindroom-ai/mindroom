@@ -18,6 +18,7 @@ from structlog.testing import capture_logs
 
 from mindroom import ai as ai_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import TurnResult
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.config.main import Config
@@ -2010,7 +2011,7 @@ async def test_a_silent_turns_shell_offers_no_agent_cli(
     bot = _bot(config, runtime_paths, journal_store.principal("agent@scribe"))
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("")])})
     builds: list[object] = []
-    create_agent = ai_module.create_agent
+    create_agent = agents_create_agent
 
     def recording_create_agent(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - create_agent's own signature
         builds.append(kwargs["agent_cli_in_shell"])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -611,7 +612,7 @@ async def test_probe_captures_health_generation_before_thread_dispatch(
         return function(*args)  # type: ignore[operator]
 
     monkeypatch.setattr(embedder_health, "probe_embedder", fake_probe)
-    monkeypatch.setattr(embedder_health.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
 
     await check_embedder_health(_config(memory={"backend": "mem0"}), _runtime_paths(tmp_path), reason="reload")
 

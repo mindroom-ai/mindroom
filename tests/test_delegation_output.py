@@ -18,6 +18,7 @@ from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
+from mindroom.delegation.hooks import after_delegation
 from mindroom.delegation.state import DelegationState
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
@@ -250,7 +251,7 @@ async def test_failed_subagent_skips_explicit_output_path(
     agents = ScriptedAgents({"code": ScriptedModel([[Await(fail)]])})
     agents.install(monkeypatch)
     leader = DelegatingLeader(config, paths, identity, agents)
-    after = AsyncMock(wraps=delegation_execution.after_delegation)
+    after = AsyncMock(wraps=after_delegation)
     monkeypatch.setattr(delegation_execution, "after_delegation", after)
     runtime = await tool_job_runtime(tmp_path)
     instance = pin_background_tool_jobs(config, paths)

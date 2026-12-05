@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import sys
+import time
 from collections import OrderedDict, UserList
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ import pytest
 from PIL import Image
 
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
-from mindroom.desktop import macos_imageio, macos_input, macos_paste
+from mindroom.desktop import macos_imageio, macos_input, macos_paste, macos_skylight
 from mindroom.desktop.accessibility import (
     _MAX_ACCESSIBILITY_ELEMENTS,
     AccessibilityActionOutcomeUnknownError,
@@ -695,11 +696,11 @@ def test_triple_click_and_modifier_clicks_on_macos_input_and_provider(
             events.append({"pid": pid, **event})
 
     monkeypatch.setattr(macos_input, "_quartz", lambda: _FakeQuartz)
-    monkeypatch.setattr(macos_input.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(macos_input.macos_skylight, "set_integer_field", lambda *_a: False)
-    monkeypatch.setattr(macos_input.macos_skylight, "set_window_location", lambda *_a: False)
-    monkeypatch.setattr(macos_input.macos_skylight, "post_to_pid", lambda *_a, **_kw: False)
-    monkeypatch.setattr(macos_input.macos_skylight, "activate_without_raise", lambda *_a: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    monkeypatch.setattr(macos_skylight, "set_integer_field", lambda *_a: False)
+    monkeypatch.setattr(macos_skylight, "set_window_location", lambda *_a: False)
+    monkeypatch.setattr(macos_skylight, "post_to_pid", lambda *_a, **_kw: False)
+    monkeypatch.setattr(macos_skylight, "activate_without_raise", lambda *_a: False)
 
     # Background triple-click with cmd + shift.
     macos_input.click_background(
@@ -834,13 +835,13 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
         monkeypatch.setattr("mindroom.desktop.provider._macos_input_target", Mock(return_value=(42, 88, state.window)))
         monkeypatch.setattr(macos_input, "_quartz", Mock())
         monkeypatch.setattr(macos_input, "_post_pid_mouse", post)
-        monkeypatch.setattr(macos_input.macos_skylight, "activate_without_raise", Mock())
+        monkeypatch.setattr(macos_skylight, "activate_without_raise", Mock())
 
         def sleep(delay: float) -> None:
             if delay == (0.05 if interrupt_at == "activation" else 0.015):
                 bridge._user_interrupted_event.set()
 
-        monkeypatch.setattr(macos_input.time, "sleep", sleep)
+        monkeypatch.setattr(time, "sleep", sleep)
     else:
         post.side_effect = pytest.fail.Exception("Esc should prevent pointer dispatch")
         pointer_method = "_scroll_input" if action == "scroll_element" else "_click_point"
@@ -1297,7 +1298,7 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
 ) -> None:
     """Rich paste converts md/html, writes both HTML and plain text, sends Cmd+V, and restores prior clipboard."""
     sleeps: list[float] = []
-    monkeypatch.setattr(macos_paste.time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
 
     prior_item = _FakePasteboardItem({"public.utf8-plain-text": b"user clipboard", "public.png": b"\x89PNG"})
     pb = _FakePasteboard([prior_item])
@@ -1376,7 +1377,7 @@ def test_rich_paste_concealed_items_write_exception_and_single_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Paste skips concealed/transient restores, restores after write failure, and runs the pre-send guard once."""
-    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _s: None)
 
     # Concealed/transient password-manager clipboard items must NEVER be restored after paste.
@@ -1915,7 +1916,7 @@ def inactive_editor(
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_a, **_kw: 7)
-    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     saved = {"public.utf8-plain-text": b"original clipboard"}
     pb = _FakePasteboard([_FakePasteboardItem(saved)])
     _install_fake_pasteboard(monkeypatch, pb)
@@ -2116,7 +2117,7 @@ def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopP
         "mindroom.desktop.provider._macos_input_target",
         resolve_panel,
     )
-    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     _install_fake_pasteboard(monkeypatch, _FakePasteboard([]))
 
     provider = object.__new__(PyAutoGuiDesktopProvider)

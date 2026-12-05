@@ -2,7 +2,10 @@
 
 import asyncio
 import copy
+import importlib
 import json
+import shutil
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -22,20 +25,26 @@ import jwt
 import pytest
 import yaml
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from mindroom import constants, frontend_assets
 from mindroom.agent_cli.session import TurnToolRegistry
-from mindroom.api import auth, config_lifecycle, frontend, homeassistant_integration, main, worker_responses
+from mindroom.api import auth, config_lifecycle, frontend, homeassistant_integration, main
 from mindroom.api import sandbox_runner as sandbox_runner_api
 from mindroom.api import tools as tools_api
 from mindroom.api import workers as workers_api
 from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth_user import AuthSource, AuthUser
 from mindroom.api.credentials_target import RequestCredentialsTarget
+from mindroom.api.worker_responses import (
+    SandboxWorkerCleanupResponse,
+    SandboxWorkerListResponse,
+    serialize_sandbox_worker_response,
+)
 from mindroom.commands.config_commands import apply_config_change
-from mindroom.config.load_attempt import ConfigLoad
+from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
 from mindroom.config.main import Config, dashboard_config_schema, iter_config_validation_messages
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import (
@@ -84,11 +93,12 @@ TEST_WORKER_AUTH = "token"
 
 def test_worker_api_modules_share_response_dtos_and_serializer() -> None:
     """Primary and sandbox worker APIs should share the worker response contract."""
-    assert worker_responses.SandboxWorkerListResponse is sandbox_runner_api.SandboxWorkerListResponse
-    assert worker_responses.SandboxWorkerCleanupResponse is sandbox_runner_api.SandboxWorkerCleanupResponse
-    assert workers_api.serialize_sandbox_worker_response is sandbox_runner_api.serialize_sandbox_worker_response
+    for router in (sandbox_runner_api.router, workers_api.router):
+        response_models = {route.name: route.response_model for route in router.routes if isinstance(route, APIRoute)}
+        assert response_models["list_workers"] is SandboxWorkerListResponse
+        assert response_models["cleanup_idle_workers"] is SandboxWorkerCleanupResponse
 
-    serialized_worker = workers_api.serialize_sandbox_worker_response(
+    serialized_worker = serialize_sandbox_worker_response(
         WorkerHandle(
             worker_id="worker-1",
             worker_key="worker-key",
@@ -245,7 +255,7 @@ def test_init_supabase_auth_raises_when_auto_install_disabled(
         install_calls.append(extra_name)
         return False
 
-    monkeypatch.setattr(auth.importlib, "import_module", _missing_supabase)
+    monkeypatch.setattr(importlib, "import_module", _missing_supabase)
     monkeypatch.setattr(auth, "auto_install_enabled", lambda _runtime_paths: False)
     monkeypatch.setattr(tool_dependencies, "_auto_install_optional_extra", _auto_install)
 
@@ -268,7 +278,7 @@ def test_init_supabase_auth_raises_when_auto_install_fails(monkeypatch: pytest.M
         install_calls.append(extra_name)
         return False
 
-    monkeypatch.setattr(auth.importlib, "import_module", _missing_supabase)
+    monkeypatch.setattr(importlib, "import_module", _missing_supabase)
     monkeypatch.setattr(auth, "auto_install_enabled", lambda _runtime_paths: True)
     monkeypatch.setattr(tool_dependencies, "_auto_install_optional_extra", _auto_install)
 
@@ -306,7 +316,7 @@ def test_init_supabase_auth_retries_import_after_auto_install(
         install_calls.append(extra_name)
         return True
 
-    monkeypatch.setattr(auth.importlib, "import_module", import_module)
+    monkeypatch.setattr(importlib, "import_module", import_module)
     monkeypatch.setattr(tool_dependencies, "_auto_install_optional_extra", auto_install)
 
     supabase_auth = auth._init_supabase_auth(runtime_paths, _supabase_settings("https://supabase.test", "anon-key"))
@@ -342,7 +352,7 @@ async def test_validate_supabase_token_catches_supabase_auth_errors(
         assert module_name == "supabase_auth.errors"
         return SimpleNamespace(AuthError=_FakeAuthError)
 
-    monkeypatch.setattr(auth.importlib, "import_module", _fake_import_module)
+    monkeypatch.setattr(importlib, "import_module", _fake_import_module)
     auth_state = auth.ApiAuthState(
         runtime_paths=_runtime_paths(tmp_path),
         settings=auth._ApiAuthSettings(
@@ -437,9 +447,9 @@ def test_ensure_frontend_dist_dir_builds_repo_checkout(
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_SOURCE_DIR", frontend_source_dir)
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_DIST_DIR", frontend_dist_dir)
     monkeypatch.setattr(frontend_assets, "_FRONTEND_BUILD_ATTEMPTED", False)
-    monkeypatch.setattr(frontend_assets.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None)
     monkeypatch.setattr(frontend_assets, "_installed_bun_version", lambda _bun: "1.4.3")
-    monkeypatch.setattr(frontend_assets.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
 
     assert frontend_assets.ensure_frontend_dist_dir(_runtime_paths(tmp_path)) == frontend_dist_dir
     assert commands == [
@@ -462,9 +472,9 @@ def test_ensure_frontend_dist_dir_names_the_bun_version_the_lockfile_needs(
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_SOURCE_DIR", frontend_source_dir)
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_DIST_DIR", frontend_source_dir / "dist")
     monkeypatch.setattr(frontend_assets, "_FRONTEND_BUILD_ATTEMPTED", False)
-    monkeypatch.setattr(frontend_assets.shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bun" if name == "bun" else None)
     monkeypatch.setattr(frontend_assets, "_installed_bun_version", lambda _bun: "1.3.14")
-    monkeypatch.setattr(frontend_assets.subprocess, "run", lambda command, **_kwargs: commands.append(command))
+    monkeypatch.setattr(subprocess, "run", lambda command, **_kwargs: commands.append(command))
 
     with pytest.raises(RuntimeError, match=r"needs Bun 1\.4 or newer, but /usr/bin/bun is Bun 1\.3\.14"):
         frontend_assets.ensure_frontend_dist_dir(_runtime_paths(tmp_path))
@@ -484,7 +494,7 @@ def test_ensure_frontend_dist_dir_respects_disable_flag(
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_SOURCE_DIR", frontend_source_dir)
     monkeypatch.setattr(frontend_assets, "_REPO_FRONTEND_DIST_DIR", frontend_source_dir / "dist")
     monkeypatch.setattr(frontend_assets, "_FRONTEND_BUILD_ATTEMPTED", False)
-    monkeypatch.setattr(frontend_assets.shutil, "which", lambda _name: "/usr/bin/bun")
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/bun")
 
     assert (
         frontend_assets.ensure_frontend_dist_dir(
@@ -655,7 +665,7 @@ def test_load_config_into_app_discards_stale_results_after_runtime_swap(tmp_path
     )
     started = threading.Event()
     allow_finish = threading.Event()
-    original_load_attempt = config_lifecycle.load_config_attempt
+    original_load_attempt = load_config_attempt
 
     def _fake_load_attempt(runtime_paths: constants.RuntimePaths) -> ConfigLoad:
         if runtime_paths == first_runtime:
@@ -773,7 +783,7 @@ async def test_worker_cleanup_loop_uses_current_runtime_after_runtime_swap(
     main.initialize_api_app(main.app, first_runtime)
     monkeypatch.setattr(main, "worker_cleanup_interval_seconds", lambda _runtime_paths: 0.01)
     monkeypatch.setattr(main, "_cleanup_workers_once", _fake_cleanup)
-    monkeypatch.setattr(main.asyncio, "to_thread", _fake_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", _fake_to_thread)
 
     await main._worker_cleanup_loop(
         stop_event,

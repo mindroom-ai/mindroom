@@ -6,6 +6,7 @@ import asyncio
 import re
 import sys
 import threading
+import time
 from collections import OrderedDict, UserList
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
@@ -2177,11 +2178,10 @@ class _TestPasteboard:
 
 def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """PyAutoGuiDesktopProvider.paste aborts before Cmd+V when Esc fires and restores NSPasteboard immediately."""
-    from mindroom.desktop import macos_paste  # noqa: PLC0415
     from mindroom.desktop.os_safety import UserInterruptedError  # noqa: PLC0415
 
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     fake_pyautogui = SimpleNamespace(
         FAILSAFE=True,
         PAUSE=0.0,

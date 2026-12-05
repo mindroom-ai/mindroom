@@ -135,7 +135,7 @@ def _hold_job_outcomes(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
     A job that finished before its caller's wait looked would return its result inline instead.
     """
     reply_returned = threading.Event()
-    encode = execution.encode_result_payload
+    encode = encode_result_payload
 
     def held(payload: ToolResultPayload) -> dict[str, object]:
         assert reply_returned.wait(JOB_TEST_TIMEOUT)

@@ -84,7 +84,7 @@ from mindroom.providers.openai import build as openai_build
 from mindroom.providers.openai.build import ProviderRuntime, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.chat_wire import ChatStream, ChatWire
-from mindroom.providers.openai.codex_auth import CODEX_BASE_URL
+from mindroom.providers.openai.codex_auth import CODEX_BASE_URL, borrow_codex_key
 from mindroom.providers.openai.errors import provider_error
 from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
@@ -2151,7 +2151,7 @@ async def test_codex_cache_routing_checks_the_account_at_assessment_and_borrow(
     login("account-b")
     assert assess_request_prompt_cache(built.adapter, followup, now=1001).reason == "routing_mismatch"
 
-    borrow = openai_build.borrow_codex_key
+    borrow = borrow_codex_key
 
     def switch_login(*, codex_home: str | Path | None) -> tuple[str, str | None]:
         login("account-b")

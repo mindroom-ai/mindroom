@@ -57,6 +57,7 @@ from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, current_call
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
@@ -185,18 +186,17 @@ async def test_response_direct_cli_parity(tmp_path, monkeypatch, function) -> No
         hooks.append((call.function.name, "after"))
         return result
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name, *args, **kwargs):
         if name != "calculator":
             return original(name, *args, **kwargs)
         return Toolkit(name="calculator", tools=[sync, asynchronous, generator, async_generator])
 
-    monkeypatch.setattr(toolkit_builder, "get_tool_by_name", build)
     # The build's tool policy, which runs around every call the reply makes, natively or through Bash.
     monkeypatch.setattr(agents, "build_tool_hook_middleware", lambda *_args, **_kwargs: hook)
     shell = ProtocolShell(runtime.orchestrator.agent_cli_registry)
-    install_scripted_shell(monkeypatch, shell.run_shell_command)
+    install_scripted_shell(monkeypatch, shell.run_shell_command, build_tool=build)
     provider = ScriptedProvider()
     provider.install(monkeypatch)
     identity = runtime.execution_identity
@@ -349,11 +349,11 @@ def response_harness(tmp_path, monkeypatch) -> SimpleNamespace:
         ),
     )
     shell = ProtocolShell(runtime.orchestrator.agent_cli_registry)
-    install_scripted_shell(monkeypatch, shell.run_shell_command)
+    build_tool = install_scripted_shell(monkeypatch, shell.run_shell_command)
     provider = ScriptedProvider()
     provider.install(monkeypatch)
 
-    h = SimpleNamespace(runtime=runtime, shell=shell, provider=provider)
+    h = SimpleNamespace(runtime=runtime, shell=shell, provider=provider, build_tool=build_tool)
 
     async def respond(steps, *, mode="minimal", prompt="release parity", knowledge=None):
         runtime = h.runtime
@@ -682,7 +682,7 @@ async def test_authored_confirmation_actual_owner_rechecks_effect_boundary(
     h = response_harness
     effects = []
     decisions = []
-    original = toolkit_builder.get_tool_by_name
+    original = h.build_tool
     h.runtime.config.agents["helper"].tools = ["shell", "calculator"]
     current_config = h.runtime.config
     function_allowed = True

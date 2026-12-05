@@ -28,6 +28,7 @@ from mindroom.desktop.native_config import (
     native_config_path,
     save_native_config,
 )
+from mindroom.durable_write import write_json_file_durable
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
@@ -182,7 +183,7 @@ def test_simultaneous_app_and_terminal_saves_have_one_winner(tmp_path: Path, mon
     from mindroom.desktop import native_config  # noqa: PLC0415
 
     path = native_config_path(tmp_path)
-    original_write = native_config.write_json_file_durable
+    original_write = write_json_file_durable
     ready = threading.Barrier(2)
 
     def slow_write(*args: object, **kwargs: object) -> None:

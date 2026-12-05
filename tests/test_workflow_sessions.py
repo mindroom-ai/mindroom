@@ -17,6 +17,7 @@ import mindroom.workflow as workflow_sdk
 from mindroom.constants import subagent_sessions_dir
 from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.hooks import before_delegation
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
@@ -435,7 +436,7 @@ async def test_session_turn_delegation_hooks_receive_turn_message_not_session_na
 ) -> None:
     """Delegation hooks see the turn's actual text while child job display labels stay the session name."""
     seen: list[tuple[str, dict[str, object]]] = []
-    original = delegation_execution.before_delegation
+    original = before_delegation
 
     async def record(**call: object) -> object:
         seen.append((str(call["tool_name"]), dict(call["arguments"])))  # type: ignore[call-overload]

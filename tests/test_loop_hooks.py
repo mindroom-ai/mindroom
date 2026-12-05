@@ -18,6 +18,8 @@ from mindroom.ai_runtime import (
     reply_ended_for_follow_up,
 )
 from mindroom.config.main import Config
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
+from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -290,8 +292,8 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
     scopes: list[HistoryScope] = []
     native_scopes: list[HistoryScope] = []
     native_session_runs: list[list[Any]] = []
-    real_compaction_hook = loop_hooks.mid_turn_compaction_hook
-    real_native_hook = loop_hooks.native_compaction_after_turn_hook
+    real_compaction_hook = mid_turn_compaction_hook
+    real_native_hook = native_compaction_after_turn_hook
 
     def capture_compaction_hook(**kwargs: Any) -> BeforeRequestHook:  # noqa: ANN401
         scopes.append(kwargs["scope"])

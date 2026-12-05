@@ -22,6 +22,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import run_delegated_child_response
 from mindroom.ai_runtime import EMPTY_RESPONSE_NOTICE, queued_message_signal_context
 from mindroom.approval.response import require_ordered_pause_presentation
@@ -262,7 +263,7 @@ async def test_a_child_resume_whose_session_is_gone_stops_before_rebuilding_the_
 
         monkeypatch.setattr(ConversationStore, "load_session", child_session_gone)
         built: list[str] = []
-        create_agent = execution.create_agent
+        create_agent = agents_create_agent
 
         def recorded_build(agent_name: str, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             built.append(agent_name)

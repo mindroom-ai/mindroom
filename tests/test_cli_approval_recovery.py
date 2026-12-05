@@ -28,9 +28,11 @@ from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, RELOAD_STOPPED, CliAuthenticationError, TurnToolRegistry
+from mindroom.agent_cli.shell_access import agent_cli_shell_env
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
+from mindroom.ai import stream_agent_response as ai_stream_agent_response
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
@@ -299,7 +301,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     model = ScriptedModel([answer("Recovered with knowledge.")])
     install_model_providers(monkeypatch, {"default": model})
     resumed_counts = []
-    real_shell_env = response_owner.agent_cli_shell_env
+    real_shell_env = agent_cli_shell_env
 
     def shell_env(config, runtime_paths, agent_name, token, *, headless_base_url=None):
         # The resumed response issues its grant with the remaining continuation budget.
@@ -384,7 +386,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     )
     execution = _approval_execution(tmp_path, runtime, monkeypatch, knowledge)
     run_ids = []
-    stream_agent_response = approval_execution.stream_agent_response
+    stream_agent_response = ai_stream_agent_response
     monkeypatch.setattr(
         approval_execution,
         "stream_agent_response",
@@ -2055,7 +2057,7 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     )
     update_pruned_tool_outputs(store, session=session, add_ids=[result_message.id])
     cli_recovery_reads = []
-    prepare = cli_approval_recovery.prepare_minimal_catalog
+    prepare = prepare_minimal_catalog
 
     async def observe_recovered_catalog(*args, **kwargs):
         catalog = await prepare(*args, **kwargs)

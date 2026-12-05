@@ -525,7 +525,7 @@ async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elem
     # End-to-end capture_snapshot falls back to SNAPSHOT_JS instead of returning 0 elements
     detached = False
     tab = BrowserTabState(target_id="tab-timeout", page=page)
-    orig = ps.capture_cdp_ax_snapshot
+    orig = capture_cdp_ax_snapshot
 
     async def _fast_timeout_cdp(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         return await orig(*args, **kwargs, main_frame_timeout_s=0.05, per_frame_timeout_s=0.05, total_timeout_s=0.1)
@@ -846,8 +846,8 @@ async def test_cdp_snapshot_offloads_cpu_work_to_thread_and_bounds_detach_timeou
     loop_thread_id = threading.get_ident()
     index_thread_ids: list[int] = []
     extract_thread_ids: list[int] = []
-    orig_index = bas.index_dom_snapshot_documents
-    orig_extract = bas.extract_ax_elements
+    orig_index = index_dom_snapshot_documents
+    orig_extract = extract_ax_elements
 
     def _wrapped_index(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         index_thread_ids.append(threading.get_ident())
@@ -1646,7 +1646,7 @@ async def test_large_dom_snapshot_exceeding_node_cap_skips_indexing_and_ax_tree(
     """When DOMSnapshot reports more than _MAX_CDP_AX_DOM_NODES nodes, skip indexing and getFullAXTree."""
     called_methods: list[str] = []
     index_called = False
-    orig_index = bas.index_dom_snapshot_documents
+    orig_index = index_dom_snapshot_documents
 
     def _spy_index(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         nonlocal index_called

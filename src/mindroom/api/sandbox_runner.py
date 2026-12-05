@@ -57,12 +57,14 @@ from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.config.yaml_includes import load_yaml_config_source
+from mindroom.constants import EXECUTION_ENV_TOOL_NAMES
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.file_access import agent_file_access
 from mindroom.logging_config import get_logger
 from mindroom.media_delivery import view_agent_image
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.runtime_env_policy import (
+    CONTROL_STATE_PATH_ENV,
     CREDENTIALS_ENCRYPTION_KEY_ENV,
     KUBERNETES_POD_LIMIT_ENV_NAMES,
     SANDBOX_RUNTIME_ENV_BY_KEY,
@@ -289,7 +291,7 @@ def _committed_startup_runtime_paths(startup_runtime_paths: RuntimePaths) -> Run
     # Runners never use the credential encryption key, so scrub one passed against the docs before tool code runs.
     _startup_secret_from_env(CREDENTIALS_ENCRYPTION_KEY_ENV)
     process_env = dict(startup_runtime_paths.process_env)
-    process_env.pop(constants.CONTROL_STATE_PATH_ENV, None)
+    process_env.pop(CONTROL_STATE_PATH_ENV, None)
     # Every runner is in runner mode, which keeps the primary's environment-declared credentials out of it.
     runner_mode = {SANDBOX_RUNTIME_ENV_BY_KEY["runner_mode"]: "true"}
     if sandbox_exec.runner_uses_dedicated_worker(startup_runtime_paths):
@@ -318,10 +320,10 @@ def _committed_startup_runtime_paths(startup_runtime_paths: RuntimePaths) -> Run
         process_env=process_env,
     )
     resolved_process_env = {**resolved_runtime_paths.process_env, **runner_mode}
-    resolved_process_env.pop(constants.CONTROL_STATE_PATH_ENV, None)
+    resolved_process_env.pop(CONTROL_STATE_PATH_ENV, None)
     env_file_values = dict(startup_runtime_paths.env_file_values)
     env_file_values.update(resolved_runtime_paths.env_file_values)
-    env_file_values.pop(constants.CONTROL_STATE_PATH_ENV, None)
+    env_file_values.pop(CONTROL_STATE_PATH_ENV, None)
     return constants.RuntimePaths(
         config_path=resolved_runtime_paths.config_path,
         config_dir=resolved_runtime_paths.config_dir,
@@ -628,7 +630,7 @@ def _request_runtime_overrides(call: _ExecuteCall) -> dict[str, object]:
 def _subprocess_credential_overrides(call: _ExecuteCall) -> dict[str, Any]:
     """Preload persisted execution-tool config before serializing a keyless child runtime."""
     request, route = call.request, call.route
-    if request.tool_name not in sandbox_exec.EXECUTION_ENV_TOOL_NAMES:
+    if request.tool_name not in EXECUTION_ENV_TOOL_NAMES:
         return call.credential_overrides
     if sandbox_exec.runner_uses_dedicated_worker(route.runtime_paths):
         return call.credential_overrides
@@ -1267,7 +1269,7 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
     call_environment.update(dict.fromkeys(removed_names))
     try:
         trusted_overlay = sandbox_env_assembly.build_request_execution_env(
-            request_workspace=route.workspace if request.tool_name in sandbox_exec.EXECUTION_ENV_TOOL_NAMES else None,
+            request_workspace=route.workspace if request.tool_name in EXECUTION_ENV_TOOL_NAMES else None,
             prepared=prepared,
             execution_env=execution_env,
             sandbox=request.sandbox,
@@ -1278,7 +1280,7 @@ def _prepare_execute_request(call: _ExecuteCall) -> _PreparedSandboxRequestConte
     effective_runtime_paths = sandbox_exec.tool_runtime_paths_with_request_env(
         runtime_paths,
         execution_env,
-        include_base_execution_env=request.tool_name not in sandbox_exec.EXECUTION_ENV_TOOL_NAMES,
+        include_base_execution_env=request.tool_name not in EXECUTION_ENV_TOOL_NAMES,
         trusted_env_overlay=trusted_overlay,
         sandbox=request.sandbox,
     )
@@ -2249,7 +2251,7 @@ def _validated_execute_request(request: ExecuteRequest, *, tool_metadata: Mappin
             )
         except ToolConfigOverrideError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if request.execution_env and request.tool_name not in sandbox_exec.EXECUTION_ENV_TOOL_NAMES:
+    if request.execution_env and request.tool_name not in EXECUTION_ENV_TOOL_NAMES:
         raise HTTPException(status_code=400, detail="execution_env is only supported for execution tools.")
     if request.extra_env_passthrough is not None and request.tool_name != "shell":
         raise HTTPException(status_code=400, detail="extra_env_passthrough is only supported for shell.")

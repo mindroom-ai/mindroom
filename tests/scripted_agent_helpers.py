@@ -14,6 +14,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.llm.provider import TextDelta
 from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.session_storage.store import persist_to as store_persist_to
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.events import FailedReply
@@ -209,7 +210,7 @@ class ProcessCrash(BaseException):
 
 def crash_after_first_terminal_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """End the process with ``ProcessCrash`` right after the first terminal record a run hands over is stored."""
-    store_persist = run_storage.persist_to
+    store_persist = store_persist_to
     crashed = False
 
     def persist_to(*args: Any, **kwargs: Any) -> Callable[[AnyRunRecord], Awaitable[None]]:  # noqa: ANN401

@@ -1211,7 +1211,7 @@ async def test_update_config_waits_for_shared_lock_before_plugin_aware_loading(
         to_thread_started.set()
         return await real_to_thread(*args, **kwargs)
 
-    monkeypatch.setattr(lifecycle_module.asyncio, "to_thread", observed_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", observed_to_thread)
     load_config_mock = MagicMock(return_value=published_config_load(new_config))
     lifecycle = make_config_reload_lifecycle(
         test_runtime_paths(tmp_path),
@@ -1261,7 +1261,7 @@ async def test_reload_that_loses_to_a_dashboard_save_adopts_nothing_and_stays_pe
         "models": {"default": {"provider": "openai", "id": "test-model"}},
         "agents": {"agent1": {"display_name": "Saved From Dashboard"}},
     }
-    real_load_attempt = api_config_lifecycle.load_config_attempt
+    real_load_attempt = load_config_attempt
 
     def load_then_lose_to_dashboard_save(paths: object) -> object:
         attempt = real_load_attempt(paths)
@@ -1299,7 +1299,7 @@ async def test_one_edit_is_loaded_once_and_the_dashboard_holds_the_config_the_ru
     current_config = load_config(runtime_paths)
     api_app = FastAPI()
     initialize_api_app(api_app, runtime_paths)
-    real_load_attempt = api_config_lifecycle.load_config_attempt
+    real_load_attempt = load_config_attempt
     load_attempts: list[object] = []
 
     def counted_load_attempt(paths: object) -> object:

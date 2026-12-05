@@ -275,7 +275,7 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
     interval = approval_manager._DEADLINE_SWEEP_SECONDS
     try:
         with (
-            patch.object(approval_manager.asyncio, "sleep", gated_sleep),
+            patch.object(asyncio, "sleep", gated_sleep),
             patch.object(manager, "recover_cards_on_startup", new_callable=AsyncMock) as recover,
             patch.object(manager, "_worker", return_value=worker),
         ):
@@ -427,7 +427,7 @@ async def test_changed_device_recovery_finds_the_exact_terminal_approval_edit() 
         attempted=True,
         sending_device_id="OLDDEVICE",
     )
-    physical_content = approval_transport.build_matrix_edit_content(
+    physical_content = build_matrix_edit_content(
         "$approval-card",
         dict(claimed.payload),
     )
@@ -560,7 +560,7 @@ async def test_action_delivery_resolver_retries_an_unreadable_exact_card() -> No
     )
     transport = approval_transport_for_test(lambda name: router if name == "router" else None)
 
-    with pytest.raises(approval_transport.ToolApprovalTransportError, match="could not verify"):
+    with pytest.raises(ToolApprovalTransportError, match="could not verify"):
         await transport.resolve_approval_action_delivery("!room:localhost", "$approval")
 
 

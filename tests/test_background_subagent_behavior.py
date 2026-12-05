@@ -28,9 +28,12 @@ from mindroom.delegation import lifecycle as delegation_lifecycle
 from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.activity import ActivityFeed
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.hooks import before_delegation as hooks_before_delegation
+from mindroom.delegation.lifecycle import reserve_child_turn
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.sessions import SUBAGENT_BUSY, SubagentSessionError
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, TERMINAL_CHILD_STATUSES
+from mindroom.delegation.targets import resolve_follow_up_target
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey, tool_job_run_id
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.replies import ReplyStopped
@@ -665,7 +668,7 @@ async def test_a_continued_subagent_is_told_its_calls_when_its_history_limits_le
     config = delegating_config(child_tools=[PROBE_TOOL])
     config.agents["code"].max_tool_calls_from_history = 0
     hooked: list[dict] = []
-    before_delegation = delegation_execution.before_delegation
+    before_delegation = hooks_before_delegation
 
     async def hook(**call: Any) -> object:  # noqa: ANN401
         hooked.append(call["arguments"])
@@ -1371,7 +1374,7 @@ async def test_a_subagent_is_busy_while_its_job_has_yet_to_reserve_the_continuat
     started, held = _held_child()
     conversation = _Conversation(tmp_path, monkeypatch)
     await conversation.open(held, answer("Continued"), answer("Manual turn ran"))
-    reserve, reserving, release = delegation_execution.reserve_child_turn, asyncio.Event(), asyncio.Event()
+    reserve, reserving, release = reserve_child_turn, asyncio.Event(), asyncio.Event()
 
     async def reserve_late(*args: object, **kwargs: object) -> None:
         reserving.set()
@@ -1926,8 +1929,8 @@ async def test_two_follow_ups_to_one_subagent_in_one_step_run_once(
 ) -> None:
     """Of two follow-ups to one subagent in one step, the one whose job finds the other's turn running fails as busy."""
     both_resolved, release = asyncio.Barrier(2), asyncio.Event()
-    resolve = delegate_tools.resolve_follow_up_target
-    reserve = delegation_execution.reserve_child_turn
+    resolve = resolve_follow_up_target
+    reserve = reserve_child_turn
 
     async def resolve_together(
         arguments: Mapping[str, object],

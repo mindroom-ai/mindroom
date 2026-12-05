@@ -39,6 +39,7 @@ import mindroom.tool_system.sandbox_proxy as sandbox_proxy_module
 import mindroom.tool_system.worker_proxy_client as worker_proxy_client_module
 import mindroom.tools  # noqa: F401
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_shell_env
+from mindroom.api import sandbox_worker_prep
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.browser.call_limit import browser_request_budget_seconds
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
@@ -103,9 +104,11 @@ from mindroom.tool_system.toolkits import (
     toolkit_functions,
 )
 from mindroom.tool_system.worker_proxy_client import (
+    WorkerCallCancellation,
     WorkerProxyClientConfig,
     _WorkerHttpError,
     execute_worker_proxy_request,
+    to_json_compatible,
 )
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
@@ -663,13 +666,13 @@ def _runner_routes_responder(runner_runtime_paths: RuntimePaths) -> Callable[[st
     def responder(url: str, payload: dict[str, Any]) -> object:
         if url.endswith("/leases"):
             lease_request = LeaseRequest.model_validate(payload)
-            lease = sandbox_runner_module.sandbox_worker_prep.create_credential_lease(
+            lease = sandbox_worker_prep.create_credential_lease(
                 **lease_request.model_dump(exclude={"protocol"}),
             )
             return {"lease_id": lease.lease_id, "expires_at": lease.expires_at, "max_uses": lease.uses_remaining}
         request = ExecuteRequest.model_validate(payload)
         credential_overrides = (
-            sandbox_runner_module.sandbox_worker_prep.consume_credential_lease(
+            sandbox_worker_prep.consume_credential_lease(
                 request.lease_id,
                 tool_name=request.tool_name,
                 function_name=request.function_name,
@@ -753,7 +756,7 @@ def test_cancelled_dedicated_worker_call_stops_at_that_worker() -> None:
         last_used_at=0.0,
         created_at=0.0,
     )
-    cancellation = sandbox_proxy_module.WorkerCallCancellation()
+    cancellation = WorkerCallCancellation()
     manager = _TrackingWorkerManager()
     last_post: dict[str, Any] = {}
     client_class = _recording_client_class(captured=last_post, captured_calls=calls, responder=responder)
@@ -1087,7 +1090,7 @@ def test_sandbox_runner_executes_wrapper_before_to_json_compatible(tmp_path: Pat
     )
 
     result = entrypoint(mindroom_output_path="runner/result.json")
-    proxy_result = sandbox_runner_module.to_json_compatible(result)
+    proxy_result = to_json_compatible(result)
 
     assert marker in (tmp_path / "runner/result.json").read_text(encoding="utf-8")
     assert marker not in str(proxy_result)
@@ -1655,7 +1658,7 @@ async def test_worker_redirect_uses_agent_workspace_not_worker_scratch(tmp_path:
     worker_key = resolve_worker_key("shared", execution_identity, agent_name="general")
     worker_paths = local_worker_state_paths_for_root(tmp_path / "worker-scratch")
     worker_paths.workspace.mkdir(parents=True, exist_ok=True)
-    prepared_worker = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared_worker = sandbox_worker_prep.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key=worker_key,
@@ -6640,7 +6643,7 @@ async def test_worker_call_cancelled_before_dispatch_is_never_sent(monkeypatch: 
     release = threading.Event()
     finished = threading.Event()
     worker_route = sandbox_proxy_module._worker_route_with_sandbox
-    execute = sandbox_proxy_module.execute_worker_proxy_request
+    execute = execute_worker_proxy_request
 
     def slow_routing(**kwargs: object) -> object:
         preparing.set()
@@ -8551,7 +8554,7 @@ def test_open_worker_http_client_caches_default_ssl_context(
         created_contexts.append(ctx)
         return ctx
 
-    monkeypatch.setattr(worker_proxy_client_module.httpx, "create_ssl_context", _tracking_create_ssl_context)
+    monkeypatch.setattr(httpx, "create_ssl_context", _tracking_create_ssl_context)
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 

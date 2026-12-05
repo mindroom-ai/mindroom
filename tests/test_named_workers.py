@@ -33,6 +33,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_function
+from mindroom.tool_system.worker_proxy_client import execute_worker_proxy_request
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     pinned_worker_kind,
@@ -1882,7 +1883,7 @@ async def test_sandboxed_shell_proxy_strips_all_trust_surfaces_including_followu
 
     posts = _route_through(monkeypatch, backend)
     captured_lease_args: list[tuple[object, object]] = []
-    real_execute = sandbox_proxy_module.execute_worker_proxy_request
+    real_execute = execute_worker_proxy_request
 
     def _spy_execute(**kwargs: Any) -> object:  # noqa: ANN401
         captured_lease_args.append((kwargs["credentials_manager"], kwargs["worker_grantable_credentials"]))

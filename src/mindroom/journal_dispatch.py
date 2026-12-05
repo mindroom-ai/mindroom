@@ -40,11 +40,7 @@ from mindroom.event_journal.models import (
     SemanticConsumer,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix.journal_ingress import (
-    TEXTUAL_MESSAGE_EVENT_TYPE,
-    JournalCorruptionError,
-    parse_journal_event,
-)
+from mindroom.matrix.journal_ingress import JournalCorruptionError, parse_journal_event
 from mindroom.matrix.media import MATRIX_MEDIA_EVENT_TYPES, MatrixMediaEvent
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.pending_event_worker import PendingEventWorker
@@ -599,7 +595,7 @@ async def _run_workflow_event(dispatcher: JournalDispatcher, room: nio.MatrixRoo
 
 
 _BINDINGS: dict[EventKind, _Binding] = {
-    EventKind.MESSAGE: _Binding(TEXTUAL_MESSAGE_EVENT_TYPE, _turn_backed(lambda c: c.on_message)),
+    EventKind.MESSAGE: _Binding(nio.RoomMessageFormatted, _turn_backed(lambda c: c.on_message)),
     EventKind.MEDIA: _Binding(MATRIX_MEDIA_EVENT_TYPES, _turn_backed(lambda c: c.on_media)),
     EventKind.SCHEDULE_TRIGGER: _Binding(
         nio.UnknownEvent,

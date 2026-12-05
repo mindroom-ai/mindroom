@@ -71,6 +71,7 @@ from mindroom.embeddings import health_state
 from mindroom.embeddings.batching import RefreshEmbedder
 from mindroom.embeddings.errors import EmbedderRequestError, openai_embedder_error
 from mindroom.embeddings.health_state import reset_embedder_health_generation
+from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.git_invocation import hardened_git_command, hardened_git_env
 from mindroom.git_urls import credential_free_repo_url
 from mindroom.github_app_auth import GitHubAppTokenProvider
@@ -81,8 +82,14 @@ from mindroom.knowledge.collections import (
     cleanup_superseded_collections,
     open_collection,
     working_collections,
+    write_file_rows,
 )
-from mindroom.knowledge.corpus_signature import corpus_signature, scan_corpus
+from mindroom.knowledge.corpus_signature import (
+    corpus_signature,
+    file_signature,
+    scan_corpus,
+    scan_file_signatures_async,
+)
 from mindroom.knowledge.file_indexer import FileIndexer, _PreparedFile, max_concurrent_file_indexes
 from mindroom.knowledge.file_listing import (
     git_checkout_present,
@@ -111,7 +118,9 @@ from mindroom.knowledge.index_reader import PublishedIndexReader
 from mindroom.knowledge.indexing_config import IndexingSettings, indexing_settings_key, knowledge_git_dir
 from mindroom.knowledge.legacy_chroma_storage import chroma_era_shared_base_ids
 from mindroom.knowledge.manager import KnowledgeManager
+from mindroom.knowledge.readers import ensure_reader_available
 from mindroom.knowledge.redaction import credential_free_url_identity, redact_credentials_in_text
+from mindroom.knowledge.refresh_locks import refresh_source_root_lock
 from mindroom.knowledge.refresh_outcome import RefreshOutcome
 from mindroom.knowledge.refresh_runner import (
     KnowledgeRefreshResult,
@@ -2295,7 +2304,7 @@ def test_git_listing_runs_git_without_caller_environment(
         envs.append(cast("dict[str, str]", kwargs["env"]))
         return original_run(*args, **kwargs)  # type: ignore[call-overload]
 
-    monkeypatch.setattr(knowledge_file_listing_module.subprocess, "run", _recording_run)
+    monkeypatch.setattr(subprocess, "run", _recording_run)
 
     assert list_git_tracked_knowledge_files(config, "docs", docs_path, git_dir) == [docs_path.resolve() / "doc.md"]
     assert len(envs) == 1
@@ -2470,7 +2479,7 @@ async def test_reindex_publishes_surviving_files_when_one_vanishes_mid_refresh(
     config = _config(tmp_path, bases={"docs": docs_path}, agent_bases=["docs"])
     manager = KnowledgeManager("docs", config=config, runtime_paths=runtime_paths_for(config))
 
-    original_signature = knowledge_file_indexer.file_signature
+    original_signature = file_signature
 
     def vanishing_signature(file_path: Path, snapshot: Path | None = None) -> FileSignature:
         if file_path == doomed:
@@ -2598,7 +2607,7 @@ async def test_reindex_skips_files_whose_reader_dependency_is_missing(
         path=str(docs_path),
         extra_extensions=[".pptx"],
     )
-    original_ensure = knowledge_file_indexer.ensure_reader_available
+    original_ensure = ensure_reader_available
 
     def failing_ensure(extension: str) -> None:
         if extension.lower() == ".pptx":
@@ -2670,7 +2679,7 @@ async def test_successful_publish_clears_stale_refresh_state(tmp_path: Path) -> 
 def _record_source_lock_entries(monkeypatch: pytest.MonkeyPatch) -> list[knowledge_registry.KnowledgeSourceRoot]:
     """Record each source-root lock the refresh runner or worker asks for, just before it waits for it."""
     entries: list[knowledge_registry.KnowledgeSourceRoot] = []
-    original = knowledge_refresh_runner.refresh_source_root_lock
+    original = refresh_source_root_lock
 
     @asynccontextmanager
     async def _recording(key: knowledge_registry.KnowledgeSourceRoot) -> AsyncIterator[None]:
@@ -2902,7 +2911,7 @@ async def test_source_root_lock_takes_the_in_loop_half_before_the_cross_process_
         knowledge_path=str(tmp_path / "docs"),
     )
     events: list[tuple[str, bool]] = []
-    original_file_lock = knowledge_refresh_locks.async_exclusive_file_lock
+    original_file_lock = async_exclusive_file_lock
 
     @asynccontextmanager
     async def _recording_file_lock(lock_path: Path, **kwargs: bool | float) -> AsyncIterator[object]:
@@ -4062,7 +4071,7 @@ async def test_a_refresh_cancelled_while_it_publishes_keeps_the_publication_and_
     loop = asyncio.get_running_loop()
     publication_saved = asyncio.Event()
     release_publication_save = Event()
-    original_save = knowledge_manager_module.save_publication
+    original_save = save_publication
 
     def _block_after_candidate_publication(storage_path: Path, publication: Publication) -> None:
         original_save(storage_path, publication)
@@ -4109,7 +4118,7 @@ async def test_a_publication_write_finishes_before_repeated_cancellation_escapes
     loop = asyncio.get_running_loop()
     save_started = asyncio.Event()
     release_save = Event()
-    original_save = knowledge_manager_module.save_publication
+    original_save = save_publication
 
     def _blocked_save(storage_path: Path, publication: Publication) -> None:
         loop.call_soon_threadsafe(save_started.set)
@@ -4486,7 +4495,7 @@ async def test_cancelled_async_file_lock_waiter_closes_unacquired_handle(
 
     def _flock(file_descriptor: int, flags: int) -> None:
         assert file_descriptor == 123
-        if flags & file_locks.fcntl.LOCK_EX:
+        if flags & fcntl.LOCK_EX:
             raise BlockingIOError
         released.append(flags)
 
@@ -4495,7 +4504,7 @@ async def test_cancelled_async_file_lock_waiter_closes_unacquired_handle(
             pytest.fail("lock waiter unexpectedly acquired the file lock")
 
     monkeypatch.setattr(file_locks, "_open_lock_file", _open)
-    monkeypatch.setattr(file_locks.fcntl, "flock", _flock)
+    monkeypatch.setattr(fcntl, "flock", _flock)
 
     waiter = asyncio.create_task(_wait_for_file_lock())
     await opened.wait()
@@ -4658,7 +4667,7 @@ async def test_superseded_collection_listing_failure_is_best_effort(
     doc.write_text("cleanup new", encoding="utf-8")
 
     published_before = _publication(config, runtime_paths)
-    original_list = knowledge_collections_module.list_collection_names
+    original_list = list_collection_names
 
     def _raise_list_collections_after_publication(storage_path: Path) -> tuple[str, ...]:
         if load_publication(storage_path) != published_before:
@@ -6270,7 +6279,7 @@ async def test_scheduled_refresh_subprocess_receives_config_snapshot(
     async def _fake_terminate(_process: _Process) -> None:
         pass
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_subprocess_session_kwargs", dict)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
 
@@ -6327,7 +6336,7 @@ async def test_subprocess_refresh_serializes_request_off_event_loop(
         pass
 
     monkeypatch.setattr(knowledge_refresh_runner, "_serialize_subprocess_refresh_request", _fake_serialize)
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_subprocess_session_kwargs", dict)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
 
@@ -6403,7 +6412,7 @@ async def test_scheduled_refreshes_reuse_parent_github_app_token(
         pass
 
     monkeypatch.setattr(GitHubAppTokenProvider, "_mint_token", _fake_mint)
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_subprocess_session_kwargs", dict)
     monkeypatch.setattr(knowledge_refresh_runner, "_send_subprocess_refresh_request", _fake_send)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
@@ -6731,7 +6740,7 @@ async def test_a_cancelled_refresh_subprocess_is_terminated_and_records_nothing(
         release_wait.set()
         terminated.set()
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
 
     refresh_task = asyncio.create_task(
@@ -6797,7 +6806,7 @@ async def test_successful_refresh_subprocess_drains_its_process_group(
     async def _fake_terminate(_process: _Process) -> None:
         terminated.set()
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
 
     await knowledge_refresh_runner.refresh_knowledge_binding_in_subprocess(
@@ -6949,7 +6958,7 @@ async def test_wedged_subprocess_refresh_is_terminated_after_timeout(
         process.returncode = -9
         terminated.set()
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
     monkeypatch.setattr(knowledge_refresh_runner, "_refresh_subprocess_timeout_seconds", lambda _runtime_paths: 0.05)
 
@@ -7014,7 +7023,7 @@ async def test_blocked_refresh_request_is_terminated_after_timeout(
         process.returncode = -9
         terminated.set()
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
     monkeypatch.setattr(
         knowledge_refresh_runner,
@@ -7082,7 +7091,7 @@ async def test_timeout_cleanup_finishes_before_cancellation_propagates(
         process.returncode = -9
         cleanup_finished.set()
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
     monkeypatch.setattr(
         knowledge_refresh_runner,
@@ -7156,7 +7165,7 @@ async def test_invalid_refresh_timeout_is_recorded_as_failed(
     key = resolve_published_index_key("docs", config=config, runtime_paths=runtime_paths, create=True)
     mark_published_index_stale(key, reason="test_stale")
     spawned = MagicMock(side_effect=AssertionError("no child may start"))
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", spawned)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawned)
 
     with pytest.raises(_RefreshChildFailedError, match=KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_ENV):
         await knowledge_refresh_runner.refresh_knowledge_binding_in_subprocess(
@@ -7202,7 +7211,7 @@ async def test_a_crashed_refresh_subprocess_is_recorded_as_failed(
     async def _fake_terminate(process: _Process) -> None:
         terminated.append(process)
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
 
     with pytest.raises(RuntimeError, match="exit code 137"):
@@ -7276,7 +7285,7 @@ async def test_a_refresh_subprocess_that_published_before_it_crashed_is_recorded
     async def _fake_terminate(_process: _Process) -> None:
         pass
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
 
     with pytest.raises(RuntimeError, match="exit code 137"):
@@ -7321,7 +7330,7 @@ async def test_refresh_subprocess_receives_conservative_thread_env(
     async def _fake_terminate(_process: _Process) -> None:
         pass
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", _fake_terminate)
 
     await knowledge_refresh_runner.refresh_knowledge_binding_in_subprocess(
@@ -8394,7 +8403,7 @@ async def test_git_update_uses_reliable_delta_for_file_signature_scan(
     monkeypatch.setattr(GitKnowledgeSource, "changed_files_between", _changed_files_between)
 
     scanned: list[tuple[str, ...]] = []
-    original_scan = knowledge_manager_module.scan_file_signatures_async
+    original_scan = scan_file_signatures_async
 
     async def _record_scanned_files(files: Sequence[tuple[str, Path]]) -> dict[str, tuple[FileSignature, Path]]:
         scanned.append(tuple(sorted(relative_path for relative_path, _path in files)))
@@ -9353,7 +9362,7 @@ async def test_candidate_indexing_hashes_content_off_event_loop(
     runtime_paths = runtime_paths_for(config)
     event_loop_thread = get_ident()
     signature_threads: list[int] = []
-    original_file_signature = knowledge_file_indexer.file_signature
+    original_file_signature = file_signature
 
     def _record_signature_thread(file_path: Path, snapshot: Path | None = None) -> FileSignature:
         signature_threads.append(get_ident())
@@ -9621,7 +9630,7 @@ async def test_index_file_runs_off_event_loop_thread(
 
     main_thread_id = get_ident()
     write_thread_ids: list[int] = []
-    original_write = knowledge_file_indexer.write_file_rows
+    original_write = write_file_rows
 
     def _record_write(*args: object, **kwargs: object) -> None:
         write_thread_ids.append(get_ident())
@@ -10024,7 +10033,7 @@ async def test_manual_refresh_returns_failed_candidate_result_and_tracks_parent_
         output.flush()
         return process
 
-    monkeypatch.setattr(knowledge_refresh_runner.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(knowledge_refresh_runner, "_terminate_refresh_subprocess", AsyncMock())
     result = await scheduler.refresh_now(
         "docs",
@@ -10052,7 +10061,7 @@ async def test_refresh_spawn_failure_updates_persisted_status(tmp_path: Path, mo
     key = resolve_published_index_key("docs", config=config, runtime_paths=runtime_paths)
     scheduler = KnowledgeRefreshScheduler()
     monkeypatch.setattr(
-        knowledge_refresh_runner.asyncio,
+        asyncio,
         "create_subprocess_exec",
         AsyncMock(side_effect=OSError("spawn refused")),
     )

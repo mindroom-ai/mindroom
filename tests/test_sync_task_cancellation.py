@@ -48,6 +48,7 @@ from mindroom.integrations import bind_integrations
 from mindroom.journal_dispatch import JournalDispatcher
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.health import (
+    get_matrix_ingestion_progress,
     get_matrix_sync_health_snapshot,
     mark_matrix_ingestion_progress,
     mark_matrix_sync_loop_started,
@@ -501,7 +502,7 @@ async def test_sync_watchdog_waits_for_quiesced_source_commit(
             raise
         source_committed.set()
 
-    monkeypatch.setattr(runtime_helpers.asyncio, "sleep", request_quiesce_during_poll)
+    monkeypatch.setattr(asyncio, "sleep", request_quiesce_during_poll)
     bot.sync_forever = held_source_commit
     supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=1))
 
@@ -1637,7 +1638,7 @@ async def test_watchdog_reports_sustained_stalls_during_startup_grace(
     reset_matrix_sync_health()
     try:
         await asyncio.sleep(0)
-        monkeypatch.setattr(runtime_helpers.asyncio, "sleep", advance_before_poll)
+        monkeypatch.setattr(asyncio, "sleep", advance_before_poll)
         with capture_logs(processors=[record_log]) as logs:
             await _SyncIteration._watch(bot, sync_task, watchdog_cancelled_sync)
         assert report_times == expected_report_times
@@ -1690,9 +1691,9 @@ async def test_watchdog_defers_while_owned_ingestion_commits_progress(
     watchdog_cancelled_sync = asyncio.Event()
     try:
         await asyncio.sleep(0)
-        monkeypatch.setattr(runtime_helpers.asyncio, "sleep", commit_before_watchdog_poll)
+        monkeypatch.setattr(asyncio, "sleep", commit_before_watchdog_poll)
         await _SyncIteration._watch(bot, sync_task, watchdog_cancelled_sync)
-        progress = runtime_helpers.get_matrix_ingestion_progress(bot.agent_name)
+        progress = get_matrix_ingestion_progress(bot.agent_name)
         assert progress is not None
         assert progress.started_monotonic == 100.01
         assert progress.advanced_monotonic == 100.10

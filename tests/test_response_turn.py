@@ -994,7 +994,7 @@ async def test_interrupted_record_is_stored_off_the_event_loop(monkeypatch: pyte
     async def _attempt(_run: TurnRunState, _c: TurnContinuationRunState) -> CompletedAttempt:
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(response_turn_module.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
     monkeypatch.setattr(response_turn_module, "persist_interrupted_replay_snapshot", _persist)
     with pytest.raises(asyncio.CancelledError):
         await _collect_turn(_streamed(_attempt))

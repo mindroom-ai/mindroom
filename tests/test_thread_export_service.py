@@ -12,7 +12,6 @@ import pytest
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY
-from mindroom.thread_export import service as thread_export_service
 from mindroom.thread_export.models import ThreadExportGroup, ThreadExportRoom, ThreadExportSource, ThreadExportTarget
 from mindroom.thread_export.projected_history import export_conversation_reader
 from mindroom.thread_export.service import (
@@ -20,7 +19,7 @@ from mindroom.thread_export.service import (
     export_threads_once,
     export_threads_to_sources,
 )
-from mindroom.thread_export.storage import _ROOT_MARKER_FILENAME, _ROOT_MARKER_TEXT
+from mindroom.thread_export.storage import _ROOT_MARKER_FILENAME, _ROOT_MARKER_TEXT, prepare_export_root
 from tests.conftest import runtime_paths_for
 from tests.thread_export_helpers import (
     mark_thread_export_root,
@@ -550,7 +549,7 @@ async def test_trusted_root_target_rejects_parent_replaced_after_validation(
     outside.mkdir()
     sentinel = outside / "keep.txt"
     sentinel.write_text("keep", encoding="utf-8")
-    original_prepare = thread_export_service.prepare_export_root
+    original_prepare = prepare_export_root
     swapped = False
 
     def swap_before_prepare(path: Path, *, trusted_root: Path | None = None) -> None:

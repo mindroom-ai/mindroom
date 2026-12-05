@@ -33,6 +33,7 @@ from mindroom.browser.destination_proxy import (
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.browser_mcp import BrowserMCPTools
+from mindroom.server_fetch_url import validated_connect_addresses
 from mindroom.worker_computer import mcp_provider
 from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_MCP_CONFIG
 from tests.browser_egress_helpers import SQUID_DEFAULT_CONNECT_PORTS, SquidLikeUpstream, socks5_connect
@@ -226,7 +227,7 @@ async def _relay_reply(proxy: BrowserDestinationProxy, host: str, port: int) -> 
 
 def _resolve_as(monkeypatch: pytest.MonkeyPatch, answers: dict[str, str]) -> None:
     """Answer relay lookups from a table while keeping the real destination policy."""
-    real = browser_proxy.validated_connect_addresses
+    real = validated_connect_addresses
 
     def validate(host: str, **kwargs: bool | int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
         if host in answers:
@@ -1078,7 +1079,7 @@ async def test_pinned_browser_redirect_destinations(tmp_path: Path, monkeypatch:
     hits: list[str] = []
     denied_connection = asyncio.Event()
     loop = asyncio.get_running_loop()
-    original_validate = browser_proxy.validated_connect_addresses
+    original_validate = validated_connect_addresses
     original_open = asyncio.open_connection
     original_parameters = mcp_provider.WorkerBrowserMCP._server_parameters
 

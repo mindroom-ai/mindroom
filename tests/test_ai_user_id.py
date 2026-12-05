@@ -17,8 +17,9 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom import ai, ai_run_metadata
+from mindroom import ai_run_metadata
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
+from mindroom.agents import create_agent
 from mindroom.ai import (
     TurnResult,
     _compose_current_turn_prompt,
@@ -1014,7 +1015,7 @@ class TestUserIdPassthrough:
                 new_callable=AsyncMock,
                 return_value=MemoryPromptParts(),
             ),
-            patch("mindroom.ai.create_agent", wraps=ai.create_agent) as mock_create_agent,
+            patch("mindroom.ai.create_agent", wraps=create_agent) as mock_create_agent,
         ):
             prepared_run = await prepare_agent_and_prompt_for_test(
                 make_turn_context("general"),

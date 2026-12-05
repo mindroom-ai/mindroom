@@ -31,6 +31,7 @@ from mindroom.tailnet_ssh.links import (
     desired_links,
     record_status,
 )
+from mindroom.tailnet_ssh.projection import write_projection
 from mindroom.tailnet_ssh.store import Link, read_links, update_links
 from mindroom.terminal.resolution import agent_terminals
 from mindroom.tool_system import sandbox_proxy
@@ -214,9 +215,9 @@ def _wire_connect(
     monkeypatch.setattr(
         links,
         "is_sender_allowed_for_responder",
-        _recorded(calls, "authorization", links.is_sender_allowed_for_responder),
+        _recorded(calls, "authorization", is_sender_allowed_for_responder),
     )
-    monkeypatch.setattr(links, "write_projection", _recorded(calls, "projection", links.write_projection))
+    monkeypatch.setattr(links, "write_projection", _recorded(calls, "projection", write_projection))
     monkeypatch.setattr(links, "agent_terminals", lambda *_args, **_kwargs: SimpleNamespace(stand_ins=object()))
     monkeypatch.setattr(
         links,

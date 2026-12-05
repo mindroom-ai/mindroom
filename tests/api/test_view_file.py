@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from mindroom.api import sandbox_runner
+from mindroom.api import sandbox_runner, sandbox_worker_prep
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import FileAccess
@@ -205,12 +205,12 @@ async def test_view_file_endpoint_reads_the_routing_agent_workspace_in_a_prepare
         runner_token=TOKEN,
     )
     monkeypatch.setattr(
-        sandbox_runner.sandbox_worker_prep,
+        sandbox_worker_prep,
         "normalize_request_worker_key",
         lambda worker_key, _runtime_paths: worker_key,
     )
     monkeypatch.setattr(
-        sandbox_runner.sandbox_worker_prep,
+        sandbox_worker_prep,
         "prepare_worker_request",
         lambda **_kwargs: SimpleNamespace(base_dir=workspace),
     )

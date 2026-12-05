@@ -355,7 +355,7 @@ async def test_unwritable_cache_returns_none_and_warns(
 
 def _serve(monkeypatch: pytest.MonkeyPatch, handler: httpx.MockTransport) -> None:
     """Route the real downloader's HTTP client through a mock transport."""
-    monkeypatch.setattr(managed_avatars.httpx, "AsyncClient", functools.partial(httpx.AsyncClient, transport=handler))
+    monkeypatch.setattr(httpx, "AsyncClient", functools.partial(httpx.AsyncClient, transport=handler))
 
 
 @pytest.mark.asyncio

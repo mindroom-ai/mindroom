@@ -38,6 +38,7 @@ from mindroom.desktop.session import (
     resolve_desktop_login_method,
     save_desktop_session,
 )
+from mindroom.durable_write import write_json_file_durable
 from mindroom.matrix.client_session import olm_store_dir
 from tests.conftest import test_runtime_paths as make_runtime_paths
 from tests.desktop_helpers import fake_cloudflare_access
@@ -142,7 +143,7 @@ def test_session_login_writer_waits_for_pending_metadata_update(
     release_metadata = Event()
     login_started = Event()
     login_finished = Event()
-    write = session_module.write_json_file_durable
+    write = write_json_file_durable
 
     def pause_metadata_write(target: Path, payload: object, **kwargs: object) -> None:
         if payload == updated.to_payload():
@@ -607,7 +608,7 @@ async def test_owned_session_rejects_mismatched_binding(tmp_path: Path, field: s
 
 def test_concurrent_first_open_preserves_one_consumer_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Concurrent processes must not persist competing consumer identities before adoption."""
-    write = session_module.write_json_file_durable
+    write = write_json_file_durable
     start = Barrier(8)
 
     def delayed_write(*args: object, **kwargs: object) -> None:

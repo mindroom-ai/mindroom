@@ -7,6 +7,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -592,7 +593,7 @@ def test_a_passage_that_stands_once_in_each_message_is_told_though_two_messages_
 def test_an_unchanged_system_message_is_never_diffed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Diffing is quadratic in a message's lines, so only a message that changed is diffed."""
     diffed: list[list[str]] = []
-    matcher = prompt_hold.SequenceMatcher
+    matcher = SequenceMatcher
 
     def recording(junk: None, old: list[str], new: list[str], **kwargs: bool) -> object:
         diffed.append(old)

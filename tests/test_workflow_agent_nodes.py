@@ -42,6 +42,7 @@ from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrict
 from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
+from mindroom.workflow_runs.agent_nodes import works as agent_nodes_works
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import DispatchHandle, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.store import SupersededAttemptError
@@ -776,7 +777,7 @@ async def test_a_stop_waits_for_all_its_agents_together_and_not_under_the_runs_l
     asked: dict[str, float] = {}
     polling = asyncio.Event()
     polled_states: list[tuple[set[str], bool]] = []
-    works = engine_module.works
+    works = agent_nodes_works
 
     async def ignored(job_id: str) -> None:
         asked.setdefault(job_id, clock())

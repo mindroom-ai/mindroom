@@ -1151,7 +1151,7 @@ def test_written_thread_whose_file_cannot_be_checked_after_the_write_is_still_wr
             raise PermissionError(path)
         return real_stat(path, *args, **kwargs)
 
-    with patch.object(thread_export_storage.os, "stat", side_effect=stat_failing_for_the_thread):
+    with patch.object(os, "stat", side_effect=stat_failing_for_the_thread):
         written = write_thread_payload(
             output_dir,
             room,

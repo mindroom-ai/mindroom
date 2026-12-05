@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import hashlib
@@ -42,7 +43,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
 from mindroom.providers import credentials as provider_credentials
-from mindroom.providers import google_adc, synthetic_adapter
+from mindroom.providers import google_adc
 from mindroom.providers.gemini import adapter as gemini_adapter
 from mindroom.providers.gemini import files as gemini_files
 from mindroom.providers.gemini import wire as gemini_wire
@@ -2773,7 +2774,7 @@ async def test_synthetic_waits_for_each_chunk_at_the_configured_rate(
     async def record_sleep(seconds: float) -> None:
         sleeps.append(seconds)
 
-    monkeypatch.setattr(synthetic_adapter.asyncio, "sleep", record_sleep)
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
     config = _synthetic_config(min_response_chars=10, max_response_chars=10, chunk_chars=4, chars_per_second=2)
     provider = build_synthetic_provider(config, runtime_paths_for(tmp_path))
 

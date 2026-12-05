@@ -23,7 +23,9 @@ from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
 from mindroom.hooks import render_transient_context
+from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
+from mindroom.knowledge.registry import PublishedIndexResolution, get_published_index
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest
 from mindroom.memory.file_backend import FileMemoryBackend
@@ -64,19 +66,19 @@ async def test_agent_knowledge_lookup_runs_off_event_loop(
     loop_thread_id = threading.get_ident()
     schedule_thread_ids: list[int] = []
 
-    def gated_lookup(*_args: object, **_kwargs: object) -> knowledge_utils.PublishedIndexResolution:
+    def gated_lookup(*_args: object, **_kwargs: object) -> PublishedIndexResolution:
         lookup_started.set()
         assert threading.get_ident() != loop_thread_id
         if not gate.wait(5.0):
             msg = "timed out waiting to release published-index lookup"
             raise TimeoutError(msg)
-        return knowledge_utils.get_published_index("docs", config=config, runtime_paths=test_runtime_paths(tmp_path))
+        return get_published_index("docs", config=config, runtime_paths=test_runtime_paths(tmp_path))
 
     def record_refresh_schedule(
         *_args: object,
-        availability: knowledge_utils.KnowledgeAvailability,
+        availability: KnowledgeAvailability,
         **_kwargs: object,
-    ) -> knowledge_utils.KnowledgeAvailability:
+    ) -> KnowledgeAvailability:
         schedule_thread_ids.append(threading.get_ident())
         return availability
 
@@ -110,7 +112,7 @@ async def test_agent_knowledge_lookup_runs_off_event_loop(
 
     resolution = await resolve_task
     assert resolution.knowledge is None
-    assert resolution.unavailable["docs"].availability is knowledge_utils.KnowledgeAvailability.INITIALIZING
+    assert resolution.unavailable["docs"].availability is KnowledgeAvailability.INITIALIZING
     assert resolution.unavailable["docs"].search_available is False
     assert schedule_thread_ids == [loop_thread_id]
 
@@ -171,13 +173,13 @@ async def test_knowledge_base_lookup_runs_off_event_loop(
     lookup_started = threading.Event()
     loop_thread_id = threading.get_ident()
 
-    def gated_lookup(*_args: object, **_kwargs: object) -> knowledge_utils.PublishedIndexResolution:
+    def gated_lookup(*_args: object, **_kwargs: object) -> PublishedIndexResolution:
         lookup_started.set()
         assert threading.get_ident() != loop_thread_id
         if not gate.wait(5.0):
             msg = "timed out waiting to release direct published-index lookup"
             raise TimeoutError(msg)
-        return knowledge_utils.get_published_index("docs", config=config, runtime_paths=test_runtime_paths(tmp_path))
+        return get_published_index("docs", config=config, runtime_paths=test_runtime_paths(tmp_path))
 
     monkeypatch.setattr(knowledge_utils, "_lookup_knowledge_for_base", gated_lookup)
     config = Config.model_validate(
@@ -201,7 +203,7 @@ async def test_knowledge_base_lookup_runs_off_event_loop(
 
     resolution = await resolve_task
     assert resolution.knowledge is None
-    assert resolution.availability is knowledge_utils.KnowledgeAvailability.INITIALIZING
+    assert resolution.availability is KnowledgeAvailability.INITIALIZING
 
 
 def _prompt_preparation_config(memory_backend: str = "mem0") -> Config:

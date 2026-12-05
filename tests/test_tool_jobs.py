@@ -2897,7 +2897,7 @@ async def test_recover_parses_pending_jobs_in_one_thread_offload_and_surfaces_in
     restored = await tool_job_runtime(tmp_path)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(runtime_module.asyncio, "to_thread", counting_to_thread)
+            patch.setattr(asyncio, "to_thread", counting_to_thread)
             await restored.recover()
         assert parse_offloads == [3]
         for job_id in ("job-1", "job-2", "job-3"):

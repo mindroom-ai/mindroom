@@ -21,6 +21,7 @@ from mindroom.config.memory import MemoryConfig
 from mindroom.matrix_rtc import transcript as transcript_module
 from mindroom.matrix_rtc.call_writeback import format_call_writeback
 from mindroom.matrix_rtc.transcript import CallTranscript
+from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_tool_execution_identity
 from tests.conftest import test_runtime_paths
@@ -314,7 +315,7 @@ async def test_finalize_checks_mem0_policy_after_reading_the_transcript(
     denied = config.model_copy(update={"ai_policy": AIPolicyConfig(default=[])})
     transcript = _transcript(tmp_path, config)
     transcript.record("user", "Ping", time.time())
-    read = transcript_module.read_regular_file_within_root
+    read = read_regular_file_within_root
 
     def read_then_deny(root: Path | int, relative_path: str | Path, *, truncate: bool) -> bytes:
         nonlocal live_config
@@ -686,7 +687,7 @@ async def test_finalize_keeps_the_memory_of_a_transcript_above_the_read_cap(
     """A transcript longer than the read cap is stored truncated instead of losing the memory entry."""
     add_memory = AsyncMock()
     monkeypatch.setattr("mindroom.matrix_rtc.transcript.add_agent_memory", add_memory)
-    read = transcript_module.read_regular_file_within_root
+    read = read_regular_file_within_root
     monkeypatch.setattr(
         transcript_module,
         "read_regular_file_within_root",

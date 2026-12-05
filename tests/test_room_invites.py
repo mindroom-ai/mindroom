@@ -34,6 +34,7 @@ from mindroom.event_journal.models import DepartureSource, RoomMembershipPositio
 from mindroom.hooks.matrix_admin import build_hook_matrix_admin
 from mindroom.logging_config import get_logger
 from mindroom.matrix import client_room_admin, invited_rooms_store
+from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.client_room_admin import RoomJoinOutcome, invite_to_room
 from mindroom.matrix.event_types import MINDROOM_SERVER_EVENT_TYPE
 from mindroom.matrix.invited_rooms_store import (
@@ -1917,7 +1918,7 @@ async def _router_welcomed_an_empty_room(tmp_path: Path, monkeypatch: pytest.Mon
         return_value=nio.RoomMessagesResponse(room_id="!adhoc:localhost", chunk=[], start="", end=None),
     )
     install_send_response_mock(bot, AsyncMock(return_value="$welcome"))
-    edit = AsyncMock(return_value=MagicMock(spec=bot_room_lifecycle.DeliveredMatrixEvent))
+    edit = AsyncMock(return_value=MagicMock(spec=DeliveredMatrixEvent))
     monkeypatch.setattr(bot_room_lifecycle, "edit_message_outcome", edit)
     await bot._room_lifecycle.send_welcome_message_if_empty("!adhoc:localhost")
     return _WelcomedRoom(bot, room, members, edit)
@@ -2844,7 +2845,7 @@ def test_repeated_invited_room_reads_resolve_the_record_path_once(
     )
     runtime_paths = runtime_paths_for(config)
     resolved: list[str] = []
-    resolve = invited_rooms_store.agent_state_root_path
+    resolve = agent_state_root_path
 
     def counting_resolve(base_storage_path: Path, agent_name: str) -> Path:
         resolved.append(agent_name)

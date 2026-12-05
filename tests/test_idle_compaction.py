@@ -42,8 +42,15 @@ from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, native_checkpoint
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
-from mindroom.history.session_context import create_scope_session_storage
-from mindroom.history.storage import latest_summary_row_id, read_scope_state, remove_history_of_redacted_events
+from mindroom.history.session_context import create_scope_session_storage, load_scope_session
+from mindroom.history.storage import (
+    append_compaction_chunk,
+    latest_summary_row_id,
+    persist_native_after_checkpoint,
+    read_scope_state,
+    remove_history_of_redacted_events,
+    set_pending_idle_compaction,
+)
 from mindroom.history.summary_fork import _clear_fork_frames, remember_fork_frame, warm_frame_key
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
@@ -749,8 +756,8 @@ async def test_native_idle_reports_when_stopped_during_the_checkpoint_write(
     """An admitted write drains commit, after-hook, and pending marker inside the lock, then releases cleanly."""
     case, store, _, route = warm_idle
     loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
-    persist = native_checkpoint.persist_native_after_checkpoint
-    real_set_pending = idle_compaction.set_pending_idle_compaction
+    persist = persist_native_after_checkpoint
+    real_set_pending = set_pending_idle_compaction
     after_events: list[CompactionHookContext] = []
     lock_held_at_marker: list[bool] = []
 
@@ -808,8 +815,8 @@ async def test_text_idle_reports_when_stopped_during_the_summary_write(
     """An admitted text idle write drains commit, after-hook, and pending marker inside the lock, then releases."""
     case, store, _, _ = warm_idle
     loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
-    append = history_compaction.append_compaction_chunk
-    real_set_pending = idle_compaction.set_pending_idle_compaction
+    append = append_compaction_chunk
+    real_set_pending = set_pending_idle_compaction
     after_events: list[CompactionHookContext] = []
     lock_held_at_marker: list[bool] = []
 
@@ -977,7 +984,7 @@ async def test_ineligible_snapshot_never_sends(
     assert cfg.idle is not None
     if reason == "override-too-late":
         cfg.idle.idle_seconds = 225
-    load = Mock(wraps=idle_compaction_runtime.load_scope_session)
+    load = Mock(wraps=load_scope_session)
     monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
     case.note()
     if reason == "opt-out":
@@ -1676,7 +1683,7 @@ async def test_elastic_route_requires_explicit_idle_seconds(
     assert settings is not None
     assert settings.idle is not None
     settings.idle.idle_seconds = idle_seconds
-    load = Mock(wraps=idle_compaction_runtime.load_scope_session)
+    load = Mock(wraps=load_scope_session)
     monkeypatch.setattr(idle_compaction_runtime, "load_scope_session", load)
     case.note()
     if idle_seconds is not None:

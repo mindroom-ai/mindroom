@@ -59,7 +59,7 @@ async def test_transcription_records_one_provider_request_without_content(
         )
 
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(transport=httpx.MockTransport(respond), timeout=timeout),
     )
@@ -110,7 +110,7 @@ async def test_transcription_usage_is_dated_when_its_request_was_sent(
     }
     monkeypatch.setattr(voice_handler, "time", SimpleNamespace(time=lambda: 1_700_000_000.5))
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=reply)),
@@ -143,7 +143,7 @@ async def test_transcription_preserves_text_without_valid_token_usage(
     if usage is not None:
         payload["usage"] = usage
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload)),
@@ -172,7 +172,7 @@ async def test_custom_stt_uses_submitted_model_without_guessing_provider(
     config = Config(voice=VoiceConfig(enabled=True, stt=stt))
     client_type = httpx.AsyncClient
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(
             transport=httpx.MockTransport(

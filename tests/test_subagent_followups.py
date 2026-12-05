@@ -18,6 +18,7 @@ from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import sessions
 from mindroom.delegation.recovery import load_settled_subagent
 from mindroom.delegation.state import DelegationState
+from mindroom.durable_write import write_json_file_durable
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
@@ -251,7 +252,7 @@ async def test_cancellation_during_direct_reservation_settles_claim(
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
     started, release = threading.Event(), threading.Event()
-    write = sessions.write_json_file_durable
+    write = write_json_file_durable
 
     def blocked_write(*args: object, **kwargs: object) -> None:
         started.set()

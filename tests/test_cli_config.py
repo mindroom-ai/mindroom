@@ -9,6 +9,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ from mindroom.cli.main import (
 from mindroom.cli.main import main as cli_main
 from mindroom.cli.service import _shell_service_keys
 from mindroom.cli.setup_detection import detect_single_provider
+from mindroom.cli.setup_wizard import PROVIDER_PRESETS, ProviderPreset
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.config.runtime import validate_config_with_runtime
@@ -1439,7 +1441,7 @@ class TestConfigInit:
 
     def test_provider_menu_lists_every_preset_once(self) -> None:
         """Every preset `--provider` accepts can also be picked from the setup menu."""
-        assert set(config_cli._PROVIDER_PRESETS) == set(get_args(config_cli._ProviderPreset))
+        assert set(PROVIDER_PRESETS) == set(get_args(ProviderPreset))
 
     def test_init_help_separates_matrix_server_from_provider_presets(self) -> None:
         """Config init help should present Matrix server and model provider as separate choices."""
@@ -2009,7 +2011,7 @@ class TestConfigInit:
     ) -> None:
         """Provider .env templates should derive required keys from the canonical provider mapping."""
         monkeypatch.setattr(
-            config_cli.constants,
+            constants_module,
             "env_key_for_provider",
             lambda provider: "OPENAI_API_KEY" if provider == "openrouter" else None,
         )
@@ -5783,7 +5785,7 @@ app(["connect", "--path", sys.argv[1], "--force", "--graceful-cancel",
 
         monkeypatch.setattr(signal, "signal", install_handler)
         monkeypatch.setattr(cli_connect, "_httpx_post", post)
-        monkeypatch.setattr(cli_connect.time, "sleep", lambda _seconds: cancel() if cancel_at == "waiting" else None)
+        monkeypatch.setattr(time, "sleep", lambda _seconds: cancel() if cancel_at == "waiting" else None)
         monkeypatch.setattr(cli_connect, "_persist_local_provisioning_env", Mock(wraps=persist, side_effect=save))
         monkeypatch.setattr(
             cli_connect,

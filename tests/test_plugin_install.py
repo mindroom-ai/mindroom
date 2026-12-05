@@ -7,6 +7,7 @@ import json
 import tarfile
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
@@ -102,7 +103,7 @@ def test_resolve_commit_quotes_ref_and_sends_token(monkeypatch: pytest.MonkeyPat
         return _FakeResponse("a" * 40)
 
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
-    monkeypatch.setattr(plugin_install.httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "get", fake_get)
 
     commit = plugin_install._resolve_commit("acme/demo-plugin", "feature/x#1")
 
@@ -114,7 +115,7 @@ def test_resolve_commit_quotes_ref_and_sends_token(monkeypatch: pytest.MonkeyPat
 def test_resolve_commit_rejects_non_sha_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """Anything but a 40-hex commit SHA should never reach the lock file."""
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    monkeypatch.setattr(plugin_install.httpx, "get", lambda _url, **_kwargs: _FakeResponse("<html>error</html>"))
+    monkeypatch.setattr(httpx, "get", lambda _url, **_kwargs: _FakeResponse("<html>error</html>"))
 
     with pytest.raises(ValueError, match="unexpected commit"):
         plugin_install._resolve_commit("acme/demo-plugin", "HEAD")
@@ -137,7 +138,7 @@ def test_download_archive_enforces_size_cap(monkeypatch: pytest.MonkeyPatch) -> 
             yield b"x" * 8
 
     monkeypatch.setattr(plugin_install, "_MAX_ARCHIVE_BYTES", 10)
-    monkeypatch.setattr(plugin_install.httpx, "stream", lambda _method, _url, **_kwargs: _FakeStream())
+    monkeypatch.setattr(httpx, "stream", lambda _method, _url, **_kwargs: _FakeStream())
 
     with pytest.raises(ValueError, match="exceeds"):
         plugin_install._download_archive("acme/demo-plugin", "a" * 40)

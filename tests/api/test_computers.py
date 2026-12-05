@@ -30,8 +30,9 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.orchestration.computer_runtime import ComputerRuntimeCoordinator
 from mindroom.origins import allowed_client_origins
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
+from mindroom.worker_computer.client import computer_request
 from mindroom.worker_computer.protocol import BrowserSession, ComputerStatus
-from mindroom.worker_computer.sessions import ComputerError, ComputerSessionStore
+from mindroom.worker_computer.sessions import ComputerError, ComputerSession, ComputerSessionStore, ComputerTarget
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerHandle, WorkerMaintenanceResult
 from tests.computer_helpers import ComputerPeer, authorized_target, computer_app
@@ -501,7 +502,7 @@ def test_revoking_a_session_closes_its_stream_during_a_running_recheck(
     checked_status = computers._checked_status
     calls = 0
 
-    async def hang_periodic_check(connection: WebSocket, session: computers.ComputerSession) -> object:
+    async def hang_periodic_check(connection: WebSocket, session: ComputerSession) -> object:
         nonlocal calls
         calls += 1
         if calls <= 2:  # stream ticket and stream upgrade
@@ -917,7 +918,7 @@ async def test_delayed_take_revocation_drains_compensation(  # noqa: PLR0915 - d
             {"type": "http", "app": app, "headers": [(b"authorization", ("Bearer " + session.session_token).encode())]},
         )
         entered, proceed, releasing, finish = (asyncio.Event() for _ in range(4))
-        original = computers.computer_request
+        original = computer_request
 
         async def delayed(
             handle: WorkerHandle,
@@ -1012,7 +1013,7 @@ async def test_rejected_old_take_preserves_replacement_stream_control(  # noqa: 
             assert session.generation is not None
             return await peer.runtime.attach_stream(session.session_id, session.generation)
 
-        original = computers.computer_request
+        original = computer_request
 
         async def hold_rejection(
             handle: WorkerHandle,
@@ -1115,7 +1116,7 @@ def test_requester_quota_rejects_before_allocating_worker(gateway: Gateway) -> N
     state.computer_sessions = ComputerSessionStore(clock=lambda: peer.now)
     assert state.computer_runtime is not None
 
-    async def authorize(requester: str, _room: str, _agent: str) -> computers.ComputerTarget:
+    async def authorize(requester: str, _room: str, _agent: str) -> ComputerTarget:
         return replace(authorized_target(), requester_id=requester)
 
     state.computer_runtime = replace(state.computer_runtime, authorize=authorize)

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import uvicorn
 
 from mindroom.api import sandbox_runner_app
 
@@ -204,7 +205,7 @@ def test_sandbox_runner_serves_every_interface_on_the_configured_port(
     else:
         monkeypatch.setenv("MINDROOM_SANDBOX_RUNNER_PORT", port_env)
     calls: list[tuple[object, dict[str, object]]] = []
-    monkeypatch.setattr(sandbox_runner_app.uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
 
     sandbox_runner_app._main()
 

@@ -13,6 +13,7 @@ import gc
 import html
 import inspect
 import json
+import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -8169,7 +8170,7 @@ async def test_expired_cli_grant_hands_exact_approval_to_native_resume(  # noqa:
         elif ready:
             await store.approvals.activate_approval_continuation(continuation.approval_id, expected_generation=0)
 
-    clock = SimpleNamespace(now=cli_approval_waits.time.time_ns())
+    clock = SimpleNamespace(now=time.time_ns())
     original_timeout = asyncio.timeout
     entered = asyncio.Event()
     stopped = asyncio.Event()

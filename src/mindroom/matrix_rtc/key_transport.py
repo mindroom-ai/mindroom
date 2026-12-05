@@ -7,12 +7,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.logging_config import get_logger
 from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.event_types import CALL_ENCRYPTION_KEYS_EVENT_TYPE
 from mindroom.matrix.olm_to_device import OlmToDeviceError, authenticated_sender_is_current, send_encrypted_to_device
-from mindroom.matrix_rtc.events import (
-    CALL_ENCRYPTION_KEYS_EVENT_TYPE,
-    build_key_to_device_content,
-    parse_key_to_device_content,
-)
+from mindroom.matrix_rtc.events import build_key_to_device_content, parse_key_to_device_content
 
 if TYPE_CHECKING:
     import nio

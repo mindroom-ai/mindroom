@@ -205,7 +205,7 @@ def _transcription_reply(monkeypatch: pytest.MonkeyPatch) -> None:
         },
     }
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=reply)),

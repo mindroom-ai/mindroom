@@ -3866,7 +3866,7 @@ async def test_contact_voice_keeps_local_stt_transcript_when_cloud_normalization
 
     stt_client = partial(httpx.AsyncClient, transport=httpx.MockTransport(transcribe))
     with (
-        patch.object(voice_handler.httpx, "AsyncClient", side_effect=stt_client),
+        patch.object(httpx, "AsyncClient", side_effect=stt_client),
         patch("mindroom.providers.registry._build_adapter", return_value=normalizer),
     ):
         prepared = await readiness.normalizer.prepare_voice_event(

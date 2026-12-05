@@ -599,7 +599,7 @@ async def test_follow_up_cache_invalidation_and_external_change_retries(
     sent_notices = AsyncMock(return_value=MagicMock())
     monkeypatch.setattr(coord_module, "send_message_result", sent_notices)
     id_c, notice_c = [], []
-    o_id, o_notice = coord_module.next_follow_up_id, coord_module.held_notice
+    o_id, o_notice = next_follow_up_id, held_notice
     monkeypatch.setattr(coord_module, "next_follow_up_id", lambda k, g: (id_c.append(1), o_id(k, g))[1])
     monkeypatch.setattr(coord_module, "held_notice", lambda k, g: (notice_c.append(1), o_notice(k, g))[1])
     try:

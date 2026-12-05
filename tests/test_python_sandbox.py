@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import site
 import sys
+import sysconfig
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 
@@ -219,8 +221,8 @@ def test_binary_lookup_finds_split_venv_runtime(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setenv("PATH", str(polluted.parent))
     monkeypatch.setenv("MONTY_BIN", str(polluted))
     monkeypatch.setattr(sys, "executable", str(worker_python))
-    monkeypatch.setattr(monty_runtime.sysconfig, "get_path", {"scripts": str(worker_bin)}.__getitem__)
-    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", False)
+    monkeypatch.setattr(sysconfig, "get_path", {"scripts": str(worker_bin)}.__getitem__)
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", False)
     worker_monty = worker_bin / "monty"
     for has_worker_monty in (False, True):
         if has_worker_monty:
@@ -256,8 +258,8 @@ def test_binary_lookup_prefers_active_installation_over_base(monkeypatch: pytest
     (base / "python").touch()
     (active / "python").symlink_to(base / "python")
     monkeypatch.setattr(sys, "executable", str(active / "python"))
-    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", False)
-    monkeypatch.setattr(monty_runtime.sysconfig, "get_path", lambda _name: str(scripts))
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", False)
+    monkeypatch.setattr(sysconfig, "get_path", lambda _name: str(scripts))
     for directory in (active, scripts, base):
         assert monty_runtime.resolve_monty_binary() == directory / "monty"
         (directory / "monty").unlink()
@@ -288,10 +290,10 @@ def test_binary_lookup_uses_user_script_scheme(
     monkeypatch.setattr(sys, "executable", str(active / "python"))
     monkeypatch.setattr(sys, "base_prefix", str(active))
     monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv" if in_venv else active))
-    monkeypatch.setattr(monty_runtime.site, "ENABLE_USER_SITE", user_site)
-    monkeypatch.setattr(monty_runtime.sysconfig, "get_preferred_scheme", {"user": "osx_framework_user"}.__getitem__)
+    monkeypatch.setattr(site, "ENABLE_USER_SITE", user_site)
+    monkeypatch.setattr(sysconfig, "get_preferred_scheme", {"user": "osx_framework_user"}.__getitem__)
     monkeypatch.setattr(
-        monty_runtime.sysconfig,
+        sysconfig,
         "get_path",
         lambda _name, scheme=None: str(user if scheme == "osx_framework_user" else active),
     )

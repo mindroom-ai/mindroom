@@ -14,6 +14,10 @@ import ast
 import tomllib
 from importlib.util import resolve_name
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Iterator
 
 TACH_CONFIG = Path(__file__).resolve().parents[1] / "tach.toml"
 REPO_ROOT = TACH_CONFIG.parent
@@ -59,6 +63,19 @@ DOCUMENTED_PLUGIN_REEXPORTS = {
 }
 
 
+# These nodes introduce their own local bindings, even when nested in a conditional.
+_NESTED_SCOPES = (
+    ast.FunctionDef
+    | ast.AsyncFunctionDef
+    | ast.ClassDef
+    | ast.Lambda
+    | ast.ListComp
+    | ast.SetComp
+    | ast.DictComp
+    | ast.GeneratorExp
+)
+
+
 def _module_scope(tree: ast.Module) -> list[ast.AST]:
     """Include conditional imports and definitions, but not bindings in nested scopes."""
     pending: list[ast.AST] = [tree]
@@ -68,19 +85,17 @@ def _module_scope(tree: ast.Module) -> list[ast.AST]:
         nodes.append(node)
         if isinstance(node, ast.AnnAssign) and node.value is None:
             pending.append(node.annotation)  # A bare annotation does not bind its target.
-        elif not isinstance(
-            node,
-            ast.FunctionDef
-            | ast.AsyncFunctionDef
-            | ast.ClassDef
-            | ast.Lambda
-            | ast.ListComp
-            | ast.SetComp
-            | ast.DictComp
-            | ast.GeneratorExp,
-        ):
+        elif not isinstance(node, _NESTED_SCOPES):
             pending.extend(ast.iter_child_nodes(node))
     return nodes
+
+
+def _access_path(value: ast.expr | None) -> tuple[str, ...]:
+    parts = []
+    while isinstance(value, ast.Attribute):
+        parts.append(value.attr)
+        value = value.value
+    return (value.id, *reversed(parts)) if isinstance(value, ast.Name) else ()
 
 
 def _module_bindings(nodes: list[ast.AST]) -> tuple[set[str], set[str]]:
@@ -98,9 +113,10 @@ def _module_bindings(nodes: list[ast.AST]) -> tuple[set[str], set[str]]:
                 defined.add(name)
             case ast.Name(id=name, ctx=ast.Store()):
                 defined.add(name)
-            case ast.Assign(value=ast.Name(id=original)) | ast.AnnAssign(value=ast.Name(id=original)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                assignments.extend((target.id, original) for target in targets if isinstance(target, ast.Name))
+            case ast.Assign(value=value) | ast.AnnAssign(value=value):
+                if path := _access_path(value):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    assignments.extend((target.id, path[0]) for target in targets if isinstance(target, ast.Name))
     aliases: set[str] = set()
     while new := {alias for alias, name in assignments if name in imported or name in aliases} - aliases:
         aliases.update(new)
@@ -151,6 +167,20 @@ def test_listed_reexports_follow_aliases_and_ignore_bare_annotations() -> None:
         "AnnotatedAlias",
         "ChainedAlias",
     }
+
+
+def test_listed_reexports_include_imported_attributes() -> None:
+    """Attribute aliases (including chained and annotated ones) do not define new symbols."""
+    tree = ast.parse(
+        "import other.pkg\n"
+        "from other import pkg as module\n"
+        "A = module.symbol\n"
+        "B: int = other.pkg.symbol\n"
+        "C = A\n"
+        "D = module.symbol + 1\n"
+        '__all__ = ["A", "B", "C", "D"]\n',
+    )
+    assert _listed_reexports(_module_scope(tree), "<example>") == {"A", "B", "C"}
 
 
 def test_module_bindings_distinguish_local_definitions_from_type_only_imports() -> None:
@@ -214,6 +244,156 @@ def _import_source(node: ast.ImportFrom, package: str | None) -> str:
     return resolve_name("." * node.level + (node.module or ""), package) if package else ""
 
 
+def _scope_parts(node: ast.AST) -> tuple[list[ast.AST], list[ast.AST], set[str]]:
+    """Separate a nested body's bindings from expressions evaluated in its enclosing scope."""
+    match node:
+        case ast.FunctionDef(args=args, body=body) | ast.AsyncFunctionDef(args=args, body=body):
+            inner = list(body)
+        case ast.Lambda(args=args, body=expression):
+            inner = [expression]
+        case ast.ClassDef(body=body):
+            return [child for child in ast.iter_child_nodes(node) if child not in body], list(body), set()
+        case ast.ListComp() | ast.SetComp() | ast.DictComp() | ast.GeneratorExp():
+            first, *rest = node.generators
+            value = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            return [first.iter], [first.target, *first.ifs, *rest, *value], set()
+        case _:
+            msg = f"Not a nested scope: {type(node).__name__}"
+            raise TypeError(msg)
+    parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+    return (
+        [child for child in ast.iter_child_nodes(node) if child not in inner],
+        inner,
+        {arg.arg for arg in parameters if arg is not None},
+    )
+
+
+def _module_aliases(
+    nodes: list[ast.AST],
+    package: str | None,
+    modules: Collection[str],
+) -> tuple[dict[str, str], set[str]]:
+    """Find module imports and other local bindings that can shadow an outer import."""
+    aliases = {}
+    shadowed = set()
+    for node in nodes:
+        match node:
+            case ast.Import(names=names):
+                for alias in names:
+                    target = alias.name if alias.asname else alias.name.split(".", 1)[0]
+                    if target in modules:
+                        aliases[alias.asname or target] = target
+                    else:
+                        shadowed.add(alias.asname or target)
+            case ast.ImportFrom(names=names):
+                origin = _import_source(node, package)
+                for alias in names:
+                    if (target := f"{origin}.{alias.name}") in modules:
+                        aliases[alias.asname or alias.name] = target
+                    else:
+                        shadowed.add(alias.asname or alias.name)
+            case (
+                ast.Name(id=name, ctx=ast.Store() | ast.Del())
+                | ast.FunctionDef(name=name)
+                | ast.AsyncFunctionDef(name=name)
+                | ast.ClassDef(name=name)
+                | ast.ExceptHandler(name=str() as name)
+                | ast.MatchAs(name=str() as name)
+                | ast.MatchStar(name=str() as name)
+                | ast.MatchMapping(rest=str() as name)
+            ):
+                shadowed.add(name)
+    return aliases, shadowed
+
+
+def _module_attribute_reads(
+    tree: ast.Module,
+    package: str | None,
+    modules: Collection[str],
+) -> Iterator[tuple[ast.Attribute, str]]:
+    """Resolve attribute loads through unambiguous lexical module aliases, not variable values."""
+
+    def visit(
+        pending: list[ast.AST],
+        enclosing: dict[str, str],
+        parameters: set[str],
+        *,
+        class_body: bool = False,
+    ) -> Iterator[tuple[ast.Attribute, str]]:
+        nodes = []
+        children = []
+        while pending:
+            node = pending.pop()
+            nodes.append(node)
+            if isinstance(node, _NESTED_SCOPES):
+                outer, inner, names = _scope_parts(node)
+                pending.extend(outer)
+                children.append((node, inner, names))
+            else:
+                pending.extend(ast.iter_child_nodes(node))
+        aliases, shadowed = _module_aliases(nodes, package, modules)
+        hidden = shadowed | parameters
+        visible = {name: binding for name, binding in (enclosing | aliases).items() if name not in hidden}
+        for node in nodes:
+            if not isinstance(node, ast.Attribute) or not isinstance(node.ctx, ast.Load):
+                continue
+            if (path := _access_path(node.value)) and path[0] in visible:
+                target = ".".join((visible[path[0]], *path[1:]))
+                if target in modules:
+                    yield node, target
+        for node, inner, names in children:
+            closure = enclosing if class_body else visible  # Nested scopes do not close over class attributes.
+            yield from visit(inner, closure, names, class_body=isinstance(node, ast.ClassDef))
+
+    yield from visit(list(tree.body), {}, set())
+
+
+def test_module_attribute_reads_resolve_imports_without_following_shadowed_names() -> None:
+    """Dotted, relative and local imports resolve, but parameters and local bindings hide outer modules."""
+    tree = ast.parse(
+        "import mindroom.pkg.lib\n"
+        "from . import lib as local\n"
+        "mindroom.pkg.lib.first\n"
+        "def f(local):\n"
+        "    local.parameter\n"
+        "    import mindroom.pkg.lib as other\n"
+        "    other.second\n"
+        "    other.skipped_write = 1\n"
+        "    del other.skipped_delete\n"
+        "def g():\n"
+        "    local = object()\n"
+        "    local.variable\n"
+        "    def nested():\n"
+        "        local.closure\n"
+        "[local.loop_variable for local in local.third]\n"
+        "local.last\n",
+    )
+    modules = {"mindroom", "mindroom.pkg", "mindroom.pkg.lib"}
+    assert [
+        (node.attr, module)
+        for node, module in sorted(
+            _module_attribute_reads(tree, "mindroom.pkg", modules),
+            key=lambda read: read[0].lineno,
+        )
+        if module == "mindroom.pkg.lib"
+    ] == [(attr, "mindroom.pkg.lib") for attr in ("first", "second", "third", "last")]
+
+
+def _is_direct_access(
+    module: str,
+    name: str,
+    definitions: dict[str, set[str]],
+    documented: dict[str, frozenset[str]],
+) -> bool:
+    """Allow definitions, real submodules, and the pinned external compatibility names."""
+    return (
+        name in {"__dict__", "__file__", "__name__", "__path__"}  # Supplied by Python.
+        or name in definitions[module]
+        or name in documented.get(module, ())
+        or f"{module}.{name}" in definitions
+    )
+
+
 def test_mindroom_symbol_imports_use_defining_modules() -> None:
     """Disallow reaching through another module's incidental imports, including type-only ones."""
     sources = {
@@ -243,14 +423,19 @@ def test_mindroom_symbol_imports_use_defining_modules() -> None:
                 module = _import_source(node, package)
                 if module not in definitions or module in facades:
                     continue
-                for alias in node.names:
-                    if alias.name in definitions[module] or alias.name in documented[module]:
-                        continue
-                    if f"{module}.{alias.name}" in sources:
-                        continue
-                    location = source.relative_to(REPO_ROOT)
-                    violations.append(f"{location}:{alias.lineno}: {alias.name} is not defined in {module}")
-    assert not violations, "Import symbols from their defining modules:\n" + "\n".join(violations)
+                violations.extend(
+                    (source, alias.lineno, module, alias.name)
+                    for alias in node.names
+                    if not _is_direct_access(module, alias.name, definitions, documented)
+                )
+            for node, module in _module_attribute_reads(tree, package, sources):
+                if module not in facades and not _is_direct_access(module, node.attr, definitions, documented):
+                    violations.append((source, node.lineno, module, node.attr))
+    messages = [
+        f"{source.relative_to(REPO_ROOT)}:{line}: {name} is not defined in {module}"
+        for source, line, module, name in sorted(set(violations))
+    ]
+    assert not messages, "Import symbols from their defining modules:\n" + "\n".join(messages)
 
 
 def _is_trivial_init(source: Path) -> bool:

@@ -26,6 +26,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.tools import media_follow_up
 from mindroom.background_tasks import wait_for_background_tasks
+from mindroom.claude_sdk_process import ClaudeProcess
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     AuthenticationFailed,
@@ -820,14 +821,14 @@ async def test_a_failed_prompt_write_leaves_no_file(tmp_path: Path) -> None:
 def held_start(monkeypatch: pytest.MonkeyPatch) -> tuple[asyncio.Event, asyncio.Event]:
     """Hold each start where it opens Claude Code: the first event says one got there, the second lets it go on."""
     reached, released = asyncio.Event(), asyncio.Event()
-    open_process = session_module.ClaudeProcess.open
+    open_process = ClaudeProcess.open
 
-    async def held(*args: Any, **kwargs: Any) -> session_module.ClaudeProcess:  # noqa: ANN401
+    async def held(*args: Any, **kwargs: Any) -> ClaudeProcess:  # noqa: ANN401
         reached.set()
         await released.wait()
         return await open_process(*args, **kwargs)
 
-    monkeypatch.setattr(session_module.ClaudeProcess, "open", staticmethod(held))
+    monkeypatch.setattr(ClaudeProcess, "open", staticmethod(held))
     return reached, released
 
 
@@ -860,13 +861,13 @@ async def test_a_slot_is_not_free_before_the_process_that_held_it_is_gone(
 ) -> None:
     monkeypatch.setattr(SESSIONS, "max_processes", 1)
     gone = asyncio.Event()
-    close = session_module.ClaudeProcess.close
+    close = ClaudeProcess.close
 
-    async def slow_close(process: session_module.ClaudeProcess) -> None:
+    async def slow_close(process: ClaudeProcess) -> None:
         await asyncio.wait_for(gone.wait(), 5)
         await close(process)
 
-    monkeypatch.setattr(session_module.ClaudeProcess, "close", slow_close)
+    monkeypatch.setattr(ClaudeProcess, "close", slow_close)
     cli = fake_cli(tmp_path, {"turns": [text_turn("One.")]})
     await complete(cli.provider(execution_identity=CONVERSATION), ModelRequest(messages=[user("First")]))
     # The second request takes the slot of the resting process, whose close does not end, and is cancelled.
@@ -1008,14 +1009,14 @@ async def test_inherited_claude_settings_are_removed_only_from_the_child(
     parent_names = inherited | kept | launcher_names
     late_name = "ANTHROPIC_LATE_TEST_SETTING"
     monkeypatch.delenv(late_name, raising=False)
-    open_process = session_module.ClaudeProcess.open
+    open_process = ClaudeProcess.open
 
-    async def inject_late_setting(options: ClaudeAgentOptions, **kwargs: Any) -> session_module.ClaudeProcess:  # noqa: ANN401
+    async def inject_late_setting(options: ClaudeAgentOptions, **kwargs: Any) -> ClaudeProcess:  # noqa: ANN401
         # The SDK has its options but has not copied os.environ for the subprocess yet.
         monkeypatch.setenv(late_name, "inherited")
         return await open_process(options, **kwargs)
 
-    monkeypatch.setattr(session_module.ClaudeProcess, "open", staticmethod(inject_late_setting))
+    monkeypatch.setattr(ClaudeProcess, "open", staticmethod(inject_late_setting))
     for name in parent_names:
         monkeypatch.setenv(name, "inherited")
     cli = fake_cli(tmp_path, {"turns": [text_turn("Hello.")]})

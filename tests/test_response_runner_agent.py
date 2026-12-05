@@ -18,7 +18,6 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom import response_lifecycle
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
@@ -89,6 +88,9 @@ from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.message_target import MessageTarget
+from mindroom.post_response_effects import (
+    apply_post_response_effects as post_response_effects_apply_post_response_effects,
+)
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.enrichment import _cached_room_display_name, with_matrix_message_target
 from mindroom.reply_turn.locked_turn import LockedTurns
@@ -177,7 +179,7 @@ async def _respond(bot: AgentBot, request: ResponseRequest, *, streaming: bool =
     """Run ``request`` through the runner's locked turn, streamed or delivered whole, and return how its reply ended."""
     runner = unwrap_extracted_collaborator(bot._response_runner)
     ended: list[FinalDeliveryOutcome] = []
-    apply_post_response_effects = response_lifecycle.apply_post_response_effects
+    apply_post_response_effects = post_response_effects_apply_post_response_effects
 
     async def record_ending(delivery: FinalDeliveryOutcome, *args: object, **kwargs: object) -> None:
         ended.append(delivery)

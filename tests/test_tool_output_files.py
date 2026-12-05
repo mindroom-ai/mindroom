@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import os
 import stat
@@ -1322,7 +1323,7 @@ async def test_async_tool_small_result_without_output_path_has_zero_thread_hops(
     async def fail_to_thread(*_args: object, **_kwargs: object) -> object:
         pytest.fail("asyncio.to_thread must not be called on the async fast path")
 
-    monkeypatch.setattr(output_files_module.asyncio, "to_thread", fail_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fail_to_thread)
 
     assert await function.entrypoint("small") == "small"
     assert await function.entrypoint("small", mindroom_output_path="   ") == "small"

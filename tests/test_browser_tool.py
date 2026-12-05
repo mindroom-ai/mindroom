@@ -33,18 +33,18 @@ from mindroom.browser import fetch_guard as browser_fetch_guard
 from mindroom.browser import page_controller as pc
 from mindroom.browser import page_snapshot
 from mindroom.browser.destination_proxy import BrowserEgress, _UpstreamProxy
+from mindroom.browser.page_controller import goto_page as _goto
+from mindroom.browser.page_snapshot import DEFAULT_AI_SNAPSHOT_MAX_CHARS as _DEFAULT_AI_SNAPSHOT_MAX_CHARS
+from mindroom.browser.page_snapshot import BrowserTabState as _BrowserTabState
+from mindroom.browser.page_snapshot import clean_str as _clean_str
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
 from mindroom.custom_tools.browser import (
-    _DEFAULT_AI_SNAPSHOT_MAX_CHARS,
     _PROFILE_SESSIONS,
     BrowserTools,
     _BrowserProfileState,
-    _BrowserTabState,
-    _clean_str,
     _desktop_browser_failure,
-    _goto,
     _persistent_launch_kwargs,
     _profile_dir,
     _validate_desktop_browser_url,
@@ -61,7 +61,7 @@ from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.scheduling.scheduled_tool_calls import _invalid_arguments
-from mindroom.server_fetch_url import ServerFetchUrlError
+from mindroom.server_fetch_url import ServerFetchUrlError, validated_connect_addresses
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.declarations import ToolManagedInitArg
@@ -2805,7 +2805,7 @@ async def test_headless_host_browser_dials_only_validated_addresses(
     _clear_proxy_env(monkeypatch)
     port, hits = loopback_service
     real_getaddrinfo = socket.getaddrinfo
-    real_connect_addresses = browser_proxy.validated_connect_addresses
+    real_connect_addresses = validated_connect_addresses
     dialing = threading.local()
 
     def connect_time_addresses(

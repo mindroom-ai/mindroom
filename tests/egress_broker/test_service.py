@@ -34,13 +34,17 @@ from mindroom.egress_broker.audit import AuditLog
 from mindroom.egress_broker.dial import DialPolicy
 from mindroom.egress_broker.env import BROKER_CA_PEM_ENV, apply_runner_ca_bundle, egress_broker_enabled
 from mindroom.egress_broker.github_app import _GITHUB_APP_PERMISSIONS
+from mindroom.egress_broker.oauth_source import resolve_oauth_token
+from mindroom.egress_broker.proxy import EgressBroker
 from mindroom.egress_broker.secrets import (
     Secret,
     SecretMissing,
     SecretRequest,
     delete_secret,
+    load_secret,
     save_egress_document,
     save_secret,
+    service_status,
 )
 from mindroom.egress_broker.service import (
     active_audit_log,
@@ -57,6 +61,7 @@ from mindroom.egress_broker.user_services import (
     save_user_service,
 )
 from mindroom.github_app_auth import GitHubAppTokenProvider
+from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot_sync
 from mindroom.oauth.google import google_oauth_provider
 from mindroom.runtime_env_policy import EGRESS_BROKER_ENV_BY_KEY, RUNNER_CA_BUNDLE_ENV
 from mindroom.tool_system.plugins import ConfigPlugins
@@ -750,7 +755,7 @@ async def test_secret_status_failure_skips_only_that_service(
     target = _routable_target()
     save_secret(manager, target, "github", "s3cret")
     save_secret(manager, target, "openai", "sk-s3cret")
-    real_service_status = service.service_status
+    real_service_status = service_status
 
     def flaky_service_status(
         store: CredentialsManager,
@@ -1068,9 +1073,9 @@ async def test_a_default_broker_that_cannot_start_leaves_mindroom_running(
 
     env = {EGRESS_BROKER_ENV_BY_KEY["token_ttl_seconds"]: "soon"} if failure == "ttl" else {}
     if failure == "thread":
-        monkeypatch.setattr(service.threading, "Thread", _RefusedBrokerThread)
+        monkeypatch.setattr(threading, "Thread", _RefusedBrokerThread)
     if failure == "bind":
-        monkeypatch.setattr(service.EgressBroker, "start", refuse)
+        monkeypatch.setattr(EgressBroker, "start", refuse)
     if failure == "ca-bundle":
         monkeypatch.setattr(service, "apply_runner_ca_bundle", refuse_bundle)
     for broker_env in ({}, _broker_env(free_port())):
@@ -1238,7 +1243,7 @@ async def test_placeholder_env_when_only_oauth_is_connected(
     connect_account(manager, account_store("@alice:example.org"), "alice-oauth")
     connect_account(manager, account_store("@bob:example.org"), "bob-oauth")
     reads: list[str | None] = []
-    real_load = oauth_source.load_oauth_credentials_snapshot_sync
+    real_load = load_oauth_credentials_snapshot_sync
 
     def recording_load(context: OAuthCredentialContext) -> OAuthCredentialsSnapshot:
         identity = None if context.worker_target is None else context.worker_target.execution_identity
@@ -1649,7 +1654,7 @@ async def test_provider_outage_is_a_retryable_503_off_the_shared_executor(
         request_received=grant_started,
     )
     lookup_threads: list[str] = []
-    real_resolve_oauth_token = service.resolve_oauth_token
+    real_resolve_oauth_token = resolve_oauth_token
 
     def recording_resolve_oauth_token(**kwargs: Any) -> object:  # noqa: ANN401
         lookup_threads.append(threading.current_thread().name)
@@ -1833,7 +1838,7 @@ def paused_lookup(monkeypatch: pytest.MonkeyPatch) -> _PausedLookup:
 def paused_key_read(monkeypatch: pytest.MonkeyPatch) -> _PausedLookup:
     """Pause the key reads of brokers started after this, inside the routed-definition check, until `resume` is set."""
     pause = _PausedLookup()
-    load = service.load_secret
+    load = load_secret
 
     def paused(*args: Any, **kwargs: Any) -> str | None:  # noqa: ANN401 - forwards the reader's arguments
         pause.reached.set()

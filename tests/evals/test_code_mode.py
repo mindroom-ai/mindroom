@@ -49,11 +49,11 @@ from evals.code_mode.runners import (
     run_single_mindroom,
 )
 from evals.code_mode.tasks import TASKS, TASKS_BY_ID, extract_answer
-from mindroom import ai
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, TokenCounter, TurnCompleted
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, TokenCounts
+from mindroom.providers import registry
 from mindroom.tool_system import dependencies
 from tests.fakes.request_sizing import PlainRequestSizing
 
@@ -907,7 +907,7 @@ async def test_mindroom_wire(
         monkeypatch.setenv("PATH", path)
         assert shutil.which("mindroom-agent") is None
         provider.tool_response_fragment = f"{ROOT / 'src/mindroom/agent_cli/main.py'} node-01"
-    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
     assert result.passed, result.error or result.answer_notes
     assert (provider.calls, result.turns, result.first_turn_input_tokens) == (2, 2, 111)
@@ -967,7 +967,7 @@ async def test_mindroom_counts_expected_cli_fault_once(
     arguments = shlex.quote(json.dumps({"node_id": "node-04"}))
     command = f"mindroom-agent tools call mcp_ops.ops_get_node_health {arguments}"
     provider = _WireProvider(arm, tool, {arg: command}, tool_response_fragment=DECOMMISSIONED_ERROR)
-    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     result = await run_single_mindroom(RunSpec("partial_failure_batch", arm, "offline", timeout_s=15), tmp_path)
     assert result.error is None
     assert provider.calls == 2
@@ -998,7 +998,7 @@ async def test_mindroom_counts_each_cli_script_exit(
     failure = shlex.quote('raise ValueError("failed")')
     command = f'mindroom-agent python -c {failure}; [ "$?" -eq 1 ] && {_CLI_COMMAND}'
     provider = _WireProvider(arm, tool, {arg: command})
-    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
     assert result.passed, result.error or result.answer_notes
     assert result.code_mode_calls == 2
@@ -1017,7 +1017,7 @@ async def test_mindroom_grades_answer_after_malformed_shell_arguments(
     arm = "mindroom_cli"
     arguments = {"args": {"command": "pwd"}}
     provider = _WireProvider(arm, "run_shell_command", arguments, tool_response_fragment="validation errors")
-    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
     assert result.passed, result.error or result.answer_notes
     assert result.turns == provider.calls == 2
@@ -1047,7 +1047,7 @@ async def test_mindroom_grades_final_retraction(tmp_path: Path, monkeypatch: pyt
         provisional_text=f"```json\n{_CATALOG_REPLY}\n```",
         final_text=correction,
     )
-    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     result = await run_single_mindroom(RunSpec("catalog_discovery", arm, "offline", timeout_s=15), tmp_path)
     assert result.error is None
     assert result.mcp_server_calls == 1
@@ -1064,7 +1064,7 @@ async def test_missing_monty_fails_before_model_request(
 ) -> None:
     """Both Monty arms fail explicitly instead of installing the extra or using another tool surface."""
     provider = _WireProvider(arm, "code_mode", {})
-    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setitem(sys.modules, "pydantic_monty", None)
 
@@ -1086,7 +1086,7 @@ async def test_mindroom_worker_cancellation_persists_completed_turn_metrics(
     """Cancellation during the second stream writes the first request's usage and tool audit."""
     arm = "mindroom_direct"
     provider = _WireProvider(arm, "ops_list_nodes", {}, cancel_second_request=True)
-    monkeypatch.setattr(ai.provider_registry, "build_model_provider", lambda *_args, **_kwargs: provider)
+    monkeypatch.setattr(registry, "build_model_provider", lambda *_args, **_kwargs: provider)
     monkeypatch.setenv("OPENROUTER_API_KEY", "offline")
     directory = tmp_path / f"{SCRATCH_PREFIX}cancelled"
     directory.mkdir()

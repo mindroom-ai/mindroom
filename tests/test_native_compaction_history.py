@@ -41,7 +41,7 @@ from mindroom.history.runtime import (
     prepare_scope_history,
 )
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import read_scope_state
+from mindroom.history.storage import persist_native_after_checkpoint, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryIncompleteError, SummaryBudgetExceededError
 from mindroom.history.summary_fork import remember_fork_frame, warm_frame_key
@@ -1336,7 +1336,7 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
     assert session is not None
     before = [message.to_dict() for run in session.runs for message in run.messages]
     marker = compaction_marker(session)
-    real_persist = native_checkpoint.persist_native_after_checkpoint
+    real_persist = persist_native_after_checkpoint
 
     def persist_with_race(opened: ConversationStore, **kwargs: Any) -> bool:  # noqa: ANN401
         _inject_native_idle_race(db, session, race)
@@ -1557,7 +1557,7 @@ async def test_cancelled_foreground_native_write_finishes_checkpoint_hook_and_no
         session_id=context.session_id,
     )
     loop, writing, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
-    persist = native_checkpoint.persist_native_after_checkpoint
+    persist = persist_native_after_checkpoint
 
     def held_write(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
         loop.call_soon_threadsafe(writing.set)

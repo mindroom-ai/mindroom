@@ -26,6 +26,7 @@ from mindroom.custom_tools.todo_poke import (
     _scan_todo_pokes,
     todo_poke_policy,
 )
+from mindroom.custom_tools.todo_state import read_json
 from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.mentions import parse_mentions_in_text
 from mindroom.matrix.message_builder import markdown_to_html
@@ -1468,7 +1469,7 @@ async def test_transient_source_read_failure_preserves_poke_record(
     policy = TodoPokePolicy(quiet_seconds=0)
 
     assert await _scan_todo_pokes(policy, deps) == 1
-    real_read_json = todo_poke_module.read_json
+    real_read_json = read_json
     fail_source_read = True
 
     def read_with_transient_failure(path: Path) -> dict[str, Any]:
@@ -1500,7 +1501,7 @@ async def test_transient_poke_state_read_failure_skips_tick(
     policy = TodoPokePolicy(quiet_seconds=0)
 
     assert await _scan_todo_pokes(policy, deps) == 1
-    real_read_json = todo_poke_module.read_json
+    real_read_json = read_json
     poke_state_path = todo_root / "poke_state.json"
     fail_poke_state_read = True
 

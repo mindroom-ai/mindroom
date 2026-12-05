@@ -15,6 +15,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.lifecycle import observe_child_event
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.steering import STEERING_UNAVAILABLE, steering_channel
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
@@ -214,7 +215,7 @@ async def test_steer_at_text_exit(  # noqa: PLR0915
     conversation = _Conversation(tmp_path, monkeypatch, config=config)
     text = answer("Draft")
     if timing == "finishing":
-        observe = ai.observe_child_event
+        observe = observe_child_event
 
         async def observe_terminal(event: RunEvent) -> None:
             if isinstance(event, RunFinished):

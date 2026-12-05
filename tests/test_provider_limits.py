@@ -82,7 +82,7 @@ def _mock_httpx(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:  # noqa:
         kwargs["transport"] = transport
         return real_client(*args, **kwargs)
 
-    monkeypatch.setattr(provider_probes.httpx, "AsyncClient", _patched)
+    monkeypatch.setattr(httpx, "AsyncClient", _patched)
 
 
 def _record_openrouter_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:

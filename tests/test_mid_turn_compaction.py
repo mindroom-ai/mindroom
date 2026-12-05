@@ -35,15 +35,23 @@ from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
+from mindroom.history.compaction import compact_running_turn
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
-from mindroom.history.replay import configured_replay_plan, estimate_summary_text_tokens, prompt_visible_history
+from mindroom.history.replay import (
+    HistorySummaryBudgetError,
+    configured_replay_plan,
+    estimate_summary_text_tokens,
+    prompt_visible_history,
+)
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request
 from mindroom.history.request_size import RequestSize, RequestSizer
+from mindroom.history.storage import append_fold as storage_append_fold
 from mindroom.history.storage import (
     has_queued_force_compaction,
     new_scope_session,
+    read_fold_basis,
     read_scope_state,
     update_pruned_tool_outputs,
 )
@@ -1367,7 +1375,7 @@ async def test_rewritten_request_over_the_limit_raises_the_summary_budget_error(
     agent = _Agent(model, config, paths)
 
     with pytest.raises(
-        mid_turn_compaction.HistorySummaryBudgetError,
+        HistorySummaryBudgetError,
         match="Saved conversation summary exceeds the available history budget",
     ):
         await _run(agent, [Message(role="user", content="p" * 16_000)])
@@ -2193,7 +2201,7 @@ async def test_rolling_back_a_partial_compaction_keeps_an_earlier_one(
     seed_session(storage, _session("session-1"))
     attempts: list[int] = []
     first_summary: list[str | None] = []
-    original_compact = mid_turn_compaction.compact_running_turn
+    original_compact = compact_running_turn
 
     async def counted_compaction(**kwargs: Any) -> object:  # noqa: ANN401
         attempts.append(0)
@@ -2539,7 +2547,7 @@ async def test_stopping_the_turn_while_the_fold_is_stored_still_reports_success(
     loop = asyncio.get_running_loop()
     appending = asyncio.Event()
     release = threading.Event()
-    append_fold = compaction.append_fold
+    append_fold = storage_append_fold
 
     def held_append(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
         loop.call_soon_threadsafe(appending.set)
@@ -2628,8 +2636,8 @@ async def test_transient_conversation_changed_does_not_permanently_disable_mid_t
     config, paths = _config(tmp_path)
     storage = seeded_storage(config, paths)
     model = ToolLoopModel(tool_rounds=5)
-    real_read_fold_basis = mid_turn_compaction.read_fold_basis
-    real_append_fold = compaction.append_fold
+    real_read_fold_basis = read_fold_basis
+    real_append_fold = storage_append_fold
     conflicts = 0
 
     def fail_first_basis(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
@@ -3627,7 +3635,7 @@ async def test_run_local_mid_turn_budget_error_does_not_mutate_messages_or_recor
 
     hook_context, observed = _observed_compaction_hooks(config, paths)
     agent = _Agent(model, config, paths, before_request=(capture,))
-    with tool_runtime_context(hook_context), pytest.raises(mid_turn_compaction.HistorySummaryBudgetError):
+    with tool_runtime_context(hook_context), pytest.raises(HistorySummaryBudgetError):
         await _run(agent, [Message(role="user", content="p" * 16_000)])
 
     assert summary_calls.inputs

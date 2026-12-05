@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -658,7 +659,7 @@ async def _run_alias_schedule(
 
     monkeypatch.setattr(scheduling_executor, "execute_scheduled_workflow", deliver)
     monkeypatch.setattr(scheduling_runtime, "plan_recurring_occurrence", plan)
-    monkeypatch.setattr(scheduling.asyncio, "sleep", on_retry or unexpected_retry)
+    monkeypatch.setattr(asyncio, "sleep", on_retry or unexpected_retry)
     run_task = run_once_task if workflow.schedule_type == "once" else run_cron_task
     await run_task(client, _TASK_ID, workflow, config, runtime_paths, make_conversation_reader_mock())
     return delivered_owners
@@ -800,7 +801,7 @@ async def test_running_schedule_stops_after_live_human_alias_revocation(  # noqa
         raise asyncio.CancelledError
 
     monkeypatch.setattr(scheduling_executor, "execute_scheduled_workflow", deliver)
-    monkeypatch.setattr(scheduling.uuid, "uuid4", lambda: _TASK_ID)
+    monkeypatch.setattr(uuid, "uuid4", lambda: _TASK_ID)
     journal = EventJournalStore.open_sqlite(tmp_path / "schedule-journal.sqlite3")
     principal = journal.principal("@router:server")
     reader = ConversationReader(
