@@ -153,6 +153,7 @@ If discovery fails for one of those servers, `required: true` raises an `MCPConn
 ## Plugins
 
 `run_turn` and `run_workflow` load enabled [plugins](plugins.md) for their tools, skills, and tool hooks (`tool:before_call`, `tool:after_call`, `tool:result_transform`, and `tool:environment`), with settings and storage available through `current_plugin_context()`.
+Provider-issued tool batches in `run_turn` also run [`tool:before_batch`](hooks.md#planning-tool-batches); concurrent calls from `run_workflow` do not.
 If a `required: true` plugin fails to load, `validate_config`, `run_turn`, and `run_workflow` raise `PluginValidationError`; optional plugins log a warning and contribute no tools while unavailable.
 Plugin routes (`routes_module`), origins (`origin_module`), lifespans (`lifecycle_module`), OAuth flows, automations, worker services, and Matrix or daemon hooks such as `message:enrich` and `system:enrich` do not run headlessly.
 Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.

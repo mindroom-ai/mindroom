@@ -77,7 +77,15 @@ from mindroom.history.session_context import (
     load_bound_scope_session,
 )
 from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
-from mindroom.hooks import EVENT_JUDGMENT_COMPLETED, JudgmentCompletedContext, hook
+from mindroom.hooks import (
+    EVENT_JUDGMENT_COMPLETED,
+    EVENT_TOOL_BEFORE_BATCH,
+    EVENT_TOOL_BEFORE_CALL,
+    JudgmentCompletedContext,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+    hook,
+)
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.search import AgentKnowledge
@@ -117,6 +125,7 @@ from tests.fakes.knowledge import RecordingRefreshScheduler, published_index_loo
 from tests.fakes.scripted_model import SYNTHETIC, Await, ScriptedModel, ScriptStep, answer, calls, tool_call, usage
 from tests.identity_helpers import persist_entity_accounts
 from tests.runtime_fakes import bind_test_embedded_runtime, openai_compat_app
+from tests.scripted_agent_helpers import PROBE_TOOL, registered_probe_tools
 from tests.teams.squad import built_team, resolved_members, team_spec
 from tests.teams.squad import member as team_member
 from tests.turn_model_helpers import turn_model
@@ -1600,6 +1609,58 @@ def _post_to_a_real_turn(
             "/v1/chat/completions",
             json={"model": "general", "messages": [{"role": "user", "content": "Hi"}], "stream": stream},
         )
+
+
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "whole"])
+def test_tool_hook_generation_is_consistent_when_plugins_reload_mid_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    """An in-flight turn keeps its tool assembly's planner and middleware; the next turn gets the new hooks."""
+    config = Config(
+        agents={"general": AgentConfig(display_name="General", tools=[PROBE_TOOL])},
+        models={"default": ModelConfig(provider="ollama", id="test-model")},
+    )
+    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    config.memory.backend = "none"
+    seen: list[tuple[str, str]] = []
+
+    def publish(generation: str) -> None:
+        @hook(EVENT_TOOL_BEFORE_BATCH)
+        async def plan(ctx: ToolBeforeBatchContext) -> None:
+            seen.append(("batch", generation))
+            assert [call.tool_name for call in ctx.calls] == ["read_file"]
+
+        @hook(EVENT_TOOL_BEFORE_CALL)
+        async def before(ctx: ToolBeforeCallContext) -> None:
+            seen.append(("call", generation))
+            assert ctx.tool_name == "read_file"
+
+        publish_hook_plugin(config, runtime_paths, "tool-policy", [plan, before])
+
+    async def reload_plugins() -> None:
+        publish("new")
+
+    model = ScriptedModel(
+        [
+            [Await(reload_plugins), *calls(tool_call("read_file", "first", path="a"))],
+            answer("First read done"),
+            calls(tool_call("read_file", "second", path="b")),
+            answer("Second read done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    request = {"model": "general", "messages": [{"role": "user", "content": "Read a file"}], "stream": stream}
+    with registered_probe_tools():
+        publish("original")
+        with _openai_client(config, runtime_paths) as client:
+            first = client.post("/v1/chat/completions", json=request)
+            second = client.post("/v1/chat/completions", json=request)
+
+    assert first.status_code == second.status_code == 200
+    assert len(model.requests) == 4
+    assert seen == [("batch", "original"), ("call", "original"), ("batch", "new"), ("call", "new")]
 
 
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "whole"])
@@ -3605,6 +3666,56 @@ def test_team_run_records_helper_usage_in_its_conversation(team_app_client: Test
     assert len(owners) == 1
     assert owners[0] is not None
     assert owners[0].session_id == session_ids[0]
+
+
+def test_configured_team_batch_hook_can_decline_a_leader_delegation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The configured team name selects the hook without changing the API request's execution identity."""
+    config = Config(
+        agents={"general": AgentConfig(display_name="General", model="member")},
+        models={
+            "default": ModelConfig(provider="ollama", id="leader-model"),
+            "member": ModelConfig(provider="ollama", id="member-model"),
+        },
+        teams={"squad": TeamConfig(display_name="Squad", role="Review work", agents=["general"])},
+    )
+    config.memory.backend = "none"
+    runtime_paths = replace(test_runtime_paths(tmp_path), process_env={"OPENAI_COMPAT_ALLOW_UNAUTHENTICATED": "true"})
+    observed: list[tuple[str, str]] = []
+    reason = "Answer without delegating."
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("squad",))
+    async def decline_delegation(ctx: ToolBeforeBatchContext) -> None:
+        identity = current_execution_identity()
+        assert identity is not None
+        observed.append((ctx.agent_name, identity.agent_name))
+        [call] = ctx.calls
+        assert call.tool_name == "delegate_task_to_member"
+        call.decline(reason)
+
+    leader = ScriptedModel(
+        [
+            calls(tool_call("delegate_task_to_member", "delegate", member_id="general", task="Review this")),
+            answer("I reviewed it directly."),
+        ],
+    )
+    member = ScriptedModel([answer("Delegation executed.")])
+    install_model_providers(monkeypatch, {"default": leader, "member": member})
+    publish_hook_plugin(config, runtime_paths, "team-batch-policy", [decline_delegation])
+    with _openai_client(config, runtime_paths) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "team/squad", "messages": [{"role": "user", "content": "Review this"}]},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "team/squad"
+    assert observed == [("squad", "team/squad")]
+    assert not member.requests
+    [result] = [message for message in leader.requests[1].messages if message.role == "tool"]
+    assert (result.tool_call_id, result.tool_call_error, result.content) == ("delegate", True, reason)
 
 
 class TestTeamCompletion:

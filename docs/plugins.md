@@ -700,6 +700,24 @@ To list every room the agent has joined where a human effective requester (`cont
 Passing `contact_room_ok=True` to either helper permits read-only inspection of contact rooms, not unrestricted posts to active or removed contact rooms.
 A plugin that uses `resolve_accessible_room_id` or `shared_room_ids` states `"mindroom_plugin_api": "1.35"` in its manifest.
 
+### Planning provider tool batches
+
+Plugin API 1.54 exports `EVENT_TOOL_BEFORE_BATCH`, `ToolBeforeBatchContext`, and `ToolBatchCall` from `mindroom.plugin_api`.
+Declare `"mindroom_plugin_api": "1.54"` in the manifest if you use them.
+See [Planning tool batches](hooks.md#planning-tool-batches) for the scope and ordering guarantees.
+
+```python
+from mindroom.plugin_api import EVENT_TOOL_BEFORE_BATCH, ToolBeforeBatchContext, hook
+
+
+@hook(EVENT_TOOL_BEFORE_BATCH)
+async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
+    if any(call.tool_name == "read_record" for call in ctx.calls):
+        for call in ctx.calls:
+            if call.tool_name == "summarize_record":
+                call.set_stage(1)
+```
+
 ### Redacting credentials
 
 To keep or show text from a tool call, such as a shell command or a search query, without the credentials it may carry, pass it through `redact_sensitive_text` from `mindroom.plugin_api`, which needs plugin API 1.17:
