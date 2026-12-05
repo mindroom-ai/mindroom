@@ -22,6 +22,7 @@ from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.desktop.client import DesktopRequestError
 from mindroom.logging_config import get_logger
@@ -77,7 +78,6 @@ _MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 _UNAVAILABLE = "Code Mode requires an authenticated native agent run with `code_mode` enabled."
 _BLOCKED_TOOLKITS = {
     "dynamic_tools",
-    "filesystem",
     "python_sandbox",  # Both Monty toolkits share a semaphore; the guest already holds a slot.
     "shell",
     "workflow_peers",  # Native workflow waits can yield the agent's workflow slot.
@@ -249,6 +249,10 @@ def _name(value: object) -> str:
         msg = f"Expected a non-empty toolkit or function name (at most {_MAX_NAME_CHARS} characters)."
         raise RuntimeError(msg)
     return value
+
+
+def _toolkit_name(value: object) -> str:
+    return canonical_tool_name(_name(value))
 
 
 def _limit(value: object, maximum: int) -> int:
@@ -463,10 +467,16 @@ class _ScriptCalls:
             message = str(exc)
             if match := re.search(r"(?m)^NameError: name '([A-Za-z_][A-Za-z0-9_]*)' is not defined\.?$", message):
                 symbol = match[1]
-                if len(symbol) <= _MAX_NAME_CHARS and await self._available_bindings(symbol):
+                canonical = canonical_tool_name(symbol)
+                if len(symbol) <= _MAX_NAME_CHARS and await self._available_bindings(canonical):
+                    subject = (
+                        f"{symbol!r} is a toolkit"
+                        if canonical == symbol
+                        else f"{symbol!r} is an alias for the {canonical!r} toolkit"
+                    )
                     hint = (
-                        f"Hint: {symbol!r} is a toolkit, not a Python object. "
-                        f"Call tool('{symbol}.<function>', **kwargs) or describe_tool({symbol!r})."
+                        f"Hint: {subject}, not a Python object. "
+                        f"Call tool('{canonical}.<function>', **kwargs) or describe_tool({canonical!r})."
                     )
             elif match := re.search(r"(?m)^ModuleNotFoundError: No module named '([A-Za-z0-9_.]+)'$", message):
                 module = match[1].partition(".")[0]
@@ -506,7 +516,7 @@ class _ScriptCalls:
 
     async def _invoke(self, index: int, toolkit: object, function: object, arguments: object) -> object:
         self.calls[index] = "invalid", "failed"
-        key = ToolKey(_name(toolkit), _name(function))
+        key = ToolKey(_toolkit_name(toolkit), _name(function))
         kwargs = _tool_arguments(arguments)
         name = f"{key.toolkit}.{key.function}"
         failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
@@ -604,7 +614,7 @@ class _ScriptCalls:
         if type(offset) is not int or offset < 0:
             msg = "Expected a non-negative integer offset."
             raise RuntimeError(msg)
-        toolkit = None if toolkit is None else _name(toolkit)
+        toolkit = None if toolkit is None else _toolkit_name(toolkit)
         return await self._search_tools("", toolkit, _limit(limit, 100), offset=offset)
 
     async def search_tools(
@@ -616,7 +626,7 @@ class _ScriptCalls:
         if not isinstance(query, str) or len(query) > 256:
             msg = "Expected a search query of at most 256 characters."
             raise RuntimeError(msg)
-        toolkit = None if toolkit is None else _name(toolkit)
+        toolkit = None if toolkit is None else _toolkit_name(toolkit)
         return await self._search_tools(query, toolkit, _limit(limit, 100))
 
     async def _search_tools(
@@ -632,7 +642,7 @@ class _ScriptCalls:
         if offset >= len(rows):
             return []
         visible = []
-        for row in search_tool_metadata(rows, query, len(rows)):
+        for row in search_tool_metadata(rows, query, len(rows), canonicalize=canonical_tool_name):
             binding = await self.catalog.bind(ToolKey(str(row["toolkit"]), str(row["function"])))
             if await self._available(binding):
                 if offset:
@@ -646,7 +656,7 @@ class _ScriptCalls:
     async def describe_tool(self, toolkit: str, function: str | None = None) -> object:
         if function is None and isinstance(toolkit, str) and "." in toolkit:
             toolkit, _, function = toolkit.rpartition(".")
-        toolkit = _name(toolkit)
+        toolkit = _toolkit_name(toolkit)
         if function is not None:
             binding = await self.catalog.bind(ToolKey(toolkit, _name(function)))
             await self._authorize(binding)

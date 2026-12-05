@@ -161,14 +161,20 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
     runtime.config.agents["helper"].tools = ["shell", {"calculator": {"defer": "code_mode"}}]
     if monty_enabled:
         runtime.config.agents["helper"].tools.extend(
-            [ToolConfigEntry(name="code_mode"), ToolConfigEntry(name="filesystem", defer="code_mode")],
+            [
+                ToolConfigEntry(name="code_mode"),
+                ToolConfigEntry(name="filesystem", defer="code_mode"),
+                ToolConfigEntry(name="python_sandbox", defer="code_mode"),
+            ],
         )
-    filesystem_probe = (
-        'assert describe_tool("filesystem.read_file")["function"] == "read_file"; ' if monty_enabled else ""
+    sandbox_probe = (
+        'assert describe_tool("python_sandbox.python_sandbox")["function"] == "python_sandbox"; '
+        if monty_enabled
+        else ""
     )
     command = (
         "mindroom-agent python -c 'import json; "
-        f"{filesystem_probe}"
+        f"{sandbox_probe}"
         'assert describe_tool("calculator.calculate")["function"] == "calculate"; '
         'json.loads(tool("calculator.calculate", action="add", a=20, b=22))["result"]'
         "'"
@@ -180,7 +186,7 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
         assert "done" in await _respond(runtime)
 
     first = provider.requests[0]
-    assert {"calculate", "tool_search", "read_file"}.isdisjoint(offered_tools(first))
+    assert {"calculate", "read_file", "tool_search", "python_sandbox"}.isdisjoint(offered_tools(first))
     prefix = "Discover and call these toolkits only through "
     blocks = [block for block in system_text(first.messages).split("\n\n") if block.startswith(prefix)]
     entries = builtin_tool_registry().entries
@@ -189,10 +195,11 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
         f"- filesystem [read_file, edit_file, write_file, grep, find_files, ls] - {entries['filesystem'].description}"
     )
     if monty_enabled:
+        sandbox = f"- python_sandbox [python_sandbox] - {entries['python_sandbox'].description}"
         assert blocks == [
             f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
-            f"or `mindroom-agent python` in the shell:\n{calculator}",
-            f"{prefix}`mindroom-agent` in the shell:\n{filesystem}",
+            f"or `mindroom-agent python` in the shell:\n{calculator}\n{filesystem}",
+            f"{prefix}`mindroom-agent` in the shell:\n{sandbox}",
         ]
     else:
         assert blocks == [f"{prefix}`mindroom-agent` in the shell:\n{calculator}"]
