@@ -19623,6 +19623,20 @@ Users choose the agents and tools the optional [MCP Gateway](https://docs.mindro
 Users signed in from Chat have no email, so when MCP accounts are [SCIM-provisioned](https://docs.mindroom.chat/deployment/mcp-gateway/#managed-account-provisioning), that section uses the one active account whose `userName` maps to the signed-in Matrix user through `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` and `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN`, the mapping a trusted upstream sign-in with that email uses.
 Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM` (a signed Matrix claim takes precedence over the template), or when more than one active account maps to the same Matrix user, the section works only for users who sign in through the trusted upstream.
 
+## Model Accounts
+
+**Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.
+The default `auth_scope: shared` uses the server's Codex login instead; `user` never uses that login and cannot be combined with `extra_kwargs.codex_home`.
+Install a Codex CLI that supports device-code sign-in on the MindRoom server's `PATH`, and give the model a [fallback](https://docs.mindroom.chat/configuration/models/#fallback-models) so it can still answer when the user needs to sign in.
+
+In **Connections → Model accounts**, select **Connect Codex**, copy the one-time code, and enter it after opening **Open OpenAI sign-in**.
+If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
+Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
+**Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
+If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
+Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
+Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with previously saved personal Codex logins to reconnect.
+
 ## Sessions And Dashboard Access
 
 The session lasts one hour.
@@ -19988,6 +20002,10 @@ The knowledge graph database lives in the primary-only `knowledge_graph/` storag
 Knowledge indexes, including private agents' indexes and their publication and refresh-status files, live in the primary-only `knowledge_db/` storage directory, like knowledge Git directories, so no worker can write the index files the primary opens.
 
 The Slack app's credentials (`slack_app`: bot token, signing secret, and app-level token) and each person's Slack user token (`slack_oauth`) stay in the primary runtime: `slack` always runs there, and `slack_app` can never be granted to a worker through `worker_grantable_credentials`.
+
+Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
+Even when encryption is enabled, the CLI writes its login in plaintext in a private `mindroom-codex-login-*` scratch directory that MindRoom removes on normal completion or graceful shutdown.
+An abrupt exit, such as `SIGKILL` or power loss, can leave plaintext login data there until the OS cleans it up if the temp directory persists.
 
 Egress broker secrets (credential services named `egress_*`) are stored in primary-only credential stores and never reach worker-writable locations, matching the placement of primary-built tool settings.
 When the broker is enabled, the `shell` calls of agents with the `egress_credentials` tool receive a signed proxy token in their environment, and the broker injects the configured secret when such a request matches a service rule; other agents' calls get no token and no secret.

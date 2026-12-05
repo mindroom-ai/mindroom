@@ -42,6 +42,7 @@ from mindroom.providers.openai.build import (
 )
 from mindroom.providers.openai.build import accepted_extra_kwargs as openai_accepted_extra_kwargs
 from mindroom.providers.openai.build import build_provider as build_openai_provider
+from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model, user_codex_scope_key
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -50,6 +51,7 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.providers.reasoning import apply_reasoning_level
 from mindroom.providers.synthetic_adapter import SyntheticSettings
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.token_counting.families import counter_for_model
 from mindroom.tool_system.context_scope import current_budget_monitor, current_requester_id
 
@@ -122,6 +124,9 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
             runtime_paths=runtime_paths,
             execution_identity=execution_identity,
             codex_default_instructions=config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
+            codex_requester_id=_codex_owner(config, runtime_paths, execution_identity)
+            if is_user_scoped_codex_model(model_config)
+            else None,
         )
         return build_openai_provider(model_config, runtime)
     if provider in _CLAUDE_PROVIDERS:
@@ -234,7 +239,12 @@ def build_model_provider(
             fallback_stream,
             model_name=model_name,
             chain=chain,
-            cooldown_key=_cooldown_key(config, model_name),
+            cooldown_key=_cooldown_key(
+                config,
+                model_name,
+                runtime_paths=runtime_paths,
+                execution_identity=execution_identity,
+            ),
             allow_fallback=allow_fallback,
         )
         provider = WrappedProvider(provider, stage)
@@ -256,11 +266,25 @@ def _budget_allows_fallback(
     )
 
 
-def _cooldown_key(config: Config, model_name: str) -> str:
-    """Return a pure in-memory route key for ``model_name`` with no I/O or credential reads."""
+def _codex_owner(config: Config, paths: RuntimePaths, identity: ToolExecutionIdentity | None) -> str | None:
+    return canonical_human_requester_id(identity.requester_id, config, paths) if identity is not None else None
+
+
+def _cooldown_key(
+    config: Config,
+    model_name: str,
+    *,
+    runtime_paths: RuntimePaths,
+    execution_identity: ToolExecutionIdentity | None = None,
+) -> str:
+    """Return the route key, partitioned by credential owner for user-scoped Codex models."""
     base_name = split_model_reference(model_name)[0]
     model = config.models[base_name]
-    return f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
+    key = f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
+    if is_user_scoped_codex_model(model):
+        owner = _codex_owner(config, runtime_paths, execution_identity)
+        key += f":user:{user_codex_scope_key(owner) if owner is not None else 'anonymous'}"
+    return key
 
 
 def _fallback_chain(
@@ -296,7 +320,12 @@ def _fallback_chain(
                 reference,
                 config.models[reference].context_window,
                 build,
-                cooldown_key=_cooldown_key(config, reference),
+                cooldown_key=_cooldown_key(
+                    config,
+                    reference,
+                    runtime_paths=runtime_paths,
+                    execution_identity=execution_identity,
+                ),
             ),
         )
     return tuple(chain)

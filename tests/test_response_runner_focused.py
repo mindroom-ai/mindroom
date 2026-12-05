@@ -1873,8 +1873,14 @@ async def _settle_resume_that_ended(
 ) -> None:
     """Run a claimed approval resume whose locked lifecycle settled with ``ending``, as the approval runner settles it."""
 
-    async def settled(_self: LockedTurns, *_args: object, progress: TurnProgress, **_kwargs: object) -> None:
+    async def settled(
+        _self: LockedTurns,
+        *_args: object,
+        progress: TurnProgress,
+        **_kwargs: object,
+    ) -> FinalDeliveryOutcome:
         progress.ending = ending
+        return FinalDeliveryOutcome(ending=ending)
 
     with (
         patch.object(LockedTurns, "run_and_settle_locked_response", new=settled),
@@ -6795,14 +6801,13 @@ def _settle(
     lifecycle: ResponseLifecycle | None = None,
     response_function: Callable[[str | None], Coroutine[Any, Any, FinalDeliveryOutcome]] | None = None,
     build_post_response_outcome: Callable[[FinalDeliveryOutcome], ResponseOutcome] | None = None,
-) -> Coroutine[Any, Any, None]:
+) -> Coroutine[Any, Any, FinalDeliveryOutcome]:
     """Return the locked turn's run and settlement of ``request``, through ``lifecycle`` or one built for it.
 
     Its attempt runs ``response_function``, and its post-response outcome is a plain ``ResponseOutcome`` unless given.
     """
     return coordinator.locked.run_and_settle_locked_response(
         request,
-        target=request.response_envelope.target,
         lifecycle=coordinator.locked.build_lifecycle(request, response_kind="ai") if lifecycle is None else lifecycle,
         progress=progress,
         response_function=response_function or AsyncMock(),

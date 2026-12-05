@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import CompactionLifecycle, PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
+    from mindroom.llm.provider import ModelSelected
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -259,6 +260,7 @@ def _leader_run(
     turn_recorder: TurnRecorder | None,
     wait_for_connectivity: bool = False,
     on_usage_updated: TeamUsageHook | None = None,
+    on_login_fallback: Callable[[ModelSelected], None] | None = None,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
     model_call_budget: ModelCallBudget | None = None,
 ) -> LeaderRun:
@@ -282,6 +284,7 @@ def _leader_run(
                 allow_tool_output_pruning=history.allow_tool_output_pruning,
                 pruned_tool_output_version=history.pruned_tool_output_version,
                 continue_after_text=continue_after_text,
+                on_login_fallback=on_login_fallback,
                 model_call_budget=model_call_budget,
             ),
         ),
@@ -567,6 +570,7 @@ class _TeamTurn:
             and (self.ctx.execution_identity is None or self.ctx.execution_identity.channel == "matrix"),
             on_usage_updated=on_usage_updated,
             continue_after_text=owner_effects.continue_after_text,
+            on_login_fallback=attempt.login_fallback.note,
             model_call_budget=run.model_call_budget,
         )
         request_context = self.request_log_context(
@@ -773,6 +777,7 @@ class _TeamTurn:
             owner_run=restore_owner_run(record),
             completed_tools=tuple(attempt.presentation.tool_tracker.completed_tools),
             build_run_metadata=self.run_metadata_builder(attempt, record.status, prior_usage),
+            login_fallback=attempt.login_fallback.notice,
         )
 
     def _before_persist_attempt(

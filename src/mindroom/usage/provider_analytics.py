@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 from mindroom.budgets.pricing import cost_usd, model_prices
 from mindroom.model_usage import provider_reports_cache_tokens_outside_input
+from mindroom.providers.identity import model_identity
+from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 from mindroom.usage.legacy_usage_storage import current_provider_name
 
 if TYPE_CHECKING:
@@ -363,6 +365,11 @@ def attribute_7d_usage(
     daily_breakdown, daily_by_entity = usage_scan
     valid_days = {(now.astimezone(UTC).date() - timedelta(days=offset)).isoformat() for offset in range(7)}
     owners_by_key, configured_providers = _account_lookups(accounts)
+    # A journal usage row names the upstream model, not which scope's credential it used.
+    for model in config.models.values():
+        if is_user_scoped_codex_model(model):
+            identity = model_identity(model)
+            owners_by_key.pop((identity.provider, identity.id), None)
     prices = model_prices(config)
     tokens_by_account: dict[str, int] = defaultdict(int)
     cost_by_account: dict[str, float | None] = dict.fromkeys((a.id for a in accounts), None)

@@ -41,6 +41,7 @@ from mindroom.llm.events import TextDelta, ToolCompleted, ToolProgress, ToolStar
 from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
+from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -242,6 +243,7 @@ async def _continue_persisted_agent(
             )
 
         on_usage_updated = _note_resumed_usage
+    login_fallback = FallbackLoginCapture()
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -254,6 +256,7 @@ async def _continue_persisted_agent(
         continue_after_text=continue_after_text,
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
+        on_login_fallback=login_fallback.note,
     )
     native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner)
     events = drive_delegation_stream(
@@ -309,6 +312,7 @@ async def _continue_persisted_agent(
         tool_executions=collected.tool_executions,
         owner_run=restore_owner_run(response),
         completed_tools=tuple(presentation.tool_trace),
+        login_fallback=login_fallback.notice,
         build_run_metadata=partial(
             agent_run_metadata_content,
             config,
@@ -496,7 +500,11 @@ async def _stream_continuation_turn(
         raise RuntimeError(message)
     if presentation.show_tool_calls:
         tool_trace_collector.extend(tool_trace)
-    return CompletedApprovalRun(response_text=response_text, metadata_content=run_metadata)
+    return CompletedApprovalRun(
+        response_text=response_text,
+        metadata_content=run_metadata,
+        login_fallback=completed[-1].login_fallback or (resume.attempt.login_fallback if resume.attempt else None),
+    )
 
 
 @dataclass(frozen=True)

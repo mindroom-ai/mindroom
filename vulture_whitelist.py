@@ -50,6 +50,8 @@ _.fetch_response  # Trafilatura spider download binding replaced by the server-f
 _.fetch_images  # Newspaper4k Article.parse step overridden to skip image downloads (src/mindroom/tools/newspaper4k.py)
 dashboard_credentials_supported  # unused variable (src/mindroom/agent_policy.py)
 can_use  # JSON response field consumed by connections portal (src/mindroom/api/connections.py)
+_.verification_url  # Device sign-in JSON field consumed by Connections (src/mindroom/providers/openai/codex_login.py)
+_.user_code  # Device sign-in JSON field consumed by Connections (src/mindroom/providers/openai/codex_login.py)
 redeem_url  # JSON response field consumed by MindRoom Chat's iOS app (src/mindroom/api/connections_native.py)
 continue_url  # JSON response field consumed by MindRoom Chat's iOS app (src/mindroom/api/connections_native.py)
 configured_rules  # JSON response field consumed by the connections portal (src/mindroom/api/connections_contacts.py)

@@ -329,6 +329,8 @@ class ModelSelected:
     identity: ModelIdentity
     model_name: str
     capabilities: Capabilities
+    # The provider that required sign-in, when this attempt is its fallback.
+    login_required_provider: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -410,6 +412,7 @@ class StreamTracker:
     model_name: str | None = None
     capabilities: Capabilities | None = None
     answered: bool = False
+    login_fallback: ModelSelected | None = None
     reported: ReportedUsage = field(default_factory=ReportedUsage)
     prior_usage: list[tuple[ModelIdentity, MessageMetrics]] = field(default_factory=list)
 
@@ -423,6 +426,7 @@ class StreamTracker:
             self.model_name = event.model_name
             self.capabilities = event.capabilities
             self.answered = False
+            self.login_fallback = event if event.login_required_provider is not None else None
         elif isinstance(event, UsageReported):
             self.reported.observe(event)
         elif isinstance(event, TextDelta | ReasoningDelta | ToolCallReady | TurnCompleted):
