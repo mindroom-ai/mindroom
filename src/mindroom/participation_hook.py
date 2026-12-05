@@ -195,7 +195,7 @@ async def _request_decision(
     model: ModelProvider,
     gate: ParticipationGate,
     state: LoopState,
-    judgment_model: Callable[[], Awaitable[tuple[ModelProvider, bool]]] | None,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
 ) -> ParticipationDecision:
     if gate.is_enabled is not None and not gate.is_enabled():
         return ParticipationDecision(action="error", reason="participation_disabled")
@@ -215,7 +215,7 @@ async def _reply_model_decision(
     model: ModelProvider,
     gate: ParticipationGate,
     state: LoopState,
-    judgment_model: Callable[[], Awaitable[tuple[ModelProvider, bool]]] | None,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
 ) -> ParticipationDecision:
     prompt = _DECISION_INSTRUCTION
     if gate.instructions:
@@ -223,21 +223,12 @@ async def _reply_model_decision(
     decision_messages = [deepcopy(message) for message in state.messages]
     decision_messages.append(Message(role="user", content=render_transient_context([prompt])))
     try:
-        request = replace(state.request(decision_messages), tool_choice="none")
         if judgment_model is not None:
-            model, route_changed = await judgment_model()
-            if route_changed:
-                request = replace(
-                    request,
-                    native_compaction=None,
-                    compact_on_demand=False,
-                    portable_replay=True,
-                    strip_encrypted_replay=True,
-                    retry_budget=None,
-                    prompt_hold=None,
-                    prompt_hold_pin=None,
-                )
-        turn = await complete(model, request)
+            model = await judgment_model()
+        turn = await complete(
+            model,
+            replace(state.request(decision_messages), tool_choice="none"),
+        )
         assert state.record.metrics is not None
         count_turn_usage(state.record.metrics, turn, model.identity)
         if turn.tool_calls or not isinstance(turn.message.content, str):
@@ -254,13 +245,12 @@ def participation_hook(
     gate: ParticipationGate,
     model: ModelProvider,
     *,
-    judgment_model: Callable[[], Awaitable[tuple[ModelProvider, bool]]] | None = None,
+    judgment_model: Callable[[], Awaitable[ModelProvider]] | None = None,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that ends the run before its first request when the gate decides to stay silent.
 
     The gate decides once per reply, so the hook sends every later request unchecked. A cancelled decision keeps its
     cancellation: the run is stopped, not silenced. A live opt-out silences an undecided gate without asking a model.
-    ``judgment_model`` supplies a provider and whether its primary route changed, making the old replay state unusable.
     """
 
     async def hook(state: LoopState) -> RequestDecision:

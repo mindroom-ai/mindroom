@@ -249,7 +249,6 @@ def _chat_message(
     *,
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
-    strip_encrypted_replay: bool = False,
 ) -> dict[str, Any]:
     if message.meta.prompt_update:
         # Only a request to a route that takes one where it stands holds one (``pipeline.prompt_hold``).
@@ -286,7 +285,7 @@ def _chat_message(
         # encrypted details pass unchanged.
         # Coverage: tests/providers/test_openai_family_wire.py::test_a_reply_v2026_11_389_stored_sends_its_reasoning_details_whole
         joined = _joined_reasoning_details(reasoning_details)
-        if (strip_encrypted_replay and fallback_model is None) or message.meta.fallback_model != fallback_model:
+        if message.meta.fallback_model != fallback_model:
             joined = [
                 detail
                 for detail in joined
@@ -329,7 +328,6 @@ def _chat_messages(
     *,
     wrap_gemini_tool_results: bool = False,
     fallback_model: str | None = None,
-    strip_encrypted_replay: bool = False,
 ) -> list[dict[str, Any]]:
     """Return the request's messages: the system prompt joined, in the wire's ``system_role``, and foreign ids fitted."""
     canonical = reformat_tool_call_ids(with_joined_system(messages), "chat")
@@ -340,7 +338,6 @@ def _chat_messages(
             provider,
             wrap_gemini_tool_results=wrap_gemini_tool_results,
             fallback_model=fallback_model,
-            strip_encrypted_replay=strip_encrypted_replay,
         )
         for message in canonical
     ]
@@ -538,7 +535,6 @@ def chat_request_kwargs(
     wire: ChatWire,
     provider: str,
     fallback_model: str | None = None,
-    strip_encrypted_replay: bool = False,
 ) -> dict[str, Any]:
     """Return the ``chat.completions.create`` keyword arguments for one streamed request.
 
@@ -568,7 +564,6 @@ def chat_request_kwargs(
             provider,
             wrap_gemini_tool_results=wrap_gemini_tool_results,
             fallback_model=fallback_model,
-            strip_encrypted_replay=strip_encrypted_replay,
         ),
         **disable_tool_selection(params, tool_choice),
     }

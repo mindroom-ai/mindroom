@@ -27,7 +27,7 @@ from mindroom import ai_runtime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
 from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
-from mindroom.ai_policy import refresh_active_ai_policy_scope, require_tags_allowed, restricted_ai_policy_scope
+from mindroom.ai_policy import restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
@@ -41,7 +41,9 @@ from mindroom.history.native_compaction_hook import native_compaction_after_turn
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBatchCall, ToolBeforeBatchContext, emit_tool_before_batch
+from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
+from mindroom.hooks.execution import emit_tool_before_batch
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
@@ -51,7 +53,6 @@ from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
-from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 
@@ -81,7 +82,7 @@ if TYPE_CHECKING:
         ResolvedHistorySettings,
         ResolvedReplayPlan,
     )
-    from mindroom.hooks import HookRegistry
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
     from mindroom.participation import ParticipationGate
@@ -236,13 +237,6 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     )
 
 
-def _model_route_key(config: Config, name: str) -> tuple[object, ...] | None:
-    """Identify the primary route without settings that cannot invalidate its replay state."""
-    if (model := config.models.get(name)) is None:
-        return None
-    return model.provider, model.id, model.api, model.host, model.api_key, model.extra_kwargs, model.reasoning
-
-
 def _loop_hooks(
     turn: HookTurn,
     *,
@@ -283,34 +277,25 @@ def _loop_hooks(
         before_request.append(job_definitions_hook(job_definitions))
     if participation is not None:
 
-        async def judgment_model() -> tuple[ModelProvider, bool]:
-            config = live_runtime_config() or turn.config
-            with refresh_active_ai_policy_scope(config):
-                if turn.model_name not in config.models:
-                    # A removed alias has no live tag attestation; fail closed under any judgment restriction.
-                    require_tags_allowed(
-                        config.ai_policy,
-                        purpose="judgment",
-                        destination=f"models.{turn.model_name}",
-                        tags=(),
-                    )
-                    return model, False
-                if config is turn.config and not config.ai_policy and restricted_ai_policy_scope() is None:
-                    return model, False
-                # Even an unchanged primary can reference models whose definitions changed on reload.
-                rebuilt = await asyncio.to_thread(
-                    provider_registry.build_model_provider,
-                    config,
-                    turn.runtime_paths,
-                    turn.model_name,
-                    execution_identity=turn.execution_identity,
-                    purpose="judgment",
-                )
-            route = _model_route_key(config, turn.model_name)
-            route_changed = config is not turn.config and route != _model_route_key(turn.config, turn.model_name)
-            return rebuilt, route_changed
+        async def judgment_model() -> ModelProvider:
+            return await asyncio.to_thread(
+                provider_registry.build_model_provider,
+                turn.config,
+                turn.runtime_paths,
+                turn.model_name,
+                execution_identity=turn.execution_identity,
+                purpose="judgment",
+            )
 
-        before_request.append(participation_hook(participation, model, judgment_model=judgment_model))
+        before_request.append(
+            participation_hook(
+                participation,
+                model,
+                judgment_model=judgment_model
+                if turn.config.ai_policy or restricted_ai_policy_scope() is not None
+                else None,
+            ),
+        )
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
     before_request.extend(before_compaction)

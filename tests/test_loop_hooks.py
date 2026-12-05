@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,15 +13,12 @@ from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
-from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_runtime import (
     queued_message_signal_context,
     queued_notice_on_text_continuation,
     reply_ended_for_follow_up,
 )
-from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
-from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.final_delivery import Suppressed, Suppression
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -42,15 +39,12 @@ from mindroom.hooks import (
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
-from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
+from mindroom.llm.provider import DeferredTools, ModelRequest
 from mindroom.llm.runs import FailingTool, RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationDecision, ParticipationGate
-from mindroom.providers import registry as provider_registry
-from mindroom.providers.openai.build import build_provider
-from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.reply_turn.locked_turn import participation_silence
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
@@ -70,7 +64,6 @@ from tests.authorization_helpers import isolated_membership_index
 from tests.conftest import bind_runtime_paths, publish_hook_plugin, request_envelope, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
-from tests.providers.openai_family_support import provider_runtime
 from tests.teams.squad import team_spec
 
 if TYPE_CHECKING:
@@ -338,226 +331,6 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
     assert scopes == expected
     assert native_scopes == expected
     assert native_session_runs == [[stored_run], []]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["model-id", "unrestricted-model-id", "fallback-id", "add-policy", "narrow-caps"])
-async def test_participation_builds_judgment_model_from_live_config(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    change: str,
-) -> None:
-    """The reply model stays pinned, while fallback judgment uses the live models and policy."""
-    paths = test_runtime_paths(tmp_path)
-    config = Config.model_validate(
-        {
-            "agents": {"general": {"display_name": "General", "participation": {}}},
-            "ai_policy": {"default": ["cloud"]} if change == "model-id" else None,
-            "models": {
-                "default": {"provider": "synthetic", "id": "old", "tags": ["cloud"], "fallbacks": ["local"]},
-                "local": {"provider": "synthetic", "id": "old-local"},
-            },
-        },
-    )
-    model = ScriptedModel([answer("old reply model")])
-    build = _agent_build(model)
-    turn = _hook_turn(config, paths)
-    gate = ParticipationGate()
-    live = config.model_copy(deep=True)
-    if change == "fallback-id":
-        live.models["local"].id = "new-local"
-    else:
-        live.models["default"].id = "new"
-    if change == "add-policy":
-        live.ai_policy = AIPolicyConfig(default=["cloud"], purposes={"judgment": []})
-    elif change == "narrow-caps":
-        live.agents["general"].allow_ai_tags = ["local"]
-    judge = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
-    built: list[tuple[str, str]] = []
-
-    def build_adapter(
-        model_config: ModelConfig,
-        cfg: Config,
-        _paths: RuntimePaths,
-        *,
-        execution_identity: ToolExecutionIdentity | None,
-    ) -> ScriptedModel:
-        assert execution_identity is None
-        assert cfg is live
-        built.append((model_config.id, cfg.models["local"].id))
-        return judge
-
-    monkeypatch.setattr(provider_registry, "_build_adapter", build_adapter)
-    with agent_ai_policy_scope(config, "general"):
-        hooks = agent_loop_hooks(build, turn, participation=gate)
-        with live_config_context(lambda: live):
-            _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
-
-    if change in {"model-id", "unrestricted-model-id", "fallback-id"}:
-        expected = ("old", "new-local") if change == "fallback-id" else ("new", "old-local")
-        assert built == [expected]
-        assert gate.approved
-        assert len(judge.requests) == 1
-        assert record.content == "old reply model"
-    else:
-        assert gate.decision is not None
-        assert gate.decision.reason == "policy_blocked"
-        assert not built
-        assert not model.requests
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["unchanged", "policy-rebuild", "metadata-only", "cosmetic-and-budget", "new-route"])
-async def test_participation_judgment_resets_replay_only_when_primary_route_changes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    change: str,
-) -> None:
-    """Rebuilding a provider without a primary route change does not invalidate its replay state."""
-    config = Config.model_validate(
-        {
-            "models": {
-                "default": {"provider": "synthetic", "id": "old", "tags": ["approved"]},
-                "backup": {"provider": "synthetic", "id": "backup"},
-            },
-        },
-    )
-    if change == "policy-rebuild":
-        config.ai_policy = AIPolicyConfig(default=["approved"])
-    live = config.model_copy(deep=True) if change not in {"unchanged", "policy-rebuild"} else config
-    if change == "metadata-only":
-        live.models["default"].tags = ["local"]
-        live.models["default"].fallbacks = ["backup"]
-    elif change == "cosmetic-and-budget":
-        live.models["default"].display_name = "Renamed model"
-        live.models["default"].context_window = 32_000
-    elif change == "new-route":
-        live.models["default"].id = "replacement"
-    decision = answer('{"action":"respond","reason":"Can help"}')
-    reply = answer("Pinned reply")
-    rebuilt = change != "unchanged"
-    model = ScriptedModel([reply] if rebuilt else [decision, reply])
-    judge = ScriptedModel([decision])
-    monkeypatch.setattr(provider_registry, "build_model_provider", Mock(return_value=judge))
-    gate = ParticipationGate()
-    build = _agent_build(model)
-    hooks = agent_loop_hooks(build, _hook_turn(config, test_runtime_paths(tmp_path)), participation=gate)
-    template = ModelRequest(
-        messages=(),
-        native_compaction=NativeCompactionReplay(route="original-route", threshold=2_000),
-        compact_on_demand=True,
-        portable_replay=False,
-        retry_budget=object(),
-        prompt_hold=tmp_path / "held-prompt.json",
-        prompt_hold_pin=[None],
-    )
-
-    with live_config_context(lambda: live):
-        _, record = await run_loop(
-            build.spec,
-            [Message(role="user", content="Need a hand")],
-            hooks=hooks,
-            request_template=template,
-        )
-
-    assert gate.approved
-    assert record.content == "Pinned reply"
-    request = (judge if rebuilt else model).requests[0]
-    route_changed = change == "new-route"
-    assert request.tool_choice == "none"
-    assert request.native_compaction == (None if route_changed else template.native_compaction)
-    assert request.compact_on_demand is not route_changed
-    assert request.portable_replay is route_changed
-    assert request.strip_encrypted_replay is route_changed
-    assert request.retry_budget is (None if route_changed else template.retry_budget)
-    assert request.prompt_hold == (None if route_changed else template.prompt_hold)
-    assert request.prompt_hold_pin is (None if route_changed else template.prompt_hold_pin)
-    assert model.requests[-1].native_compaction == template.native_compaction
-
-
-def test_openrouter_chat_replays_a_primary_route_change_without_signed_or_encrypted_details(tmp_path: Path) -> None:
-    """A reloaded primary has no fallback marker, so the replay flag must sanitize the actual Chat body."""
-    adapter = build_provider(
-        ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5", api_key="test-key"),
-        provider_runtime(test_runtime_paths(tmp_path)),
-    )
-    assert isinstance(adapter, ChatAdapter)
-    unsigned = {"type": "reasoning.text", "text": "Look up the weather.", "index": 2}
-    details = [
-        {"type": "reasoning.text", "text": "Signed thought", "signature": "signed-on-old-route", "index": 0},
-        {"type": "reasoning.encrypted", "data": "sealed-on-old-route", "index": 1},
-        unsigned,
-    ]
-    call = tool_call("lookup", "call-1")
-    request = ModelRequest(
-        messages=[
-            Message(
-                role="assistant",
-                content="Checking the weather.",
-                tool_calls=[call],
-                provider_data={"reasoning_details": details},
-            ),
-            Message(role="tool", tool_call_id="call-1", content="Rain."),
-        ],
-        overrides=RequestOverrides(prompt_cache=False),
-        portable_replay=True,
-        strip_encrypted_replay=True,
-    )
-
-    replay, tool_reply = adapter._request_kwargs(request)["messages"]
-
-    assert replay["content"] == "Checking the weather."
-    assert replay["reasoning_details"] == [unsigned]
-    [replayed_call] = replay["tool_calls"]
-    assert replayed_call["type"] == call["type"]
-    assert replayed_call["function"] == call["function"]
-    assert tool_reply["tool_call_id"] == replayed_call["id"]
-    same_route = adapter._request_kwargs(replace(request, strip_encrypted_replay=False))["messages"][0]
-    assert same_route["reasoning_details"] == details
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("restriction", ["no-policy", "other-purpose", "principal", "instance"])
-async def test_participation_requires_live_attestation_for_removed_alias(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    restriction: str,
-) -> None:
-    """A removed alias may judge only when unrestricted, regardless of its old approved tag."""
-    config = Config.model_validate(
-        {
-            "agents": {"general": {"display_name": "General", "participation": {}}},
-            "models": {"default": {"provider": "synthetic", "id": "old", "tags": ["approved"]}},
-            "ai_policy": {"default": "any", "purposes": {"summary": ["approved"]}},
-        },
-    )
-    live = config.model_copy(deep=True)
-    del live.models["default"]
-    if restriction == "no-policy":
-        live.ai_policy = None
-    elif restriction == "principal":
-        live.agents["general"].allow_ai_tags = ["approved"]
-    elif restriction == "instance":
-        live.ai_policy = AIPolicyConfig(default="any", purposes={"judgment": ["approved"]})
-    model = ScriptedModel([answer('{"action":"respond","reason":"Can help"}'), answer("Pinned reply")])
-    build_provider = Mock(wraps=provider_registry.build_model_provider)
-    monkeypatch.setattr(provider_registry, "build_model_provider", build_provider)
-    monkeypatch.setattr(provider_registry, "_build_adapter", Mock(return_value=model))
-    gate = ParticipationGate()
-    build = _agent_build(model)
-    turn = _hook_turn(config, test_runtime_paths(tmp_path))
-    hooks = agent_loop_hooks(build, turn, participation=gate)
-    with agent_ai_policy_scope(config, "general"), live_config_context(lambda: live):
-        _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
-
-    if restriction in {"no-policy", "other-purpose"}:
-        assert len(model.requests) == 2
-        assert gate.approved
-        assert record.content == "Pinned reply"
-    else:
-        assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
-        assert not model.requests
-    build_provider.assert_not_called()
 
 
 @pytest.mark.asyncio

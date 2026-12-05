@@ -1029,7 +1029,6 @@ async def test_openrouter_chat_fallback_strips_encrypted_and_signed_reasoning_de
             wire=ChatWire(route="openrouter", system_role="system"),
             provider="OpenRouter",
             fallback_model=sent.fallback_model,
-            strip_encrypted_replay=sent.strip_encrypted_replay,
         )
 
     a_details, a_turn = _or_turn("a", "call_1")

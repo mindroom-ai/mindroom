@@ -1719,7 +1719,6 @@ depends_on = [
     "mindroom.history.native_compaction_hook",
     "mindroom.history.run_checkpoint",
     "mindroom.history.types",
-    "mindroom.hooks",
     "mindroom.llm",
     "mindroom.participation_hook",
     "mindroom.providers.registry",
@@ -1727,12 +1726,14 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
-    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_hooks",
     "mindroom.usage.storage",
     "mindroom.custom_tools.read_tool_output",
     "mindroom.history.tool_pruning",
     "mindroom.memory.entrypoint_snapshots",
+    "mindroom.hooks.context",
+    "mindroom.hooks.execution",
+    "mindroom.hooks.types",
 ]
 visibility = ["mindroom.ai", "mindroom.approval.resume", "mindroom.teams"]
 
