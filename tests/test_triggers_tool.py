@@ -897,6 +897,7 @@ async def test_watch_room_new_thread_with_thread_key_and_non_human_rejection(tmp
         ok_key = _payload(
             await tool.triggers_write(action="watch_room", prompt="Watch", new_thread=True, thread_key="grp-1"),
         )
+
     assert bad_key["status"] == "error"
     assert "thread_key" in bad_key["message"]
     assert ok_key["status"] == "ok", ok_key

@@ -199,11 +199,7 @@ def _create_record(runtime_paths: constants.RuntimePaths, config: Config, public
     )
 
 
-def _create_new_thread_record(
-    trigger_api: TriggerApiContext,
-    *,
-    trigger_id: str = "campground-threads",
-) -> str:
+def _create_new_thread_record(trigger_api: TriggerApiContext, *, trigger_id: str = "campground-threads") -> str:
     """Create a reusable signed trigger that opens a per-fire thread on every delivery."""
     ExternalTriggerStore(trigger_api.runtime_paths).create_record(
         trigger_id=trigger_id,
@@ -211,7 +207,7 @@ def _create_new_thread_record(
         created_by_agent_name="research",
         created_in_room_id="campground",
         created_in_thread_id=None,
-        target=ExternalTriggerTarget(room_id="campground", agent="research", new_thread=True),
+        target=ExternalTriggerTarget(room_id="campground", thread_id=None, agent="research", new_thread=True),
         public_key=_public_key_b64(trigger_api.private_key),
         key_id="campground-main",
         allowed_kinds=["campground.availability"],

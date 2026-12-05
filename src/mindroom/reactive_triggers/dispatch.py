@@ -16,7 +16,6 @@ from mindroom.constants import (
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     TRIGGER_HEALTH_KEY,
@@ -32,8 +31,8 @@ from mindroom.event_sources import (
 from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
+from mindroom.matrix import message_builder
 from mindroom.matrix.mentions import format_entity_mention
-from mindroom.matrix.message_builder import build_message_content, markdown_to_html, silent_wake_extra_content
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access
@@ -522,17 +521,15 @@ async def dispatch_reactive_trigger(
         return resolved_thread
     thread_event_id, thread_key = resolved_thread
     per_fire_root = rule.target.new_thread and thread_event_id is None
+    visible_thread_id = None if rule.target.silent else thread_event_id
+    latest_thread_event_id = await _latest_thread_event_id(target_bot, rule.target.room_id, visible_thread_id)
 
-    latest_thread_event_id = (
-        None if rule.target.silent else await _latest_thread_event_id(target_bot, rule.target.room_id, thread_event_id)
-    )
-
-    if not rule.target.silent and rule.target.reopen_on_fire and thread_event_id is not None:
+    if rule.target.reopen_on_fire and visible_thread_id is not None:
         try:
             await reopen_thread_if_resolved(
                 target_bot.client,
                 rule.target.room_id,
-                thread_event_id,
+                visible_thread_id,
                 requester_user_id=rule.owner_user_id,
             )
         except Exception:
@@ -540,7 +537,7 @@ async def dispatch_reactive_trigger(
                 "Failed to auto-reopen resolved thread before reactive trigger delivery",
                 trigger_id=rule.trigger_id,
                 room_id=rule.target.room_id,
-                thread_id=thread_event_id,
+                thread_id=visible_thread_id,
                 exc_info=True,
             )
 
@@ -563,7 +560,7 @@ async def dispatch_reactive_trigger(
         content,
         provenance=provenance,
         transaction_id=transaction_id,
-        message_type=SILENT_SCHEDULE_EVENT_TYPE if rule.target.silent else "m.room.message",
+        message_type=message_builder.wake_event_type(silent=rule.target.silent),
     )
     if delivered is None:
         return DispatchResult(status="retry", reason="matrix_send_failed")
@@ -643,9 +640,9 @@ async def dispatch_reactive_trigger_health_notice(
         if detail:
             health["detail"] = detail
     thread_id = None if rule.target.new_thread else rule.target.thread_id
-    content = build_message_content(
+    content = message_builder.build_message_content(
         body=body,
-        formatted_body=markdown_to_html(body),
+        formatted_body=message_builder.markdown_to_html(body),
         thread_event_id=thread_id,
         latest_thread_event_id=await _latest_thread_event_id(target_bot, rule.target.room_id, thread_id),
         extra_content={
@@ -863,7 +860,7 @@ def _build_dispatch_content(
         restrictions = TurnRestrictions(denied=denied)
     if rule.target.silent:
         extra_content.update(
-            silent_wake_extra_content(
+            message_builder.silent_wake_extra_content(
                 rule.trigger_id,
                 rule.description.strip() or f"{rule.source.source_type.replace('_', ' ')} trigger",
                 thread_event_id,
@@ -872,9 +869,9 @@ def _build_dispatch_content(
     if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 
-    content = build_message_content(
+    content = message_builder.build_message_content(
         body=plain_text,
-        formatted_body=markdown_to_html(markdown_text),
+        formatted_body=message_builder.markdown_to_html(markdown_text),
         mentioned_user_ids=mentioned_user_ids,
         thread_event_id=None if rule.target.silent else thread_event_id,
         latest_thread_event_id=latest_thread_event_id,

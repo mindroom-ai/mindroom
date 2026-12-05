@@ -128,7 +128,7 @@ def _scan_candidates(jobs: Sequence[BackgroundJob]) -> dict[ConversationKey, lis
             and o.room_id
             and o.requester_id
         ):
-            silent = j.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+            silent = j.silent
             key = ConversationKey(o.recipient, o.room_id, o.resolved_thread_id, o.requester_id, silent)
             buckets.setdefault(key, []).append(j)
     return buckets

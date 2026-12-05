@@ -21,6 +21,7 @@ from pygments.util import ClassNotFound
 from mindroom.constants import (
     EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SUPPRESS_PUSH_KEY,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "markdown_to_html",
     "opens_with_markdown_block",
     "silent_wake_extra_content",
+    "wake_event_type",
 ]
 
 # Standard Matrix-safe HTML tags.
@@ -703,6 +705,11 @@ def build_reaction_content(event_id: str, key: str) -> dict[str, Any]:
             "key": key,
         },
     }
+
+
+def wake_event_type(*, silent: bool) -> str:
+    """Return the Matrix event type used for a scheduled or trigger wake."""
+    return SILENT_SCHEDULE_EVENT_TYPE if silent else "m.room.message"
 
 
 def silent_wake_extra_content(task_id: str, description: str, thread_event_id: str | None) -> dict[str, Any]:

@@ -12,7 +12,6 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
 )
@@ -31,7 +30,7 @@ from mindroom.hooks import (
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix import client_delivery
 from mindroom.matrix.mentions import format_message_with_mentions
-from mindroom.matrix.message_builder import build_message_content, silent_wake_extra_content
+from mindroom.matrix.message_builder import build_message_content, silent_wake_extra_content, wake_event_type
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
@@ -235,9 +234,9 @@ async def _prepare_scheduled_trigger(
     return content
 
 
-def scheduled_trigger_message_type(workflow: ScheduledWorkflow) -> str:
+def scheduled_trigger_message_type(silent: bool) -> str:
     """Return the Matrix event type a workflow's trigger is sent as."""
-    return SILENT_SCHEDULE_EVENT_TYPE if workflow.silent else "m.room.message"
+    return wake_event_type(silent=silent)
 
 
 async def _deliver_scheduled_trigger(
@@ -268,7 +267,7 @@ async def _deliver_scheduled_trigger(
             return ScheduledWorkflowOutcome(status="retry", failure_reason="owner stopped during preparation")
         occurrence = await prepare_recurring_delivery(occurrence, prepared, client.device_id)
 
-    message_type = scheduled_trigger_message_type(workflow)
+    message_type = scheduled_trigger_message_type(workflow.silent)
     if occurrence is None:
         # A one-time task fires once per saved workflow: a replacement's repeat stays one event, an edit posts anew.
         digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]

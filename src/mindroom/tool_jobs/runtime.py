@@ -280,6 +280,10 @@ class BackgroundJob:
     # The latest progress its running tool reported, as of this snapshot; live state that is never saved.
     progress: str | None = None
 
+    # LEGACY_COMPAT: Silent schedule jobs encoded quiet delivery in the source kind.
+    # Legacy format: `source_kind="silent_scheduled"` without `silent` (Last legacy release: v2026.12.166).
+    # Handling: Treat the legacy source kind as silent even without the unreleased explicit `silent` flag.
+    # Coverage: tests/test_tool_job_silent_schedules.py::test_quiet_and_visible_results_stay_with_their_own_replies[True].
     def __post_init__(self) -> None:
         """Legacy jobs have no silent flag; their schedule source still identifies the quiet bucket."""
         if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:

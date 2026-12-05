@@ -78,6 +78,10 @@ class TurnOrigin:
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     silent: bool = False
 
+    # LEGACY_COMPAT: Silent schedule origins encoded quiet delivery in the source kind.
+    # Legacy format: `source_kind="silent_scheduled"` without `silent` (Last legacy release: v2026.12.166).
+    # Handling: Treat the legacy source kind as silent even without the unreleased explicit `silent` flag.
+    # Coverage: tests/test_tool_job_silent_schedules.py::test_quiet_and_visible_results_stay_with_their_own_replies[True].
     def __post_init__(self) -> None:
         """Keep silent schedules quiet even in reconstructed origins that predate the flag."""
         if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
