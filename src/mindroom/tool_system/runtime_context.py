@@ -42,7 +42,7 @@ from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -67,16 +67,22 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
     from mindroom.workers.models import WorkerReadyProgress
+    from mindroom.workflow_runs.engine import WorkflowEngine
+    from mindroom.workflow_runs.limits import WorkflowLimits
+    from mindroom.workflow_runs.models import WorkflowRun
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
     "CallOutputStream",
     "DetachedRequesterContext",
     "DetachedToolRuntime",
+    "HeadlessWorkflowHost",
     "ToolExecutionContext",
     "ToolRuntimeContext",
     "ToolRuntimeSupport",
     "WorkerProgressEvent",
     "WorkerProgressPump",
+    "WorkflowResume",
     "append_tool_runtime_attachment_id",
     "attachment_id_available_in_tool_runtime_context",
     "call_progress_sink_scope",
@@ -88,6 +94,7 @@ __all__ = [
     "emit_custom_event",
     "get_call_output_stream",
     "get_call_progress_sink",
+    "get_detached_requester_context",
     "get_tool_runtime_media_attachment",
     "get_worker_progress_pump",
     "list_tool_runtime_attachment_ids",
@@ -113,6 +120,18 @@ logger = get_logger(__name__)
 _StreamChunk = TypeVar("_StreamChunk")
 
 
+type WorkflowResume = Callable[[WorkflowEngine, DetachedToolRuntime, str], Awaitable[WorkflowRun]]
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessWorkflowHost:
+    """The lead and call-owned workflow executor bound to a single headless send."""
+
+    lead: ToolExecutionIdentity
+    execute: Callable[[DetachedToolRuntime, Mapping[str, Any], WorkflowLimits, WorkflowResume | None], Awaitable[str]]
+    recover: Callable[[DetachedToolRuntime, WorkflowRunStore, Sequence[WorkflowRun]], Awaitable[list[WorkflowRun]]]
+
+
 @dataclass(frozen=True)
 class DetachedRequesterContext:
     """Authenticated requester authority for tools without a Matrix conversation."""
@@ -126,6 +145,7 @@ class DetachedRequesterContext:
     turn_restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
     plugins: ConfigPlugins | None = None
     hooks: HookBindings | None = None
+    workflow_host: HeadlessWorkflowHost | None = None
 
 
 @dataclass(frozen=True)

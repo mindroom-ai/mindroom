@@ -24,16 +24,17 @@ from pydantic.alias_generators import to_camel
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError
-from mindroom.llm.messages import system_text
+from mindroom.llm.messages import MessageMeta, system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
+from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key
 from mindroom.model_defaults import GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES
-from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, finished_turn
+from mindroom.providers.assistant_turn import ABNORMAL_STOP_REASONS, TurnTimer, cache_route_stamp, finished_turn
 from mindroom.providers.credentials import gemini_uses_vertexai, model_api_key
 from mindroom.providers.errors import classify_provider_error, missing_api_key_error, provider_failure
 from mindroom.providers.extra_kwargs import settings_from_extra_kwargs, settings_params
 from mindroom.providers.gemini.files import uploaded_file_uri
-from mindroom.providers.gemini.settings import GeminiSettings
+from mindroom.providers.gemini.settings import GeminiSettings, merge_gemini_headers
 from mindroom.providers.gemini.wire import (
     GeminiReply,
     MediaRoute,
@@ -51,7 +52,7 @@ from mindroom.providers.google_adc import with_runtime_application_credentials
 from mindroom.providers.identity import model_identity
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.tool_policy import disables_tools
-from mindroom.providers.wire_options import merge_headers, non_secret_routing_headers
+from mindroom.providers.wire_options import non_secret_routing_headers
 from mindroom.token_counting.families import counter_for_model
 from mindroom.token_counting.requests import RequestParts, route_request_tokens
 
@@ -140,10 +141,15 @@ class GeminiProvider:
     @property
     def cache_route_key(self) -> str:
         """Identify the Gemini route without constructing a client or reading credentials."""
+        return self._cache_route_key()
+
+    def _cache_route_key(self, injected: Mapping[str, str] | None = None) -> str:
         identity, settings = self.identity, self.settings
         client = self._client_params()
         client_http = client["http_options"]
         gen_http = settings.resolved_generation_config()["http_options"]
+        headers = non_secret_routing_headers(merge_gemini_headers(client_http.get("headers"), gen_http.get("headers")))
+        headers |= non_secret_routing_headers(injected, dynamic=True, tracked=headers)
         client_url = settings.effective_client_base_url
         gen_url = gen_http.get("base_url")
         scope = gen_http.get("base_url_resource_scope", client_http.get("base_url_resource_scope"))
@@ -166,7 +172,7 @@ class GeminiProvider:
                 "COLLECTION" if collection else scope,
                 settings.cached_content,
                 settings.cache_system_prompt,
-                non_secret_routing_headers(merge_headers(client_http.get("headers"), gen_http.get("headers"))),
+                headers,
             ),
         )
 
@@ -227,7 +233,17 @@ class GeminiProvider:
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
             )
-            config = self._request_config(request, system_instruction)
+            _, injected = apply_request_headers({})
+            routing = (
+                cache_route_stamp(
+                    self.cache_route_key,
+                    self._cache_route_key(injected),
+                    warm_only=request.overrides.warm_cache_only,
+                )
+                if injected
+                else None
+            )
+            config = self._request_config(request, system_instruction, injected)
             # The request dicts use google-genai's field names; the SDK validates them into its types.
             call = {"model": self.identity.id, "contents": cast("Any", contents), "config": cast("Any", config or None)}
             await request.on_send(_sent_body(call))
@@ -247,10 +263,10 @@ class GeminiProvider:
         if not reply.finished:
             # The stream ended before Gemini ended the reply, so the turn did not finish.
             return
-        for event in self._finished_turn(reply, timer):
+        for event in self._finished_turn(reply, timer, routing):
             yield event
 
-    def _finished_turn(self, reply: GeminiReply, timer: TurnTimer) -> list[StreamEvent]:
+    def _finished_turn(self, reply: GeminiReply, timer: TurnTimer, cache_routing: str | None) -> list[StreamEvent]:
         """Return the events that end a reply Gemini ended, or raise its malformed call."""
         if (malformed := malformed_tool_call_error(reply, provider=self.identity.provider)) is not None:
             raise malformed
@@ -262,6 +278,7 @@ class GeminiProvider:
             reasoning=reply.reasoning or None,
             tool_calls=reply.tool_calls,
             provider_data=reply_provider_data(reply),
+            meta=MessageMeta(cache_routing=cache_routing),
             usage=reply.usage,
             stop_reason=resolved_stop,
             raw_stop_reason=reply.finish_reason if resolved_stop in ABNORMAL_STOP_REASONS else None,
@@ -271,14 +288,20 @@ class GeminiProvider:
         self,
         request: ModelRequest,
         system_instruction: str | list[Any] | None,
+        injected: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | GenerateContentConfig:
         """Return the generation config of one request; a decision request keeps its function schemas uncallable."""
-        config = self._generation_config(request, system_instruction)
+        config = self._generation_config(request, system_instruction, injected)
         if disables_tools(request.tool_choice):
             return self._decision_config(config)
         return config
 
-    def _generation_config(self, request: ModelRequest, system_instruction: str | list[Any] | None) -> dict[str, Any]:
+    def _generation_config(
+        self,
+        request: ModelRequest,
+        system_instruction: str | list[Any] | None,
+        injected: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
         """Return the authored and generated generation config of one request, its tools as it sends them."""
         settings = self.settings
         overrides = request.overrides
@@ -300,6 +323,9 @@ class GeminiProvider:
             **settings.resolved_generation_config(),
             **{key: value for key, value in dedicated.items() if value is not None},
         }
+        if injected:
+            http_options = config["http_options"]
+            http_options["headers"] = merge_gemini_headers(http_options.get("headers"), injected)
         if system_instruction is not None:
             config["system_instruction"] = system_instruction
         if request.output_schema is not None:
@@ -429,7 +455,11 @@ def _sent_body(call: Mapping[str, Any]) -> dict[str, Any]:
     """
     config = call["config"] or {}
     if not isinstance(config, dict):
-        config = cast("GenerateContentConfig", config).model_dump(mode="json", exclude_none=True)
+        config = cast("GenerateContentConfig", config).model_dump(
+            mode="json",
+            exclude_none=True,
+            exclude={"http_options"},
+        )
     return {**call, "config": {key: value for key, value in config.items() if key != "http_options"}}
 
 

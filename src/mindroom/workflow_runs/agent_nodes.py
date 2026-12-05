@@ -289,6 +289,16 @@ async def _retain_spawn_sandbox_cleanup(
     await engine.retain_worker_cleanup(run_id, worker_key, _retire_spawn_worker)
 
 
+def _node_persona_cap(run: WorkflowRun, owner: ToolExecutionIdentity) -> SubagentPersona | None:
+    if not run.persona:
+        return None
+    cap = SubagentPersona.from_dict(run.persona)
+    if owner.channel == "headless" and cap.tools is not None:
+        # Headless nodes cannot call workflow, but an empty tool subset must remain a restriction.
+        return replace(cap, tools=tuple(entry for entry in cap.tools if entry.partition(".")[0] != "workflow"))
+    return cap
+
+
 def _prepare_turn_spec(
     context: ToolExecutionContext,
     run: WorkflowRun,
@@ -316,7 +326,7 @@ def _prepare_turn_spec(
         target = DelegationTarget(follow_up.child_agent_name, prompt, previous_child=follow_up)
         previous, tool_name = follow_up, CONTINUE_SUBAGENT
     else:
-        cap = SubagentPersona.from_dict(run.persona) if run.persona else None
+        cap = _node_persona_cap(run, owner)
         if cap is not None and arguments.get("agent_name") in (None, caller) and not arguments.get("profile"):
             # A copy of a narrowed agent is that agent again: its prompt, and at most what it was left with.
             arguments["system_prompt"] = arguments.get("system_prompt") or cap.system_prompt

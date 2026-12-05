@@ -38,8 +38,8 @@ from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool
 from tests.identity_helpers import persist_entity_accounts
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
 from tests.providers.anthropic_family_support import claude_message
-from tests.providers.family_support import FAMILIES
-from tests.providers.golden_support import Wire, pipeline_provider, streamed_reply
+from tests.providers.family_support import FAMILIES, gemini_chunk
+from tests.providers.golden_support import Wire, pipeline_provider, sse_response, streamed_reply
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -1108,6 +1108,36 @@ async def test_requests_carry_the_authored_headers_without_request_headers(
         "x-extra": "kept",
         "x-agent": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_gemini_headless_headers_overlay_client_and_generation_options(tmp_path: Path) -> None:
+    """A bound turn overrides both authored layers without changing the unbound turn's headers."""
+    wire = Wire(lambda _: sse_response([gemini_chunk({"text": "done"}, finish=True)]))
+    async with httpx.AsyncClient(transport=wire.transport) as client:
+        config = _config()
+        config["models"]["default"] = {
+            **FAMILIES["gemini"].config,
+            "extra_kwargs": {
+                "client_params": {
+                    "http_options": {
+                        "httpx_async_client": client,
+                        "headers": {"X-Run": "client", "x-static": "kept"},
+                    },
+                },
+                "generation_config": {"http_options": {"headers": {"x-dropped": "old"}}},
+                "generative_model_kwargs": {"httpOptions": {"headers": {"x-RUN": "authored", "X-Extra": "kept"}}},
+            },
+        }
+        storage = tmp_path / "storage"
+        bound = await run_turn(config, agent="coder", prompt="go", storage=storage, request_headers=_run_headers)
+        unbound = await run_turn(config, agent="coder", prompt="go", storage=storage)
+    assert bound.text == unbound.text == "done"
+    assert [request.headers.get_list("x-run") for request in wire.requests] == [["lead"], ["authored"]]
+    assert [request.headers.get("x-agent") for request in wire.requests] == ["coder", None]
+    for request in wire.requests:
+        assert (request.headers["x-static"], request.headers["x-extra"]) == ("kept", "kept")
+        assert "x-dropped" not in request.headers
 
 
 @pytest.mark.asyncio
