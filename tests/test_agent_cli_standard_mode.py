@@ -231,19 +231,30 @@ def test_mixed_route_nested_toolkit_partitions_functions_by_actual_route(
     assert mixed_blocks == [
         f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
         f"or `mindroom-agent python` in the shell:\n"
-        f"- desktop [desktop_read, desktop_control] - {desktop_desc}",
-        f"{prefix}`mindroom-agent` in the shell:\n- desktop [run_desktop_shell] - {desktop_desc}",
+        "- desktop [desktop_read, desktop_control]",
+        f"{prefix}`mindroom-agent` in the shell:\n- desktop [run_desktop_shell]",
     ]
+    assert "run locally approved shell commands" not in mixed_blocks[0]
 
     monty_only_blocks = _route_blocks(
         ["code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
         agent_cli_in_shell=False,
     )
     assert monty_only_blocks == [
-        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`):\n"
-        f"- desktop [desktop_read, desktop_control] - {desktop_desc}",
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`):\n- desktop [desktop_read, desktop_control]",
     ]
     assert all("run_desktop_shell" not in block for block in monty_only_blocks)
+    assert all("run locally approved shell commands" not in block for block in monty_only_blocks)
+
+    cli_only_blocks = _route_blocks(
+        ["shell", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=True,
+    )
+    assert cli_only_blocks == [
+        f"{prefix}`mindroom-agent` in the shell:\n"
+        f"- desktop [desktop_read, desktop_control, run_desktop_shell] - {desktop_desc}",
+    ]
+    assert "run locally approved shell commands" in cli_only_blocks[0]
 
 
 @pytest.mark.asyncio

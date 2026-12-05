@@ -2308,7 +2308,8 @@ def _append_tool_access_instructions(
         for route, route_functions in grouped.items():
             fn_summary = _format_nested_function_summary(route_functions)
             label = f"{toolkit} [{fn_summary}]" if fn_summary else toolkit
-            row = f"- {label} - {description}" if description else f"- {label}"
+            row_description = description if len(route_functions) == len(functions) else ""
+            row = f"- {label} - {row_description}" if row_description else f"- {label}"
             by_route.setdefault(route, []).append(row)
     instructions.extend(
         "\n".join((f"Discover and call these toolkits only through {route}:", *rows))
