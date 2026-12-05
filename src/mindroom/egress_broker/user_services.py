@@ -67,6 +67,7 @@ __all__ = [
     "delete_user_service",
     "effective_config",
     "inactive_user_services",
+    "load_authored_user_service",
     "load_user_services",
     "save_user_service",
     "service_source",
@@ -149,6 +150,18 @@ def load_user_services(manager: CredentialsManager, target: ResolvedWorkerTarget
             service = service.model_copy(update={"oauth_provider": None, "oauth_separate_account": False})
         services[name] = service
     return services
+
+
+def load_authored_user_service(
+    manager: CredentialsManager,
+    target: ResolvedWorkerTarget,
+    name: str,
+) -> tuple[object, EgressService] | None:
+    """Read one exact stored entry and its validated model, without dropping any authored settings."""
+    entries = _stored_services(manager, target)
+    if name not in entries:
+        return None
+    return entries[name], _validated(name, entries[name])
 
 
 def stored_user_service_names(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> set[str]:

@@ -121,6 +121,25 @@ def _set_tab_timeout(provider: LocalPlaywrightDesktopBrowser, target_id: str, ti
 
 
 @pytest.mark.asyncio
+async def test_timed_wait_stops_when_the_tab_closes(tmp_path: Path) -> None:
+    """Closing a tab interrupts its pending delay, even without a follow-up observation."""
+    async with _local_browser(tmp_path) as provider:
+        await provider.execute("start", {})
+        tab = next(iter(provider.registry.tabs.values()))
+
+        async def wait_for_close() -> None:
+            with pytest.raises(PlaywrightError, match="closed"):
+                await execute_act(tab, {"kind": "wait", "timeMs": 45_000, "observation": "none"})
+
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(wait_for_close())
+            # Let execute_act enter its dialog-aware action task and dispatch the wait.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            await tab.page.close()
+
+
+@pytest.mark.asyncio
 async def test_batch_form_with_observation_snapshot_and_partial_failure_recovery(tmp_path: Path) -> None:  # noqa: PLR0915
     """act(kind='batch', observation='snapshot') finishes multi-step forms in 1 call and recovers on failure."""
     html = """<!doctype html><html><head><title>Batch Form</title></head><body>

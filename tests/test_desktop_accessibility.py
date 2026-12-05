@@ -39,6 +39,13 @@ from mindroom.desktop.accessibility import (
 from mindroom.desktop.provider import PyAutoGuiDesktopProvider
 
 
+@pytest.fixture(autouse=True)
+def _isolated_os_safety(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not let the host's screen lock or visible apps affect fake desktop tests."""
+    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
+    monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
+
+
 class FakeOpenConfiguration:
     """Minimal NSWorkspaceOpenConfiguration test double."""
 
@@ -1022,7 +1029,7 @@ def test_all_apps_backend_lists_and_admits_every_running_app_but_mindroom() -> N
     backend, _, workspace = _fake_mac_backend()
     workspace.applications = [
         NamedRunningApplication("com.example.Terminal"),
-        NamedRunningApplication("chat.mindroom.menubar"),
+        NamedRunningApplication("CHAT.MINDROOM.MENUBAR"),
         NamedRunningApplication("com.example.BackgroundAgent", policy=2),  # Reachable by id, not listed.
     ]
 
@@ -1225,7 +1232,6 @@ def test_untargeted_keyboard_rechecks_secure_focus(monkeypatch: pytest.MonkeyPat
     app_id = PRIMARY_SCREEN_APP_ID if primary_screen else "com.example.Editor"
     if primary_screen:
         backend._allowed_app_ids = frozenset({PRIMARY_SCREEN_APP_ID})
-        monkeypatch.setattr("mindroom.desktop.os_safety.find_visible_protected_security_app", lambda: None)
         monkeypatch.setattr(services, "AXUIElementCreateSystemWide", lambda: "system-wide", raising=False)
     state = backend.get_app_state(app_id)
     target = backend.prepare_keyboard(app_id, state.state_id)
@@ -3430,7 +3436,6 @@ def test_mac_perform_menu_shortcut_matches_enabled_items_and_fails_closed(
 ) -> None:
     """Match exact modifiers, distinguish a missing binding, and never press a disabled item."""
     backend, services, _ = _fake_mac_backend()
-    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     services.attributes[("app", 42)] = {"AXMenuBar": "menubar"}
     services.attributes.update(
@@ -3555,7 +3560,6 @@ def test_menu_enablement_distinguishes_missing_from_read_failure(
         return read_ax(ref, attr, unused)
 
     monkeypatch.setattr(services, "AXUIElementCopyAttributeValue", read_enabled)
-    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     target = KeyboardTarget(guard=guard)
     if error == -25205:
         assert backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "z"), target=target) is True
@@ -3640,7 +3644,6 @@ def test_mac_menu_shortcut_prioritizes_edit_menu_depth_first_past_large_menus(
 ) -> None:
     """Depth-first per-menu walk prioritizes Edit so large Bookmarks/History menus cannot starve Cmd+F."""
     backend, services, _ = _fake_mac_backend()
-    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
     bookmarks = [f"bm-{i}" for i in range(450)]
     for bm in bookmarks:
@@ -4035,7 +4038,6 @@ def test_mac_prepare_keyboard_ignores_sibling_window_focus_and_keeps_attached_sh
     active: bool,
 ) -> None:
     """prepare_keyboard does not leak a sibling host window's focused element window_id, while keeping attached sheet focus."""
-    monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     backend, services, workspace = _fake_mac_backend()
     app = workspace.applications[0]
     app.active = active

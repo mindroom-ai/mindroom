@@ -38,6 +38,7 @@ from mindroom.history.run_checkpoint import (
 )
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
+from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBeforeBatchContext, hook
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.messages import Message, MessageMeta, ModelProvenance, is_continuation_notice
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
@@ -57,7 +58,13 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.usage.storage import run_usage_snapshot
 from tests.access_schema_support import with_responder_access
 from tests.agent_loop.helpers import run_loop, spec
-from tests.conftest import bind_runtime_paths, install_model_providers, make_turn_context, runtime_paths_for
+from tests.conftest import (
+    bind_runtime_paths,
+    install_model_providers,
+    make_turn_context,
+    publish_hook_plugin,
+    runtime_paths_for,
+)
 from tests.delegation_helpers import ScriptedAgents, _runtime_paths, native_delegation_config, respond
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
 from tests.history_helpers import compact_runs
@@ -788,6 +795,50 @@ def _recorded_usage(storage: Path) -> list[int]:
     with sqlite3.connect(storage / "agents/general/sessions/general.db") as connection:
         rows = connection.execute("SELECT usage_data FROM general_sessions_usage").fetchall()
     return [json.loads(row[0])["metrics"]["total_tokens"] for row in rows]
+
+
+@pytest.mark.asyncio
+async def test_stopping_during_planning_recovers_a_failed_result_for_a_reused_call_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recovery must not answer the undispatched call with the prior batch's successful result for the same ID."""
+    config = _config(tmp_path)
+    planning = asyncio.Event()
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, timeout_ms=10_000)
+    async def pause_second_batch(ctx: ToolBeforeBatchContext) -> None:
+        if ctx.calls[0].arguments["path"] == "b":
+            planning.set()
+            await asyncio.Event().wait()
+
+    publish_hook_plugin(config, runtime_paths_for(config), "batch-planner", [pause_second_batch])
+    request = await _stop(
+        config,
+        monkeypatch,
+        [
+            calls(tool_call("read_file", "read", path="a")),
+            calls(tool_call("read_file", "read", path="b")),
+        ],
+        reached=planning,
+    )
+
+    assert [(message.tool_call_id, message.content) for message in request.messages if message.role == "tool"] == [
+        ("read", "contents of a"),
+    ]
+    run = _only_run(config)
+    assert run.status is RunStatus.completed
+    results = [message for message in run.messages if message.role == "tool"]
+    reason = "Tool call not executed because the run was cancelled during batch planning."
+    assert [(message.tool_call_id, message.content, bool(message.tool_call_error)) for message in results] == [
+        ("read", "contents of a", False),
+        ("read", reason, True),
+    ]
+    assert [(tool.tool_args, tool.result) for tool in run.tools or ()] == [
+        ({"path": "a"}, "contents of a"),
+        ({"path": "b"}, reason),
+    ]
+    assert run.messages[-1].content == STOPPED_BY_USER_NOTE
 
 
 @pytest.mark.asyncio

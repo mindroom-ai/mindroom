@@ -10,7 +10,7 @@ from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
-from mindroom.ai_policy import entity_ai_policy_scope, with_ai_policy_scope
+from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
 from mindroom.history.compaction import ConversationChangedError, SummaryBudgetExceededError
 from mindroom.history.idle_compaction import (
@@ -42,9 +42,8 @@ if TYPE_CHECKING:
     from mindroom.budgets.monitor import BudgetMonitor
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.history.types import CompactionOutcome, ResolvedHistorySettings
+    from mindroom.history.types import ResolvedHistorySettings
     from mindroom.message_target import MessageTarget
 
 logger = get_logger(__name__)
@@ -249,14 +248,10 @@ class IdleCompactionService:
             if not candidate.retried and wake_at < warm_expires_at and self._pending.get(key) is candidate:
                 self._pending[key] = replace(candidate, wake_at=wake_at, retried=True)
 
-        blockers = bot.idle_blocker(room, thread)
-        sync_blocked, journal_blocked = blockers
+        sync_blocked, journal_blocked = bot.idle_blocker(room, thread)
         if sync_blocked() or bot.is_conversation_busy(room, thread) or await journal_blocked():
             retry()
             return
-        redactions = partial(bot.redacted_history_events_for_room, room)
-        if await remove_history_of_redacted_events(context.storage, session, redactions):
-            runs = scope_visible_runs(session)
         inputs = resolve_history_preparation_inputs(
             config=config,
             history_settings=history,
@@ -264,10 +259,11 @@ class IdleCompactionService:
             active_context_window=turn_model.context_window,
         )
         threshold = resolve_idle_compaction_threshold(inputs.execution_plan, idle)
+        model_config = config.models.get(model_name)
         if (
             not runs
             or threshold is None
-            or fast_below_idle_threshold(runs, model_config=config.models.get(model_name), idle_threshold=threshold)
+            or fast_below_idle_threshold(runs, model_config=model_config, idle_threshold=threshold)
         ):
             return
         if thread is not None:
@@ -282,13 +278,17 @@ class IdleCompactionService:
         def before_request() -> None:
             # The provider is bound to this config, including its AI policy and model destination.
             if (
-                self._pending.get(key) is not candidate
+                not bot.running
+                or not bot.accepting_work
+                or self._pending.get(key) is not candidate
                 or self.config_provider() is not config
                 or _enabled_history(config, entity) is None
             ):
                 raise ConversationChangedError
 
-        if self.clock() >= warm_expires_at:
+        def warm_expired() -> bool:
+            if self.clock() < warm_expires_at:
+                return False
             logger.info(
                 "Idle compaction skipped",
                 kind="idle",
@@ -298,6 +298,9 @@ class IdleCompactionService:
                 model_name=model_name,
                 threshold_tokens=threshold,
             )
+            return True
+
+        if warm_expired():
             return
         before_request()
         tool_context = bot.tool_runtime_support.build_turn_context(
@@ -306,9 +309,9 @@ class IdleCompactionService:
             active_model_name=model_name,
             turn_id=correlation_id,
         )
+        redactions = partial(bot.redacted_history_events_for_room, room)
 
-        @with_ai_policy_scope(lambda **_: entity_ai_policy_scope(config, entity))
-        async def compact(guard: CompactionCommitGuard) -> CompactionOutcome | None:
+        with entity_ai_policy_scope(config, entity):
             model = await asyncio.to_thread(
                 provider_registry.build_model_provider,
                 config,
@@ -317,22 +320,36 @@ class IdleCompactionService:
                 execution_identity=identity,
                 purpose="chat",
             )
-            with tool_runtime_context(tool_context):
-                return await compact_idle_scope(
-                    context=context,
-                    inputs=inputs,
-                    model=model,
-                    config=config,
-                    idle_threshold=threshold,
-                    guard_commit=guard,
-                    before_request=before_request,
-                    clock=self.clock,
-                )
 
-        await bot.run_idle_compaction(
-            target,
-            blockers,
-            compact,
-            before_request=before_request,
-            activity_error=ConversationChangedError,
-        )
+            async def locked_compact() -> bool:
+                # Re-check sync_blocked() after awaiting journal_blocked() in case a blocker appeared during the await.
+                if sync_blocked() or await journal_blocked() or sync_blocked():
+                    return True
+                before_request()
+                if warm_expired():
+                    return False
+                reloaded = await run_blocking_until_complete(context.storage.load_session, session_id)
+                if reloaded is None or idle_session_blocked(reloaded):
+                    return False
+                removed = await remove_history_of_redacted_events(context.storage, reloaded, redactions)
+                visible_runs = scope_visible_runs(reloaded)
+                if not visible_runs or (
+                    removed
+                    and fast_below_idle_threshold(visible_runs, model_config=model_config, idle_threshold=threshold)
+                ):
+                    return False
+                with tool_runtime_context(tool_context):
+                    await compact_idle_scope(
+                        context=replace(context, session=reloaded),
+                        inputs=inputs,
+                        model=model,
+                        config=config,
+                        idle_threshold=threshold,
+                        before_request=before_request,
+                        clock=self.clock,
+                    )
+                return False
+
+            ran, should_retry = await bot.try_run_locked(target, locked_compact)
+        if not ran or should_retry:
+            retry()

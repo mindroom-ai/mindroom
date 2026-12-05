@@ -152,10 +152,10 @@ async def test_failed_construction_closes_every_built_provider_and_the_matrix_ow
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopFilesystem", RecordingFilesystem)
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopShell", RecordingShell)
     _patch_browser(monkeypatch, _RecordingBrowser(lifecycle))
-    (tmp_path / "desktop_bridge" / "commands.sqlite3").mkdir(parents=True)
+    (tmp_path / "desktop_bridge" / "commands.sqlite3").mkdir(parents=True, mode=0o700)
     owner = FakeMatrixOwner(lifecycle)
 
-    with pytest.raises(DesktopCommandJournalError):
+    with pytest.raises(DesktopCommandJournalError, match="must be a regular file"):
         await _start(tmp_path, _config(empty_selected_root, browser=True), offline_session_deps(owner))
 
     assert lifecycle == ["open", "shell_close", "browser_close", "filesystem_close", "owner_close"]

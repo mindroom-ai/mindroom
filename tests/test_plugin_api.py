@@ -62,6 +62,7 @@ _EXPORTS = [
     "EVENT_SESSION_STARTED",
     "EVENT_SYSTEM_ENRICH",
     "EVENT_TOOL_AFTER_CALL",
+    "EVENT_TOOL_BEFORE_BATCH",
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
@@ -152,6 +153,8 @@ _EXPORTS = [
     "ToolApprovalDecisionRefusedError",
     "ToolApprovalDecisionResult",
     "ToolApprovalDecisionStatus",
+    "ToolBatchCall",
+    "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
@@ -382,6 +385,10 @@ _SIGNATURES = {
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
     "ToolApprovalDecisionResult": "(status)",
+    "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
+    "ToolBeforeBatchContext": (
+        f"({_TOOL_HOOK}, calls, agent_name, room_id, thread_id, requester_id, session_id, message_received_depth, shown)"
+    ),
     "ToolBeforeCallContext": (
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, "
         "message_received_depth, shown, declined, decline_reason)"
@@ -566,6 +573,7 @@ _MEMBERS = {
     "mindroom.plugin_api.ScheduleFiredContext": {"send_message": _SEND_MESSAGE},
     "mindroom.plugin_api.MessageEnrichContext": {"add_metadata": "(self, key, text, *, cache_policy, persist)"},
     "mindroom.plugin_api.SystemEnrichContext": {"add_instruction": "(self, key, text, *, cache_policy)"},
+    "mindroom.plugin_api.ToolBatchCall": {"decline": "(self, reason)", "set_stage": "(self, stage)"},
     "mindroom.plugin_api.ToolBeforeCallContext": {"chat_preview": "(self)", "decline": "(self, reason)"},
     "mindroom.plugin_api.ToolAfterCallContext": {"chat_preview": "(self)"},
     "mindroom.plugin_api.ToolEnvironmentContext": {
@@ -720,6 +728,7 @@ _CONSTANTS = {
     "EVENT_SESSION_STARTED": "session:started",
     "EVENT_SYSTEM_ENRICH": "system:enrich",
     "EVENT_TOOL_AFTER_CALL": "tool:after_call",
+    "EVENT_TOOL_BEFORE_BATCH": "tool:before_batch",
     "EVENT_TOOL_BEFORE_CALL": "tool:before_call",
     "EVENT_TOOL_ENVIRONMENT": "tool:environment",
     "EVENT_TOOL_RESULT_TRANSFORM": "tool:result_transform",
@@ -816,7 +825,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 54), "e2749e8301a1b5b56cac138bdef8f659a5406431ff6b360f0f36ce21de8e704b")
+_PINNED_VERSION = ((1, 55), "9adb936282f6060c84f46e46c90f079c64881cbe40544ea9c533853d255957a2")
 
 
 def _is_enum(obj: object) -> bool:
