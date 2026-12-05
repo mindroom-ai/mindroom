@@ -21,16 +21,11 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
-from mindroom.hooks import (
-    EVENT_SCHEDULE_FIRED,
-    HookBindings,
-    HookRegistrySource,
-    ScheduleFiredContext,
-    build_hook_message_sender,
-    build_hook_room_state_putter,
-    build_hook_room_state_querier,
-    emit,
-)
+from mindroom.hooks.context import HookBindings, ScheduleFiredContext
+from mindroom.hooks.execution import emit
+from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
+from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix import client_delivery
 from mindroom.matrix.mentions import format_message_with_mentions
@@ -51,7 +46,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookMatrixAdmin
+    from mindroom.hooks.registry import HookRegistrySource
+    from mindroom.hooks.types import HookMatrixAdmin
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
     from mindroom.scheduling.tasks import ScheduledWorkflow

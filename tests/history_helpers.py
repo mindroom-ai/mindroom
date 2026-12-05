@@ -49,10 +49,8 @@ from mindroom.history.types import (
     owner_scope,
     with_force_compaction,
 )
-from mindroom.hooks import (
-    HookBindings,
-    HookRegistry,
-)
+from mindroom.hooks.context import HookBindings
+from mindroom.hooks.registry import HookRegistry
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (

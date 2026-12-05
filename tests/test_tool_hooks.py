@@ -26,25 +26,26 @@ from mindroom.config.main import Config
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, TOOL_TRACE_CONTENT_KEY
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    CustomEventContext,
+    HookBindings,
+    ToolAfterCallContext,
+    ToolBeforeCallContext,
+    ToolEnvironmentContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import emit_gate
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_RECEIVED,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
-    CustomEventContext,
-    HookBindings,
-    HookRegistry,
-    HookRegistryState,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
-    build_hook_room_state_putter,
-    build_hook_room_state_querier,
-    emit_gate,
-    hook,
+    default_timeout_ms_for_event,
+    validate_event_name,
 )
-from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.events import ReportedCall
 from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.users import AgentMatrixUser

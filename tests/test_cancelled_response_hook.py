@@ -35,22 +35,24 @@ from mindroom.final_delivery import (
     Suppression,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    AfterResponseContext,
+    BeforeResponseContext,
+    CancelledResponseContext,
+    CancelledResponseInfo,
+    FinalResponseTransformContext,
+    HookContextSupport,
+    MessageEnvelope,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import emit
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
-    AfterResponseContext,
-    BeforeResponseContext,
-    CancelledResponseContext,
-    FinalResponseTransformContext,
-    HookRegistry,
-    MessageEnvelope,
-    hook,
 )
-from mindroom.hooks.context import CancelledResponseInfo, HookContextSupport
-from mindroom.hooks.execution import emit
-from mindroom.hooks.registry import HookRegistryState
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.users import AgentMatrixUser

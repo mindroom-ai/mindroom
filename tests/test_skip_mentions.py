@@ -24,7 +24,7 @@ from mindroom.delivery_gateway import (
     StreamingDeliveryRequest,
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.hooks import MessageEnvelope, ResponseDraft
+from mindroom.hooks.context import MessageEnvelope, ResponseDraft
 from mindroom.logging_config import get_logger, setup_logging
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT

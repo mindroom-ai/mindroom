@@ -13,15 +13,9 @@ import pytest
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.history.types import HistoryScope
-from mindroom.tool_system.authoring import (
-    CurrentCall,
-    Toolkit,
-    current_call,
-    passthrough_tool,
-    tool,
-    tool_mark,
-)
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool, tool_mark
 from mindroom.tool_system.construction import ToolConstruction
+from mindroom.tool_system.context_scope import CurrentCall, current_call
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name

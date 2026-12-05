@@ -241,7 +241,7 @@ class HookContextSupport:
         self.logger.error("Failed to send hook message", room_id=room_id, source_hook=source_hook)
         return None
 
-    async def agent_message_snapshot(
+    async def _agent_message_snapshot(
         self,
         room_id: str,
         thread_id: str | None,
@@ -258,13 +258,13 @@ class HookContextSupport:
             sender=sender,
         )
 
-    def message_sender(self) -> HookMessageSender | None:
+    def _message_sender(self) -> HookMessageSender | None:
         """Return the sender bound into hook contexts: this bot's own while it has a client, else each room's poster."""
         if self.runtime.client is not None:
             return self.send_message
         return _room_poster_sender(self.runtime.orchestrator)
 
-    def room_state_querier(self) -> HookRoomStateQuerier:
+    def _room_state_querier(self) -> HookRoomStateQuerier:
         """Return the room-state querier: own client; steward for unjoined rooms or non-``M_NOT_FOUND`` errors."""
         client = self.runtime.client
         steward = _steward_state_querier(self.runtime.orchestrator)
@@ -272,7 +272,7 @@ class HookContextSupport:
             return steward
         return chain_hook_room_state_queriers(client, steward)
 
-    def room_state_putter(self) -> HookRoomStatePutter:
+    def _room_state_putter(self) -> HookRoomStatePutter:
         """Return the room-state putter bound into hook contexts: this bot's own client, else the room's steward."""
         client = self.runtime.client
         return chain_hook_room_state_putters(
@@ -297,11 +297,11 @@ class HookContextSupport:
         return HookBindings(
             registry=self.registry,
             registry_state=self.hook_registry_state,
-            message_sender=self.message_sender(),
+            message_sender=self._message_sender(),
             matrix_admin=self.matrix_admin(),
-            room_state_querier=self.room_state_querier(),
-            room_state_putter=self.room_state_putter(),
-            agent_message_snapshot_reader=self.agent_message_snapshot,
+            room_state_querier=self._room_state_querier(),
+            room_state_putter=self._room_state_putter(),
+            agent_message_snapshot_reader=self._agent_message_snapshot,
             runtime_started_at=self.runtime.runtime_started_at,
         )
 

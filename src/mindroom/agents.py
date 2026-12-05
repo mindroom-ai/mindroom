@@ -59,7 +59,7 @@ from mindroom.egress_broker.env import egress_broker_serves_workers
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.knowledge.search import KNOWLEDGE_SEARCH_TOOL_NAME
 from mindroom.llm.provider import (
     DeferredTools,

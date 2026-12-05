@@ -22,7 +22,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.execution_preparation import _PreparedExecutionContext
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.types import PreparedHistoryState
-from mindroom.hooks import render_transient_context
+from mindroom.hooks.enrichment import render_transient_context
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.registry import PublishedIndexResolution, get_published_index

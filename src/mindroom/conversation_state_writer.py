@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING
 from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_SESSION_STARTED, SessionHookContext, emit
+from mindroom.hooks.context import SessionHookContext
+from mindroom.hooks.execution import emit
+from mindroom.hooks.types import EVENT_SESSION_STARTED
 from mindroom.runtime_protocols import SupportsConfig  # noqa: TC001
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import watch_session_row

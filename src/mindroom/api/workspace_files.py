@@ -20,14 +20,8 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from mindroom.api import agent_streams
 from mindroom.api.config_lifecycle import bind_current_request_snapshot
-from mindroom.plugin_http import (
-    AgentWorkspace,
-    RoomReader,
-    client_stream,
-    require_room_reader,
-    stream_room_reader,
-)
-from mindroom.room_agent_access import room_execution_identity
+from mindroom.plugin_http import RoomReader, client_stream, require_room_reader, stream_room_reader
+from mindroom.room_agent_access import AgentWorkspace, room_execution_identity
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.workspace_files import operations
 from mindroom.workspace_files.watch import workspace_changes

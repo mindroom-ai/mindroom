@@ -507,7 +507,7 @@ def test_check_plugin_lists_automations(tmp_path: Path) -> None:
         manifest={"name": "digest", "hooks_module": "hooks.py"},
         modules={
             "hooks.py": (
-                "from mindroom.automations import automation\n"
+                "from mindroom.plugin_api import automation\n"
                 "@automation('weekly_digest')\n"
                 "def check(ctx):\n"
                 "    return None\n"
@@ -525,7 +525,7 @@ def test_check_plugin_rejects_an_automation_named_like_a_built_in(tmp_path: Path
         manifest={"name": "shadow", "hooks_module": "hooks.py"},
         modules={
             "hooks.py": (
-                "from mindroom.automations import automation\n"
+                "from mindroom.plugin_api import automation\n"
                 "@automation('dreaming')\n"
                 "def check(ctx):\n"
                 "    return None\n"

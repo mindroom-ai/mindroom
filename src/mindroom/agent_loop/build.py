@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.agent_modes import AgentMode
     from mindroom.history.types import ResolvedHistorySettings
-    from mindroom.hooks import HookRegistry
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.knowledge.search import KnowledgeSourceDescription
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest

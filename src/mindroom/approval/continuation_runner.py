@@ -94,11 +94,11 @@ from mindroom.final_delivery import (
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
+from mindroom.hooks.context import MessageEnvelope
+from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
     EVENT_TURN_ENDED,
-    MessageEnvelope,
     TurnOutcome,
 )
 from mindroom.interactive import InteractiveMetadata

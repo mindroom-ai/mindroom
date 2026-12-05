@@ -20,7 +20,7 @@ from mindroom.config.agent import AgentPrivateConfig
 from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities, ModelRequest, ToolSpec, TurnCompleted, complete

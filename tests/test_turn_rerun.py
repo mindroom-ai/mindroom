@@ -17,7 +17,8 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind
-from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
@@ -47,7 +48,8 @@ if TYPE_CHECKING:
     from typing import Any
 
     from mindroom.bot import AgentBot
-    from mindroom.hooks import ReactionReceivedContext, TurnPlanContext, TurnRerunResult
+    from mindroom.hooks.context import ReactionReceivedContext, TurnPlanContext
+    from mindroom.hooks.types import TurnRerunResult
     from mindroom.reply_turn.request import ResponseRequest
     from tests.runtime_fakes import ReadyRuntime
     from tests.test_reply_endings_characterization import _Turn

@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 from mindroom.config.models import unsupported_level_message
 from mindroom.contacts.turns import contact_room
 from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
-from mindroom.hooks import MessageEnvelope, TurnRerunResult
+from mindroom.hooks.context import MessageEnvelope
+from mindroom.hooks.types import TurnRerunResult
 from mindroom.logging_config import get_logger
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.reply_lifecycle import ReplyState
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.event_journal.models import JournalEvent
-    from mindroom.hooks import BoundTurnRerunner, TurnRerunStatus
+    from mindroom.hooks.types import BoundTurnRerunner, TurnRerunStatus
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reply_lifecycle import Reply
     from mindroom.turn_record import TurnRecord

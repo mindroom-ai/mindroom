@@ -60,13 +60,10 @@ from mindroom.constants import (
 from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import start_heap_tasks
-from mindroom.hooks import (
-    EVENT_BOT_READY,
-    AgentLifecycleContext,
-    ConfigReloadedContext,
-    HookRegistry,
-    hook,
-)
+from mindroom.hooks.context import AgentLifecycleContext, ConfigReloadedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_BOT_READY
 from mindroom.matrix import client_session
 from mindroom.matrix.client_session import PermanentMatrixStartupError
 from mindroom.matrix.invited_rooms_store import invited_rooms_path
@@ -5510,7 +5507,7 @@ class TestMultiAgentOrchestrator:
             encoding="utf-8",
         )
         (plugin_root / "hooks.py").write_text(
-            "from mindroom.hooks import hook\n"
+            "from mindroom.plugin_api import hook\n"
             "\n"
             "@hook('message:received')\n"
             "async def audit(ctx):\n"

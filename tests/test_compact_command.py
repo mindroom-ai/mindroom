@@ -44,15 +44,9 @@ from mindroom.history.runtime import _manual_summary_cap
 from mindroom.history.session_context import create_scope_session_storage, scope_session_database_path
 from mindroom.history.storage import has_queued_force_compaction, new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EVENT_COMPACTION_AFTER,
-    EVENT_COMPACTION_BEFORE,
-    EVENT_MESSAGE_RECEIVED,
-    CompactionHookContext,
-    HookRegistry,
-    MessageReceivedContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, EVENT_MESSAGE_RECEIVED
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -100,6 +94,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import CompactionHookContext, MessageReceivedContext
     from mindroom.response_runner import ResponseRunner
 
 ALICE = "@alice:example.test"

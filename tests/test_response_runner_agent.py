@@ -63,16 +63,10 @@ from mindroom.final_delivery import (
 )
 from mindroom.history.storage import read_scope_state
 from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope, with_force_compaction
-from mindroom.hooks import (
-    EVENT_MESSAGE_AFTER_RESPONSE,
-    EVENT_MESSAGE_BEFORE_RESPONSE,
-    AfterResponseContext,
-    BeforeResponseContext,
-    EnrichmentItem,
-    HookRegistry,
-    MessageEnvelope,
-    hook,
-)
+from mindroom.hooks.context import AfterResponseContext, BeforeResponseContext, MessageEnvelope
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_MESSAGE_BEFORE_RESPONSE, EnrichmentItem
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.utils import _KnowledgeResolution

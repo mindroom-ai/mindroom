@@ -21,16 +21,11 @@ from mindroom.contacts.policy import (
 )
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide
 from mindroom.entity_resolution import current_entity_id
-from mindroom.hooks import (
-    EVENT_CONTACT_BEFORE_SEND,
-    EVENT_JUDGMENT_COMPLETED,
-    ContactBeforeSendContext,
-    HookBindings,
-    HookRegistry,
-    JudgmentCompletedContext,
-    build_hook_message_sender,
-    hook,
-)
+from mindroom.hooks.context import ContactBeforeSendContext, HookBindings, JudgmentCompletedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND, EVENT_JUDGMENT_COMPLETED
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_scope import get_tool_runtime_context

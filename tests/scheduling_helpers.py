@@ -11,7 +11,7 @@ import nio
 
 from mindroom.bot import AgentBot
 from mindroom.constants import ROUTER_AGENT_NAME, SCHEDULED_TASK_EVENT_TYPE, resolve_runtime_paths
-from mindroom.hooks import HookRegistry, HookRegistryState
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.matrix.identity import MatrixID, managed_account_key
 from mindroom.matrix.state import MatrixState
 from mindroom.scheduling import runtime as scheduling_runtime
@@ -25,7 +25,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookMatrixAdmin, HookRegistryLifetime
+    from mindroom.hooks.registry import HookRegistryLifetime
+    from mindroom.hooks.types import HookMatrixAdmin
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
 

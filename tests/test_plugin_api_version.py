@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 
 from mindroom.cli.main import app
 from mindroom.config.main import Config
-from mindroom.hooks import EVENT_MESSAGE_RECEIVED
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.startup_errors import PermanentStartupError
 from mindroom.tool_system import plugin_imports

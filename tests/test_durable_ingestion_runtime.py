@@ -29,7 +29,9 @@ from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
-from mindroom.hooks import EVENT_BOT_READY, HookRegistry, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_BOT_READY
 from mindroom.matrix._owned_session import MatrixCredentials, open_owned_matrix_session
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE

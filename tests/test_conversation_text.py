@@ -8,7 +8,8 @@ from mindroom.agent_loop.tools import media_follow_up
 from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, TURN_INTENT_RUN_METADATA_KEY
 from mindroom.history.conversation_text import own_thread_message, thread_context_note, utterances
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
-from mindroom.hooks import EnrichmentItem, render_enrichment_block
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.media import Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message

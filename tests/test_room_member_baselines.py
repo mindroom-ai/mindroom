@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.event_journal import membership_hooks
-from mindroom.hooks import EVENT_ROOM_MEMBER_JOINED, HookRegistry, RoomMemberJoinedContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_ROOM_MEMBER_JOINED
 from tests.test_durable_ingestion_runtime import ROOM, _consume_frame, _joined_frame, _owned_session
 from tests.test_room_member_hooks import _plugin, _room_member_event, _steward_bot
 
@@ -18,6 +20,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.event_journal.backend import Transaction
+    from mindroom.hooks.context import RoomMemberJoinedContext
 
 
 def _frame(

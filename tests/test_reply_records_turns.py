@@ -43,7 +43,8 @@ from mindroom.history.types import (
     HistoryScope,
     ResolvedHistoryExecutionPlan,
 )
-from mindroom.hooks import FinalResponseDraft, HookRegistry, ResponseDraft
+from mindroom.hooks.context import FinalResponseDraft, ResponseDraft
+from mindroom.hooks.registry import HookRegistry
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted

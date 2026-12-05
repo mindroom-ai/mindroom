@@ -33,8 +33,8 @@ from mindroom.message_target import MessageTarget
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system import agent_tool_calls
-from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool, tool
-from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.context_scope import current_call, current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.progress import structured_tool_result
 from mindroom.tool_system.registry import ToolRegistry

@@ -13,7 +13,8 @@ from mindroom.plugin_http import stream_room_reader
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Coroutine
 
-    from mindroom.plugin_http import AgentWorkspace, ClientUser
+    from mindroom.plugin_http import ClientUser
+    from mindroom.room_agent_access import AgentWorkspace
 
 __all__ = ["RECHECK_SECONDS", "close", "close_answering", "rechecked", "until_first"]
 

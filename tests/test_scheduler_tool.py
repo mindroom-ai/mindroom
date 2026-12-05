@@ -22,7 +22,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallClaim
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError

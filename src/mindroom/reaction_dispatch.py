@@ -11,7 +11,9 @@ from mindroom.commands import config_confirmation
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.models import SemanticConsumer
-from mindroom.hooks import EVENT_REACTION_RECEIVED, ReactionReceivedContext, emit
+from mindroom.hooks.context import ReactionReceivedContext
+from mindroom.hooks.execution import emit
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.matrix_identifiers import storable_matrix_id
 
 if TYPE_CHECKING:
@@ -24,7 +26,8 @@ if TYPE_CHECKING:
     from mindroom.commands.config_confirmation import ConfigConfirmationContext
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
-    from mindroom.hooks import BoundTurnRerunner, HookContextSupport
+    from mindroom.hooks.context import HookContextSupport
+    from mindroom.hooks.types import BoundTurnRerunner
     from mindroom.ingress_validation import IngressValidator
     from mindroom.journal_dispatch import JournalDispatcher
     from mindroom.runtime_protocols import SupportsClientConfigOrchestrator

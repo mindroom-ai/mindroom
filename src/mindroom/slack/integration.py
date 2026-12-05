@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceEmitter
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.reactive_triggers.service import ReactiveTriggerService
     from mindroom.slack.delivery import SlackRuntime
     from mindroom.slack.event_source import SlackEventSource

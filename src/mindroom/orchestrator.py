@@ -52,17 +52,10 @@ from mindroom.event_loop_stall import (
 from mindroom.external_triggers.heartbeat import ExternalTriggerHeartbeatMonitor
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
 from mindroom.heap_probe import freeze_startup_heap, start_heap_tasks
-from mindroom.hooks import (
-    EVENT_CONFIG_RELOADED,
-    ConfigReloadedContext,
-    HookBindings,
-    HookRegistry,
-    HookRegistryLifetime,
-    HookRegistryState,
-    emit,
-    service_bot_ready_emission,
-    service_hook_bindings,
-)
+from mindroom.hooks.context import ConfigReloadedContext, HookBindings, service_hook_bindings
+from mindroom.hooks.execution import emit, service_bot_ready_emission
+from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime, HookRegistryState
+from mindroom.hooks.types import EVENT_CONFIG_RELOADED
 from mindroom.integrations import bind_integrations, unbind_integrations
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler, runtime_refresh_scheduler
 from mindroom.knowledge.status import reconcile_knowledge_mode_transition_states

@@ -65,17 +65,11 @@ from mindroom.history.types import (
     HistoryScope,
     with_force_compaction,
 )
-from mindroom.hooks import (
-    EVENT_COMPACTION_AFTER,
-    EVENT_COMPACTION_BEFORE,
-    CompactionHookContext,
-    EnrichmentItem,
-    HookRegistry,
-    TranscriptLine,
-    hook,
-    render_enrichment_block,
-)
-from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.context import CompactionHookContext, TranscriptLine
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import continuation_notice_message, render_enrichment_block
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, EnrichmentItem
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta

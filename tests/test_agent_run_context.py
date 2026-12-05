@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from mindroom.agent_run_context import append_knowledge_availability_enrichment, prepend_knowledge_availability_notice
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
 

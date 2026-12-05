@@ -25,7 +25,7 @@ from mindroom.conversation_resolver import ConversationResolver, ConversationRes
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget

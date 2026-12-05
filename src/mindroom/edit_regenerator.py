@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.coalescing.batch import coalesced_prompt, tagged_coalesced_prompt
 from mindroom.entity_resolution import persisted_bot_user_ids
-from mindroom.hooks import hook_ingress_policy
+from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import extract_visible_edit_body, latest_visible_sources
 from mindroom.matrix.member_display_names import room_member_display_names
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
     from mindroom.event_journal.store import PrincipalStore
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.event_info import EventInfo

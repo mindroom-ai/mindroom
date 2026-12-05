@@ -41,15 +41,10 @@ from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content, persist_interrupted_replay_snapshot
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.storage import read_scope_seen_event_ids
-from mindroom.hooks import (
-    EVENT_TOOL_BEFORE_CALL,
-    EnrichmentItem,
-    HookBindings,
-    HookRegistry,
-    MessageEnvelope,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.context import HookBindings, MessageEnvelope, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, TextDelta, TurnCompleted, UsageReported

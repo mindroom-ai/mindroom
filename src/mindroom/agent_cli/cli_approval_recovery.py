@@ -26,7 +26,7 @@ from mindroom.history.interrupted_replay import (
 from mindroom.history.run_checkpoint import wake_was_folded
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import owner_scope
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.media_inputs import MediaInputs

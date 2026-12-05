@@ -33,7 +33,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactRecord, SideName
     from mindroom.dispatch_source import ScheduledHistoryBudget
-    from mindroom.hooks import EnrichmentItem, MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.media_inputs import MediaInputs
     from mindroom.participation import ParticipationGate

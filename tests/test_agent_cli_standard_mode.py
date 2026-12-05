@@ -29,7 +29,9 @@ from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
-from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, HookBindings, ToolBeforeBatchContext, hook
+from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.events import ToolCompleted, ToolProgress
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
@@ -38,7 +40,8 @@ from mindroom.response_turn import collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins

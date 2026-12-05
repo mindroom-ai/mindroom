@@ -29,7 +29,7 @@ from mindroom.terminal.session import TerminalError
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from mindroom.plugin_http import AgentWorkspace
+    from mindroom.room_agent_access import AgentWorkspace
     from mindroom.terminal.client import TerminalStream, WorkerTerminals
     from mindroom.terminal.session import TerminalInfo
 

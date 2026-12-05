@@ -14,7 +14,7 @@ from mindroom.history.compaction import (
     projected_messages_transcript,
 )
 from mindroom.history.request_size import RequestSizer, request_sizer
-from mindroom.hooks import EVENT_COMPACTION_AFTER
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER
 from mindroom.logging_config import get_logger
 from mindroom.model_usage import context_input_tokens_from_counts, message_context_tokens
 from mindroom.native_compaction import after_checkpoint_items, extract_native_checkpoint, native_replay
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import AfterTurnHook, LoopState
     from mindroom.config.main import Config
     from mindroom.history.types import HistoryScope
-    from mindroom.hooks import TranscriptLine
+    from mindroom.hooks.context import TranscriptLine
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord

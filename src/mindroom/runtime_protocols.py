@@ -19,7 +19,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.desktop.identity import DesktopControllerIdentity
     from mindroom.event_journal.store import EventJournalStore
-    from mindroom.hooks import HookBindings, HookRegistryState
+    from mindroom.hooks.context import HookBindings
+    from mindroom.hooks.registry import HookRegistryState
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.orchestration.config_lifecycle import ConfigReloadLifecycle
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle

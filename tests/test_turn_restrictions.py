@@ -12,7 +12,7 @@ import pytest
 from mindroom.agent_loop.tools import plan_tool_batch
 from mindroom.config.main import Config
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.tool_system.authoring import tool
 from mindroom.tool_system.context_scope import detached_requester_context

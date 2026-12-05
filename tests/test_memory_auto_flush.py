@@ -24,7 +24,8 @@ from mindroom.constants import (
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
 from mindroom.durable_write import write_json_file_durable
 from mindroom.history import session_runs
-from mindroom.hooks import EnrichmentItem, render_enrichment_block
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus

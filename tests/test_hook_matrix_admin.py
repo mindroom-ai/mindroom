@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,7 +12,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.hooks import HookContext
+from mindroom.hooks.context import HookContext
 from mindroom.hooks.matrix_admin import build_hook_matrix_admin
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
@@ -68,14 +67,6 @@ def _router_user(user_id: str) -> AgentMatrixUser:
         display_name="Router",
         password=TEST_PASSWORD,
     )
-
-
-def test_hooks_package_reexports_hook_matrix_admin_api() -> None:
-    """The public hooks package should export the matrix admin hook API."""
-    hooks = importlib.import_module("mindroom.hooks")
-
-    assert hasattr(hooks, "HookMatrixAdmin")
-    assert hasattr(hooks, "build_hook_matrix_admin")
 
 
 @pytest.mark.asyncio

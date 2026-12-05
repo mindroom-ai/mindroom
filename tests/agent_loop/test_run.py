@@ -37,8 +37,8 @@ from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
 from mindroom.session_storage.agent_storage import create_agent_state_storage
 from mindroom.session_storage.store import persist_to
-from mindroom.tool_system.authoring import current_call
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.invocation import MISSING_TOOL_ERROR_TEXT
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.toolkits import adapt_toolkit

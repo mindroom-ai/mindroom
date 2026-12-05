@@ -33,21 +33,19 @@ from mindroom.history.types import (
     HistoryScope,
     with_force_compaction,
 )
-from mindroom.hooks import (
+from mindroom.hooks.context import CompactionHookContext, HookBindings, TranscriptLine
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.matrix_admin import build_hook_matrix_admin
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_COMPACTION_AFTER,
     EVENT_COMPACTION_BEFORE,
-    CompactionHookContext,
     EnrichmentItem,
-    HookBindings,
-    HookRegistry,
-    HookRegistryState,
-    TranscriptLine,
-    build_hook_matrix_admin,
-    hook,
-    render_enrichment_block,
+    default_timeout_ms_for_event,
+    validate_event_name,
 )
-from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError, RateLimited
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message

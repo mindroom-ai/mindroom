@@ -16,7 +16,10 @@ from mindroom.conversation_resolver import ConversationResolver, ConversationRes
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventClass, EventKind
-from mindroom.hooks import EVENT_REACTION_RECEIVED, HookContextSupport, HookRegistry, HookRegistryState, hook
+from mindroom.hooks.context import HookContextSupport
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -32,7 +35,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.event_journal.store import EventJournalStore, PrincipalStore
-    from mindroom.hooks import ReactionReceivedContext
+    from mindroom.hooks.context import ReactionReceivedContext
 
 _ROOM = "!room:localhost"
 _OWNER = "@mindroom_test:localhost"

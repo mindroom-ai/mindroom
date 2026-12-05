@@ -13,7 +13,10 @@ from structlog.testing import capture_logs
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopEnded, LoopHooks, run_model_loop
 from mindroom.agent_loop.tools import PreparedTools, failed_answer
 from mindroom.config.main import Config
-from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBatchCall, ToolBeforeBatchContext, emit_tool_before_batch, hook
+from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import emit_tool_before_batch
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import FailingTool, RunRecord, TeamRunRecord, ToolExecution

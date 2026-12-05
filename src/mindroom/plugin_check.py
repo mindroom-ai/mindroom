@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks import get_hook_metadata
+from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.oauth.registry import oauth_provider_registry
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.authoring import Toolkit, tool_attributes

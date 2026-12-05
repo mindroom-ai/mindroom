@@ -70,7 +70,7 @@ from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, JournalEvent
 from mindroom.event_journal.store import PrincipalStore
 from mindroom.event_journal.views import PendingTurnView
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,
     DispatchPayload,

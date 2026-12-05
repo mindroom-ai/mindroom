@@ -18,7 +18,9 @@ from structlog.testing import capture_logs
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.hooks import EVENT_SCHEDULE_FIRED, HookRegistry, HookRegistryState, ScheduleFiredContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_SCHEDULE_FIRED
 from mindroom.matrix import client_delivery
 from mindroom.matrix.large_messages import MatrixEventTooLargeError
 from mindroom.scheduling import executor as scheduling_executor
@@ -40,7 +42,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from mindroom.hooks import HookCallback, HookRegistryLifetime
+    from mindroom.hooks.context import ScheduleFiredContext
+    from mindroom.hooks.registry import HookRegistryLifetime
+    from mindroom.hooks.types import HookCallback
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
 
 

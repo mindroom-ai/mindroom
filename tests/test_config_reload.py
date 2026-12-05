@@ -36,7 +36,9 @@ from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.file_watcher import _tree_snapshot
-from mindroom.hooks import EVENT_MESSAGE_RECEIVED, ConfigReloadedContext, hook
+from mindroom.hooks.context import ConfigReloadedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
@@ -241,7 +243,7 @@ def _write_plugin_removal_test_files(tmp_path: Path) -> Path:
     )
     hooks_path = plugin_root / "hooks.py"
     hooks_path.write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -1015,7 +1017,7 @@ async def test_an_explicit_reload_skips_a_broken_plugin_and_ends_its_tasks(tmp_p
     )
     hooks_path = (plugin_root / "hooks.py").resolve()
     hooks_path.write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -1058,7 +1060,7 @@ async def test_a_reload_with_two_plugins_of_one_name_keeps_the_live_hooks_and_sk
         encoding="utf-8",
     )
     (first_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -1081,7 +1083,7 @@ async def test_a_reload_with_two_plugins_of_one_name_keeps_the_live_hooks_and_sk
         encoding="utf-8",
     )
     (second_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"

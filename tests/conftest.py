@@ -154,7 +154,8 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
     ResolvedHistorySettings,
 )
-from mindroom.hooks import EnrichmentItem, MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.ingress_validation import IngressValidator
 from mindroom.interactive import InteractiveMetadata
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content

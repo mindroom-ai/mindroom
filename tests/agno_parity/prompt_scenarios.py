@@ -36,7 +36,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.history.manual import schedule_compaction_before_next_reply
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.knowledge_graph.clients import MindRoomLLMClient
 from mindroom.llm.media import Image

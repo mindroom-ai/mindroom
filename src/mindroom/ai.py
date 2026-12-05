@@ -61,7 +61,7 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
+from mindroom.hooks.enrichment import (
     render_enrichment_block,
     render_system_enrichment_block,
     render_transient_context,

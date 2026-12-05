@@ -11,17 +11,14 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.hooks import (
-    EVENT_AGENT_STARTED,
-    AgentLifecycleContext,
-    HookContext,
-    HookRoomStatePutter,
-    HookRoomStateQuerier,
+from mindroom.hooks.context import AgentLifecycleContext, HookContext
+from mindroom.hooks.state import (
+    _put_hook_room_state,
+    _query_hook_room_state,
     build_hook_room_state_putter,
     build_hook_room_state_querier,
 )
-from mindroom.hooks.state import _put_hook_room_state, _query_hook_room_state
-from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
+from mindroom.hooks.types import EVENT_AGENT_STARTED, EVENT_MESSAGE_RECEIVED, HookRoomStatePutter, HookRoomStateQuerier
 from mindroom.logging_config import get_logger
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
