@@ -533,6 +533,7 @@ async def maybe_build_call_manager(
     admission_fence: Callable[[], AbstractAsyncContextManager[None]],
     is_accepting_work: Callable[[], bool] = lambda: True,
     policy_config_provider: Callable[[], Config] | None = None,
+    retitle_thread: Callable[[str, str, str, str], None] | None = None,
 ) -> CallManager | None:
     """Build a call manager when this agent is configured for voice calls, installing the call extra if needed."""
     if not config.calls.enabled or agent_name not in config.calls.agents:
@@ -566,6 +567,7 @@ async def maybe_build_call_manager(
         admission_fence=admission_fence,
         is_accepting_work=is_accepting_work,
         policy_config_provider=policy_config_provider,
+        retitle_thread=retitle_thread,
     )
 
 
@@ -588,6 +590,7 @@ class CallManager:
         admission_fence: Callable[[], AbstractAsyncContextManager[None]],
         is_accepting_work: Callable[[], bool] = lambda: True,
         policy_config_provider: Callable[[], Config] | None = None,
+        retitle_thread: Callable[[str, str, str, str], None] | None = None,
         clock_ms: Callable[[], int] = lambda: int(time.time() * 1000),
     ) -> None:
         self._agent_name = agent_name
@@ -614,6 +617,7 @@ class CallManager:
         self._peers.add(self)
         self._admission_fence = admission_fence
         self._is_accepting_work = is_accepting_work
+        self._retitle_thread = retitle_thread
         self._key_transport = ToDeviceFrameKeyTransport(client)
         self._rooms: dict[str, _RoomCall] = {}
         self._ws_calls: dict[str, _WsCall] = {}
@@ -2113,21 +2117,36 @@ class CallManager:
                 )
                 if context is None:
                     return
+                event_id: str | None = None
                 if direct:
-                    await post_call_writeback(
+                    event_id = await post_call_writeback(
                         context=context,
                         origin=origin,
                         writeback=writeback,
                         recheck=partial(self._recheck_direct_member, requester_id, room_id, ws_end=ws_end),
                     )
                 elif await room_access_allowed(context, origin.room_id):
-                    await post_call_writeback(context=context, origin=origin, writeback=writeback)
+                    event_id = await post_call_writeback(context=context, origin=origin, writeback=writeback)
                 else:
                     logger.info(
                         "call_writeback_skipped_access_revoked",
                         room_id=origin.room_id,
                         agent=self._agent_name,
                     )
+                if (
+                    event_id is not None
+                    and origin.thread_id is None
+                    and not self._shutting_down
+                    and self._is_accepting_work()
+                    and self._retitle_thread is not None
+                    and self._config.get_entity_thread_mode(
+                        self._agent_name,
+                        self._runtime_paths,
+                        room_id=origin.room_id,
+                    )
+                    != "room"
+                ):
+                    self._retitle_thread(origin.room_id, event_id, event_id, writeback.body)
         except ResponseAdmissionRefusedError:
             return
         except TimeoutError:
