@@ -125,7 +125,7 @@ class TestDMPreservationDuringCleanup:
 
         with (
             patch("mindroom.bot_room_lifecycle.get_joined_rooms", return_value=joined_rooms),
-            patch("tests.conftest.leave_room", return_value=True) as mock_leave,
+            patch("mindroom.matrix.client_room_admin.leave_room", return_value=True) as mock_leave,
             patch("mindroom.matrix.rooms.is_dm_room", side_effect=mock_is_dm_room),
         ):
             await bot.leave_rooms()
@@ -180,7 +180,7 @@ class TestDMPreservationDuringCleanup:
 
         with (
             patch("mindroom.bot_room_lifecycle.get_joined_rooms", return_value=joined_rooms),
-            patch("tests.conftest.leave_room", return_value=True) as mock_leave,
+            patch("mindroom.matrix.client_room_admin.leave_room", return_value=True) as mock_leave,
             patch("mindroom.matrix.rooms.is_dm_room", side_effect=mock_is_dm_room),
         ):
             await bot.leave_rooms()

@@ -161,7 +161,7 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content
-from mindroom.matrix.client_room_admin import RoomJoinOutcome, leave_room
+from mindroom.matrix.client_room_admin import RoomJoinOutcome
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config, olm_store_dir
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -2464,7 +2464,7 @@ def install_runtime_journal_support(bot: RuntimeBot) -> RuntimeBot:
                     client.invited_rooms.pop(room_id, None)
             return joined
         if target_membership == "leave":
-            return await leave_room(client, room_id)
+            return await client_room_admin_module.leave_room(client, room_id)
         msg = f"Unsupported test room membership target: {target_membership}"
         raise ValueError(msg)
 
