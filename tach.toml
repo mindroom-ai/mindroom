@@ -11884,7 +11884,6 @@ visibility = ["mindroom.headless"]
 from = ["mindroom.tool_system.worker_routing"]
 expose = ["durable_conversation_scope"]
 visibility = [
-    "mindroom._headless_workflow",
     "mindroom.custom_tools.workflow",
     "mindroom.script_runs.broker",
     "mindroom.script_runs.manager",
@@ -20365,7 +20364,6 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.runtime_context",
-    "mindroom.tool_system.worker_routing",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.engine",
     "mindroom.workflow_runs.models",

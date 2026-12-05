@@ -115,7 +115,7 @@ To enable the tool, opt in to local execution (for example, `defaults.allow_shel
 `workflow_write(action="start", ...)` and `action="resume"` each open a private workflow host for that call only, then return the run ID, terminal status, and report or error.
 They do not require background jobs or accept `background_after`.
 Cancel the awaiting `send()` or `run_turn()` task to stop its workflow; `workflow_write(action="cancel")` does not stop another call's running workflow.
-The same agent and requester in the same conversation can inspect or save the run on a later send. If the host process exits unexpectedly, the next workflow call can recover the abandoned run; the owner can resume it from the same conversation.
+Only the same agent and requester in the same conversation can inspect, save, or resume a run. Starting or resuming a workflow frees slots left by crashed hosts across that agent and requester’s conversations, without stopping live runs or granting access to other conversations’ runs.
 A subagent's runs belong to its own conversation, not the lead's.
 The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.
 

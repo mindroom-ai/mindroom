@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import AsyncExitStack, asynccontextmanager, closing
+from contextlib import AsyncExitStack, asynccontextmanager, closing, nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -15,17 +15,20 @@ from uuid import uuid4
 import httpx
 import nio
 import pytest
+import pytest_asyncio
 
 from mindroom import _headless_workflow, headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.models import TOOL_PRESETS
 from mindroom.constants import resolve_runtime_paths
+from mindroom.file_locks import advisory_file_lock
 from mindroom.headless import (
     HeadlessConfigError,
     HeadlessRun,
     HeadlessSession,
     HeadlessWorkflowResult,
+    run_turn,
     run_workflow,
     validate_config,
 )
@@ -729,33 +732,26 @@ async def test_reconciliation_error_is_reported_directly(
         )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["start", "resume"])
-async def test_inline_workflow_does_not_recover_another_conversations_run(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    action: str,
-) -> None:
-    """Even the same agent and requester cannot recover a foreign session's intent through a tool call."""
-    config = _config("workflow")
-    source = "def main(args): return 'initial'"
-    completed = await run_workflow(config, agent="coder", storage=tmp_path, source=source)
+@pytest_asyncio.fixture
+async def foreign_workflow_reservation(tmp_path: Path) -> tuple[WorkflowRun, WorkflowRun, Path]:
+    """Seed a resumable run and a second conversation's unlaunched reservation for the same quota owner."""
+    completed = await run_workflow(_config("workflow"), agent="coder", storage=tmp_path, source="def main(args): pass")
     assert completed.state is WorkflowRunState.COMPLETED
     directory = tmp_path / "control_state" / "workflow_runs"
     with closing(WorkflowRunStore(directory / "workflow_runs.sqlite3")) as store:
         owned = store.get_run(completed.run_id)
         foreign_session = f"headless:{uuid4().hex}"
-        stale_owner = f"inline:{uuid4().hex}"
-        # Simulate a crash after reserving in the other conversation, before the first script attempt.
-        abandoned, _ = store.reserve_run(
+        owner = f"inline:{uuid4().hex}"
+        # A reservation in another conversation, before its first script attempt.
+        reserved, _ = store.reserve_run(
             replace(
                 owned,
                 run_id=new_workflow_run_id(),
                 room_id=foreign_session,
                 execution_identity=owned.execution_identity | {"session_id": foreign_session},
                 state=WorkflowRunState.STARTING,
-                owner=stale_owner,
-                origin_job_id=stale_owner,
+                owner=owner,
+                origin_job_id=owner,
                 attempt=0,
                 epoch=0,
                 script_run_id=None,
@@ -763,21 +759,88 @@ async def test_inline_workflow_does_not_recover_another_conversations_run(
                 finished_at=None,
             ),
         )
-        lock = directory / "locks" / f"{stale_owner}.lock"
-        lock.touch(mode=0o600)
-        arguments = {"source": "def main(args): return 42"}
-        if action == "resume":
-            arguments["run_id"] = owned.run_id
-        model = ScriptedModel([calls(tool_call("workflow_write", action, action=action, **arguments)), answer("Done")])
-        install_model_providers(monkeypatch, {"default": model})
-        async with HeadlessSession(config, agent="coder", storage=tmp_path, session_id=owned.room_id) as session:
-            assert (await session.send("Run a workflow")).text == "Done"
-        report = json.loads(_last_tool_result(model.requests[-1]))
-        assert report["status"] == "completed"
-        assert report["report"] == 42
-        assert (report["run_id"] == owned.run_id) == (action == "resume")
-        assert store.get_run(abandoned.run_id) == abandoned
+    lock = directory / "locks" / f"{owner}.lock"
+    lock.touch(mode=0o600)
+    return owned, reserved, lock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start", "resume"])
+@pytest.mark.parametrize("live", [True, False], ids=["live-lock", "abandoned-quota"])
+async def test_inline_workflow_protects_live_owners_and_reclaims_dead_slots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    foreign_workflow_reservation: tuple[WorkflowRun, WorkflowRun, Path],
+    action: str,
+    *,
+    live: bool,
+) -> None:
+    """A locked reservation is untouchable; an abandoned one cannot consume another turn's only slot."""
+    owned, reserved, lock = foreign_workflow_reservation
+    config = _config("workflow") if live else _config_with_one_workflow()
+    arguments = {"source": "def main(args): return 42"}
+    if action == "resume":
+        arguments["run_id"] = owned.run_id
+    model = ScriptedModel([calls(tool_call("workflow_write", action, action=action, **arguments)), answer("Done")])
+    install_model_providers(monkeypatch, {"default": model})
+    with advisory_file_lock(lock) if live else nullcontext():
+        if action == "start":
+            result = await run_turn(config, agent="coder", storage=tmp_path, prompt="Run a workflow")
+        else:
+            async with HeadlessSession(config, agent="coder", storage=tmp_path, session_id=owned.room_id) as session:
+                result = await session.send("Resume my workflow")
+    assert result.text == "Done"
+    tool_result = _last_tool_result(model.requests[-1])
+    assert tool_result.startswith("{"), tool_result
+    report = json.loads(tool_result)
+    assert report["status"] == "completed"
+    assert report["report"] == 42
+    with closing(WorkflowRunStore(lock.parent.parent / "workflow_runs.sqlite3")) as store:
+        finished = store.get_run(report["run_id"])
+        previous = store.get_run(reserved.run_id)
+    assert finished.room_id != reserved.room_id
+    assert (finished.run_id == owned.run_id) == (action == "resume")
+    if live:
+        assert previous == reserved
         assert lock.is_file()
+    else:
+        assert previous.state is WorkflowRunState.INTERRUPTED
+        assert previous.attempt == 0
+        assert not lock.exists()
+
+
+@pytest.mark.asyncio
+async def test_inline_workflow_tools_cannot_inspect_or_mutate_a_foreign_reservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    foreign_workflow_reservation: tuple[WorkflowRun, WorkflowRun, Path],
+) -> None:
+    """Only quota admission can settle a dead reservation from another conversation."""
+    owned, foreign, lock = foreign_workflow_reservation
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call("workflow_read", "list", action="list"),
+                tool_call("workflow_read", "get", action="get", run_id=foreign.run_id),
+                tool_call("workflow_read", "node", action="node", run_id=foreign.run_id, node_id="n1"),
+                tool_call("workflow_write", "save", action="save", run_id=foreign.run_id, name="foreign"),
+                tool_call("workflow_write", "resume", action="resume", run_id=foreign.run_id),
+                tool_call("workflow_write", "cancel", action="cancel", run_id=foreign.run_id),
+            ),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    config = _config("workflow")
+    async with HeadlessSession(config, agent="coder", storage=tmp_path, session_id=owned.room_id) as session:
+        assert (await session.send("Inspect previous workflows")).text == "Done"
+    listed, *denied = [str(message.content) for message in model.requests[-1].messages if message.role == "tool"]
+    assert [run["run_id"] for run in json.loads(listed)["runs"]] == [owned.run_id]
+    assert len(denied) == 5
+    assert all(f"No workflow run {foreign.run_id} in your runs." in response for response in denied)
+    with closing(WorkflowRunStore(lock.parent.parent / "workflow_runs.sqlite3")) as store:
+        assert store.get_run(foreign.run_id) == foreign
+    assert lock.is_file()
 
 
 async def _restarted_workflow_action(

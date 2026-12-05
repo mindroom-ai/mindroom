@@ -41,7 +41,6 @@ from mindroom.tool_system.runtime_context import (
     tool_execution_scope,
     with_derived_turn_restrictions,
 )
-from mindroom.tool_system.worker_routing import durable_conversation_scope
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
@@ -333,15 +332,12 @@ async def execute_workflow(
         engine.owner_access = owner.authorize
         engine.owner_limits = lambda _context, _agent: limits
         locks = stack.enter_context(open_directory_within_root(directory, "locks", create=True, mode=0o700))
-        # Standalone calls maintain their private storage; tool calls only recover their own conversation.
+        # Standalone calls sweep storage. For tool calls, the quota spans this agent and requester's conversations.
         active = store.list_runs(
             agent_name=None if recover_storage else identity.agent_name,
             owner_user_id=None if recover_storage else identity.requester_id,
-            room_id=None if recover_storage else durable_conversation_scope(identity),
             include_finished=False,
         )
-        if not recover_storage:
-            active = [run for run in active if matches_detached_owner(run, identity)]
         await _recover_abandoned(engine, locks, active)
         if owner.run_id is not None and store.get_run(owner.run_id).state not in TERMINAL_RUN_STATES:
             msg = f"Run {owner.run_id} is still running in its original call."
