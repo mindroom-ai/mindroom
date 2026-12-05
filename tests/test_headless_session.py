@@ -20,6 +20,7 @@ from mindroom.llm.provider import TurnCompleted, UsageReported
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
 from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
+from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.timing import timing_scope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolOutcome
@@ -853,3 +854,87 @@ async def test_send_and_run_turn_restore_the_callers_timing_scope(
         assert seen[1].startswith("headless:")
     finally:
         timing_scope.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
+async def test_session_owns_model_started_workflows_across_sends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expose the toolkit to the model but not Monty, and scope its operations to the exact owner."""
+    source = 'from mindroom.workflow import agent\ndef main(args): return agent("Answer", name="review")'
+    config = _config(tools=["workflow", "code_mode"])
+    config["agents"]["other"] = {"display_name": "Other", "tools": ["workflow"]}
+    config["background_tool_jobs"] = {"enabled": True}
+    model = ScriptedModel(
+        [
+            calls(tool_call("workflow_write", "start", action="start", source=source)),
+            answer("node report"),
+            answer("Started"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+
+    async def ask(session: headless.HeadlessSession, *tool_calls: dict[str, object]) -> list[str]:
+        model.turns.extend([calls(*tool_calls), answer("Done")])
+        assert (await session.send("Inspect workflows")).text == "Done"
+        return [
+            str(message.content)
+            for message in model.requests[-1].messages[-len(tool_calls) :]
+            if message.role == "tool"
+        ]
+
+    async with headless.HeadlessSession(config, agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Start a workflow")).text == "Started"
+        start = json.loads(_last_tool_result(model.requests[-1]))
+        run_id = start["run_id"]
+        assert start == {"run_id": run_id, "status": "completed", "report": "node report"}
+        assert "background_after" not in next(
+            spec.parameters["properties"] for spec in model.requests[0].tools if spec.name == "workflow_write"
+        )
+        get, listed, node = map(
+            json.loads,
+            await ask(
+                session,
+                tool_call("workflow_read", "get", action="get", run_id=run_id, nodes="all"),
+                tool_call("workflow_read", "list", action="list"),
+                tool_call("workflow_read", "node", action="node", run_id=run_id, node_id="n1"),
+            ),
+        )
+        assert get["result"] == node["result"] == "node report"
+        assert [run["run_id"] for run in listed["runs"]] == [run_id]
+        saved, cancelled = map(
+            json.loads,
+            await ask(
+                session,
+                tool_call("workflow_write", "save", action="save", run_id=run_id, name="review"),
+                tool_call("workflow_write", "cancel", action="cancel", run_id=run_id),
+            ),
+        )
+        assert saved["path"] == "workflows/review.py"
+        assert cancelled["status"] == "completed"
+        [resumed] = await ask(
+            session,
+            tool_call("workflow_write", "resume", action="resume", run_id=run_id, source="def main(args): return 42"),
+        )
+        assert json.loads(resumed) == {"run_id": run_id, "status": "completed", "report": 42}
+        [blocked] = await ask(
+            session,
+            tool_call("code_mode", "monty", code="print(tool('workflow.workflow_read', action='help'))"),
+        )
+        assert "This tool is not available to Code Mode" in blocked
+        assert "workflow.workflow_read" in blocked
+        previous_session_id = session.session_id
+
+    for agent, session_id in [("coder", None), ("other", previous_session_id)]:
+        async with headless.HeadlessSession(config, agent=agent, storage=tmp_path, session_id=session_id) as foreign:
+            listed, *refused = await ask(
+                foreign,
+                tool_call("workflow_read", "list-foreign", action="list"),
+                tool_call("workflow_read", "get-foreign", action="get", run_id=run_id),
+                tool_call("workflow_write", "resume-foreign", action="resume", run_id=run_id),
+                tool_call("workflow_write", "cancel-foreign", action="cancel", run_id=run_id),
+            )
+        assert json.loads(listed)["runs"] == []
+        assert all(f"No workflow run {run_id} in your runs." in response for response in refused)

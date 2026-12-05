@@ -57,6 +57,14 @@ A plugin's `tool:before_call` or `tool:environment` hook that declines `workflow
 A restart of MindRoom while the run is unfinished is the exception: the continued job delivers the report to the conversation, and the `tool:after_call` hooks of the call that started it do not run.
 Do not rely on an after-call hook running exactly once for a workflow call.
 
+### Headless turns
+
+With [headless turns](../headless.md#let-an-agent-run-a-workflow), a `workflow` grant allows a standard or minimal agent to start and resume workflows inline.
+These calls wait for `{run_id, status, report}` (or `error`) instead of starting background jobs, and require local process supervision on Linux or macOS.
+Only the exact owning headless conversation can read, save, resume, or check a run's status with `cancel`.
+To stop a live headless run, cancel the task awaiting the tool call or turn; `cancel` only returns the existing status of an ended run.
+Workflow nodes and Code Mode cannot call the workflow toolkit.
+
 ## Functions
 
 Workflow operations are split into read-only `workflow_read(action=...)` and mutating `workflow_write(action=...)`:

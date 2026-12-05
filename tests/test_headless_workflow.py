@@ -18,8 +18,16 @@ import pytest
 from mindroom import headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
+from mindroom.config.models import TOOL_PRESETS
 from mindroom.constants import resolve_runtime_paths
-from mindroom.headless import HeadlessConfigError, HeadlessRun, HeadlessWorkflowResult, run_workflow, validate_config
+from mindroom.headless import (
+    HeadlessConfigError,
+    HeadlessRun,
+    HeadlessSession,
+    HeadlessWorkflowResult,
+    run_workflow,
+    validate_config,
+)
 from mindroom.providers import model_http_client
 from mindroom.runtime_resolution import resolve_agent_storage
 from mindroom.script_runs.broker import ScriptToolBroker
@@ -43,6 +51,8 @@ from mindroom.workflow_runs.limits import WorkflowLimits
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
+from tests.conftest import install_model_providers
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.providers.golden_support import Wire
 from tests.test_headless import _header_config, _Reply, _run_headers, _wire_reply
 from tests.test_headless_mcp_minimal import (  # noqa: F401
@@ -566,6 +576,30 @@ def test_static_workflow_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         validate_config(_config("workflow"), agent="coder", storage=tmp_path, workflow=True)
 
 
+@pytest.mark.parametrize("preset", [False, True], ids=["direct", "preset"])
+def test_reachable_workflow_grants_require_local_placement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preset: bool,
+) -> None:
+    """Preflight checks a reachable child's deferred or preset-expanded grant, not an unreachable one."""
+    config = _config(delegate_to=["helper"])
+    monkeypatch.setitem(TOOL_PRESETS, "example_tools", ("workflow",))
+    config["agents"]["helper"] = {
+        "display_name": "Helper",
+        "tools": ["example_tools"] if preset else [{"name": "workflow", "defer": True}],
+    }
+    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "selective")
+    with pytest.raises(HeadlessConfigError, match="require local placement"):
+        validate_config(config, agent="coder", storage=tmp_path)
+    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
+    monkeypatch.setenv("MINDROOM_CONTROL_STATE_PATH", str(tmp_path / "external"))
+    with pytest.raises(HeadlessConfigError, match="no overrides"):
+        validate_config(config, agent="coder", storage=tmp_path)
+    config["agents"]["coder"]["delegate_to"] = []
+    assert validate_config(config, agent="coder", storage=tmp_path)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("options", "message"),
@@ -749,3 +783,112 @@ async def test_workflow_never_launches_after_startup_exhausts_deadline(
     assert not marker.exists()
     with closing(WorkflowRunStore(tmp_path / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store:
         assert store.get_run(result.run_id).script_run_id is None
+
+
+@pytest.mark.asyncio
+async def test_minimal_subagent_workflow_preserves_lineage_and_send_headers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deferred CLI call starts a workflow whose node still sees the initiating subagent as its parent."""
+    config = _config("shell", "compact_context", delegate_to=["helper"])
+    config["models"] = _header_config("chat", context_window=200_000)["models"]
+    config["agents"]["helper"] = {
+        "display_name": "Helper",
+        "tools": ["shell", {"name": "workflow", "defer": True}],
+    }
+    source = 'from mindroom.workflow import agent\ndef main(args): return agent("Answer", name="review")'
+    cli = _cli("workflow.workflow_write", action="start", source=source)
+    replies = iter(
+        [
+            (
+                "run_subagent",
+                {"agent_name": "helper", "task": "Run the review", "title": "Run review", "minimal": True},
+            ),
+            ("bash", {"command": cli}),
+            "node report",
+            "helper done",
+            ("compact_context", {}),
+            "summary",
+            "done",
+        ],
+    )
+
+    def respond(request: httpx2.Request) -> _Reply:
+        body = json.loads(request.content)
+        if request.headers.get("x-name") == "review":
+            assert not {"workflow_read", "workflow_write"} & {
+                tool["function"]["name"] for tool in body.get("tools", [])
+            }
+        elif request.headers["x-depth"] == "1" and body["messages"][-1]["role"] == "tool":
+            assert "node report" in body["messages"][-1]["content"]
+        return next(replies)
+
+    def headers(run: HeadlessRun) -> dict[str, str]:
+        return _run_headers(run) if run.workflow_run_id is None else _lineage(run)
+
+    wire = _provider(monkeypatch, respond)
+    async with (
+        wire.client,
+        HeadlessSession(
+            config,
+            agent="coder",
+            storage=tmp_path,
+            request_headers=lambda _: {"x-default": "unused"},
+        ) as session,
+    ):
+        result = await session.send("Review", request_headers=headers, max_model_calls=6)
+    assert result.text == "done"
+    lead, helper, node, helper_again, *lead_again = [request.headers for request in wire.requests]
+    assert helper["x-depth"] == helper_again["x-depth"] == "1"
+    assert helper["x-run"] == helper_again["x-run"]
+    assert node["x-depth"] == "2"
+    assert node["x-parent"] == helper["x-run"]
+    with closing(WorkflowRunStore(tmp_path / "control_state" / "workflow_runs" / "workflow_runs.sqlite3")) as store:
+        run = store.get_run(node["x-workflow"])
+        [saved] = store.nodes(run.run_id)
+    assert run.room_id.startswith("headless:delegate:")
+    assert run.depth == 1
+    assert (node["x-node"], node["x-label"], node["x-name"]) == (saved.key, saved.label, saved.name)
+    for req_headers in [lead, *lead_again]:
+        assert (req_headers["x-run"], req_headers["x-depth"], req_headers["x-parent"]) == ("lead", "0", "-")
+    assert all("x-workflow" not in hdrs for hdrs in [lead, helper, helper_again, *lead_again])
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_send_drains_its_workflow_and_keeps_the_session_usable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation drains both the script process and its waiting model node before another send starts."""
+    marker = tmp_path / "ready.json"
+    node_started = asyncio.Event()
+
+    async def block_node() -> None:
+        node_started.set()
+        await asyncio.Future()
+
+    source = (
+        _READY_SOURCE
+        + 'from mindroom.workflow import agent\ndef main(args):\n    ready(args["ready"])\n    agent("Block")'
+    )
+    model = ScriptedModel(
+        [
+            calls(tool_call("workflow_write", "start", action="start", source=source, args={"ready": str(marker)})),
+            [Await(block_node)],
+            answer("Still here"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(_config("workflow"), agent="coder", storage=tmp_path) as session:
+        async with asyncio.TaskGroup() as tasks:
+            send = tasks.create_task(session.send("Start and wait"))
+            await asyncio.wait_for(node_started.wait(), timeout=15)
+            send.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await send
+        info = json.loads(marker.read_text())
+        await _closed_socket_and_dead_process(info)
+        assert _assert_stopped(tmp_path, info["attempt"]) is WorkflowRunState.CANCELLED
+        assert not list((tmp_path / "control_state" / "workflow_runs" / "locks").iterdir())
+        assert (await session.send("Continue")).text == "Still here"

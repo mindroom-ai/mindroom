@@ -106,6 +106,19 @@ Call `session.steer("Focus on short names")` from another task on the same loop 
 
 Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
 
+## Let an agent run a workflow
+
+`run_turn()` and `HeadlessSession.send()` offer the [workflow tool](tools/workflows.md) to agents with a `workflow` grant, including subagents in minimal mode.
+If any reachable agent has the grant, opt in to local execution (for example, `defaults.allow_shell_without_worker: true`), use Linux or macOS process supervision, and keep control state under `storage`.
+**Grant `workflow` only to trusted agents:** their Python scripts run with local process access.
+
+`workflow_write(action="start", ...)` and `action="resume"` each open a private workflow host for that call only, then return the run ID, terminal status, and report or error.
+They do not require background jobs or accept `background_after`.
+Cancel the awaiting `send()` or `run_turn()` task to stop its workflow; `workflow_write(action="cancel")` does not stop another call's running workflow.
+The same agent and requester in the same conversation can inspect or save the run on a later send.
+A subagent's runs belong to its own conversation, not the lead's.
+The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.
+
 ## Run a Python workflow
 
 `mindroom.headless.run_workflow(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](tools/workflows.md) to completion without Matrix.
@@ -145,7 +158,7 @@ The lead agent and each subagent are separate runs, and a `continue_subagent` fo
 MindRoom calls the function with the `HeadlessRun` sending a model request, compaction summaries included, as it sends that request; it runs on the event loop, so keep it quick and free of blocking calls.
 The headers it returns win over headers of the same name that the model's config sets.
 Only the agents' own model requests carry them; media downloads for the model, embeddings, the model calls [Mem0](memory.md) makes to store a memory, and requests that tools make do not.
-Models on the `google` and `ollama` providers send no request headers; reach a gateway in front of them through an `openai` model with the gateway's `base_url` instead.
+Google Gemini generation supports request headers on both the Gemini API and Vertex AI, but Files API uploads do not carry them. Ollama does not support request headers; to use a gateway in front of it, configure an `openai` model with the gateway's `base_url` instead.
 
 ```python
 from mindroom.headless import HeadlessRun

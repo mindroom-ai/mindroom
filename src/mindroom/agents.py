@@ -98,7 +98,7 @@ from mindroom.tool_system.owner_tools import (
     without_reserved_tools,
 )
 from mindroom.tool_system.placement import tool_placement
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.skills import SKILL_FUNCTION_NAMES, build_skills_toolkit
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware, run_sync_tool_entrypoint
@@ -1302,6 +1302,13 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
     persona_tools = persona.tools if persona is not None else None
     hook_middleware = build_tool_hook_middleware(HookBindings(registry=plugins.hooks), config, runtime_paths)
     room_tools = turn_keeps_room_tools(execution_identity)
+    detached = get_detached_requester_context()
+    headless_workflow = (
+        detached is not None
+        and detached.workflow_host is not None
+        and execution_identity is not None
+        and execution_identity.channel == "headless"
+    )
     if minimal_mode or (execution_identity is not None and execution_identity.channel == "openai_compat"):
         # Neither minimal CLI calls nor detached OpenAI-compatible turns have native dispatch authority.
         disabled_tool_names |= {name for name, tool in agent_tools.tools.entries.items() if tool.requires_native_run}
@@ -1321,13 +1328,18 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         selected = agent_tools.candidates(
             depth=delegation_depth,
             room_tools=room_tools,
+            headless_workflow=headless_workflow,
             deferred=required_tool_names if minimal_mode and not eager_deferred_tools else None,
             portable_search=portable_deferred_tools,
         )
         resolved_tool_configs = {entry.name: entry for entry in selected if entry.name not in disabled_tool_names}
         deferred_configs = {}
         if minimal_mode:
-            complete = agent_tools.candidates(depth=delegation_depth, room_tools=room_tools)
+            complete = agent_tools.candidates(
+                depth=delegation_depth,
+                room_tools=room_tools,
+                headless_workflow=headless_workflow,
+            )
             deferred_configs = {
                 entry.name: entry
                 for entry in complete
@@ -1377,7 +1389,11 @@ def _assemble_agent_toolkits(  # noqa: C901, PLR0912, PLR0915 - eager and deferr
         """Build and adapt one configured toolkit; what the agent records of it waits until both succeeded."""
         tool_name = tool_entry.name
         authored_name = tool_entry.authored_name or tool_name
-        toolkit_calls_as_jobs = calls_as_jobs and not toolkit_is_background_excluded(tool_name, config, runtime_paths)
+        toolkit_calls_as_jobs = (
+            calls_as_jobs
+            and not (headless_workflow and tool_name == "workflow")
+            and not toolkit_is_background_excluded(tool_name, config, runtime_paths)
+        )
         with _agent_create_timing("toolkit_build.one", tool_name=tool_name):
             toolkit = toolkit_builder.build_agent_toolkit(
                 tool_name,

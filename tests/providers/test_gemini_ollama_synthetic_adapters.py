@@ -8,6 +8,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import google.auth.exceptions
@@ -28,6 +29,7 @@ from mindroom.llm.errors import (
     ProviderError,
     ProviderUnavailable,
     RateLimited,
+    WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.messages import Message
@@ -40,6 +42,7 @@ from mindroom.llm.provider import (
     TurnCompleted,
     UsageReported,
 )
+from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp, request_prefixes
 from mindroom.providers import credentials as provider_credentials
 from mindroom.providers import google_adc, synthetic_adapter
@@ -56,7 +59,7 @@ from tests.providers.gemini_ollama_support import (
     run_adapter,
     runtime_paths_for,
 )
-from tests.providers.golden_support import hide_provider_environment, pipeline_provider
+from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -508,6 +511,52 @@ async def test_gemini_sends_one_attempt_whatever_retries_the_config_authors(tmp_
         assert sent[0].url.path.startswith("/v1/")
 
     assert attempts == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base", [GEMINI, GEMINI_VERTEX_CLIENT_PARAMS], ids=["gemini", "vertex-decision"])
+async def test_gemini_dispatch_headers_stamp_only_routing_changes(base: dict[str, Any], tmp_path: Path) -> None:
+    """Only dispatch evaluates the callback, and a warm-only request cannot leave on a changed route."""
+    wire = Wire(lambda _: gemini_sse(_gemini_chunk({"text": "{}"})))
+    async with httpx.AsyncClient(transport=wire.transport) as client:
+        client_options = {
+            "httpx_async_client": client,
+            "timeout": 2_000,
+            "headers": {"X-Tenant-Route": "client", "CONTENT-TYPE": "application/json"},
+        }
+        config = _config(
+            base,
+            client_params={**base.get("extra_kwargs", {}).get("client_params", {}), "http_options": client_options},
+            generation_config={"http_options": {"headers": {"x-tenant-route": "authored"}}},
+        )
+        adapter = gemini_adapter.build_provider(ModelConfig(**config), runtime_paths_for(tmp_path))
+        on_send = AsyncMock()
+        request = _request(on_send=on_send, tools=[WEATHER], tool_choice="none" if base is not GEMINI else None)
+        warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
+        static = (adapter.cache_route_key, adapter.context_key(request), adapter.request_tokens(request))
+        callback = Mock(return_value={"X-Request-Id": "trace", "content-type": "application/json"})
+        with bind_request_headers(callback):
+            assert (adapter.cache_route_key, adapter.context_key(request), adapter.request_tokens(request)) == static
+            callback.assert_not_called()
+            traced = _completed([event async for event in adapter.stream(warm)])
+            callback.assert_called_once_with()
+            assert traced.message.meta.cache_routing is None
+            assert wire.requests[-1].headers.get_list("x-tenant-route") == ["authored"]
+            assert wire.requests[-1].headers.get_list("x-request-id") == ["trace"]
+            assert wire.requests[-1].headers.get_list("content-type") == ["application/json"]
+
+            callback.return_value = {"X-TeNaNt-RoUtE": "winner", "x-server-timeout": "8"}
+            dispatched = _completed([event async for event in adapter.stream(request)])
+            assert is_v2_stamp(dispatched.message.meta.cache_routing)
+            assert dispatched.message.meta.cache_routing != static[0]
+            assert wire.requests[-1].headers.get_list("x-tenant-route") == ["winner"]
+            assert wire.requests[-1].headers.get_list("x-server-timeout") == ["8"]
+            with pytest.raises(WarmCacheUnavailableError, match="routing_key_mismatch"):
+                _ = [event async for event in adapter.stream(warm)]
+        assert adapter.cache_route_key == static[0]
+        assert callback.call_count == 3
+        assert len(wire.requests) == on_send.await_count == 2
+        assert all("http_options" not in call.args[0]["config"] for call in on_send.await_args_list)
 
 
 @pytest.mark.asyncio
@@ -1860,8 +1909,12 @@ async def test_gemini_uploads_large_local_audio_and_video_once_and_reuses_the_ac
     )
     server = _MediaServer(processing_checks=2)
 
-    await _stream_media(GEMINI, _request(message), tmp_path, server, monkeypatch)
+    with bind_request_headers(lambda: {"x-run": "generation-only"}):
+        await _stream_media(GEMINI, _request(message), tmp_path, server, monkeypatch)
     first_parts = _user_parts(server)
+    [generation] = server.model_requests()
+    assert generation.headers["x-run"] == "generation-only"
+    assert all("x-run" not in request.headers for request in server.requests if request is not generation)
     await _stream_media(GEMINI, _request(message), tmp_path, server, monkeypatch)
 
     video_name = _upload_name("video/mp4", b"mp4-clip")

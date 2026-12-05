@@ -20,6 +20,7 @@ from mindroom._headless_workflow import (
     HeadlessWorkflowNode,
     HeadlessWorkflowResult,
     HeadlessWorkflowUsage,
+    execute_tool_workflow,
     execute_workflow,
     workflow_arguments,
 )
@@ -52,6 +53,8 @@ from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
+    DetachedToolRuntime,
+    HeadlessWorkflowHost,
     detached_authority_scope,
 )
 from mindroom.tool_system.worker_routing import is_headless_session_id
@@ -475,6 +478,15 @@ class HeadlessSession:
         agent, config, paths = identity.agent_name, authority.config, authority.runtime_paths
         limit = self._max_model_calls if max_model_calls is None else max_model_calls
         budget = ModelCallBudget(limit) if limit is not None else None
+        effective_headers = self._request_headers if request_headers is None else request_headers
+        headers = partial(_headers_scope, agent, effective_headers)
+        authority = replace(
+            authority,
+            workflow_host=HeadlessWorkflowHost(
+                identity,
+                partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
+            ),
+        )
         task = asyncio.current_task()
         assert task is not None
         control = _TurnControl(task)
@@ -495,7 +507,7 @@ class HeadlessSession:
                     detached_child_run_scope(),
                     tool_workdir(opened.workdir),
                     background_runtime_scope(paths, None),
-                    _headers_scope(agent, self._request_headers if request_headers is None else request_headers),
+                    headers(),
                 ):
                     result = await ai_response(
                         replace(turn, show_tool_calls=False, agent_mode="minimal" if self._minimal else "standard"),
@@ -640,8 +652,7 @@ async def run_workflow(
             ):
                 with mcp_server_manager_scope(mcp):
                     return await execute_workflow(
-                        authority,
-                        identity,
+                        DetachedToolRuntime(authority, identity),
                         arguments,
                         workdir=workdir,
                         mcp=mcp,

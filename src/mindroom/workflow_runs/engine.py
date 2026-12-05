@@ -928,7 +928,7 @@ class WorkflowEngine:
     def resumable(
         self,
         run_id: str,
-        caller: ToolRuntimeContext,
+        caller: ToolExecutionContext,
         rerun: Sequence[str] = (),
         limits: WorkflowLimits | None = None,
         *,
@@ -963,7 +963,7 @@ class WorkflowEngine:
     async def reopen(
         self,
         run_id: str,
-        context: ToolRuntimeContext,
+        context: ToolExecutionContext,
         *,
         source: str | None = None,
         rerun: Sequence[str] = (),

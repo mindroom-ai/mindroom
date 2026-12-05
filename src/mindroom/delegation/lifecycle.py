@@ -105,6 +105,7 @@ __all__ = [
     "DelegationPendingError",
     "active_delegation_edges",
     "authorize_delegation",
+    "bind_child_run",
     "bot_in_room",
     "caller_grants_child",
     "child_own_usage",
@@ -196,13 +197,20 @@ def running_child_run() -> ChildRunObservation | None:
 
 
 @contextmanager
-def detached_child_run_scope() -> Iterator[None]:
-    """Begin an independent library invocation without the caller's delegation ancestry."""
-    token = _CHILD_RUN.set(None)
+def bind_child_run(observation: ChildRunObservation | None) -> Iterator[None]:
+    """Carry a live delegation observation across a private dispatch boundary."""
+    token = _CHILD_RUN.set(observation)
     try:
         yield
     finally:
         _CHILD_RUN.reset(token)
+
+
+@contextmanager
+def detached_child_run_scope() -> Iterator[None]:
+    """Begin an independent library invocation without the caller's delegation ancestry."""
+    with bind_child_run(None):
+        yield
 
 
 def running_child_id() -> str | None:

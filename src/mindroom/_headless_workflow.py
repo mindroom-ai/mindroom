@@ -24,6 +24,7 @@ from mindroom.api.workflow_gateway import router as workflow_router
 from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.custom_tools.workflow_peers import workflow_peer_engine_scope
+from mindroom.delegation.lifecycle import bind_child_run, running_child_run
 from mindroom.event_journal import EventJournalStore
 from mindroom.file_locks import wait_for_exclusive_lock
 from mindroom.mcp.toolkit import mcp_server_manager_scope
@@ -35,14 +36,12 @@ from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.runtime import JobAccessError, ToolJobRuntime, is_workflow_node_job
-from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.runtime_context import (
     DetachedToolRuntime,
     tool_execution_scope,
     with_derived_turn_restrictions,
 )
-from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import run_usage, validate_max_cost_usd
@@ -57,6 +56,7 @@ from mindroom.workflow_runs.store import (
     WorkflowRunNotFoundError,
     WorkflowRunStore,
     WorkflowRunStoreError,
+    matches_detached_owner,
 )
 
 if TYPE_CHECKING:
@@ -73,20 +73,23 @@ if TYPE_CHECKING:
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.script_runs.models import ScriptRunRecord
     from mindroom.tool_jobs.runtime import BackgroundJob, JobGrant
-    from mindroom.tool_system.registry import ToolRegistry
-    from mindroom.tool_system.runtime_context import DetachedRequesterContext, ToolExecutionContext
-    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.tool_system.runtime_context import ToolExecutionContext, WorkflowResume
     from mindroom.workflow_runs.engine import ResumeAccess
+    from mindroom.workflow_runs.limits import WorkflowLimits
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRun
 
 __all__ = [
     "HeadlessWorkflowNode",
     "HeadlessWorkflowResult",
     "HeadlessWorkflowUsage",
+    "execute_tool_workflow",
     "execute_workflow",
     "workflow_arguments",
     "workflow_problems",
 ]
+
+
+type _NodeScope = Callable[[WorkflowRun | None, WorkflowNode | None], AbstractContextManager[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,17 +130,9 @@ class HeadlessWorkflowResult:
     usage: HeadlessWorkflowUsage
 
 
-def workflow_problems(
-    config: Config,
-    paths: RuntimePaths,
-    agent: str,
-    *,
-    tools: ToolRegistry,
-) -> list[str]:
+def workflow_problems(config: Config, paths: RuntimePaths) -> list[str]:
     """Explain why this configuration cannot own a local headless workflow."""
     problems = []
-    if "workflow" not in resolve_agent_tools(config, agent, tools).tool_names:
-        problems.append(f"agent {agent!r} needs the workflow tool grant")
     if not background_script_supervision_supported():
         problems.append("Headless workflows require Linux or macOS process supervision")
     elif (placement := workflow_placement(config, paths)) != "local":
@@ -206,13 +201,7 @@ class _Owner:
     run_id: str | None = None
 
     def authorize(self, run: WorkflowRun) -> ResumeAccess:
-        identity = self.context.execution_identity
-        if (
-            run.run_id == self.run_id
-            and run.execution_identity == serialize_tool_execution_identity(identity)
-            and (run.agent_name, run.owner_user_id, run.room_id, run.thread_root_event_id)
-            == (identity.agent_name, self.context.requester_id, durable_conversation_scope(identity), None)
-        ):
+        if run.run_id == self.run_id and matches_detached_owner(run, self.context.execution_identity):
             return self.context
         return "revoked"
 
@@ -381,23 +370,22 @@ async def _run(engine: WorkflowEngine, run: WorkflowRun, wall_deadline: float | 
 
 
 async def execute_workflow(
-    authority: DetachedRequesterContext,
-    identity: ToolExecutionIdentity,
+    context: DetachedToolRuntime,
     arguments: Mapping[str, Any],
     *,
     workdir: Path | None,
     mcp: MCPServerManager | None,
-    headers: Callable[[WorkflowRun | None, WorkflowNode | None], AbstractContextManager[None]],
-    wall_deadline: float | None,
+    headers: _NodeScope,
+    wall_deadline: float | None = None,
+    limits: WorkflowLimits | None = None,
+    resume: WorkflowResume | None = None,
 ) -> HeadlessWorkflowResult:
-    """Reserve, launch and settle an inline root, returning its durable report and ledger."""
-    paths = authority.runtime_paths
-    plugins = authority.plugins
-    assert plugins is not None  # Headless preflight admitted this generation.
-    context = DetachedToolRuntime(
-        replace(authority, turn_restrictions=authority.turn_restrictions.derived()),
-        identity,
-    )
+    """Reserve or reopen an inline root, then launch, settle and return its durable report and ledger."""
+    authority, identity, paths = context.authority, context.execution_identity, context.runtime_paths
+    # The initiating turn can own a workflow, but neither its script nor its nodes acquire that capability.
+    context = replace(context, authority=replace(authority, workflow_host=None))
+    context = with_derived_turn_restrictions(context, None)
+    limits = limits or workflow_limits(context, context.agent_name)
     assert paths.control_state_root is not None
     directory = paths.control_state_root / "workflow_runs"
     store = WorkflowRunStore(directory / "workflow_runs.sqlite3")
@@ -405,66 +393,120 @@ async def execute_workflow(
     stack.callback(store.close)
     try:
         owner = _Owner(context, store)
+        if resume is not None:
+            previous = store.get_run(str(arguments["run_id"]))
+            if not matches_detached_owner(previous, identity):
+                raise WorkflowRunNotFoundError(previous.run_id)
+            if previous.state not in TERMINAL_RUN_STATES:
+                msg = f"Run {previous.run_id} is still running in its original call."
+                raise WorkflowRunStoreError(msg)
+            owner.run_id = previous.run_id
         script_store = ScriptRunStore(paths)
         broker = ScriptToolBroker(store=script_store, runtime_resolver=owner)
         scripts = ScriptRunManager(script_store, broker, ScriptWorkerClient(), None, "")
         engine = WorkflowEngine(store, scripts, broker)
         engine.owner_access = owner.authorize
-        engine.owner_limits = workflow_limits
+        engine.owner_limits = lambda _context, _agent: limits
         locks = stack.enter_context(open_directory_within_root(directory, "locks", create=True, mode=0o700))
         owner_id = f"inline:{uuid4().hex}"
         if not stack.enter_context(_owner_lock(locks, owner_id, create=True)):
             msg = "Could not acquire the new headless workflow owner's lock."
             raise WorkflowRunStoreError(msg)
         await _recover_abandoned(engine, locks)
-        app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
-        app.include_router(script_router)
-        app.include_router(workflow_router)
-        bind_script_tool_broker(app, broker)
-        bind_workflow_engine(app, engine)
-        registry = (
-            include_agent_cli(app)
-            if cli_reachable(context.config, paths, identity, include_self=True, tools=plugins.tools)
-            else None
-        )
-        if registry is not None:
-            stack.callback(registry.close)
-        endpoint: ScopedAgentCliEndpoint | None = None
-
-        @contextmanager
-        def bind(run: WorkflowRun | None = None, node: WorkflowNode | None = None) -> Iterator[None]:
-            runtime = engine.agents()
-            with (
-                tool_execution_scope(context),
-                tool_workdir(workdir),
-                mcp_server_manager_scope(mcp),
-                scoped_agent_cli_endpoint(endpoint),
-                background_runtime_scope(paths, None if runtime is None else runtime.jobs),
-                workflow_peer_engine_scope(engine),
-                headers(run, node),
-            ):
-                yield
-
-        async def bound_app(scope: Scope, receive: Receive, send: Send) -> None:
-            with bind():
-                await app(scope, receive, send)
-
-        port = await stack.enter_async_context(headless_listener(bound_app, "headless_workflow_gateway"))
-        origin = f"http://127.0.0.1:{port}"
-        scripts.gateway_url = f"{origin}/api/script-gateway"
-        if registry is not None:
-            endpoint = ScopedAgentCliEndpoint(registry, origin)
-        run = await reserve_workflow(
-            workflow_limits(context, context.agent_name),
-            engine,
-            context,
-            owner_id,
-            arguments,
-        )
-        owner.run_id = run.run_id
+        bind = await _open_gateway(stack, engine, context, workdir=workdir, mcp=mcp, headers=headers)
+        if resume is None:
+            run = await reserve_workflow(limits, engine, context, owner_id, arguments)
+            owner.run_id = run.run_id
+        else:
+            try:
+                run = await resume(engine, context, owner_id)
+            except asyncio.CancelledError:
+                # Reopen drains its database write before unwinding. The call may have taken the run but not launched it.
+                assert owner.run_id is not None
+                if store.get_run(owner.run_id).owner == owner_id:
+                    await run_coroutine_until_complete(
+                        engine.cancel(owner.run_id, owner=owner_id, reason="Headless workflow caller stopped."),
+                    )
+                raise
         return await _run_root(stack, owner, engine, run, directory, bind, wall_deadline)
     finally:
         await run_coroutine_until_complete(stack.aclose())
+
+
+async def _open_gateway(
+    stack: AsyncExitStack,
+    engine: WorkflowEngine,
+    context: DetachedToolRuntime,
+    *,
+    workdir: Path | None,
+    mcp: MCPServerManager | None,
+    headers: _NodeScope,
+) -> _NodeScope:
+    paths, identity = context.runtime_paths, context.execution_identity
+    initiating_child = running_child_run()
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    app.include_router(script_router)
+    app.include_router(workflow_router)
+    bind_script_tool_broker(app, engine.broker)
+    bind_workflow_engine(app, engine)
+    registry = (
+        include_agent_cli(app)
+        if cli_reachable(context.config, paths, identity, include_self=True, tools=context.plugins.tools)
+        else None
+    )
+    if registry is not None:
+        stack.callback(registry.close)
+    endpoint: ScopedAgentCliEndpoint | None = None
+
+    @contextmanager
+    def bind(run: WorkflowRun | None = None, node: WorkflowNode | None = None) -> Iterator[None]:
+        runtime = engine.agents()
+        with (
+            bind_child_run(initiating_child),
+            tool_execution_scope(context),
+            tool_workdir(workdir),
+            mcp_server_manager_scope(mcp),
+            scoped_agent_cli_endpoint(endpoint),
+            background_runtime_scope(paths, None if runtime is None else runtime.jobs),
+            workflow_peer_engine_scope(engine),
+            headers(run, node),
+        ):
+            yield
+
+    async def bound_app(scope: Scope, receive: Receive, send: Send) -> None:
+        with bind():
+            await app(scope, receive, send)
+
+    port = await stack.enter_async_context(headless_listener(bound_app, "headless_workflow_gateway"))
+    origin = f"http://127.0.0.1:{port}"
+    engine.scripts.gateway_url = f"{origin}/api/script-gateway"
+    if registry is not None:
+        endpoint = ScopedAgentCliEndpoint(registry, origin)
+    return bind
+
+
+async def execute_tool_workflow(
+    context: DetachedToolRuntime,
+    arguments: Mapping[str, Any],
+    limits: WorkflowLimits,
+    resume: WorkflowResume | None,
+    *,
+    workdir: Path | None,
+    mcp: MCPServerManager | None,
+    headers: _NodeScope,
+) -> str:
+    """Return the ended run's handle and report to its awaiting tool call."""
+    result = await execute_workflow(
+        context,
+        arguments,
+        workdir=workdir,
+        mcp=mcp,
+        headers=headers,
+        limits=limits,
+        resume=resume,
+    )
+    outcome = {"report": result.result} if result.state is WorkflowRunState.COMPLETED else {"error": result.error}
+    return json.dumps({"run_id": result.run_id, "status": result.state.value, **outcome}, ensure_ascii=False)
 
 
 async def _run_root(
@@ -473,7 +515,7 @@ async def _run_root(
     engine: WorkflowEngine,
     run: WorkflowRun,
     directory: Path,
-    bind: Callable[[WorkflowRun | None, WorkflowNode | None], AbstractContextManager[None]],
+    bind: _NodeScope,
     wall_deadline: float | None,
 ) -> HeadlessWorkflowResult:
     async def stop() -> None:
