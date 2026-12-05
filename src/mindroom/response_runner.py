@@ -57,6 +57,7 @@ from mindroom.final_delivery import (
     Suppressed,
     Suppression,
     TurnProgress,
+    model_call_limit_notice,
 )
 from mindroom.history.manual import resolve_manual_compaction_plan
 from mindroom.history.reply_compactions import ReplyCompactionLifecycle, ReplyCompactions
@@ -208,7 +209,6 @@ if TYPE_CHECKING:
 
 # How many restarts may cut one turn short before its replay stops continuing from the stopped attempts' own messages.
 _NATIVE_RECOVERY_LIMIT = 2
-_MODEL_CALL_LIMIT_NOTICE = "Stopped after reaching the model-call limit."
 _COMPACTION_DEFERRED = "Couldn't compact now. Try /compact again later."
 
 
@@ -2451,8 +2451,7 @@ class ResponseRunner:
         def response_stream() -> AsyncIterator[StreamInputChunk]:
             return turn.stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
 
-        def empty_reply_text() -> str:
-            return _MODEL_CALL_LIMIT_NOTICE if recorder.model_call_limit_reached and not request.quiet else ""
+        empty_reply_text = partial(model_call_limit_notice, recorder, quiet=request.quiet)
 
         def final_extra_content() -> dict[str, Any] | None:
             # A turn that published no run metadata still names the run the record holds.

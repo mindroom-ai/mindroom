@@ -17,12 +17,20 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.cancellation import CancelSource
+    from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks.types import TurnOutcome
     from mindroom.interactive import InteractiveMetadata
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_system.events import ToolTraceEntry
 
 _VisibleDeliveryKind = Literal["sent", "edited"]
+
+
+def model_call_limit_notice(recorder: TurnRecorder | None, *, quiet: bool) -> str:
+    """Fallback for a visible reply whose model-call limit left it with no answer."""
+    if not quiet and recorder is not None and recorder.model_call_limit_reached:
+        return "Stopped after reaching the model-call limit."
+    return ""
 
 
 class Suppression(StrEnum):
