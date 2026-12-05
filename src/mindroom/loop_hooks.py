@@ -276,7 +276,7 @@ def _loop_hooks(
     if job_definitions is not None:
         before_request.append(job_definitions_hook(job_definitions))
     if participation is not None:
-
+        # The decider covers reloads before loop construction; this check also stops fallback-only decisions.
         def participation_enabled() -> bool:
             config = live_runtime_config() or turn.config
             return (
@@ -287,8 +287,13 @@ def _loop_hooks(
 
         async def judgment_model() -> ModelProvider:
             config = live_runtime_config() or turn.config
+            model_changed = (
+                config is not turn.config
+                and turn.model_name in config.models
+                and config.models.get(turn.model_name) != turn.config.models.get(turn.model_name)
+            )
             with refresh_active_ai_policy_scope(config):
-                if not config.ai_policy and restricted_ai_policy_scope() is None:
+                if not model_changed and not config.ai_policy and restricted_ai_policy_scope() is None:
                     return model
                 return await asyncio.to_thread(
                     provider_registry.build_model_provider,

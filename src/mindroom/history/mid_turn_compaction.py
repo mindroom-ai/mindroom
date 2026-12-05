@@ -176,6 +176,7 @@ class _MidTurnCompaction:
                 active_model_name=self.model_name,
                 # The reply provider did not change. Only the summary model gets its window from live config.
                 active_context_window=self.initial_inputs.execution_plan.active_context_window,
+                pin_active_context_window=True,
             )
             plan = inputs.execution_plan
             policy = None

@@ -199,7 +199,7 @@ async def _request_decision(
     is_enabled: Callable[[], bool] | None = None,
 ) -> ParticipationDecision:
     if is_enabled is not None and not is_enabled():
-        return ParticipationDecision(action="stay_silent", reason="participation_disabled")
+        return ParticipationDecision(action="error", reason="participation_disabled")
     fallback = "no_judgment_backend"
     if gate.decider is not None:
         conversation = _external_decision_messages(state.messages)

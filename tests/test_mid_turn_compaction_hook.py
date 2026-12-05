@@ -281,7 +281,11 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
 ) -> None:
     """Reload during a tool call, before the next request needs a fold."""
     window = {"enable": None, "explicit-window": 48_000, "inherit-runtime-window": None}.get(change, 8_000)
-    compaction = CompactionConfig(reserve_tokens=500, fallback_model="backup")
+    compaction = CompactionConfig(
+        reserve_tokens=500,
+        fallback_model="backup",
+        replay_window_tokens=8_000 if change == "enable" else None,
+    )
     config, paths = _make_config(
         tmp_path,
         defaults_compaction=compaction,
@@ -371,6 +375,51 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         assert len(primary.requests) == 1
         assert backup.requests
         assert "BACKUP SUMMARY" in str(summaries)
+
+
+def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
+    """A replacement reply route's declared window cannot shrink the pinned provider's replay budget."""
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(model="summary", replay_window_tokens=32_000, reserve_tokens=500),
+        models={
+            "default": ModelConfig(provider="openai", id="reply"),
+            "summary": ModelConfig(provider="openai", id="summary", context_window=48_000),
+        },
+    )
+    compaction = mid_turn_compaction._MidTurnCompaction(
+        config=config,
+        runtime_paths=paths,
+        scope=TEST_AGENT_SCOPE,
+        model=ScriptedModel([]),
+        model_name="default",
+        initial_inputs=resolve_history_preparation_inputs(
+            config=config,
+            history_settings=config.resolve_scope("test_agent").history_settings,
+            active_model_name="default",
+        ),
+        storage=None,
+        replay_plan=None,
+        prompt_id=None,
+        lifecycle=None,
+        turn_recorder=None,
+        allow_tool_output_pruning=False,
+        pruned_tool_output_version=0,
+    )
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["default"] = ModelConfig(provider="openai", id="smaller-reply", context_window=8_000)
+    reloaded.models["summary"].context_window = 16_000
+
+    with live_config_context(lambda: reloaded):
+        active, policy = compaction.resolve_live_policy()
+
+    assert active is reloaded
+    assert policy is not None
+    plan = policy.inputs.execution_plan
+    assert plan.active_context_window is None
+    assert plan.replay_window_tokens == 32_000
+    assert plan.limit_tokens == plan.fit_limit_tokens == 31_500
+    assert plan.compaction_context_window == 16_000
 
 
 @pytest.mark.asyncio

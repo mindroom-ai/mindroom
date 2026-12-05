@@ -86,7 +86,7 @@ def create_participation_decider(
                 live_participation(current_config, agent_name) if agent_name in current_config.agents else participation
             )
             if settings is None:
-                return ParticipationDecision(action="stay_silent", reason="participation_disabled")
+                return ParticipationDecision(action="error", reason="participation_disabled")
             judge = bind(current_config, settings)
         if judge is None:
             return "no_judgment_backend"

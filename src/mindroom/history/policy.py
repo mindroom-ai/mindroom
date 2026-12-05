@@ -50,6 +50,7 @@ def _resolve_history_execution_plan(
     history_settings: ResolvedHistorySettings,
     active_model_name: str,
     active_context_window: int | None = None,
+    pin_active_context_window: bool = False,
 ) -> ResolvedHistoryExecutionPlan:
     """Resolve all history-budget policy for one run scope in one place.
 
@@ -58,7 +59,7 @@ def _resolve_history_execution_plan(
     compaction_config = history_settings.compaction_config
     effective_active_window = (
         active_context_window
-        if active_context_window is not None
+        if pin_active_context_window or active_context_window is not None
         else config.get_model_context_window(active_model_name)
     )
     compaction_model_name = compaction_config.model or active_model_name
@@ -123,8 +124,9 @@ def resolve_history_preparation_inputs(
     history_settings: ResolvedHistorySettings,
     active_model_name: str,
     active_context_window: int | None = None,
+    pin_active_context_window: bool = False,
 ) -> HistoryPreparationInputs:
-    """Resolve history settings and execution plan for one run scope."""
+    """Resolve history policy for one run scope, optionally preserving even an unknown active window."""
     return HistoryPreparationInputs(
         history_settings=history_settings,
         execution_plan=_resolve_history_execution_plan(
@@ -132,6 +134,7 @@ def resolve_history_preparation_inputs(
             history_settings=history_settings,
             active_model_name=active_model_name,
             active_context_window=active_context_window,
+            pin_active_context_window=pin_active_context_window,
         ),
     )
 

@@ -415,7 +415,7 @@ async def test_configured_participation_judge_uses_live_config(
         assert "The assistant is Reloaded Helper." in str(judge.requests[0].messages)
     else:
         expected = {
-            "disable": ParticipationDecision(action="stay_silent", reason="participation_disabled"),
+            "disable": ParticipationDecision(action="error", reason="participation_disabled"),
             "narrow-caps": "policy_blocked",
             "remove-backend": "no_judgment_backend",
         }

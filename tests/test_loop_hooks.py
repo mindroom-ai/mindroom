@@ -47,6 +47,7 @@ from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.providers import registry as provider_registry
+from mindroom.reply_turn.locked_turn import DECLINED, participation_silence
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
@@ -343,7 +344,7 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["model-id", "add-policy", "narrow-caps"])
+@pytest.mark.parametrize("change", ["model-id", "unrestricted-model-id", "add-policy", "narrow-caps"])
 async def test_participation_builds_judgment_model_from_live_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -395,7 +396,7 @@ async def test_participation_builds_judgment_model_from_live_config(
         with live_config_context(lambda: live):
             _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
 
-    if change == "model-id":
+    if change in {"model-id", "unrestricted-model-id"}:
         assert built == ["new"]
         assert gate.approved
         assert len(judge.requests) == 1
@@ -444,7 +445,10 @@ async def test_reloading_disabled_participation_ends_an_admitted_turn(
         events, _ = await run_loop(build.spec, [Message(role="user", content=content)], hooks=hooks)
 
     assert events == [LoopEnded(paused=False)]
-    assert gate.decision == ParticipationDecision(action="stay_silent", reason="participation_disabled")
+    assert gate.decision == ParticipationDecision(action="error", reason="participation_disabled")
+    assert gate.is_silent
+    assert not gate.is_declined
+    assert participation_silence(gate) != DECLINED
     judge.assert_not_awaited()
     assert not model.requests
 
