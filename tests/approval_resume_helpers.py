@@ -19,7 +19,7 @@ from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.delegation import records
 from mindroom.delegation.audit import start_child_record
 from mindroom.delegation.state import DelegationState, child_execution_identity
-from mindroom.event_journal import ApprovalDecision
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import paused_attempt_from_response
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.response_turn import PausedAttempt
     from mindroom.session_storage.store import ConversationStore
     from tests.fakes.scripted_model import ScriptedModel

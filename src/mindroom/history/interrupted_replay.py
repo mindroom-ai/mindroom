@@ -7,12 +7,16 @@ from dataclasses import dataclass, field, replace
 from itertools import chain, takewhile
 from typing import TYPE_CHECKING, Any, Literal
 
-from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY
+from mindroom.constants import (
+    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
+    MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+)
 from mindroom.history.storage import run_folded_tool_call_ids
 from mindroom.history.summary_message import is_compaction_summary, mark_summary_follows, summary_follows
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import (
     Message,
-    MessageMeta,
     is_consumable_runtime_event,
     is_media_follow_up,
     is_own_model_message,
@@ -23,20 +27,15 @@ from mindroom.llm.messages import (
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.events import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
-    ToolTraceEntry,
-    format_tool_completed_event,
-    format_tool_started_event,
-)
+from mindroom.tool_system.events import ToolTraceEntry, format_tool_completed_event, format_tool_started_event
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
+    from mindroom.constants import ToolTracePreviewLimits
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.tool_system.events import ToolTracePreviewLimits
 
 __all__ = [
     "NO_TURN_INPUT",

@@ -19,7 +19,8 @@ from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, resolve_runtime_paths
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.error_handling import describe_reply_error
-from mindroom.event_journal import ApprovalDecisionMetadata, CallKey
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.llm.errors import ProviderError, RateLimited
 from mindroom.llm.provider import ModelRequest, ModelSelected
 from mindroom.message_target import MessageTarget
@@ -65,7 +66,7 @@ if TYPE_CHECKING:
     from typing import Any
     from unittest.mock import MagicMock
 
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.llm.provider import ModelProvider
 
 

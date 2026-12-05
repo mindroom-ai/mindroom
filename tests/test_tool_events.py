@@ -6,19 +6,19 @@ from dataclasses import replace
 import pytest
 
 from mindroom import redaction
-from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS
+from mindroom.constants import DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS as _MAX_TOOL_RESULT_DISPLAY_CHARS
+from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS, ToolTracePreviewLimits
+from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.judgment.state import JudgmentMessage, build_judgment_request
-from mindroom.llm.events import ReportedCall, TextDelta, ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.mid_turn import MID_TURN_QUESTION
 from mindroom.tool_system.events import (
-    _MAX_TOOL_RESULT_DISPLAY_CHARS,
-    _TOOL_TRACE_KEY,
     CollectedStreamPresentation,
     StreamingToolTracker,
     ToolTraceEntry,
-    ToolTracePreviewLimits,
     _format_structured_result_preview,
     _format_tool_started,
     append_stream_text,

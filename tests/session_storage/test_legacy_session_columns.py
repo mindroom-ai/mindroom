@@ -29,7 +29,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.session_storage import legacy_session_columns, preflight
 from mindroom.session_storage.agent_storage import create_state_storage, prepare_conversation_database
 from mindroom.session_storage.legacy_agno3_conversion import migrate_conversation_storage
-from mindroom.session_storage.legacy_conversion_backup import ConversionSpaceError
+from mindroom.session_storage.legacy_conversion_backup import ConversionSpaceError, leave_write_ahead_log
 from mindroom.session_storage.legacy_session_columns import _BACKUP_SUFFIX
 from mindroom.session_storage.preflight import session_storage_preflight
 from mindroom.session_storage.schema import LOG_VERSION, SESSION_COLUMNS, TableNames
@@ -308,7 +308,7 @@ def test_the_version_is_read_again_under_the_write_lock(tmp_path: Path, monkeypa
     database = _restore("agent_code", tmp_path)
     original = database.read_bytes()
     names = TableNames.of_database(database)
-    leave = legacy_session_columns.leave_write_ahead_log
+    leave = leave_write_ahead_log
     converted: list[str] = []
 
     def other_opener_converts_first(connection: sqlite3.Connection, path: Path) -> None:

@@ -40,8 +40,8 @@ from mindroom.custom_tools.todo_poke import (
 )
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.custom_tools.todo_state import todo_item, todos_path
-from mindroom.entity_resolution import MissingManagedEntityAccountError, mindroom_user_id
-from mindroom.event_journal import ConversationCursor, ConversationPage, RefreshRequest, VisibleMessage
+from mindroom.entity_resolution import MissingManagedEntityAccountError
+from mindroom.event_journal.models import ConversationCursor, ConversationPage, RefreshRequest, VisibleMessage
 from mindroom.hooks.sender import send_hook_message
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
@@ -51,6 +51,7 @@ from mindroom.matrix.provenance import stamped
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.todo_poke_runtime import TodoPokeRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.scheduling.tasks import ScheduledWorkflow
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, SNOOZED_THREAD_TAG, THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import tool_runtime_context

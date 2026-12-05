@@ -17,7 +17,7 @@ import pytest
 
 from mindroom.constants import AI_RUN_METADATA_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
-from mindroom.event_journal import approval_arguments_digest
+from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun

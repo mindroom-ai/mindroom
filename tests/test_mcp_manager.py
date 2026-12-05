@@ -62,6 +62,7 @@ from mindroom.mcp.types import MCPServerState
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialContext,
     load_oauth_credentials_snapshot,
+    load_oauth_credentials_snapshot_sync,
     refresh_oauth_credentials,
 )
 from mindroom.oauth.credential_store import _oauth_credential_database_path, oauth_credential_transaction
@@ -72,6 +73,7 @@ from mindroom.oauth.providers import (
     OAuthRefreshRejectedError,
     oauth_connection_required_payload,
 )
+from mindroom.oauth.service import oauth_connection_required
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -639,7 +641,7 @@ async def test_mcp_reconnect_link_does_not_block_event_loop(
     manager = MCPServerManager(runtime_paths)
     await manager.sync_servers(_ConfigStub({"demo": _oauth_mcp_config()}))
     loop = asyncio.get_running_loop()
-    snapshot = oauth_service_module.load_oauth_credentials_snapshot_sync
+    snapshot = load_oauth_credentials_snapshot_sync
 
     def snapshot_waiting_for_loop(context: OAuthCredentialContext) -> OAuthCredentialsSnapshot:
         assert loop_runs_while_blocked(loop), "Reconnect link blocked the event loop"
@@ -682,7 +684,7 @@ async def test_cancelled_reconnect_link_evicts_rejected_session(
     loop = asyncio.get_running_loop()
     link_started = asyncio.Event()
     release_link = threading.Event()
-    build_link = mcp_manager_module.oauth_connection_required
+    build_link = oauth_connection_required
 
     async def reject_refresh(_context: OAuthCredentialContext) -> object:
         message = "dead refresh grant"

@@ -353,10 +353,10 @@ def _record_cli_shell_calls(cli_log: Path | None) -> Iterator[dict[str, str]]:
     from mindroom.agent_cli.lifetime import current_cli_lifetime
     from mindroom.agent_cli.shell_contract import AGENT_CLI_WINDOW_ENV
     from mindroom.tool_system.context_scope import current_call
-    from mindroom.tool_system.tool_environment import ToolEnvironment
+    from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
     from mindroom.tools import shell
 
-    original = shell.current_tool_environment
+    original = current_tool_environment
 
     def recorded_environment() -> ToolEnvironment:
         call = current_call()
@@ -497,9 +497,10 @@ def _mindroom_tool_metrics(result: RunResult, tools: list[ToolExecution], cli_sc
 def _measure_mindroom_loop(result: RunResult, cli_log: Path | None) -> Iterator[None]:
     """Worker-local patch at the native loop boundary, after toolkits and nested binders are set up."""
     from mindroom.agent_loop import run as loop_driver
+    from mindroom.agent_loop.model_loop import run_model_loop
     from mindroom.tool_system.context_bound_streams import closing_async_stream
 
-    original = loop_driver.run_model_loop
+    original = run_model_loop
 
     async def measured(
         model: ModelProvider,

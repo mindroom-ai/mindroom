@@ -17,8 +17,9 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom import ai, ai_run_metadata
+from mindroom import ai_run_metadata
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
+from mindroom.agents import create_agent
 from mindroom.ai import (
     TurnResult,
     _compose_current_turn_prompt,
@@ -63,12 +64,13 @@ from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
 from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.llm.events import ToolStarted
 from mindroom.llm.media import File
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
 from mindroom.media_inputs import MediaInputs
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.registry import build_model_provider
@@ -88,13 +90,13 @@ from mindroom.response_turn import (
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     current_execution_identity,
     detached_tool_scope,
-    get_tool_runtime_context,
     tool_runtime_context,
 )
 from mindroom.tool_system.worker_routing import (
@@ -1013,7 +1015,7 @@ class TestUserIdPassthrough:
                 new_callable=AsyncMock,
                 return_value=MemoryPromptParts(),
             ),
-            patch("mindroom.ai.create_agent", wraps=ai.create_agent) as mock_create_agent,
+            patch("mindroom.ai.create_agent", wraps=create_agent) as mock_create_agent,
         ):
             prepared_run = await prepare_agent_and_prompt_for_test(
                 make_turn_context("general"),

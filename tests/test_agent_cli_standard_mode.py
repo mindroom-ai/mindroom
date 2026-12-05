@@ -21,9 +21,9 @@ from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.authorization import is_sender_allowed_for_responder
-from mindroom.config.agent import AgentConfig, TeamConfig, ToolConfigEntry
+from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.config.models import BackgroundToolJobsConfig
+from mindroom.config.models import BackgroundToolJobsConfig, ToolConfigEntry
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
@@ -34,12 +34,13 @@ from mindroom.llm.events import ToolCompleted, ToolProgress
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
 from mindroom.redaction import REDACTED
-from mindroom.response_turn import CollectedStreamPresentation, collect_streamed_response_content
+from mindroom.response_turn import collect_streamed_response_content
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, current_call
-from mindroom.tool_system.events import build_tool_trace_content
+from mindroom.tool_system.events import CollectedStreamPresentation, build_tool_trace_content
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -1003,7 +1004,7 @@ async def test_subagent_shell_gets_its_own_cli_and_closes_with_its_run(
         finally:
             stopped.set()
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name != "calculator":
@@ -1119,7 +1120,7 @@ async def test_cli_calls_share_state_with_the_run_a_subagent_result_continues(
         assert call is not None
         return f"recalled:{call.session_state.get('remembered')}"
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name != "calculator":
@@ -1167,7 +1168,7 @@ async def test_a_timer_cancelled_during_a_reply_does_not_keep_its_agent_alive(
         timers.append(timer)
         return "waited"
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name != "calculator":

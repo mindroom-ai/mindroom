@@ -32,8 +32,9 @@ from mindroom.delegation.storage import freeze_delegation_storage
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run, save_run_checkpoint
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
 from mindroom.runtime_resolution import resolve_agent_runtime

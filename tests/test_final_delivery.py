@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from mindroom.constants import AI_RUN_METADATA_KEY
-from mindroom.event_journal import ApprovalFailure
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,

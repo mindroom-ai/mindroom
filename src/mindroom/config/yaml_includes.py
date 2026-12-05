@@ -63,7 +63,7 @@ class ConfigRootTypeError(ConfigIncludeError):
         self.tree_fingerprint = tree_fingerprint
 
 
-class _IncludeLoader(SafeLoader):  # ty: ignore[unsupported-base] - both safe loader variants have the same interface
+class _IncludeLoader(SafeLoader):
     """SafeLoader that resolves include tags relative to the file being parsed."""
 
     def __init__(

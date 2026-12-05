@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from mindroom.coalescing.batch import TimestampFormatter
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver, MessageContext
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks import MessageEnvelope
     from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage

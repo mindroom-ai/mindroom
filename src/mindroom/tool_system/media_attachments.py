@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.attachments.storage import register_bytes_attachment
-from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id
 
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolValue

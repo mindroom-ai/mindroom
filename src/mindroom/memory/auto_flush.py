@@ -38,7 +38,6 @@ from mindroom.history.session_runs import (
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.provider import RequestOverrides
 from mindroom.logging_config import get_logger
-from mindroom.memory._prompting import redact_memory_text
 from mindroom.memory.functions import append_agent_daily_memory, list_all_agent_memories
 from mindroom.memory.legacy_auto_flush import (
     migrate_auto_flush_progress,
@@ -47,6 +46,7 @@ from mindroom.memory.legacy_auto_flush import (
     released_note_turns,
     remove_legacy_flush_queue,
 )
+from mindroom.memory.prompting import redact_memory_text
 from mindroom.providers import registry as provider_registry
 from mindroom.requester_identity import agent_instances
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_runs import DueConversation, RedactedEventIds
     from mindroom.llm.runs import AnyRunRecord
-    from mindroom.memory._shared import MemoryResult
+    from mindroom.memory.shared import MemoryResult
     from mindroom.session_storage.store import LoggedRun
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 

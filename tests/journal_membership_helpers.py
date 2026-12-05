@@ -8,11 +8,12 @@ from uuid import uuid4
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 from nio.durable.model import OwnMembership
 
-from mindroom.event_journal import DepartureSource
+from mindroom.event_journal.models import DepartureSource
 from mindroom.matrix.durable_ingestion import _validate_ingestion_batch
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import IngestionBatchAdmission, PrincipalStore
+    from mindroom.event_journal.models import IngestionBatchAdmission
+    from mindroom.event_journal.store import PrincipalStore
 
 
 async def room_membership_admission(

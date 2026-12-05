@@ -26,11 +26,8 @@ from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCo
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import session_state_snapshot
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.usage.stats import collect_admin_usage, collect_self_usage
 from tests.conftest import install_model_providers, prepare_history_for_run_for_test, seed_session_state

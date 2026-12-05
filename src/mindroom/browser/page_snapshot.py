@@ -24,7 +24,7 @@ from mindroom.browser.browser_snapshot_models import (
     redact_secrets,
 )
 from mindroom.browser.browser_state_diff import SnapshotBaseline, compute_snapshot_diff
-from mindroom.browser.cdp_session import WarmCDPSession, is_session_detach_error
+from mindroom.browser.cdp_session import WarmCDPSession
 from mindroom.browser.cdp_targeting import ResolvedRef, cdp_screenshot, cdp_set_input_files
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, check_browser_input, dispatch_browser_input
 
@@ -507,7 +507,7 @@ def collect_console(
     return entries[-_MAX_CONSOLE_ENTRIES:]
 
 
-def resolve_snapshot_max_chars(*, max_chars: int | None, mode: str | None) -> int | None:
+def _resolve_snapshot_max_chars(*, max_chars: int | None, mode: str | None) -> int | None:
     """Resolve the effective snapshot character limit."""
     if max_chars is not None:
         return max_chars if max_chars > 0 else None
@@ -723,7 +723,7 @@ async def capture_snapshot(
         payload["warning"] = warning
     if fmt == "aria":
         return {**payload, "elements": [el.to_aria_dict() for el in elements]}
-    resolved_max_chars = resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
+    resolved_max_chars = _resolve_snapshot_max_chars(max_chars=max_chars, mode=mode)
     if resolved_max_chars is not None and len(snapshot_text) > resolved_max_chars:
         suffix = "\n…" if resolved_max_chars >= 2 else "…"
         snapshot_text = snapshot_text[: resolved_max_chars - len(suffix)].rstrip() + suffix
@@ -901,14 +901,12 @@ __all__ = [
     "DEFAULT_SCREENSHOT_MAX_WIDTH",
     "DEFAULT_TIMEOUT_MS",
     "MAX_STAGED_UPLOAD_BYTES",
-    "SNAPSHOT_JS",
     "VIEWPORT_HEIGHT",
     "VIEWPORT_WIDTH",
     "ActiveDialog",
     "BrowserDialogOpenError",
     "BrowserTabState",
     "PendingDialog",
-    "ResolvedRef",
     "UploadSource",
     "attach_staged_upload",
     "cached_tab_title",
@@ -927,14 +925,12 @@ __all__ = [
     "friendly_playwright_browser_error_message",
     "give_chromium_a_short_tmpdir",
     "is_playwright_error",
-    "is_session_detach_error",
     "record_active_dialog",
     "record_console",
     "record_page_error",
     "resolve_active_dialog",
     "resolve_ref",
     "resolve_selector",
-    "resolve_snapshot_max_chars",
     "run_interruptible_by_dialog",
     "spawn_dialog_task",
     "stage_upload_files",

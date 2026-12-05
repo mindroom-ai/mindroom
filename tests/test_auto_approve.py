@@ -30,7 +30,7 @@ from mindroom.commands.handler import handle_command
 from mindroom.commands.parsing import CommandType, command_parser, get_command_help
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.event_journal import ApprovalCardView, ApprovalDecision, CallKey
+from mindroom.event_journal.approval_calls import ApprovalDecision, CallKey
 from mindroom.llm.runs import ToolExecution
 from mindroom.message_target import MessageTarget
 from mindroom.steward_duties import put_room_state_as_steward
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.approval_cards import ApprovalCardView
 
 ROOM_ID = "!room:localhost"
 THREAD_ID = "$thread"

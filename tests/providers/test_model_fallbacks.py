@@ -26,6 +26,7 @@ from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import SummaryRetryPolicy, generate_compaction_summary
+from mindroom.llm import errors
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     TOKENS_PER_MINUTE,
@@ -38,7 +39,8 @@ from mindroom.llm.errors import (
     RateLimited,
     fails_over,
 )
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
@@ -55,6 +57,7 @@ from mindroom.llm.provider import (
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.anthropic.prompt_cache import prepare_request_body
+from mindroom.providers.credentials import model_with_dashboard_key
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.openai.chat_wire import ChatWire, chat_request_kwargs
 from mindroom.providers.openai.errors import provider_error
@@ -418,7 +421,7 @@ async def test_a_failure_without_a_reset_is_probed_again_on_the_next_request() -
     "error",
     [
         ProviderUnavailable("upstream 500", provider="P", status_code=500),
-        ProviderUnavailable("stream stalled", provider="P", status_code=504, code=retry_stage.STREAM_STALLED),
+        ProviderUnavailable("stream stalled", provider="P", status_code=504, code=errors.STREAM_STALLED),
     ],
     ids=["http-500", "stream-stalled"],
 )
@@ -427,7 +430,7 @@ async def test_uncommitted_unavailable_cools_down_primary_and_recovers_after_exp
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [1000.0]
-    monkeypatch.setattr(fallback_stage.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     primary = _Model("primary", [[error], _answer("primary")])
     fallback = _Model("fallback", [_answer("fallback")])
     provider = _with_fallbacks(primary, fallback)
@@ -475,7 +478,7 @@ async def test_unavailable_explicit_reset_hint_wins_and_default_never_shortens_c
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = [500.0]
-    monkeypatch.setattr(fallback_stage.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     primary = _Model(
         "primary",
         [[ProviderUnavailable("overloaded", provider="P", status_code=503, retry_after_seconds=600)]],
@@ -1190,7 +1193,7 @@ async def test_cooldown_ownership_committed_reset_and_max_deadline(
         _cooldown_config(provider="openrouter"),
     )
     store_reads: list[str] = []
-    real_dashboard_key = provider_registry.model_with_dashboard_key
+    real_dashboard_key = model_with_dashboard_key
 
     def _track_dashboard_key(name: str, cfg: ModelConfig, paths: RuntimePaths) -> ModelConfig:
         store_reads.append(name)

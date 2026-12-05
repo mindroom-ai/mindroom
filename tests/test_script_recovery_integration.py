@@ -36,7 +36,8 @@ from mindroom.script_runs.store import ScriptRunStore, mint_script_capability
 from mindroom.script_runs.supervised import signal_supervised_script, supervised_script_status, worker_script_namespace
 from mindroom.shell.supervisor import _ShellSupervisorManager, run_command_via_supervisor
 from mindroom.workers.backends._dedicated_worker_common import stable_json_digest
-from mindroom.workers.backends.kubernetes import KubernetesWorkerBackendConfig, _KubernetesWorkerBackend
+from mindroom.workers.backends.kubernetes import _KubernetesWorkerBackend
+from mindroom.workers.backends.kubernetes_config import KubernetesWorkerBackendConfig
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from tests.process_helpers import assert_linux_pid_not_running
 

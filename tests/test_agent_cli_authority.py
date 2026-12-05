@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
-    from mindroom.tool_system.toolkits import AdaptedToolkit
+    from mindroom.tool_system.tool_function import AdaptedToolkit
 
 
 def _runtime_context(tmp_path: Path, *, cli_registry: TurnToolRegistry | None = None) -> ToolRuntimeContext:

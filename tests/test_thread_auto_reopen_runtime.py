@@ -22,7 +22,7 @@ from mindroom.config.main import Config
 from mindroom.constants import RESOLVED_IN_TURN_KEY, STREAM_STATUS_KEY, STREAM_STATUS_STREAMING
 from mindroom.custom_tools.thread_move import _mark_source_moved
 from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
-from mindroom.event_journal import AdmissionFacts, IngestionBatchAdmission
+from mindroom.event_journal.models import AdmissionFacts, IngestionBatchAdmission
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch

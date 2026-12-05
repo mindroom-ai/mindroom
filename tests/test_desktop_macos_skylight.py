@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import platform
 import struct
 import sys
 from contextlib import nullcontext
@@ -48,7 +49,7 @@ def test_window_location_coordinate_mode_by_macos_version(
     expected: bool,
 ) -> None:
     """MacOS 27+ uses window-local coordinates; older versions use global screen coordinates."""
-    monkeypatch.setattr(macos_skylight.platform, "mac_ver", lambda: (version, ("", "", ""), ""))
+    monkeypatch.setattr(platform, "mac_ver", lambda: (version, ("", "", ""), ""))
     assert macos_skylight.window_location_is_window_local() is expected
 
 

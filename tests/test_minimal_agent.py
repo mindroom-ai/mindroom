@@ -52,6 +52,7 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError
@@ -232,7 +233,7 @@ def test_toolkit_construction_failure_keeps_minimal_recovery_hint(
         tools=["shell", "calculator"],
         memory_backend="file",
     )
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def load(tool_name, *args, **kwargs):
         if tool_name == "calculator":

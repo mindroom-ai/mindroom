@@ -16,7 +16,8 @@ import httpx2
 import pytest
 
 from mindroom.llm.media import File, Image
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance, stable_serialize
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import DeferredTools, ModelRequest, TokenCounter, ToolSpec
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.native_compaction import checkpoint_items

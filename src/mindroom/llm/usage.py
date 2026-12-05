@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
     from _typeshed import DataclassInstance
 
-    from mindroom.llm.messages import ModelProvenance
+    from mindroom.llm.message_meta import ModelProvenance
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -19,13 +19,10 @@ from uuid import uuid4
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
-from mindroom.tool_system.events import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
-    FailedReply,
-    format_tool_completed_event,
-    format_tool_started_event,
-)
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
+from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
+from mindroom.tool_system.events import FailedReply, format_tool_completed_event, format_tool_started_event
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -34,7 +31,7 @@ if TYPE_CHECKING:
     from starlette.types import Receive, Scope, Send
 
     from mindroom.ai import AIStreamChunk
-    from mindroom.tool_system.events import ToolTracePreviewLimits
+    from mindroom.constants import ToolTracePreviewLimits
 
 __all__ = [
     "SSE_DONE",

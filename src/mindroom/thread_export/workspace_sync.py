@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.logging_config import get_logger
-from mindroom.private_storage.private_instance_identity import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.runtime_shutdown import gather_shutdown_phase
 from mindroom.thread_export.models import ThreadExportRoom, ThreadExportSource, ThreadExportTarget
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from mindroom.config.agent import AgentThreadExportConfig
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.matrix.identity import MatrixID
     from mindroom.response_admission import ResponseAdmissionGate
     from mindroom.thread_export.execution import ExportedThreads

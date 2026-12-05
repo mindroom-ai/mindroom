@@ -6,7 +6,8 @@ from __future__ import annotations
 import nio
 import pytest
 
-from mindroom.matrix_rtc.events import CALL_ENCRYPTION_KEYS_EVENT_TYPE, CallMember, build_key_to_device_content
+from mindroom.matrix.event_types import CALL_ENCRYPTION_KEYS_EVENT_TYPE
+from mindroom.matrix_rtc.events import CallMember, build_key_to_device_content
 from mindroom.matrix_rtc.key_transport import ToDeviceFrameKeyTransport
 from tests.test_olm_to_device import RECIPIENT, SENDER, olm_transport
 

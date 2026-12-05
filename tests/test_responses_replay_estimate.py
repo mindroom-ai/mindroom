@@ -36,7 +36,8 @@ from mindroom.history.runtime import (
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.llm.media import Image
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, ModelProvenance, stable_serialize
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.openai.replay_estimate import responses_replay_uses_visual_tokens

@@ -36,7 +36,7 @@ from mindroom.llm.events import ReportedCall, ToolCallOrigin
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory import search_agent_memories
+from mindroom.memory.functions import search_agent_memories
 from mindroom.prompts import INTERACTIVE_QUESTION_PROMPT
 from mindroom.response_turn import (
     PausedAnswer,

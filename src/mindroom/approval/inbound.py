@@ -5,11 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.approval.tool_approval import (
-    ApprovalActionResult,
-    MatrixApprovalAction,
-    handle_matrix_approval_action,
-)
+from mindroom.approval.manager import ApprovalActionResult
+from mindroom.approval.tool_approval import MatrixApprovalAction, handle_matrix_approval_action
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.visible_body import strip_matrix_rich_reply_fallback

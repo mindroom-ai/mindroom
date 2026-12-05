@@ -37,10 +37,11 @@ from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_lifecycle import ReplyState, SpanKind
-from mindroom.script_runs import manager
 from mindroom.script_runs.reasons import RUNTIME_SHUTDOWN
 from mindroom.script_runs.store import ScriptRunStore
+from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_jobs.instances import tool_job_instance
+from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from mindroom.turn_record import SourceDisposition
 from mindroom.workflow_runs import start as workflow_start
 from mindroom.workflow_runs.answers import answer_question
@@ -121,7 +122,7 @@ def _attributed_request(*, structured: bool) -> tuple[ResponseRequest, str]:
     ids=["plain", "structured", "code-mode"],
 )
 @pytest.mark.skipif(
-    not manager.background_script_supervision_supported(),
+    not background_script_supervision_supported(),
     reason="Local execution requires process supervision",
 )
 async def test_saved_workflow_creates_one_reply_and_an_independent_graph_card(
@@ -482,7 +483,7 @@ async def test_observation_failures_do_not_mask_stop(
     turn, stack = direct
     _, ended = _planner(turn)
     observed = []
-    dispatch = workflow_start.dispatch_external_tool_hooks
+    dispatch = dispatch_external_tool_hooks
 
     async def failed_after(*, before: bool, **kwargs: Any) -> str | None:  # noqa: ANN401 - dispatcher arguments
         if before:

@@ -22,6 +22,7 @@ from mindroom.approval.tool_approval import tool_may_require_approval
 from mindroom.config.main import Config
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
 from mindroom.custom_tools.google_drive import GoogleDriveTools
+from mindroom.file_access import resolve_agent_file
 from mindroom.oauth.google import GOOGLE_DRIVE_READ_OAUTH_SCOPES, google_oauth_provider
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -1888,7 +1889,7 @@ def test_google_drive_upload_refuses_file_swapped_for_link_after_check(
     checked.write_text("plan")
     secret = tmp_path / "secret.txt"
     secret.write_text("private")
-    resolve = google_drive_module.resolve_agent_file
+    resolve = resolve_agent_file
 
     def resolve_then_swap(*args: object, **kwargs: object) -> object:
         authorized = resolve(*args, **kwargs)

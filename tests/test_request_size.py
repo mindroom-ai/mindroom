@@ -17,7 +17,8 @@ from mindroom.config.main import Config
 from mindroom.history.request_size import RequestSize, request_sizer
 from mindroom.history.summary_fork import SummaryFork, prepare_fork_request
 from mindroom.llm.media import Audio, File, Image
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,

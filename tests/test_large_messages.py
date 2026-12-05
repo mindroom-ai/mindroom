@@ -34,6 +34,7 @@ from mindroom.constants import (
     VOICE_RAW_AUDIO_FALLBACK_KEY,
     VOICE_SOURCE_EVENT_ID_KEY,
 )
+from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.interactive import parse_and_format_interactive
 from mindroom.matrix.client_delivery import edit_message_result
 from mindroom.matrix.client_session import MindRoomAsyncClient, _MatrixTransportShutdownError
@@ -59,7 +60,7 @@ from mindroom.matrix.media import parse_matrix_media_event_source
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.message_content import extract_and_resolve_message
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.tool_system.events import _TOOL_TRACE_KEY, tool_markers_out_of_text
+from mindroom.tool_system.events import tool_markers_out_of_text
 from tests.conftest import TEST_ACCESS_TOKEN, FakeMediaResponse, make_matrix_client_mock, serve_media_download
 
 _SIDECAR_UPLOAD_FALLBACK_TEXT = _SIDECAR_UPLOAD_FALLBACK_INDICATOR.strip()

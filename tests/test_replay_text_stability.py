@@ -39,7 +39,7 @@ from tests.conftest import make_pending_event
 from tests.turn_dispatch_helpers import nothing_else_queued
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 _REQUESTER = "@user:localhost"
 _ROOM_ID = "!room:localhost"

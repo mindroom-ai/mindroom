@@ -10,6 +10,12 @@ import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
+from mindroom.browser.destination_proxy import (
+    PROXIED_WEBRTC_ONLY_ARG,
+    RELAY_ONLY_PROXY_BYPASS,
+    BrowserDestinationProxy,
+    browser_egress,
+)
 from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.server_fetch_url import ServerFetchUrlError, validate_server_fetch_url
@@ -24,12 +30,6 @@ from mindroom.tool_system.declarations import (
     bool_config_field,
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.worker_computer.browser_proxy import (
-    PROXIED_WEBRTC_ONLY_ARG,
-    RELAY_ONLY_PROXY_BYPASS,
-    BrowserDestinationProxy,
-    browser_egress,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -40,8 +40,8 @@ if TYPE_CHECKING:
     from playwright.async_api import Page as AsyncPage
     from playwright.sync_api import Page as SyncPage
 
+    from mindroom.browser.destination_proxy import BrowserEgress
     from mindroom.constants import RuntimePaths
-    from mindroom.worker_computer.browser_proxy import BrowserEgress
 
 __all__ = ["agentql_tools"]
 

@@ -39,15 +39,11 @@ from mindroom.tool_system.agent_tool_calls import (
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.call_record import recording_tool_call_summaries, tool_call_summary
 from mindroom.tool_system.context_bound_streams import closing_async_stream
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.media_transport import MAX_MEDIA_BYTES, MAX_MEDIA_COUNT, MAX_TOTAL_MEDIA_BYTES
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    current_plugins,
-    get_detached_requester_context,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
 from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, BoundToolRun, ToolOutcome
 from mindroom.tool_system.tool_hooks import mask_given_secret_text
@@ -59,10 +55,11 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.tools import NestedToolHost
     from mindroom.llm.media import Audio, File, Image, Video
+    from mindroom.llm.provider import MediaKind
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.registry import ToolRegistry
-    from mindroom.tool_system.tool_function import MediaKind, ToolFunction, ToolValue
+    from mindroom.tool_system.tool_function import ToolFunction, ToolValue
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
     type _MediaItem = Image | Audio | Video | File

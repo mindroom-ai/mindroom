@@ -28,9 +28,11 @@ from mindroom.agent_cli.lifetime import current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import prepare_minimal_catalog
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, RELOAD_STOPPED, CliAuthenticationError, TurnToolRegistry
+from mindroom.agent_cli.shell_access import agent_cli_shell_env
 from mindroom.agent_cli.shell_contract import current_agent_cli_shell_env
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PlannedCall, dispatch_tool_calls
+from mindroom.ai import stream_agent_response as ai_stream_agent_response
 from mindroom.ai_run_metadata import with_prior_usage
 from mindroom.approval import execution as approval_execution
 from mindroom.approval import tool_owners as approval_tools
@@ -42,7 +44,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
@@ -52,7 +54,8 @@ from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.media import Audio, Image
-from mindroom.llm.messages import Message, MessageMeta, is_continuation_notice, system_text
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_continuation_notice, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.matrix.users import AgentMatrixUser
@@ -80,13 +83,13 @@ from mindroom.session_storage.agent_storage import create_agent_state_storage, c
 from mindroom.session_storage.store import persist_to
 from mindroom.session_storage.summary_rows import append_summary
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_callable, adapt_toolkit
@@ -137,7 +140,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_origin import TurnOrigin
@@ -298,7 +301,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     model = ScriptedModel([answer("Recovered with knowledge.")])
     install_model_providers(monkeypatch, {"default": model})
     resumed_counts = []
-    real_shell_env = response_owner.agent_cli_shell_env
+    real_shell_env = agent_cli_shell_env
 
     def shell_env(config, runtime_paths, agent_name, token, *, headless_base_url=None):
         # The resumed response issues its grant with the remaining continuation budget.
@@ -383,7 +386,7 @@ async def test_recovered_model_switch_call_retains_response_lifecycle(
     )
     execution = _approval_execution(tmp_path, runtime, monkeypatch, knowledge)
     run_ids = []
-    stream_agent_response = approval_execution.stream_agent_response
+    stream_agent_response = ai_stream_agent_response
     monkeypatch.setattr(
         approval_execution,
         "stream_agent_response",
@@ -2054,7 +2057,7 @@ async def test_scheduled_zero_history_stays_local_through_saved_approval_and_mod
     )
     update_pruned_tool_outputs(store, session=session, add_ids=[result_message.id])
     cli_recovery_reads = []
-    prepare = cli_approval_recovery.prepare_minimal_catalog
+    prepare = prepare_minimal_catalog
 
     async def observe_recovered_catalog(*args, **kwargs):
         catalog = await prepare(*args, **kwargs)

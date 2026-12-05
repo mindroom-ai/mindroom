@@ -36,10 +36,7 @@ from mindroom.history.runtime import (
     prepare_scope_history,
 )
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import (
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import _compaction_fallback_is_distinct
 from mindroom.history.types import (
     COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS,
@@ -50,6 +47,7 @@ from mindroom.history.types import (
     ResolvedHistorySettings,
     ResolvedReplayPlan,
     ScopeSummary,
+    with_force_compaction,
 )
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message

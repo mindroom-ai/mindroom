@@ -12,8 +12,8 @@ import nio
 import pytest
 from nio.durable import open_durable_sync
 
-from mindroom.event_journal import DeliveryProjectionPendingError, EventKind
 from mindroom.event_journal import journal as journal_ops
+from mindroom.event_journal.models import DeliveryProjectionPendingError, EventKind
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.state import MatrixState
 from tests.access_schema_support import refresh_memberships
@@ -27,8 +27,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import AdmissionFacts, EventJournalStore, IngestionRecordAdmission
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
+    from mindroom.event_journal.store import EventJournalStore
 
 ROOM = "!grant:localhost"
 SENDER = "@alice:localhost"

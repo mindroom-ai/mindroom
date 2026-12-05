@@ -15,7 +15,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.config.models import ModelConfig, ModelPricing
-from mindroom.llm.events import TextDelta
+from mindroom.llm.provider import TextDelta
 from mindroom.providers.identity import model_identity
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.workflow_runs import agent_nodes

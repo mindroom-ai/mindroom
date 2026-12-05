@@ -8,7 +8,7 @@ from typing import Literal, Protocol
 import nio
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 
-import mindroom.event_journal as ej
+from mindroom.event_journal import journal, models
 from mindroom.event_journal.views import IngestionBatchAdmissionView
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.room_membership import invalidate_membership_lookups
@@ -31,9 +31,9 @@ class _OwnedIngestionSession(Protocol):
     async def dispatch(self, record: SyncRecord, *, event: object | None = None) -> None: ...
 
 
-type _BeforeAdmission = Callable[[ej.IngestionRecordAdmission, nio.TimelineEventProvenance | None], None]
+type _BeforeAdmission = Callable[[models.IngestionRecordAdmission, nio.TimelineEventProvenance | None], None]
 type _AfterAdmission = Callable[
-    [ej.IngestionRecordAdmission, ej.AdmissionFacts, nio.TimelineEventProvenance | None],
+    [models.IngestionRecordAdmission, models.AdmissionFacts, nio.TimelineEventProvenance | None],
     Awaitable[None],
 ]
 
@@ -42,17 +42,17 @@ def _record_admission(
     record: SyncRecord,
     account_id: str,
     sender_is_managed: Callable[[str], bool],
-) -> ej.IngestionRecordAdmission:
+) -> models.IngestionRecordAdmission:
     admission = _record_disposition(record, account_id, sender_is_managed)
     membership = record.membership
     if membership is None:
         if record.kind is RecordKind.ROOM_LIFECYCLE:
             message = "Missing own-membership transition"
-            raise ej.IngestionBatchValidationError(message)
+            raise models.IngestionBatchValidationError(message)
         return admission
     return replace(
         admission,
-        source=ej.DepartureSource(membership.source),
+        source=models.DepartureSource(membership.source),
         room_id=record.room_id,
         previous_membership=membership.previous,
         membership=membership.current,
@@ -65,11 +65,11 @@ def _record_disposition(
     record: SyncRecord,
     account_id: str,
     sender_is_managed: Callable[[str], bool],
-) -> ej.IngestionRecordAdmission:
+) -> models.IngestionRecordAdmission:
     if record.kind is RecordKind.ROOM_LIFECYCLE:
-        return ej.IngestionRecordAdmission(ej.IngestionRecordDisposition.ROOM_LIFECYCLE)
+        return models.IngestionRecordAdmission(models.IngestionRecordDisposition.ROOM_LIFECYCLE)
     if record.kind is RecordKind.LOSS:
-        return ej.IngestionRecordAdmission(ej.IngestionRecordDisposition.HISTORY_LOSS, room_id=record.room_id)
+        return models.IngestionRecordAdmission(models.IngestionRecordDisposition.HISTORY_LOSS, room_id=record.room_id)
     member_snapshot = record.kind is RecordKind.STATE and record.source.get("type") == "m.room.member"
     if record.kind is RecordKind.TIMELINE or member_snapshot:
         source = record.clear if record.clear is not None else record.source
@@ -78,7 +78,7 @@ def _record_disposition(
             provenance = nio.TimelineEventProvenance.HISTORY if member_snapshot else record.provenance
             if record.room_id is None or provenance is None:
                 message = "Timeline observation lacks room or provenance"
-                raise ej.IngestionBatchValidationError(message)
+                raise models.IngestionBatchValidationError(message)
             views = ingestion_timeline_views(
                 room_id=record.room_id,
                 source=source,
@@ -98,12 +98,12 @@ def _record_disposition(
             )
             if views is not None:
                 event, projected = views
-                return ej.IngestionRecordAdmission(
-                    ej.IngestionRecordDisposition.SEMANTIC_EVENT,
+                return models.IngestionRecordAdmission(
+                    models.IngestionRecordDisposition.SEMANTIC_EVENT,
                     event=event,
                     projected=projected,
                 )
-    return ej.IngestionRecordAdmission(ej.IngestionRecordDisposition.COMPATIBILITY_ONLY)
+    return models.IngestionRecordAdmission(models.IngestionRecordDisposition.COMPATIBILITY_ONLY)
 
 
 def _validate_ingestion_batch(
@@ -111,14 +111,14 @@ def _validate_ingestion_batch(
     *,
     account_id: str,
     sender_is_managed: Callable[[str], bool] = lambda _sender: False,
-) -> ej.IngestionBatchAdmission:
+) -> models.IngestionBatchAdmission:
     """Convert the owned stream's typed observations into ordered application effects."""
-    admission = ej.IngestionBatchAdmission(
+    admission = models.IngestionBatchAdmission(
         batch.stream_id,
         batch.sequence,
         tuple(_record_admission(record, account_id, sender_is_managed) for record in batch.records),
     )
-    ej.validate_ingestion_batch_admission(admission)
+    journal.validate_ingestion_batch_admission(admission)
     return admission
 
 
@@ -134,7 +134,7 @@ async def _consume_one_ingestion_batch(
     on_timeline_record: Callable[[SyncRecord], None] | None = None,
     sender_is_managed: Callable[[str], bool] = lambda _sender: False,
     allow_unresolved_prompt_delivery: bool | frozenset[str] = False,
-) -> ej.AdmissionFacts | None:
+) -> models.AdmissionFacts | None:
     """Commit the whole batch, run ordered hooks and callbacks, then acknowledge."""
     batch = await session.next_batch()
     if batch is None:
@@ -163,7 +163,7 @@ async def _consume_one_ingestion_batch(
             if on_decryption_failure is not None:
                 on_decryption_failure(record)
             continue
-        if converted_record.disposition is ej.IngestionRecordDisposition.COMPATIBILITY_ONLY:
+        if converted_record.disposition is models.IngestionRecordDisposition.COMPATIBILITY_ONLY:
             await _dispatch_auxiliary_record(session, record, account_id)
         _notify_timeline_record(on_timeline_record, record, facts)
     if batch.completes_sync and after_sync is not None:
@@ -175,7 +175,7 @@ async def _consume_one_ingestion_batch(
 def _notify_timeline_record(
     on_timeline_record: Callable[[SyncRecord], None] | None,
     record: SyncRecord,
-    facts: ej.AdmissionFacts,
+    facts: models.AdmissionFacts,
 ) -> None:
     if (
         on_timeline_record is not None
@@ -245,7 +245,7 @@ async def run_ingestion_pump(
                 sender_is_managed=sender_is_managed,
                 allow_unresolved_prompt_delivery=bypass_rooms,
             )
-        except ej.DeliveryProjectionPendingError as error:
+        except models.DeliveryProjectionPendingError as error:
             room_id = error.room_id
             if wait_for_delivery_projection is None or bypass_rooms is True or room_id in bypass_rooms:
                 raise

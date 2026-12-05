@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from mindroom import reply_lifecycle as rl
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS
 from mindroom.event_journal.replies import (
     AppliedTransition,
     ApprovalEnded,
@@ -36,9 +37,9 @@ from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
+from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
-    NoteKind,
     Presentation,
     ProgressPermission,
     Segment,
@@ -56,7 +57,6 @@ from mindroom.stop import SpanRegistry
 from mindroom.tool_system.call_record import recording_tool_calls, tool_call_summary_only
 from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.events import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     ToolTraceEntry,
     deserialize_tool_trace,
     format_tool_combined,
@@ -69,10 +69,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 
     from mindroom.cancellation import CancelSource
-    from mindroom.event_journal import ApprovalContinuation, PrincipalStore
+    from mindroom.constants import ToolTracePreviewLimits
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.matrix_delivery import ReplyRowEnqueuer
     from mindroom.event_journal.replies import PostCommitEffect
-    from mindroom.tool_system.events import ToolTracePreviewLimits
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.turn_restrictions import TurnRestrictions
 
 __all__ = [

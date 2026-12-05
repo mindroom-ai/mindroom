@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
@@ -27,9 +27,10 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.participation import ParticipationGate
+from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
+from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
-from mindroom.streaming import _INTERRUPTED_RESPONSE_NOTE, build_restart_interrupted_body
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.conftest import (
     TEST_PASSWORD,
@@ -363,7 +364,7 @@ class TestAIErrorDisplay:
         with (
             patch(
                 "mindroom.response_runner.stream_agent_response",
-                new=streamed_answer(AsyncMock(side_effect=asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG))),
+                new=streamed_answer(AsyncMock(side_effect=asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG))),
             ),
             patch("mindroom.delivery_gateway.send_frozen_outcome", new=_record_reply_edits(edited_messages)),
         ):
@@ -373,7 +374,7 @@ class TestAIErrorDisplay:
         assert len(edited_messages) == 1
         event_id, content = edited_messages[0]
         assert event_id == "$thinking_1"
-        assert content["body"] == build_restart_interrupted_body("")
+        assert content["body"] == _RESTART_INTERRUPTED_RESPONSE_NOTE
         assert content[STREAM_STATUS_KEY] == STREAM_STATUS_ERROR
 
     @pytest.mark.asyncio

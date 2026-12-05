@@ -8,7 +8,7 @@ import pytest
 from mindroom.dispatch_handoff import dispatch_prompt_for_event
 from mindroom.judgment.conversation import message_judgment_text
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.memory._prompting import _build_conversation_messages
+from mindroom.memory.prompting import _build_conversation_messages
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.events import (
     ToolTraceEntry,

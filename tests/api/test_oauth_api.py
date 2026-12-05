@@ -33,16 +33,21 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import auth, main
 from mindroom.api import oauth as oauth_api
 from mindroom.api.credentials_oauth_flows import _PendingOAuthState
+from mindroom.api.credentials_oauth_flows import (
+    issue_pending_oauth_state as credentials_oauth_flows_issue_pending_oauth_state,
+)
 from mindroom.api.credentials_target import RequestCredentialsTarget
 from mindroom.api.oauth import router as oauth_router
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager
-from mindroom.credentials.policy import OAUTH_DYNAMIC_CLIENT_REGISTERED_REDIRECT_URI_KEY
+from mindroom.credentials.policy import (
+    OAUTH_DYNAMIC_CLIENT_REGISTERED_REDIRECT_URI_KEY,
+    RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
+)
 from mindroom.mcp.errors import MCPConnectionError
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.oauth import OAuthClaimValidationError, OAuthProvider
 from mindroom.oauth import credential_lifecycle as oauth_lifecycle
 from mindroom.oauth import credential_store as oauth_credential_store
 from mindroom.oauth import registry as oauth_registry
@@ -53,10 +58,11 @@ from mindroom.oauth.credential_binding import oauth_credential_binding, oauth_cr
 from mindroom.oauth.credential_lifecycle import OAuthCredentialConflictError, oauth_credentials_satisfy_identity_policy
 from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_provider
 from mindroom.oauth.providers import (
-    RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthCallbackRefusedError,
+    OAuthClaimValidationError,
     OAuthClientConfig,
     OAuthConsentGroup,
+    OAuthProvider,
     OAuthProviderError,
     OAuthRefreshRejectedError,
     OAuthRuntimeEndpoints,
@@ -431,7 +437,7 @@ def test_plugin_config_registers_oauth_provider(tmp_path: Path) -> None:
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del runtime_paths",
@@ -480,7 +486,7 @@ def test_plugin_oauth_provider_rejects_duplicate_service_names(tmp_path: Path) -
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -542,7 +548,7 @@ def test_plugin_oauth_provider_rejects_token_service_without_suffix(tmp_path: Pa
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -581,7 +587,7 @@ def test_plugin_oauth_provider_rejects_ordinary_service_as_token_store(tmp_path:
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -620,7 +626,7 @@ def test_plugin_oauth_provider_rejects_unrelated_tool_config_service_overlap(tmp
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -660,7 +666,7 @@ def test_plugin_oauth_provider_rejects_client_config_token_service_overlap(tmp_p
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -699,7 +705,7 @@ def test_plugin_oauth_provider_rejects_provider_specific_client_config_reuse(tmp
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -6154,7 +6160,7 @@ def test_callback_exchanges_code_only_at_token_endpoint_bound_during_connect(tmp
 
     provider = replace(_fake_provider(), token_exchanger=unexpected_exchange)
     providers = {provider.id: provider}
-    issue_pending_oauth_state = oauth_api.issue_pending_oauth_state
+    issue_pending_oauth_state = credentials_oauth_flows_issue_pending_oauth_state
 
     def issue_state_without_token_endpoint(*args: Any, **kwargs: Any) -> str:  # noqa: ANN401
         return issue_pending_oauth_state(*args, **{**kwargs, "token_url": None})

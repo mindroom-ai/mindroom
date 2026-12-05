@@ -24,9 +24,13 @@ from mindroom.api.main import _RuntimeDashboardCorsMiddleware
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_manager
-from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.manager import credential_layers, get_runtime_credentials_manager
 from mindroom.http_validation import validation_error_response
-from mindroom.oauth.credential_lifecycle import load_oauth_credentials_snapshot_sync, resolve_oauth_credential_context
+from mindroom.oauth.credential_lifecycle import (
+    load_oauth_credentials_snapshot_sync,
+    oauth_credentials_usable,
+    resolve_oauth_credential_context,
+)
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
@@ -310,7 +314,7 @@ def test_credential_files_are_read_off_the_event_loop(
 ) -> None:
     """Checking a connection reads the GitHub App's client file, which must not block the API's event loop."""
     connect(paths, ALICE)
-    real = github_requests.oauth_credentials_usable
+    real = oauth_credentials_usable
     on_loop: list[bool] = []
 
     def usable(*args: Any, **kwargs: Any) -> bool:  # noqa: ANN401
@@ -1777,7 +1781,7 @@ def test_a_token_store_its_path_guards_refuse_is_unreadable(
 ) -> None:
     """A store that refuses with `ValueError` reads as an unreadable token, so nothing falls back to the App."""
     connect(paths, ALICE)
-    real = github_requests.credential_layers
+    real = credential_layers
 
     def guarded(service: str, **kwargs: Any) -> credentials_manager.CredentialLayers:  # noqa: ANN401
         if service == "github_user_token":

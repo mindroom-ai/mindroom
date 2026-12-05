@@ -18,9 +18,8 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.tool_jobs.execution_authority import current_job_call
 from mindroom.tool_jobs.results import read_result_payload
 from mindroom.tool_jobs.runtime import AcknowledgeWait, parent_channel
-from mindroom.tool_system.invocation import tool_outcome
 from mindroom.tool_system.output_files import saved_output_envelope
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolValue, tool_outcome
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence

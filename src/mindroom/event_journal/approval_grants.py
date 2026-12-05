@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.tool_approval_grants import (
     ApprovalGrant,
     ApprovalGrantRevocation,
@@ -19,7 +20,6 @@ from mindroom.tool_approval_grants import (
 from . import approval_calls, approval_cards, outbox
 from .identity import decode_thread_id
 from .membership_state import current_active_membership_epoch as _epoch
-from .models import DeliveryStage
 
 if TYPE_CHECKING:
     from mindroom.tool_approval_grants import ApprovalGrantScope

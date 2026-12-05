@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.responses import JSONResponse
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.listener import SCRIPT_GATEWAY_PORT_ENV, listener_port, serve_listener
 from mindroom.tailnet_ssh import links as ssh
 
@@ -40,7 +41,7 @@ class _Peer(BaseModel):
 
 def active_tailnet_ssh_worker_keys(app: FastAPI) -> frozenset[str]:
     """Return the workers held by fresh SSH activity."""
-    status = config_lifecycle.app_state(app).tailnet_ssh_status
+    status = app_state(app).tailnet_ssh_status
     return frozenset() if status is None else ssh.active_worker_keys(status, monotonic=time.monotonic())
 
 
@@ -63,7 +64,7 @@ def _gateway_app(api_app: FastAPI, token: str) -> FastAPI:
         return await call_next(request)
 
     def gateway_status() -> ssh.GatewayStatus:
-        status = config_lifecycle.app_state(api_app).tailnet_ssh_status
+        status = app_state(api_app).tailnet_ssh_status
         if status is None:
             raise HTTPException(503, "Tailnet SSH is disabled.")
         return status
@@ -78,7 +79,7 @@ def _gateway_app(api_app: FastAPI, token: str) -> FastAPI:
     @app.get("/links")
     async def links() -> list[dict[str, object]]:
         config, paths = read_config()
-        memberships = config_lifecycle.app_state(api_app).runtime.agent_reply_memberships
+        memberships = app_state(api_app).runtime.agent_reply_memberships
         return await asyncio.to_thread(ssh.desired_links, config, paths, memberships)
 
     @app.post("/status", status_code=204)
@@ -92,7 +93,7 @@ def _gateway_app(api_app: FastAPI, token: str) -> FastAPI:
     async def connect_link(link_id: str, request: Request) -> dict[str, str | int]:
         read_config()
         peer = await _body(request, _Peer)
-        memberships = config_lifecycle.app_state(api_app).runtime.agent_reply_memberships
+        memberships = app_state(api_app).runtime.agent_reply_memberships
         host, port = await ssh.connect(read_config, memberships, link_id, peer.peer_login, peer.peer_node)
         return {"host": host, "port": port}
 
@@ -117,7 +118,7 @@ async def serve_tailnet_ssh_gateway_listener(
     if port in (api_port, listener_port(runtime_paths, SCRIPT_GATEWAY_PORT_ENV)):
         msg = f"{_PORT_ENV} must differ from the API's port and from {SCRIPT_GATEWAY_PORT_ENV}, not {port}."
         raise ValueError(msg)
-    state = config_lifecycle.app_state(api_app)
+    state = app_state(api_app)
     state.tailnet_ssh_status = ssh.GatewayStatus()
     try:
         async with serve_listener(

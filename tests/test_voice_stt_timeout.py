@@ -44,7 +44,7 @@ def _patch_stt_transport(
     def client_factory(*, timeout: httpx.Timeout) -> httpx.AsyncClient:
         return async_client_type(transport=httpx.MockTransport(record_request), timeout=timeout)
 
-    monkeypatch.setattr(voice_handler.httpx, "AsyncClient", client_factory)
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
     return requests
 
 

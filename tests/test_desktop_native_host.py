@@ -71,7 +71,8 @@ from mindroom.desktop.session import (
 )
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.file_locks import advisory_file_lock, file_lock_is_held
-from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.shell.process import ManagedProcess
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.desktop_helpers import (

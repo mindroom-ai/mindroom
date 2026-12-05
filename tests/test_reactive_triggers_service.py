@@ -38,8 +38,8 @@ from mindroom.constants import (
 from mindroom.contacts.parties import remote_party
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
-from mindroom.event_journal import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import ConversationCursor, RefreshRequest, RoomPage, VisibleMessage
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.conversation_reads import ConversationReader
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
@@ -51,26 +51,22 @@ from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.external_trigger_runtime import ExternalTriggerRuntimeCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
-from mindroom.reactive_triggers import (
-    REACTIVE_TRIGGER_ID_KEY,
-    DispatchResult,
+from mindroom.reactive_triggers.dispatch import DispatchResult, _build_dispatch_content
+from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY, REACTIVE_TRIGGER_ID_KEY
+from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     FiringRecord,
     ReactiveTriggerRecord,
-    ReactiveTriggerStore,
     RoomCursor,
     RoomMessageSourceSpec,
     ScriptCheckCheckpoint,
     ScriptCheckSourceSpec,
     ThreadCheckpoint,
     ThreadTagSourceSpec,
-    TriageOutcome,
     TriageSpec,
     TriggerEvent,
     TriggerTargetSpec,
 )
-from mindroom.reactive_triggers.dispatch import _build_dispatch_content
-from mindroom.reactive_triggers.matching import REACTIVE_TRIGGER_DEDUPE_KEY
 from mindroom.reactive_triggers.service import (
     _MAX_MESSAGES_PER_POLL,
     _REFETCH_WAIT_SECONDS,
@@ -78,6 +74,8 @@ from mindroom.reactive_triggers.service import (
     _UNFINISHED_WAIT_SECONDS,
     ReactiveTriggerService,
 )
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE
 from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from mindroom.turn_restrictions import (
@@ -111,7 +109,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.conversation_hydration import ConversationHydrator
 
 _OWNER = "@alice:localhost"
@@ -462,7 +460,7 @@ async def test_zero_rule_fast_path_skips_journal_queries(tmp_path: Path) -> None
     )
 
     # No rules at all
-    await service.poll_room_messages_once()
+    await service._poll_room_messages_once()
     assert reader.read_calls == []
     assert reader.latest_cursor_calls == []
     reader.hydrator.repair_room_history.assert_not_awaited()
@@ -470,7 +468,7 @@ async def test_zero_rule_fast_path_skips_journal_queries(tmp_path: Path) -> None
     # Only disabled and expired room_message rules
     store.create_trigger(_room_message_rule("tr_disabled", enabled=False))
     store.create_trigger(_room_message_rule("tr_expired", expires_at=time.time() - 10.0))
-    await service.poll_room_messages_once()
+    await service._poll_room_messages_once()
     assert reader.read_calls == []
     reader.hydrator.repair_room_history.assert_not_awaited()
 
@@ -487,7 +485,7 @@ async def test_zero_rule_fast_path_skips_journal_queries(tmp_path: Path) -> None
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
-    await disabled_service.poll_room_messages_once()
+    await disabled_service._poll_room_messages_once()
     assert reader.read_calls == []
     reader.hydrator.repair_room_history.assert_not_awaited()
 
@@ -540,7 +538,7 @@ async def test_sync_and_notify_work_wakes_delivery_loop_immediately(tmp_path: Pa
         await service.sync(disabled_config)
         await service.stop()
 
-    firing = store.get_firing(1)
+    firing = store._get_firing(1)
     assert firing is not None
     assert firing.status == "delivered"
     assert firing.matrix_event_id == "$wake_sent_1"
@@ -710,9 +708,9 @@ async def test_pre_upgrade_tag_firing_never_dispatches_unrestricted(tmp_path: Pa
     )
     send = AsyncMock(return_value=DeliveredMatrixEvent("$wake", {}))
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", send):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
-    finished = store.get_firing(queued.id)
+    finished = store._get_firing(queued.id)
     assert finished is not None
     if actor is None:
         assert (finished.status, finished.error_message) == ("skipped", "missing_tag_actor")
@@ -999,15 +997,15 @@ async def test_room_message_poll_end_to_end_triage_once_and_cursor_persistence(t
             new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$delivered_outage", content_sent={})),
         ) as send_mock,
     ):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         cursor = store.get_room_cursor("tr_watch")
         assert cursor == RoomCursor(created_ts=21_000, logical_event_id="$msg_urgent")
 
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     send_mock.assert_awaited_once()
-    f1 = store.get_firing(1)
-    f2 = store.get_firing(2)
+    f1 = store._get_firing(1)
+    f2 = store._get_firing(2)
     assert f1 is not None
     assert f1.status == "triaged_no"
     assert f2 is not None
@@ -1075,7 +1073,7 @@ async def test_room_message_poll_loop_guard_and_bot_filtering(tmp_path: Path) ->
 
     snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER, _BOT_ACC])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     due = store.list_due_firings()
     by_trigger: dict[str, list[str]] = {}
@@ -1141,7 +1139,7 @@ async def test_room_message_poll_stops_before_unfinished_reply_and_resolves_refe
 
     snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     # Only $m1 enqueued; cursor stopped at $m1 (before $m2_streaming and $m3_after)
     assert [f.dedupe_key for f in store.list_due_firings()] == ["$m1"]
@@ -1182,7 +1180,7 @@ async def test_room_message_poll_enforces_owner_and_sender_auth_and_transient_ho
 
     # 1. Transient read_room_state failure -> cursor held at $init, nothing enqueued
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=None)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
     assert store.list_due_firings() == []
     assert store.get_room_cursor("tr_auth") == RoomCursor(created_ts=10_000, logical_event_id="$init")
 
@@ -1195,13 +1193,13 @@ async def test_room_message_poll_enforces_owner_and_sender_auth_and_transient_ho
             side_effect=ReplyMembershipPendingError,
         ),
     ):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
     assert store.list_due_firings() == []
     assert store.get_room_cursor("tr_auth") == RoomCursor(created_ts=10_000, logical_event_id="$init")
 
     # 3. Normal run: $m_unauth skipped, $m_ok enqueued, cursor reaches $m_ok
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
     assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_ok"]
     assert store.get_room_cursor("tr_auth") == RoomCursor(created_ts=20_100, logical_event_id="$m_ok")
 
@@ -1218,7 +1216,7 @@ async def test_room_message_poll_enforces_owner_and_sender_auth_and_transient_ho
     )
     snapshot_owner_gone = _room_state_snapshot(_ROOM_A, [_OTHER])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot_owner_gone)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
     assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_ok"]
     assert store.get_room_cursor("tr_auth") == RoomCursor(created_ts=20_200, logical_event_id="$m_after_leave")
 
@@ -1256,7 +1254,7 @@ async def test_room_message_poll_initializes_missing_cursor_from_rule_created_at
 
     snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     assert len(reader.read_calls) == 1
     assert reader.read_calls[0][1] == ConversationCursor(created_ts=50_000, logical_event_id="")
@@ -1298,7 +1296,7 @@ async def test_room_message_poll_caps_messages_per_poll(tmp_path: Path) -> None:
     )
     snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     assert reader.read_calls[0][2] == _MAX_MESSAGES_PER_POLL
     assert len(store.list_due_firings(limit=100)) == _MAX_MESSAGES_PER_POLL
@@ -1338,8 +1336,8 @@ async def test_drain_retry_reuses_claimed_triage_and_delivers_on_retry(tmp_path:
         patch("mindroom.reactive_triggers.service.evaluate_triage", new=triage_mock),
         patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new=dispatch_mock),
     ):
-        await service.drain_due_firings_once()
-        f_mid = store.get_firing(1)
+        await service._drain_due_firings_once()
+        f_mid = store._get_firing(1)
         assert f_mid is not None
         assert f_mid.status == "claimed"
         assert f_mid.attempt_count == 1
@@ -1349,13 +1347,13 @@ async def test_drain_retry_reuses_claimed_triage_and_delivers_on_retry(tmp_path:
         with store._write_transaction() as conn:
             conn.execute("UPDATE trigger_firings SET next_retry_at = ? WHERE id = 1", (time.time() - 1.0,))
 
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     # Triage ran ONCE (not re-run on retry); dispatch ran twice and received the persisted triage_reason
     assert triage_mock.await_count == 1
     assert dispatch_mock.await_count == 2
     assert dispatch_mock.await_args_list[1].kwargs["triage_reason"] == "llm (cheap)"
-    f_done = store.get_firing(1)
+    f_done = store._get_firing(1)
     assert f_done is not None
     assert f_done.status == "delivered"
     assert f_done.matrix_event_id == "$delivered_retry"
@@ -1459,11 +1457,11 @@ async def test_drain_script_health_notices_posts_passive_failure_before_recovery
         patch.object(bot.conversation_reader, "latest_thread_event_id", return_value="$thread_tip") as latest,
     ):
         if new_thread:
-            assert await service.drain_due_health_notices_once() == 1
+            assert await service._drain_due_health_notices_once() == 1
             assert store.list_due_health_notices() == []
             _record_script_health_recovery(store, rule)
-        assert await service.drain_due_health_notices_once() == (1 if new_thread else 2)
-        assert await service.drain_due_health_notices_once() == 0
+        assert await service._drain_due_health_notices_once() == (1 if new_thread else 2)
+        assert await service._drain_due_health_notices_once() == 0
 
     reopen.assert_not_awaited()
     if new_thread:
@@ -1525,7 +1523,7 @@ async def test_drain_script_health_notices_rechecks_source_on_retry(tmp_path: Pa
     send = AsyncMock(side_effect=[None, delivered, delivered])
     list_due = store.list_due_health_notices
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send):
-        assert await service.drain_due_health_notices_once() == 0
+        assert await service._drain_due_health_notices_once() == 0
         (deferred,) = list_due(now=time.time() + 3600)
         assert deferred.attempt_count == 1
         assert deferred.failure_sent_at is None
@@ -1547,7 +1545,7 @@ async def test_drain_script_health_notices_rechecks_source_on_retry(tmp_path: Pa
             )
         retry_due_at = max(deferred.next_retry_at, time.time())
         with patch.object(store, "list_due_health_notices", new=partial(list_due, now=retry_due_at)):
-            assert await service.drain_due_health_notices_once() == (0 if owner_leaves else 2)
+            assert await service._drain_due_health_notices_once() == (0 if owner_leaves else 2)
 
     if owner_leaves:
         assert send.await_count == 1
@@ -1572,9 +1570,9 @@ async def test_backed_off_recovery_blocks_next_failure_for_same_trigger(tmp_path
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
         patch.object(store, "list_due_health_notices", side_effect=lambda: list_due(now=now)),
     ):
-        assert await service.drain_due_health_notices_once() == 1
+        assert await service._drain_due_health_notices_once() == 1
         _record_script_health_recovery(store, rule)
-        assert await service.drain_due_health_notices_once() == 0
+        assert await service._drain_due_health_notices_once() == 0
         (recovery,) = list_due(now=now + 3600)
         assert recovery.next_retry_at is not None
         checkpoint = store.get_script_check_checkpoint(rule.trigger_id)
@@ -1588,14 +1586,14 @@ async def test_backed_off_recovery_blocks_next_failure_for_same_trigger(tmp_path
             expected_revision=checkpoint.revision,
         )
 
-        assert await service.drain_due_health_notices_once() == 0
+        assert await service._drain_due_health_notices_once() == 0
         assert send.await_count == 2
         now = recovery.next_retry_at
-        assert await service.drain_due_health_notices_once() == 1
+        assert await service._drain_due_health_notices_once() == 1
         assert send.await_args_list[-1].args[2]["body"] == "✅ Trigger `tr_health` recovered."
-        assert await service.drain_due_health_notices_once() == 1
+        assert await service._drain_due_health_notices_once() == 1
         assert send.await_args_list[-1].args[2]["body"] == "⚠️ Trigger `tr_health` failed (`timeout`)."
-        assert await service.drain_due_health_notices_once() == 0
+        assert await service._drain_due_health_notices_once() == 0
 
 
 @pytest.mark.asyncio
@@ -1615,7 +1613,7 @@ async def test_health_notice_survives_matrix_outage_past_backoff_cap(tmp_path: P
         patch.object(store, "list_due_health_notices", side_effect=lambda: list_due(now=now)),
     ):
         for attempt, delay in enumerate(delays, start=1):
-            assert await service.drain_due_health_notices_once() == 0
+            assert await service._drain_due_health_notices_once() == 0
             (pending,) = list_due(now=now + 3600)
             assert pending.id == failure.id
             assert pending.attempt_count == attempt
@@ -1623,11 +1621,11 @@ async def test_health_notice_survives_matrix_outage_past_backoff_cap(tmp_path: P
             now = pending.updated_at + delay
             assert pending.next_retry_at == now
 
-        assert await service.drain_due_health_notices_once() == 1
+        assert await service._drain_due_health_notices_once() == 1
         assert "failed" in send.await_args_list[-1].args[2]["body"]
         assert list_due() == []
         _record_script_health_recovery(store, rule)
-        assert await service.drain_due_health_notices_once() == 1
+        assert await service._drain_due_health_notices_once() == 1
         assert send.await_args_list[-1].args[2]["body"] == "✅ Trigger `tr_health` recovered."
         assert list_due() == []
 
@@ -1679,9 +1677,9 @@ async def test_explicit_disable_cancels_once_consumed_retry_and_recovery_notice(
     assert store.list_due_health_notices() == []
 
     with patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new_callable=AsyncMock) as dispatch:
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     dispatch.assert_not_awaited()
-    skipped = store.get_firing(firing.id)
+    skipped = store._get_firing(firing.id)
     assert skipped is not None
     assert (skipped.status, skipped.error_message) == ("skipped", "disabled_or_expired")
 
@@ -1719,11 +1717,11 @@ async def test_drain_skips_disabled_and_expired_rules_without_triage(tmp_path: P
 
     triage_mock = AsyncMock()
     with patch("mindroom.reactive_triggers.service.evaluate_triage", new=triage_mock):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     triage_mock.assert_not_awaited()
-    assert store.get_firing(1).status == "skipped"  # type: ignore[union-attr]
-    assert store.get_firing(2).status == "skipped"  # type: ignore[union-attr]
+    assert store._get_firing(1).status == "skipped"  # type: ignore[union-attr]
+    assert store._get_firing(2).status == "skipped"  # type: ignore[union-attr]
 
 
 @pytest.mark.asyncio
@@ -1766,12 +1764,12 @@ async def test_drain_serializes_concurrent_firings_per_trigger_id(tmp_path: Path
             active_by_trigger[tid] -= 1
 
     with patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", side_effect=_fake_dispatch):
-        drain1 = asyncio.create_task(service.drain_due_firings_once())
+        drain1 = asyncio.create_task(service._drain_due_firings_once())
         await s1_entered.wait()
 
         # Overlapping drain while s1 of tr_serial is in-flight:
         # must skip BOTH s1 and s2 (same trigger_id), but CAN deliver o1 (different trigger_id)!
-        drain2 = asyncio.create_task(service.drain_due_firings_once())
+        drain2 = asyncio.create_task(service._drain_due_firings_once())
         await drain2
         assert "o1" in dispatched_keys
         assert "s2" not in dispatched_keys
@@ -1888,7 +1886,7 @@ async def test_prune_old_firings_delegates_to_store(tmp_path: Path) -> None:
 
     deleted = await service._prune_old_firings()
     assert deleted == 1
-    assert store.get_firing(1) is None
+    assert store._get_firing(1) is None
 
 
 @pytest.mark.asyncio
@@ -1935,7 +1933,7 @@ async def test_unfinished_bot_reply_does_not_block_include_bots_false_rule(tmp_p
 
     snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, _OTHER, _BOT_ACC])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_human_after"]
     assert store.get_room_cursor("tr_human_only") == RoomCursor(created_ts=20_100, logical_event_id="$m_human_after")
@@ -1986,20 +1984,20 @@ async def test_unfinished_eligible_reply_waits_then_proceeds_after_timeout(tmp_p
         patch("mindroom.reactive_triggers.service.time.monotonic", side_effect=lambda: now_mono[0]),
     ):
         # Poll 1: starts wait, holds before $m_spoofed_stream
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert store.list_due_firings() == []
         assert store.get_room_cursor("tr_wait_stream") == RoomCursor(created_ts=10_000, logical_event_id="$init")
         assert service._unfinished_waits["tr_wait_stream"] == ("$m_spoofed_stream", 1_000.0)
 
         # Poll 2: before timeout expires -> still holds
         now_mono[0] = 1_000.0 + _UNFINISHED_WAIT_SECONDS - 10.0
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert store.list_due_firings() == []
         assert store.get_room_cursor("tr_wait_stream") == RoomCursor(created_ts=10_000, logical_event_id="$init")
 
         # Poll 3: timeout elapsed -> processes $m_spoofed_stream and $m_after_stream and clears wait
         now_mono[0] = 1_000.0 + _UNFINISHED_WAIT_SECONDS + 1.0
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_spoofed_stream", "$m_after_stream"]
     assert store.get_room_cursor("tr_wait_stream") == RoomCursor(created_ts=20_100, logical_event_id="$m_after_stream")
@@ -2059,18 +2057,18 @@ async def test_stuck_refetch_waits_then_skips_after_timeout(tmp_path: Path) -> N
         patch("mindroom.reactive_triggers.service.logger") as mock_logger,
     ):
         # Poll 1: starts refetch wait, cursor stays at $init
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert store.get_room_cursor("tr_refetch") == RoomCursor(created_ts=10_000, logical_event_id="$init")
         assert service._refetch_waits["tr_refetch"] == ("$stuck_refetch", 1_000.0)
 
         # Poll 2: before _REFETCH_WAIT_SECONDS -> still waiting
         now_mono[0] = 1_000.0 + _REFETCH_WAIT_SECONDS - 10.0
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert store.get_room_cursor("tr_refetch") == RoomCursor(created_ts=10_000, logical_event_id="$init")
 
         # Poll 3: past _REFETCH_WAIT_SECONDS -> logs warning and skips stuck refetch
         now_mono[0] = 1_000.0 + _REFETCH_WAIT_SECONDS + 1.0
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert store.get_room_cursor("tr_refetch") == RoomCursor(created_ts=20_000, logical_event_id="$stuck_refetch")
         assert "tr_refetch" not in service._refetch_waits
         mock_logger.warning.assert_any_call(
@@ -2081,7 +2079,7 @@ async def test_stuck_refetch_waits_then_skips_after_timeout(tmp_path: Path) -> N
         )
 
         # Poll 4: subsequent message after the skipped event is processed
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_after_stuck"]
     assert store.get_room_cursor("tr_refetch") == RoomCursor(created_ts=21_000, logical_event_id="$m_after_stuck")
@@ -2160,7 +2158,7 @@ async def test_policy_disable_and_reenable_reconciles_unrestored_thread_tag_room
             if service._reconcile_task is not None:
                 await service._reconcile_task
             assert _ROOM_A in service._restored_rooms
-            firing = store.get_firing(1)
+            firing = store._get_firing(1)
             assert firing is not None
             assert firing.trigger_id == "tr_reenable"
             assert firing.dedupe_key == "$while_disabled"
@@ -2213,26 +2211,26 @@ async def test_room_member_cache_avoids_repeated_state_reads_and_fails_closed_on
         patch("mindroom.reactive_triggers.service.time.monotonic", side_effect=lambda: now_mono[0]),
     ):
         # Poll 1 (t=1000): fetches room state
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert read_state_mock.await_count == 1
         assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_0"]
 
         # Poll 2 (t=1010, within 30s TTL): hits cache, zero additional /state reads
         now_mono[0] = 1_000.0 + _ROOM_MEMBER_CACHE_TTL_SECONDS / 3
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert read_state_mock.await_count == 1
         assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_0", "$m_1"]
 
         # Poll 3 (t=1035, TTL expired): refresh returns None -> fails closed (holds cursor at $m_1)
         now_mono[0] = 1_000.0 + _ROOM_MEMBER_CACHE_TTL_SECONDS + 5.0
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert read_state_mock.await_count == 2
         assert store.get_room_cursor("tr_cache") == RoomCursor(created_ts=20_100, logical_event_id="$m_1")
         assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_0", "$m_1"]
 
         # Poll 4 (t=1036): refresh succeeds showing owner left -> skips $m_2 and advances cursor
         now_mono[0] += 1.0
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         assert read_state_mock.await_count == 3
         assert store.get_room_cursor("tr_cache") == RoomCursor(created_ts=20_200, logical_event_id="$m_2")
         assert [f.dedupe_key for f in store.list_due_firings()] == ["$m_0", "$m_1"]
@@ -2289,11 +2287,11 @@ async def test_source_access_rechecked_before_triage_and_delivery_for_room_messa
         patch("mindroom.reactive_triggers.service.evaluate_triage", new=triage_mock),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     triage_mock.assert_not_awaited()
     send_mock.assert_not_awaited()
-    firing = store.get_firing(1)
+    firing = store._get_firing(1)
     assert firing is not None
     assert firing.status == "skipped"
     assert firing.error_message == "source_room_not_joined"
@@ -2331,10 +2329,10 @@ async def test_cross_room_thread_tag_skipped_when_owner_leaves_watched_room(tmp_
     bot.client.room_get_state = AsyncMock(side_effect=_room_get_state)
     send_mock = AsyncMock()
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     send_mock.assert_not_awaited()
-    firing = store.get_firing(1)
+    firing = store._get_firing(1)
     assert firing is not None
     assert firing.status == "skipped"
     assert firing.error_message == "source_room_not_joined"
@@ -2392,9 +2390,9 @@ async def test_external_event_subscriber_revoked_during_retry_backoff_skips_retr
 
     # First attempt claims the firing, then transient Matrix send failure puts it into retry backoff
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=AsyncMock(return_value=None)):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
-    mid = store.get_firing(1)
+    mid = store._get_firing(1)
     assert mid is not None
     assert mid.status == "claimed"
     assert mid.attempt_count == 1
@@ -2406,10 +2404,10 @@ async def test_external_event_subscriber_revoked_during_retry_backoff_skips_retr
 
     send_mock = AsyncMock()
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     send_mock.assert_not_awaited()
-    after = store.get_firing(1)
+    after = store._get_firing(1)
     assert after is not None
     assert after.status == "skipped"
     assert after.error_message == "source_subscriber_revoked"
@@ -2480,10 +2478,10 @@ async def test_thread_tag_live_observation_delivers_when_owner_absent_from_lazy_
 
     send_mock = AsyncMock(return_value=SimpleNamespace(event_id="$delivered-lazy-1"))
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     send_mock.assert_awaited_once()
-    firing = store.get_firing(1)
+    firing = store._get_firing(1)
     assert firing is not None
     assert firing.status == "delivered"
     assert firing.matrix_event_id == "$delivered-lazy-1"
@@ -2491,7 +2489,7 @@ async def test_thread_tag_live_observation_delivers_when_owner_absent_from_lazy_
 
 @pytest.mark.asyncio
 async def test_drainer_skips_firing_whose_rule_uid_was_replaced(tmp_path: Path) -> None:
-    """If a firing row references an old rule_uid after trigger_id reuse, drain_due_firings_once skips it."""
+    """If a firing row references an old rule_uid after trigger_id reuse, _drain_due_firings_once skips it."""
     config, runtime_paths = _make_config(tmp_path)
     store = ReactiveTriggerStore(runtime_paths)
     bot = _make_fake_bot()
@@ -2513,10 +2511,10 @@ async def test_drainer_skips_firing_whose_rule_uid_was_replaced(tmp_path: Path) 
     )
     dispatch_mock = AsyncMock()
     with patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new=dispatch_mock):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     dispatch_mock.assert_not_awaited()
-    f = store.get_firing(1)
+    f = store._get_firing(1)
     assert f is not None
     assert f.status == "skipped"
     assert f.error_message == "rule_replaced"
@@ -2557,11 +2555,11 @@ async def test_claimed_retry_stops_when_manually_disabled_but_continues_when_onc
         return DispatchResult(status="delivered", matrix_event_id=f"$sent_{rule.trigger_id}")
 
     with patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", side_effect=_fake_dispatch):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     assert dispatched_ids == ["tr_once_retry"]
-    f_manual = store.get_firing(1)
-    f_once = store.get_firing(2)
+    f_manual = store._get_firing(1)
+    f_once = store._get_firing(2)
     assert f_manual is not None
     assert f_manual.status == "skipped"
     assert f_manual.error_message == "disabled_or_expired"
@@ -2603,11 +2601,11 @@ async def test_pre_triage_target_bot_check_and_policy_rate_limit_avoid_wasting_t
         patch("mindroom.reactive_triggers.service.evaluate_triage", new=triage_mock),
         patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new=dispatch_mock),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     triage_mock.assert_not_awaited()
     dispatch_mock.assert_not_awaited()
-    f_wait = store.get_firing(1)
+    f_wait = store._get_firing(1)
     r_wait = store.get_trigger("tr_once_wait")
     assert f_wait is not None
     assert f_wait.status == "pending"
@@ -2624,9 +2622,9 @@ async def test_pre_triage_target_bot_check_and_policy_rate_limit_avoid_wasting_t
         patch("mindroom.reactive_triggers.service.evaluate_triage", new=triage_mock),
         patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new=dispatch_mock),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     triage_mock.assert_awaited_once()
-    assert store.get_firing(1).status == "delivered"  # type: ignore[union-attr]
+    assert store._get_firing(1).status == "delivered"  # type: ignore[union-attr]
 
     # 2. Policy max_fires_per_hour=1 rate-limits a rule created with max_fires_per_hour=60 BEFORE triage
     rule_hi = _external_event_rule(
@@ -2643,12 +2641,12 @@ async def test_pre_triage_target_bot_check_and_policy_rate_limit_avoid_wasting_t
         patch("mindroom.reactive_triggers.service.evaluate_triage", new=triage_mock),
         patch("mindroom.reactive_triggers.service.dispatch_reactive_trigger", new=dispatch_mock),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     # Triage ran ONLY for deliv-p1; deliv-p2 was skipped pre-triage due to policy.max_fires_per_hour=1
     assert triage_mock.await_count == 1
-    assert store.get_firing(2).status == "delivered"  # type: ignore[union-attr]
-    f_rl = store.get_firing(3)
+    assert store._get_firing(2).status == "delivered"  # type: ignore[union-attr]
+    f_rl = store._get_firing(3)
     assert f_rl is not None
     assert f_rl.status == "skipped"
     assert f_rl.error_message == "rate_limited"
@@ -2698,7 +2696,7 @@ async def test_sync_is_non_blocking_and_drain_survives_sqlite_errors(tmp_path: P
     finally:
         await service.stop()
 
-    # Transient sqlite3.OperationalError during mark_delivered must not crash drain_due_firings_once
+    # Transient sqlite3.OperationalError during mark_delivered must not crash _drain_due_firings_once
     store.create_trigger(_external_event_rule("tr_sqlite_err"))
     store.enqueue_firing("tr_sqlite_err", "deliv-sq-1", _external_event("deliv-sq-1"))
     with (
@@ -2708,7 +2706,7 @@ async def test_sync_is_non_blocking_and_drain_survives_sqlite_errors(tmp_path: P
         ),
         patch.object(store, "mark_delivered", side_effect=sqlite3.OperationalError("database is locked")),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
 
 @pytest.mark.asyncio
@@ -2747,12 +2745,12 @@ async def test_target_access_checked_before_triage_and_claim_preserves_once_rule
         patch("mindroom.reactive_triggers.service.evaluate_triage", new=triage_mock),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     triage_mock.assert_not_awaited()
     send_mock.assert_not_awaited()
     for firing_id, trigger_id in ((1, "tr_once_triaged_left"), (2, "tr_once_plain_left")):
-        firing = store.get_firing(firing_id)
+        firing = store._get_firing(firing_id)
         rule = store.get_trigger(trigger_id)
         assert firing is not None
         assert firing.status == "skipped"
@@ -2800,11 +2798,11 @@ async def test_drain_refreshes_config_per_firing_and_after_triage(tmp_path: Path
 
     send_mock = AsyncMock(side_effect=_send_then_revoke)
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     send_mock.assert_awaited_once()
-    f1 = store.get_firing(1)
-    f2 = store.get_firing(2)
+    f1 = store._get_firing(1)
+    f2 = store._get_firing(2)
     assert f1 is not None
     assert f1.status == "delivered"
     assert f2 is not None
@@ -2831,10 +2829,10 @@ async def test_drain_refreshes_config_per_firing_and_after_triage(tmp_path: Path
         patch("mindroom.reactive_triggers.service.evaluate_triage", side_effect=_triage_then_revoke),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     send_mock.assert_not_awaited()
-    f3 = store.get_firing(3)
+    f3 = store._get_firing(3)
     r3 = store.get_trigger("tr_mid_triage")
     assert f3 is not None
     assert f3.status == "skipped"
@@ -2871,11 +2869,11 @@ async def test_corrupt_spec_json_fails_firing_without_blocking_healthy_firings(t
 
     send_mock = AsyncMock(return_value=SimpleNamespace(event_id="$delivered-healthy"))
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     send_mock.assert_awaited_once()
-    f_corrupt = store.get_firing(1)
-    f_healthy = store.get_firing(2)
+    f_corrupt = store._get_firing(1)
+    f_healthy = store._get_firing(2)
     assert f_corrupt is not None
     assert f_corrupt.status == "failed"
     assert f_corrupt.next_retry_at is None
@@ -2975,12 +2973,12 @@ async def test_cross_room_source_responder_auth_revocation_skips_room_message_an
         patch("mindroom.reactive_triggers.service.evaluate_triage", new=triage_mock),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     triage_mock.assert_not_awaited()
     send_mock.assert_not_awaited()
-    f_msg = store.get_firing(1)
-    f_tag = store.get_firing(2)
+    f_msg = store._get_firing(1)
+    f_tag = store._get_firing(2)
     assert f_msg is not None
     assert f_msg.status == "skipped"
     assert f_msg.error_message == "source_room_not_authorized"
@@ -3034,10 +3032,10 @@ async def test_cross_room_source_responder_pending_membership_retries_before_tri
 
     send_mock = AsyncMock()
     with patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
 
     send_mock.assert_not_awaited()
-    firing = store.get_firing(1)
+    firing = store._get_firing(1)
     assert firing is not None
     assert firing.status == "pending"
     assert firing.error_message == "source_membership_pending"
@@ -3167,7 +3165,7 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
     )
     snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, "@mindroom_research:localhost", "@mindroom_helper:localhost"])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     due = store.list_due_firings()
     by_trigger: dict[str, list[str]] = {}
@@ -3185,7 +3183,7 @@ async def test_include_bots_polling_and_dispatch_allow_other_mindroom_bot_and_bl
         patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send_mock),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     assert send_mock.await_count == 3
 
 
@@ -3253,10 +3251,10 @@ async def test_watch_room_filters_remote_counterparties_and_derives_denials(
         patch("mindroom.reactive_triggers.dispatch.read_room_state", room_state),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", send),
     ):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
         expected_ids = ["$other"] if skip_remote else ["$remote", "$other"]
         assert [firing.dedupe_key for firing in store.list_due_firings()] == expected_ids
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     sent = [stamped(call.args[2], call.kwargs["provenance"]) for call in send.await_args_list]
     assert [content[ORIGINAL_SENDER_KEY] for content in sent] == [CO_OWNER] * len(expected_ids)
     expected = [None] if skip_remote else [policy.derived().to_dict() if status == "active" else None, None]
@@ -3367,7 +3365,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
     )
     snapshot = _room_state_snapshot(_ROOM_A, [_OWNER, "@mindroom_research:localhost", "@renamed_helper:localhost"])
     with patch("mindroom.reactive_triggers.service.read_room_state", new=AsyncMock(return_value=snapshot)):
-        await service.poll_room_messages_once()
+        await service._poll_room_messages_once()
 
     due = store.list_due_firings()
     assert {firing.dedupe_key: set(firing.event.denied_capabilities) for firing in due} == {
@@ -3380,7 +3378,7 @@ async def test_include_bots_derives_only_trusted_managed_message_restrictions(tm
         patch("mindroom.reactive_triggers.dispatch.read_room_state", new=AsyncMock(return_value=snapshot)),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     by_key = {
         call.args[2][REACTIVE_TRIGGER_DEDUPE_KEY]: stamped(call.args[2], call.kwargs["provenance"])
         for call in send.await_args_list
@@ -3496,8 +3494,8 @@ async def test_watch_room_inherits_denials_from_attachment_only_matrix_message(
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
-    await service.poll_room_messages_once()
-    await service.drain_due_firings_once()
+    await service._poll_room_messages_once()
+    await service._drain_due_firings_once()
     sent = [call.kwargs["content"] for call in watcher.client.room_send.await_args_list]
     assert {content[REACTIVE_TRIGGER_DEDUPE_KEY]: content[TURN_RESTRICTIONS_KEY] for content in sent} == dict.fromkeys(
         result["attachment_event_ids"],
@@ -3596,8 +3594,8 @@ async def test_watch_room_inherits_denials_from_captioned_matrix_voice_message(
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
-    await service.poll_room_messages_once()
-    await service.drain_due_firings_once()
+    await service._poll_room_messages_once()
+    await service._drain_due_firings_once()
     watcher.client.room_send.assert_awaited_once()
     wake = watcher.client.room_send.await_args.kwargs["content"]
     assert wake[REACTIVE_TRIGGER_DEDUPE_KEY] == result["event_id"]

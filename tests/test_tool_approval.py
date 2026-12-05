@@ -22,7 +22,9 @@ from mindroom.approval import manager as approval_manager
 from mindroom.approval import transport as approval_transport
 from mindroom.approval.events import card_approvable
 from mindroom.approval.manager import (
+    ApprovalActionResult,
     ApprovalManager,
+    ToolApprovalTransportError,
     _ApprovalStartupSweep,
     _build_event_arguments,
     approval_card_store,
@@ -31,10 +33,8 @@ from mindroom.approval.manager import (
 )
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import (
-    ApprovalActionResult,
     MatrixApprovalAction,
     ToolApprovalScriptError,
-    ToolApprovalTransportError,
     _rules_may_ask,
     evaluate_tool_approval,
     handle_matrix_approval_action,
@@ -50,26 +50,22 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig
-from mindroom.entity_resolution import entity_identity_registry, mindroom_user_id
-from mindroom.event_journal import (
-    TIMEOUT_REASON,
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalContinuation,
-    ApprovalFailure,
+from mindroom.entity_resolution import entity_identity_registry
+from mindroom.event_journal.approval_calls import ApprovalCall
+from mindroom.event_journal.approval_cards import TIMEOUT_REASON, ApprovalCardReservation, terminal_content
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.identity import delivery_transaction_id
+from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
+from mindroom.event_journal.models import (
     DeliveryAcknowledgement,
-    DeliveryStage,
     DepartureSource,
     EventClass,
-    EventJournalStore,
     EventKind,
     InboundEvent,
     MatrixDelivery,
     UnreadableMatrixDelivery,
-    delivery_transaction_id,
 )
-from mindroom.event_journal.approval_cards import terminal_content
-from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
@@ -77,6 +73,8 @@ from mindroom.matrix.large_messages import (
 )
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_sources import ResponseSources
 from mindroom.tools import approved_egress as _approved_egress  # noqa: F401 - registers the approval exemption
 from mindroom.tools import config_manager as _config_manager  # noqa: F401 - registers the approval exemptions
@@ -277,7 +275,7 @@ async def test_deadline_sweep_starts_once_and_live_actions_do_not_wake_it(tmp_pa
     interval = approval_manager._DEADLINE_SWEEP_SECONDS
     try:
         with (
-            patch.object(approval_manager.asyncio, "sleep", gated_sleep),
+            patch.object(asyncio, "sleep", gated_sleep),
             patch.object(manager, "recover_cards_on_startup", new_callable=AsyncMock) as recover,
             patch.object(manager, "_worker", return_value=worker),
         ):
@@ -429,7 +427,7 @@ async def test_changed_device_recovery_finds_the_exact_terminal_approval_edit() 
         attempted=True,
         sending_device_id="OLDDEVICE",
     )
-    physical_content = approval_transport.build_matrix_edit_content(
+    physical_content = build_matrix_edit_content(
         "$approval-card",
         dict(claimed.payload),
     )
@@ -562,7 +560,7 @@ async def test_action_delivery_resolver_retries_an_unreadable_exact_card() -> No
     )
     transport = approval_transport_for_test(lambda name: router if name == "router" else None)
 
-    with pytest.raises(approval_transport.ToolApprovalTransportError, match="could not verify"):
+    with pytest.raises(ToolApprovalTransportError, match="could not verify"):
         await transport.resolve_approval_action_delivery("!room:localhost", "$approval")
 
 

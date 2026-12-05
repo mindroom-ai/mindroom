@@ -18,6 +18,8 @@ from mindroom.ai_runtime import (
     reply_ended_for_follow_up,
 )
 from mindroom.config.main import Config
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
+from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -46,11 +48,8 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.teams.members import BuiltTeam
 from mindroom.tool_jobs.execution import JobActor
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    detached_tool_scope,
-)
+from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
@@ -293,8 +292,8 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
     scopes: list[HistoryScope] = []
     native_scopes: list[HistoryScope] = []
     native_session_runs: list[list[Any]] = []
-    real_compaction_hook = loop_hooks.mid_turn_compaction_hook
-    real_native_hook = loop_hooks.native_compaction_after_turn_hook
+    real_compaction_hook = mid_turn_compaction_hook
+    real_native_hook = native_compaction_after_turn_hook
 
     def capture_compaction_hook(**kwargs: Any) -> BeforeRequestHook:  # noqa: ANN401
         scopes.append(kwargs["scope"])

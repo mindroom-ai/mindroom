@@ -21,10 +21,10 @@ from mindroom.history.runtime import (
     prepare_scope_history,
 )
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import append_compaction_chunk, read_chunk_basis, with_force_compaction
+from mindroom.history.storage import append_compaction_chunk, read_chunk_basis
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import CompactionSummaryOutputLimitError
-from mindroom.history.types import HistoryScope, HistoryScopeState
+from mindroom.history.types import HistoryScope, HistoryScopeState, with_force_compaction
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import Message
 from mindroom.llm.usage import MessageMetrics

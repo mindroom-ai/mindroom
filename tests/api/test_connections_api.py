@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from mindroom.api import config_lifecycle, connections, main, oauth
+from mindroom.api.app_state import app_state
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.matrix.state import MatrixState
 from mindroom.oauth import credential_lifecycle
@@ -359,7 +360,7 @@ def _read_profiles_as_running_agent(portal: dict[str, Any], monkeypatch: pytest.
     state = MatrixState()
     state.add_account("agent_general", "mindroom_general", None, domain="example.org", access_token="agent-token")  # noqa: S106
     save_matrix_state(state, portal["paths"])
-    monkeypatch.setattr(config_lifecycle.app_state(main.app), "room_bots", {"general": Mock(running=True)})
+    monkeypatch.setattr(app_state(main.app), "room_bots", {"general": Mock(running=True)})
 
 
 @pytest.mark.parametrize(

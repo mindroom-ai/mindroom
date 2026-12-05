@@ -494,7 +494,7 @@ def desktop_setup(
         load_desktop_session,
         save_desktop_session,
     )
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice  # noqa: PLC0415
+    from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
     if allow_agent is None:
         allow_agent = [typer.prompt("Agent name from the setup message").strip()]
@@ -642,7 +642,7 @@ async def _pair_desktop(
 ) -> str:
     from mindroom.desktop.pairing_client import send_desktop_pairing_claim  # noqa: PLC0415
     from mindroom.desktop.session import open_desktop_client  # noqa: PLC0415
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice  # noqa: PLC0415
+    from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
     controller = PinnedMatrixDevice(
         user_id=controller_user_id,
@@ -973,7 +973,7 @@ def _resolve_run_config(
         load_native_config,
         native_config_path,
     )
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice  # noqa: PLC0415
+    from mindroom.matrix.device_identity import PinnedMatrixDevice  # noqa: PLC0415
 
     try:
         config = load_native_config(native_config_path(storage_root))

@@ -10,7 +10,13 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, 
 
 from mindroom.config.tool_aliases import canonical_tool_name
 
-__all__ = ["AI_PURPOSES", "AIPolicyConfig", "AIPurpose", "AITagAllowlist", "AITags", "canonical_tool_name"]
+__all__ = [
+    "AI_PURPOSES",
+    "AIPolicyConfig",
+    "AIPurpose",
+    "AITagAllowlist",
+    "AITags",
+]
 
 AIPurpose = Literal["chat", "routing", "judgment", "summary", "memory", "embedding", "rerank", "speech", "ai_tool"]
 AI_PURPOSES: tuple[AIPurpose, ...] = get_args(AIPurpose)

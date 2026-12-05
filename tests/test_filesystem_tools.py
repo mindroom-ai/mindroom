@@ -31,11 +31,14 @@ from mindroom.custom_tools.filesystem import (
     _truncate_head,
     _truncate_line,
 )
+from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.path_safety import (
     _blocked_base_dir_message,
     format_path_for_output,
+    read_resolved_file,
     resolve_base_dir_path,
     split_search_pattern,
+    write_resolved_file,
 )
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -765,7 +768,7 @@ def _edit_after_both_read(
     results: Any,  # noqa: ANN401 - a multiprocessing queue.
 ) -> None:
     """Run in a child process as a sandbox request: edit ``path``, waiting after the read until the other has read."""
-    read = filesystem_module.read_resolved_file
+    read = read_resolved_file
 
     def read_then_wait(base: Path, resolved: Path) -> bytes:
         content = read(base, resolved)
@@ -780,7 +783,7 @@ def _edit_after_both_read(
 
 def _write_while_holding(base_dir: str, held: Any, release: Any) -> None:  # noqa: ANN401 - multiprocessing events.
     """Run in a child process as a sandbox request: write ``a.txt``, pausing inside the directory lock."""
-    write = filesystem_module.write_resolved_file
+    write = write_resolved_file
 
     def write_after_release(base: Path, resolved: Path, payload: bytes) -> None:
         held.set()
@@ -882,7 +885,7 @@ class TestEditFileConcurrency:
         file_access = "workspace" if where == "inside" else "unrestricted"
         first_read, contended = threading.Event(), threading.Event()
         free_mutexes: list[Path] = []
-        read, lock = filesystem_module.read_resolved_file, filesystem_module._primary_file_lock
+        read, lock = read_resolved_file, filesystem_module._primary_file_lock
 
         def read_then_wait(base: Path, resolved: Path) -> bytes:
             content = read(base, resolved)
@@ -985,7 +988,7 @@ class TestEditFileConcurrency:
         target.write_text("old\n")
         tools = FilesystemTools(base_dir=str(tmp_path))
         edit_read, write_waits = threading.Event(), threading.Event()
-        read, lock = filesystem_module.read_resolved_file, filesystem_module._primary_file_lock
+        read, lock = read_resolved_file, filesystem_module._primary_file_lock
 
         def read_then_wait(base: Path, resolved: Path) -> bytes:
             content = read(base, resolved)
@@ -1045,7 +1048,7 @@ class TestEditFileConcurrency:
             (tmp_path / name / "f.txt").write_text(f"{name}\n")
         tools = FilesystemTools(base_dir=str(tmp_path), in_sandbox_request=True)
         barrier = threading.Barrier(2)
-        read = filesystem_module.read_resolved_file
+        read = read_resolved_file
 
         def read_then_wait(base: Path, resolved: Path) -> bytes:
             content = read(base, resolved)
@@ -1092,7 +1095,7 @@ class TestWriteFile:
 def _use_ripgrep(monkeypatch: pytest.MonkeyPatch, ripgrep: bool) -> None:
     """Search with the installed ripgrep, skipping where there is none, or as if none were installed."""
     if not ripgrep:
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
     elif shutil.which("rg") is None:
         pytest.skip("ripgrep is not installed")
 
@@ -1244,7 +1247,7 @@ class TestGrep:
         for index in range(16):
             (tmp_path / f"big{index:02}.txt").write_text("needle " + "x" * size)
         reads: list[str] = []
-        real_read = path_safety_module.read_regular_file_within_root
+        real_read = read_regular_file_within_root
 
         def counting_read(root: Path, relative: Path, **kwargs: Any) -> bytes:  # noqa: ANN401
             reads.append(str(relative))
@@ -1604,7 +1607,7 @@ class TestGrep:
             f"printf '%s\\n' '{json.dumps({'type': 'match', 'data': match})}'\n",
         )
         fake_ripgrep.chmod(0o755)
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: str(fake_ripgrep))
+        monkeypatch.setattr(shutil, "which", lambda _name: str(fake_ripgrep))
         monkeypatch.setattr(filesystem_module, "_GREP_TIMEOUT_SECONDS", 1.0)
 
         started = time.monotonic()
@@ -2224,7 +2227,7 @@ class TestFindFiles:
         fake_rg = tmp_path / "rg"
         fake_rg.write_text("#!/bin/sh\nprintf 'shared/deep/match.txt\\0'\nexit 2\n")
         fake_rg.chmod(0o755)
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: str(fake_rg))
+        monkeypatch.setattr(shutil, "which", lambda _name: str(fake_rg))
         assert tools.find_files("**/*.txt") == "shared/deep/match.txt"
         fake_rg.write_text("#!/bin/sh\nexit 3\n")
         assert tools.find_files("**/*.txt") == "shared/deep/match.txt"
@@ -2239,7 +2242,7 @@ class TestFindFiles:
         planted_rg.chmod(0o755)
         with monkeypatch.context() as rel_patch:
             rel_patch.chdir(primary_cwd)
-            rel_patch.setattr(filesystem_module.shutil, "which", lambda _name: "relbin/rg")
+            rel_patch.setattr(shutil, "which", lambda _name: "relbin/rg")
             assert tools.find_files("**/*.txt") == "shared/deep/match.txt"
 
         # Workspace replaced by symlink during rg execution is rejected by post-flight confinement; pre-call returns Error.
@@ -2263,7 +2266,7 @@ class TestFindFiles:
         fake_rg = tmp_path / "rg"
         fake_rg.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nexec sleep 60\n")
         fake_rg.chmod(0o755)
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: str(fake_rg))
+        monkeypatch.setattr(shutil, "which", lambda _name: str(fake_rg))
         monkeypatch.setattr(filesystem_module, "_GREP_TIMEOUT_SECONDS", 1.0)
 
         started = time.monotonic()

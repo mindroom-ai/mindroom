@@ -59,15 +59,10 @@ from mindroom.timing import elapsed_ms_since, emit_timing_event
 from mindroom.tool_jobs.control import job_checkpoint
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority
 from mindroom.tool_system.call_record import record_call, tool_call_summary, tool_call_summary_only
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.declarations import is_ai_service_tool
 from mindroom.tool_system.progress import tool_progress_through
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    current_plugins,
-    get_detached_requester_context,
-    get_tool_runtime_context,
-    live_runtime_config,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, current_plugins, live_runtime_config
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_failure, record_tool_success
 from mindroom.tool_system.tool_environment import (
     ToolEnvironment,

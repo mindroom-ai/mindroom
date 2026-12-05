@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
 from tests.bot_helpers import unique_room_send_responses
 from tests.conftest import patch_response_runner_module, unwrap_extracted_collaborator

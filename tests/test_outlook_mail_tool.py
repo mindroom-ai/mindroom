@@ -689,7 +689,7 @@ def test_attachments_over_the_request_limit_are_refused_before_encoding(
     _workspace_file(tmp_path, "b.bin", b"x" * (2 * 1024 * 1024))
     tools, graph = _tools(tmp_path, monkeypatch, _Graph())
     encoded: list[int] = []
-    monkeypatch.setattr(outlook_mail.base64, "b64encode", lambda content: encoded.append(len(content)) or b"")
+    monkeypatch.setattr(base64, "b64encode", lambda content: encoded.append(len(content)) or b"")
 
     result = json.loads(
         tools.outlook_mail_send_message(

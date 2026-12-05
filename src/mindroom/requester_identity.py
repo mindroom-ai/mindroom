@@ -15,7 +15,7 @@ from mindroom.matrix.identity import (
 )
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
-from mindroom.private_storage.private_instance_identity import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable

@@ -28,6 +28,7 @@ from mindroom.scheduling.tasks import (
     get_scheduled_task,
     persist_scheduled_task_state,
     save_edited_scheduled_task,
+    scheduled_task_state_lock,
 )
 from tests.conftest import install_bots, make_matrix_client_mock, orchestrator_runtime_paths
 from tests.identity_helpers import entity_ids
@@ -736,7 +737,7 @@ async def test_restore_waits_for_an_edit_still_rescheduling_an_overdue_task(tmp_
     assert existing is not None
     edit_writing, finish_edit = _hold_writes(editor.client)
     restore_waiting = asyncio.Event()
-    lock = scheduling_runtime.scheduled_task_state_lock
+    lock = scheduled_task_state_lock
 
     def observed_lock(client: object, room_id: str, task_id: str) -> asyncio.Lock:
         restore_waiting.set()

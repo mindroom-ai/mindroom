@@ -21,7 +21,6 @@ from mindroom.constants import runtime_env_path
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialConflictError,
     OAuthCredentialContext,
-    OAuthCredentialUnreadableError,
     load_oauth_credentials_snapshot_sync,
     oauth_credential_generation,
     oauth_credentials_have_required_scopes,
@@ -31,6 +30,7 @@ from mindroom.oauth.credential_lifecycle import (
     refresh_oauth_credentials_sync,
     resolve_oauth_credential_context,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.providers import (
     OAuthConnectionRequired,
     OAuthProvider,
@@ -46,8 +46,9 @@ from mindroom.oauth.service import (
     OAUTH_RESET_REQUIRED_REASON,
     oauth_connection_required,
 )
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.dependencies import optional_dependency_environment
-from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import current_execution_identity
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping

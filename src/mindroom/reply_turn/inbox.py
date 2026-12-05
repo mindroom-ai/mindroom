@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.bot_runtime_view import RunPhase
-from mindroom.orchestration.runtime import request_task_cancel
+from mindroom.cancellation import request_task_cancel
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_shutdown_diagnostics import (
     ResponseShutdownPhase,

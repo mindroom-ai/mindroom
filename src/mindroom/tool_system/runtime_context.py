@@ -25,8 +25,6 @@ from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
-    current_budget_monitor,  # noqa: F401
-    current_requester_id,  # noqa: F401
     detached_requester_context,
     get_detached_requester_context,
     get_tool_runtime_context,
@@ -55,7 +53,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delegation.state import SubagentPersona
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import RunRequirement
     from mindroom.matrix.conversation_reads import ConversationReader
@@ -94,7 +92,6 @@ __all__ = [
     "emit_custom_event",
     "get_call_output_stream",
     "get_call_progress_sink",
-    "get_detached_requester_context",
     "get_tool_runtime_media_attachment",
     "get_worker_progress_pump",
     "list_tool_runtime_attachment_ids",

@@ -28,7 +28,7 @@ from mindroom.desktop.native_config import (
 from mindroom.desktop.native_host import _NativeDesktopHost
 from mindroom.desktop.native_protocol import NativeProtocolError, NativeRequest
 from mindroom.desktop.session import DesktopMatrixSession, load_desktop_session, save_desktop_session
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 if TYPE_CHECKING:
     from pathlib import Path

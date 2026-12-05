@@ -26,17 +26,14 @@ from mindroom.desktop.protocol import DesktopResponse
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system import sandbox_proxy
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import structured_tool_result
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
-from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.voice.openai_realtime_speech import pcm_to_wav
-from mindroom.workers.protocol import LeaseRequest
+from mindroom.workers.protocol import ExecuteResponse, LeaseRequest
 from tests.agent_tool_helpers import offered_function, run_offered, source_toolkit
 from tests.api.sandbox_runner_support import execute_call
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -58,7 +55,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.desktop.protocol import DesktopCommand
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -116,7 +113,7 @@ def worker_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[dic
         return httpx.Response(200, json=response.model_dump(mode="json"))
 
     monkeypatch.setattr(
-        sandbox_proxy.httpx,
+        httpx,
         "Client",
         lambda **kwargs: client_type(transport=httpx.MockTransport(execute), **kwargs),
     )
@@ -208,10 +205,10 @@ def test_a_plain_worker_call_answers_without_metadata(
     worker_requests: list[dict[str, object]],
 ) -> None:
     """A call that did not ask gets the answer it always got: no facts are collected for it or sent back."""
-    answers: list[sandbox_runner.ExecuteResponse] = []
+    answers: list[ExecuteResponse] = []
     execute = sandbox_runner._execute_request_inprocess
 
-    async def recording(call: sandbox_runner._ExecuteCall) -> sandbox_runner.ExecuteResponse:
+    async def recording(call: sandbox_runner._ExecuteCall) -> ExecuteResponse:
         answers.append(await execute(call))
         return answers[-1]
 
@@ -415,7 +412,7 @@ def test_a_plain_worker_call_whose_result_could_not_be_sent_fails_as_it_always_d
     answers: list[dict[str, object]] = []
     execute = sandbox_runner._execute_request_inprocess
 
-    async def recording(call: sandbox_runner._ExecuteCall) -> sandbox_runner.ExecuteResponse:
+    async def recording(call: sandbox_runner._ExecuteCall) -> ExecuteResponse:
         answer = await execute(call)
         answers.append(answer.model_dump(mode="json"))
         return answer

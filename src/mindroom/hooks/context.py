@@ -12,8 +12,8 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
-from mindroom.entity_resolution import mindroom_user_id
 from mindroom.logging_config import get_logger
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_protocols import SupportsClientConfigOrchestrator  # noqa: TC001
 from mindroom.tool_system.events import tool_args_chat_preview
@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.types import HistoryScope
+    from mindroom.hooks.types import HookMessageSender
     from mindroom.judgment.observation import JudgmentSummary
     from mindroom.llm.prompt_cache import PromptCacheStatus
     from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
@@ -69,7 +70,6 @@ if TYPE_CHECKING:
     from mindroom.turn_origin import TurnOrigin
 
     from .registry import HookRegistrySource
-    from .sender import HookMessageSender
     from .types import (
         BoundTurnRerunner,
         HookMatrixAdmin,

@@ -13,13 +13,8 @@ from mindroom.history.message_content import _IN_TURN_TRANSIENT_IMAGE_TRIGGER_BY
 from mindroom.history.run_checkpoint import CheckpointHooks
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, Image
-from mindroom.llm.messages import (
-    MEDIA_FOLLOW_UP_TEXT,
-    PRUNED_MEDIA_FOLLOW_UP_TEXT,
-    Message,
-    MessageMeta,
-    is_media_follow_up,
-)
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, PRUNED_MEDIA_FOLLOW_UP_TEXT, Message, is_media_follow_up
 from mindroom.llm.provider import DeferredTools
 from mindroom.loop_hooks import HookTurn, _prune_in_turn_tool_images_hook
 from mindroom.tool_system.tool_function import ToolValue

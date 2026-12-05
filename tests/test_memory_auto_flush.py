@@ -22,15 +22,16 @@ from mindroom.constants import (
     resolve_runtime_paths,
 )
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
+from mindroom.durable_write import write_json_file_durable
 from mindroom.history import session_runs
 from mindroom.hooks import EnrichmentItem, render_enrichment_block
 from mindroom.llm.errors import ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics
-from mindroom.memory import MemoryAutoFlushService, add_agent_memory, auto_flush, legacy_auto_flush
-from mindroom.memory.auto_flush import _MemoryAutoFlushWorker
-from mindroom.memory.functions import append_agent_daily_memory
+from mindroom.memory import auto_flush, legacy_auto_flush
+from mindroom.memory.auto_flush import MemoryAutoFlushService, _MemoryAutoFlushWorker
+from mindroom.memory.functions import add_agent_memory, append_agent_daily_memory
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
@@ -411,7 +412,7 @@ async def test_a_retry_after_a_failed_progress_write_never_writes_a_note_twice(
     session = _thread("t1")
     first = _run("r1", session, T0 + 10)
     _seed(config, session, [first])
-    real_write = auto_flush.write_json_file_durable
+    real_write = write_json_file_durable
     failed = False
 
     def first_progress_write_fails(path: Path, payload: object, **kwargs: object) -> None:

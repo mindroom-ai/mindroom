@@ -30,7 +30,7 @@ from mindroom.automations.steps import Ask, AutomationContext, Done, workspace_c
 from mindroom.automations.threads import automation_threads
 from mindroom.config.resolution import entity_timezone
 from mindroom.logging_config import get_logger
-from mindroom.memory import refresh_agent_memory_search, write_scope_markdown_file
+from mindroom.memory.file_backend import refresh_agent_memory_search, write_scope_markdown_file
 from mindroom.path_confinement import (
     open_directory_within_root,
     read_regular_file_within_root,

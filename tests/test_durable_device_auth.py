@@ -12,7 +12,8 @@ from nio.durable import RecordKind, SyncRecord
 from nio.durable.codec import restore_event
 from nio.durable.model import CryptoEvidence
 
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice, authenticated_sender_matches
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import authenticated_sender_matches
 
 
 @pytest.mark.parametrize("change", [None, "removed", "curve", "signing", "device", "sender", "blacklisted"])

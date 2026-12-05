@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +19,7 @@ from mindroom.shell import _bwrap, _seatbelt, local_sandbox, process, runner
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.environment import sandbox_command_environment
 from mindroom.shell.local_sandbox import LocalSandboxError, LocalSandboxPolicy
+from mindroom.shell.process import ManagedProcess
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_system.declarations import ConfigField, ToolValidationInfo
 from mindroom.tool_system.progress import structured_tool_result
@@ -346,7 +348,7 @@ async def test_sandbox_wraps_inside_managed_idle_launchers(tmp_path: Path, monke
         "prepare_local_sandbox",
         lambda *_: local_sandbox.PreparedLocalSandbox(wrapped, {}, None, lambda: cleanup.append(True)),
     )
-    monkeypatch.setattr(process.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(process, "_find_program", lambda *_: wrapped[0])
     monkeypatch.setattr(process, "_idle_launcher", lambda: "/idle/chrt")
     monkeypatch.setattr(process, "_idle_io_launcher", lambda: "/idle/ionice")
@@ -487,7 +489,7 @@ async def test_cancel_during_sandbox_preparation_releases_resources(
         return local_sandbox.PreparedLocalSandbox(["/not-launched"], {}, None, cleanup.set)
 
     monkeypatch.setattr(runner, "prepare_local_sandbox", prepare)
-    monkeypatch.setattr(runner.ManagedProcess, "spawn", spawn)
+    monkeypatch.setattr(ManagedProcess, "spawn", spawn)
     async with asyncio.TaskGroup() as group:
         task = group.create_task(
             runner.run_foreground(

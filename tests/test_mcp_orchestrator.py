@@ -12,7 +12,6 @@ import aiohttp
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom import orchestrator as orchestrator_module
 from mindroom.api import main as api_main
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
@@ -20,7 +19,12 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_runtime_paths
 from mindroom.integrations import unbind_integrations
 from mindroom.mcp.manager import MCPServerManager
-from mindroom.orchestration.config_updates import ConfigUpdatePlan, build_config_update_plan, configured_entity_names
+from mindroom.orchestration.config_updates import (
+    ConfigUpdatePlan,
+    build_config_update_plan,
+    catalog_change_restarts,
+    configured_entity_names,
+)
 from mindroom.orchestration.entity_fleet import EntityStartResults
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
@@ -812,7 +816,7 @@ async def test_unreferenced_mcp_catalog_change_does_not_absorb_later_changes(tmp
 
     with patch(
         "mindroom.orchestrator.catalog_change_restarts",
-        wraps=orchestrator_module.catalog_change_restarts,
+        wraps=catalog_change_restarts,
     ) as mock_restarts:
         for _ in range(2):
             await orchestrator._notify_mcp_catalog_change("demo")

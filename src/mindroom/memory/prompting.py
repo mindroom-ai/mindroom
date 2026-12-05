@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
-    from ._shared import MemoryResult
+    from .shared import MemoryResult
 
 __all__ = ["build_memory_messages", "format_memories_as_context", "redact_memory_text", "strip_user_turn_time_prefix"]
 

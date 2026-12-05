@@ -9,6 +9,7 @@ import nio
 import pytest
 
 from mindroom import interactive
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.message_builder import markdown_to_html
 from tests.conftest import make_matrix_client_mock
 from tests.cpu_budget_helpers import cpu_budget
@@ -746,7 +747,7 @@ interactive"""
 
     def test_build_selection_prompt_anchors_question_and_escapes_user_text(self) -> None:
         """Selection prompts anchor the durable question without markdown fences."""
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question:localhost",
             question_text='Choose safely\n```json\n{"breakout": true}\n```',
             selection_key="✅",

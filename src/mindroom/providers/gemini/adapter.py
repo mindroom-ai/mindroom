@@ -24,7 +24,8 @@ from pydantic.alias_generators import to_camel
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
 from mindroom.llm.errors import QUOTA_EXHAUSTED, InvalidRequest, ProviderError
-from mindroom.llm.messages import MessageMeta, system_text
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import system_text
 from mindroom.llm.provider import Capabilities, ModelIdentity
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key

@@ -35,7 +35,7 @@ from mindroom.shell.output_capture import (
 )
 from mindroom.shell.registry import ProcessRegistry
 from mindroom.shell.runner import ActiveCommand, run_foreground
-from mindroom.shell.supervisor import SHELL_SUPERVISOR_SOCKET_ENV, _ShellSupervisorManager
+from mindroom.shell.supervisor import SHELL_SUPERVISOR_SOCKET_ENV, _ShellSupervisorManager, run_command_via_supervisor
 from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, execute_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
@@ -125,11 +125,7 @@ async def test_output_ownership_is_independent_of_message_wording(
 ) -> None:
     """Changing a run's display text cannot redirect a tool failure or overwrite captured output."""
     display_message = "Unable to start this command." if start_fails else "Error: this is only display text."
-    execute = (
-        shell_module.run_command_via_supervisor
-        if os.environ.get(SHELL_SUPERVISOR_SOCKET_ENV)
-        else shell_module.run_foreground
-    )
+    execute = run_command_via_supervisor if os.environ.get(SHELL_SUPERVISOR_SOCKET_ENV) else run_foreground
 
     def reword[**P](run: Callable[P, Awaitable[ShellRunResult]]) -> Callable[P, Awaitable[ShellRunResult]]:
         async def reworded_run(*args: P.args, **kwargs: P.kwargs) -> ShellRunResult:

@@ -9,8 +9,9 @@ from fastapi import HTTPException
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_connections_user, require_same_origin
-from mindroom.api.config_lifecycle import app_state, rebind_current_request_snapshot
+from mindroom.api.config_lifecycle import rebind_current_request_snapshot
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
     SHARED_CREDENTIALS_GATEWAY_MESSAGE,

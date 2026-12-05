@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from mindroom.ai_policy import entity_ai_policy_scope
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
-from mindroom.history.compaction import ConversationChangedError, SummaryBudgetExceededError
+from mindroom.history.compaction import ConversationChangedError
 from mindroom.history.idle_compaction import (
     compact_idle_scope,
     fast_below_idle_threshold,
@@ -26,6 +26,7 @@ from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.session_context import load_scope_session, scope_session_database_path
 from mindroom.history.storage import remove_history_of_redacted_events
+from mindroom.history.summary_call import SummaryBudgetExceededError
 from mindroom.history.summary_fork import has_fork_frame, warm_frame_key
 from mindroom.history.types import HistoryScope
 from mindroom.llm.request_context import bind_llm_request_log_context

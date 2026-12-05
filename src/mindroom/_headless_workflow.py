@@ -24,7 +24,7 @@ from mindroom.approval.tool_approval import ToolApprovalDecision
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.custom_tools.workflow_peers import workflow_peer_engine_scope
 from mindroom.delegation.lifecycle import bind_child_run, running_child_run
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.file_locks import wait_for_exclusive_lock
 from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at

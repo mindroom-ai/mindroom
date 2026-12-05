@@ -16,6 +16,7 @@ import pytest
 from mindroom.failure_text import failure_text
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.invocation import (
     CallResult,
     ToolArgumentError,
@@ -23,7 +24,6 @@ from mindroom.tool_system.invocation import (
     ToolCallContext,
     ToolNext,
     client_tool_result,
-    current_tool_call,
     execute_tool_call,
     parse_tool_arguments,
     run_tool_call,

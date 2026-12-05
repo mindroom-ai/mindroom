@@ -42,6 +42,7 @@ from mindroom.delegation.workers import (
     subagent_sandbox_worker_key,
     validate_sandbox_target,
 )
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.messages import is_own_model_message
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import TokenCounts
@@ -49,9 +50,9 @@ from mindroom.logging_config import get_logger
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import utc_timestamp
-from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, JobAccessError
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
+from mindroom.tool_jobs.runtime import JobAccessError
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_execution_scope
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.worker_routing import parse_tool_execution_identity_payload
 from mindroom.workflow_runs.graph import redacted_title
 from mindroom.workflow_runs.limits import budget_exceeded

@@ -16,8 +16,8 @@ import pytest
 
 from mindroom.ai import ai_response
 from mindroom.approval.receipt_readers import approval_receipt_context
-from mindroom.config.agent import AgentPrivateConfig, ToolConfigEntry
-from mindroom.config.models import ModelConfig
+from mindroom.config.agent import AgentPrivateConfig
+from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks import EnrichmentItem

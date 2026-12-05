@@ -21,7 +21,7 @@ from starlette.requests import Request
 
 from mindroom import constants
 from mindroom.api import config_lifecycle
-from mindroom.api.app_state import ensure_app_state
+from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config, validate_config_with_runtime
@@ -343,7 +343,7 @@ def set_platform_auth(
     class _FakeClient:
         auth = _FakeAuth()
 
-    config_lifecycle.app_state(main.app).api_auth_state = auth.ApiAuthState(
+    app_state(main.app).api_auth_state = auth.ApiAuthState(
         runtime_paths=main._app_runtime_paths(main.app),
         settings=auth._ApiAuthSettings(
             supabase_url="https://supabase.example.com",
