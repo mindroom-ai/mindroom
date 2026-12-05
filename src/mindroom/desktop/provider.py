@@ -931,7 +931,6 @@ class PyAutoGuiDesktopProvider:
         state_id: str,
         target: KeyboardTarget,
         is_xpc_panel: bool,
-        fmt: str,
     ) -> Callable[[Callable[[], None]], None]:
         process_id = target.process_id
 
@@ -943,26 +942,13 @@ class PyAutoGuiDesktopProvider:
             if process_id is None:
                 before_deliver()
                 self._pyautogui.hotkey("command", "v")
-                return
-            try:
-                sent = self._accessibility.perform_menu_shortcut(
-                    app_id,
-                    state_id,
-                    ("command", "v"),
-                    target=replace(target, guard=before_deliver),
-                    is_xpc_panel=is_xpc_panel,
-                )
-            except AccessibilityMenuShortcutDisabledError as exc:
-                format_name = {"text": "plain-text", "md": "Markdown", "html": "HTML"}[fmt]
-                msg = (
-                    f"The app's Paste menu item is disabled; no {format_name} paste was sent. "
-                    "This can happen if the app hasn't been activated yet. "
-                    "If menu paste is needed, ask the user to bring the app to the front and re-observe."
-                )
-                if fmt != "text":
-                    msg += " Try format='text' only if formatting is optional and the target supports native text insertion."
-                raise AccessibilityError(msg) from exc
-            if not sent:
+            elif not self._accessibility.perform_menu_shortcut(
+                app_id,
+                state_id,
+                ("command", "v"),
+                target=replace(target, guard=before_deliver),
+                is_xpc_panel=is_xpc_panel,
+            ):
                 macos_input.keypress_background(
                     process_id,
                     target.input_window_id,
@@ -1046,12 +1032,23 @@ class PyAutoGuiDesktopProvider:
                         state_id=state_id,
                         target=observe(recipient),
                         is_xpc_panel=recipient.process_id != target.process_id,
-                        fmt=fmt,
                     ),
                 )
             except macos_paste.ClipboardChangedError as exc:
                 error = AccessibilityActionOutcomeUnknownError if exc.input_sent else AccessibilityError
                 raise error(str(exc)) from exc
+            except AccessibilityMenuShortcutDisabledError as exc:
+                plain_text_hint = (
+                    " Try format='text' only if formatting is optional and the target supports native text insertion."
+                )
+                rich_formats = {"md": ("Markdown", plain_text_hint), "html": ("HTML", plain_text_hint)}
+                format_name, hint = rich_formats.get(fmt, ("plain-text", ""))
+                msg = (
+                    f"The app's Paste menu item is disabled; no {format_name} paste was sent. "
+                    "This can happen if the app hasn't been activated yet. "
+                    f"If menu paste is needed, ask the user to bring the app to the front and re-observe.{hint}"
+                )
+                raise AccessibilityError(msg) from exc
         after = read_value() if before is not None and read_value is not None else None
         if before is None or after is None or after[0] != before[0] or after[1] == before[1]:
             msg = "Could not verify a change in the target editor after paste; the outcome is unknown."
@@ -1384,7 +1381,6 @@ class PyAutoGuiDesktopProvider:
         allow_xpc_panel: bool = False,
     ) -> None:
         if sys.platform == "darwin":
-            modifier_kwargs: dict[str, object] = {"modifiers": modifiers} if modifiers else {}
             if process_id is not None:
                 bg = self._background_pointer_target(
                     process_id,
@@ -1402,13 +1398,13 @@ class PyAutoGuiDesktopProvider:
                     window_id=bg.window_id,
                     window_rect=bg.window_rect,
                     check=bg.check,
-                    **modifier_kwargs,  # ty: ignore[invalid-argument-type]
+                    modifiers=modifiers,
                 )
                 if count > 1 or modifiers:
                     msg = "Background click events were posted to the app, but their effect is unverified."
                     raise BackgroundClickEffectUnverifiedError(msg)
             else:
-                macos_input.click(x, y, button=button, count=count, **modifier_kwargs)  # ty: ignore[invalid-argument-type]
+                macos_input.click(x, y, button=button, count=count, modifiers=modifiers)
             return
         held: list[str] = []
         pyautogui_modifiers = {"cmd": "command", "ctrl": "ctrl", "alt": "alt", "shift": "shift"}

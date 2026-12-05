@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
@@ -560,8 +561,9 @@ def test_macos_type_text_routes_apps_to_background_and_primary_screen_to_hid(
     assert pyautogui.calls == []
 
 
-def test_macos_unicode_events_use_utf16_lengths(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Emoji and non-ASCII text are posted without truncating surrogate pairs."""
+@pytest.mark.parametrize("focus_changes", [False, True])
+def test_macos_unicode_events_use_utf16_lengths(monkeypatch: pytest.MonkeyPatch, *, focus_changes: bool) -> None:
+    """Emoji are posted intact, and a focus change prevents the next event pair."""
     configured: list[tuple[bool, int, str]] = []
     posted: list[bool | str] = []
 
@@ -582,11 +584,21 @@ def test_macos_unicode_events_use_utf16_lengths(monkeypatch: pytest.MonkeyPatch)
     )
     monkeypatch.setitem(sys.modules, "Quartz", quartz)
 
-    first_chunk = "a" * 15
-    _type_macos_unicode(first_chunk + "🙂b", before_chunk=lambda: posted.append("guard"))
+    def guard() -> None:
+        posted.append("guard")
+        if focus_changes and len(posted) > 1:
+            msg = "focus changed"
+            raise DesktopProviderError(msg)
 
+    first_chunk = "a" * 15
+    with pytest.raises(DesktopProviderError, match="focus changed") if focus_changes else nullcontext():
+        _type_macos_unicode(first_chunk + "🙂b", before_chunk=guard)
+
+    expected_post_order: list[bool | str] = ["guard", True, False, "guard"]
+    if not focus_changes:
+        expected_post_order += [True, False]
     assert configured == [(True, 15, first_chunk), (False, 15, first_chunk), (True, 3, "🙂b"), (False, 3, "🙂b")]
-    assert posted == ["guard", True, False, "guard", True, False]
+    assert posted == expected_post_order
 
 
 def test_macos_capture_requires_screen_recording_permission(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1014,30 +1026,6 @@ def test_element_targeted_typing_checks_focus_before_keyboard_input(monkeypatch:
     assert guarded == ["focus"]
     assert pointer.calls == [("write", ("hello", 0.01))]
     assert accessibility.calls == []
-
-
-def test_unicode_stops_before_next_chunk_if_focus_changes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Text remaining after a focus change cannot reach a different field."""
-    posted = []
-    quartz = SimpleNamespace(
-        CGEventCreateKeyboardEvent=lambda _source, _code, down: {"down": down},
-        CGEventKeyboardSetUnicodeString=lambda event, _length, text: event.update(text=text),
-        CGEventPost=lambda _tap, event: posted.append(event),
-        kCGHIDEventTap=0,
-    )
-    monkeypatch.setitem(sys.modules, "Quartz", quartz)
-    guards = 0
-
-    def guard() -> None:
-        nonlocal guards
-        guards += 1
-        if guards > 1:
-            msg = "focus changed"
-            raise DesktopProviderError(msg)
-
-    with pytest.raises(DesktopProviderError, match="focus changed"):
-        _type_macos_unicode("a" * 15 + "🙂tail", before_chunk=guard)
-    assert [event["text"] for event in posted] == ["a" * 15, "a" * 15]
 
 
 def test_untargeted_macos_typing_stops_once_the_allowed_app_loses_keyboard_focus(
@@ -1468,12 +1456,12 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
     fallback_target = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
     monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx, **_kwargs: fallback_target)
 
-    bg_calls: list[tuple[int, int, int, str, int, int]] = []
+    bg_calls: list[tuple[int, int, int, str, int, int, tuple[str, ...]]] = []
     real_click_bg = macos_input.click_background
 
-    def spy_click_bg(pid: int, x: int, y: int, **kwargs: object) -> None:
-        bg_calls.append((pid, x, y, str(kwargs["button"]), int(kwargs["count"]), int(kwargs["window_id"])))
-        real_click_bg(pid, x, y, **kwargs)  # type: ignore[arg-type]
+    def spy_click_bg(pid: int, x: int, y: int, *, modifiers: tuple[str, ...] = (), **kwargs: object) -> None:
+        bg_calls.append((pid, x, y, str(kwargs["button"]), int(kwargs["count"]), int(kwargs["window_id"]), modifiers))
+        real_click_bg(pid, x, y, modifiers=modifiers, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr("mindroom.desktop.macos_input.click_background", spy_click_bg)
 
@@ -1487,7 +1475,7 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
 
     click_element()
 
-    assert bg_calls == [(42, 190, 140, "left", 1, 3)]
+    assert bg_calls == [(42, 190, 140, "left", 1, 3, ())]
     assert state.hid_posted == []
     assert state.pid_posted != []
 
@@ -1495,7 +1483,7 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
     state.pid_posted.clear()
     with pytest.raises(BackgroundClickEffectUnverifiedError, match="effect is unverified"):
         click_element(modifiers=("shift",))
-    assert bg_calls == [(42, 190, 140, "left", 1, 3)]
+    assert bg_calls == [(42, 190, 140, "left", 1, 3, ("shift",))]
     assert state.hid_posted == []
     assert state.pid_posted != []
 
