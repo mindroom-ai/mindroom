@@ -20,6 +20,7 @@ from mindroom.desktop import macos_capture, macos_input, macos_paste
 from mindroom.desktop.accessibility import (
     MAX_ACCESSIBILITY_ELEMENTS,
     AccessibilityActionOutcomeUnknownError,
+    AccessibilityBlockingSheetError,
     AccessibilityElement,
     AccessibilityError,
     AccessibilityState,
@@ -763,57 +764,6 @@ def test_click_element_calls_ax_scroll_to_visible_before_center_click_fallback(
     assert target.element.bounds == DesktopRect(100, 500, 200, 30)
 
 
-@pytest.mark.parametrize(
-    ("action", "before_scroll"),
-    [("click_element", False), ("scroll_element", False), ("click_element", True)],
-)
-def test_escape_around_scroll_to_visible_reports_actual_ax_progress(
-    monkeypatch: pytest.MonkeyPatch,
-    action: str,
-    before_scroll: bool,
-) -> None:
-    """Esc after a viewport mutation is partial even if no click or wheel event left the guard."""
-    backend, services, _ = _batched_backend()
-    services.attributes["button"].update(
-        role="AXRow",
-        position=SimpleNamespace(x=100, y=900),
-        size=SimpleNamespace(width=200, height=30),
-    )
-    services.actions["button"] = UserList(["AXScrollToVisible"])
-    state = backend.get_app_state(APP_ID)
-    services.multi_calls.clear()
-    services.action_hooks["button", "AXScrollToVisible"] = lambda: services.attributes["button"].update(
-        position=SimpleNamespace(x=100, y=500),
-    )
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
-    monkeypatch.setattr(PyAutoGuiDesktopProvider, "_mapped_display", Mock())
-    monkeypatch.setattr(
-        "mindroom.desktop.provider._macos_input_target",
-        lambda *_args, **_kwargs: (42, 88, state.window),
-    )
-
-    def send(_pid: int, x: int, y: int, *, check: Callable[[tuple[int, int]], None], **_kwargs: object) -> None:
-        check((x, y))
-        pytest.fail("Escape did not stop pointer input")
-
-    monkeypatch.setattr(macos_input, "click_background", send)
-    monkeypatch.setattr(macos_input, "scroll_background", send)
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
-    args = {"direction": "down", "pages": 1} if action == "scroll_element" else {}
-    with pytest.raises(UserInterruptedError) as exc:
-        getattr(provider, action)(
-            app_id=APP_ID,
-            state_id=state.state_id,
-            element_index=1,
-            is_interrupted=lambda: bool(services.multi_calls if before_scroll else services.performed_actions),
-            **args,
-        )
-    assert services.performed_actions == ([] if before_scroll else [("button", "AXScrollToVisible")])
-    assert exc.value.input_sent is not before_scroll
-    assert exc.value.action_outcome == ("not_sent" if before_scroll else "partial")
-
-
 @pytest.fixture
 def ax_receipt_bridge(
     monkeypatch: pytest.MonkeyPatch,
@@ -851,6 +801,9 @@ def ax_receipt_bridge(
 @pytest.mark.parametrize(
     ("action", "interrupt_at", "outcome"),
     [
+        ("click_element", "traversal", "not_sent"),
+        ("click_element", "scrolled", "partial"),
+        ("scroll_element", "scrolled", "partial"),
         ("click_element", "bounds", "partial"),
         ("scroll_element", "bounds", "partial"),
         ("click_element", "activation", "partial"),
@@ -874,7 +827,7 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
     args = {"direction": "down", "pages": 1} if action == "scroll_element" else {}
     command = _command(action, parameters={"app": APP_ID, "state_id": state.state_id, "element_index": 1, **args})
     post = Mock()
-    if interrupt_at != "bounds":
+    if interrupt_at in {"activation", "move"}:
         monkeypatch.setattr(sys, "platform", "darwin")
         monkeypatch.setattr(PyAutoGuiDesktopProvider, "_mapped_display", Mock())
         monkeypatch.setattr("mindroom.desktop.provider._macos_input_target", Mock(return_value=(42, 88, state.window)))
@@ -890,10 +843,18 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
 
     def scroll_to_visible() -> None:
         row["position"] = SimpleNamespace(x=100, y=500)
-        if interrupt_at == "bounds":
+        if interrupt_at in {"bounds", "scrolled"}:
             bridge._user_interrupted_event.set()
 
     services.action_hooks["button", "AXScrollToVisible"] = scroll_to_visible
+    if interrupt_at == "traversal":
+        read = services.AXUIElementCopyMultipleAttributeValues
+
+        def read_and_interrupt(*args: Any) -> tuple[int, list[object]]:  # noqa: ANN401
+            bridge._user_interrupted_event.set()
+            return read(*args)
+
+        monkeypatch.setattr(services, "AXUIElementCopyMultipleAttributeValues", read_and_interrupt)
     key = controller_journal_key(bridge.policy.controller)
     bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
     receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
@@ -901,7 +862,7 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
     assert not receipt.ok
     assert receipt.result.get("interrupted_by_user") is True, receipt
     assert receipt.result["action_outcome"] == outcome
-    assert services.performed_actions == [("button", "AXScrollToVisible")]
+    assert services.performed_actions == ([] if interrupt_at == "traversal" else [("button", "AXScrollToVisible")])
     assert post.call_count == (1 if interrupt_at == "move" else 0)
 
 
@@ -1796,9 +1757,9 @@ def test_blocking_sheet_refusal_tracks_keyboard_delivery(monkeypatch: pytest.Mon
     monkeypatch.setattr(macos_input, "type_text_background", type_chunks)
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     expected_outcome = "may be partial" if sent_chunks else "No input for this action was sent"
-    with pytest.raises(AccessibilityError, match=f"blocking sheet.*{expected_outcome}") as exc:
+    with pytest.raises(AccessibilityBlockingSheetError, match=f"blocking sheet.*{expected_outcome}") as exc:
         provider.type_text(app_id=APP_ID, state_id=state.state_id, element_index=1, text="first chunk, then second")
-    assert getattr(exc.value, "input_sent", None) is bool(sent_chunks)
+    assert exc.value.input_sent is bool(sent_chunks)
     assert services.attributes["button"]["value"] == ("first chunk" if sent_chunks else "draft")
 
 

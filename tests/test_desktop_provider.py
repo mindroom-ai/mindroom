@@ -150,6 +150,7 @@ class FakeAccessibilityBackend:
     menu_shortcut_result: bool = False
     menu_shortcut_xpc_flags: list[bool] = field(default_factory=list)
     element_bounds: DesktopRect | None = None
+    click_fallback: ElementActionTarget | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
     editor_values: dict[int | None, str] = field(default_factory=dict)
@@ -273,10 +274,10 @@ class FakeAccessibilityBackend:
         require_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> ElementActionTarget | None:
-        """Record semantic click and return ``None`` unless overridden."""
+        """Record semantic click and return the configured fallback, if any."""
         del require_fallback, is_interrupted
         self.calls.append(("click_element", (app_id, state_id, element_index)))
-        return None
+        return self.click_fallback
 
     def scroll_element(
         self,
@@ -1517,8 +1518,8 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
         bounds=DesktopRect(150, 120, 80, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx, **_kwargs: fallback_target)
+    fallback = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
+    accessibility.click_fallback = fallback
 
     bg_calls: list[tuple[int, int, int, str, int, int]] = []
     real_click_bg = macos_input.click_background
@@ -1538,28 +1539,19 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
     # When AXPress succeeds (backend returns None), zero pointer clicks are posted.
     bg_calls.clear()
     state.pid_posted.clear()
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx, **_kwargs: None)
+    accessibility.click_fallback = None
     provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
     assert bg_calls == []
     assert state.pid_posted == []
 
     # Bounds outside the validated window are rejected safely before posting input.
-    outside = replace(button, bounds=DesktopRect(850, 120, 80, 40))
-    monkeypatch.setattr(
-        accessibility,
-        "click_element",
-        lambda _app, _sid, _idx, **_kwargs: ElementActionTarget(outside, 42, window=accessibility.window, window_id=3),
-    )
+    accessibility.click_fallback = replace(fallback, element=replace(button, bounds=DesktopRect(850, 120, 80, 40)))
     with pytest.raises(DesktopProviderError, match="no clickable bounds"):
         provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
     assert bg_calls == []
 
     # Missing process_id is rejected explicitly so fallback never reaches a foreground screen click.
-    monkeypatch.setattr(
-        accessibility,
-        "click_element",
-        lambda _app, _sid, _idx, **_kwargs: ElementActionTarget(button, None, window=accessibility.window, window_id=3),
-    )
+    accessibility.click_fallback = replace(fallback, process_id=None)
     with pytest.raises(DesktopProviderError, match="without an application process"):
         provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
     assert bg_calls == []
@@ -1917,7 +1909,7 @@ def test_macos_embedded_xpc_sheet_uses_sheet_bounds_and_catches_bounds_drift(
         bounds=DesktopRect(260, 180, 120, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(
+    accessibility.click_fallback = ElementActionTarget(
         button,
         42,
         window=parent_rect,
@@ -1925,7 +1917,6 @@ def test_macos_embedded_xpc_sheet_uses_sheet_bounds_and_catches_bounds_drift(
         input_window_id=81441,
         allow_xpc_panel=True,
     )
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx, **_kwargs: fallback_target)
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="report.pdf", element_index=1)
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=1)
@@ -2067,7 +2058,7 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
         bounds=DesktopRect(260, 180, 120, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(
+    accessibility.click_fallback = ElementActionTarget(
         button,
         42,
         window=parent_rect,
@@ -2075,7 +2066,6 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
         input_window_id=200,
         allow_xpc_panel=False,
     )
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx, **_kwargs: fallback_target)
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hi")
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])
