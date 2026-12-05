@@ -2236,6 +2236,42 @@ def _create_sandbox_agent(
     )
 
 
+_MAX_PROMPT_TOOLKIT_FUNCTIONS = 8
+_MAX_PROMPT_ACTION_ENUM = 6
+_MAX_PROMPT_ACTION_CHARS = 48
+
+
+def _format_nested_function_summary(functions: Sequence[ToolFunction]) -> str:
+    """Summarize reachable registered function names (and concise action enums) for nested-only toolkits."""
+    unique: list[ToolFunction] = []
+    seen: set[str] = set()
+    for function in functions:
+        if function.name not in seen:
+            seen.add(function.name)
+            unique.append(function)
+    if not unique:
+        return ""
+    if len(unique) > _MAX_PROMPT_TOOLKIT_FUNCTIONS:
+        return f"{len(unique)} functions"
+    show_actions = len(unique) <= 2
+    parts: list[str] = []
+    for function in unique:
+        action_spec = ""
+        if show_actions and isinstance(properties := function.parameters.get("properties"), Mapping):
+            action_schema = properties.get("action")
+            enum = action_schema.get("enum") if isinstance(action_schema, Mapping) else None
+            if (
+                isinstance(enum, list)
+                and 1 <= len(enum) <= _MAX_PROMPT_ACTION_ENUM
+                and all(isinstance(item, str) for item in enum)
+            ):
+                joined = "|".join(enum)
+                if len(joined) <= _MAX_PROMPT_ACTION_CHARS:
+                    action_spec = f"(action={joined})"
+        parts.append(f"{function.name}{action_spec}")
+    return ", ".join(parts)
+
+
 def _append_tool_access_instructions(
     instructions: list[str],
     spec: AgentSpec,
@@ -2249,25 +2285,33 @@ def _append_tool_access_instructions(
         instructions.append(STANDARD_CLI_NOTE)
     code_mode = spec.model_functions.get("code_mode")
     has_code_mode = code_mode is not None and code_mode.registered_toolkit == "code_mode"
-    routes = partial(_nested_routes, tools=tools, monty=has_code_mode, cli=cli_shell)
     monty_route = "`code_mode` (use `search_tools()` and `describe_tool()`)"
+    route_names = {
+        (True, True): f"{monty_route} or `mindroom-agent python` in the shell",
+        (True, False): monty_route,
+        (False, True): "`mindroom-agent` in the shell",
+    }
     by_route: dict[str, list[str]] = {}
     unreachable = []
     for toolkit, functions in code_mode_only_functions.items():
-        monty_reachable, cli_reachable = routes(functions)
-        if monty_reachable and cli_reachable:
-            route = f"{monty_route} or `mindroom-agent python` in the shell"
-        elif monty_reachable:
-            route = monty_route
-        elif cli_reachable:
-            route = "`mindroom-agent` in the shell"
-        else:
+        grouped: dict[str, list[ToolFunction]] = {}
+        for fn in functions:
+            route = route_names.get(
+                (has_code_mode and code_mode_callable(fn, tools=tools), _standard_cli_reaches(fn, cli_shell=cli_shell)),
+            )
+            if route is not None:
+                grouped.setdefault(route, []).append(fn)
+        if not grouped:
             unreachable.append(toolkit)
             continue
         metadata = tools.get(toolkit)
         description = " ".join(metadata.description.split()) if metadata is not None else ""
-        row = f"- {toolkit} - {description}" if description else f"- {toolkit}"
-        by_route.setdefault(route, []).append(row)
+        for route, route_functions in grouped.items():
+            fn_summary = _format_nested_function_summary(route_functions)
+            label = f"{toolkit} [{fn_summary}]" if fn_summary else toolkit
+            row_description = description if len(route_functions) == len(functions) else ""
+            row = f"- {label} - {row_description}" if row_description else f"- {label}"
+            by_route.setdefault(route, []).append(row)
     instructions.extend(
         "\n".join((f"Discover and call these toolkits only through {route}:", *rows))
         for route, rows in by_route.items()

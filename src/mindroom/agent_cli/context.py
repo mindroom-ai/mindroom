@@ -12,7 +12,8 @@ __all__ = ["PYTHON_CLI_NOTE", "minimal_system_message"]
 
 PYTHON_CLI_NOTE = (
     "For 3+ calls or to filter large output, use `mindroom-agent python`: "
-    "`tool()`, `foreach()`, `parallel()`, `search_tools()`, and `describe_tool()` are pre-imported. "
+    "`tool()`, `foreach(items, fn)`, `parallel([fn1, fn2])` (zero-arg callables, e.g. `lambda: tool(...)`), "
+    "`search_tools()`, and `describe_tool()` are pre-imported. "
     'Example: `mindroom-agent python -c \'print(tool("toolkit.function", arg="value"))\'`. '
     "Copy the exact toolkit and function names from discovery. See `mindroom-agent python --help` for more."
 )

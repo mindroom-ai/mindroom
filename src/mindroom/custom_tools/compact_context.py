@@ -19,7 +19,6 @@ if TYPE_CHECKING:
 __all__ = ["CompactContextTools"]
 
 logger = get_logger(__name__)
-_MAX_FOCUS_CHARS = 1_000
 
 
 class CompactContextTools(Toolkit):
@@ -44,12 +43,12 @@ class CompactContextTools(Toolkit):
         """Compact context before the next model request.
 
         Args:
-            focus: What to preserve or omit in the summary (up to 1,000 characters).
+            focus: What to preserve or omit in the summary.
 
         """
         if focus is not None:
-            if not isinstance(focus, str) or len(focus.strip()) > _MAX_FOCUS_CHARS:
-                msg = f"focus must be a string of at most {_MAX_FOCUS_CHARS:,} characters."
+            if not isinstance(focus, str):
+                msg = "focus must be a string."
                 raise ValueError(msg)
             focus = focus.strip() or None
         runtime_context = get_tool_runtime_context()

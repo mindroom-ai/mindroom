@@ -40,16 +40,25 @@ async def test_view_file_path_delivers_image_in_one_call(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("file_access", ["workspace", "unrestricted"])
-async def test_view_file_path_outside_workspace_follows_file_access(tmp_path: Path, file_access: FileAccess) -> None:
-    """Unrestricted agents view any readable image; workspace agents keep the rejection."""
+@pytest.mark.parametrize("use_tilde", [False, True], ids=["absolute", "tilde"])
+async def test_view_file_path_outside_workspace_follows_file_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    file_access: FileAccess,
+    use_tilde: bool,
+) -> None:
+    """Unrestricted agents view outside and ~/... images; workspace agents reject both."""
     context = _tool_context(tmp_path, process_env={"MINDROOM_EXECUTION_MODE": "off"})
     workspace = tmp_path / "workspace"
+    tmp_home = tmp_path / "home"
     workspace.mkdir()
-    outside = tmp_path / "outside.png"
+    tmp_home.mkdir()
+    outside = tmp_home / "outside.png"
     outside.write_bytes(image_bytes())
+    monkeypatch.setenv("HOME", str(tmp_home))
     tools = AttachmentTools(tool_output_workspace_root=workspace, file_access=file_access)
     with tool_runtime_context(context):
-        result = await tools.view_file(path=str(outside))
+        result = await tools.view_file(path="~/outside.png" if use_tilde else str(outside))
     receipt = json.loads(result.content)
     if file_access == "workspace":
         assert not result.images

@@ -1394,6 +1394,9 @@ def test_python_help_is_available_inside_a_background_script(flag, capsys, monke
     assert "default 0, unlimited" in output.out
     assert "saves at most 8 MiB" in output.out
     assert "Pre-imported helpers:" in output.out
+    assert "foreach(items, fn, *, max_concurrent=None)" in output.out
+    assert "parallel([fn1, fn2], *, max_concurrent=None)" in output.out
+    assert "zero-arg callables" in output.out
     assert "shape(value, max_depth=3)" in output.out
     assert 'tool("kit", "fn", {"cached": False})' in output.out
     assert output.err == ""
