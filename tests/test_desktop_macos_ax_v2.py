@@ -871,6 +871,55 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["click_element", "scroll_element", "batch"])
+async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Re-observe after a native scroll, without using stale bounds or completing the pointer step."""
+    bridge, backend, services = ax_receipt_bridge
+    row = services.attributes["button"]
+    y = 100 if action == "click_element" else 900
+    row.update(role="AXRow", position=SimpleNamespace(x=100, y=y), size=SimpleNamespace(width=200, height=30))
+    services.actions["button"] = UserList(["AXScrollToVisible"])
+    state = backend.get_app_state(APP_ID)
+
+    def scroll_to_visible() -> None:
+        if action == "scroll_element":
+            row["position"] = SimpleNamespace(x=100, y=950)
+        else:
+            row.pop("size")
+
+    services.action_hooks["button", "AXScrollToVisible"] = scroll_to_visible
+    pointer = Mock(side_effect=pytest.fail.Exception("Unusable bounds must prevent pointer dispatch"))
+    pointer_method = "_click_point" if action == "click_element" else "_scroll_input"
+    monkeypatch.setattr(PyAutoGuiDesktopProvider, pointer_method, pointer)
+    parameters: dict[str, object] = {"app": APP_ID, "state_id": state.state_id, "observation": "tree"}
+    scroll_args = {"element_index": 1, "direction": "down", "pages": 1}
+    if action == "batch":
+        parameters["steps"] = [{"action": "scroll_element", **scroll_args}]
+    else:
+        parameters.update({"element_index": 1} if action == "click_element" else scroll_args)
+    command = _command(action, parameters=parameters)
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    prepared = bridge._prepare_command(command, key)
+    execution = await bridge._execute_safely(prepared, key)
+    receipt = await bridge._execution_response(command, execution, prepared.mode, key)
+
+    assert receipt.ok, receipt
+    assert receipt.result["action_outcome"] == "partial"
+    assert receipt.result["action_completed"] is False
+    assert "AX scrolling succeeded" in str(receipt.result["warning"])
+    assert receipt.result["state_id"] != state.state_id
+    if action == "batch":
+        assert receipt.result["completed_steps"] == 0
+    pointer.assert_not_called()
+    assert services.performed_actions == [("button", "AXScrollToVisible")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("action", "pages_sent"),
     [("scroll_element", 0), ("scroll_element", 1), ("perform_action", 0)],
@@ -1201,6 +1250,56 @@ def test_select_text_via_ax_selected_text_range_and_security_guards(
     _, attr, selected_range = services.set_attribute_calls[-1]
     assert attr == "AXSelectedTextRange"
     assert (selected_range.value.location, selected_range.value.length) == (163, 14)  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["select_text", "set_value"])
+@pytest.mark.parametrize("after_focus", [False, True], ids=["during-targeting", "after-focus"])
+async def test_ax_text_action_honors_escape_before_writing(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    after_focus: bool,
+) -> None:
+    """Esc skips text writes and distinguishes no input from a focus-only partial action."""
+    bridge, backend, services = ax_receipt_bridge
+    monkeypatch.setattr(bridge._escape_monitor, "start", lambda: True)
+    services.attributes["button"].update(role="AXTextField", settable=True)
+    services.settable_attributes["button"] = {"value", "focused", "AXSelectedTextRange"}
+    state = backend.get_app_state(APP_ID)
+    services.set_attribute_calls.clear()
+    if not after_focus:
+        services.collection_hook = lambda _count: bridge._on_physical_escape()
+    elif action == "set_value":
+        services.action_hooks["button", "AXPress"] = bridge._on_physical_escape
+    else:
+        write = services.AXUIElementSetAttributeValue
+
+        def write_then_escape(reference: object, attribute: str, value: object) -> int:
+            result = write(reference, attribute, value)
+            if attribute == services.kAXFocusedAttribute:
+                bridge._on_physical_escape()
+            return result
+
+        monkeypatch.setattr(services, "AXUIElementSetAttributeValue", write_then_escape)
+
+    args = {"text": "draft"} if action == "select_text" else {"value": "updated"}
+    command = _command(action, parameters={"app": APP_ID, "state_id": state.state_id, "element_index": 1, **args})
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+
+    assert isinstance(receipt, DesktopResponse)
+    assert not receipt.ok
+    assert receipt.result == {
+        "interrupted_by_user": True,
+        "requires_requery": True,
+        "action": action,
+        "action_outcome": "partial" if after_focus else "not_sent",
+    }
+    assert services.performed_actions == ([("button", "AXPress")] if after_focus and action == "set_value" else [])
+    expected_writes = [("button", "focused", True)] if after_focus and action == "select_text" else []
+    assert services.set_attribute_calls == expected_writes
 
 
 @pytest.mark.parametrize("drift", ["value", "identifier", "replacement", "disabled", "secure", "window"])
