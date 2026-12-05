@@ -879,6 +879,7 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
 ) -> None:
     """Re-observe after a native scroll, without using stale bounds or completing the pointer step."""
     bridge, backend, services = ax_receipt_bridge
+    bridge.grant_control()
     row = services.attributes["button"]
     y = 100 if action == "click_element" else 900
     row.update(role="AXRow", position=SimpleNamespace(x=100, y=y), size=SimpleNamespace(width=200, height=30))
@@ -895,7 +896,7 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
     pointer = Mock(side_effect=pytest.fail.Exception("Unusable bounds must prevent pointer dispatch"))
     pointer_method = "_click_point" if action == "click_element" else "_scroll_input"
     monkeypatch.setattr(PyAutoGuiDesktopProvider, pointer_method, pointer)
-    parameters: dict[str, object] = {"app": APP_ID, "state_id": state.state_id, "observation": "tree"}
+    parameters: dict[str, object] = {"app": APP_ID, "state_id": state.state_id}
     scroll_args = {"element_index": 1, "direction": "down", "pages": 1}
     if action == "batch":
         parameters["steps"] = [{"action": "scroll_element", **scroll_args}]
@@ -904,7 +905,7 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
     command = _command(action, parameters=parameters)
     key = controller_journal_key(bridge.policy.controller)
     bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
-    prepared = bridge._prepare_command(command, key)
+    prepared = replace(bridge._prepare_command(command, key), mode="tree")
     execution = await bridge._execute_safely(prepared, key)
     receipt = await bridge._execution_response(command, execution, prepared.mode, key)
 
@@ -912,7 +913,7 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
     assert receipt.result["action_outcome"] == "partial"
     assert receipt.result["action_completed"] is False
     assert "AX scrolling succeeded" in str(receipt.result["warning"])
-    assert receipt.result["state_id"] != state.state_id
+    assert receipt.result["state"]["state_id"] != state.state_id
     if action == "batch":
         assert receipt.result["completed_steps"] == 0
     pointer.assert_not_called()
