@@ -35,7 +35,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.providers.registry import model_token_counter
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
-from mindroom.tool_jobs.execution import _detached, _wait_mode, approval_can_run_as_job
+from mindroom.tool_jobs.execution import _detached, approval_can_run_as_job, wait_mode
 from mindroom.tool_jobs.execution_authority import JobCall, JobTool
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
@@ -1327,7 +1327,7 @@ def test_compact_context_stays_in_loop_and_detached_job_clears_compaction_reques
     runtime_context = _member_runtime_context(config, runtime_paths)
 
     assert approval_can_run_as_job(function, tool) is False
-    assert _wait_mode(job_tool, depth=0, context=runtime_context) == "native"
+    assert wait_mode(job_tool, depth=0, context=runtime_context) == "native"
 
     live_requests: dict[HistoryScope, str | None] = {_AGENT_SCOPE: "Stay focused"}
     job_call = JobCall(

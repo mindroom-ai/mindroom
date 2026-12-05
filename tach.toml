@@ -14767,6 +14767,20 @@ visibility = [
     "mindroom.matrix_rtc.call_tools",
 ]
 
+# Plugin tests inspect how a tool's wait mode is classified.
+[[interfaces]]
+from = ["mindroom.tool_jobs.execution"]
+expose = [
+    "JobActor",
+    "agent_tool_middleware",
+    "approval_can_run_as_job",
+    "assembled_job_tools",
+    "job_definitions_hook",
+    "offered_definitions",
+    "wait_mode",
+    "with_job_admission",
+]
+
 [[modules]]
 path = "mindroom.tool_jobs.consumption"
 depends_on = [

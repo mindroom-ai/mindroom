@@ -168,7 +168,7 @@ def _is_background_job_excluded(tool: JobTool, context: ToolRuntimeContext) -> b
     )
 
 
-def _wait_mode(
+def wait_mode(
     tool: JobTool,
     *,
     depth: int,
@@ -284,7 +284,7 @@ def _definition_projector(actor: JobActor) -> DefinitionProjector:
     managed = {
         name: _default_wait(tool.function)
         for name, tool in actor.tools.items()
-        if _wait_mode(tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only) == "managed"
+        if wait_mode(tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only) == "managed"
         and tool.function.offer_background_after
     }
     descriptions = {
@@ -348,7 +348,7 @@ async def _admit(actor: JobActor, inner: Sequence[ToolMiddleware], call: ToolCal
         job_checkpoint()
         check_current_execution_authority()
         return await _run_here(call_next, call.arguments, unassembled=job_call is None)
-    mode = _wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
+    mode = wait_mode(job_call.tool, depth=actor.depth, context=scope.context, inline_only=actor.inline_only)
     if job_approval and mode != "managed":
         raise ValueError(_UNASKABLE)
     background_after = _wait_budget(call, mode=mode, depth=actor.depth, inline_only=actor.inline_only)
@@ -712,5 +712,6 @@ __all__ = [
     "assembled_job_tools",
     "job_definitions_hook",
     "offered_definitions",
+    "wait_mode",
     "with_job_admission",
 ]

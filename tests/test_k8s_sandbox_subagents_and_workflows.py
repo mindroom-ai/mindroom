@@ -61,7 +61,7 @@ from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.response_turn import ResponseTurnContext
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.tool_jobs.execution import _wait_mode, agent_tool_middleware, offered_definitions
+from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definitions, wait_mode
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
@@ -2056,7 +2056,7 @@ async def test_sandbox_subagent_tool_jobs_enforces_live_revocation_inline(
         ):
             with tool_runtime_context(child_context):
                 shell_tool = child_build.tool_jobs.tools["run_shell_command"]
-                assert _wait_mode(shell_tool, depth=0, context=child_context, inline_only=True) == "inline"
+                assert wait_mode(shell_tool, depth=0, context=child_context, inline_only=True) == "inline"
                 projected = offered_definitions(
                     depth0_build.tool_jobs,
                     PreparedTools(functions=depth0_build.spec.functions).specs(),

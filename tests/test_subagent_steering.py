@@ -25,7 +25,7 @@ from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, MessageMeta, _is_parent_steering_message
 from mindroom.llm.runs import RunRecord, RunStatus
-from mindroom.tool_jobs.execution import _wait_mode
+from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.execution_authority import JobTool
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
@@ -339,7 +339,7 @@ async def test_steering_scope_live_grant_and_native_schema(tmp_path: Path, monke
         toolkit = DelegateTools("leader", conversation.paths, config, tmp_path, _IDENTITY, calls_as_jobs=True)
         function = next(f for f in adapt_toolkit(toolkit, key="delegate").functions if f.name == "steer_subagent")
         job_tool = JobTool(function=function, toolkit=toolkit, authority={})
-        assert _wait_mode(job_tool, depth=0, context=context) == "native"
+        assert wait_mode(job_tool, depth=0, context=context) == "native"
         assert set(function.parameters["properties"]) == {"subagent_id", "message"}
         for depth, owner, jobs in [
             (1, _IDENTITY, True),
