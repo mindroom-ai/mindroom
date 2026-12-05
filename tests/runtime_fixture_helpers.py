@@ -14,7 +14,7 @@ import nio
 
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.event_journal import ConversationPage
+from mindroom.event_journal.models import ConversationPage
 from mindroom.matrix.relation_lookup import RelationLookup
 from tests.identity_helpers import persist_entity_accounts
 
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import RelationView
+    from mindroom.event_journal.views import RelationView
     from mindroom.matrix.conversation_reads import ConversationReader
 
 

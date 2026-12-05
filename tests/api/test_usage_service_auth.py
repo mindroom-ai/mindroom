@@ -15,6 +15,7 @@ from structlog.testing import capture_logs
 
 from mindroom import constants
 from mindroom.api import config_lifecycle, main
+from mindroom.api.app_state import app_state
 from mindroom.api.usage_export import UsageExportRunner
 from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.session_storage.agent_storage import prepare_conversation_database
@@ -105,7 +106,7 @@ def _initialize_usage_runtime(
 def _install_manual_export_runner(client: TestClient) -> tuple[UsageExportRunner, ManualExportWorkers]:
     workers = ManualExportWorkers()
     runner = UsageExportRunner(start_worker=workers.start)
-    state = config_lifecycle.app_state(client.app)
+    state = app_state(client.app)
     if state.usage_export_runner is not None:
         state.usage_export_runner.close()
     state.usage_export_runner = runner
@@ -282,7 +283,7 @@ def test_usage_export_prepares_and_returns_real_daily_report(
         cached = client.get("/api/usage/export", params={"include_daily": "true"}, headers=headers)
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert ready.status_code == 200
     assert ready.headers["cache-control"] == "no-store"
@@ -365,7 +366,7 @@ def test_usage_export_sanitizes_failed_committed_configuration(
         )
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert response.status_code == 503
     assert response.content == b""
@@ -504,7 +505,7 @@ def test_dashboard_and_service_routes_share_preparation_and_cache(
         service_ready = client.get("/api/usage/export", headers=service_headers)
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert dashboard_ready.status_code == 200
     assert service_ready.status_code == 200
@@ -546,7 +547,7 @@ def test_usage_export_omits_daily_breakdown_by_default(
         response = client.get("/api/usage/export", headers=headers)
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert response.status_code == 200
     assert "daily_breakdown" not in response.json()
@@ -579,7 +580,7 @@ def test_usage_export_failure_is_content_free_and_temporarily_cached(
             repeated_failure = client.get("/api/usage/export", headers=headers)
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert first_failure.status_code == 503
     assert first_failure.content == b""
@@ -609,7 +610,7 @@ def test_usage_export_worker_start_failure_returns_immediate_cached_503(
         raise RuntimeError(sensitive_value)
 
     runner = UsageExportRunner(start_worker=fail_start, clock=lambda: now)
-    config_lifecycle.app_state(client.app).usage_export_runner = runner
+    app_state(client.app).usage_export_runner = runner
     try:
         with capture_logs() as logs:
             first = client.get("/api/usage/export", headers=headers)
@@ -618,7 +619,7 @@ def test_usage_export_worker_start_failure_returns_immediate_cached_503(
             retried = client.get("/api/usage/export", headers=headers)
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert first.status_code == 503
     assert first.content == b""
@@ -649,6 +650,6 @@ def test_usage_export_authentication_precedes_start_and_cache_access(
         ready = client.get("/api/usage/export", headers=headers)
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert ready.status_code == 200

@@ -33,6 +33,7 @@ import mindroom.knowledge.refresh_runner as knowledge_refresh_runner
 from mindroom import file_locks
 from mindroom.config.knowledge import KnowledgeGitConfig
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
+from mindroom.git_invocation import hardened_git_env
 from mindroom.github_app_auth import GitHubAppTokenProvider
 from mindroom.knowledge.file_listing import knowledge_files_from_relative_paths
 from mindroom.knowledge.git_source import GitKnowledgeSource, GitSyncResult
@@ -1673,7 +1674,7 @@ async def test_git_sync_does_not_run_automatic_maintenance(
     if advance_remote:
         await commit("updated")
     trace = tmp_path / "git-trace.jsonl"
-    real_hardened_git_env = knowledge_git_source_module.hardened_git_env
+    real_hardened_git_env = hardened_git_env
 
     def _traced_git_env(*args: object, **kwargs: object) -> dict[str, str]:
         # Knowledge Git never inherits trace variables, so add one explicitly.
@@ -2201,7 +2202,7 @@ async def test_run_git_timeout_kills_subprocess_and_raises_runtime_error(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(asyncio, "wait_for", _fake_wait_for)
     monkeypatch.setattr(
-        knowledge_git_source_module.os,
+        os,
         "killpg",
         lambda process_group_id, sig: signalled_groups.append((process_group_id, sig)),
     )
@@ -2247,7 +2248,7 @@ async def test_run_git_tolerates_a_group_holding_only_the_exited_leader(
         raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
-    monkeypatch.setattr(knowledge_git_source_module.os, "killpg", _refuse_zombie_group)
+    monkeypatch.setattr(os, "killpg", _refuse_zombie_group)
 
     assert await manager.git_source._run_git(["status"]) == "ok"
 
@@ -2335,7 +2336,7 @@ async def test_run_git_cancellation_kills_subprocess(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
     monkeypatch.setattr(
-        knowledge_git_source_module.os,
+        os,
         "killpg",
         lambda process_group_id, sig: signalled_groups.append((process_group_id, sig)),
     )

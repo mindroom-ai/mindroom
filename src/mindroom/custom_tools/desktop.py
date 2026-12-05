@@ -25,6 +25,7 @@ from mindroom.desktop.configuration import (
 from mindroom.desktop.credentials import load_desktop_credentials
 from mindroom.desktop.input import (
     CLICK_MODIFIERS,
+    DESKTOP_SAFE_KEYS,
     DESKTOP_SCROLL_DIRECTIONS,
     PASTE_FORMATS,
 )
@@ -37,7 +38,6 @@ from mindroom.desktop.protocol import (
     DESKTOP_CONTROL_ACTIONS,
     DESKTOP_FILE_ACTIONS,
     DESKTOP_GUI_CONTROL_ACTIONS,
-    DESKTOP_SAFE_KEYS,
     MAX_BATCH_STEP_WAIT_MS,
     MAX_BATCH_STEPS,
     MAX_BATCH_TOTAL_WAIT_MS,
@@ -62,8 +62,8 @@ from mindroom.desktop.protocol import (
 from mindroom.llm.media import Image
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.output_files import ToolOutputFileHandled  # noqa: TC001 - runtime tool annotation
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.desktop.client import DeviceCapabilities
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 

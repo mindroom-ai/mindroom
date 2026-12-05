@@ -14,7 +14,7 @@ from mindroom import background_tasks
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, AgentThreadExportConfig
 from mindroom.config.main import Config
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.identity import MatrixID
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity

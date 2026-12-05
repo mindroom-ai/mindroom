@@ -24,7 +24,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import config_lifecycle, tailnet_ssh_gateway
 from mindroom.api import main as api_main
 from mindroom.api import workers as workers_api
-from mindroom.api.app_state import ensure_app_state
+from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.tailnet_ssh_gateway import (
     _PORT_ENV,
     _TOKEN_ENV,
@@ -150,7 +150,7 @@ def _stored_link(api_app: FastAPI) -> Link:
 
 
 def _status(api_app: FastAPI) -> GatewayStatus | None:
-    return config_lifecycle.app_state(api_app).tailnet_ssh_status
+    return app_state(api_app).tailnet_ssh_status
 
 
 def _unload_config(api_app: FastAPI) -> None:
@@ -294,7 +294,7 @@ def test_connect_answers_endpoint_or_refusal_detail(
     assert (admitted.status_code, admitted.json()) == (200, {"host": "10.0.0.5", "port": 2222})
     assert (refused.status_code, refused.json()) == (409, {"detail": "x"})
     config, paths = config_lifecycle.read_app_committed_runtime_config(api_app)
-    state = config_lifecycle.app_state(api_app)
+    state = app_state(api_app)
     for read, *parameters in calls:
         assert callable(read)
         assert read() == (config, paths)
@@ -422,7 +422,7 @@ def test_an_unready_primary_answers_503_before_it_reads_a_body(
     """An invalid config blocks admission before parsing, but authenticated status still validates its body."""
     _unload_config(api_app)
     unloaded = client.post(path, headers=AUTH, content=body)
-    config_lifecycle.app_state(api_app).tailnet_ssh_status = None
+    app_state(api_app).tailnet_ssh_status = None
     off = client.post(path, headers=AUTH, content=body)
 
     expected = (
@@ -443,7 +443,7 @@ def test_routes_answer_503_once_tailnet_ssh_is_off(
     body: dict[str, object] | None,
 ) -> None:
     """An app whose listener has stopped keeps no report, so its routes serve nothing."""
-    config_lifecycle.app_state(api_app).tailnet_ssh_status = None
+    app_state(api_app).tailnet_ssh_status = None
 
     response = client.request(method, path, headers=AUTH, json=body)
 
@@ -457,7 +457,7 @@ async def test_listener_is_off_without_token_and_refuses_the_api_port(
     unused_tcp_port_factory: Callable[[], int],
 ) -> None:
     """The listener serves only while the primary has the gateway's token, and never on another listener's port."""
-    config_lifecycle.app_state(api_app).tailnet_ssh_status = None
+    app_state(api_app).tailnet_ssh_status = None
     port, api_port = unused_tcp_port_factory(), unused_tcp_port_factory()
 
     def listener(**env: str) -> Any:  # noqa: ANN401
@@ -580,7 +580,7 @@ async def test_both_maintenance_paths_keep_ssh_workers_after_failed_reload(
     computer_sessions = ComputerSessionStore()
     # A viewer whose stream is open holds its worker, which `authorized_target` names "worker".
     computer_sessions.create(authorized_target()).stream = asyncio.Event()
-    config_lifecycle.app_state(api_app).computer_sessions = computer_sessions
+    app_state(api_app).computer_sessions = computer_sessions
     held = ["touch:" + key for key in sorted(("worker", _ALICE_MINE_KEY))]
     actions: list[str] = []
     stop_event = asyncio.Event()

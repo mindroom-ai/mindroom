@@ -14,6 +14,7 @@ from mindroom.reply_lifecycle import (
     ClaimContext,
     ClaimRequest,
     FenceApproval,
+    NoteKind,
     Outcome,
     Reply,
     ReplyState,
@@ -26,7 +27,7 @@ from mindroom.reply_lifecycle import (
     WriteFacts,
     WriteStage,
 )
-from mindroom.reply_presentation import NoteKind, note_segment
+from mindroom.reply_presentation import note_segment
 from mindroom.reply_scope import interrupted_end
 from mindroom.response_sources import ResponseSources
 

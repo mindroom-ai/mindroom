@@ -12,7 +12,7 @@ from time import time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from mindroom.llm.messages import ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts
 from mindroom.providers.names import ROUTE_PROVIDERS
 

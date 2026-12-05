@@ -15,7 +15,7 @@ from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.opening import OpenEventJournal
 from mindroom.history.types import HistoryScope
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.reply_turn.request import ResponseRequest
     from mindroom.response_sources import SourceFate
     from tests.runtime_fakes import ReadyRuntime

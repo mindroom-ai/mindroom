@@ -34,8 +34,8 @@ from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, is_recovered_run
 from mindroom.tool_jobs.runtime import waited_for_approval, waited_for_user
 from mindroom.tool_system.events import format_tool_completed_event
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.runtime_context import live_plugins, require_tool_runtime_context
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

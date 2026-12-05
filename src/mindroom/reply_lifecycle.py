@@ -146,7 +146,7 @@ class Outcome(StrEnum):
 
 
 class WriteStage(StrEnum):
-    """The outbox stage of one durable write; the journal calls it ``DeliveryStage``.
+    """The outbox stage of one durable write.
 
     ``EDIT`` is a non-terminal durable write of an agent or team reply (a
     pause, or a note that keeps the reply's sources pending). It lives on a

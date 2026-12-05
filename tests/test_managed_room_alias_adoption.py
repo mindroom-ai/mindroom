@@ -39,11 +39,17 @@ def config(tmp_path: Path) -> Config:
 
 
 @pytest.fixture
-def create_room(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+def generate_topic() -> AsyncMock:
+    """Return the topic generator stub installed during room creation."""
+    return AsyncMock(return_value="topic")
+
+
+@pytest.fixture
+def create_room(monkeypatch: pytest.MonkeyPatch, generate_topic: AsyncMock) -> AsyncMock:
     """Stub managed-room creation and its cosmetic follow-ups."""
     create = AsyncMock(return_value=_FRESH)
     monkeypatch.setattr(matrix_rooms, "create_room", create)
-    monkeypatch.setattr(matrix_rooms, "generate_room_topic_ai", AsyncMock(return_value="topic"))
+    monkeypatch.setattr(matrix_rooms, "generate_room_topic_ai", generate_topic)
     monkeypatch.setattr(matrix_rooms, "_configure_managed_room_access", AsyncMock(return_value=True))
     monkeypatch.setattr(matrix_rooms, "_set_room_avatar", AsyncMock())
     return create
@@ -467,6 +473,7 @@ async def test_transient_root_space_read_failure_neither_adopts_nor_creates(
 async def test_new_room_topic_uses_configured_description_before_ai(
     tmp_path: Path,
     create_room: AsyncMock,
+    generate_topic: AsyncMock,
     description: str,
     expected_topic: str,
 ) -> None:
@@ -486,4 +493,4 @@ async def test_new_room_topic_uses_configured_description_before_ai(
 
     assert room_id == _FRESH
     assert create_room.await_args.kwargs["topic"] == expected_topic
-    assert matrix_rooms.generate_room_topic_ai.await_count == (0 if description else 1)
+    assert generate_topic.await_count == (0 if description else 1)

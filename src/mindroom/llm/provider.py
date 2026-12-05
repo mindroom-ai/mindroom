@@ -565,7 +565,7 @@ async def complete(provider: ModelProvider, request: ModelRequest) -> ModelTurn:
 
 def answering_identity(message: Message, default: ModelIdentity) -> ModelIdentity:
     """Return the model the provider stamped on ``message`` as having answered it, else ``default``."""
-    from mindroom.llm.messages import ModelProvenance  # noqa: PLC0415 - keep llm.provider slim at import time
+    from mindroom.llm.message_meta import ModelProvenance  # noqa: PLC0415 - keep llm.provider slim at import time
 
     if not isinstance(answered := message.meta.model, ModelProvenance):
         return default

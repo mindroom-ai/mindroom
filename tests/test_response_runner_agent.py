@@ -18,10 +18,9 @@ import nio
 import pytest
 
 from mindroom import reply_lifecycle as rl
-from mindroom import response_lifecycle
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
@@ -62,8 +61,8 @@ from mindroom.final_delivery import (
     TurnProgress,
     outcome_label,
 )
-from mindroom.history.storage import read_scope_state, with_force_compaction
-from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope
+from mindroom.history.storage import read_scope_state
+from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope, with_force_compaction
 from mindroom.hooks import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -89,6 +88,9 @@ from mindroom.matrix.conversation_reads import DeliveredResponse
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.thread_history_result import ThreadHistoryResult, thread_history_result
 from mindroom.message_target import MessageTarget
+from mindroom.post_response_effects import (
+    apply_post_response_effects as post_response_effects_apply_post_response_effects,
+)
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.enrichment import _cached_room_display_name, with_matrix_message_target
 from mindroom.reply_turn.locked_turn import LockedTurns
@@ -177,7 +179,7 @@ async def _respond(bot: AgentBot, request: ResponseRequest, *, streaming: bool =
     """Run ``request`` through the runner's locked turn, streamed or delivered whole, and return how its reply ended."""
     runner = unwrap_extracted_collaborator(bot._response_runner)
     ended: list[FinalDeliveryOutcome] = []
-    apply_post_response_effects = response_lifecycle.apply_post_response_effects
+    apply_post_response_effects = post_response_effects_apply_post_response_effects
 
     async def record_ending(delivery: FinalDeliveryOutcome, *args: object, **kwargs: object) -> None:
         ended.append(delivery)
@@ -622,7 +624,7 @@ class TestAgentBot(AgentBotTestBase):
         )
         await seed_thread_history(bot, room_id="!test:localhost", thread_id="$fork", messages=[root])
 
-        from mindroom.tool_system.runtime_context import get_tool_runtime_context  # noqa: PLC0415
+        from mindroom.tool_system.context_scope import get_tool_runtime_context  # noqa: PLC0415
 
         captured_fork_parent_scopes: list[frozenset[tuple[str, str]]] = []
 
@@ -3759,7 +3761,7 @@ class TestAdaptiveResponse(AgentBotTestBase):
 
         async def fail() -> None:
             if action == "sync_restart":
-                raise asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)
+                raise asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG)
             msg = "Decision provider unavailable"
             raise RuntimeError(msg)
 

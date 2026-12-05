@@ -13,13 +13,15 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import execution as delegation_execution
-from mindroom.delegation.lifecycle import MAX_DELEGATION_DEPTH, prepare_child_turn
+from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.personas import _inline_persona, follow_up_refusal
 from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn
 from mindroom.delegation.state import DelegationState, SubagentPersona
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target
+from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -444,7 +446,7 @@ async def test_native_resume_uses_frozen_persona_after_profile_delete(
     ScriptedAgents({"leader": model}, by_session={identity.session_id: parent}).install(monkeypatch)
     resumed_knowledge: list[object] = []
     # The child's resume resolves its knowledge through the delegation driver's import.
-    resolve = delegation_execution.resolve_agent_knowledge_access_async
+    resolve = resolve_agent_knowledge_access_async
 
     async def recording_resolve(*args: object, **kwargs: object) -> object:
         # The resumed parent resolves its own knowledge too; only the child's resolution is the persona's.
@@ -913,7 +915,7 @@ async def test_authored_knowledge_narrows_the_childs_knowledge_bases(
     """A named knowledge base must be one of the caller's, and the child resolves only the bases it keeps."""
     harness = _Harness(tmp_path, monkeypatch, _knowledge_config())
     requested: list[tuple[str, ...] | None] = []
-    resolve = ai_module.resolve_agent_knowledge_access_async
+    resolve = resolve_agent_knowledge_access_async
 
     async def recording_resolve(*args: object, **kwargs: object) -> object:
         requested.append(cast("tuple[str, ...] | None", kwargs.get("only")))

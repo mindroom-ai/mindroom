@@ -13,6 +13,7 @@ import httpx
 
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.logging_config import get_logger
 from mindroom.matrix.provisioning_env import (
     local_client_headers,
@@ -20,7 +21,6 @@ from mindroom.matrix.provisioning_env import (
     provisioning_url_from_env,
 )
 from mindroom.oauth.providers import (
-    RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthClaimValidationError,
     OAuthClientConfig,
     OAuthConsentGroup,

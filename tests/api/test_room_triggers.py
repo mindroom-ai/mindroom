@@ -743,7 +743,7 @@ def test_github_pr_trigger_projects_with_pr_closed_reopen_on_fire_and_reenable_r
     reenable = h.req("PATCH", ROOM_A, ALICE, "tr_pr_42", {"enabled": True})
     assert reenable.status_code == 200
     assert (reenable.json()["enabled"], reenable.json()["disabled_reason"]) == (True, None)
-    cp = h.reactive_store.get_github_pr_checkpoint("tr_pr_42")
+    cp = h.reactive_store._get_github_pr_checkpoint("tr_pr_42")
     assert cp is not None
     assert cp.seeded is False
     assert cp.consecutive_errors == 0

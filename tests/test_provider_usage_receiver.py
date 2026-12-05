@@ -16,11 +16,8 @@ from structlog.testing import capture_logs
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.usage.limits_receiver import register_provider_usage_receiver
-from mindroom.usage.provider_limits import (
-    DailyAccountUsage,
-    ProviderLimitAccount,
-    ProviderUsageSnapshot,
-)
+from mindroom.usage.provider_analytics import DailyAccountUsage
+from mindroom.usage.provider_limits import ProviderLimitAccount, ProviderUsageSnapshot
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 
 if TYPE_CHECKING:

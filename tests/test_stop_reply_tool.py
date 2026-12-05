@@ -32,7 +32,7 @@ from tests.identity_helpers import entity_ids
 from tests.reply_span_helpers import reply_span, seed_finished_reply
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 _ROOM = "!room:localhost"
 _THREAD = "$thread:localhost"

@@ -16,6 +16,8 @@ from mindroom.constants import THREAD_SUMMARY_CONTENT_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
+from mindroom.durable_write import write_json_file_durable
+from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import (
@@ -170,7 +172,7 @@ async def test_retry_after_uncertain_delivery_preserves_payload(
     failure: str,
 ) -> None:
     """Lost acknowledgement or receipt cannot create a second transport event."""
-    original_write = durable.write_json_file_durable
+    original_write = write_json_file_durable
 
     def fail_receipt(path: Path, payload: object, **kwargs: Any) -> None:  # noqa: ANN401
         completed = any(row["event_id"] is not None for row in cast("dict", payload)["sends"].values())
@@ -341,7 +343,7 @@ async def test_completed_receipts_expire_but_pending_sends_do_not(
         first = json.loads(
             await MatrixMessageTools().matrix_message(action="send", message="first", idempotency_key="retention"),
         )
-        monkeypatch.setattr(durable.time, "time", lambda: now + 9 * 86400)
+        monkeypatch.setattr(time, "time", lambda: now + 9 * 86400)
         second = json.loads(
             await MatrixMessageTools().matrix_message(action="send", message="second", idempotency_key="retention"),
         )
@@ -591,7 +593,7 @@ async def test_alias_revocation_while_waiting_for_lock_fails_closed(
 ) -> None:
     """A queued send must resolve aliases from the authorization snapshot after locking."""
     context.config.authorization.aliases = {"@alice:localhost": ["@bridge_alice:localhost"]}
-    original_lock = durable.async_exclusive_file_lock
+    original_lock = async_exclusive_file_lock
 
     @asynccontextmanager
     async def revoke_alias_after_lock(path: Path) -> AsyncIterator[None]:
@@ -614,7 +616,7 @@ async def test_pending_write_uncertainty_prevents_retry_transport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A visible pending row must be durably reaffirmed before any retry can send it."""
-    original_write = durable.write_json_file_durable
+    original_write = write_json_file_durable
     pending_rows: list[dict[str, Any]] = []
 
     def fail_durability(path: Path, payload: object, **kwargs: Any) -> None:  # noqa: ANN401
@@ -862,7 +864,7 @@ async def test_keyed_title_retry_deduplicates_after_lost_title_ack_and_record_fa
     assert thread_summary_baselines.count(context.room_id, first["thread_id"]) == 1
 
     # Case 2: record_title fails on disk; retry deduplicates the notice and persists the same title_event_id.
-    original_write = durable.write_json_file_durable
+    original_write = write_json_file_durable
     failed_title_write = False
 
     def fail_title_receipt_write(path: Path, payload: object, **kwargs: Any) -> None:  # noqa: ANN401

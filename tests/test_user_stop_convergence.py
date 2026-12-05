@@ -18,7 +18,7 @@ from mindroom.user_stop_reconciliation import UserStopReconciler, UserStopReconc
 
 if TYPE_CHECKING:
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 pytestmark = pytest.mark.asyncio
 

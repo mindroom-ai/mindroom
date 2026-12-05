@@ -16,15 +16,15 @@ from mindroom.hooks import get_hook_metadata
 from mindroom.oauth.registry import oauth_provider_registry
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.authoring import Toolkit, tool_attributes
-from mindroom.tool_system.catalog import load_toolkit_class
 from mindroom.tool_system.plugins import ConfigPlugins, dispose_plugins, staged_plugins
+from mindroom.tool_system.settings import load_toolkit_class
 from mindroom.tool_system.toolkits import adapt_callable
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.catalog import ToolMetadata
+    from mindroom.tool_system.declarations import ToolMetadata
 
 __all__ = ["OutsideImport", "check_plugin", "imports_outside_plugin_api", "resolve_plugin_root"]
 

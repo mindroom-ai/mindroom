@@ -23,10 +23,11 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.llm.runs import ToolExecution
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.catalog import export_tools_metadata, get_tool_by_name
 from mindroom.tool_system.declarations import ApprovalAlias, ToolCategory, ToolFileAccess, ToolMetadata
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import candidate_tool_registry
 from mindroom.tool_system.registry import ToolMetadataValidationError, builtin_tool_registry
+from mindroom.tool_system.settings import export_tools_metadata
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from tests.conftest import (
     bind_runtime_paths,

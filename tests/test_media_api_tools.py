@@ -7,13 +7,11 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
+import cartesia
 import httpx
 import pytest
 
-import mindroom.custom_tools.cartesia as cartesia_module
 import mindroom.custom_tools.eleven_labs as eleven_labs_module
-import mindroom.custom_tools.giphy as giphy_module
-import mindroom.custom_tools.unsplash as unsplash_module
 from mindroom.custom_tools.cartesia import CartesiaTools
 from mindroom.custom_tools.eleven_labs import ElevenLabsTools
 from mindroom.custom_tools.giphy import GiphyTools
@@ -102,10 +100,10 @@ def test_cartesia_voices_tts_and_localize(monkeypatch: pytest.MonkeyPatch) -> No
         msg = f"Unexpected Cartesia request: {request.method} {request.url.path}"
         raise AssertionError(msg)
 
-    real_client_cls = cartesia_module.cartesia.Cartesia
+    real_client_cls = cartesia.Cartesia
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     monkeypatch.setattr(
-        cartesia_module.cartesia,
+        cartesia,
         "Cartesia",
         lambda **kwargs: real_client_cls(**kwargs, http_client=http_client),
     )
@@ -146,7 +144,7 @@ def test_giphy_search_returns_image_artifacts(monkeypatch: pytest.MonkeyPatch) -
         },
         request=httpx.Request("GET", "https://api.giphy.com/v1/gifs/search"),
     )
-    monkeypatch.setattr(giphy_module.httpx, "get", Mock(return_value=response))
+    monkeypatch.setattr(httpx, "get", Mock(return_value=response))
     toolkit = GiphyTools(api_key="g-key", limit=2)
 
     result = toolkit.giphy_search_gifs("happy cat")
@@ -185,7 +183,7 @@ def test_unsplash_consolidated_actions_and_enable_flags(monkeypatch: pytest.Monk
             return httpx.Response(200, json={"url": "https://images.unsplash.com/dl"}, request=req)
         return httpx.Response(200, json=sample_photo, request=req)
 
-    monkeypatch.setattr(unsplash_module.httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "get", fake_get)
     toolkit = UnsplashTools(access_key="u-key")
 
     search_res = json.loads(toolkit.unsplash("search", query="mountains", orientation="landscape", color="blue"))
@@ -227,7 +225,7 @@ def test_unsplash_rejects_path_traversal_and_non_opaque_photo_ids(
 ) -> None:
     """Unsplash rejects path traversal or query/URL syntax in photo_id before issuing any HTTP call."""
     http_get = Mock(side_effect=AssertionError("httpx.get must not be called for invalid photo_id"))
-    monkeypatch.setattr(unsplash_module.httpx, "get", http_get)
+    monkeypatch.setattr(httpx, "get", http_get)
     toolkit = UnsplashTools(access_key="u-key", enable_download_photo=True)
 
     result = toolkit.unsplash(action, photo_id=bad_photo_id)  # type: ignore[arg-type]

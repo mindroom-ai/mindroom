@@ -41,14 +41,16 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.usage import limit_store, provider_limits, provider_probes
 from mindroom.usage.limit_store import PassiveWindow, build_window, normalize_codex_scope_key
 from mindroom.usage.provider_accounts import discover_accounts
-from mindroom.usage.provider_analytics import attribute_7d_usage
-from mindroom.usage.provider_limits import (
+from mindroom.usage.provider_analytics import (
     AgentUsage7d,
     DailyAccountUsage,
     ModelUsage7d,
+    TokenMix,
+    attribute_7d_usage,
+)
+from mindroom.usage.provider_limits import (
     ProviderLimitAccount,
     ProviderUsageSnapshot,
-    TokenMix,
     fit_to_device_budget,
     get_provider_usage_snapshot,
 )
@@ -86,7 +88,7 @@ def _mock_httpx(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:  # noqa:
         kwargs["transport"] = transport
         return real_client(*args, **kwargs)
 
-    monkeypatch.setattr(provider_probes.httpx, "AsyncClient", _patched)
+    monkeypatch.setattr(httpx, "AsyncClient", _patched)
 
 
 def _record_openrouter_requests(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Request]:

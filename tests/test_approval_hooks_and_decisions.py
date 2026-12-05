@@ -21,8 +21,10 @@ from mindroom.approval import manager as approval_manager
 from mindroom.approval import plugin_decisions
 from mindroom.approval.hook_events import ApprovalHookEvents
 from mindroom.approval.plugin_decisions import bind_tool_approval_decisions
+from mindroom.approval.tool_approval import handle_matrix_approval_action
 from mindroom.config.main import Config
-from mindroom.event_journal import ApprovalDecision, approval_calls
+from mindroom.event_journal import approval_calls
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
 from mindroom.hooks import HookRegistry, HookRegistryState
 from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -66,7 +68,9 @@ if TYPE_CHECKING:
 
     from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
     from mindroom.approval.tool_approval import MatrixApprovalAction
-    from mindroom.event_journal import ApprovalCardView, BackgroundApprovalDecision, CallKey, EventJournalStore
+    from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, CallKey
+    from mindroom.event_journal.approval_cards import ApprovalCardView
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 pytestmark = pytest.mark.asyncio
@@ -441,7 +445,7 @@ async def test_a_concurrent_decision_or_expiry_is_not_reported_as_decided_by_the
     journal, manager, heard = approvals
     operation = approval_binding(approval_runtime.config)
     card_id = await _card(journal, manager, "first", operation=operation, expires_at_ns=_CARD_DEADLINE_NS)
-    handle_action = approval_inbound.handle_matrix_approval_action
+    handle_action = handle_matrix_approval_action
 
     async def race_with_action(
         action: MatrixApprovalAction,

@@ -13,17 +13,17 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
+from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS, ToolTracePreviewLimits
 from mindroom.delegation.state import member_slot_id
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.matrix.message_builder import opens_with_markdown_block
 from mindroom.teams.legacy_team_presentation import upgrade_v2_team_snapshot
 from mindroom.teams.runtime import MemberEvent
 from mindroom.tool_system.events import (
-    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     StreamingToolTracker,
     StructuredStreamChunk,
     ToolTraceEntry,
-    ToolTracePreviewLimits,
     append_stream_text,
     complete_pending_tool_block,
     is_visible_tool_marker_line,

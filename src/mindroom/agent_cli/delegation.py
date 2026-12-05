@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from mindroom.agent_cli.approval import CliApprovalCall
 from mindroom.delegation.execution import advance_hidden_delegation_call
 from mindroom.delegation.state import DELEGATION_FUNCTIONS
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import PausedAttempt, paused_attempt_from_response
 from mindroom.tool_system.tool_function import ToolGate

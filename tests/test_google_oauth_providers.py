@@ -16,6 +16,7 @@ from authlib.integrations.httpx_client import AsyncOAuth2Client
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials import manager as credentials_module
 from mindroom.credentials.manager import get_runtime_credentials_manager
+from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.oauth.credential_lifecycle import oauth_credentials_have_required_scopes
 from mindroom.oauth.google import (
     _GOOGLE_IDENTITY_SCOPES,
@@ -27,7 +28,6 @@ from mindroom.oauth.google import (
     google_oauth_providers,
 )
 from mindroom.oauth.providers import (
-    RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthClientConfig,
     OAuthConnectionRequired,
     OAuthConsentGroup,

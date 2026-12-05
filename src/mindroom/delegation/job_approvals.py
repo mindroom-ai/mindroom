@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from mindroom.approval.response import identify_approval_tools, plan_approval_calls
 from mindroom.delegation.lifecycle import live_delegation_config, report_child_approval_wait
 from mindroom.delegation.state import APPROVAL_TOOLKITS_KEY, child_card_id
-from mindroom.event_journal import ApprovalDecision
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.response_turn import paused_attempt_from_response
 from mindroom.tool_jobs.approvals import ask_job_approvals
 
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity

@@ -43,6 +43,7 @@ from mindroom.attachments.storage import (
     resolve_attachments,
     resolve_thread_attachment_ids,
 )
+from mindroom.background_tasks import create_background_task
 from mindroom.llm.media import canonical_mime_type, is_text_mime_type
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
@@ -1282,7 +1283,7 @@ async def test_attachment_cleanup_deduplicates_in_flight_storage_path(tmp_path: 
         patch("mindroom.attachments.storage._cleanup_attachment_storage", side_effect=blocking_cleanup),
         patch(
             "mindroom.attachments.storage.create_background_task",
-            wraps=attachments_module.create_background_task,
+            wraps=create_background_task,
         ) as mock_create_background_task,
     ):
         first = register_local_attachment(

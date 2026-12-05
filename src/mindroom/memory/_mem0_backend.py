@@ -22,15 +22,15 @@ from mindroom.timing import timed
 
 from ._mem0_usage import counted_mem0_usage, mem0_usage
 from ._policy import MemoryScope, team_memory_root, team_user_id, team_user_ids
-from ._prompting import build_memory_messages
-from ._shared import (
+from .config import mem0_store_exists, recorded_embedder_failures
+from .prompting import build_memory_messages
+from .shared import (
     MemoryEntrypointContext,
     MemoryNotFoundError,
     MemoryResult,
     MemorySearchOutcome,
     ScopedMemoryCrud,
 )
-from .config import mem0_store_exists, recorded_embedder_failures
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

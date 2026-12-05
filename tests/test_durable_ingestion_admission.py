@@ -19,10 +19,10 @@ from nio.durable.codec import restore_event
 from nio.durable.model import CryptoEvidence, OwnMembership
 
 from mindroom.constants import AGENT_AUTHORED_KEY, ROUTE_REVISION_KEY, STREAM_STATUS_KEY
-from mindroom.event_journal import (
+from mindroom.event_journal import journal
+from mindroom.event_journal.models import (
     AdmissionFacts,
     DeliveryProjectionPendingError,
-    EventJournalStore,
     EventKind,
     InboundEvent,
     IngestionBatchAdmission,
@@ -32,10 +32,9 @@ from mindroom.event_journal import (
     IngestionConsumerBindingError,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
-    PrincipalStore,
     RoomMembershipPosition,
-    journal,
 )
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.matrix import durable_ingestion
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch, _validate_ingestion_batch
 from mindroom.matrix.journal_ingress import parse_journal_event
@@ -50,8 +49,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import JournalEvent
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.models import JournalEvent
 
 ACCOUNT = "@bot:example.org"
 ROOM = "!room:example.org"

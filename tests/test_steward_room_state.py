@@ -21,7 +21,7 @@ from mindroom.commands.thread_mode_commands import handle_thread_mode_command
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.event_journal import AdmissionFacts, RoomMembershipPosition
+from mindroom.event_journal.models import AdmissionFacts, RoomMembershipPosition
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.room_accounts import reconcile_room_accounts, reconcile_room_router_binding
 from mindroom.matrix.room_reconciliation import read_room_state

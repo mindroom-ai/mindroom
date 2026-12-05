@@ -31,11 +31,12 @@ from typing import TYPE_CHECKING, cast
 
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY
 from mindroom.interactive_models import INTERACTIVE_PROMPT_KEY
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 from . import approval_signals
 from .identity import decode_thread_id, delivery_transaction_id, encode_thread_id, matrix_user_of_principal
 from .membership_state import claim_membership_epoch
-from .models import DeliveryStage, MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
+from .models import MatrixDelivery, ReplyRowFacts, UnreadableMatrixDelivery
 
 if TYPE_CHECKING:
     from .backend import Row, Transaction

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urlsplit
 
+import certifi
 import pytest
 from openai.types.realtime import RealtimeErrorEvent, ResponseAudioDeltaEvent, ResponseDoneEvent
 from openai.types.realtime.realtime_error import RealtimeError
@@ -21,7 +22,6 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.http11 import Response
 
-from mindroom import tls_trust
 from mindroom.voice import openai_realtime_speech
 from mindroom.voice.openai_realtime_speech import (
     RealtimeSpeechError,
@@ -312,7 +312,7 @@ async def test_operator_trust_store_is_left_to_openssl(
 ) -> None:
     """An explicit ``SSL_CERT_FILE`` is the operator's trust choice, so certifi's roots are not added to it."""
     loaded: list[str] = []
-    monkeypatch.setattr(tls_trust.certifi, "where", lambda: loaded.append("certifi") or "/missing")
+    monkeypatch.setattr(certifi, "where", lambda: loaded.append("certifi") or "/missing")
     monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
     fake_client.events = [_done()]
 
@@ -329,8 +329,8 @@ async def test_certifi_roots_join_the_system_store(
 ) -> None:
     """Without operator trust settings, certifi's roots are added, since some interpreters ship an empty store."""
     loaded: list[str] = []
-    real_where = tls_trust.certifi.where
-    monkeypatch.setattr(tls_trust.certifi, "where", lambda: loaded.append("certifi") or real_where())
+    real_where = certifi.where
+    monkeypatch.setattr(certifi, "where", lambda: loaded.append("certifi") or real_where())
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
     fake_client.events = [_done()]

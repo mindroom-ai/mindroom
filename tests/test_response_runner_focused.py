@@ -13,6 +13,7 @@ import gc
 import html
 import inspect
 import json
+import time
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -42,7 +43,7 @@ from mindroom.approval.tool_approval import NO_APPROVER_REASON
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG, current_task_is_process_shutdown, request_task_cancel
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, current_task_is_process_shutdown, request_task_cancel
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig
@@ -76,20 +77,11 @@ from mindroom.dispatch_source import (
 )
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.error_handling import _ReplyErrorInfo
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalContinuation,
-    ApprovalDecision,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    DeliveryStage,
-    EventClass,
-    EventKind,
-    InboundEvent,
-    PrincipalStore,
-    ProjectedEvent,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.event_journal.replies import ReplyStore
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -108,9 +100,10 @@ from mindroom.history.run_checkpoint import save_run_checkpoint
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.types import HistoryScope
-from mindroom.llm.events import TextDelta
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.logging_config import get_logger
 from mindroom.matrix import typing as typing_module
@@ -121,7 +114,14 @@ from mindroom.media_inputs import MediaInputs
 from mindroom.message_target import MessageTarget, ResponseLifecycleKey
 from mindroom.mid_turn import MidTurnGate, MidTurnOutcome, QueuedMessage
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
-from mindroom.reply_presentation import Presentation, Segment, encode_presentation
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_presentation import (
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    INTERRUPTED_RESPONSE_NOTE,
+    Presentation,
+    Segment,
+    encode_presentation,
+)
 from mindroom.reply_turn.enrichment import prepare_memory_and_model_context
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.locked_turn import LockedTurns
@@ -156,13 +156,7 @@ from mindroom.runtime_shutdown import (
 )
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
 from mindroom.stop import SpanRegistry
-from mindroom.streaming import (
-    INTERRUPTED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    StreamCompletion,
-    StreamingDeliveryError,
-    StreamingPresentation,
-)
+from mindroom.streaming import StreamCompletion, StreamingDeliveryError, StreamingPresentation
 from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.thread_models import set_thread_model_override
@@ -252,6 +246,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.bot_runtime_view import BotRuntimeView
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
@@ -7139,7 +7134,7 @@ async def test_uncommitted_interruption_remains_unhandled_without_outer_cancel(t
         ending=Cancelled("sync_restart"),
         event_id="$response",
         is_visible_response=True,
-        final_visible_body=RESTART_INTERRUPTED_RESPONSE_NOTE,
+        final_visible_body=_RESTART_INTERRUPTED_RESPONSE_NOTE,
     )
 
     with (
@@ -7162,7 +7157,7 @@ async def test_uncommitted_interruption_remains_unhandled_without_outer_cancel(t
     ("thread_id", "ending", "final_visible_body"),
     [
         ("$thread", Cancelled("interrupted"), INTERRUPTED_RESPONSE_NOTE),
-        (None, Cancelled("sync_restart"), RESTART_INTERRUPTED_RESPONSE_NOTE),
+        (None, Cancelled("sync_restart"), _RESTART_INTERRUPTED_RESPONSE_NOTE),
     ],
     ids=["interrupted", "threadless-restart"],
 )
@@ -7233,7 +7228,7 @@ async def test_terminal_settlement_late_cancel_keeps_settled_outcome_canonical(
 
     async def delivered_then_cancelled(_message_id: str | None) -> FinalDeliveryOutcome:
         # The restart's cancel reaches the settling turn as its attempt returns what it delivered.
-        settling[0].cancel(SYNC_RESTART_CANCEL_MSG)
+        settling[0].cancel(_SYNC_RESTART_CANCEL_MSG)
         return delivery_outcome
 
     async with response_span(coordinator, request, placeholder_event_id="$response"):
@@ -8180,7 +8175,7 @@ async def test_expired_cli_grant_hands_exact_approval_to_native_resume(  # noqa:
         elif ready:
             await store.approvals.activate_approval_continuation(continuation.approval_id, expected_generation=0)
 
-    clock = SimpleNamespace(now=cli_approval_waits.time.time_ns())
+    clock = SimpleNamespace(now=time.time_ns())
     original_timeout = asyncio.timeout
     entered = asyncio.Event()
     stopped = asyncio.Event()

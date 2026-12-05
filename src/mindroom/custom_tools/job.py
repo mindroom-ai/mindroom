@@ -14,14 +14,8 @@ from mindroom.tool_jobs.consumption import (
 )
 from mindroom.tool_jobs.control import waiting_on_jobs
 from mindroom.tool_jobs.conversation import current_approval_wait_timeout, current_ended_jobs
-from mindroom.tool_jobs.runtime import (
-    JobAccessError,
-    JobUnavailableError,
-    describe_job,
-    format_job_handle,
-    get_background_runtime,
-    job_summary,
-)
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.runtime import JobAccessError, JobUnavailableError, describe_job, format_job_handle, job_summary
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.output_files import (
     ToolOutputFileHandled,

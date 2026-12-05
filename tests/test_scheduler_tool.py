@@ -13,17 +13,17 @@ import nio
 import pytest
 
 import mindroom.tools  # noqa: F401
-from mindroom.agents import AgentBuild, create_agent
+from mindroom.agents import create_agent
 from mindroom.approval.manager import ApprovalManager
-from mindroom.authorization import ensure_room_membership_synced
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import SILENT_SCHEDULE_NO_REPLY_TOKEN
 from mindroom.custom_tools.scheduler import SchedulerTools
-from mindroom.event_journal import ScheduledCall, ScheduledCallClaim
+from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallClaim
 from mindroom.hooks import HookBindings
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.message_target import MessageTarget
 from mindroom.scheduling.errors import ScheduledTaskNotFoundError, SchedulingError
 from mindroom.scheduling.tasks import _extract_mentioned_agents_from_text
@@ -59,6 +59,7 @@ from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from mindroom.agent_cli.session import TurnToolRegistry
+    from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.models import ToolDeferMode
 
 

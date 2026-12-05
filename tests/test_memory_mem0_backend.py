@@ -28,25 +28,25 @@ from mindroom.config.main import Config
 from mindroom.config.memory import _MemoryEmbedderConfig, _MemoryLLMConfig
 from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.errors import EmbedderRequestError, embedder_failure_is_transient, openai_embedder_error
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
-from mindroom.llm.messages import ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.memory import (
+from mindroom.memory._mem0_backend import Mem0MemoryBackend
+from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
+from mindroom.memory.config import _Mem0Embedder, _Mem0StrictOpenAIEmbedder, mem0_chroma_path
+from mindroom.memory.functions import (
     add_agent_memory,
     delete_agent_memory,
     get_agent_memory,
     list_all_agent_memories,
-    redact_memory_text,
     search_agent_memories,
     store_conversation_memory,
     update_agent_memory,
 )
-from mindroom.memory._mem0_backend import Mem0MemoryBackend
-from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage
-from mindroom.memory._shared import MemoryNotFoundError
-from mindroom.memory.config import _Mem0Embedder, _Mem0StrictOpenAIEmbedder, mem0_chroma_path
+from mindroom.memory.prompting import redact_memory_text
+from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.redaction import REDACTED, REDACTION_FAILED
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.worker_routing import (

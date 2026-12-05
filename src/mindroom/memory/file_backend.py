@@ -26,13 +26,13 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.timing import timed
 
 from ._policy import MemoryScope, team_scope, team_scopes, team_user_id
-from ._prompting import redact_memory_text
 from ._semantic_file_search import (
     SemanticFileMemoryIndexUnavailableError,
     schedule_semantic_file_memory_refresh,
     search_semantic_file_memories,
 )
-from ._shared import (
+from .prompting import redact_memory_text
+from .shared import (
     FILE_MEMORY_DAILY_DIR,
     FILE_MEMORY_ENTRY_PATTERN,
     FILE_MEMORY_ENTRYPOINT,

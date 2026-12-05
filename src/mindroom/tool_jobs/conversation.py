@@ -11,16 +11,17 @@ from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.conversation_key import ConversationKey
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.legacy_source_turn import legacy_source_turn
 from mindroom.tool_jobs.runtime import (
     SOURCE_TURN_FIELDS,
     SOURCE_TURN_KEY,
-    get_background_runtime,
     job_turn_restrictions,
     job_visible_to_current_follow_up,
     validate_source_turn,
 )
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, with_derived_turn_restrictions
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import with_derived_turn_restrictions
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestrictions
 

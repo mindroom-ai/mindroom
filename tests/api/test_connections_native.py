@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from mindroom.api import connections_native, main
 from mindroom.api.connections_native import _validated_native_next
 from mindroom.api.connections_session_cookie import read_connections_session
+from mindroom.oauth.state import issue_opaque_oauth_state
 from tests.api.test_connections_signin import (
     CHAT_ORIGIN,
     CONNECTIONS_SESSION_COOKIE,
@@ -182,7 +183,7 @@ def test_native_flow_opens_the_portal_by_default(signin: dict[str, Any]) -> None
 
 def test_native_start_requires_binding(signin: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     """Without binding, even with a Chat allowlist configured, neither app call verifies a token or issues a state."""
-    issue = Mock(wraps=connections_native.issue_opaque_oauth_state)
+    issue = Mock(wraps=issue_opaque_oauth_state)
     monkeypatch.setattr(connections_native, "issue_opaque_oauth_state", issue)
     started = native_start(signin["client"])
     assert started.status_code == 403, started.text
@@ -208,7 +209,7 @@ def test_native_start_honors_the_chat_sign_in_off_switch(
     """An operator who turned sign-in from Chat off also turns off the app's: no token is verified, no state issued."""
     _serve(signin, MINDROOM_CONNECTIONS_ALLOWED_ORIGINS=origins)
     signin["binds"].return_value = True
-    issue = Mock(wraps=connections_native.issue_opaque_oauth_state)
+    issue = Mock(wraps=issue_opaque_oauth_state)
     monkeypatch.setattr(connections_native, "issue_opaque_oauth_state", issue)
     started = native_start(signin["client"])
     assert started.status_code == 403, started.text
@@ -453,7 +454,7 @@ def test_redeem_page_escapes_the_callback_url(signin: dict[str, Any], monkeypatc
     So a nonce can never break out of its query parameter or its attribute.
     """
     signin["binds"].return_value = True
-    real_issue = connections_native.issue_opaque_oauth_state
+    real_issue = issue_opaque_oauth_state
     hostile = 'x"><b>&amp;'
 
     def issue(paths: Any, *, kind: str, **kwargs: Any) -> str:  # noqa: ANN401

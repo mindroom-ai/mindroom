@@ -10,7 +10,8 @@ from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Protocol, Self, cast
 
-from mindroom.config.ai_policy import AIPolicyConfig, canonical_tool_name
+from mindroom.config.ai_policy import AIPolicyConfig
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:

@@ -17,7 +17,6 @@ from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import auto_approve_expires_at
 from mindroom.approval.manager import (
     ApprovalActionResult,
-    ToolApprovalTransportError,
 )
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.constants import RuntimePaths, resolve_config_relative_path
@@ -37,12 +36,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "NO_APPROVER_REASON",
-    "ApprovalActionResult",
     "BackgroundScriptToolOrigin",
     "MatrixApprovalAction",
     "ToolApprovalDecision",
     "ToolApprovalScriptError",
-    "ToolApprovalTransportError",
     "approval_policy_names",
     "effective_tool_approval_policy",
     "evaluate_tool_approval",

@@ -6,13 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.requester_identity import is_managed_entity_id
-from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
-    describe_job,
-    get_background_runtime,
-    is_workflow_node_job,
-)
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.runtime import describe_job, is_workflow_node_job
 
 if TYPE_CHECKING:
     from collections.abc import Callable

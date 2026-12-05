@@ -33,19 +33,15 @@ if TYPE_CHECKING:
     from mindroom.file_access import AuthorizedFile
 
 __all__ = [
-    "MAX_DECODED_PIXELS",
-    "MAX_SOURCE_BYTES",
     "SUPPORTED_IMAGE_FORMATS",
     "image_result",
     "media_error",
     "view_agent_image",
 ]
 
-MAX_SOURCE_BYTES = MAX_IMAGE_SOURCE_BYTES
 _MAX_IMAGE_BYTES = MAX_INLINE_IMAGE_BYTES
 # Untrusted images decode only in these formats, so Pillow never hands them to an external renderer such as Ghostscript.
 SUPPORTED_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
-MAX_DECODED_PIXELS = MAX_IMAGE_DECODED_PIXELS
 _MAX_EDGE = MAX_IMAGE_EDGE
 
 
@@ -62,8 +58,8 @@ def image_result(data: bytes, *, metadata: dict[str, object]) -> ToolValue:  # n
     """Deliver supported image bytes as model media with disclosed transformations."""
     if not data:
         return media_error("Image file is empty.", metadata=metadata)
-    if len(data) > MAX_SOURCE_BYTES:
-        return media_error(f"Image exceeds the {MAX_SOURCE_BYTES}-byte source limit.", metadata=metadata)
+    if len(data) > MAX_IMAGE_SOURCE_BYTES:
+        return media_error(f"Image exceeds the {MAX_IMAGE_SOURCE_BYTES}-byte source limit.", metadata=metadata)
 
     # Keep the image decoder lazy during slim worker startup.
     from PIL import Image as PILImage  # noqa: PLC0415
@@ -76,9 +72,9 @@ def image_result(data: bytes, *, metadata: dict[str, object]) -> ToolValue:  # n
                 original_width, original_height = source.size
                 if source.format not in SUPPORTED_IMAGE_FORMATS:
                     return media_error("Viewing supports PNG, JPEG, GIF and WebP images.", metadata=metadata)
-                if original_width * original_height > MAX_DECODED_PIXELS:
+                if original_width * original_height > MAX_IMAGE_DECODED_PIXELS:
                     return media_error(
-                        f"Image exceeds the {MAX_DECODED_PIXELS}-pixel decoded limit.",
+                        f"Image exceeds the {MAX_IMAGE_DECODED_PIXELS}-pixel decoded limit.",
                         metadata=metadata,
                     )
                 animated = source.n_frames > 1 if source.format in {"GIF", "WEBP", "PNG"} else False
@@ -132,10 +128,10 @@ def image_result(data: bytes, *, metadata: dict[str, object]) -> ToolValue:  # n
 def _read_authorized_image(authorized: AuthorizedFile) -> bytes:
     """Read through directory descriptors so path swaps cannot escape the authorizing root."""
     with authorized.open() as file:
-        if os.fstat(file.fileno()).st_size > MAX_SOURCE_BYTES:
-            message = f"Image exceeds the {MAX_SOURCE_BYTES}-byte source limit."
+        if os.fstat(file.fileno()).st_size > MAX_IMAGE_SOURCE_BYTES:
+            message = f"Image exceeds the {MAX_IMAGE_SOURCE_BYTES}-byte source limit."
             raise ValueError(message)
-        return file.read(MAX_SOURCE_BYTES + 1)
+        return file.read(MAX_IMAGE_SOURCE_BYTES + 1)
 
 
 def view_agent_image(path: str, *, workspace: Path | None, file_access: FileAccess) -> ToolValue:

@@ -239,7 +239,7 @@ class ClaudeSettings:
 
     def keeps_legacy_api_version(self, route: ClaudeRouteKind, model_id: str) -> bool:
         """Return whether the request goes to an older Bedrock model that needs API version 2023-06-01."""
-        return route == "bedrock_claude" and predates_bedrock_api_2026(self.sent_model_id(model_id))
+        return route == "bedrock_claude" and _predates_bedrock_api_2026(self.sent_model_id(model_id))
 
     def effective_body_field(self, name: str, authored: Any = None) -> Any:  # noqa: ANN401 - raw request body values
         """Return one body field as the SDK merges the body: ``extra_body`` over ``request_params`` over the field."""
@@ -298,7 +298,7 @@ class ClaudeSettings:
         return self.effective_body_field("output_config", self.output_config)
 
 
-def predates_bedrock_api_2026(model_id: str) -> bool:
+def _predates_bedrock_api_2026(model_id: str) -> bool:
     """Return whether a Claude model id names a model older than 4.7, which Bedrock serves on API version 2023-06-01.
 
     The version is the first one or two short numbers after ``claude-``, as in ``anthropic.claude-haiku-4-5`` or
@@ -339,5 +339,4 @@ __all__ = [
     "ClaudeRouteKind",
     "ClaudeSettings",
     "parse_claude_settings",
-    "predates_bedrock_api_2026",
 ]

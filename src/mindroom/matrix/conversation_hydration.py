@@ -59,17 +59,15 @@ import nio
 from nio.api import RelationshipType
 
 from mindroom.constants import UNREADABLE_EDIT_NOTICE, UNREADABLE_SIDECAR_NOTICE
-from mindroom.event_journal import (
-    HistoryRecoveryOutcome,
-    HistoryRecoveryState,
-    HydrationPolicy,
+from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome, HistoryRecoveryState
+from mindroom.event_journal.models import HydrationPolicy, RefreshRequest
+from mindroom.event_journal.projection import (
     ProjectedEvent,
-    RefreshRequest,
+    is_newer_revision,
     replacement_target,
     thread_root,
     visible_content,
 )
-from mindroom.event_journal.projection import is_newer_revision
 from mindroom.event_journal.reads import PAGE_CONTENT_BUDGET_BYTES
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import is_timeline_event
@@ -85,7 +83,9 @@ from mindroom.tool_system.events import tool_markers_in_text
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 
-    from mindroom.event_journal import HydrationView, RefreshRequest, RoomHistoryRecovery
+    from mindroom.event_journal.history_recovery import RoomHistoryRecovery
+    from mindroom.event_journal.models import RefreshRequest
+    from mindroom.event_journal.views import HydrationView
 
 __all__ = ["HYDRATED_PROMPT_WINDOW_MESSAGES", "ConversationHydrator", "ConversationReadError", "readable_event"]
 

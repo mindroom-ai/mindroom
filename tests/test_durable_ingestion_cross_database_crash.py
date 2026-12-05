@@ -20,9 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import (
-        EventJournalStore,
-    )
+    from mindroom.event_journal.store import EventJournalStore
 
 ACCOUNT = "@bot:example.org"
 ROOM = "!room:example.org"

@@ -14,7 +14,7 @@ import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS
 from mindroom.agent_loop.run import resume_agent, run_agent
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request, scope_history_messages
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import HistoryScope

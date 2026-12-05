@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
 from mindroom.api import config_lifecycle
-from mindroom.api.app_state import notify_reactive_event_loop
+from mindroom.api.app_state import app_state, notify_reactive_event_loop
 from mindroom.authorization import is_sender_allowed_for_agent_reply_in_room
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.config.triggers import (
@@ -145,7 +145,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 trigger_snapshot,
                 config,
                 runtime_paths,
-                config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+                app_state(request.app).runtime.agent_reply_memberships,
             )
             await _require_external_trigger_runtime_ready(target_bot, trigger_snapshot)
             await _require_owner_joined_target_room(target_bot, trigger_snapshot, config, runtime_paths)
@@ -646,7 +646,7 @@ def _require_trigger_target(
     snapshot: TriggerDeliverySnapshot,
 ) -> AgentBot:
     """Return the running bot of the trigger's target, which posts the trigger and answers it."""
-    runtime = config_lifecycle.app_state(request.app).external_trigger_runtime
+    runtime = app_state(request.app).external_trigger_runtime
     if runtime is None or runtime.config_generation != snapshot.config_generation:
         raise HTTPException(status_code=503, detail="External trigger runtime is not available")
     target_bot = runtime.target_bot(snapshot.target.agent)

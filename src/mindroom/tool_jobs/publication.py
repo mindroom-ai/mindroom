@@ -10,10 +10,11 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import nio
 
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.logging_config import get_logger
 from mindroom.matrix.event_types import BACKGROUND_JOBS_EVENT_TYPE
 from mindroom.matrix.state_failures import StateFailure, state_failure
-from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, is_workflow_node_job
+from mindroom.tool_jobs.runtime import is_workflow_node_job
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence

@@ -28,17 +28,12 @@ from mindroom.constants import (
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
-    ApprovalFailure,
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    approval_signals,
-)
+from mindroom.event_journal import approval_signals
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import ReplyStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookRegistry, ToolBeforeCallContext, hook
@@ -46,26 +41,21 @@ from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
-from mindroom.reply_lifecycle import ApprovalFailureKind
-from mindroom.reply_presentation import (
-    NoteKind,
-    Segment,
-    decode_presentation,
-    encode_presentation,
-    note_segment,
-    render_body,
-)
+from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_presentation import Segment, decode_presentation, encode_presentation, note_segment, render_body
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt, ResponsePausedForApproval
 from mindroom.streaming import _StreamingResponse
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StructuredStreamChunk,
     ToolTraceEntry,
     message_tool_trace,
 )
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY
 from tests.agent_tool_helpers import tool_policy
@@ -102,8 +92,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import MatrixDelivery
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.message_target import MessageTarget
     from mindroom.reply_presentation import Presentation
     from mindroom.reply_turn.request import ResponseRequest

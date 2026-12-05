@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import shutil
 import stat
 import sys
 import threading
@@ -58,7 +59,7 @@ def test_prunes_expired_files_before_compressing_closed_days(
     archived.write_bytes(zstd.compress(_DATA))
     orphan = tmp_path / ".llm-requests-2026-01-01.jsonl.zst.leftover.tmp"
     orphan.write_bytes(b"unfinished")
-    copy = retention.shutil.copyfileobj
+    copy = shutil.copyfileobj
     copied = []
 
     def check_pruned(source: BinaryIO, target: BinaryIO, length: int) -> None:
@@ -70,7 +71,7 @@ def test_prunes_expired_files_before_compressing_closed_days(
         copied.append(source.name)
         copy(source, target, length)
 
-    monkeypatch.setattr(retention.shutil, "copyfileobj", check_pruned)
+    monkeypatch.setattr(shutil, "copyfileobj", check_pruned)
     retention._maintain_request_logs(tmp_path, today=_TODAY, retention_days=days)
     assert copied == [str(_log(tmp_path, age).resolve()) for age in sorted(kept, reverse=True)]
     for age in kept:
@@ -146,7 +147,7 @@ def test_failed_compression_discards_temp_and_continues(
     first, second = _log(tmp_path, 2), _log(tmp_path, 1)
     first.write_bytes(_DATA)
     second.write_bytes(_DATA)
-    copy = retention.shutil.copyfileobj
+    copy = shutil.copyfileobj
 
     def interrupt(source: BinaryIO, target: BinaryIO, length: int) -> None:
         copy(source, target, length)
@@ -157,7 +158,7 @@ def test_failed_compression_discards_temp_and_continues(
             with first.open("ab") as handle:
                 handle.write(b"late append\n")
 
-    monkeypatch.setattr(retention.shutil, "copyfileobj", interrupt)
+    monkeypatch.setattr(shutil, "copyfileobj", interrupt)
     retention._maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
     assert first.read_bytes() == _DATA + (b"late append\n" if error_type is None else b"")
     assert not first.with_suffix(".jsonl.zst").exists()

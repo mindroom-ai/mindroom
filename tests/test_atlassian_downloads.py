@@ -21,11 +21,8 @@ from mindroom.custom_tools import atlassian_client
 from mindroom.custom_tools.atlassian import AtlassianTools
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.oauth.atlassian import atlassian_oauth_provider
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    list_tool_runtime_attachment_ids,
-    tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import list_tool_runtime_attachment_ids, tool_runtime_context
 from tests.atlassian_test_support import (
     ALICE,
     CLOUD_ID,

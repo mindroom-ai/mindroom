@@ -16,9 +16,10 @@ import httpx
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.bounded_bytes import ByteLimitExceededError, collect_bounded_bytes
 from mindroom.constants import ROUTER_AGENT_NAME, resolve_avatar_path
+from mindroom.llm.image_encoding import MAX_IMAGE_DECODED_PIXELS
 from mindroom.logging_config import get_logger
 from mindroom.matrix.avatar import set_user_avatar_from_file, user_has_avatar
-from mindroom.media_delivery import MAX_DECODED_PIXELS, SUPPORTED_IMAGE_FORMATS
+from mindroom.media_delivery import SUPPORTED_IMAGE_FORMATS
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -93,8 +94,8 @@ async def _download_stock_avatar(url: str) -> bytes:
 
 def _refuse_oversized(size: tuple[int, int]) -> None:
     width, height = size
-    if width * height > MAX_DECODED_PIXELS:
-        msg = f"Avatar image exceeds the {MAX_DECODED_PIXELS}-pixel decoded limit"
+    if width * height > MAX_IMAGE_DECODED_PIXELS:
+        msg = f"Avatar image exceeds the {MAX_IMAGE_DECODED_PIXELS}-pixel decoded limit"
         raise ValueError(msg)
 
 

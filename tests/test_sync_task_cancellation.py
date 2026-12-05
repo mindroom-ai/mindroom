@@ -28,10 +28,11 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot import AgentBot
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.cancellation import (
-    SYNC_RESTART_CANCEL_MSG,
+    _SYNC_RESTART_CANCEL_MSG,
     USER_STOP_CANCEL_MSG,
     _cancel_message_for_source,
     cancel_failure_reason,
+    classify_cancel_source,
 )
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
@@ -41,12 +42,13 @@ from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.email_invites import store as email_invite_store
-from mindroom.event_journal.matrix_delivery import DeliveryStage, RecoveryOutcome, StuckDelivery
+from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
 from mindroom.hooks import HookRegistry, HookRegistryState
 from mindroom.integrations import bind_integrations
 from mindroom.journal_dispatch import JournalDispatcher
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.health import (
+    get_matrix_ingestion_progress,
     get_matrix_sync_health_snapshot,
     mark_matrix_ingestion_progress,
     mark_matrix_sync_loop_started,
@@ -64,7 +66,6 @@ from mindroom.orchestration.runtime import (
     _log_cancelled_response_source,
     _MatrixSyncStalledError,
     _SyncIteration,
-    classify_cancel_source,
     log_cancelled_response,
     matrix_ingestion_grace_seconds,
     matrix_sync_startup_timeout_seconds,
@@ -72,6 +73,7 @@ from mindroom.orchestration.runtime import (
     sync_forever_with_restart,
 )
 from mindroom.orchestrator import _MultiAgentOrchestrator
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.inbox import InboxResponses, _InboxResponseOwnership
 from mindroom.runtime_shutdown import (
     CONFIG_RELOAD_SHUTDOWN,
@@ -95,7 +97,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.config.load_attempt import ConfigLoad
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 from mindroom.config.runtime import validate_config_with_runtime
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
@@ -306,7 +308,7 @@ def _install_deterministic_stalls(
             return
         remaining_stalls -= 1
         watchdog_cancelled_sync.set()
-        sync_task.cancel(msg=SYNC_RESTART_CANCEL_MSG)
+        sync_task.cancel(msg=_SYNC_RESTART_CANCEL_MSG)
         await asyncio.gather(sync_task, return_exceptions=True)
         msg = "Matrix sync loop stalled"
         raise _MatrixSyncStalledError(msg)
@@ -500,7 +502,7 @@ async def test_sync_watchdog_waits_for_quiesced_source_commit(
             raise
         source_committed.set()
 
-    monkeypatch.setattr(runtime_helpers.asyncio, "sleep", request_quiesce_during_poll)
+    monkeypatch.setattr(asyncio, "sleep", request_quiesce_during_poll)
     bot.sync_forever = held_source_commit
     supervisor = asyncio.create_task(sync_forever_with_restart(bot, max_retries=1))
 
@@ -575,7 +577,7 @@ async def test_sync_forever_with_restart_restarts_stalled_sync(monkeypatch: pyte
     await sync_forever_with_restart(bot, max_retries=2)
 
     assert bot.first_call_cancelled is True
-    assert bot.first_call_cancel_args == (SYNC_RESTART_CANCEL_MSG,)
+    assert bot.first_call_cancel_args == (_SYNC_RESTART_CANCEL_MSG,)
     assert bot.sync_calls == 1  # sync_forever called once, then sync_then_stop stopped
     assert bot.prepare_for_sync_shutdown_calls == 1
     assert bot.prepare_for_sync_shutdown_cancel_messages == [None]
@@ -708,7 +710,7 @@ async def test_config_reload_cancellation_keeps_interruption_and_retry_semantics
 
     supervisor = asyncio.create_task(sync_forever_with_restart(bot))
     assert await bot.sync_starts.get() == 1
-    supervisor.cancel(msg=SYNC_RESTART_CANCEL_MSG)
+    supervisor.cancel(msg=_SYNC_RESTART_CANCEL_MSG)
     await supervisor
     assert bot.live_sync_count == 0
     assert bot.in_flight_response_count == 1
@@ -1216,7 +1218,7 @@ async def test_sync_forever_with_restart_retries_on_sync_restart_cancel(
             msg = "Matrix sync loop stalled for test_agent"
             await asyncio.sleep(0)
             watchdog_cancelled_sync.set()
-            sync_task.cancel(msg=SYNC_RESTART_CANCEL_MSG)
+            sync_task.cancel(msg=_SYNC_RESTART_CANCEL_MSG)
             with suppress(asyncio.CancelledError):
                 await sync_task
             await asyncio.sleep(0)
@@ -1233,7 +1235,7 @@ async def test_sync_forever_with_restart_retries_on_sync_restart_cancel(
 
     assert watch_calls == 2
     assert bot.first_call_cancelled is True
-    assert bot.first_call_cancel_args == (SYNC_RESTART_CANCEL_MSG,)
+    assert bot.first_call_cancel_args == (_SYNC_RESTART_CANCEL_MSG,)
     assert bot.sync_calls == 1
     assert bot.prepare_for_sync_shutdown_calls == 1
 
@@ -1270,7 +1272,7 @@ async def test_sync_iteration_wait_does_not_block_on_unrelated_sync_cancellation
 @pytest.mark.asyncio
 async def test_is_sync_restart_cancel_checks_cancel_message() -> None:
     """The restart helper should only match the dedicated cancel message."""
-    assert _is_sync_restart_cancel(asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)) is True
+    assert _is_sync_restart_cancel(asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG)) is True
     assert _is_sync_restart_cancel(asyncio.CancelledError()) is False
 
 
@@ -1283,7 +1285,7 @@ async def test_classify_cancel_source_user_stop() -> None:
 @pytest.mark.asyncio
 async def test_classify_cancel_source_sync_restart() -> None:
     """Sync-restart cancellations should keep their dedicated provenance."""
-    assert classify_cancel_source(asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)) == "sync_restart"
+    assert classify_cancel_source(asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG)) == "sync_restart"
 
 
 @pytest.mark.asyncio
@@ -1302,7 +1304,7 @@ async def test_cancel_failure_reason_matches_cancel_source() -> None:
 
 def test_cancel_message_for_source() -> None:
     """Task-cancel sources should map to canonical asyncio cancel messages."""
-    assert _cancel_message_for_source("sync_restart") == SYNC_RESTART_CANCEL_MSG
+    assert _cancel_message_for_source("sync_restart") == _SYNC_RESTART_CANCEL_MSG
     assert _cancel_message_for_source("user_stop") == USER_STOP_CANCEL_MSG
     assert _cancel_message_for_source(None) is None
 
@@ -1333,7 +1335,7 @@ def test_orderly_shutdown_preserves_public_stop_reason() -> None:
     ("cancel_error", "expected_method", "expected_message"),
     [
         (asyncio.CancelledError(USER_STOP_CANCEL_MSG), "info", "Response cancelled by user"),
-        (asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG), "info", "Response interrupted by sync restart"),
+        (asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG), "info", "Response interrupted by sync restart"),
         (asyncio.CancelledError("other"), "warning", "Response interrupted — traceback for diagnosis"),
     ],
 )
@@ -1636,7 +1638,7 @@ async def test_watchdog_reports_sustained_stalls_during_startup_grace(
     reset_matrix_sync_health()
     try:
         await asyncio.sleep(0)
-        monkeypatch.setattr(runtime_helpers.asyncio, "sleep", advance_before_poll)
+        monkeypatch.setattr(asyncio, "sleep", advance_before_poll)
         with capture_logs(processors=[record_log]) as logs:
             await _SyncIteration._watch(bot, sync_task, watchdog_cancelled_sync)
         assert report_times == expected_report_times
@@ -1689,9 +1691,9 @@ async def test_watchdog_defers_while_owned_ingestion_commits_progress(
     watchdog_cancelled_sync = asyncio.Event()
     try:
         await asyncio.sleep(0)
-        monkeypatch.setattr(runtime_helpers.asyncio, "sleep", commit_before_watchdog_poll)
+        monkeypatch.setattr(asyncio, "sleep", commit_before_watchdog_poll)
         await _SyncIteration._watch(bot, sync_task, watchdog_cancelled_sync)
-        progress = runtime_helpers.get_matrix_ingestion_progress(bot.agent_name)
+        progress = get_matrix_ingestion_progress(bot.agent_name)
         assert progress is not None
         assert progress.started_monotonic == 100.01
         assert progress.advanced_monotonic == 100.10
@@ -1824,7 +1826,7 @@ async def test_sync_iteration_cancel_preserves_restart_shutdown_source() -> None
 
     await _SyncIteration(bot=bot, sync_task=task, watchdog_task=None).cancel(shutdown_intent=SYNC_RESTART_SHUTDOWN)
 
-    assert cancel_args == [(SYNC_RESTART_CANCEL_MSG,)]
+    assert cancel_args == [(_SYNC_RESTART_CANCEL_MSG,)]
 
 
 @pytest.mark.asyncio
@@ -3182,7 +3184,7 @@ async def test_reload_replaces_restarted_entities_when_one_reply_outlives_the_dr
         assert fleet_sync.events.count(f"sync:{entity_name}") == 2
     assert orchestrator.agent_bots[ROUTER_AGENT_NAME] is old_bots[ROUTER_AGENT_NAME]
     assert fleet_sync.events.count(f"sync:{ROUTER_AGENT_NAME}") == 1
-    assert reload_cancellations == {"general": (SYNC_RESTART_CANCEL_MSG,), "coach": (SYNC_RESTART_CANCEL_MSG,)}
+    assert reload_cancellations == {"general": (_SYNC_RESTART_CANCEL_MSG,), "coach": (_SYNC_RESTART_CANCEL_MSG,)}
 
 
 @pytest.mark.asyncio

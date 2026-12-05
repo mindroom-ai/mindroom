@@ -22,7 +22,8 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.llm.messages import Message, ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelIdentity,
     ReasoningDelta,

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import HelperUsage, MessageMetrics, RequestUsage, RunMetrics, TokenCounts, VoiceDuration
 from mindroom.session_storage.agent_storage import create_agent_state_storage
@@ -99,7 +99,7 @@ def test_live_voice_duration_exports_separately_from_delegate_tokens(
         assert payload["voice_coverage"]["unavailable_sources"] == 0
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
 
 @pytest.mark.parametrize("route", ["/api/usage", "/api/usage/export"])
@@ -154,7 +154,7 @@ def test_request_export_flag_authentication_and_cache_variants(
         assert workers.targets == []
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
 
 @pytest.mark.parametrize("kind", ["memory_auto_flush", "claude_agent"])
@@ -207,7 +207,7 @@ def test_helper_usage_exports_once_without_counting_another_reply(
         assert payload["request_breakdown"][0]["totals"]["total_tokens"] == 22
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
 
 def test_private_usage_rejects_request_details(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

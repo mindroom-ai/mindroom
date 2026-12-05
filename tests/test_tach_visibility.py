@@ -15,7 +15,8 @@ import tomllib
 from pathlib import Path
 
 TACH_CONFIG = Path(__file__).resolve().parents[1] / "tach.toml"
-MINDROOM_SOURCE = TACH_CONFIG.parent / "src" / "mindroom"
+REPO_ROOT = TACH_CONFIG.parent
+MINDROOM_SOURCE = REPO_ROOT / "src" / "mindroom"
 
 INTENTIONALLY_BUNDLED_PACKAGES = frozenset(
     {

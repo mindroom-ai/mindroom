@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import sys
+import time
 from collections import OrderedDict, UserList
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ import pytest
 from PIL import Image
 
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
-from mindroom.desktop import macos_capture, macos_input, macos_paste
+from mindroom.desktop import macos_imageio, macos_input, macos_paste, macos_skylight
 from mindroom.desktop.accessibility import (
     _MAX_ACCESSIBILITY_ELEMENTS,
     AccessibilityActionOutcomeUnknownError,
@@ -31,7 +32,8 @@ from mindroom.desktop.accessibility import (
     _MacAccessibilityBackend,
     matches_wait_condition,
 )
-from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
+from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy
+from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
 from mindroom.desktop.input import normalize_click_modifiers, normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
@@ -694,11 +696,11 @@ def test_triple_click_and_modifier_clicks_on_macos_input_and_provider(
             events.append({"pid": pid, **event})
 
     monkeypatch.setattr(macos_input, "_quartz", lambda: _FakeQuartz)
-    monkeypatch.setattr(macos_input.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(macos_input.macos_skylight, "set_integer_field", lambda *_a: False)
-    monkeypatch.setattr(macos_input.macos_skylight, "set_window_location", lambda *_a: False)
-    monkeypatch.setattr(macos_input.macos_skylight, "post_to_pid", lambda *_a, **_kw: False)
-    monkeypatch.setattr(macos_input.macos_skylight, "activate_without_raise", lambda *_a: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    monkeypatch.setattr(macos_skylight, "set_integer_field", lambda *_a: False)
+    monkeypatch.setattr(macos_skylight, "set_window_location", lambda *_a: False)
+    monkeypatch.setattr(macos_skylight, "post_to_pid", lambda *_a, **_kw: False)
+    monkeypatch.setattr(macos_skylight, "activate_without_raise", lambda *_a: False)
 
     # Background triple-click with cmd + shift.
     macos_input.click_background(
@@ -833,13 +835,13 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
         monkeypatch.setattr("mindroom.desktop.provider._macos_input_target", Mock(return_value=(42, 88, state.window)))
         monkeypatch.setattr(macos_input, "_quartz", Mock())
         monkeypatch.setattr(macos_input, "_post_pid_mouse", post)
-        monkeypatch.setattr(macos_input.macos_skylight, "activate_without_raise", Mock())
+        monkeypatch.setattr(macos_skylight, "activate_without_raise", Mock())
 
         def sleep(delay: float) -> None:
             if delay == (0.05 if interrupt_at == "activation" else 0.015):
                 bridge._user_interrupted_event.set()
 
-        monkeypatch.setattr(macos_input.time, "sleep", sleep)
+        monkeypatch.setattr(time, "sleep", sleep)
     else:
         post.side_effect = pytest.fail.Exception("Esc should prevent pointer dispatch")
         pointer_method = "_scroll_input" if action == "scroll_element" else "_click_point"
@@ -1296,7 +1298,7 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
 ) -> None:
     """Rich paste converts md/html, writes both HTML and plain text, sends Cmd+V, and restores prior clipboard."""
     sleeps: list[float] = []
-    monkeypatch.setattr(macos_paste.time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
 
     prior_item = _FakePasteboardItem({"public.utf8-plain-text": b"user clipboard", "public.png": b"\x89PNG"})
     pb = _FakePasteboard([prior_item])
@@ -1375,7 +1377,7 @@ def test_rich_paste_concealed_items_write_exception_and_single_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Paste skips concealed/transient restores, restores after write failure, and runs the pre-send guard once."""
-    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _s: None)
 
     # Concealed/transient password-manager clipboard items must NEVER be restored after paste.
@@ -1655,7 +1657,7 @@ def test_imageio_jpeg_fast_path_handles_landscape_portrait_and_pillow_fallback(
 
     # ImageIO can produce a dimension one pixel smaller than predicted on either axis.
     for source, longest_edge, actual in [((901, 503), 320, (320, 178)), ((503, 901), 573, (319, 573))]:
-        capture = macos_capture.encode_cgimage_to_jpeg({"w": source[0], "h": source[1]}, max_width=320, jpeg_quality=20)
+        capture = macos_imageio.encode_cgimage_to_jpeg({"w": source[0], "h": source[1]}, max_width=320, jpeg_quality=20)
         assert capture is not None
         assert (capture.source_width, capture.source_height) == source
         with Image.open(io.BytesIO(capture.content)) as jpeg:
@@ -1663,14 +1665,14 @@ def test_imageio_jpeg_fast_path_handles_landscape_portrait_and_pillow_fallback(
         assert recorded_props[-1] == {"quality": 0.2, "max_pixel_size": longest_edge}
 
     # Already within max_width -> omits max_pixel_size so no upscaling/resampling happens.
-    small = macos_capture.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=85)
+    small = macos_imageio.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=85)
     assert small is not None
     assert (small.image_width, small.image_height) == (800, 600)
     assert recorded_props[-1] == {"quality": 0.85}
 
     # Finalize failure returns None -> signals clean Pillow fallback.
     finalize_result[0] = False
-    assert macos_capture.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=80) is None
+    assert macos_imageio.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=80) is None
 
 
 def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
@@ -1714,9 +1716,9 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
 
     # (a) Fast-path succeeds -> Pillow decode is NEVER invoked.
     monkeypatch.setattr(
-        macos_capture,
+        macos_imageio,
         "encode_cgimage_to_jpeg",
-        lambda _cg, *, max_width, **_kw: macos_capture.EncodedCapture(
+        lambda _cg, *, max_width, **_kw: macos_imageio.EncodedCapture(
             content=b"\xff\xd8\xffdirect-imageio",
             source_width=1600,
             source_height=1200,
@@ -1732,7 +1734,7 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
     pillow_decode_called.assert_not_called()
 
     # (b) ImageIO unavailable (returns None) -> falls back cleanly to Pillow encoding.
-    monkeypatch.setattr(macos_capture, "encode_cgimage_to_jpeg", lambda *_a, **_kw: None)
+    monkeypatch.setattr(macos_imageio, "encode_cgimage_to_jpeg", lambda *_a, **_kw: None)
     pillow_img = Image.new("RGB", (1600, 1200), color=(10, 20, 30))
     monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _cg: pillow_img)
     fallback_capture = provider.screenshot(app_id=APP_ID, state_id="s1")
@@ -1914,7 +1916,7 @@ def inactive_editor(
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.provider._macos_window_id", lambda *_a, **_kw: 7)
-    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     saved = {"public.utf8-plain-text": b"original clipboard"}
     pb = _FakePasteboard([_FakePasteboardItem(saved)])
     _install_fake_pasteboard(monkeypatch, pb)
@@ -2115,7 +2117,7 @@ def xpc_paste_editor(monkeypatch: pytest.MonkeyPatch) -> tuple[PyAutoGuiDesktopP
         "mindroom.desktop.provider._macos_input_target",
         resolve_panel,
     )
-    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     _install_fake_pasteboard(monkeypatch, _FakePasteboard([]))
 
     provider = object.__new__(PyAutoGuiDesktopProvider)

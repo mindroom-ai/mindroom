@@ -15,7 +15,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agent_reply_membership_sync import AgentReplyMembershipSync
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     DepartureSource,
     EventClass,
     EventKind,

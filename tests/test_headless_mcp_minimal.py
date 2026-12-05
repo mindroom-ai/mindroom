@@ -42,12 +42,9 @@ from mindroom.mcp.toolkit import require_mcp_server_manager
 from mindroom.providers import model_http_client
 from mindroom.response_turn import detached_turn_context
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.output_files import current_tool_workdir
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    current_execution_identity,
-    detached_requester_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, current_execution_identity
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, durable_conversation_scope
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call

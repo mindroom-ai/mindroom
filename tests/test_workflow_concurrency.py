@@ -15,7 +15,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.approval import manager as approval_manager
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module

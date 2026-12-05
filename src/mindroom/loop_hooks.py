@@ -44,7 +44,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBatchCall, ToolBeforeBatchContext, emit_tool_before_batch
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
-from mindroom.memory import stamp_entrypoint_snapshot
+from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
 from mindroom.participation_hook import participation_hook
 from mindroom.providers import registry as provider_registry
 from mindroom.skill_learning.capture import capture_final_request
@@ -103,7 +103,7 @@ class HookTurn:
     ``checkpoints`` is off for a run that saves no checkpoint: a voice call's, and an approved run's resume, whose
     paused row is what settles it when it is cut short, unless a job runs it as its subagent.
     ``memory_copy`` is the file of the MEMORY.md copy this turn's system prompt holds
-    (``memory._entrypoint_snapshots``), None for a turn that sends none and for a resume, which may send a copy the
+    (``memory.entrypoint_snapshots``), None for a turn that sends none and for a resume, which may send a copy the
     file no longer holds.
     """
 

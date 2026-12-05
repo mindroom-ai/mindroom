@@ -55,7 +55,7 @@ from mindroom.event_journal import turn_rows
 from mindroom.event_journal.identity import agent_of_principal, journal_principal_id, matrix_user_of_principal
 from mindroom.event_journal.schema import SQLITE_DIALECT, render
 from mindroom.prompts import AGENT_IDENTITY_CONTEXT_TEMPLATE
-from mindroom.streaming import INTERRUPTED_RESPONSE_NOTE, RESTART_INTERRUPTED_RESPONSE_NOTE
+from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE, INTERRUPTED_RESPONSE_NOTE
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
@@ -4870,7 +4870,7 @@ class _CanonicalResponseView:
     def interrupted(self) -> bool:
         """Return whether this write shows an interruption note with the `error` status MindRoom gives it."""
         return self.stream_status == "error" and self.body.endswith(
-            (INTERRUPTED_RESPONSE_NOTE, RESTART_INTERRUPTED_RESPONSE_NOTE),
+            (INTERRUPTED_RESPONSE_NOTE, _RESTART_INTERRUPTED_RESPONSE_NOTE),
         )
 
 
@@ -5505,7 +5505,7 @@ class ExactReplyOracle:
         regeneration a restart cut short. Placeholders and partial streams are
         not terminal, so they must keep settlement open.
         """
-        if body.endswith((INTERRUPTED_RESPONSE_NOTE, RESTART_INTERRUPTED_RESPONSE_NOTE)):
+        if body.endswith((INTERRUPTED_RESPONSE_NOTE, _RESTART_INTERRUPTED_RESPONSE_NOTE)):
             return self._supersession_proven(source_event_id) or reply_event_id in self.dropped_regenerations
         body = _final_attempt_body(body)
         call_id = _body_call_id(body)
@@ -5781,7 +5781,7 @@ def _final_attempt_body(body: str) -> str:
     and streams the continuation below; only that last part is one model call's
     exact completed stream.
     """
-    _stopped, separator, continuation = body.rpartition(RESTART_INTERRUPTED_RESPONSE_NOTE)
+    _stopped, separator, continuation = body.rpartition(_RESTART_INTERRUPTED_RESPONSE_NOTE)
     return continuation.strip() if separator and continuation.strip() else body
 
 
@@ -7976,7 +7976,7 @@ class LiveFuzzRunner:
 
         import nio  # noqa: PLC0415
 
-        from mindroom.event_journal import EventJournalStore  # noqa: PLC0415
+        from mindroom.event_journal.store import EventJournalStore  # noqa: PLC0415
         from mindroom.matrix.conversation_hydration import ConversationHydrator  # noqa: PLC0415
 
         credentials = self.stack.agent_matrix_credentials()

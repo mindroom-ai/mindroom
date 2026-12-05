@@ -12,7 +12,6 @@ from mindroom.embeddings.errors import EMBEDDER_EMPTY_VECTOR_DETAIL, describe_em
 from mindroom.embeddings.health_state import (
     EmbedderHealthRecorder,
     capture_embedder_health_recorder,
-    get_embedder_failure,
     reset_embedder_health_generation,
 )
 from mindroom.logging_config import get_logger
@@ -152,11 +151,8 @@ def handle_embedder_config_reload(current_config: Config, new_config: Config, ru
 
 
 __all__ = [
-    "EmbedderHealthRecorder",
-    "capture_embedder_health_recorder",
     "check_embedder_health",
     "embedder_in_use",
-    "get_embedder_failure",
     "handle_embedder_config_reload",
     "handle_embedder_credential_change",
     "probe_embedder",

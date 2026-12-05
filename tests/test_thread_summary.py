@@ -126,7 +126,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.matrix.conversation_reads import ConversationReader
 
@@ -935,7 +935,7 @@ class TestShouldQueueThreadSummary:
     ) -> None:
         """Failure cooldown suppresses summary queueing (including hint=None) while still letting due vocabulary run."""
         now = [100.0]
-        monkeypatch.setattr(schedule.time, "monotonic", lambda: now[0])
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
         config = _mock_config()
 
         thread_summary_baselines.record_failure_cooldown(_ROOM, _THREAD)
@@ -3060,7 +3060,7 @@ class TestMaybeGenerateThreadSummary:
     async def test_failed_first_summary_does_not_skip_to_initial_enrichment(self) -> None:
         """A failed first summary must keep the next attempt summary-only after cooldown."""
         now = [100.0]
-        self.monkeypatch.setattr(schedule.time, "monotonic", lambda: now[0])
+        self.monkeypatch.setattr(time, "monotonic", lambda: now[0])
         client = make_matrix_client_mock()
         client.user_id = None
         model = self._summarizer("", _title("🧵 Login failure investigation"))
@@ -3099,7 +3099,7 @@ class TestMaybeGenerateThreadSummary:
     async def test_untitled_generation_failure_cools_down_and_retries_after_expiry(self, failure: str) -> None:
         """An untitled thread cools down on any generation failure without advancing baseline, then retries."""
         now = [100.0]
-        self.monkeypatch.setattr(schedule.time, "monotonic", lambda: now[0])
+        self.monkeypatch.setattr(time, "monotonic", lambda: now[0])
         config = _mock_config()
         self._history(_make_thread_history(5))
 
@@ -3146,7 +3146,7 @@ class TestMaybeGenerateThreadSummary:
     async def test_retitle_bypasses_failure_cooldown_and_clears_it_on_success(self) -> None:
         """An explicit retitle bypasses an active untitled failure cooldown and clears it when it succeeds."""
         now = [100.0]
-        self.monkeypatch.setattr(schedule.time, "monotonic", lambda: now[0])
+        self.monkeypatch.setattr(time, "monotonic", lambda: now[0])
         model = self._summarizer(Await(self._unavailable), _title("Retitled promptly"))
         self._history(_make_thread_history(5))
         config = _mock_config()

@@ -6,6 +6,7 @@ import asyncio
 import re
 import sys
 import threading
+import time
 from collections import OrderedDict, UserList
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
@@ -16,6 +17,7 @@ import pytest
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 from PIL import Image
 
+from mindroom.desktop import macos_imageio
 from mindroom.desktop.accessibility import (
     PRIMARY_SCREEN_APP_ID,
     AccessibilityCapture,
@@ -30,7 +32,8 @@ from mindroom.desktop.accessibility import (
     _ScreenshotOnlyAccessibilityBackend,
     app_targetable,
 )
-from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
+from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy
+from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.displays import DisplayGeometry
 from mindroom.desktop.input import normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
@@ -52,7 +55,7 @@ from mindroom.desktop.os_safety import (
 )
 from mindroom.desktop.protocol import DESKTOP_APP_ACTIONS, DESKTOP_COMMAND_EVENT_TYPE, DesktopCommand, DesktopResponse
 from mindroom.desktop.provider import DesktopProviderError, PyAutoGuiDesktopProvider
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from tests.desktop_helpers import (
     APP_ID,
     MEDIA,
@@ -2175,11 +2178,10 @@ class _TestPasteboard:
 
 def test_provider_paste_aborts_on_escape_and_restores_clipboard(monkeypatch: pytest.MonkeyPatch) -> None:
     """PyAutoGuiDesktopProvider.paste aborts before Cmd+V when Esc fires and restores NSPasteboard immediately."""
-    from mindroom.desktop import macos_paste  # noqa: PLC0415
     from mindroom.desktop.os_safety import UserInterruptedError  # noqa: PLC0415
 
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(macos_paste.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
     fake_pyautogui = SimpleNamespace(
         FAILSAFE=True,
         PAUSE=0.0,
@@ -2341,7 +2343,6 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Primary-screen ImageIO fast-path screenshots fail closed if a protected security app is visible before or after."""
-    from mindroom.desktop import macos_capture  # noqa: PLC0415
     from mindroom.desktop.provider import _capture_macos_primary_screen  # noqa: PLC0415
 
     fake_pyautogui = SimpleNamespace(
@@ -2376,11 +2377,11 @@ def test_primary_screen_fast_capture_enforces_pre_and_post_protected_app_guards(
 
     fast_calls = 0
 
-    def _fake_fast_capture(*_a: object, **_kw: object) -> tuple[macos_capture.EncodedCapture, None]:
+    def _fake_fast_capture(*_a: object, **_kw: object) -> tuple[macos_imageio.EncodedCapture, None]:
         nonlocal fast_calls
         fast_calls += 1
         return (
-            macos_capture.EncodedCapture(
+            macos_imageio.EncodedCapture(
                 content=b"\xff\xd8\xff\xd9",
                 source_width=2880,
                 source_height=1800,

@@ -32,7 +32,7 @@ from mindroom.llm.media import rendered_label
 from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
 from mindroom.llm.provider import complete, count_turn_usage
 from mindroom.logging_config import get_logger
-from mindroom.memory import strip_user_turn_time_prefix
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.participation import PARTICIPATION_QUESTION, ParticipationDecision
 
 if TYPE_CHECKING:

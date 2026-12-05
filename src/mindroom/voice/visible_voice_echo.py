@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.dispatch_handoff import PreparedIngress
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.message_target import MessageTarget
     from mindroom.turn_store import TurnStore
 

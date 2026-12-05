@@ -26,8 +26,9 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.sessions import SubagentSessionError
 from mindroom.delegation.state import child_execution_identity
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.events import RunFinished, TextDelta, ToolStarted
+from mindroom.llm.events import RunFinished, ToolStarted
 from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolNext, execute_tool_call, run_tool_call

@@ -427,7 +427,10 @@ def test_invalid_2xx_json_raises_decode_error_and_workflow_error(
                 "mindroom.script_sdk",
             },
         ),
-        ("mindroom.agent_cli.workflow_bridge", {"mindroom.agent_cli.client", "mindroom.workflow"}),
+        (
+            "mindroom.agent_cli.workflow_bridge",
+            {"mindroom.agent_cli.client", "mindroom.agent_cli.json_io", "mindroom.workflow"},
+        ),
         ("mindroom.agent_cli.ptc_runner", {"mindroom.workflow"}),
         ("mindroom.agent_cli.client", {"mindroom.agent_cli.json_io", "mindroom.agent_cli.shell_contract"}),
         ("mindroom.agent_cli.json_io", {"mindroom.json_utils"}),

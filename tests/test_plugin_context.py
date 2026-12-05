@@ -15,12 +15,9 @@ from mindroom.config.main import Config
 from mindroom.message_target import MessageTarget
 from mindroom.plugin_api import current_plugin_context
 from mindroom.plugin_http import plugin_context
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.plugins import PluginInactiveError
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from tests.authorization_helpers import isolated_membership_index, make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,

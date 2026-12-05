@@ -30,10 +30,10 @@ from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths, tracking_dir
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.memory import legacy_team_memory
-from mindroom.memory._file_backend import FileMemoryBackend
 from mindroom.memory._mem0_backend import Mem0MemoryBackend
 from mindroom.memory._policy import team_scope, team_user_id
 from mindroom.memory.config import create_memory_instance
+from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.model_defaults import OPENAI_EMBEDDING_DIMENSIONS
 from mindroom.orchestrator import main
 from tests.conftest import bind_runtime_paths, runtime_paths_for

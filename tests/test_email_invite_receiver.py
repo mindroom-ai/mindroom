@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import nio
 import pytest
 import pytest_asyncio
+from nio import crypto
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -23,7 +25,6 @@ from mindroom.email_invites.receiver import (
     revoke_orphaned_sends,
 )
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.matrix import client_delivery
 from mindroom.matrix.client_delivery import send_message_result
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 
@@ -202,7 +203,7 @@ async def test_unknown_revoked_and_expired_codes_answer_rejected_alike(
     expired, expired_code = harness.sent_invite()
     real_find = store.find_by_code
     monkeypatch.setattr(
-        receiver_module.store,
+        store,
         "find_by_code",
         lambda paths, code: real_find(paths, code, now=expired.created_at + 8 * 86400),
     )
@@ -244,7 +245,7 @@ async def test_agent_and_bot_senders_are_ignored(harness: Harness) -> None:
 async def test_per_sender_and_global_rate_limits(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     """The 11th claim of one sender and the 61st overall in a minute are dropped before the store."""
     reads: list[str] = []
-    monkeypatch.setattr(receiver_module.store, "find_by_code", lambda _paths, code: reads.append(code))
+    monkeypatch.setattr(store, "find_by_code", lambda _paths, code: reads.append(code))
     for index in range(10):
         assert await harness.claim(ALICE, f"c{index}") is not None
     assert await harness.claim(ALICE, "c10") is None
@@ -414,7 +415,7 @@ async def test_revoke_during_rights_read_wins(harness: Harness) -> None:
 async def test_expiry_during_rights_read_wins(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     """A link that expires while the rights are read lets no one in."""
     invite, code = harness.sent_invite()
-    harness.rights_hook = lambda: monkeypatch.setattr(store.time, "time", lambda: invite.expires_at + 1)
+    harness.rights_hook = lambda: monkeypatch.setattr(time, "time", lambda: invite.expires_at + 1)
     assert (await harness.claim(ALICE, code) or {})["status"] == "rejected"
     harness.client.room_invite.assert_not_awaited()
 
@@ -556,7 +557,7 @@ async def test_notice_in_an_encrypted_room_survives_the_claimants_join(
         return delivered[-1]
 
     monkeypatch.setattr(receiver_module, "send_message_result", recorded_send)
-    monkeypatch.setattr(client_delivery.crypto, "ENCRYPTION_ENABLED", True)
+    monkeypatch.setattr(crypto, "ENCRYPTION_ENABLED", True)
     harness.client.olm = MagicMock()
     harness.client.rooms = {ROOM: MagicMock(encrypted=True)}
     members: list[str] = []

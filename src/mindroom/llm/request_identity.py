@@ -14,7 +14,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mindroom.llm.messages import EMPTY_META, is_queued_notice_message, media_items, stable_serialize
+from mindroom.llm.message_meta import EMPTY_META
+from mindroom.llm.messages import is_queued_notice_message, media_items, stable_serialize
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

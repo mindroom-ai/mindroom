@@ -10,11 +10,11 @@ import pytest
 import pytest_asyncio
 
 from mindroom.config.models import ModelPricing
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.matrix.event_types import WORKFLOW_QUESTION_CONTENT_KEY, WORKFLOW_RUN_CONTENT_KEY
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.script_runs.reasons import PLUGIN_TOOLS_CHANGED
-from mindroom.tool_jobs.runtime import TERMINAL_STATUSES
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module

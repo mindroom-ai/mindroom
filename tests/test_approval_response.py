@@ -14,7 +14,8 @@ from mindroom.approval.response import (
     plan_approval_calls,
     require_ordered_pause_presentation,
 )
-from mindroom.llm.events import ReportedCall, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.response_turn import PausedAttempt
 from mindroom.tool_system.events import CollectedStreamPresentation, StructuredStreamChunk, ToolTraceEntry

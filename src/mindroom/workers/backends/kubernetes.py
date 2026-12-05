@@ -92,7 +92,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "KubernetesWorkerBackendConfig",
     "check_kubernetes_workers_absent_for_storage_upgrade",
     "configure_kubernetes_worker_backend",
     "standalone_resource_manager",

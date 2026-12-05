@@ -71,6 +71,7 @@ from mindroom.providers.names import provider_route
 from mindroom.runtime_env_policy import (
     AWS_ENV_BY_KEY,
     AZURE_OPENAI_ENV_BY_KEY,
+    CONTROL_STATE_PATH_ENV,
     ENV_TEMPLATE_PLACEHOLDERS,
     VERTEXAI_CLAUDE_ENV_BY_KEY,
     is_unset_env_value,
@@ -1014,7 +1015,7 @@ def config_ai_policy(
     # This command never reads the provider environment file. Respect explicit process path settings.
     process_env = _config_discovery_env(path)
     config_path = constants.find_config_path(process_env=process_env)
-    state = process_env.get(constants.CONTROL_STATE_PATH_ENV, "").strip()
+    state = process_env.get(CONTROL_STATE_PATH_ENV, "").strip()
     storage = process_env.get("MINDROOM_STORAGE_PATH", "").strip()
     if control_state_path is not None or state:
         control_state_root = config_path.parent / (control_state_path or Path(state)).expanduser()

@@ -16,7 +16,7 @@ from structlog.testing import capture_logs
 
 from mindroom.judgment.answers import JudgmentError
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
-from mindroom.memory._file_backend import _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory.file_backend import _RECALL_SELECTION, _retrieve_memories
 from mindroom.token_counting import families
 from mindroom.token_counting.families import load_o200k
 
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from mindroom.knowledge.rerank import Reranker
-    from mindroom.memory._shared import MemoryResult
+    from mindroom.memory.shared import MemoryResult
 
 
 def _hit(memory: str, score: float | None = None) -> MemoryResult:

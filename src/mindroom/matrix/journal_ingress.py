@@ -12,13 +12,8 @@ from typing import TYPE_CHECKING, Protocol, cast
 import nio
 
 from mindroom.constants import ROUTE_EVENT_TYPE, ROUTE_REVISION_KEY, SILENT_SCHEDULE_EVENT_TYPE
-from mindroom.event_journal import (
-    EventClass,
-    EventKind,
-    InboundEvent,
-    ProjectedEvent,
-    thread_root,
-)
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent, thread_root
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.event_types import (
@@ -41,7 +36,7 @@ from mindroom.tool_system.events import tool_markers_in_text
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mindroom.event_journal import JournalEvent
+    from mindroom.event_journal.models import JournalEvent
 
 __all__ = ["TEXTUAL_MESSAGE_EVENT_TYPE", "JournalCorruptionError", "ingestion_timeline_views", "parse_journal_event"]
 

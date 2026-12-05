@@ -17,7 +17,7 @@ import pytest_asyncio
 from mindroom.approval import manager as approval_manager
 from mindroom.delegation import continuation
 from mindroom.delegation.background import delegation_child
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.script_runs import manager as manager_module
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError
 from mindroom.script_runs.models import ScriptRunState

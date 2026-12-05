@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Strict
 
@@ -16,11 +16,11 @@ from mindroom.scheduling.tasks import (
     schedule_task,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.runtime_context import (
-    ToolRuntimeContext,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
+
+if TYPE_CHECKING:
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["SchedulerTools"]
 

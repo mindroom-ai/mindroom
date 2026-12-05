@@ -26,7 +26,6 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.entity_resolution import mindroom_user_id
 from mindroom.hooks import (
     EVENT_AGENT_STARTED,
     EVENT_MESSAGE_ENRICH,
@@ -48,13 +47,14 @@ from mindroom.hooks import (
     hook,
 )
 from mindroom.hooks.execution import emit
-from mindroom.hooks.sender import HookMessageSender as SenderAlias
 from mindroom.hooks.sender import build_hook_message_sender, send_hook_message
+from mindroom.hooks.types import HookMessageSender as SenderAlias
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_payload_preparation import DispatchPayloadInputs
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, PreparedDispatch, ResponseAction

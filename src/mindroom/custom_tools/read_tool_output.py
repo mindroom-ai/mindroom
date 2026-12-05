@@ -8,7 +8,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence

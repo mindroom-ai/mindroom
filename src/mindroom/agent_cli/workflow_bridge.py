@@ -9,12 +9,8 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from mindroom.agent_cli.client import (
-    MAX_LONG_POLL_SECONDS,
-    AgentCliClient,
-    AgentCliRefusedError,
-    AgentCliUnavailableError,
-)
+from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
+from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

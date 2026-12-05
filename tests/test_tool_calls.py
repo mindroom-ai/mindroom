@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -349,7 +350,7 @@ def test_build_tool_failure_record_handles_unrepresentable_exception_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exceptions with broken __str__ should still produce a durable record."""
-    monkeypatch.setattr(tool_calls.traceback, "format_exception", lambda *_args: (_ for _ in ()).throw(RuntimeError))
+    monkeypatch.setattr(traceback, "format_exception", lambda *_args: (_ for _ in ()).throw(RuntimeError))
     error = _BrokenError()
     record = _build_tool_failure_record(
         tool_name="explode",

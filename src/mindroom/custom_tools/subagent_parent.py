@@ -14,12 +14,10 @@ from mindroom.delegation.parent_updates import (
 )
 from mindroom.delegation.state import child_execution_identity
 from mindroom.tool_jobs.control import current_job_id
-from mindroom.tool_jobs.runtime import get_background_runtime
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import (
-    attachment_id_available_in_tool_runtime_context,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.delegation.lifecycle import ChildRunObservation
