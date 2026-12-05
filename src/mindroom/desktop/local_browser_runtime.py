@@ -36,7 +36,7 @@ from mindroom.path_confinement import open_directory_within_root
 from mindroom.server_fetch_url import ServerFetchUrlError, is_loopback_url_target, validate_server_fetch_url
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from playwright.async_api import Browser, CDPSession, Page, Playwright
 
@@ -44,6 +44,7 @@ type LocalBrowserMode = Literal["extension", "profile", "cdp"]
 
 _ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
 _PAUSED_REQUEST_TASKS: set[asyncio.Task[None]] = set()
+_CURRENT_DOCUMENT_BLOCK_TIMEOUT_SECONDS = 1.0
 _LOOPBACK_BLOCKED_GUIDANCE = (
     "Localhost/loopback URLs are blocked by the desktop browser policy. "
     "Enable `Allow localhost & loopback` in Settings -> This Mac -> Browser Control, "
@@ -348,15 +349,12 @@ async def install_browser_page_guards(
         )
     if callable(add_init_script := getattr(page, "add_init_script", None)):
         await add_init_script(BROWSER_WORKER_BLOCK_SCRIPT)
-    # Init scripts only run on future documents; an adopted popup's current document needs the block now.
-    for frame in getattr(page, "frames", ()):
-        with suppress(Exception):
-            await frame.evaluate(BROWSER_WORKER_BLOCK_SCRIPT)
     new_cdp_session = getattr(getattr(page, "context", None), "new_cdp_session", None)
     if not callable(new_cdp_session):
         return
     session: CDPSession = await new_cdp_session(page)
     try:
+        await _block_workers_in_current_documents(page, session)
         if intercept_redirects:
             session.on(
                 "Fetch.requestPaused",
@@ -384,6 +382,24 @@ async def install_browser_page_guards(
         # Bypass outlives this extra session on the shared extension debugger session, so drop it.
         with suppress(Exception):
             await session.detach()
+
+
+async def _block_workers_in_current_documents(page: Page, session: CDPSession) -> None:
+    """Block workers in documents loaded before the init script existed, such as an adopted popup's."""
+    # The page session reaches the main frame even when Playwright has not seen its context yet, as on a
+    # tab reattached after an extension reconnect, where ``frame.evaluate`` would wait for a new document.
+    # Each run is bounded because an open dialog pauses the page until someone answers it.
+    main_frame = getattr(page, "main_frame", None)
+    runs = [session.send("Runtime.evaluate", {"expression": BROWSER_WORKER_BLOCK_SCRIPT})]
+    runs += [
+        frame.evaluate(BROWSER_WORKER_BLOCK_SCRIPT) for frame in getattr(page, "frames", ()) if frame is not main_frame
+    ]
+
+    async def bounded(run: Awaitable[object]) -> None:
+        with suppress(Exception):
+            await asyncio.wait_for(run, _CURRENT_DOCUMENT_BLOCK_TIMEOUT_SECONDS)
+
+    await asyncio.gather(*(bounded(run) for run in runs))
 
 
 def _spawn_paused_request_check(

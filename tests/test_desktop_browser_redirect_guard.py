@@ -196,11 +196,13 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
 
     session = Mock(send=AsyncMock(side_effect=send), detach=AsyncMock(), on=Mock())
     frame = Mock(evaluate=AsyncMock())
+    main_frame = Mock(evaluate=AsyncMock())
     page = Mock(
+        main_frame=main_frame,
         route=AsyncMock(),
         route_web_socket=AsyncMock(),
         add_init_script=AsyncMock(),
-        frames=[frame],
+        frames=[main_frame, frame],
         context=Mock(new_cdp_session=AsyncMock(return_value=session)),
     )
     if fail_on is None:
@@ -209,7 +211,10 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
         with pytest.raises(RuntimeError, match="failed"):
             await install_browser_page_guards(page, intercept_redirects=intercept_redirects)
     assert session.detach.await_count == int(detached)
+    # The main frame is reached through the page session; child frames through Playwright.
     frame.evaluate.assert_awaited_once()
+    main_frame.evaluate.assert_not_awaited()
+    session.send.assert_any_await("Runtime.evaluate", {"expression": BROWSER_WORKER_BLOCK_SCRIPT})
     if intercept_redirects and fail_on is None:
         session.send.assert_any_await("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
 
