@@ -1202,6 +1202,7 @@ depends_on = [
     "mindroom.session_storage.store",
 ]
 visibility = [
+    "mindroom.headless",
     "mindroom.knowledge_graph.legacy_ingestion",
     "mindroom.memory.legacy_auto_flush",
     "mindroom.helper_usage",
@@ -15943,6 +15944,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.run_checkpoint"
 depends_on = [
+    "mindroom.tool_system.events",
     "mindroom.owner_run_options",
     "mindroom.history.interrupted_replay",
     "mindroom.agent_loop",
@@ -19462,6 +19464,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.headless"
 depends_on = [
+    "mindroom.session_storage.agent_storage",
     "mindroom._headless_config",
     "mindroom._headless_gateway",
     "mindroom._headless_workflow",

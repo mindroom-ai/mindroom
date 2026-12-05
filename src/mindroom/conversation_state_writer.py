@@ -5,9 +5,9 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn
+from mindroom.history.run_checkpoint import link_response_event, recover_interrupted_turn, save_collected_answer
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_SESSION_STARTED, SessionHookContext, emit
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.history.run_checkpoint import InterruptedTurn
     from mindroom.owner_run_options import OwnerRun
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -138,6 +139,34 @@ class ConversationStateWriter:
             lambda storage: link_response_event(storage, session_id, run_id, response_event_id),
         )
 
+    async def save_collected_answer(
+        self,
+        *,
+        execution_identity: ToolExecutionIdentity,
+        scope: HistoryScope,
+        session_id: str,
+        run_id: str,
+        reply_id: str,
+        delivery_id: str,
+        text: str,
+        tool_trace: Sequence[ToolTraceEntry],
+        extra_content: dict[str, Any] | None,
+    ) -> None:
+        """Checkpoint a collected answer off-loop in its session target's FIFO lane."""
+        await run_session_storage_operation(
+            partial(self.create_storage, execution_identity, scope=scope),
+            lambda storage: save_collected_answer(
+                storage,
+                session_id,
+                run_id,
+                reply_id=reply_id,
+                delivery_id=delivery_id,
+                text=text,
+                tool_trace=tool_trace,
+                extra_content=extra_content,
+            ),
+        )
+
     async def recover_interrupted_turn(
         self,
         *,
@@ -147,6 +176,8 @@ class ConversationStateWriter:
         event_ids: Collection[str],
         natively: bool,
         owner_run: OwnerRun | None = None,
+        reply: tuple[str, str] | None = None,
+        source_revisions: object = None,
     ) -> InterruptedTurn:
         """Recover the runs a restart cut short while they answered ``event_ids`` (``recover_interrupted_turn``).
 
@@ -161,5 +192,7 @@ class ConversationStateWriter:
                 event_ids,
                 natively=natively,
                 owner_run=owner_run,
+                reply=reply,
+                source_revisions=source_revisions,
             ),
         )

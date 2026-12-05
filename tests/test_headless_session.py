@@ -19,6 +19,7 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted, UsageReported
 from mindroom.providers.anthropic.wire import format_claude_messages
 from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
+from mindroom.runtime_env_policy import SESSION_STORAGE_PATH_ENV
 from mindroom.timing import timing_scope
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolOutcome
@@ -112,15 +113,21 @@ async def test_headless_session_reopens_the_stopped_conversation_from_disk(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shared_database", [False, True], ids=["symlink", "storage-override"])
 async def test_only_one_headless_session_can_open_the_same_resolved_conversation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    shared_database: bool,
 ) -> None:
-    """A storage alias cannot open a second writer; closing the owner makes the history available again."""
+    """Only one writer may open the same session database at a time, however it resolves there."""
     storage = tmp_path / "storage"
     storage.mkdir()
-    alias = tmp_path / "alias"
-    alias.symlink_to(storage, target_is_directory=True)
+    other_storage = tmp_path / "other-storage"
+    if shared_database:
+        other_storage.mkdir()
+        monkeypatch.setenv(SESSION_STORAGE_PATH_ENV, str(tmp_path / "shared-db-root"))
+    else:
+        other_storage.symlink_to(storage, target_is_directory=True)
     config = _config(tools=[])
     model = ScriptedModel([answer("First answer"), answer("Continued")])
     install_model_providers(monkeypatch, {"default": model})
@@ -128,10 +135,15 @@ async def test_only_one_headless_session_can_open_the_same_resolved_conversation
         session_id = original.session_id
         assert (await original.send("Remember this prompt")).text == "First answer"
         with pytest.raises(RuntimeError, match="HeadlessSession is already open"):
-            async with headless.HeadlessSession(config, agent="coder", storage=alias, session_id=session_id):
+            async with headless.HeadlessSession(config, agent="coder", storage=other_storage, session_id=session_id):
                 pytest.fail("opened another writer for the same conversation")
 
-    async with headless.HeadlessSession(config, agent="coder", storage=alias, session_id=session_id) as reopened:
+    async with headless.HeadlessSession(
+        config,
+        agent="coder",
+        storage=other_storage,
+        session_id=session_id,
+    ) as reopened:
         assert (await reopened.send("Continue")).text == "Continued"
     assert "Remember this prompt" in _sent(model.requests[-1], "user")
     assert "First answer" in _sent(model.requests[-1], "assistant")

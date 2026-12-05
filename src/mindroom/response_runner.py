@@ -36,6 +36,7 @@ from mindroom.constants import (
     CONTINUED_RUNS_METADATA_KEY,
     HOOK_SOURCE_RUN_METADATA_KEY,
     MATRIX_SOURCE_EVENT_IDS_METADATA_KEY,
+    MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY,
     RESOLVED_IN_TURN_KEY,
     STREAM_STATUS_KEY,
     STREAM_STATUS_PENDING,
@@ -1453,6 +1454,8 @@ class ResponseRunner:
                 event_ids={*request.sources.pending_event_ids, *request.sources.logical_source_event_ids},
                 natively=restarts <= _NATIVE_RECOVERY_LIMIT,
                 owner_run=request.owner_run,
+                reply=(handle.reply_id, handle.span.delivery_id),
+                source_revisions=(request.matrix_run_metadata or {}).get(MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY),
             )
             if turn.owner_run_fulfilled:
                 request = replace(request, owner_run_fulfilled=True)
@@ -1478,6 +1481,7 @@ class ResponseRunner:
                     request,
                     matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},
                     recovered_model_calls=turn.model_calls,
+                    recovered_answer=turn.answer,
                 )
         return self._with_recorded_interrupted_attempt(request, handle, recorded)
 
@@ -2283,7 +2287,7 @@ class ResponseRunner:
         """Generate a prepared turn's reply, streamed or delivered whole, and settle its lifecycle once."""
         request = turn.request
         # A quiet turn never streams. Otherwise a resumed reply streams below what its stopped attempt showed.
-        if turn.collect_only:
+        if turn.collect_only or request.recovered_answer is not None:
             use_streaming = False
         elif request.quiet or _stopped_work() is not None:
             use_streaming = not request.quiet
@@ -2306,7 +2310,9 @@ class ResponseRunner:
                 response_kind="agent" if turn.response_kind == "ai" else "team",
                 used_streaming=use_streaming,
             )
-        # The turn driver writes the turn's record; this runner reads how it ended.
+        # The turn driver writes the turn's record; this runner reads how it ended. When only delivery remains,
+        # the saved run supplies its own provider calls, not another entry in its predecessors.
+        saved = request.recovered_answer
         telemetry = TurnTelemetry(
             self.deps.runtime.config,
             turn.runtime.active_model_name,
@@ -2315,7 +2321,7 @@ class ResponseRunner:
             earlier_calls=await prior_provider_calls(
                 partial(self.deps.state_writer.create_storage, turn.execution_identity, scope=turn.history_scope),
                 request.response_envelope.target.session_id,
-                request.matrix_run_metadata,
+                saved.run.metadata if saved is not None else request.matrix_run_metadata,
                 include_members=turn.response_kind == "team",
             ),
         )
@@ -2492,6 +2498,7 @@ class ResponseRunner:
                     response_identity=response_identity,
                     tool_trace=tool_trace,
                     compactions=compactions,
+                    recorder=recorder,
                     final_extra_content=final_extra_content,
                     empty_reply_text=empty_reply_text,
                     progress=progress,
@@ -2608,6 +2615,7 @@ class ResponseRunner:
         response_identity: ResponseIdentity,
         tool_trace: list[ToolTraceEntry],
         compactions: ReplyCompactions,
+        recorder: TurnRecorder,
         final_extra_content: Callable[[], dict[str, Any] | None],
         empty_reply_text: Callable[[], str],
         progress: TurnProgress,
@@ -2637,32 +2645,49 @@ class ResponseRunner:
             tool_trace.extend(collected_trace)
             return body
 
-        try:
-            async with response_typing_indicator(
-                self.locked.client(),
-                request,
-                response_run_id=turn.run_id,
-                participation=runtime.participation,
-                # A contact turn never streams, so only this collected delivery shows its receipt.
-                contact_receipt=lambda: self._send_contact_receipt(request),
-                active_runs=self.active_runs,
-            ):
-                with tool_runtime_context(runtime.tool_context):
-                    response_text = await collect()
-            _raise_if_process_shutdown()
-        except asyncio.CancelledError as exc:
-            log_cancelled_response(
-                self.deps.logger,
-                exc=exc,
-                message_id=existing_event_id(request),
-                restart_message=f"{label} response interrupted by sync restart",
-                user_stop_message=f"{label} response cancelled by user",
-                interrupted_message=f"{label} response interrupted — traceback for diagnosis",
+        if (saved := request.recovered_answer) is not None:
+            response_text = saved.text
+            tool_trace.extend(saved.tool_trace)
+            extra_content = saved.extra_content
+            recorder.record_completed(
+                run_id=saved.run.run_id,
+                run_metadata=saved.run.metadata,
+                assistant_text=saved.text,
+                completed_tools=saved.tool_trace,
             )
-            raise
-
-        if runtime.participation is not None and runtime.participation.is_silent:
-            return participation_silence(runtime.participation)
+            if recorder.telemetry is not None:
+                recorder.telemetry.observe(saved.run)
+            if runtime.participation is not None:
+                runtime.participation.approve_existing_response()
+        else:
+            try:
+                async with response_typing_indicator(
+                    self.locked.client(),
+                    request,
+                    response_run_id=turn.run_id,
+                    participation=runtime.participation,
+                    # A contact turn never streams, so only this collected delivery shows its receipt.
+                    contact_receipt=lambda: self._send_contact_receipt(request),
+                    active_runs=self.active_runs,
+                ):
+                    with tool_runtime_context(runtime.tool_context):
+                        response_text = await collect()
+            except asyncio.CancelledError as exc:
+                log_cancelled_response(
+                    self.deps.logger,
+                    exc=exc,
+                    message_id=existing_event_id(request),
+                    restart_message=f"{label} response interrupted by sync restart",
+                    user_stop_message=f"{label} response cancelled by user",
+                    interrupted_message=f"{label} response interrupted — traceback for diagnosis",
+                )
+                raise
+            if runtime.participation is not None and runtime.participation.is_silent:
+                return participation_silence(runtime.participation)
+            extra_content = final_extra_content()
+            if recorder.run_id is not None and recorder.outcome == "completed" and response_text.strip():
+                await self._checkpoint_collected_answer(turn, recorder.run_id, response_text, tool_trace, extra_content)
+        _raise_if_process_shutdown()
         progress.note_delivery_started()
         delivery = await self.deps.delivery_gateway.deliver_final(
             FinalDeliveryRequest(
@@ -2672,12 +2697,38 @@ class ResponseRunner:
                 identity=response_identity,
                 tool_trace=tool_trace if runtime.show_tool_calls else None,
                 hidden_tool_trace=tuple(tool_trace) if request.silent_schedule and not runtime.show_tool_calls else (),
-                extra_content=final_extra_content(),
+                extra_content=extra_content,
                 empty_reply_text=empty_reply_text(),
             ),
         )
         self._note_final_delivery_timing(request, delivery)
         return delivery
+
+    async def _checkpoint_collected_answer(
+        self,
+        turn: _LockedTurn,
+        run_id: str,
+        text: str,
+        tool_trace: list[ToolTraceEntry],
+        extra_content: dict[str, Any] | None,
+    ) -> None:
+        """Keep the finished answer before delivery hooks can be interrupted by a restart."""
+        handle = current_span()
+        assert handle is not None
+        try:
+            await self.deps.state_writer.save_collected_answer(
+                execution_identity=turn.execution_identity,
+                scope=turn.history_scope,
+                session_id=turn.runtime.tool_context.target.session_id,
+                run_id=run_id,
+                reply_id=handle.reply_id,
+                delivery_id=handle.span.delivery_id,
+                text=text,
+                tool_trace=tool_trace,
+                extra_content=extra_content,
+            )
+        except Exception:
+            self.deps.logger.warning("collected_answer_checkpoint_failed", run_id=run_id, exc_info=True)
 
     @timed("prepare_response_runtime")
     async def prepare_response_runtime(
@@ -2866,18 +2917,24 @@ class ResponseRunner:
         assert handle is not None
         origin = f"turn:{handle.reply_id}:{handle.span.delivery_id}"
         replay = handle.span.kind is rl.SpanKind.REPLAY
-        store = (
-            self.deps.runtime.orchestrator.workflow_engine.store if replay and not request.requires_model_loop else None
-        )
-        saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
-        resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
-        plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
-        selection = None if request.requires_model_loop else saved or (plan.workflow if plan else None)
-        active_model_name = (
-            None
-            if selection or (plan and plan.model_name)
-            else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
-        )
+        if request.recovered_answer is not None:
+            plan = selection = None
+            active_model_name = request.recovered_answer.run.model_name
+        else:
+            store = (
+                self.deps.runtime.orchestrator.workflow_engine.store
+                if replay and not request.requires_model_loop
+                else None
+            )
+            saved = await asyncio.to_thread(store.run_at_origin, origin) if store is not None else None
+            resolve = partial(resolve_turn_plan, participation=participation, replay=replay)
+            plan = None if saved else await resolve(self.deps.tool_runtime, request, runtime_model, execution_identity)
+            selection = None if request.requires_model_loop else saved or (plan.workflow if plan else None)
+            active_model_name = (
+                None
+                if selection or (plan and plan.model_name)
+                else await self._cold_cache_model(request, runtime_model=runtime_model, thread_id=request.thread_id)
+            )
         if request.pipeline_timing is not None:
             request.pipeline_timing.mark("response_runtime_start")
         runtime = await self.prepare_response_runtime(

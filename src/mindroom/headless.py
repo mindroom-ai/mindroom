@@ -46,6 +46,7 @@ from mindroom.mcp.toolkit import mcp_server_manager_scope
 from mindroom.providers.model_http_client import aclose_model_http_client
 from mindroom.response_turn import TurnSinks, detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
+from mindroom.session_storage.agent_storage import agent_session_database_path
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
@@ -333,17 +334,17 @@ class _TurnControl:
         self.steering.seal()
 
 
-_OPEN_CONVERSATIONS: set[tuple[Path, str, str]] = set()
+_OPEN_CONVERSATIONS: set[tuple[Path, str]] = set()
 _OPEN_CONVERSATIONS_LOCK = Lock()
 
 
 @contextmanager
-def _reserve_conversation(storage: Path, agent: str, session_id: str) -> Iterator[None]:
+def _reserve_conversation(database: Path, session_id: str) -> Iterator[None]:
     """Keep one session owner per conversation, even on different event loops in this process."""
-    key = storage, agent, session_id
+    key = database, session_id
     with _OPEN_CONVERSATIONS_LOCK:
         if key in _OPEN_CONVERSATIONS:
-            msg = f"HeadlessSession is already open for agent {agent!r} and session_id {session_id!r} in this storage"
+            msg = f"HeadlessSession is already open for session_id {session_id!r} in this session database"
             raise RuntimeError(msg)
         _OPEN_CONVERSATIONS.add(key)
     try:
@@ -410,8 +411,9 @@ class HeadlessSession:
             raise RuntimeError(msg)
         self._loop = asyncio.get_running_loop()
         validated, paths, workdir, identity, local = self._validate()
+        database = agent_session_database_path(identity.agent_name, validated, paths, identity).resolve()
         async with AsyncExitStack() as stack:
-            stack.enter_context(_reserve_conversation(paths.storage_root, identity.agent_name, self.session_id))
+            stack.enter_context(_reserve_conversation(database, self.session_id))
             plugins = load_and_check_plugins(validated, paths, identity, local, minimal=self._minimal)
             persist_offline_entity_accounts(validated, paths)
             tools = plugins.tools

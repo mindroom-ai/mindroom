@@ -48,7 +48,13 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TURN_ENDED, TurnLifecycleContext, hook
+from mindroom.hooks import (
+    EVENT_MESSAGE_BEFORE_RESPONSE,
+    EVENT_TURN_ENDED,
+    BeforeResponseContext,
+    TurnLifecycleContext,
+    hook,
+)
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -361,6 +367,65 @@ async def test_restart_recovered_turn_includes_prior_attempt_own_and_subagent_co
     # Usage ledger records each attempt's own tokens once — no double counting.
     ledger = _recorded_usage_tokens(bot)
     assert [(inp, out) for _, inp, out in ledger] == [(200_000, 20_000), (200_000, 20_000)]
+
+
+@pytest.mark.asyncio
+async def test_restart_replay_delivers_the_answer_collected_before_the_final_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shutdown in message:before_response leaves the finished answer, not another model request."""
+    bot = _priced_bot(tmp_path)
+    bot.config.agents["general"].max_model_calls_per_turn = 1
+    await bot._take_over_replies()
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    source = "$collected-reply-restart"
+    await _admit_user_message(bot, source_event_id=source)
+    request = _user_request(source_event_id=source)
+    session_id = request.response_envelope.target.session_id
+    bodies = []
+
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def before_response(ctx: BeforeResponseContext) -> None:
+        bodies.append(ctx.draft.response_text)
+        if len(bodies) == 1:
+            # The first executor is interrupted after generation but before a final outbox row exists.
+            CostProbeTools.stalled.set()
+            await asyncio.Event().wait()
+        ctx.draft.response_text += " Delivered."
+
+    _publish_hooks(bot, [before_response])
+    first = await _run_turn(
+        monkeypatch,
+        bot,
+        runner.generate_response(request),
+        answer("The saved answer.", metrics=_REQ_USAGE),
+        streamed=False,
+        cut_short=True,
+    )
+    assert len(first.requests) == 1
+    [record] = _stored_runs(runner, session_id)
+    assert record.status is RunStatus.completed
+    assert record.model_calls == 1
+    await _simulate_restart(bot, "gen-2")
+    replay = await _run_turn(
+        monkeypatch,
+        bot,
+        runner.generate_response(request),
+        answer("Must not run"),
+        streamed=False,
+    )
+
+    assert replay.requests == []
+    assert bodies == ["The saved answer."] * 2
+    assert bot.client.room_send.await_args.kwargs["content"]["m.new_content"]["body"] == "The saved answer. Delivered."
+    reply = await bot._reply_runtime.store.replies.for_sources((source,))
+    assert reply is not None
+    assert reply.state is rl.ReplyState.COMPLETED
+    [delivered] = _stored_runs(runner, session_id)
+    assert delivered.run_id == record.run_id
+    assert (delivered.metadata or {}).get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY) == reply.event_id
+    assert _final_ai_run_metadata(bot)[1]["cost"] == {"usd": "1.2"}
 
 
 @pytest.mark.asyncio
