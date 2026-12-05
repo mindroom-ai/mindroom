@@ -73,11 +73,12 @@ class CompactContextTools(Toolkit):
         room_id = runtime_context.room_id if runtime_context is not None else None
         thread_id = runtime_context.resolved_thread_id if runtime_context is not None else None
 
+        config = runtime_context.current_config if runtime_context is not None else self._config
         compaction_requests = call.context.compaction_requests if call is not None else None
         if compaction_requests is not None:
             plan = resolve_manual_compaction_plan(
                 scope,
-                self._config,
+                config,
                 self._runtime_paths,
                 room_id,
                 thread_id,
@@ -96,7 +97,7 @@ class CompactContextTools(Toolkit):
             agent_name=self._agent_name,
             session_id=session_id,
             runtime_paths=self._runtime_paths,
-            config=self._config,
+            config=config,
             execution_identity=self._execution_identity,
             active_model_name=active_model_name,
             room_id=room_id,
