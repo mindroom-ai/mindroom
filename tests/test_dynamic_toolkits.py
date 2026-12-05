@@ -1034,8 +1034,8 @@ def test_code_mode_only_catalog_normalizes_metadata_descriptions(
 
     assert (
         "Discover and call these toolkits only through `code_mode` (use `search_tools()` and `describe_tool()`):\n"
-        "- calculator\n"
-        "- mcp_demo - Search and read notes."
+        "- calculator [calculate]\n"
+        "- mcp_demo [demo_connection_status, demo_list_tools, demo_call_tool] - Search and read notes."
     ) in _build_prompt(agent)
 
 

@@ -271,9 +271,14 @@ class LocalPlaywrightDesktopBrowser:
 
     async def run_dispatched[T](self, action: str, call: Awaitable[T]) -> T:
         """Bound a provider call and classify failure using the original command's dispatch history."""
-        requires_control = browser_action_requires_control(action)
+        # PDF still needs a control grant, but even a lazy attach cannot make its result ambiguous.
+        may_mutate = browser_action_requires_control(action) and action != "pdf"
         try:
             return await pc.within_seconds(self._call_timeout_seconds, call)
+        except PlaywrightActionOutcomeUnknownError as exc:
+            if action == "pdf":
+                raise PlaywrightBrowserError(str(exc)) from exc
+            raise
         except pc.BrowserDialogOpenError as exc:
             raise PlaywrightBrowserError(str(exc)) from exc
         except (PlaywrightBrowserError, BrowserInputDeniedError):
@@ -282,7 +287,7 @@ class LocalPlaywrightDesktopBrowser:
             guard = BROWSER_INPUT_GUARD.get()
             err_cls = (
                 PlaywrightActionOutcomeUnknownError
-                if requires_control and (guard is None or guard.dispatches)
+                if may_mutate and (guard is None or guard.dispatches)
                 else PlaywrightBrowserError
             )
             detail = (

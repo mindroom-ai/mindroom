@@ -250,6 +250,28 @@ def test_launch_toolkits_include_egress_credentials_only_while_the_broker_is_on(
     assert ("egress_credentials" in names) is broker_on
 
 
+def test_egress_service_edit_cannot_be_granted_to_a_script_or_workflow(tmp_path: Path) -> None:
+    """Listing remains available, but the edit's own approval card requires a managed conversation job."""
+    context = _context_for_config(
+        tmp_path,
+        Config(
+            agents={"general": AgentConfig(display_name="General Agent", tools=["egress_credentials"])},
+            defaults=DefaultsConfig(tools=[]),
+            models={"default": ModelConfig(provider="anthropic", id="claude-sonnet-5")},
+        ),
+        _toolkit_runtime_paths(tmp_path, **_egress_broker_env(broker_on=True)),
+    )
+    list_credentials = ScriptToolGrant("egress_credentials", "list_egress_credentials")
+    edit_service = ScriptToolGrant("egress_credentials", "edit_egress_service")
+
+    grants = resolve_script_launch_grants(context)
+    assert list_credentials in grants
+    assert edit_service not in grants
+    for run_kind in ("script", "workflow"):
+        assert resolve_current_script_tool(context, list_credentials, run_kind=run_kind) is not None
+        assert resolve_current_script_tool(context, edit_service, run_kind=run_kind) is None
+
+
 @pytest.mark.parametrize("restricted", ["agent_manager", "contacts", "skill_manage", "workflow"])
 def test_launch_grants_exclude_chat_only_tools(tmp_path: Path, restricted: str) -> None:
     """Like self_config, these stay with the agent's chat even when the agent lists them.

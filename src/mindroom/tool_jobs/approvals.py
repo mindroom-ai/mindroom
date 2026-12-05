@@ -12,16 +12,21 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, resolve_tool_approval_approver
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.event_journal import tool_job_run_id
+from mindroom.event_journal import TIMEOUT_REASON, ApprovalCall, BackgroundApprovalDecision, tool_job_run_id
 from mindroom.llm.runs import ToolExecution
-from mindroom.tool_jobs.control import job_checkpoint, job_stopped_by_shutdown
-from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome
+from mindroom.reply_scope import current_reply_event_id
+from mindroom.tool_jobs.control import current_job_id, job_checkpoint, job_stopped_by_shutdown
+from mindroom.tool_jobs.execution_authority import check_current_execution_authority, current_job_call
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, call_job_id
+from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,
@@ -32,7 +37,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
     from mindroom.tool_jobs.execution_authority import JobCall
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -89,7 +93,7 @@ async def ask_job_approvals(
     # A relaunched workflow child may still be saved as waiting even if policy now decides every call.
     await runtime.set_awaiting_approval(job_id, awaiting=False, pre_execution_approval=False if pre_execution else None)
     job_checkpoint(approval=True)
-    return tuple(decided)
+    return tuple((decision.status == "approved", decision.reason) for decision in decided)
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +155,65 @@ async def ask_tool_call_approval(
     return ToolJobApproval(approved, reason, human_approved=approved and plan.calls[0].human_approval_required is True)
 
 
+async def ask_tool_call_review(
+    arguments: dict[str, object],
+    *,
+    approver: str,
+    timeout_seconds: float,
+) -> tuple[Literal["approved", "declined", "error"], str | None]:
+    """Ask once about verified review arguments inside this direct call's own managed job."""
+    context, active, bound = get_tool_runtime_context(), current_tool_call(), current_job_call()
+    job_id = current_job_id()
+    runtime = get_background_runtime(context.runtime_paths) if context is not None else None
+    if (
+        context is None
+        or active is None
+        or bound is None
+        or active.context is not bound.context
+        or not active.function.reviews_in_job
+        or runtime is None
+        or job_id is None
+        or not (call_id := active.context.call_id)
+        or job_id != call_job_id(context.execution_identity, active.context.run_id, call_id)
+    ):
+        return "error", "This call needs a managed conversation job."
+    owner, paths = context.execution_identity, context.runtime_paths
+    if not approval_manager.exact_approval_preview(arguments):
+        return "error", "The approval card cannot show the full details of this call for review."
+    tool = ToolExecution(
+        tool_call_id=call_id,
+        tool_name=active.function.name,
+        tool_args=arguments,
+        approval_type=EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
+    )
+    call = ApprovalCall(
+        tool_call_id=call_id,
+        tool_name=tool.tool_name,
+        toolkit_name=bound.tool.toolkit_name,
+        invoking_agent=owner.agent_name,
+        expires_at_ns=time.time_ns() + round(timeout_seconds * 1_000_000_000),
+    )
+    await runtime.set_awaiting_approval(job_id, awaiting=True, pre_execution_approval=True)
+    decision = await _decide(
+        job_id,
+        tool,
+        call,
+        owner=owner,
+        config=context.current_config,
+        runtime_paths=paths,
+        response_event_id=current_reply_event_id(),
+        expected_approver=approver,
+    )
+    await runtime.set_awaiting_approval(job_id, awaiting=False, pre_execution_approval=False)
+    job_checkpoint(approval=True)
+    if decision.status == "approved":
+        check_current_execution_authority()
+        return "approved", None
+    if decision.reason == TIMEOUT_REASON or decision.answered_by_user:
+        return "declined", decision.reason or "The requester declined."
+    return "error", decision.reason
+
+
 async def _decide(
     job_id: str,
     tool: ToolExecution,
@@ -160,17 +223,21 @@ async def _decide(
     config: Config,
     runtime_paths: RuntimePaths,
     response_event_id: str | None,
-) -> tuple[bool, str | None]:
-    """Return a policy decision as is, or post one card into the thread and wait for the requester's decision."""
+    expected_approver: str | None = None,
+) -> BackgroundApprovalDecision:
+    """Return a policy decision or post the job's card and wait for its decision."""
     if call.decision is not None:
-        return call.approved, call.reason
+        return BackgroundApprovalDecision("approved" if call.approved else "denied", call.reason)
     manager = approval_manager.get_approval_store()
     approver = resolve_tool_approval_approver(config, runtime_paths, owner.requester_id)
+    # A live alias change must not expose the preflight diff to a different person.
+    if expected_approver is not None and approver != expected_approver:
+        return BackgroundApprovalDecision("denied", "The person who can approve this call changed.")
     if manager is None or approver is None or owner.room_id is None or owner.requester_id is None:
-        return False, approval_manager.RUNTIME_NOT_READY_REASON
+        return BackgroundApprovalDecision("denied", approval_manager.RUNTIME_NOT_READY_REASON)
     assert call.toolkit_name is not None
     job_checkpoint(approval=True)
-    decision = await manager.request_background_approval(
+    return await manager.request_background_approval(
         origin=BackgroundScriptToolOrigin(
             run_id=tool_job_run_id(job_id),
             call_id=call.tool_call_id,
@@ -193,10 +260,9 @@ async def _decide(
         response_event_id=response_event_id,
         explicit_confirmation=tool.approval_type == EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     )
-    return decision.status == "approved", decision.reason
 
 
-async def _end_wait(decisions: Sequence[asyncio.Future[tuple[bool, str | None]]]) -> None:
+async def _end_wait(decisions: Sequence[asyncio.Future[BackgroundApprovalDecision]]) -> None:
     """Stop every card request of an ended wait, so none posts after the job's end denies its cards."""
     for decision in decisions:
         decision.cancel()

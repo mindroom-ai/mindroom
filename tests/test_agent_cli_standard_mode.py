@@ -161,7 +161,11 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
     runtime.config.agents["helper"].tools = ["shell", {"calculator": {"defer": "code_mode"}}]
     if monty_enabled:
         runtime.config.agents["helper"].tools.extend(
-            [ToolConfigEntry(name="code_mode"), ToolConfigEntry(name="python_sandbox", defer="code_mode")],
+            [
+                ToolConfigEntry(name="code_mode"),
+                ToolConfigEntry(name="filesystem", defer="code_mode"),
+                ToolConfigEntry(name="python_sandbox", defer="code_mode"),
+            ],
         )
     sandbox_probe = (
         'assert describe_tool("python_sandbox.python_sandbox")["function"] == "python_sandbox"; '
@@ -182,21 +186,83 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
         assert "done" in await _respond(runtime)
 
     first = provider.requests[0]
-    assert {"calculate", "tool_search", "python_sandbox"}.isdisjoint(offered_tools(first))
+    assert {"calculate", "read_file", "tool_search", "python_sandbox"}.isdisjoint(offered_tools(first))
     prefix = "Discover and call these toolkits only through "
     blocks = [block for block in system_text(first.messages).split("\n\n") if block.startswith(prefix)]
     entries = builtin_tool_registry().entries
-    calculator = f"- calculator - {entries['calculator'].description}"
+    calculator = f"- calculator [calculate] - {entries['calculator'].description}"
+    filesystem = (
+        f"- filesystem [read_file, edit_file, write_file, grep, find_files, ls] - {entries['filesystem'].description}"
+    )
     if monty_enabled:
+        sandbox = f"- python_sandbox [python_sandbox] - {entries['python_sandbox'].description}"
         assert blocks == [
             f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
-            f"or `mindroom-agent python` in the shell:\n{calculator}",
-            f"{prefix}`mindroom-agent` in the shell:\n- python_sandbox - {entries['python_sandbox'].description}",
+            f"or `mindroom-agent python` in the shell:\n{calculator}\n{filesystem}",
+            f"{prefix}`mindroom-agent` in the shell:\n{sandbox}",
         ]
     else:
         assert blocks == [f"{prefix}`mindroom-agent` in the shell:\n{calculator}"]
     assert not any(log["event"] == "code_mode_deferred_tools_unreachable" for log in logs)
     assert _tool_output(provider) == "42.0"
+
+
+def test_mixed_route_nested_toolkit_partitions_functions_by_actual_route(
+    tmp_path: Path,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """Mixed-route toolkits split functions across headings so no route advertises a rejected function."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    desktop_desc = builtin_tool_registry().entries["desktop"].description
+    prefix = "Discover and call these toolkits only through "
+
+    def _route_blocks(tools: list[str | ToolConfigEntry], *, agent_cli_in_shell: bool) -> list[str]:
+        runtime.config.agents["helper"].tools = tools
+        build = agents.create_agent(
+            "helper",
+            runtime.config,
+            runtime.runtime_paths,
+            execution_identity=runtime.execution_identity,
+            outside_matrix=False,
+            knowledge=None,
+            model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
+            provider=ScriptedModel([]),
+            plugins=config_plugins(runtime.config, runtime.runtime_paths),
+            agent_cli_in_shell=agent_cli_in_shell,
+        )
+        return [block for block in system_text(prompt_for_turn(build)).split("\n\n") if block.startswith(prefix)]
+
+    mixed_blocks = _route_blocks(
+        ["shell", "code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=True,
+    )
+    assert mixed_blocks == [
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
+        f"or `mindroom-agent python` in the shell:\n"
+        "- desktop [desktop_read, desktop_control]",
+        f"{prefix}`mindroom-agent` in the shell:\n- desktop [run_desktop_shell]",
+    ]
+    assert "run locally approved shell commands" not in mixed_blocks[0]
+
+    monty_only_blocks = _route_blocks(
+        ["code_mode", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=False,
+    )
+    assert monty_only_blocks == [
+        f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`):\n- desktop [desktop_read, desktop_control]",
+    ]
+    assert all("run_desktop_shell" not in block for block in monty_only_blocks)
+    assert all("run locally approved shell commands" not in block for block in monty_only_blocks)
+
+    cli_only_blocks = _route_blocks(
+        ["shell", ToolConfigEntry(name="desktop", defer="code_mode")],
+        agent_cli_in_shell=True,
+    )
+    assert cli_only_blocks == [
+        f"{prefix}`mindroom-agent` in the shell:\n"
+        f"- desktop [desktop_read, desktop_control, run_desktop_shell] - {desktop_desc}",
+    ]
+    assert "run locally approved shell commands" in cli_only_blocks[0]
 
 
 @pytest.mark.asyncio

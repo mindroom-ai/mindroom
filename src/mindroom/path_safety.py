@@ -64,14 +64,27 @@ def spelled_output_path(path: str | Path) -> str | None:
         return None
 
 
-def format_path_for_output(path: str | Path, base_dir: Path) -> str:
-    """Prefer base-dir-relative output, falling back to absolute paths outside the base dir."""
+def format_path_for_output(
+    path: str | Path,
+    base_dir: Path,
+    *,
+    escape_leading_tilde: bool = False,
+) -> str:
+    """Prefer base-dir-relative output, falling back to absolute paths outside the base dir.
+
+    When ``escape_leading_tilde`` is True, prefix ``./`` onto a base-dir-relative path that
+    starts with ``~`` so passing the result back to an unrestricted file tool stays inside
+    ``base_dir`` instead of expanding to a home directory.
+    """
     if (spelled := spelled_output_path(path)) is not None:
         return spelled
     try:
-        return str(Path(path).relative_to(base_dir))
+        relative = str(Path(path).relative_to(base_dir))
     except ValueError:
         return str(path)
+    if escape_leading_tilde and relative.startswith("~"):
+        return f"./{relative}"
+    return relative
 
 
 def resolve_tool_base_dir(base_dir: str | Path | None) -> Path:
@@ -113,13 +126,24 @@ def is_within_base_dir(path: Path, base_dir: Path) -> bool:
     return True
 
 
+def expand_user_path(path: str) -> Path:
+    """Expand a leading ``~`` or ``~user``, leaving unknown ``~name`` literals as written."""
+    return Path(os.path.expanduser(path))  # noqa: PTH111 - Path.expanduser raises for an unknown user.
+
+
 def resolve_base_dir_path(base_dir: Path, path: str, restrict_to_base_dir: bool = True) -> Path:
-    """Resolve a path relative to base_dir, optionally preventing traversal."""
-    requested = Path(path)
-    candidate = requested if requested.is_absolute() else base_dir / requested
+    """Resolve a path relative to base_dir, optionally preventing traversal.
+
+    Leading ``~`` / ``~user`` is expanded only when ``restrict_to_base_dir`` is False;
+    workspace-confined callers keep ``~`` literal so it can never escape ``base_dir``.
+    """
     if not restrict_to_base_dir:
+        requested = expand_user_path(path)
+        candidate = requested if requested.is_absolute() else base_dir / requested
         return candidate.resolve()
 
+    requested = Path(path)
+    candidate = requested if requested.is_absolute() else base_dir / requested
     try:
         resolved = resolve_path_within_root(base_dir, requested, symlinks="internal")
     except ValueError:
@@ -132,12 +156,24 @@ def resolve_base_dir_path(base_dir: Path, path: str, restrict_to_base_dir: bool 
     return resolved
 
 
+def expanded_tilde_root(pattern: str) -> Path | None:
+    """Return the expanded absolute home root for a leading ``~`` / ``~user`` pattern, or None."""
+    pattern_path = Path(pattern)
+    if not pattern.startswith("~") or not pattern_path.parts:
+        return None
+    expanded = expand_user_path(pattern_path.parts[0])
+    return expanded if expanded.is_absolute() else None
+
+
 def split_search_pattern(base_dir: Path, pattern: str) -> tuple[Path, str]:
     """Resolve the concrete search root ahead of the first glob component."""
     pattern_path = Path(pattern)
     if pattern_path.is_absolute():
         search_root = Path(pattern_path.anchor)
         parts = list(pattern_path.relative_to(search_root).parts)
+    elif (expanded_home := expanded_tilde_root(pattern)) is not None:
+        search_root = expanded_home
+        parts = list(pattern_path.parts[1:])
     else:
         search_root = base_dir
         parts = list(pattern_path.parts)

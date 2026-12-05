@@ -225,10 +225,8 @@ async def test_room_and_conversation_tools_are_hidden_and_cannot_be_selected(
         }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("broker_on", [False, True])
-async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_path: Path, *, broker_on: bool) -> None:
-    """With the broker off an agent that lists the egress credentials tool does not offer it through the gateway."""
+def _egress_context(tmp_path: Path, *, broker_on: bool) -> AgentToolContext:
+    """Resolve a personal agent configured with the Agent Keys toolkit."""
     paths = constants.resolve_primary_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "storage",
@@ -254,7 +252,14 @@ async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_pat
         paths,
     )
     snapshot = ApiSnapshot(generation=1, runtime_paths=paths, runtime_config=config)
-    context = resolve_connection_agent(resolve_connection_user(snapshot, "@alice:example.org"), "personal")
+    return resolve_connection_agent(resolve_connection_user(snapshot, "@alice:example.org"), "personal")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broker_on", [False, True])
+async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_path: Path, *, broker_on: bool) -> None:
+    """With the broker off an agent that lists the egress credentials tool does not offer it through the gateway."""
+    context = _egress_context(tmp_path, broker_on=broker_on)
 
     searched = await gateway.search_tools(context)
     schema = await gateway.get_tool(context, toolkit="egress_credentials", function="list_egress_credentials")
@@ -270,6 +275,31 @@ async def test_egress_credentials_is_offered_only_while_the_broker_is_on(tmp_pat
         assert schema == {
             "error": {"code": "tool_not_found", "message": "This tool is not assigned to the selected agent."},
         }
+
+
+@pytest.mark.asyncio
+async def test_egress_service_edit_requires_approval_on_the_gateway(tmp_path: Path) -> None:
+    """The gateway lists credentials but cannot run an edit that needs a managed conversation job."""
+    context = _egress_context(tmp_path, broker_on=True)
+    toolkit, function = "egress_credentials", "edit_egress_service"
+
+    catalog = await gateway.search_tools(context, toolkit=toolkit)
+    assert "error" not in catalog
+    names = {item["function"] for item in catalog["results"]}
+    assert "list_egress_credentials" in names
+    assert function not in names
+
+    schema = await gateway.get_tool(context, toolkit=toolkit, function=function)
+    assert "error" in schema
+    assert schema["error"]["code"] == GatewayErrorCode.APPROVAL_REQUIRED
+    result = await gateway.invoke_tool(
+        context,
+        toolkit=toolkit,
+        function=function,
+        arguments={"service": "github-acme", "edit_service": {"display_name": "Acme"}},
+    )
+    assert "error" in result
+    assert result["error"]["code"] == GatewayErrorCode.APPROVAL_REQUIRED
 
 
 @pytest.mark.asyncio

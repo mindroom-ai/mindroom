@@ -1152,7 +1152,7 @@
             },
             "request": {
               "type": "object",
-              "description": "For action=act only: {\"kind\":\"click\",\"ref\":\"e1\"} or {\"kind\":\"batch\",\"steps\":[...]} or {\"kind\":\"scroll\",\"direction\":\"down\"}. Kinds: click{ref,doubleClick?,button?,modifiers?}; type{ref,text,submit?,slowly?}; press{key}; hover{ref}; drag{startRef,endRef}; select{ref,values}; fill{fields:[{ref|selector,value}]}; scroll{direction:'up'|'down'|'left'|'right',pages?,ref?}; resize{width,height}; wait{timeMs?|text?|textGone?}; evaluate{fn:\"JS expr or arrow (()=>... or el=>...), no bare return\",ref?}; batch{steps:[<=10 of click|fill|type|press|select|scroll|wait|hover],observation?}; close{}. Interactive actions return an incremental snapshot by default (pass observation:'none' to omit; evaluate defaults to 'none'). Refs from browser_read(action='snapshot'). Use click, fill, or select for form controls; assigning .checked or .value in evaluate can leave application state unchanged."
+              "description": "For action=act only: {\"kind\":\"click\",\"ref\":\"e1\"} or {\"kind\":\"batch\",\"steps\":[...]} or {\"kind\":\"scroll\",\"direction\":\"down\"}. Kinds: click{ref,doubleClick?,button?,modifiers?}; type{ref,text,submit?,slowly?}; press{key}; hover{ref}; drag{startRef,endRef}; select{ref,values}; fill{fields:[{ref|selector,value}]}; scroll{direction:'up'|'down'|'left'|'right',pages?,ref?}; resize{width,height}; wait{timeMs?|text?|textGone?} (mutually exclusive); evaluate{fn:\"JS expr or arrow (()=>... or el=>...), no bare return\",ref?}; batch{steps:[<=10 of click|fill|type|press|select|scroll|wait|hover],observation?}; close{}. Interactive actions return an incremental snapshot by default (pass observation:'none' to omit; evaluate defaults to 'none'). Refs from browser_read(action='snapshot'). Use click, fill, or select for form controls; assigning .checked or .value in evaluate can leave application state unchanged."
             },
             "observation": {
               "type": "string",
@@ -2970,7 +2970,7 @@
     "functions": [
       {
         "name": "code_mode",
-        "description": "Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.\nVariables, functions, imports, and a pre-initialized `state` dict persist across calls within this turn\n(up to a 2 MiB in-memory namespace snapshot). The namespace resets when the turn finishes or pauses for\napproval and is never written to disk or storage. Pass reset_state=True to start a call with a fresh namespace.\nToolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).\nFor <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.\nTools may return dicts, lists, or JSON strings; json.loads(...) requires import json.\nDiscover tools with list_tools(limit=100, offset=0, toolkit=None), search_tools(query=\"\", toolkit=None, limit=100)\n(rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).\nbatch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.\nIt returns {\"ok\": True, \"result\": ...} or {\"ok\": False, \"error\": ...} per item in input order without undoing other calls.\nMedia from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.\nNo direct OS access, shell, or approval-gated tools.",
+        "description": "Use sandboxed Python for pagination, parallel calls, or filtering large tool results. Only prints and the final value are shown.\nVariables, functions, imports, and a pre-initialized `state` dict persist across calls within this turn\n(up to a 2 MiB in-memory namespace snapshot). The namespace resets when the turn finishes or pauses for\napproval and is never written to disk or storage. Pass reset_state=True to start a call with a fresh namespace.\nToolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).\nFor <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.\nInner calls do not accept `background_after` or `mindroom_output_path`. Tools may return dicts, lists, or JSON strings (`json` is pre-imported).\nDiscover tools with list_tools(limit=100, offset=0, toolkit=None), search_tools(query=\"\", toolkit=None, limit=100)\n(limit clamped to 100; rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).\nbatch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.\nIt returns {\"ok\": True, \"result\": ...} or {\"ok\": False, \"error\": ...} per item in input order without undoing other calls.\nMedia from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.\nSandbox limits: no direct OS access, shell, approval-gated tools, or `time.sleep()`; generator expressions are not iterators (avoid `next((... for ...))`; use a `for` loop or list comprehension).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -3003,7 +3003,7 @@
           "properties": {
             "focus": {
               "type": "string",
-              "description": "What to preserve or omit in the summary (up to 1,000 characters)."
+              "description": "What to preserve or omit in the summary."
             }
           },
           "required": []
@@ -5182,7 +5182,7 @@
     "functions": [
       {
         "name": "list_egress_credentials",
-        "description": "List Agent Keys egress services available to this agent, credential status, and `manage_url`.\nCall after `credential_not_configured` or before asking for credentials. Each service reports `configured`,\n`active_source` (`key`|`oauth`|`github_app`), `source` (`config`|`user`), `oauth_reuse` (whether Agent Keys may\nreuse the service's connected account), `oauth_access` (`read`|`read_write`|null),\n`can_connect_account`/`provider` (when unconfigured), `github_app_repositories` (the only repositories a\n`github_app` service covers; takes no key), and `separate_account` (user account-only; selected via\n`X-Agent-Keys-Service` header). Never ask the user to paste a key in chat—call `request_secret` for missing API\nkeys (`manage_url` is the fallback).",
+        "description": "List Agent Keys egress services available to this agent, credential status, and `manage_url`.\nCall after `credential_not_configured` or before asking for credentials. Each service reports `configured`,\n`active_source` (`key`|`oauth`|`github_app`), `source` (`config`|`user`), `oauth_reuse` (whether Agent Keys may\nreuse the service's connected account), `oauth_access` (`read`|`read_write`|null),\n`can_connect_account`/`provider` (when unconfigured), `github_app_repositories` (the only repositories a\n`github_app` service covers; takes no key), and `separate_account` (user account-only; selected via\n`X-Agent-Keys-Service` header). Never ask the user to paste a key in chat—call `request_secret` for missing API\nkeys (`manage_url` is the fallback). Personal API-key user services also report `restrict_to_rules`.",
         "parameters": {
           "type": "object",
           "properties": {},
@@ -5226,6 +5226,32 @@
           "required": [
             "service",
             "reason"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "edit_egress_service",
+        "description": "Propose an edit to a personal user-authored API-key service, keeping its key and rules.\nUse a service ID from `list_egress_credentials`. `edit_service` may set only `restrict_to_rules` (boolean),\n`display_name`, and `description`. Propose at most two changes per card; changing the restriction needs\nits own card so the warning fits. A managed conversation job asks the user to approve the exact changes.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string"
+            },
+            "edit_service": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "required": [
+            "service",
+            "edit_service"
           ]
         },
         "strict": false,
@@ -13243,7 +13269,7 @@
     "functions": [
       {
         "name": "thread_tags",
-        "description": "Add, remove, or list topic tags on Matrix threads (only pass parameters for the chosen action; `room_id` defaults to current room).\n- `tag`: add/update `tag` on `thread_id` (defaults to current thread); optional `room_id`, `note`, `data` (JSON object).\n- `untag`: remove `tag` from `thread_id` (defaults to current thread); optional `room_id`, `canonical=True` (skip root lookup).\n- `list`: inspect one thread or room-wide (`thread_id` omitted inspects current thread only when no `room_id`, tag filter, or `include_untagged=True` is passed; otherwise queries room-wide, e.g. unresolved: `action=\"list\", exclude_tag=\"resolved\", include_untagged=True`). Filters: `tag` (exact, excludes untagged), `include_tag` (has tag, excludes untagged), `exclude_tag` (lacks tag, untagged pass), `include_untagged=True` (enumerate every thread root with empty `tags`, including reply-less top-level roots unless `io.mindroom.thread_mode` is `room`, adds `include_untagged` & `truncated`, incompatible with `thread_id`; defaults to False).\n\nTags normalize to lowercase hyphenated slugs (canonical IDs <=50 chars preserved; new free-form tags <=25 chars, e.g. `\"feature-request\"`). Prefer existing tags (1-3 typical, <=5 max). Thread lifecycle state cannot be changed with this tool (use `thread_resolution` / `thread_snooze` when configured).",
+        "description": "Tag, untag, or list topic tags on Matrix threads (actions: 'tag', 'untag', 'list'; only pass parameters for the chosen action; `room_id` defaults to current room).\n- `tag`: set or update `tag` on `thread_id` (defaults to current thread); optional `room_id`, `note`, `data` (JSON object).\n- `untag`: remove `tag` from `thread_id` (defaults to current thread); optional `room_id`, `canonical=True` (skip root lookup).\n- `list`: inspect one thread or room-wide (`thread_id` omitted inspects current thread only when no `room_id`, tag filter, or `include_untagged=True` is passed; otherwise queries room-wide, e.g. unresolved: `action=\"list\", exclude_tag=\"resolved\", include_untagged=True`). Filters: `tag` (exact, excludes untagged), `include_tag` (has tag, excludes untagged), `exclude_tag` (lacks tag, untagged pass), `include_untagged=True` (enumerate every thread root with empty `tags`, including reply-less top-level roots unless `io.mindroom.thread_mode` is `room`, adds `include_untagged` & `truncated`, incompatible with `thread_id`; defaults to False).\n\nTags normalize to lowercase hyphenated slugs (canonical IDs <=50 chars preserved; new free-form tags <=25 chars, e.g. `\"feature-request\"`). Prefer existing tags (1-3 typical, <=5 max). Thread lifecycle state cannot be changed with this tool (use `thread_resolution` / `thread_snooze` when configured).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13253,38 +13279,48 @@
                 "tag",
                 "untag",
                 "list"
-              ]
+              ],
+              "description": "Action to perform: 'tag', 'untag', or 'list'."
             },
             "tag": {
-              "type": "string"
+              "type": "string",
+              "description": "Tag name (required for 'tag'/'untag'; exact-match filter for 'list')."
             },
             "thread_id": {
-              "type": "string"
+              "type": "string",
+              "description": "Target thread root or reply event ID. Defaults to the active thread in the current room for 'tag'/'untag', and for 'list' only when no room_id, tag filter, or include_untagged=True is passed (otherwise 'list' queries room-wide)."
             },
             "room_id": {
-              "type": "string"
+              "type": "string",
+              "description": "Target room ID, alias, or name; defaults to current room."
             },
             "note": {
-              "type": "string"
+              "type": "string",
+              "description": "Short note attached to the tag ('tag' only)."
             },
             "data": {
               "type": "object",
               "propertyNames": {
                 "type": "string"
               },
-              "additionalProperties": {}
+              "additionalProperties": {},
+              "description": "JSON object attached to the tag ('tag' only)."
             },
             "canonical": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Skip root lookup when thread_id is already canonical ('untag' only)."
             },
             "include_tag": {
-              "type": "string"
+              "type": "string",
+              "description": "Filter requiring this tag ('list' only)."
             },
             "exclude_tag": {
-              "type": "string"
+              "type": "string",
+              "description": "Filter excluding this tag ('list' only)."
             },
             "include_untagged": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Include untagged thread roots in room-wide queries ('list' only; incompatible with thread_id)."
             },
             "mindroom_output_path": {
               "anyOf": [

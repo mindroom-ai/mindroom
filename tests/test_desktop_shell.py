@@ -829,12 +829,28 @@ async def test_ordinary_blank_lines_and_indentation_still_reach_approval(tmp_pat
     await shell.close()
 
 
+@pytest.mark.parametrize("char", ["x", "é"])
+@pytest.mark.asyncio
+async def test_overlong_working_directory_is_rejected_before_approval(char: str) -> None:
+    """The platform path limit counts filesystem bytes and leaves room for the terminating NUL."""
+    shell = local_shell()
+    max_bytes = os.pathconf("/", "PC_PATH_MAX") - 1
+    char_bytes = len(os.fsencode(char))
+    cwd = Path("/" + char * ((max_bytes + char_bytes - 1) // char_bytes))
+    with pytest.raises(DesktopShellError, match=rf"working directory.*{max_bytes} bytes"):
+        await asyncio.wait_for(shell.execute(request("pwd", cwd)), 1)
+    assert shell.status()["pending"] is None
+    await shell.close()
+
+
 @pytest.mark.asyncio
 async def test_working_directory_existence_is_checked_only_after_approval(tmp_path: Path) -> None:
     """Before local consent the remote caller learns nothing about which directories exist."""
     shell = local_shell()
     prefix = f"{tmp_path}/"
-    for index, missing in enumerate((tmp_path / "missing", Path(prefix + "x" * (4096 - len(prefix))))):
+    max_bytes = os.pathconf("/", "PC_PATH_MAX") - 1
+    at_limit = Path(prefix + "x" * (max_bytes - len(os.fsencode(prefix))))
+    for index, missing in enumerate((tmp_path / "missing", at_limit)):
         task = asyncio.create_task(shell.execute(request("touch marker", missing, request_id=f"missing-{index}")))
         approval_id = await wait_pending(shell)
         assert shell.status()["pending"]["cwd"] == str(missing)

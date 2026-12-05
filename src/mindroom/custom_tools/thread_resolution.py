@@ -11,6 +11,8 @@ from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
     ThreadTagsError,
+    get_thread_tag_content,
+    parse_thread_tag_record,
     remove_thread_tag,
     set_thread_tag,
 )
@@ -102,33 +104,57 @@ class ThreadResolutionTools(Toolkit):
             return resolved
         context, thread_id = resolved
         if action == "resolve":
-            try:
-                state = await set_thread_tag(
-                    context.client,
-                    context.room_id,
-                    thread_id,
-                    RESOLVED_THREAD_TAG,
-                    set_by=context.requester_id,
-                )
-            except ThreadTagsError as exc:
-                return self._payload("error", action="resolve", thread_id=thread_id, message=str(exc))
-            context.resolved_thread_ids.add(thread_id)
-            if state is not None and SNOOZED_THREAD_TAG in state.tags:
-                await self._end_snooze(context, thread_id)
-            return self._payload(
-                "ok",
-                action="resolve",
-                room_id=context.room_id,
-                thread_id=thread_id,
-                resolved=True,
-            )
+            return await self._resolve(context, thread_id)
+        return await self._reopen(context, thread_id)
+
+    async def _resolve(self, context: ToolRuntimeContext, thread_id: str) -> str:
         try:
+            state = await set_thread_tag(
+                context.client,
+                context.room_id,
+                thread_id,
+                RESOLVED_THREAD_TAG,
+                set_by=context.requester_id,
+            )
+        except ThreadTagsError as exc:
+            return self._payload("error", action="resolve", thread_id=thread_id, message=str(exc))
+        context.resolved_thread_ids.add(thread_id)
+        if state is not None and SNOOZED_THREAD_TAG in state.tags:
+            await self._end_snooze(context, thread_id)
+        return self._payload(
+            "ok",
+            action="resolve",
+            room_id=context.room_id,
+            thread_id=thread_id,
+            resolved=True,
+        )
+
+    async def _reopen(self, context: ToolRuntimeContext, thread_id: str) -> str:
+        try:
+            content = await get_thread_tag_content(
+                context.client,
+                context.room_id,
+                thread_id,
+                RESOLVED_THREAD_TAG,
+            )
+            record = parse_thread_tag_record(RESOLVED_THREAD_TAG, content) if content is not None else None
+            if record is None:
+                context.resolved_thread_ids.discard(thread_id)
+                return self._payload(
+                    "ok",
+                    action="reopen",
+                    room_id=context.room_id,
+                    thread_id=thread_id,
+                    resolved=False,
+                    already_open=True,
+                )
             state = await remove_thread_tag(
                 context.client,
                 context.room_id,
                 thread_id,
                 RESOLVED_THREAD_TAG,
                 requester_user_id=context.requester_id,
+                expected_record=record,
             )
         except ThreadTagsError as exc:
             return self._payload("error", action="reopen", thread_id=thread_id, message=str(exc))

@@ -9102,6 +9102,7 @@ depends_on = [
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugin_room_access",
     "mindroom.tool_system.plugins",
+    "mindroom.tool_system.progress",
     "mindroom.tool_system.registration",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_function",
@@ -9346,6 +9347,9 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.logging_config",
     "mindroom.secret_requests",
+    "mindroom.tool_jobs.approvals",
+    "mindroom.tool_jobs.control",
+    "mindroom.tool_system.tool_hooks",
 ]
 
 [[modules]]
@@ -9396,6 +9400,7 @@ depends_on = ["mindroom.agent_cli.shell_contract", "mindroom.constants", "mindro
 path = "mindroom.tool_system.progress"
 depends_on = ["mindroom.redaction"]
 visibility = [
+    "mindroom.plugin_api",
     "mindroom.custom_tools.code_mode",
     "mindroom.agent_cli.turn",
     "mindroom.tool_system.agent_tool_calls",
@@ -14361,6 +14366,7 @@ visibility = [
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.settings",
+    "mindroom.tool_jobs.approvals",
 ]
 
 [[modules]]
@@ -14387,6 +14393,7 @@ visibility = [
     "mindroom.secret_request_cards",
     "mindroom.shell.policy",
     "mindroom.tools.shell",
+    "mindroom.custom_tools.egress_credentials",
 ]
 
 [[modules]]
@@ -14560,6 +14567,7 @@ visibility = [
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_system.tool_hooks",
+    "mindroom.tool_jobs.approvals",
 ]
 
 [[modules]]
@@ -14840,11 +14848,17 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.tool_function",
     "mindroom.background_tasks",
+    "mindroom.reply_scope",
+    "mindroom.tool_jobs.execution_authority",
+    "mindroom.tool_jobs.instances",
+    "mindroom.tool_system.invocation",
+    "mindroom.tool_system.runtime_context",
 ]
 visibility = [
     "mindroom.delegation.job_approvals",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.execution",
+    "mindroom.custom_tools.egress_credentials",
 ]
 
 [[modules]]

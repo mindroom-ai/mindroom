@@ -115,6 +115,9 @@ class ToolFunction:
     may_stop_run: bool = False
     # A direct model tool, never callable through Bash CLI or Code Mode.
     direct_only: bool = False
+    # Keep the operator-policy gate in the reply: two cards in the same job would collide at
+    # script-approval:{run}:{call_id}. The job owns only the review of the proposed effect.
+    reviews_in_job: bool = False
     owner_run_option: str | None = None
     offer_background_after: bool = True
     offer_output_path: bool = True
