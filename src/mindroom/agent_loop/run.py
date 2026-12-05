@@ -220,6 +220,7 @@ def plan_resume(
     A team resumes several members from one approval, so it plans every member before any of them runs.
     """
     record = resumed_record(paused)
+    record.model_calls = paused.model_calls_before_resume
     decided = decide_requirements(record, approved=approved, denied=denied, external_results=external_results)
     check_approved_tools_offered(spec, approved)
     return ResumePlan(record=record, decided=tuple(decided))
@@ -267,13 +268,13 @@ def resumed_record[R: AnyRunRecord](paused: R) -> R:
     continues, which already shows the text written before the pause, adds only the rest (``new_handover_content``).
     The copy is deep, so no field it carries is shared with ``paused`` and a refused resume changes nothing; a team
     record keeps its own copy of the member runs that ended before the pause and of its paused member runs.
+    Copying preserves the stored count as-is; the caller that actually runs the resume seeds its request accounting.
     """
     if paused.status is not RunStatus.paused:
         msg = f"Only a paused run can be resumed; run {paused.run_id!r} is {paused.status.value}"
         raise ValueError(msg)
     record = deepcopy(replace(paused, messages=[]))
     record.carried_content = record.content
-    record.model_calls = paused.model_calls_before_resume
     record.status = RunStatus.running
     if record.metrics is None:
         record.metrics = RunMetrics()
