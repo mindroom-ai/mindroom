@@ -862,7 +862,8 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
     source = shutil.copytree(_bundled_browser_extension_dir(), tmp_path / "bundle")
     manifest_file = source / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    manifest_file.write_text(json.dumps({**manifest, "version": "1.3.1"}), encoding="utf-8")
+    manifest["version"] = "1.3.1"
+    manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr(browser_extension_install, "_bundled_browser_extension_dir", lambda: source)
     dest = _default_user_extension_dir()
     assert dest.is_relative_to(tmp_path)
