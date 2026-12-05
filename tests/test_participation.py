@@ -14,7 +14,8 @@ from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.judgment.state import JudgmentMessage
 from mindroom.llm.events import ToolStarted
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.participation_hook import _parse_decision, participation_hook

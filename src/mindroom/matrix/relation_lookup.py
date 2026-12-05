@@ -31,7 +31,7 @@ from mindroom.matrix.thread_membership import RelatedEventUnavailableError
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from mindroom.event_journal import RelationView
+    from mindroom.event_journal.views import RelationView
 
 __all__ = ["RelationLookup"]
 

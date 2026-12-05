@@ -33,7 +33,7 @@ from mindroom.constants import (
 )
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import DeliveryStage, DepartureSource, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import DeliveryStage, DepartureSource, EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import ReplyStore
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.runtime import run_scope_compaction_with_lifecycle
@@ -53,18 +53,20 @@ from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.mid_turn import MidTurnGate
 from mindroom.participation import ParticipationDecision
 from mindroom.reactive_triggers.matching import observed_room_message_denials
-from mindroom.reply_presentation import TEAM_PLACEHOLDER, decode_presentation, render_body
+from mindroom.reply_presentation import (
+    _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    TEAM_PLACEHOLDER,
+    ProgressPermission,
+    _format_stream_error_note,
+    decode_presentation,
+    render_body,
+)
 from mindroom.response_lifecycle import ResponseLifecycle, response_lifecycle_reservation_context
 from mindroom.response_runner import ResponseRunner, _mid_turn_for_request
 from mindroom.response_sources import Owned, ResponseSources, SourceFate, Unclaimed, UnclaimedReason
 from mindroom.response_turn import skip_unapproved_attempt
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, SYNC_RESTART_SHUTDOWN, RuntimeShutdownIntent
-from mindroom.streaming import (
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    ProgressPermission,
-    format_stream_error_note,
-)
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_in_text
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.turn_policy import ResponseAction
@@ -1870,7 +1872,7 @@ async def test_a_coalesced_turn_retried_message_by_message_answers_each(tmp_path
         response = await _blocked_stream(bot, "Partial", coalesced)
         # Once the reply showed "Partial", the replay continues it below that text.
         await asyncio.wait_for(_wait_until_sent(bot, "Partial"), timeout=5)
-        first_answer = f"Partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nAnswer one."
+        first_answer = f"Partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nAnswer one."
         bot = _bot(tmp_path)
         unique_room_send_responses(bot.client)
         await bot._take_over_replies()
@@ -2174,7 +2176,7 @@ async def test_a_replay_continues_below_what_a_restart_stopped_and_tells_the_mod
         assert "Partial" in account
         # The stopped attempt made no tool call, so the account names none.
         assert "tool calls below" not in account
-        assert _sent_bodies(restarted)[-1] == f"Partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
+        assert _sent_bodies(restarted)[-1] == f"Partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
         # The replay streams below what the restart stopped, though its requester is away.
         assert _sent_statuses(restarted) == ["streaming", "completed"]
         assert not await restarted._reply_runtime.store.is_pending("$event")
@@ -2207,9 +2209,9 @@ async def _replayed_body(bot: AgentBot, response: asyncio.Task[SourceFate]) -> s
 @pytest.mark.parametrize(
     ("replaced_by", "note"),
     [
-        (CONFIG_RELOAD_SHUTDOWN, CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE),
+        (CONFIG_RELOAD_SHUTDOWN, _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE),
         # A replacement no config edit caused, as an MCP catalog refresh's, says what it always said.
-        (SYNC_RESTART_SHUTDOWN, RESTART_INTERRUPTED_RESPONSE_NOTE),
+        (SYNC_RESTART_SHUTDOWN, _RESTART_INTERRUPTED_RESPONSE_NOTE),
     ],
     ids=["config_reload", "other_replacement"],
 )
@@ -2235,7 +2237,7 @@ async def test_a_config_reload_does_not_rename_what_an_earlier_restart_stopped(t
 
     body = await _replayed_body(replacement, response)
 
-    assert body == f"Partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
+    assert body == f"Partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
 
 
 async def test_a_retried_start_keeps_naming_the_config_change(tmp_path: Path) -> None:
@@ -2245,7 +2247,7 @@ async def test_a_retried_start_keeps_naming_the_config_change(tmp_path: Path) ->
 
     body = await _replayed_body(restarted, response)
 
-    assert body == f"Partial\n\n{CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
+    assert body == f"Partial\n\n{_CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
 
 
 @pytest.mark.parametrize("config_reload", [False, True], ids=["restart", "config_reload"])
@@ -2260,7 +2262,7 @@ async def test_an_owed_restart_note_names_why_its_own_span_stopped(tmp_path: Pat
 
     await bot._delivery_gateway.settle_reply_debt(answered.reply_id)
 
-    note = CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE if config_reload else RESTART_INTERRUPTED_RESPONSE_NOTE
+    note = _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE if config_reload else _RESTART_INTERRUPTED_RESPONSE_NOTE
     assert _sent_bodies(bot)[-1] == f"An answer.\n\n{note}"
 
 
@@ -2332,7 +2334,7 @@ async def test_a_replay_no_longer_shows_the_call_its_stopped_attempt_left_runnin
         assert ("The `counter` tool was still running" in account) is runs
         assert "The `counter` tool finished" not in account
         assert _sent_bodies(restarted)[-1] == (
-            f"🔧 `counter` [1]\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
+            f"🔧 `counter` [1]\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nThe complete report."
         )
         assert _last_trace_types(restarted) == ["tool_call_completed"]
     finally:
@@ -2546,7 +2548,7 @@ async def test_a_replay_that_fails_before_it_streams_keeps_what_the_restart_stop
             await runner.generate_response(_plain_request(_target()))
 
         restarted.client.room_redact.assert_not_awaited()
-        assert _sent_bodies(restarted)[-1] == f"Partial\n\n{format_stream_error_note('model unavailable')}"
+        assert _sent_bodies(restarted)[-1] == f"Partial\n\n{_format_stream_error_note('model unavailable')}"
     finally:
         response.cancel()
         with suppress(asyncio.CancelledError):

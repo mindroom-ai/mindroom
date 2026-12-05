@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, cast
 
 from mindroom.durable_write import write_json_file_durable
-from mindroom.event_journal import ConversationCursor
+from mindroom.event_journal.models import ConversationCursor
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:

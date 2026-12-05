@@ -36,7 +36,7 @@ from mindroom.delegation.workers import (
 )
 from mindroom.tool_jobs.runtime import ManagedJobToolkit, get_background_runtime
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import (
     current_budget_monitor,
     current_execution_identity,

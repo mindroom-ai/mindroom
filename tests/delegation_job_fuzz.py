@@ -21,7 +21,7 @@ from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
-from mindroom.event_journal import BackgroundApprovalDecision, EventJournalStore, tool_job_run_id
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, tool_job_run_id
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.orchestration.tool_job_runtime import _is_subagent_job
 from mindroom.session_storage import lanes
@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     import pytest
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.tool_jobs.runtime import BackgroundJob
     from tests.tool_job_helpers import ProcessRuntime

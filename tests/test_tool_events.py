@@ -6,9 +6,10 @@ from dataclasses import replace
 import pytest
 
 from mindroom import redaction
-from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS
+from mindroom.constants import MAX_TOOL_TRACE_PREVIEW_CHARS, ToolTracePreviewLimits
 from mindroom.judgment.state import JudgmentMessage, build_judgment_request
-from mindroom.llm.events import ReportedCall, TextDelta, ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, ToolCallOrigin, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.mid_turn import MID_TURN_QUESTION
@@ -18,7 +19,6 @@ from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StreamingToolTracker,
     ToolTraceEntry,
-    ToolTracePreviewLimits,
     _format_structured_result_preview,
     _format_tool_started,
     append_stream_text,

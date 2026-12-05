@@ -13,14 +13,14 @@ from hypothesis import strategies as st
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 from nio.durable.model import CryptoEvidence
 
-from mindroom.event_journal import EventKind
+from mindroom.event_journal.models import EventKind
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from tests.test_durable_ingestion_admission import Session
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 _ROOM = "!decryption-fuzz:example.org"
 _THREAD = "$thread"

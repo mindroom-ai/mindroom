@@ -35,8 +35,8 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
-from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.models import IngestionConsumer
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.matrix import _owned_session, client_session
 from mindroom.matrix.client_delivery import send_frozen_outcome, send_message_result, send_room_event_result

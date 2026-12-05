@@ -36,7 +36,7 @@ from mindroom.config.triggers import (
 )
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.custom_tools.triggers import TriggersTools, _is_room_scoped
-from mindroom.event_journal import ConversationCursor
+from mindroom.event_journal.models import ConversationCursor
 from mindroom.event_sources import EventSource, EventSourceRegistry
 from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget
 from mindroom.matrix.state import MatrixState
@@ -55,8 +55,9 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.requester_identity import runtime_matrix_domain
 from mindroom.thread_tags import ThreadTagRecord, ThreadTagsError, ThreadTagsState
-from mindroom.tool_system.catalog import builtin_tool_registry, get_tool_by_name
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import candidate_tool_registry
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tools import triggers_tools

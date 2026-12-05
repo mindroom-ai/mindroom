@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.runs import RunRequirement
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolBinding, PreparedAgentToolCatalog
     from mindroom.tool_system.registry import ToolRegistry

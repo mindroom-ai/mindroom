@@ -42,13 +42,9 @@ from mindroom.constants import (
 )
 from mindroom.delivery_gateway import FinalDeliveryRequest
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
-    ApprovalDecisionMetadata,
-    CallKey,
-    EventClass,
-    EventKind,
-    InboundEvent,
-)
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus
@@ -115,7 +111,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalContinuation, EventJournalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.final_delivery import FinalDeliveryOutcome
     from mindroom.history.types import PreparedHistoryState
     from mindroom.reply_turn.request import ResponseRequest

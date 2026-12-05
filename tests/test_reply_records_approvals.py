@@ -28,17 +28,12 @@ from mindroom.constants import (
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
-    ApprovalFailure,
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    approval_signals,
-)
+from mindroom.event_journal import approval_signals
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.event_journal.replies import ReplyStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookRegistry, ToolBeforeCallContext, hook
@@ -102,8 +97,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import MatrixDelivery
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.message_target import MessageTarget
     from mindroom.reply_presentation import Presentation
     from mindroom.reply_turn.request import ResponseRequest

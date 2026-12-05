@@ -36,7 +36,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import EventClass, EventKind, RoomMembershipPosition
+from mindroom.event_journal.models import EventClass, EventKind, RoomMembershipPosition
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.llm.media import Audio
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE

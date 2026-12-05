@@ -28,7 +28,7 @@ from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowe
 from mindroom.background_tasks import SupervisedLoop
 from mindroom.constants import tracking_dir
 from mindroom.contacts.turns import contact_room
-from mindroom.event_journal import ConversationCursor
+from mindroom.event_journal.models import ConversationCursor
 from mindroom.listening.markers import ListeningMarkers
 from mindroom.listening.turn import HeardMessage, heard_within_window, run_silent_turn
 from mindroom.llm.errors import ContextWindowExceeded, InvalidRequest, ModelSafeguardRefusal, ProviderError

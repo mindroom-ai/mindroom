@@ -34,7 +34,8 @@ from mindroom.llm.errors import (
     RateLimited,
 )
 from mindroom.llm.media import Audio, File, Image, Video, image_format
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,

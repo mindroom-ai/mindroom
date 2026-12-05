@@ -26,6 +26,7 @@ from playwright.async_api import Error as PlaywrightError
 
 from mindroom.atomic_file import atomic_write_bytes_at, atomic_write_file_at
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
+from mindroom.browser import page_act, page_act_schema, page_snapshot
 from mindroom.browser import page_controller as pc
 from mindroom.browser.call_limit import BROWSER_FUNCTION_NAMES, HOST_CALL_TIMEOUT_SECONDS, HostCallTimeLimitError
 from mindroom.browser.destination_proxy import (
@@ -55,7 +56,7 @@ from mindroom.desktop.media import download_encrypted_screenshot
 from mindroom.desktop.protocol import MAX_COMMAND_TTL_MS, DesktopCommand
 from mindroom.file_access import AuthorizedFile, resolve_agent_file
 from mindroom.logging_config import get_logger
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.media_delivery import image_result
 from mindroom.path_confinement import (
     open_directory_within_root,
@@ -85,13 +86,13 @@ if TYPE_CHECKING:
 __all__ = ["BrowserTools"]
 
 _DEFAULT_PROFILE = "mindroom"
-_DEFAULT_AI_SNAPSHOT_MAX_CHARS = pc.DEFAULT_AI_SNAPSHOT_MAX_CHARS
+_DEFAULT_AI_SNAPSHOT_MAX_CHARS = page_snapshot.DEFAULT_AI_SNAPSHOT_MAX_CHARS
 _TAB_TITLE_TIMEOUT_SECONDS = pc.TAB_TITLE_TIMEOUT_SECONDS
-_MAX_STAGED_UPLOAD_BYTES = pc.MAX_STAGED_UPLOAD_BYTES
-_BrowserTabState = pc.BrowserTabState
-_clean_str = pc.clean_str
+_MAX_STAGED_UPLOAD_BYTES = page_snapshot.MAX_STAGED_UPLOAD_BYTES
+_BrowserTabState = page_snapshot.BrowserTabState
+_clean_str = page_snapshot.clean_str
 _goto = pc.goto_page
-_copy_within_limit = pc.copy_within_limit
+_copy_within_limit = page_snapshot.copy_within_limit
 # A self-contained page an agent wrote, with embedded images; a larger file is not a page to check.
 _MAX_OPEN_FILE_BYTES = 16 * 1024 * 1024
 
@@ -340,7 +341,7 @@ def _persistent_launch_kwargs(
         # Revisit if PWA targets matter.
         "service_workers": "block",
         "user_data_dir": str(user_data_dir),
-        "viewport": {"height": pc.VIEWPORT_HEIGHT, "width": pc.VIEWPORT_WIDTH},
+        "viewport": {"height": page_snapshot.VIEWPORT_HEIGHT, "width": page_snapshot.VIEWPORT_WIDTH},
     }
     if executable:
         launch_kwargs["executable_path"] = executable
@@ -354,7 +355,7 @@ def _browser_help_payload(action: str) -> dict[str, Any]:
         "actions": list(_ALL_ACTIONS),
         "readActions": list(get_args(_BrowserReadAction)),
         "controlActions": list(get_args(_BrowserControlAction)),
-        "actKinds": list(pc.ACT_REQUEST_KINDS),
+        "actKinds": list(page_act_schema.ACT_REQUEST_KINDS),
         "actRequestDescription": _ACT_REQUEST_DESCRIPTION,
         "actionTable": [
             {
@@ -374,14 +375,14 @@ def _safe_failed_batch_progress(result: Mapping[str, object]) -> dict[str, objec
         result.get("kind") != "batch"
         or type(completed) is not int
         or type(total) is not int
-        or not 0 <= completed < total <= pc.MAX_BATCH_STEPS
+        or not 0 <= completed < total <= page_act_schema.MAX_BATCH_STEPS
         or not isinstance(failed, dict)
         or type(index := failed.get("index")) is not int
         or index != completed  # The producer's index is zero-based.
     ):
         return {}
     step: dict[str, object] = {"index": index}
-    if (kind := failed.get("kind")) in pc.BATCH_STEP_KINDS:
+    if (kind := failed.get("kind")) in page_act_schema.BATCH_STEP_KINDS:
         step["kind"] = kind
     return {"completedSteps": completed, "totalSteps": total, "failedStep": step}
 
@@ -425,7 +426,7 @@ async def _host_call_within_time_limit[T](action: str, call: Awaitable[T]) -> T:
     """Stop a host call at its time limit, since the reply that started it, or started its job, may wait for it."""
     task = asyncio.ensure_future(call)
     try:
-        return await pc.within_seconds(HOST_CALL_TIMEOUT_SECONDS, task)
+        return await page_snapshot.within_seconds(HOST_CALL_TIMEOUT_SECONDS, task)
     except TimeoutError:
         if not task.cancelled():
             raise
@@ -543,7 +544,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         }
         if stable_targeting is True:
             if observation is not None:
-                parameters["observation"] = pc.normalize_observation(observation)
+                parameters["observation"] = page_act_schema.normalize_observation(observation)
             if focus is True:
                 parameters["focus"] = True
         return parameters
@@ -562,7 +563,7 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if normalized_target_id is not None:
             parameters["targetId"] = normalized_target_id
         if observation is not None:
-            parameters["observation"] = pc.normalize_observation(observation)
+            parameters["observation"] = page_act_schema.normalize_observation(observation)
         return parameters
     if action == "focus":
         if normalized_target_id is None:
@@ -611,24 +612,24 @@ def _desktop_browser_parameters(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if kind is None:
             msg = "request.kind required"
             raise ValueError(msg)
-        if kind not in pc.ACT_REQUEST_KINDS:
+        if kind not in page_act_schema.ACT_REQUEST_KINDS:
             msg = f"Unsupported act kind: {kind}"
             raise ValueError(msg)
         req_obs = request.get("observation")
         if (
             observation is not None
             and req_obs is not None
-            and pc.normalize_observation(observation) != pc.normalize_observation(req_obs)
+            and page_act_schema.normalize_observation(observation) != page_act_schema.normalize_observation(req_obs)
         ):
             msg = "Conflicting observation values in act parameters and request."
             raise ValueError(msg)
         if req_obs is not None:
-            pc.normalize_observation(req_obs)
+            page_act_schema.normalize_observation(req_obs)
         parameters = {"request": dict(request)}
         if normalized_target_id is not None:
             parameters["targetId"] = normalized_target_id
         if observation is not None:
-            parameters["observation"] = pc.normalize_observation(observation)
+            parameters["observation"] = page_act_schema.normalize_observation(observation)
         return parameters
     if action == "snapshot":
         parameters = {}
@@ -701,10 +702,10 @@ async def _downscale_desktop_model_screenshot(
         or _clean_str(result_payload.get("selector")) is not None
     )
     return await asyncio.to_thread(
-        pc.downscale_screenshot,
+        page_snapshot.downscale_screenshot,
         image_bytes,
         image_type=resolved_type,
-        max_width=pc.DEFAULT_SCREENSHOT_MAX_WIDTH,
+        max_width=page_snapshot.DEFAULT_SCREENSHOT_MAX_WIDTH,
         full_page=full_page and not has_target,
     )
 
@@ -715,7 +716,7 @@ def _stage_browser_upload_paths(
     max_bytes: int,
 ) -> tuple[list[str], int]:
     """Snapshot authorized descriptors to private paths that Playwright can reopen, and return their total size."""
-    return pc.stage_upload_files(sources, staging_dir, max_bytes, copy_fn=_copy_within_limit)
+    return page_snapshot.stage_upload_files(sources, staging_dir, max_bytes, copy_fn=_copy_within_limit)
 
 
 class BrowserTools(Toolkit):
@@ -1153,7 +1154,7 @@ class BrowserTools(Toolkit):
             msg = "focus is only supported for action=open."
             raise ValueError(msg)
         if observation is not None:
-            pc.normalize_observation(observation)
+            page_act_schema.normalize_observation(observation)
             if action not in {"act", "navigate", "open"}:
                 msg = "observation is only supported for action=act, action=navigate, and action=open."
                 raise ValueError(msg)
@@ -1710,7 +1711,7 @@ class BrowserTools(Toolkit):
         await self._activate_tab(state, target_id, page)
         if html is not None:
             # Content on about:blank, unlike a file:// page, cannot load or navigate to other local files.
-            load_coro = page.set_content(html, wait_until="domcontentloaded", timeout=pc.DEFAULT_TIMEOUT_MS)
+            load_coro = page.set_content(html, wait_until="domcontentloaded", timeout=page_snapshot.DEFAULT_TIMEOUT_MS)
         else:
             assert target_url is not None
             load_coro = _goto(page, target_url)
@@ -1723,7 +1724,7 @@ class BrowserTools(Toolkit):
             "title": title,
             "url": url,
         }
-        payload.update(await pc.capture_post_action_observation(tab, observation=observation))
+        payload.update(await page_act_schema.capture_post_action_observation(tab, observation=observation))
         return payload
 
     async def _focus_tab(self, profile_name: str, target_id: str) -> dict[str, Any]:
@@ -1734,14 +1735,14 @@ class BrowserTools(Toolkit):
             "profile": profile_name,
             "status": "ok",
             "targetId": target_id,
-            "title": pc.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title(),
+            "title": page_snapshot.cached_tab_title(tab) if tab.active_dialog is not None else await tab.page.title(),
             "url": tab.page.url,
         }
 
     async def _close_tab(self, profile_name: str, target_id: str | None) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        await pc.close_tab_page(tab)
+        await page_snapshot.close_tab_page(tab)
         pc.remove_tab(state, resolved_target_id)
         return {
             "action": "close",
@@ -1760,7 +1761,7 @@ class BrowserTools(Toolkit):
     ) -> dict[str, Any]:
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
-        title, url = await pc.navigate_tab(tab, target_url, timeout_ms=pc.DEFAULT_TIMEOUT_MS)
+        title, url = await pc.navigate_tab(tab, target_url, timeout_ms=page_snapshot.DEFAULT_TIMEOUT_MS)
         state.active_target_id = resolved_target_id
         payload: dict[str, Any] = {
             "action": "navigate",
@@ -1770,7 +1771,7 @@ class BrowserTools(Toolkit):
             "title": title,
             "url": url,
         }
-        payload.update(await pc.capture_post_action_observation(tab, observation=observation))
+        payload.update(await page_act_schema.capture_post_action_observation(tab, observation=observation))
         return payload
 
     async def _console(self, profile_name: str, target_id: str | None, level: str | None) -> dict[str, Any]:
@@ -1779,9 +1780,9 @@ class BrowserTools(Toolkit):
             entries: list[dict[str, Any]] = []
         elif target_id is not None:
             _, tab = self._resolve_read_tab(state, target_id, profile_name=profile_name)
-            entries = pc.collect_console(state.tabs, target_id=target_id, level=level, selected_tab=tab)
+            entries = page_snapshot.collect_console(state.tabs, target_id=target_id, level=level, selected_tab=tab)
         else:
-            entries = pc.collect_console(state.tabs, level=level)
+            entries = page_snapshot.collect_console(state.tabs, level=level)
         return {
             "action": "console",
             "entries": entries,
@@ -1795,7 +1796,7 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
         output_path = self._next_output_path("pdf")
-        pdf_bytes = await pc.capture_pdf(tab)
+        pdf_bytes = await page_snapshot.capture_pdf(tab)
         await run_blocking_until_complete(self._publish_browser_artifact, output_path, pdf_bytes)
         return {
             "action": "pdf",
@@ -1819,7 +1820,7 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         resolved_target_id, tab = await self._resolve_tab(state, target_id)
         ref_or_selector = input_ref or ref or element
-        target = pc.resolve_ref(tab, ref_or_selector)
+        target = page_snapshot.resolve_ref(tab, ref_or_selector)
         if target is None:
             msg = "upload requires ref (snapshot ref or CSS selector)"
             raise ValueError(msg)
@@ -1848,7 +1849,7 @@ class BrowserTools(Toolkit):
             except BaseException:
                 staging.cleanup()
                 raise
-            await pc.attach_staged_upload(
+            await page_snapshot.attach_staged_upload(
                 tab,
                 selector=selector,
                 staged_paths=staged_paths,
@@ -1892,7 +1893,7 @@ class BrowserTools(Toolkit):
         if tab.active_dialog is not None:
             resolved = await pc.resolve_dialog_and_settle(tab, accept=accept, prompt_text=prompt_text)
             payload.update(armed=False, dialogType=resolved.dialog_type, resolved=True)
-            payload.update(await pc.capture_post_action_observation(tab))
+            payload.update(await page_act_schema.capture_post_action_observation(tab))
             return payload
         pc.arm_dialog(tab, accept=accept, prompt_text=prompt_text, timeout_ms=timeout_ms)
         return payload
@@ -1925,7 +1926,7 @@ class BrowserTools(Toolkit):
             target_id,
             action_label="taking a screenshot",
         )
-        image_bytes, resolved_type, selector = await pc.capture_screenshot(
+        image_bytes, resolved_type, selector = await page_snapshot.capture_screenshot(
             tab,
             full_page=full_page,
             ref=ref,
@@ -1939,10 +1940,10 @@ class BrowserTools(Toolkit):
             image_bytes
             if save_only
             else await asyncio.to_thread(
-                pc.downscale_screenshot,
+                page_snapshot.downscale_screenshot,
                 image_bytes,
                 image_type=resolved_type,
-                max_width=pc.DEFAULT_SCREENSHOT_MAX_WIDTH,
+                max_width=page_snapshot.DEFAULT_SCREENSHOT_MAX_WIDTH,
                 full_page=full_page and selector is None,
             )
         )
@@ -1981,7 +1982,7 @@ class BrowserTools(Toolkit):
             target_id,
             action_label="taking a snapshot",
         )
-        payload = await pc.capture_snapshot(
+        payload = await page_snapshot.capture_snapshot(
             tab,
             snapshot_format=snapshot_format,
             limit=limit,
@@ -2007,7 +2008,7 @@ class BrowserTools(Toolkit):
         state = await self._ensure_profile(profile_name)
         requested_target_id = _clean_str(request.get("targetId")) or fallback_target_id
         resolved_target_id, tab = await self._resolve_tab(state, requested_target_id)
-        kind, extra = await pc.execute_act(
+        kind, extra = await page_act.execute_act(
             tab,
             request,
             on_close=lambda: pc.remove_tab(state, resolved_target_id),
@@ -2098,7 +2099,7 @@ class BrowserTools(Toolkit):
                 )
                 await destination_proxy.start()
                 launch_kwargs["proxy"] = {"server": destination_proxy.endpoint, "bypass": RELAY_ONLY_PROXY_BYPASS}
-                pc.give_chromium_a_short_tmpdir(launch_kwargs)
+                page_snapshot.give_chromium_a_short_tmpdir(launch_kwargs)
                 clear_stale_singleton_locks(Path(launch_settings.options["user_data_dir"]))
                 context = await playwright.chromium.launch_persistent_context(**launch_kwargs)
                 await context.route(
@@ -2150,7 +2151,7 @@ class BrowserTools(Toolkit):
                 await asyncio.shield(cleanup)
                 session.startup_cleanup_tasks.discard(cleanup)
                 if isinstance(exc, PlaywrightError):
-                    friendly_message = pc.friendly_playwright_browser_error_message(exc)
+                    friendly_message = page_snapshot.friendly_playwright_browser_error_message(exc)
                     if friendly_message is not None:
                         raise RuntimeError(friendly_message) from exc
                 raise
@@ -2167,7 +2168,7 @@ class BrowserTools(Toolkit):
         if state is None:
             return
         state.cleanup_required = True
-        await pc.close_tabs_for_teardown(state.tabs.values())
+        await page_snapshot.close_tabs_for_teardown(state.tabs.values())
         try:
             await state.context.close()
         finally:
@@ -2253,7 +2254,7 @@ class BrowserTools(Toolkit):
 
     @staticmethod
     def _resolve_selector(tab: _BrowserTabState, ref_or_selector: str | None) -> str | None:
-        return pc.resolve_selector(tab, ref_or_selector)
+        return page_snapshot.resolve_selector(tab, ref_or_selector)
 
     def _next_output_path(self, extension: str) -> Path:
         return self._resolve_output_dir() / f"{uuid4().hex}.{extension}"

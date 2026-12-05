@@ -21,9 +21,9 @@ from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, carried_job_cost
 from mindroom.delegation.cost import receipts_metadata
-from mindroom.event_journal import ToolJobStore
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import _Conversation
@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 

@@ -31,17 +31,16 @@ from mindroom.delegation.background import delegation_child, delegation_job, rec
 from mindroom.delegation.execution import _drive_delegations
 from mindroom.delegation.recovery import interrupt_stopped_child
 from mindroom.delegation.state import DelegationChild
-from mindroom.event_journal import (
+from mindroom.event_journal.approval_calls import (
     ApprovalCall,
-    ApprovalCardReservation,
     BackgroundApprovalDecision,
     CallKey,
-    EventJournalStore,
-    ToolJobStore,
     approval_arguments_digest,
 )
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.offloading import ThreadOffload
 from mindroom.event_journal.opening import _event_journal_sqlite_path
+from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import RunFinished
@@ -94,7 +93,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import ChildResponseRunner
-    from mindroom.event_journal import ToolJobSnapshotUpdate
+    from mindroom.event_journal.tool_jobs import ToolJobSnapshotUpdate
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
     from mindroom.participation import ParticipationGate

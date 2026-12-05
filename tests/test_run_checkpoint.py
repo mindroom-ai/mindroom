@@ -40,7 +40,8 @@ from mindroom.history.storage import new_scope_session, remove_history_of_redact
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBeforeBatchContext, hook
 from mindroom.hooks.enrichment import continuation_notice_message
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance, is_continuation_notice
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, is_continuation_notice
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution

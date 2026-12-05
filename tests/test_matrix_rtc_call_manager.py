@@ -55,7 +55,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
-from mindroom.event_journal import ConversationPage, IngestionRecordAdmission, IngestionRecordDisposition
+from mindroom.event_journal.models import ConversationPage, IngestionRecordAdmission, IngestionRecordDisposition
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
 from mindroom.llm.usage import TokenCounts
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room

@@ -88,7 +88,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.egress_broker.secrets import OAuthAccess, OAuthStatus
-    from mindroom.oauth import OAuthProvider
+    from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = [

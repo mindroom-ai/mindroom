@@ -112,7 +112,7 @@ if TYPE_CHECKING:
         DelegationTerminalStatus,
     )
     from mindroom.delegation.steering import SteeringChannel
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent
     from mindroom.llm.runs import AnyRunRecord

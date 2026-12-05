@@ -23,7 +23,8 @@ from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.inbound import _parse_approval_response_event
-from mindroom.approval.tool_approval import ToolApprovalTransportError, scheduled_call_offers_any_arguments
+from mindroom.approval.manager import ToolApprovalTransportError
+from mindroom.approval.tool_approval import scheduled_call_offers_any_arguments
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
@@ -34,21 +35,10 @@ from mindroom.custom_tools.scheduler import SchedulerTools
 from mindroom.custom_tools.serper import SerperTools
 from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalContinuation,
-    CallKey,
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    MatrixDelivery,
-    ScheduledCallClaim,
-    approval_arguments_digest,
-    scheduled_call_run_id,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, CallKey, approval_arguments_digest
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent, MatrixDelivery
+from mindroom.event_journal.scheduled_approvals import ScheduledCallClaim, scheduled_call_run_id
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
@@ -126,7 +116,9 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.approval.manager import ApprovalActionResult, ApprovalManager
-    from mindroom.event_journal import ScheduledCallRefusal
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.scheduled_approvals import ScheduledCallRefusal
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.scheduling.runtime import ScheduledTaskRuntime
     from mindroom.tool_system.invocation import ToolMiddleware, ToolNext
     from mindroom.tool_system.tool_function import ToolFunction

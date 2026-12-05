@@ -16,7 +16,7 @@ from tests.test_conversation_hydration import ALICE, ROOM, FakeClient, admit_all
 from tests.test_conversation_hydration import TestSidecarResolution as SidecarTests
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 class MatrixAPI:

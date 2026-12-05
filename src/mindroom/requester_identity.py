@@ -9,7 +9,7 @@ from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import MatrixID, managed_account_key, managed_account_user_id, matrix_account_user_id
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.matrix_identifiers import agent_username_localpart, extract_server_name_from_homeserver
-from mindroom.private_storage.private_instance_identity import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable

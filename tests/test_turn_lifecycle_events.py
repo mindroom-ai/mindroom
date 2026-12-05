@@ -16,8 +16,8 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
-from mindroom.event_journal import DepartureSource
 from mindroom.event_journal.approval_signals import EndedApproval
+from mindroom.event_journal.models import DepartureSource
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome, Owed, TurnEnd
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,

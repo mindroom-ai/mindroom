@@ -37,8 +37,8 @@ from mindroom.config.models import (
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import AI_RUN_METADATA_KEY, MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history import compaction as history_compaction
 from mindroom.history import idle_compaction, native_checkpoint
 from mindroom.history.idle_compaction import idle_compaction_window, resolve_idle_prompt_cache_policy

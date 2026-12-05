@@ -20,7 +20,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mindroom.llm.messages import EMPTY_META, MessageMeta, media_items, tool_result_view
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import media_items, tool_result_view
 from mindroom.llm.provider import (
     ReasoningDelta,
     StopReason,

@@ -13,7 +13,7 @@ import pytest
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.constants import HOOK_SOURCE_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
-from mindroom.event_journal import ConversationPage, VisibleMessage
+from mindroom.event_journal.models import ConversationPage, VisibleMessage
 from mindroom.llm.provider import TokenCounter
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import ThreadHistoryResult

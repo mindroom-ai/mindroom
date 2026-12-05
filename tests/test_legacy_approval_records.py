@@ -22,20 +22,13 @@ import pytest
 from mindroom.approval.manager import ToolApprovalTransportError
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
-from mindroom.event_journal import (
-    JOB_ENDED_REASON,
-    ApprovalCardReservation,
-    ApprovalCardView,
-    ApprovalDecision,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    CallKey,
-    DeliveryStage,
-    EventJournalStore,
-    MatrixDelivery,
-    ScheduledCallClaim,
-    scheduled_approvals,
-)
+from mindroom.event_journal import scheduled_approvals
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, ApprovalDecision, CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalCardView, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.models import DeliveryStage, MatrixDelivery
+from mindroom.event_journal.scheduled_approvals import ScheduledCallClaim
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.tool_approval_grants import ApprovalOperation
 from tests.approval_card_helpers import terminal_edit

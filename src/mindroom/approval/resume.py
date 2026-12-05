@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan

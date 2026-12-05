@@ -72,8 +72,7 @@ from mindroom.providers.model_http_client import MODEL_HTTP_CLIENT
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.services.config import InstallResult, ServiceManager, ServiceStatus
 from mindroom.startup_errors import MatrixSessionPoisonedError, PermanentStartupError
-from mindroom.thread_export import ThreadExportStats
-from mindroom.thread_export.models import ThreadExportRoom, failure_for_room, failure_for_target
+from mindroom.thread_export.models import ThreadExportRoom, ThreadExportStats, failure_for_room, failure_for_target
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.conftest import load_config_yaml, normalize_console_output
 from tests.matrix_state_helpers import save_matrix_state

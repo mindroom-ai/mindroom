@@ -126,7 +126,7 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.matrix.conversation_reads import ConversationReader
 

@@ -896,7 +896,6 @@ class MatrixDeliveryWorker:
 
 
 __all__ = [
-    "DeliveryStage",
     "MatrixDeliveryWorker",
     "PermanentDeliveryError",
     "RecoveryOutcome",

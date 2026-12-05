@@ -23,6 +23,7 @@ from mindroom.desktop.pairing_receiver import register_desktop_pairing_receiver
 from mindroom.email_invites.receiver import register_email_invite_receiver, revoke_orphaned_sends
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_responses_file_path
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
 from mindroom.hooks import (
     EVENT_AGENT_STARTED,
     EVENT_AGENT_STOPPED,
@@ -91,13 +92,6 @@ from .delivery_gateway import (
 )
 from .edit_regenerator import EditRegenerator, EditRegeneratorDeps
 from .entity_rooms import get_rooms_for_entity
-from .event_journal import (
-    AdmissionResult,
-    EventClass,
-    EventKind,
-    InboundEvent,
-    PrincipalStore,
-)
 from .inbound_turn_normalizer import InboundTurnNormalizer, InboundTurnNormalizerDeps
 from .ingress_validation import IngressValidator, IngressValidatorDeps
 from .journal_dispatch import (
@@ -154,8 +148,9 @@ if TYPE_CHECKING:
     from nio.durable import DurableSync, SyncRecord
 
     from mindroom.config.main import Config
-    from mindroom.event_journal import AdmissionFacts, IngestionRecordAdmission
     from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting

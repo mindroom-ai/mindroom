@@ -25,7 +25,8 @@ from mindroom.hooks import (
     TranscriptLine,
     hook,
 )
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord

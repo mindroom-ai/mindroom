@@ -27,7 +27,7 @@ from mindroom.tool_jobs.runtime import (
     workflow_job_standing,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     get_tool_runtime_context,

@@ -14,11 +14,8 @@ import pytest
 from mindroom import interactive
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
-from mindroom.approval.tool_approval import (
-    ApprovalActionResult,
-    MatrixApprovalAction,
-    shutdown_approval_runtime,
-)
+from mindroom.approval.manager import ApprovalActionResult
+from mindroom.approval.tool_approval import MatrixApprovalAction, shutdown_approval_runtime
 from mindroom.coalescing.batch import PendingEvent, PreparedTurn, requester_coalescing_key
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -28,7 +25,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     AdmissionResult,
     DeliveryStage,
     DepartureSource,
@@ -36,9 +33,9 @@ from mindroom.event_journal import (
     EventKind,
     InboundEvent,
     MatrixDelivery,
-    ProjectedEvent,
     SemanticConsumer,
 )
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.final_delivery import AwaitingApproval
 from mindroom.hooks import (
     EVENT_REACTION_RECEIVED,

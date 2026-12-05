@@ -15,7 +15,8 @@ import pytest
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.runtime import _sized_without_held_updates
 from mindroom.history.types import CompactionDecision
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,

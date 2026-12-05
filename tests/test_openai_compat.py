@@ -49,7 +49,7 @@ from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
 from structlog.testing import capture_logs
 
-import mindroom.memory._file_backend as file_memory_module
+import mindroom.memory.file_backend as file_memory_module
 from mindroom import constants
 from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT
 from mindroom.agents import create_agent
@@ -98,18 +98,17 @@ from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.response_turn import CompletedAttempt, detached_turn_context
-from mindroom.routing import ResponderSelection
+from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams import leader as leader_module
 from mindroom.teams.envelope import PreparedTeamExecution
 from mindroom.teams.runtime import MemberEvent
 from mindroom.teams.spec import TeamMode, TeamSpec
 from mindroom.tool_system.authoring import Toolkit, current_call
-from mindroom.tool_system.context_scope import get_detached_requester_context
+from mindroom.tool_system.context_scope import current_tool_call, get_detached_requester_context
 from mindroom.tool_system.events import FailedReply
-from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_success
 from mindroom.tool_system.toolkits import adapt_toolkit

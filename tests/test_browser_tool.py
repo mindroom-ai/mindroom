@@ -31,7 +31,8 @@ from structlog.testing import capture_logs
 from mindroom.browser import destination_proxy as browser_proxy
 from mindroom.browser import fetch_guard as browser_fetch_guard
 from mindroom.browser import page_controller as pc
-from mindroom.browser.destination_proxy import _UpstreamProxy
+from mindroom.browser import page_snapshot
+from mindroom.browser.destination_proxy import BrowserEgress, _UpstreamProxy
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, scoped_credentials_path
@@ -56,7 +57,7 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     EncryptedDesktopMedia,
 )
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.scheduling.scheduled_tool_calls import _invalid_arguments
@@ -67,11 +68,11 @@ from mindroom.tool_system.declarations import ToolManagedInitArg
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.settings import ToolConfigOverrideError
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
-from mindroom.worker_computer.browser_proxy import BrowserEgress
 from mindroom.worker_computer.protocol import BrowserSession
 from mindroom.worker_computer.runtime import WorkerComputerRuntime
 from mindroom.worker_computer.worker_browser import WorkerBrowserRuntime
@@ -101,7 +102,7 @@ if TYPE_CHECKING:
     from playwright.async_api import Download as PlaywrightDownload
     from playwright.async_api import Page
 
-    from mindroom.worker_computer.browser_proxy import BrowserDestinationProxy
+    from mindroom.browser.destination_proxy import BrowserDestinationProxy
 
 TEST_RUNTIME_PATHS = resolve_primary_runtime_paths(config_path=Path("config.yaml"))
 # A load the relay or egress proxy refuses keeps Chromium's error and says the destination may not be allowed.
@@ -340,10 +341,10 @@ async def test_host_act_requires_request() -> None:
 
 def test_resolve_max_chars_behavior() -> None:
     """Snapshot max char resolution handles explicit, efficient, and defaults."""
-    assert pc.resolve_snapshot_max_chars(max_chars=128, mode=None) == 128
-    assert pc.resolve_snapshot_max_chars(max_chars=0, mode=None) is None
-    assert pc.resolve_snapshot_max_chars(max_chars=None, mode="efficient") is None
-    assert pc.resolve_snapshot_max_chars(max_chars=None, mode=None) == _DEFAULT_AI_SNAPSHOT_MAX_CHARS
+    assert page_snapshot._resolve_snapshot_max_chars(max_chars=128, mode=None) == 128
+    assert page_snapshot._resolve_snapshot_max_chars(max_chars=0, mode=None) is None
+    assert page_snapshot._resolve_snapshot_max_chars(max_chars=None, mode="efficient") is None
+    assert page_snapshot._resolve_snapshot_max_chars(max_chars=None, mode=None) == _DEFAULT_AI_SNAPSHOT_MAX_CHARS
 
 
 def test_resolve_output_dir_defaults_to_runtime_storage_root(tmp_path: Path) -> None:
@@ -2124,7 +2125,7 @@ async def test_dialog_action_resolves_open_dialog_immediately(monkeypatch: pytes
         accept=AsyncMock(),
         dismiss=AsyncMock(),
     )
-    pc.record_active_dialog(tab, live_dialog)
+    page_snapshot.record_active_dialog(tab, live_dialog)
     monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
     monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=("tab-1", tab)))
 
@@ -2145,7 +2146,7 @@ async def test_host_pdf_during_prompt_fails_the_tool_call(monkeypatch: pytest.Mo
     tool = BrowserTools(TEST_RUNTIME_PATHS, output_dir=tmp_path)
     page = SimpleNamespace(pdf=AsyncMock())
     tab = _BrowserTabState(target_id="tab-1", page=page)
-    pc.record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
+    page_snapshot.record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
     monkeypatch.setattr(tool, "_ensure_profile", AsyncMock(return_value=object()))
     monkeypatch.setattr(tool, "_resolve_tab", AsyncMock(return_value=(tab.target_id, tab)))
 
@@ -5549,7 +5550,7 @@ def test_browser_exclude_browser_control_alone_fails_closed(
     """Excluding browser_control without browser_read fails closed in authored overrides and stored settings."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
     from mindroom.credentials.manager import get_runtime_credentials_manager  # noqa: PLC0415
-    from mindroom.tool_system.catalog import ToolConfigOverrideError, get_tool_by_name  # noqa: PLC0415
+    from mindroom.tool_system.metadata import get_tool_by_name  # noqa: PLC0415
     from tests.conftest import test_runtime_paths  # noqa: PLC0415
 
     runtime_paths = test_runtime_paths(tmp_path)

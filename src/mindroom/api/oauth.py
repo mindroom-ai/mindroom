@@ -46,14 +46,6 @@ from mindroom.authorization import is_sender_allowed_for_agent_oauth_connection
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
-from mindroom.oauth import (
-    OAuthClaimValidationError,
-    OAuthClientConfigResolution,
-    OAuthProvider,
-    OAuthProviderError,
-    is_oauth_loopback_hostname,
-    is_valid_hosted_oauth_callback_for_request,
-)
 from mindroom.oauth.credential_binding import (
     OAuthCredentialBinding,
     OAuthCredentialBindingParseError,
@@ -78,7 +70,16 @@ from mindroom.oauth.credential_lifecycle import (
 )
 from mindroom.oauth.discovery import client_id_metadata_document
 from mindroom.oauth.google import with_google_account_picker
-from mindroom.oauth.providers import OAuthUserFacingError, oauth_consent_group_provider
+from mindroom.oauth.providers import (
+    OAuthClaimValidationError,
+    OAuthClientConfigResolution,
+    OAuthProvider,
+    OAuthProviderError,
+    OAuthUserFacingError,
+    is_oauth_loopback_hostname,
+    is_valid_hosted_oauth_callback_for_request,
+    oauth_consent_group_provider,
+)
 from mindroom.oauth.reset import (
     BrowserOAuthResetIntent,
     OAuthResetTargetError,

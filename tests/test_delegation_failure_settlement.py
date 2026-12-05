@@ -13,17 +13,11 @@ import pytest
 from mindroom.approval import continuation_runner
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.delivery_gateway import DeliveryGateway
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalContinuation,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    CallKey,
-    EventJournalStore,
-    PrincipalStore,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
 from mindroom.event_journal.approval_store import ApprovalStore
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from tests.approval_continuation_helpers import admit_approval_source, approval_continuation
 from tests.conftest import unwrap_extracted_collaborator

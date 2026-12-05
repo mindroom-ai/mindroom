@@ -13,11 +13,11 @@ from mindroom import reply_lifecycle as rl
 from mindroom.approval.continuation_rules import Resumed, next_step
 from mindroom.approval.response import continuation_target
 from mindroom.constants import STREAM_STATUS_ERROR, STREAM_STATUS_KEY
-from mindroom.event_journal import ApprovalFailure
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.final_delivery import Cancelled, approval_failure
 from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
+from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN
-from mindroom.streaming import RESTART_INTERRUPTED_RESPONSE_NOTE
 from tests.approval_continuation_helpers import approval_continuation, resumed_approval
 from tests.bot_helpers import unique_room_send_responses
 from tests.conftest import initialize_approval_store_for_test, unwrap_extracted_collaborator
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
 
 
@@ -80,7 +80,7 @@ async def _assert_settled_with_interruption_note(bot: AgentBot, claimed: Approva
     """The reply keeps what it showed, ends with the restart note, and nothing resumes it."""
     note = _sent_bodies(bot)[-1]
     assert str(note["body"]).startswith(shown)
-    assert str(note["body"]).rstrip().endswith(RESTART_INTERRUPTED_RESPONSE_NOTE)
+    assert str(note["body"]).rstrip().endswith(_RESTART_INTERRUPTED_RESPONSE_NOTE)
     assert note[STREAM_STATUS_KEY] == STREAM_STATUS_ERROR
     store = bot.journal_principal()
     assert await store.approvals.approval_continuation(claimed.approval_id) is None

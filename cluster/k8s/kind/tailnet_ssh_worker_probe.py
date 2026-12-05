@@ -16,7 +16,7 @@ from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.tailnet_ssh.links import connect, desired_links
 from mindroom.tailnet_ssh.store import read_links
-from mindroom.workers.backends.kubernetes import KubernetesWorkerBackendConfig
+from mindroom.workers.backends.kubernetes_config import KubernetesWorkerBackendConfig
 from mindroom.workers.models import LABEL_TAILNET_SSH, WORKER_SSH_PORT, WorkerSpec
 from mindroom.workers.runtime import bind_worker_launch_config_source, lease_configured_primary_worker_manager
 

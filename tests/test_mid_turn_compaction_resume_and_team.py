@@ -23,7 +23,7 @@ from mindroom.agent_loop.spec import RunContext
 from mindroom.approval.resume import ResumeDecisions, ResumeRunner, forward_resume, resume_from_session
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.main import Config
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.request_messages import TurnMessages, build_request, replayed_history
 from mindroom.history.storage import new_scope_session

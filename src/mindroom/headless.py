@@ -39,7 +39,8 @@ from mindroom.delegation.lifecycle import detached_child_run_scope, running_chil
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
 from mindroom.hooks import HookBindings, HookRegistryState
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.mcp.errors import MCPConnectionError, MCPError
 from mindroom.mcp.toolkit import mcp_server_manager_scope

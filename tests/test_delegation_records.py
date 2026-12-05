@@ -28,7 +28,7 @@ from mindroom.delegation.records import (
     DelegationRecordOwner,
 )
 from mindroom.delegation.state import SubagentPersona
-from mindroom.private_storage.private_instance_identity import private_instances_for_agent
+from mindroom.private_storage.private_instance_identity_store import private_instances_for_agent
 from mindroom.redaction import REDACTED
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.conftest import test_runtime_paths

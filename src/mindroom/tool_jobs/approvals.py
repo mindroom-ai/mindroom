@@ -18,14 +18,15 @@ from mindroom.approval import manager as approval_manager
 from mindroom.approval.response import plan_approval_calls, timed_grant_operation
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, resolve_tool_approval_approver
 from mindroom.background_tasks import run_coroutine_until_complete
-from mindroom.event_journal import TIMEOUT_REASON, ApprovalCall, BackgroundApprovalDecision, tool_job_run_id
+from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, tool_job_run_id
+from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.llm.runs import ToolExecution
 from mindroom.reply_scope import current_reply_event_id
 from mindroom.tool_jobs.control import current_job_id, job_checkpoint, job_stopped_by_shutdown
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority, current_job_call
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, call_job_id
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,

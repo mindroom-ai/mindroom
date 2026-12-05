@@ -41,8 +41,8 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from mindroom.constants import RuntimePaths
-    from mindroom.oauth import OAuthProvider
-    from mindroom.tool_system.catalog import ToolMetadata
+    from mindroom.oauth.providers import OAuthProvider
+    from mindroom.tool_system.declarations import ToolMetadata
 
 __all__ = [
     "AgentConnections",

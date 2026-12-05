@@ -43,22 +43,34 @@ from mindroom.dispatch_source import (
     ScheduledHistoryBudget,
 )
 from mindroom.event_journal import (
+    journal,
+    outbox,
+    reads,
+    reply_messages,
+    reply_spans,
+    room_claims,
+    sqlite_backend,
+    turn_rows,
+)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
+from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.approval_signals import ApprovalSignals, EndedApproval, PausedReply
+from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome
+from mindroom.event_journal.identity import (
+    agent_of_principal,
+    delivery_transaction_id,
+    encode_thread_id,
+    journal_principal_id,
+)
+from mindroom.event_journal.models import (
     AdmissionResult,
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalContinuation,
-    ApprovalDecision,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    CallKey,
     ConversationCursor,
     DeliveryAcknowledgement,
     DeliveryStage,
     DepartureSource,
     EventClass,
-    EventJournalStore,
     EventKind,
-    HistoryRecoveryOutcome,
     InboundEvent,
     IngestionBatchAdmission,
     IngestionBatchValidationError,
@@ -66,24 +78,10 @@ from mindroom.event_journal import (
     IngestionConsumerBindingError,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
-    InteractiveSelection,
-    ProjectedEvent,
     SemanticConsumer,
-    approval_arguments_digest,
-    delivery_transaction_id,
-    journal,
-    outbox,
-    reads,
-    replacement_target,
-    reply_messages,
-    reply_spans,
-    room_claims,
-    sqlite_backend,
-    turn_rows,
 )
-from mindroom.event_journal.approval_signals import ApprovalSignals, EndedApproval, PausedReply
-from mindroom.event_journal.identity import agent_of_principal, encode_thread_id, journal_principal_id
 from mindroom.event_journal.offloading import ThreadOffload, settled
+from mindroom.event_journal.projection import ProjectedEvent, replacement_target
 from mindroom.event_journal.reads import _CONVERSATION_CURSOR_CLAUSE, _ROOM_CURSOR_CLAUSE, _ROOM_UNTIL_CLAUSE
 from mindroom.event_journal.replies import ApprovalEnded
 from mindroom.event_journal.schema import (
@@ -93,7 +91,8 @@ from mindroom.event_journal.schema import (
     schema_statements,
 )
 from mindroom.event_journal.sqlite_backend import SqliteBackend
-from mindroom.interactive_models import InteractivePrompt
+from mindroom.event_journal.store import EventJournalStore
+from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_origin import TurnIntent
@@ -132,15 +131,11 @@ if TYPE_CHECKING:
     )
     from pathlib import Path
 
-    from mindroom.event_journal import (
-        ConversationPage,
-        MatrixDelivery,
-        PrincipalStore,
-        RefreshRequest,
-    )
     from mindroom.event_journal.backend import Backend, Operation, Transaction
     from mindroom.event_journal.history_recovery import RoomHistoryRecovery
+    from mindroom.event_journal.models import ConversationPage, MatrixDelivery, RefreshRequest
     from mindroom.event_journal.postgres_backend import PostgresBackend
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.event_journal.write_queue import WriteOutcome
 
 pytestmark = pytest.mark.asyncio
@@ -10408,7 +10403,7 @@ import sys
 import time
 from pathlib import Path
 
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 
 database, held, release = (Path(argument) for argument in sys.argv[1:4])
 

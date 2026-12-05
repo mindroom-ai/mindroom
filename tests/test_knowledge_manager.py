@@ -67,11 +67,12 @@ from mindroom.constants import (
 )
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.credentials.sync import get_embedder_api_key
-from mindroom.embeddings import embedder_health
+from mindroom.embeddings import health_state
 from mindroom.embeddings.batching import RefreshEmbedder
 from mindroom.embeddings.errors import EmbedderRequestError, openai_embedder_error
 from mindroom.embeddings.health_state import reset_embedder_health_generation
 from mindroom.git_invocation import hardened_git_command, hardened_git_env
+from mindroom.git_urls import credential_free_repo_url
 from mindroom.github_app_auth import GitHubAppTokenProvider
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.collections import (
@@ -110,11 +111,7 @@ from mindroom.knowledge.index_reader import PublishedIndexReader
 from mindroom.knowledge.indexing_config import IndexingSettings, indexing_settings_key, knowledge_git_dir
 from mindroom.knowledge.legacy_chroma_storage import chroma_era_shared_base_ids
 from mindroom.knowledge.manager import KnowledgeManager
-from mindroom.knowledge.redaction import (
-    credential_free_repo_url,
-    credential_free_url_identity,
-    redact_credentials_in_text,
-)
+from mindroom.knowledge.redaction import credential_free_url_identity, redact_credentials_in_text
 from mindroom.knowledge.refresh_outcome import RefreshOutcome
 from mindroom.knowledge.refresh_runner import (
     KnowledgeRefreshResult,
@@ -5321,16 +5318,16 @@ async def test_vectorless_file_does_not_inherit_process_global_embedder_health(
         # Simulate an unrelated request recording health while this file's
         # read yields nothing to embed.
         del args, kwargs
-        embedder_health.capture_embedder_health_recorder().record("embedder authentication failed (HTTP 401)")
+        health_state.capture_embedder_health_recorder().record("embedder authentication failed (HTTP 401)")
         return []
 
     monkeypatch.setattr(knowledge_file_indexer, "read_knowledge_file", _no_chunks)
-    embedder_health.capture_embedder_health_recorder().record(None)
+    health_state.capture_embedder_health_recorder().record(None)
     manager = KnowledgeManager("docs", config=config, runtime_paths=runtime_paths_for(config))
     try:
         outcome = await manager.reindex_all()
     finally:
-        embedder_health.capture_embedder_health_recorder().record(None)
+        health_state.capture_embedder_health_recorder().record(None)
 
     assert outcome == RefreshOutcome(
         indexed_count=0,
@@ -5983,7 +5980,7 @@ async def test_successful_subprocess_refresh_probes_to_clear_stale_health(
     runtime_paths = runtime_paths_for(config)
     scheduler = KnowledgeRefreshScheduler()
     probe_reasons: list[str] = []
-    embedder_health.capture_embedder_health_recorder().record("embedder authentication failed (HTTP 401)")
+    health_state.capture_embedder_health_recorder().record("embedder authentication failed (HTTP 401)")
 
     async def _fake_refresh(_key: knowledge_registry.PublishedIndexKey, **_kwargs: object) -> RefreshChildResult:
         return RefreshChildResult(published=True)
@@ -6010,7 +6007,7 @@ async def test_successful_subprocess_refresh_probes_to_clear_stale_health(
         await _wait_until(lambda: bool(probe_reasons), "the recovered refresh never probed the embedder")
         await scheduler.shutdown()
     finally:
-        embedder_health.capture_embedder_health_recorder().record(None)
+        health_state.capture_embedder_health_recorder().record(None)
 
     assert probe_reasons == ["knowledge_refresh_recovery"]
 
@@ -6051,12 +6048,12 @@ async def test_refresh_scheduled_before_reload_cannot_probe_old_config(
     scheduler.schedule_refresh("docs", config=config, runtime_paths=runtime_paths)
     await started.wait()
     reset_embedder_health_generation()
-    embedder_health.capture_embedder_health_recorder().record("embedder authentication failed (HTTP 401)")
+    health_state.capture_embedder_health_recorder().record("embedder authentication failed (HTTP 401)")
     release.set()
     await _wait_until(lambda: not scheduler._tasks, "the refresh task did not finish")
     await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS)
     await scheduler.shutdown()
-    embedder_health.capture_embedder_health_recorder().record(None)
+    health_state.capture_embedder_health_recorder().record(None)
 
     assert probe_reasons == []
 

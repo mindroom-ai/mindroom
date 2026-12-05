@@ -38,7 +38,8 @@ from mindroom.history.runtime import note_prepared_history_timing
 from mindroom.history.session_context import load_bound_scope_session
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
-from mindroom.llm.messages import EMPTY_META, Message, wake_prompt_event
+from mindroom.llm.message_meta import EMPTY_META
+from mindroom.llm.messages import Message, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions

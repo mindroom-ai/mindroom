@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from mindroom.failure_text import failure_text
 from mindroom.oauth.providers import is_oauth_connection_required_result
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.context_scope import bind_current_tool_call, current_tool_call
+from mindroom.tool_system.context_scope import bind_current_tool_call
 from mindroom.tool_system.output_files import (
     OUTPUT_PATH_ARGUMENT,
     normalize_output_path_argument,
@@ -442,10 +442,8 @@ __all__ = [
     "ToolMiddleware",
     "ToolNext",
     "client_tool_result",
-    "current_tool_call",
     "execute_tool_call",
     "model_tool_outcome",
     "parse_tool_arguments",
     "run_tool_call",
-    "tool_outcome",
 ]

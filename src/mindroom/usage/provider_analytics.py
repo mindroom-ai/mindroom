@@ -54,7 +54,7 @@ class TokenMix:
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
 
-    def is_zero(self) -> bool:
+    def _is_zero(self) -> bool:
         """Return whether all four token counters are zero."""
         return not (self.input_tokens or self.output_tokens or self.cache_read_tokens or self.cache_write_tokens)
 
@@ -74,7 +74,7 @@ class TokenMix:
 
 def opt_mix_dict(mix: TokenMix | None) -> dict[str, object]:
     """Return ``{"token_mix_7d": ...}`` when ``mix`` is non-None and non-zero, else ``{}``."""
-    return {"token_mix_7d": mix.to_dict()} if mix is not None and not mix.is_zero() else {}
+    return {"token_mix_7d": mix.to_dict()} if mix is not None and not mix._is_zero() else {}
 
 
 def _rollup_to_dict(item: ModelUsage7d | AgentUsage7d, head: dict[str, object]) -> dict[str, object]:
@@ -228,7 +228,7 @@ def _round_opt(value: float | None) -> float | None:
 
 
 def _non_zero_mix(mix: TokenMix) -> TokenMix | None:
-    return None if mix.is_zero() else mix
+    return None if mix._is_zero() else mix
 
 
 def _token_mix_for_row(

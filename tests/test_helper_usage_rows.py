@@ -45,7 +45,8 @@ from mindroom.history.types import HistoryScope
 from mindroom.knowledge.chunk_context import chunk_contexts
 from mindroom.knowledge_graph.store import _import_graphiti
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import TokenCounts

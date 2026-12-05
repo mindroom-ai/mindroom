@@ -32,7 +32,7 @@ _PLUGIN_PROCESS_SCRIPT = textwrap.dedent(
     from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed, toolkit_authority
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.provenance import function_provenance
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.opening import _event_journal_sqlite_path
     from mindroom.tool_jobs.runtime import BackgroundOutcome, ToolJobRuntime
     from mindroom.tool_system.toolkits import toolkit_function

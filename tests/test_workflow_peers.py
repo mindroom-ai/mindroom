@@ -33,7 +33,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.state import DelegationChild, child_execution_identity
-from mindroom.event_journal import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.orchestration import tool_job_runtime as coordinator_module

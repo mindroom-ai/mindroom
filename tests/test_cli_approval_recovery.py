@@ -42,7 +42,7 @@ from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey, approval_arguments_digest
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.storage import read_fold_basis, update_pruned_tool_outputs
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary, summary_follows
@@ -52,7 +52,8 @@ from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.llm.events import ToolCallOrigin
 from mindroom.llm.media import Audio, Image
-from mindroom.llm.messages import Message, MessageMeta, is_continuation_notice, system_text
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_continuation_notice, system_text
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.matrix.users import AgentMatrixUser
@@ -83,8 +84,8 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_jobs.conversation import ConversationKey
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
 from mindroom.tool_system.tool_access import ToolKey
@@ -137,7 +138,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.config.main import Config
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_origin import TurnOrigin

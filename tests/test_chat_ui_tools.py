@@ -19,7 +19,7 @@ import mindroom.custom_tools.chat_ui as chat_ui_module
 import mindroom.tools  # noqa: F401
 from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.chat_ui import ChatUITools, show_computer_once
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.metadata import get_tool_by_name

@@ -33,7 +33,9 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["STREAM_STALLED", "retrying_stream"]
+__all__ = [
+    "retrying_stream",
+]
 
 logger = get_logger(__name__)
 

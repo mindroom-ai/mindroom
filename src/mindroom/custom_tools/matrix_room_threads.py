@@ -22,14 +22,13 @@ from mindroom.matrix.client_visible_messages import (
     thread_root_body_preview,
     trusted_visible_sender_ids,
 )
-from mindroom.matrix.room_history_reads import (
+from mindroom.matrix.room_thread_pages import RoomThreadsPageError, room_thread_mode_from_state_events
+from mindroom.matrix.room_thread_reads import (
     MAX_FILTERED_THREADS_PAGES,
-    RoomThreadsPageError,
     fetch_room_thread_state,
     get_filtered_room_threads_page,
     get_room_threads_page_with_state,
     recent_thread_reply_sources,
-    room_thread_mode_from_state_events,
 )
 from mindroom.requester_identity import equivalent_requester_ids
 from mindroom.thread_summary.state import current_thread_summary
@@ -45,7 +44,8 @@ from mindroom.tool_system.plugin_room_access import shared_room_ids
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from mindroom.matrix.room_history_reads import FilteredThreadPage, ThreadRootEvent
+    from mindroom.matrix.room_thread_pages import ThreadRootEvent
+    from mindroom.matrix.room_thread_reads import FilteredThreadPage
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
     type _Identities = tuple[int, frozenset[str], set[str]]

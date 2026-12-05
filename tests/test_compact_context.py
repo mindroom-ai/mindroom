@@ -27,7 +27,8 @@ from mindroom.history.storage import (
 )
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary
 from mindroom.history.types import CompactionLifecycleFailure, HistoryScope, with_force_compaction_flag
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts

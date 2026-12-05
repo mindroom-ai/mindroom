@@ -36,11 +36,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AGENT_PLACEHOLDER",
-    "CANCELLED_RESPONSE_NOTE",
-    "CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE",
     "INTERRUPTED_RESPONSE_NOTE",
     "PROGRESS_PLACEHOLDER",
-    "RESTART_INTERRUPTED_RESPONSE_NOTE",
     "STREAM_ERROR_RESPONSE_NOTE",
     "TEAM_PLACEHOLDER",
     "TEAM_PROGRESS_PLACEHOLDER",
@@ -49,14 +46,12 @@ __all__ = [
     "RenderedReply",
     "Segment",
     "after_restart",
-    "build_restart_interrupted_body",
     "clean_partial_reply_text",
     "continued_by",
     "current_answer",
     "decode_presentation",
     "encode_presentation",
     "format_error_note",
-    "format_stream_error_note",
     "is_interrupted_partial_reply",
     "note_segment",
     "render",
@@ -70,14 +65,14 @@ __all__ = [
 
 PROGRESS_PLACEHOLDER = "Thinking..."
 TEAM_PROGRESS_PLACEHOLDER = "🤝 Team Response: Thinking..."
-CANCELLED_RESPONSE_NOTE = "**[Response cancelled by user]**"
+_CANCELLED_RESPONSE_NOTE = "**[Response cancelled by user]**"
 INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted]**"
-RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
-CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
+_RESTART_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted by service restart]**"
+_CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE = "**[Response interrupted: agent restarted to apply a config change]**"
 STREAM_ERROR_RESPONSE_NOTE = "**[Response interrupted by an error"
 
 
-def format_stream_error_note(error: Exception | str) -> str:
+def _format_stream_error_note(error: Exception | str) -> str:
     """Return a concise user-facing note for stream-time exceptions."""
     normalized_error = " ".join(str(error).split())
     if not normalized_error:
@@ -89,10 +84,10 @@ def format_stream_error_note(error: Exception | str) -> str:
 
 # The notes that end a reply a Stop, a restart, or an interruption cut short, in the order their stripping checks them.
 _PARTIAL_REPLY_NOTES = (
-    CANCELLED_RESPONSE_NOTE,
+    _CANCELLED_RESPONSE_NOTE,
     INTERRUPTED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
 )
 
 
@@ -126,16 +121,6 @@ def clean_partial_reply_text(text: str) -> str:
     return cleaned
 
 
-def build_restart_interrupted_body(text: str, note: str = RESTART_INTERRUPTED_RESPONSE_NOTE) -> str:
-    """Return restart-note text for a stale in-progress message body."""
-    stripped_text = text.rstrip()
-    if not stripped_text or stripped_text == PROGRESS_PLACEHOLDER:
-        return note
-    if stripped_text.endswith(note):
-        return stripped_text
-    return f"{stripped_text}\n\n{note}"
-
-
 class ProgressPermission(Enum):
     """What a reply's records allow for one direct progress edit."""
 
@@ -157,12 +142,12 @@ _NOTHING_TO_SHOW_NOTE = "Done."
 
 def format_error_note(error: object) -> str:
     """Return the note a stream ended by an exception shows."""
-    return format_stream_error_note(str(error))
+    return _format_stream_error_note(str(error))
 
 
 _FIXED_NOTE_TEXTS = {
-    NoteKind.RESTART: RESTART_INTERRUPTED_RESPONSE_NOTE,
-    NoteKind.CANCELLED: CANCELLED_RESPONSE_NOTE,
+    NoteKind.RESTART: _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    NoteKind.CANCELLED: _CANCELLED_RESPONSE_NOTE,
     NoteKind.INTERRUPTED: INTERRUPTED_RESPONSE_NOTE,
     NoteKind.DELIVERY_FAILED: _DELIVERY_FAILED_NOTE,
     NoteKind.APPROVAL_FAILED: _APPROVAL_START_FAILED_NOTE,
@@ -201,7 +186,7 @@ def note_segment(kind: NoteKind, text: str | None = None) -> Segment:
 
 def restart_note(*, config_change: bool = False) -> Segment:
     """Return the note of a reply a restart cut short, which names a config reload that replaced only its agent."""
-    return note_segment(NoteKind.RESTART, CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE if config_change else None)
+    return note_segment(NoteKind.RESTART, _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE if config_change else None)
 
 
 @dataclass(frozen=True, slots=True)

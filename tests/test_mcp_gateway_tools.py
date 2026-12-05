@@ -37,7 +37,7 @@ from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system import toolkits as toolkits_module
 from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
-from mindroom.tool_system.catalog import ConfigField
+from mindroom.tool_system.declarations import ConfigField
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry

@@ -15,8 +15,8 @@ import pytest
 
 import mindroom.embeddings.sentence_transformers_embedder as local_embedder
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder
 from mindroom.embeddings.errors import EmbedderRequestError
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.embeddings.sentence_transformers_embedder import create_sentence_transformers_embedder
 from mindroom.embeddings.signatures import (

@@ -15,11 +15,8 @@ from aioresponses import aioresponses
 
 from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE, ROUTE_EVENT_TYPE
 from mindroom.matrix import room_thread_reads as reads
-from mindroom.matrix.room_history_reads import (
-    RoomThreadsPageError,
-    enumerate_room_thread_root_ids,
-    get_room_threads_page,
-)
+from mindroom.matrix.room_thread_pages import RoomThreadsPageError
+from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids, get_room_threads_page
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

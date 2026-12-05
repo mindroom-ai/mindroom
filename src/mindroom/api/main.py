@@ -81,7 +81,7 @@ from mindroom.api.workspace_files import router as workspace_files_router
 from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.personal_agents import personal_agent_data
-from mindroom.embeddings.embedder_health import get_embedder_failure
+from mindroom.embeddings.health_state import get_embedder_failure
 from mindroom.http_validation import validation_error_response
 from mindroom.integrations import integration_routers
 from mindroom.knowledge_graph.store import knowledge_graph_failure

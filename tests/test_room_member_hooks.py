@@ -18,7 +18,8 @@ from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import mindroom_user_id
-from mindroom.event_journal import EventClass, EventKind, membership_hooks
+from mindroom.event_journal import membership_hooks
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks import (
     EVENT_ROOM_MEMBER_JOINED,
     EVENT_ROOM_MEMBER_LEFT,
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
 
 
 def _plugin(name: str, callbacks: list[object]) -> SimpleNamespace:

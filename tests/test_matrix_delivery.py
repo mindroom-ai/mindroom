@@ -13,8 +13,8 @@ from nio import crypto
 from structlog.testing import capture_logs
 
 from mindroom.delivery_gateway import _matrix_delivery_failure_reason
-from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, PermanentDeliveryError
+from mindroom.event_journal.models import DeliveryStage
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
     MatrixDeliveryFailure,
@@ -36,8 +36,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from io import BytesIO
 
-    from mindroom.event_journal import EventJournalStore, MatrixDelivery
-    from mindroom.event_journal.models import PermanentDeliveryFailure
+    from mindroom.event_journal.models import MatrixDelivery, PermanentDeliveryFailure
+    from mindroom.event_journal.store import EventJournalStore
 
 
 def _mock_client(*, encrypted: bool = False) -> AsyncMock:

@@ -22,7 +22,9 @@ from mindroom.approval import manager as approval_manager
 from mindroom.approval import transport as approval_transport
 from mindroom.approval.events import card_approvable
 from mindroom.approval.manager import (
+    ApprovalActionResult,
     ApprovalManager,
+    ToolApprovalTransportError,
     _ApprovalStartupSweep,
     _build_event_arguments,
     approval_card_store,
@@ -31,10 +33,8 @@ from mindroom.approval.manager import (
 )
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.approval.tool_approval import (
-    ApprovalActionResult,
     MatrixApprovalAction,
     ToolApprovalScriptError,
-    ToolApprovalTransportError,
     _rules_may_ask,
     evaluate_tool_approval,
     handle_matrix_approval_action,
@@ -51,25 +51,22 @@ from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig
 from mindroom.entity_resolution import entity_identity_registry, mindroom_user_id
-from mindroom.event_journal import (
-    TIMEOUT_REASON,
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalContinuation,
-    ApprovalFailure,
+from mindroom.event_journal.approval_calls import ApprovalCall
+from mindroom.event_journal.approval_cards import TIMEOUT_REASON, ApprovalCardReservation, terminal_content
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
+from mindroom.event_journal.identity import delivery_transaction_id
+from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
+from mindroom.event_journal.models import (
     DeliveryAcknowledgement,
     DeliveryStage,
     DepartureSource,
     EventClass,
-    EventJournalStore,
     EventKind,
     InboundEvent,
     MatrixDelivery,
     UnreadableMatrixDelivery,
-    delivery_transaction_id,
 )
-from mindroom.event_journal.approval_cards import terminal_content
-from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,

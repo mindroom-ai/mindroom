@@ -19,7 +19,7 @@ from unittest.mock import MagicMock
 
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
@@ -30,8 +30,8 @@ from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, StructuredStreamChunk
-from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.runtime_context import (
     get_tool_runtime_context,
     tool_runtime_context,

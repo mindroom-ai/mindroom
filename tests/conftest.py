@@ -115,7 +115,9 @@ from mindroom.dispatch_handoff import (
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.edit_regenerator import EditRegenerator
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-from mindroom.event_journal import (
+from mindroom.event_journal import reads as journal_reads
+from mindroom.event_journal import turn_rows
+from mindroom.event_journal.models import (
     AdmissionResult,
     ConversationPage,
     DeliveryAcknowledgement,
@@ -125,16 +127,13 @@ from mindroom.event_journal import (
     FinalAnswerEnqueue,
     InboundEvent,
     MatrixDelivery,
-    MatrixDeliveryView,
     PermanentDeliveryFailure,
-    PrincipalStore,
-    ProjectedEvent,
-    RelationView,
     VisibleMessage,
-    turn_rows,
 )
-from mindroom.event_journal import reads as journal_reads
 from mindroom.event_journal.outbox import matrix_delivery_payload
+from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.event_journal.store import PrincipalStore
+from mindroom.event_journal.views import MatrixDeliveryView, RelationView
 from mindroom.execution_preparation import _build_unseen_context_messages
 from mindroom.file_locks import advisory_file_lock
 from mindroom.final_delivery import Completed, Failed, FailureCause, FinalDeliveryOutcome, TurnEnding
@@ -257,8 +256,9 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.session import CliTurnOwner
     from mindroom.approval.recovery import ApprovalRecovery
     from mindroom.dispatch_handoff import DispatchEvent
-    from mindroom.event_journal import ApprovalDeliveryView, EventJournalStore
     from mindroom.event_journal.backend import Backend, Operation
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -1481,7 +1481,7 @@ async def journal_database(
     each other is a question only a second store over the same database can ask,
     and every store this hands out is closed when the test ends.
     """
-    from mindroom.event_journal import EventJournalStore  # noqa: PLC0415
+    from mindroom.event_journal.store import EventJournalStore  # noqa: PLC0415
 
     backend = str(request.param)
     if backend == "sqlite":

@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
-    "SANDBOX_ALLOWED_TOOLKITS",
     "child_placement",
     "dedicated_worker_refusal",
     "parse_delegation_sandbox",

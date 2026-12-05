@@ -34,7 +34,7 @@ from mindroom.constants import (
 )
 from mindroom.custom_tools import scheduler as scheduler_module
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
-from mindroom.event_journal import ConversationCursor, EventKind, RefreshRequest
+from mindroom.event_journal.models import ConversationCursor, EventKind, RefreshRequest
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, ToolBeforeCallContext, hook
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.listening import service as service_module
@@ -97,7 +97,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import ResponseTurnContext, TurnResume, TurnSinks

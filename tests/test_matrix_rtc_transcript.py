@@ -477,7 +477,7 @@ async def test_finalize_file_memory_uses_incoming_embedder_tags(
     incoming = config.model_copy(deep=True)
     incoming.memory.embedder.tags = live_tags
     schedule = Mock()
-    monkeypatch.setattr("mindroom.memory._file_backend.schedule_semantic_file_memory_refresh", schedule)
+    monkeypatch.setattr("mindroom.memory.file_backend.schedule_semantic_file_memory_refresh", schedule)
 
     transcript = _transcript(tmp_path, config)
     transcript.record("user", "Ping", time.time())

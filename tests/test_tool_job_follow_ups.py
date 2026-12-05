@@ -30,8 +30,8 @@ from mindroom.dispatch_source import (
     SILENT_SCHEDULE_SOURCE_KIND,
 )
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.matrix.provenance import stamped
@@ -110,7 +110,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import JournalEvent, PrincipalStore
+    from mindroom.event_journal.models import JournalEvent
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_turn import ResponseTurnContext, TurnRunState

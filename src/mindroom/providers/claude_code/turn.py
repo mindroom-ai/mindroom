@@ -28,10 +28,10 @@ from mindroom.llm.usage import add_usage
 from mindroom.logging_config import get_logger
 from mindroom.providers.anthropic.wire import parse_claude_usage, stop_reason_of
 from mindroom.providers.assistant_turn import finished_turn
-from mindroom.providers.claude_code.prompt import answer_of
 from mindroom.providers.claude_code.session import NOT_SIGNED_IN
 from mindroom.providers.claude_code.tool_naming import TOOL_PREFIX
 from mindroom.providers.errors import classify_provider_error
+from mindroom.providers.session_prompt import answer_of
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator

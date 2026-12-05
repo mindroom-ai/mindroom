@@ -26,6 +26,7 @@ from mindroom.config.models import ModelConfig, ModelPricing, ReasoningConfig
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.history.summarizer import SummaryModel, summarize_chunk
 from mindroom.history.summary_call import SummaryRetryPolicy, generate_compaction_summary
+from mindroom.llm import errors
 from mindroom.llm.errors import (
     QUOTA_EXHAUSTED,
     TOKENS_PER_MINUTE,
@@ -38,7 +39,8 @@ from mindroom.llm.errors import (
     RateLimited,
     fails_over,
 )
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
@@ -418,7 +420,7 @@ async def test_a_failure_without_a_reset_is_probed_again_on_the_next_request() -
     "error",
     [
         ProviderUnavailable("upstream 500", provider="P", status_code=500),
-        ProviderUnavailable("stream stalled", provider="P", status_code=504, code=retry_stage.STREAM_STALLED),
+        ProviderUnavailable("stream stalled", provider="P", status_code=504, code=errors.STREAM_STALLED),
     ],
     ids=["http-500", "stream-stalled"],
 )

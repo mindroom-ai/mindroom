@@ -36,7 +36,7 @@ from mindroom.external_triggers import heartbeat as trigger_heartbeat
 from mindroom.external_triggers import store as trigger_store
 from mindroom.external_triggers.auth import (
     TriggerSignatureHeaders,
-    canonical_trigger_signing_payload,
+    _canonical_trigger_signing_payload,
     mint_trigger_capability,
     sign_trigger_request,
 )
@@ -665,7 +665,7 @@ def test_oversized_nonce_or_event_id_is_refused_before_replay_claim(
     body, nonce, timestamp = _body(), "n" * 257, str(int(time.time()))
     # The bundled signer refuses long nonces, so sign the canonical payload directly as a hostile client would.
     signature = trigger_api.private_key.sign(
-        canonical_trigger_signing_payload(
+        _canonical_trigger_signing_payload(
             method="POST",
             path="/api/triggers/campground",
             timestamp=timestamp,
@@ -678,7 +678,7 @@ def test_oversized_nonce_or_event_id_is_refused_before_replay_claim(
         timestamp=timestamp,
         nonce=nonce,
         signature=base64.b64encode(signature).decode("ascii"),
-    ).to_mapping()
+    )._to_mapping()
 
     long_nonce = trigger_api.client.post("/api/triggers/campground", content=body, headers=headers)
     long_event_id = _post_signed(trigger_api, body=_body(event_id="e" * 257))

@@ -48,7 +48,7 @@ from mindroom.llm.messages import Message
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory import search_agent_memories
+from mindroom.memory.functions import search_agent_memories
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
 from mindroom.response_turn import (
     CollectedStreamPresentation,

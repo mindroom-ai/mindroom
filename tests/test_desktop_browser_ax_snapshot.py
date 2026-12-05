@@ -21,17 +21,21 @@ from playwright.async_api import async_playwright
 
 from mindroom.browser import browser_ax_snapshot as bas
 from mindroom.browser import browser_dom_snapshot as bds
+from mindroom.browser import page_act, page_act_schema
 from mindroom.browser import page_controller as pc
-from mindroom.browser.browser_ax_snapshot import (
+from mindroom.browser import page_snapshot as ps
+from mindroom.browser.browser_ax_snapshot import capture_cdp_ax_snapshot
+from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
+from mindroom.browser.browser_snapshot_models import (
+    _MAX_SNAPSHOT_NAME_CHARS,
     REDACTED_VALUE,
+    FrameAXContext,
     SnapshotElement,
-    capture_cdp_ax_snapshot,
-    is_luhn_valid,
+    _is_luhn_valid,
+    extract_ax_elements,
     is_sensitive_field,
     redact_secrets,
 )
-from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
-from mindroom.browser.browser_snapshot_models import _MAX_SNAPSHOT_NAME_CHARS, FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
 from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
 from mindroom.browser.input_authority import (
@@ -143,11 +147,11 @@ def test_sensitive_field_detection_covers_password_otp_card_and_ax_flags() -> No
 
 def test_secret_pattern_redaction_and_luhn_validation() -> None:
     """Bearer tokens, AWS keys, sk- API keys, and Luhn-valid cards are redacted without over-redacting."""
-    assert is_luhn_valid("4111111111111111")
-    assert is_luhn_valid("4532015112830366")
-    assert not is_luhn_valid("4111111111111112")
-    assert not is_luhn_valid("0000000000000000")
-    assert not is_luhn_valid("12345")
+    assert _is_luhn_valid("4111111111111111")
+    assert _is_luhn_valid("4532015112830366")
+    assert not _is_luhn_valid("4111111111111112")
+    assert not _is_luhn_valid("0000000000000000")
+    assert not _is_luhn_valid("12345")
 
     sample = (
         "Auth: Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig "
@@ -521,8 +525,6 @@ async def test_main_frame_ax_timeout_falls_back_to_dom_walk_instead_of_zero_elem
     # End-to-end capture_snapshot falls back to SNAPSHOT_JS instead of returning 0 elements
     detached = False
     tab = BrowserTabState(target_id="tab-timeout", page=page)
-    from mindroom.browser import page_snapshot as ps  # noqa: PLC0415
-
     orig = ps.capture_cdp_ax_snapshot
 
     async def _fast_timeout_cdp(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
@@ -614,10 +616,10 @@ async def test_cdp_unavailable_falls_back_cleanly_and_detaches_on_error() -> Non
     assert "AKIAIOSFODNN7EXAMPLE" not in str(fallback_snap["snapshot"])
     assert "secret" not in str(fallback_snap["snapshot"])
     assert REDACTED_VALUE in str(fallback_snap["snapshot"])
-    observation = await pc.capture_observation_snapshot(tab)
+    observation = await page_act_schema.capture_observation_snapshot(tab)
     assert observation is not None
     assert observation["snapshotWarning"] == fallback_snap["warning"]
-    with pytest.raises(pc.BrowserRefError, match="Fresh page snapshot") as stale:
+    with pytest.raises(page_act_schema.BrowserRefError, match="Fresh page snapshot") as stale:
         await execute_act(tab, {"kind": "click", "ref": "e999"})
     assert f"Warning: {fallback_snap['warning']}" in str(stale.value)
 
@@ -1106,7 +1108,7 @@ async def test_browser_read_forwards_opt_in_diff_and_upload_forwards_resolved_re
         ),
     )
     attach_mock = AsyncMock()
-    monkeypatch.setattr(pc, "attach_staged_upload", attach_mock)
+    monkeypatch.setattr(ps, "attach_staged_upload", attach_mock)
 
     upload_res = await tool._upload(
         profile_name="mindroom",
@@ -1181,8 +1183,8 @@ async def test_chromium_shadow_dom_discovered_and_clicked_and_filled_by_ref(tmp_
             assert tab.ref_targets[btn_ref].needs_cdp_targeting is True
             assert tab.ref_targets[input_ref].needs_cdp_targeting is True
 
-            await pc.execute_act(tab, {"kind": "click", "ref": btn_ref}, on_close=lambda: None)
-            await pc.execute_act(
+            await page_act.execute_act(tab, {"kind": "click", "ref": btn_ref}, on_close=lambda: None)
+            await page_act.execute_act(
                 tab,
                 {"kind": "fill", "fields": [{"ref": input_ref, "value": "hello shadow"}]},
                 on_close=lambda: None,
@@ -1232,12 +1234,12 @@ async def test_chromium_contenteditable_filled_by_ref_in_main_dom_and_shadow_dom
                 if target.in_shadow_dom and f"[{ref}] textbox: Shadow Editor" in text
             )
 
-            await pc.execute_act(
+            await page_act.execute_act(
                 tab,
                 {"kind": "fill", "fields": [{"ref": main_ref, "value": "Updated main content"}]},
                 on_close=lambda: None,
             )
-            await pc.execute_act(
+            await page_act.execute_act(
                 tab,
                 {"kind": "fill", "fields": [{"ref": shadow_ref, "value": "Updated shadow content"}]},
                 on_close=lambda: None,
@@ -1328,14 +1330,14 @@ async def test_chromium_same_origin_cross_origin_and_nested_oopif_iframes(tmp_pa
                 if target.is_oopif and f"[{ref}] button: Deep Nested Button" in text
             )
 
-            await pc.execute_act(tab, {"kind": "click", "ref": same_ref}, on_close=lambda: None)
-            await pc.execute_act(tab, {"kind": "click", "ref": oopif_btn_ref}, on_close=lambda: None)
-            await pc.execute_act(
+            await page_act.execute_act(tab, {"kind": "click", "ref": same_ref}, on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": oopif_btn_ref}, on_close=lambda: None)
+            await page_act.execute_act(
                 tab,
                 {"kind": "type", "ref": oopif_in_ref, "text": "cross-site-ok"},
                 on_close=lambda: None,
             )
-            await pc.execute_act(tab, {"kind": "click", "ref": deep_btn_ref}, on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": deep_btn_ref}, on_close=lambda: None)
 
             same_frame = next(f for f in page.frames if "/same" in f.url)
             cross_frame = next(f for f in page.frames if "/cross" in f.url)
@@ -1533,15 +1535,19 @@ async def test_chromium_shadow_select_evaluate_screenshot_selector_and_non_inter
                 for ref, target in tab.ref_targets.items()
                 if target.in_shadow_dom and "Shadow Plan" in text and f"[{ref}]" in text
             )
-            await pc.execute_act(tab, {"kind": "select", "ref": select_ref, "values": ["pro"]}, on_close=lambda: None)
-            _, eval_extra = await pc.execute_act(
+            await page_act.execute_act(
+                tab,
+                {"kind": "select", "ref": select_ref, "values": ["pro"]},
+                on_close=lambda: None,
+            )
+            _, eval_extra = await page_act.execute_act(
                 tab,
                 {"kind": "evaluate", "ref": select_ref, "fn": "el => el.value"},
                 on_close=lambda: None,
             )
             assert eval_extra["result"] == "pro"
 
-            png_bytes, img_type, display = await pc.capture_screenshot(tab, ref=select_ref, image_type="png")
+            png_bytes, img_type, display = await ps.capture_screenshot(tab, ref=select_ref, image_type="png")
             assert img_type == "png"
             assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
             assert display == f"ref:{select_ref}"
@@ -1771,10 +1777,10 @@ async def test_untargetable_ref_skipped_when_interactive_and_rejected_cleanly_by
         {"kind": "evaluate", "ref": "e9", "fn": "el => el.tagName"},
     ):
         with pytest.raises(ValueError, match="not targetable"):
-            pc.validate_act_request(tab, request)
+            page_act_schema.validate_act_request(tab, request)
 
     with pytest.raises(ValueError, match="not targetable"):
-        await pc.capture_screenshot(tab, ref="e9")
+        await ps.capture_screenshot(tab, ref="e9")
 
     host: Any = SimpleNamespace(
         require_bound_tab=AsyncMock(return_value=("tab-untargetable", tab)),
@@ -1830,17 +1836,17 @@ async def test_chromium_below_fold_bordered_padded_cross_origin_iframe_first_cli
             # Confirm page is still at top before the very first act click.
             assert await page.evaluate("() => window.scrollY") == 0
 
-            await pc.execute_act(tab, {"kind": "click", "ref": below_ref}, on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": below_ref}, on_close=lambda: None)
             assert await cross_frame.evaluate("() => window.__clicked") == 1
 
             # Reset scroll to top and verify hover + element screenshot also scroll and hit content-box origin.
             await page.evaluate("() => window.scrollTo(0, 0)")
             await page.mouse.move(0, 0)
-            await pc.execute_act(tab, {"kind": "hover", "ref": below_ref}, on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "hover", "ref": below_ref}, on_close=lambda: None)
             assert (await cross_frame.evaluate("() => window.__hovered || 0")) >= 1
 
             await page.evaluate("() => window.scrollTo(0, 0)")
-            png_bytes, img_type, display = await pc.capture_screenshot(tab, ref=below_ref, image_type="png")
+            png_bytes, img_type, display = await ps.capture_screenshot(tab, ref=below_ref, image_type="png")
             assert img_type == "png"
             assert display == f"ref:{below_ref}"
             assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
@@ -2307,7 +2313,7 @@ async def test_capture_snapshot_short_circuits_on_active_dialog_redacts_secrets_
     e1 = tab.ref_targets["e1"]
     assert e1.dialog_action == "accept"
     assert e1.is_targetable is True
-    assert e1.has_cdp_target is False
+    assert e1._has_cdp_target is False
     assert e1.needs_cdp_targeting is False
 
     # 2. Confirm and beforeunload -> 2 refs (accept, dismiss).
@@ -2870,9 +2876,14 @@ async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_pat
             pro_ref = next(ref for ref in tab.ref_targets if f"[{ref}] radio: Pro Plan" in snap_text)
             sw_ref = next(ref for ref in tab.ref_targets if f"[{ref}] switch: Dark Mode" in snap_text)
 
-            await pc.execute_act(tab, {"kind": "click", "ref": t1_ref}, observation="none", on_close=lambda: None)
-            await pc.execute_act(tab, {"kind": "click", "ref": pro_ref}, observation="none", on_close=lambda: None)
-            await pc.execute_act(tab, {"kind": "click", "ref": sw_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": t1_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(
+                tab,
+                {"kind": "click", "ref": pro_ref},
+                observation="none",
+                on_close=lambda: None,
+            )
+            await page_act.execute_act(tab, {"kind": "click", "ref": sw_ref}, observation="none", on_close=lambda: None)
             await dispatch_click(page, ResolvedRef(ref=None, selector="#todo-2"), {"kind": "click", "ref": "#todo-2"})
 
             assert await page.evaluate("() => document.getElementById('todo-1').checked") is True
@@ -2886,7 +2897,12 @@ async def test_chromium_todomvc_opacity_zero_controls_snapshot_and_click(tmp_pat
             # A modal overlay covering the opacity:0 TodoMVC checkbox must still block clicks cleanly.
             await page.evaluate("() => { document.getElementById('modal').style.display = 'block'; }")
             with pytest.raises(RuntimeError, match="intercepts pointer events"):
-                await pc.execute_act(tab, {"kind": "click", "ref": t1_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": t1_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
             assert await page.evaluate("() => document.getElementById('todo-1').checked") is True
     finally:
         server.close()
@@ -3002,7 +3018,12 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
                 if target.is_oopif and f"[{ref}] button: Nested Shadow OOPIF" in text
             )
             for ref in (same_ref, closed_ref, nested_ref):
-                await pc.execute_act(tab, {"kind": "click", "ref": ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
 
             # 2. Selector-scoped snapshot on the Shadow Host pierces ONLY its Shadow Root & cross-site OOPIF.
             scoped = await capture_snapshot(tab, snapshot_format="ai", selector="#runner")
@@ -3026,8 +3047,13 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
                 for ref, target in tab.ref_targets.items()
                 if target.is_oopif and f"[{ref}] textbox: Runner Input" in scoped_text
             )
-            await pc.execute_act(tab, {"kind": "click", "ref": fav_ref}, observation="none", on_close=lambda: None)
-            await pc.execute_act(
+            await page_act.execute_act(
+                tab,
+                {"kind": "click", "ref": fav_ref},
+                observation="none",
+                on_close=lambda: None,
+            )
+            await page_act.execute_act(
                 tab,
                 {"kind": "type", "ref": in_ref, "text": "shadow-oopif-ok"},
                 observation="none",
@@ -3037,7 +3063,12 @@ async def test_chromium_shadow_root_same_origin_and_cross_origin_oopif_iframes(t
             # 3. Shadow-internal overlay covering the OOPIF cleanly refuses clicks.
             await page.evaluate("() => window.__toggleRunnerCover(true)")
             with pytest.raises(RuntimeError, match=r"<div#sh-cover>.*intercepts pointer events"):
-                await pc.execute_act(tab, {"kind": "click", "ref": fav_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": fav_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
 
             runner_frame = next(f for f in page.frames if "/runner" in f.url)
             closed_frame = next(f for f in page.frames if "/closed" in f.url)
@@ -3105,19 +3136,29 @@ async def test_chromium_transparent_checkbox_in_same_process_child_of_oopif_bloc
 
             # 1. Static modal covering only inner's offset (leaving outer's top-left uncovered) must block the click.
             with pytest.raises(RuntimeError, match=r"<div#static-modal>.*intercepts pointer events"):
-                await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": cb_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
             assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is False
 
             # 2. Removing the main modal and enabling an intra-OOPIF overlay over inner must also block the click.
             await page.evaluate("() => { document.getElementById('static-modal').style.display = 'none'; }")
             await outer_frame.evaluate("() => { document.getElementById('outer-cover').style.display = 'block'; }")
             with pytest.raises(RuntimeError, match=r"<div#outer-cover>.*intercepts pointer events"):
-                await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": cb_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
             assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is False
 
             # 3. Clearing both overlays lets the transparent checkbox in inner toggle cleanly.
             await outer_frame.evaluate("() => { document.getElementById('outer-cover').style.display = 'none'; }")
-            await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
             assert await inner_frame.evaluate("() => document.getElementById('inner-op0-cb').checked") is True
     finally:
         server_a.close()
@@ -3181,7 +3222,7 @@ async def test_chromium_hidden_nested_cross_site_iframe_excluded_in_full_and_sco
                 for ref, target in tab.ref_targets.items()
                 if target.is_oopif and f"[{ref}] button: Visible Nested OOPIF" in text
             )
-            await pc.execute_act(tab, {"kind": "click", "ref": nv_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": nv_ref}, observation="none", on_close=lambda: None)
             nv_frame = next(f for f in page.frames if "/nested-visible" in f.url)
             assert await nv_frame.evaluate("() => window.__nvClicks") == 1
     finally:
@@ -3297,8 +3338,13 @@ async def test_chromium_duplicate_url_same_process_children_of_oopif_survives_re
             outer_frame = next(f for f in page.frames if "/outer" in f.url)
             await outer_frame.evaluate("() => { document.getElementById('hidden-dup').remove(); }")
 
-            await pc.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
-            await pc.execute_act(tab, {"kind": "click", "ref": btn_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(tab, {"kind": "click", "ref": cb_ref}, observation="none", on_close=lambda: None)
+            await page_act.execute_act(
+                tab,
+                {"kind": "click", "ref": btn_ref},
+                observation="none",
+                on_close=lambda: None,
+            )
 
             visible_frame = next(f for f in page.frames if f.url.endswith("/dup") and not f.is_detached())
             assert await visible_frame.evaluate("() => document.getElementById('dup-cb').checked") is True
@@ -3307,7 +3353,12 @@ async def test_chromium_duplicate_url_same_process_children_of_oopif_survives_re
             # Removing the actual visible sibling must cleanly reject subsequent clicks on its ref.
             await outer_frame.evaluate("() => { document.getElementById('visible-dup').remove(); }")
             with pytest.raises(RuntimeError):
-                await pc.execute_act(tab, {"kind": "click", "ref": btn_ref}, observation="none", on_close=lambda: None)
+                await page_act.execute_act(
+                    tab,
+                    {"kind": "click", "ref": btn_ref},
+                    observation="none",
+                    on_close=lambda: None,
+                )
     finally:
         server_a.close()
         server_b.close()

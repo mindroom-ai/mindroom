@@ -55,7 +55,8 @@ from mindroom.history.types import (
 )
 from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
 from mindroom.llm.errors import ModelSafeguardRefusal
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
 from mindroom.llm.runs import RunStatus
 from mindroom.llm.usage import MessageMetrics, TokenCounts

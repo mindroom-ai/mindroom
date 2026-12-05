@@ -21,23 +21,13 @@ from mindroom.approval.transport import ApprovalMatrixTransport, _approval_deliv
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalCardView,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    BackgroundApprovalDecision,
-    CallKey,
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    MatrixDelivery,
-    approval_calls,
-    approval_grants,
-)
+from mindroom.event_journal import approval_calls, approval_grants
+from mindroom.event_journal.approval_calls import ApprovalCall, BackgroundApprovalDecision, CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardView, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent, MatrixDelivery
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.large_messages import content_fits_normal_event
@@ -3483,8 +3473,8 @@ def test_secondary_google_workspace_retired_approval_rules_fail_closed(tmp_path:
 
     # Stored dashboard settings naming retired prefixed Google Docs functions also fail closed.
     from mindroom.credentials.manager import get_runtime_credentials_manager  # noqa: PLC0415
-    from mindroom.tool_system.catalog import ToolConfigOverrideError  # noqa: PLC0415
     from mindroom.tool_system.metadata import get_tool_by_name  # noqa: PLC0415
+    from mindroom.tool_system.settings import ToolConfigOverrideError  # noqa: PLC0415
 
     manager = get_runtime_credentials_manager(runtime_paths)
     manager.save_credentials(
@@ -5475,8 +5465,8 @@ def test_workflow_retired_filter_guidance_recommends_removal_and_approval_rules(
     """Workflow has supports_toolkit_filters=False, so retired filter errors never suggest keeping the filter."""
     from mindroom.config.main import ConfigRuntimeValidationError  # noqa: PLC0415
     from mindroom.credentials.manager import get_runtime_credentials_manager  # noqa: PLC0415
-    from mindroom.tool_system.catalog import ToolConfigOverrideError  # noqa: PLC0415
     from mindroom.tool_system.metadata import get_tool_by_name  # noqa: PLC0415
+    from mindroom.tool_system.settings import ToolConfigOverrideError  # noqa: PLC0415
 
     runtime_paths = test_runtime_paths(tmp_path)
     data: dict[str, object] = {

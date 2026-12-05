@@ -35,9 +35,9 @@ from mindroom.slack.event_source import SLACK_EVENT_SOURCE_ID, SlackEventSource,
 from mindroom.slack.integration import bound_slack_runtime
 from mindroom.slack.legacy_watch_migration import migrate_legacy_slack_watches
 from mindroom.slack.oauth import slack_oauth_provider
-from mindroom.tool_system.catalog import ToolConfigOverrideError
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
+from mindroom.tool_system.settings import ToolConfigOverrideError
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.api.test_room_triggers import ROOM_A
 from tests.api.test_room_triggers import _Harness as RoomTriggersHarness

@@ -11,10 +11,11 @@ import nio
 import pytest
 
 from mindroom import inbound_turn_normalizer, interactive
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, active_follow_up_coalescing_key
-from mindroom.coalescing.gate import CoalescingGate, IngressAdmissionClosedError, ReadyPendingEvent
-from mindroom.coalescing.ingress_lanes import IngressRetryError, ReceiptLaneKey
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.coalescing.ingress_lanes import IngressRetryError, ReceiptLaneKey, _IngressAdmissionClosedError
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -23,7 +24,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.message_target import MessageTarget
@@ -65,7 +66,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.coalescing.batch import PreparedTurn
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 def _room(room_id: str = "!room:localhost") -> nio.MatrixRoom:
@@ -406,7 +407,7 @@ async def test_enter_lane_during_bounded_drain_returns_closed_slot() -> None:
     await asyncio.sleep(0)
     slot = gate.enter_lane(ReceiptLaneKey(room_id="!room:localhost", sender_id="@user:localhost"))
     assert slot.closed
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         gate.submit_lane_slot(
             slot,
             key=key,
@@ -1278,7 +1279,7 @@ async def test_lane_worker_failure_at_wait_phase_does_not_poison_lane() -> None:
         await asyncio.wait_for(poisoned_slot.settled.wait(), timeout=1.0)
 
     assert poisoned_slot.released
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         gate.submit_lane_slot(
             poisoned_slot,
             key=CoalescingKey("!room:localhost", "$thread", RequesterCoalescingOwner("@user:localhost")),
@@ -1484,7 +1485,7 @@ async def test_cancelled_lane_worker_settles_remaining_slots() -> None:
     assert first_slot.settled.is_set()
     assert second_slot.settled.is_set()
     assert second_slot.released
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         gate.submit_lane_slot(
             second_slot,
             key=CoalescingKey("!room:localhost", "$thread", RequesterCoalescingOwner("@user:localhost")),
@@ -1866,7 +1867,7 @@ async def test_bounded_inbox_drain_preserves_cancel_message(tmp_path: Path) -> N
 
     assert completed is False
     assert task.cancelled()
-    assert cancelled_args == [(SYNC_RESTART_CANCEL_MSG,)]
+    assert cancelled_args == [(_SYNC_RESTART_CANCEL_MSG,)]
     await asyncio.sleep(0)
     assert not runner.inbox._inbox_response_tasks
 

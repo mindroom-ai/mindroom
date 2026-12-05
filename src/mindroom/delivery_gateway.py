@@ -21,19 +21,11 @@ from mindroom import constants, interactive
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, model_payload
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.cancellation import USER_STOP_CANCEL_MSG, current_task_is_process_shutdown
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTE_EVENT_TYPE, SKIP_MENTIONS_KEY
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.error_handling import describe_reply_error, model_error_labels, with_error_fallback
-from mindroom.event_journal import (
-    MatrixDelivery,
-    MatrixDeliveryView,
-    ProjectedEvent,
-    matrix_delivery_payload,
-    replacement_target,
-    thread_root,
-)
 from mindroom.event_journal.matrix_delivery import (
-    DeliveryStage,
     MatrixDeliveryWorker,
     PermanentDeliveryError,
     RecoveryOutcome,
@@ -42,6 +34,9 @@ from mindroom.event_journal.matrix_delivery import (
     SendDelivery,
     StuckDelivery,
 )
+from mindroom.event_journal.models import DeliveryStage, MatrixDelivery
+from mindroom.event_journal.outbox import matrix_delivery_payload
+from mindroom.event_journal.projection import ProjectedEvent, replacement_target, thread_root
 from mindroom.event_journal.replies import (
     AppliedTransition,
     PreparedReplyRow,
@@ -99,6 +94,7 @@ from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_presentation import (
     NoteKind,
     Presentation,
+    ProgressPermission,
     RenderedReply,
     Segment,
     current_answer,
@@ -131,14 +127,7 @@ from mindroom.response_lifecycle import answer_suppression
 from mindroom.response_shutdown_diagnostics import ResponseShutdownPhase, response_shutdown_phase
 from mindroom.runtime_protocols import SupportsClientConfig  # noqa: TC001
 from mindroom.stop import send_stop_button
-from mindroom.streaming import (
-    USER_STOP_CANCEL_MSG,
-    ProgressPermission,
-    ProgressState,
-    current_task_is_process_shutdown,
-    send_streaming_response,
-    stream_progress_edits,
-)
+from mindroom.streaming import ProgressState, send_streaming_response, stream_progress_edits
 from mindroom.tool_system.events import build_tool_trace_content, tool_markers_in_text
 
 if TYPE_CHECKING:
@@ -151,6 +140,7 @@ if TYPE_CHECKING:
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.event_journal.matrix_delivery import RecoveryReason
     from mindroom.event_journal.replies import Decide, PostCommitEffect
+    from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.history.reply_compactions import ReplyCompactions
     from mindroom.history.types import (
         CompactionLifecycleFailure,

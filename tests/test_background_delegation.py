@@ -46,7 +46,8 @@ from mindroom.delegation.sessions import (
     subagent_recovery_lock,
 )
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, DelegationState, child_card_id
-from mindroom.event_journal import JOB_ENDED_REASON, BackgroundApprovalDecision, DeliveryStage, tool_job_run_id
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
+from mindroom.event_journal.models import DeliveryStage
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import pending_approval_requirements
@@ -110,7 +111,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild, DelegationHookState
-    from mindroom.event_journal import MatrixDelivery
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 
 

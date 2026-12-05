@@ -41,7 +41,7 @@ from mindroom.custom_tools.todo_poke import (
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.custom_tools.todo_state import todo_item, todos_path
 from mindroom.entity_resolution import MissingManagedEntityAccountError, mindroom_user_id
-from mindroom.event_journal import ConversationCursor, ConversationPage, RefreshRequest, VisibleMessage
+from mindroom.event_journal.models import ConversationCursor, ConversationPage, RefreshRequest, VisibleMessage
 from mindroom.hooks.sender import send_hook_message
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger

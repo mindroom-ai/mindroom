@@ -34,7 +34,8 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
 )
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
     ProviderCallSink,

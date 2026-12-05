@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, TypeIs, cast
 import nio
 
 from mindroom.logging_config import get_logger
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
-    PinnedMatrixDevice,
     authenticated_sender_is_current,
     authenticated_sender_matches,
     send_encrypted_to_device,

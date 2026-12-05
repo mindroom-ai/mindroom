@@ -34,8 +34,9 @@ from mindroom.agent_cli.shell_contract import (
 )
 from mindroom.agent_cli.workflow_bridge import CliBackend, record_calls
 from mindroom.config.models import ToolConfigEntry
-from mindroom.llm.events import TextDelta, ToolCompleted
+from mindroom.llm.events import ToolCompleted
 from mindroom.llm.media import File
+from mindroom.llm.provider import TextDelta
 from mindroom.runtime_state import get_api_server_address
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.tool_system import toolkit_builder

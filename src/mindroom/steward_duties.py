@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.bot_room_lifecycle import BotRoomLifecycle
     from mindroom.bot_runtime_view import BotRuntimeView
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.hooks import HookContextSupport
     from mindroom.personal_room_lifecycle import PersonalRoomLifecycle
     from mindroom.runtime_protocols import OrchestratorRuntime

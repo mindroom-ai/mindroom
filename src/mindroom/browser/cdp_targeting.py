@@ -205,7 +205,7 @@ class ResolvedRef:
     """Target descriptor for a snapshot ref or raw CSS selector.
 
     Pointer and scroll actions (``click``, ``hover``, ``drag``, ``scroll``) prefer warm CDP targeting whenever
-    ``has_cdp_target`` is True so they stay focus-free and surface stale ``backend_dom_node_id`` nodes as
+    ``_has_cdp_target`` is True so they stay focus-free and surface stale ``backend_dom_node_id`` nodes as
     ``BrowserRefError`` instead of silently re-targeting a positional CSS selector. Form, eval, screenshot, and
     upload actions use ``needs_cdp_targeting`` so main-frame light-DOM refs keep Playwright's form/media helpers
     while Shadow DOM, iframe, and selector-less refs route through warm CDP.
@@ -228,7 +228,7 @@ class ResolvedRef:
         return self.dialog_action is not None or self.backend_dom_node_id is not None or self.selector is not None
 
     @property
-    def has_cdp_target(self) -> bool:
+    def _has_cdp_target(self) -> bool:
         """Return whether this ref carries a CDP ``backend_dom_node_id`` for warm pointer/scroll dispatch."""
         return self.dialog_action is None and self.backend_dom_node_id is not None
 
@@ -1147,7 +1147,7 @@ async def _target_center(
     *,
     warm_cdp: WarmCDPSession | None = None,
 ) -> tuple[float, float]:
-    if target.has_cdp_target:
+    if target._has_cdp_target:
         cx, cy, _, _, _, _ = await _cdp_scroll_and_box(page, target, warm_cdp=warm_cdp)
         return cx, cy
     selector = _require_selector(target)
@@ -1235,7 +1235,7 @@ async def dispatch_click(
     modifiers = [str(m) for m in raw_modifiers] if isinstance(raw_modifiers, list) else []
     if isinstance(raw_modifiers, list):
         click_kwargs["modifiers"] = modifiers
-    if target.has_cdp_target:
+    if target._has_cdp_target:
         await _cdp_click(
             page,
             target,
@@ -1298,7 +1298,7 @@ async def dispatch_hover(
     warm_cdp: WarmCDPSession | None = None,
 ) -> None:
     """Hover over a resolved target using warm CDP targeting when available or Playwright locators."""
-    if target.has_cdp_target:
+    if target._has_cdp_target:
         if target.is_oopif:
             assert target.backend_dom_node_id is not None
             backend_node_id = target.backend_dom_node_id
@@ -1333,7 +1333,7 @@ async def dispatch_drag(
     warm_cdp: WarmCDPSession | None = None,
 ) -> None:
     """Drag between two resolved targets using warm CDP coordinates when available or Playwright drag_and_drop."""
-    if not (start.has_cdp_target or end.has_cdp_target):
+    if not (start._has_cdp_target or end._has_cdp_target):
         await resilient_drag(page, _require_selector(start), _require_selector(end))
         return
     check_browser_input()
@@ -1398,7 +1398,7 @@ async def dispatch_scroll(
     scroll_opts = {"direction": direction, "pages": pages}
     if target is None:
         raw = await dispatch_browser_input(page.evaluate, f"(opts) => ({_SCROLL_JS}).call(null, opts)", scroll_opts)
-    elif target.has_cdp_target:
+    elif target._has_cdp_target:
         raw = await _call_target_js(
             page,
             target,
@@ -1421,7 +1421,6 @@ async def dispatch_scroll(
 
 
 __all__ = [
-    "CDP_ACTION_TIMEOUT_SECONDS",
     "ResolvedRef",
     "cdp_evaluate",
     "cdp_screenshot",

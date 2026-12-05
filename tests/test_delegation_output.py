@@ -19,7 +19,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.delegation.state import DelegationState
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.runs import RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt

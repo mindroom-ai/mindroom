@@ -87,7 +87,7 @@ from tests.test_edit_regenerator import _reply
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.session_storage.store import ConversationStore
 

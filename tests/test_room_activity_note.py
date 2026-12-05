@@ -19,7 +19,7 @@ from mindroom.config.room_activity import AgentRoomActivityConfig, RoomActivityC
 from mindroom.hooks.enrichment import is_transient_context
 from mindroom.llm.messages import stable_serialize
 from mindroom.matrix.conversation_reads import ConversationReader
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.room_activity.note import (
     _room_activity_note,
     room_activity_context_message,
@@ -38,8 +38,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import ToolDeferMode
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore
-    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage

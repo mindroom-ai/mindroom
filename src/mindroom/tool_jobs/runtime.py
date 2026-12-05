@@ -38,9 +38,8 @@ from mindroom.delegation.parent_updates import (
     undelivered_updates,
 )
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
-    JOB_ENDED_REASON,
-    REPLY_STOPPED_REASON,
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, REPLY_STOPPED_REASON
+from mindroom.event_journal.tool_jobs import (
     TERMINAL_STATUSES,
     ToolJobExistsError,
     ToolJobSnapshotUpdate,
@@ -73,7 +72,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.parent_updates import ParentChannelState, ParentUpdate
-    from mindroom.event_journal import EventJournalStore, SavedToolJob, ToolJobStore
+    from mindroom.event_journal.store import EventJournalStore, ToolJobStore
+    from mindroom.event_journal.tool_jobs import SavedToolJob
     from mindroom.tool_jobs.execution_authority import JobTool
 
 __all__ = [

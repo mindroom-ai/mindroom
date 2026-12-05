@@ -15,9 +15,9 @@ from nio import TimelineEventProvenance
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 
 from mindroom.delivery_gateway import DeliveryGateway
-from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
+from mindroom.event_journal.models import DeliveryStage
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch, run_ingestion_pump
 from mindroom.reply_lifecycle import ReplyState
@@ -42,7 +42,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore, MatrixDelivery, PrincipalStore, ProjectedEvent
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 
 CONSUMER_GENERATION = UUID(int=1)

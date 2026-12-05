@@ -27,14 +27,9 @@ import pytest
 
 from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import (
-    DeliveryStage,
-    DepartureSource,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-)
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
+from mindroom.event_journal.models import DeliveryStage, DepartureSource, EventClass, EventKind
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
@@ -51,7 +46,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import JournalEvent, MatrixDelivery, PrincipalStore
+    from mindroom.event_journal.models import JournalEvent, MatrixDelivery
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.journal_dispatch import _MessageCallback, _RedactionCallback
 

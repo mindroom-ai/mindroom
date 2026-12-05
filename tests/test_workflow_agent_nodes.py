@@ -25,7 +25,7 @@ from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelPricing
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle

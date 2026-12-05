@@ -14,7 +14,7 @@ import pytest
 from mindroom.cancellation import request_task_cancel
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_source import EDIT_SOURCE_KIND
-from mindroom.event_journal import DeliveryStage, EventClass, EventKind
+from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind
 from mindroom.history.types import HistoryScope
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
@@ -34,7 +34,7 @@ from tests.test_turn_store import _store
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.mark.asyncio

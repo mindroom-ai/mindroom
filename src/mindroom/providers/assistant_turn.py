@@ -12,7 +12,8 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.llm.errors import WarmCacheUnavailableError
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ReasoningDelta, StreamProgress, TextDelta, ToolCallReady, TurnCompleted, UsageReported
 
 if TYPE_CHECKING:

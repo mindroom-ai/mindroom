@@ -32,10 +32,11 @@ from mindroom.constants import (
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
     EventKind,
+    JournalEvent,
     SemanticConsumer,
 )
 from mindroom.logging_config import get_logger
@@ -53,11 +54,10 @@ from mindroom.runtime_shutdown import GENERIC_SHUTDOWN
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from mindroom.event_journal import DispatchView, InteractiveSelection
+    from mindroom.event_journal.views import DispatchView
+    from mindroom.interactive_models import InteractiveSelection
     from mindroom.router.route_event import ParsedRoute
     from mindroom.runtime_shutdown import RuntimeShutdownIntent
-
-from mindroom.event_journal import JournalEvent
 
 logger = get_logger(__name__)
 
@@ -628,7 +628,6 @@ def _turn_settles(outcome: TurnDispatchOutcome) -> bool:
 
 
 __all__ = [
-    "TURN_BACKED_KINDS",
     "JournalCallbacks",
     "JournalDispatcher",
 ]

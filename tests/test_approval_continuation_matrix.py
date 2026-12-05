@@ -25,13 +25,10 @@ from mindroom.contacts.store import _contacts_path, update_contacts
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalDecision,
-    ApprovalFailure,
-    DeliveryStage,
-    replies,
-)
+from mindroom.event_journal import replies
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.models import DeliveryStage
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -66,7 +63,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ApprovalContinuation, PrincipalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_restrictions import TurnRestrictions

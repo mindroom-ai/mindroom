@@ -59,27 +59,28 @@ from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.plugin_lifecycle import PluginLifecycle, PluginLifespans
-from mindroom.reactive_triggers import (
+from mindroom.reactive_triggers import store as store_mod
+from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
+    _build_dispatch_content,
+    check_reactive_source_access,
+    dispatch_reactive_trigger,
+)
+from mindroom.reactive_triggers.external_sources import check_external_event_source_access, fan_out_external_event
+from mindroom.reactive_triggers.matching import matches_external_event
+from mindroom.reactive_triggers.models import (
     ExternalEventSourceSpec,
     FiringRecord,
+    GitHubPRSourceSpec,
     ReactiveTriggerRecord,
-    ReactiveTriggerService,
-    ReactiveTriggerStore,
     RoomMessageSourceSpec,
-    TriageOutcome,
     TriageSpec,
     TriggerEvent,
     TriggerTargetSpec,
-    check_external_event_source_access,
-    check_reactive_source_access,
-    dispatch_reactive_trigger,
-    fan_out_external_event,
-    matches_external_event,
 )
-from mindroom.reactive_triggers import store as store_mod
-from mindroom.reactive_triggers.dispatch import _build_dispatch_content
-from mindroom.reactive_triggers.models import GitHubPRSourceSpec
+from mindroom.reactive_triggers.service import ReactiveTriggerService
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
+from mindroom.reactive_triggers.triage import TriageOutcome
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY, PluginInactiveError
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -695,7 +696,7 @@ async def test_dispatch_event_source_thread_key_sliding_ttl_hook_source_and_acce
 
 @pytest.mark.asyncio
 async def test_service_emit_event_fanout_aliases_audience_thread_binding_and_access(tmp_path: Path) -> None:
-    """Service.emit_event enforces policy, alias expansion, owner allowlist, thread bindings, and pre-triage access."""
+    """Service._emit_event enforces policy, alias expansion, owner allowlist, thread bindings, and pre-triage access."""
     config, runtime_paths = _make_config(tmp_path, aliases={_OWNER: [_OWNER_ALIAS]})
     store = ReactiveTriggerStore(runtime_paths)
     service = ReactiveTriggerService(
@@ -734,11 +735,11 @@ async def test_service_emit_event_fanout_aliases_audience_thread_binding_and_acc
 
     emit = functools.partial(emitter.emit, kind="message", owner_user_ids=[_OWNER], audience={"U_ALICE"})
 
-    # Empty owner_user_ids matches 0 rules; direct emit_event rejects forged source_id / blank dedupe_key.
+    # Empty owner_user_ids matches 0 rules; direct _emit_event rejects forged source_id / blank dedupe_key.
     assert await emit(event_id="ev-empty", owner_user_ids=[]) == 0
     assert source.match_calls == []
     with pytest.raises(ValueError, match="mismatch"):
-        await service.emit_event("acme_personal", _ext_event("other", "e", timestamp=1.0))
+        await service._emit_event("acme_personal", _ext_event("other", "e", timestamp=1.0))
     with pytest.raises(ValueError, match="dedupe_key"):
         await emitter.emit(kind="message", event_id="e", dedupe_key="   ")
 
@@ -772,13 +773,13 @@ async def test_service_emit_event_fanout_aliases_audience_thread_binding_and_acc
             new=AsyncMock(return_value=DeliveredMatrixEvent(event_id="$delivered-ok", content_sent={})),
         ) as send_mock,
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
         triage_mock.assert_not_awaited()
         assert store.list_firings(trigger_id="alias_rule")[0].error_message == "account_changed"
 
         source.delivery_decision = None
         assert await emit(event_id="ev-ok", thread_key="C1:thread1") == 2
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     assert send_mock.await_count == 2
     assert store.list_firings(trigger_id="alias_rule")[0].status == "delivered"
 
@@ -823,7 +824,7 @@ async def test_registered_source_denials_union_enqueue_and_live_policy(tmp_path:
         ),
         patch("mindroom.reactive_triggers.dispatch.send_matrix_message", new=send),
     ):
-        await service.drain_due_firings_once()
+        await service._drain_due_firings_once()
     send.assert_awaited_once()
     restrictions = send.await_args.kwargs["provenance"].restrictions
     assert restrictions == TurnRestrictions(denied=frozenset({AUTOMATION_WRITE_CAPABILITY, "acme:old", "acme:new"}))
@@ -1880,7 +1881,7 @@ async def test_registered_source_history_redaction_and_per_event_checks(tmp_path
 
 @pytest.mark.asyncio
 async def test_registered_and_yaml_external_sources_are_strictly_isolated(tmp_path: Path) -> None:
-    """YAML webhooks never match/authorize registered rules, emit_event never matches YAML rules, and subscribe fails closed on conflicts."""
+    """YAML webhooks never match/authorize registered rules, _emit_event never matches YAML rules, and subscribe fails closed on conflicts."""
     gh_cfg = GitHubEventSourceConfig(
         kind="github",
         secret_env="GH_SECRET",  # noqa: S106
@@ -1936,7 +1937,7 @@ async def test_registered_and_yaml_external_sources_are_strictly_isolated(tmp_pa
     )
     assert reg_dispatch_check == DispatchResult(status="skipped", reason="source_removed")
 
-    # Service emit_event matches ONLY source_origin=="registered" rules, NEVER source_origin=="yaml" rules.
+    # Service _emit_event matches ONLY source_origin=="registered" rules, NEVER source_origin=="yaml" rules.
     config_no_yaml, runtime_paths2 = _make_config(tmp_path / "svc")
     store2 = ReactiveTriggerStore(runtime_paths2)
     store2.create_trigger(reg_rule)

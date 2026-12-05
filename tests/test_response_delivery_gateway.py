@@ -52,13 +52,14 @@ from mindroom.delivery_gateway import (
 )
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import DepartureSource, EventClass, EventKind, InboundEvent, matrix_delivery_payload
 from mindroom.event_journal.matrix_delivery import (
     MatrixDeliveryWorker,
     PermanentDeliveryError,
     RecoveryOutcome,
     StuckDelivery,
 )
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.sqlite_backend import SqliteBackend
 from mindroom.final_delivery import (
@@ -84,12 +85,12 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.room_history_reads import UnresolvedOpaqueRoomHistoryError
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
-from mindroom.reply_presentation import NoteKind, Presentation, Segment, note_segment
+from mindroom.reply_presentation import NoteKind, Presentation, ProgressPermission, Segment, note_segment
 from mindroom.reply_scope import current_span, initial_write, terminal_write
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.response_sources import ResponseSources
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
-from mindroom.streaming import ProgressPermission, StreamCompletion
+from mindroom.streaming import StreamCompletion
 from mindroom.tool_system.events import ToolTraceEntry, tool_markers_out_of_text
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions
@@ -117,13 +118,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
     from pathlib import Path
 
-    from mindroom.event_journal import (
-        EventJournalStore,
-        MatrixDelivery,
-        MatrixDeliveryView,
-        PrincipalStore,
-    )
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.views import MatrixDeliveryView
 
 
 async def _empty_stream() -> AsyncIterator[str]:

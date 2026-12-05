@@ -21,7 +21,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom import response_lifecycle
 from mindroom.approval.continuation_runner import ApprovalContinuationRunner
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.config.agent import AgentConfig
 from mindroom.config.judgment import LLMJudgmentConfig, TypeSafeJudgmentConfig
 from mindroom.config.main import Config
@@ -3760,7 +3760,7 @@ class TestAdaptiveResponse(AgentBotTestBase):
 
         async def fail() -> None:
             if action == "sync_restart":
-                raise asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG)
+                raise asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG)
             msg = "Decision provider unavailable"
             raise RuntimeError(msg)
 

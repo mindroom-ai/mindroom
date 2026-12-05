@@ -49,8 +49,8 @@ from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, Knowledge
 from mindroom.knowledge.utils import resolve_agent_knowledge_access
 from mindroom.llm.messages import system_text
 from mindroom.matrix.state import MatrixState
-from mindroom.memory import build_memory_prompt_parts
-from mindroom.private_storage.private_instance_identity import (
+from mindroom.memory.functions import build_memory_prompt_parts
+from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentity,
     load_private_instance_identity,
     private_instances_for_agent,

@@ -71,11 +71,8 @@ from mindroom.workers.backends import kubernetes as kubernetes_backend_module
 from mindroom.workers.backends import kubernetes_config as kubernetes_config_module
 from mindroom.workers.backends import kubernetes_resources as kubernetes_resources_module
 from mindroom.workers.backends import legacy_state_root_mounts
-from mindroom.workers.backends.kubernetes import (
-    KubernetesWorkerBackendConfig,
-    _KubernetesWorkerBackend,
-    configure_kubernetes_worker_backend,
-)
+from mindroom.workers.backends.kubernetes import _KubernetesWorkerBackend, configure_kubernetes_worker_backend
+from mindroom.workers.backends.kubernetes_config import KubernetesWorkerBackendConfig
 from mindroom.workers.backends.kubernetes_resources import (
     _ANNOTATION_PRIVATE_AGENT_NAMES,
     _ANNOTATION_RUNNER_TOKEN_HASH,

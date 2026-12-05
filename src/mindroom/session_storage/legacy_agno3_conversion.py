@@ -64,7 +64,6 @@ from mindroom.session_storage.schema import (
     table_names,
 )
 from mindroom.session_storage.store import (
-    begun,
     connect_by_name,
     database_owner,
     decoded_mapping,
@@ -74,6 +73,7 @@ from mindroom.session_storage.store import (
     source_event_ids,
     upsert_run,
 )
+from mindroom.sqlite_utils import begun
 from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 
 if TYPE_CHECKING:

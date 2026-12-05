@@ -21,7 +21,7 @@ import pytest
 
 from mindroom import interactive
 from mindroom import streaming as streaming_mod
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG, request_task_cancel
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG, request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
@@ -30,16 +30,22 @@ from mindroom.constants import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix import message_builder
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
-from mindroom.reply_presentation import Presentation, Segment, after_restart, render_body
+from mindroom.reply_presentation import (
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    Presentation,
+    Segment,
+    after_restart,
+    render_body,
+)
 from mindroom.streaming import (
     _PROGRESS_PLACEHOLDER,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
     PausePresentationError,
     StreamCompletion,
     StreamingDeliveryError,
@@ -1012,7 +1018,7 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
         if terminal == "error":
             message = "Provider failed"
             raise RuntimeError(message)
-        raise asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG)
+        raise asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG)
         yield  # pragma: no cover
 
     with (
@@ -1035,7 +1041,7 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
         assert isinstance(raised.value, StreamingDeliveryError)
         assert str(raised.value.error) == "Provider failed"
     else:
-        assert raised.value.args == (SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG,)
+        assert raised.value.args == (_SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG,)
     assert gateway.ops == []
 
 
@@ -1500,7 +1506,7 @@ _REPLAY_BASE = after_restart(
         ),
     ),
 )
-_RESUMED_PREFIX = f"🔧 `counter` [1]\n\nHalf of the report\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n"
+_RESUMED_PREFIX = f"🔧 `counter` [1]\n\nHalf of the report\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n"
 
 
 async def _run_resumed_stream(

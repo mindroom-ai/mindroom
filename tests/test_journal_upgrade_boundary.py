@@ -14,17 +14,16 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from mindroom.event_journal import (
+from mindroom.event_journal import turn_rows, upgrades
+from mindroom.event_journal.models import (
     DeliveryStage,
     EventClass,
-    EventJournalStore,
     EventKind,
     IngestionBatchAdmission,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
-    turn_rows,
-    upgrades,
 )
+from mindroom.event_journal.store import EventJournalStore
 from tests.conftest import postgres_journal_schema_url
 from tests.test_event_journal_store import admit, message
 

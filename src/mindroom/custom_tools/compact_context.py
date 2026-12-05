@@ -10,7 +10,7 @@ from mindroom.history.manual import resolve_manual_compaction_plan, schedule_com
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:

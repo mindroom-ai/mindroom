@@ -21,7 +21,7 @@ from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.final_delivery import Completed, TurnProgress
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import _MANAGED_ROOM_EVENT_POWER_LEVELS

@@ -17,7 +17,8 @@ from mindroom.desktop.client import DesktopRequestError, desktop_response_router
 from mindroom.desktop.configuration import DesktopConfigurationState, DesktopConfigurationStatus
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
 from mindroom.desktop.protocol import DesktopAction, DesktopCommand, DesktopResponse
-from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.shell import output_capture
 from mindroom.shell.output import (
     ShellOutputBuffer,

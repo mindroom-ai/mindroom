@@ -13,7 +13,7 @@ import pytest
 
 from mindroom.bot import AgentBot
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import DeliveryStage, EventClass, EventKind
+from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
@@ -34,7 +34,7 @@ from tests.test_turn_store import _in_room, _next_request, _seeded_storage, _sto
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.session_storage.store import ConversationStore
 
 ROOM = "!redaction:localhost"

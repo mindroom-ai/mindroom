@@ -39,7 +39,8 @@ from mindroom.egress_broker.user_services import (
     load_user_services,
     save_user_service,
 )
-from mindroom.event_journal import ApprovalDecision, DeliveryStage, EventClass, EventKind, InboundEvent, tool_job_run_id
+from mindroom.event_journal.approval_calls import ApprovalDecision, tool_job_run_id
+from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent
 from mindroom.llm.runs import RunStatus
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.credential_lifecycle import resolve_oauth_credential_context
@@ -92,7 +93,8 @@ if TYPE_CHECKING:
     from mindroom.approval.manager import ApprovalManager
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
-    from mindroom.event_journal import ApprovalCardView, MatrixDelivery
+    from mindroom.event_journal.approval_cards import ApprovalCardView
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.tool_system.worker_routing import WorkerScope
 
 # The responder access checks of a secret request run for real.

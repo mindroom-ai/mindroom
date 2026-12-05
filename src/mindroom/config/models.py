@@ -44,8 +44,8 @@ from mindroom.constants import (
     MAX_TOOL_TRACE_PREVIEW_CHARS,
     ToolTracePreviewLimits,
 )
-from mindroom.credentials.manager import validate_service_name
 from mindroom.credentials.policy import credential_service_policy
+from mindroom.credentials.service_names import validate_service_name
 from mindroom.matrix.identity import valid_matrix_server_name
 from mindroom.model_defaults import OPENAI_EMBEDDING_SMALL
 from mindroom.providers.names import PROVIDER_ROUTES, provider_route

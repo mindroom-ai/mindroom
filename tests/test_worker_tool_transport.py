@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.desktop.protocol import DesktopCommand
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 

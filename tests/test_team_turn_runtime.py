@@ -37,7 +37,7 @@ from mindroom.config.main import Config
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
-from mindroom.event_journal import ApprovalDecision
+from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.hooks import (
@@ -140,7 +140,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ApprovalCall, MatrixDelivery
+    from mindroom.event_journal.approval_calls import ApprovalCall
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.events import ToolTraceEntry
@@ -1053,7 +1054,7 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The team resumes the persisted member shell call before running its follow-up."""
-    from mindroom.event_journal import ApprovalCall, approval_arguments_digest  # noqa: PLC0415
+    from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest  # noqa: PLC0415
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415

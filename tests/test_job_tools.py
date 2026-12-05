@@ -17,7 +17,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools, is_job_function
 from mindroom.delegation.background import delegation_outcome
-from mindroom.event_journal import ToolJobStore
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import Image
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution

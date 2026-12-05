@@ -30,7 +30,7 @@ from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.credentials.environment import declared_credentials
 from mindroom.credentials.legacy_env_credentials import remove_environment_copies
 from mindroom.credentials.policy import CredentialPlacement, CredentialServicePolicy, credential_service_policy
-from mindroom.credentials.service_names import SERVICE_NAME_CHARACTERS, SERVICE_NAME_PATTERN, validate_service_name
+from mindroom.credentials.service_names import SERVICE_NAME_PATTERN, validate_service_name
 from mindroom.durable_write import create_directory_durable
 from mindroom.logging_config import get_logger
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_within_root
@@ -78,8 +78,6 @@ _AES_GCM_NONCE_SIZE = 12
 logger = get_logger(__name__)
 
 __all__ = [
-    "SERVICE_NAME_CHARACTERS",
-    "SERVICE_NAME_PATTERN",
     "CredentialLayers",
     "CredentialsManager",
     "CredentialsUnreadableError",
@@ -96,7 +94,6 @@ __all__ = [
     "scoped_credentials_path",
     "sync_shared_credentials_to_worker",
     "update_stored_service_credentials",
-    "validate_service_name",
     "verifiable_primary_runtime_agent_scopes",
 ]
 

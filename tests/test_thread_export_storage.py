@@ -14,7 +14,6 @@ import yaml
 
 from mindroom import yaml_io
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.thread_export import clear_thread_export_root
 from mindroom.thread_export import storage as thread_export_storage
 from mindroom.thread_export.models import ThreadExportRoom
 from mindroom.thread_export.storage import (
@@ -22,6 +21,7 @@ from mindroom.thread_export.storage import (
     _ROOT_MARKER_TEXT,
     _safe_path_segment,
     _UnsafeThreadExportPathError,
+    clear_thread_export_root,
     exported_content,
     prepare_export_root,
     reconcile_room_directories,

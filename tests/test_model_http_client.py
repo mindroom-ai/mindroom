@@ -16,8 +16,8 @@ import pytest_asyncio
 
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.embeddings.embedder_health import EmbedderHealthRecorder
 from mindroom.embeddings.errors import EmbedderRequestError
+from mindroom.embeddings.health_state import EmbedderHealthRecorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.knowledge_graph.async_support import run_on_loop
 from mindroom.knowledge_graph.store import _GraphLoop

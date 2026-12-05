@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ScheduledApprovalArmState
+    from mindroom.event_journal.scheduled_approvals import ScheduledApprovalArmState
     from mindroom.hooks import HookRegistryLifetime
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow

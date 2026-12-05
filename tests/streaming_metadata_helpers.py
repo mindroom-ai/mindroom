@@ -16,7 +16,9 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.constants import AI_RUN_METADATA_KEY, STREAM_STATUS_KEY
-from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.usage import MessageMetrics
@@ -54,7 +56,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.budgets import BudgetsConfig
     from mindroom.config.cold_cache import ColdCacheConfig
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.response_runner import ResponseRunner
 
 SOURCE = "$event"

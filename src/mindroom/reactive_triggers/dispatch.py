@@ -91,8 +91,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DispatchResult",
-    "build_reactive_trigger_body",
-    "build_reactive_trigger_transaction_id",
     "check_reactive_source_access",
     "check_reactive_target_access",
     "check_room_source_owner_authorization",
@@ -117,7 +115,7 @@ class DispatchResult:
     reason: str | None = None
 
 
-def build_reactive_trigger_transaction_id(firing: FiringRecord) -> str:
+def _build_reactive_trigger_transaction_id(firing: FiringRecord) -> str:
     """Build a deterministic Matrix transaction ID for crash-safe firing delivery deduplication."""
     digest = hashlib.sha256(f"{firing.id}:{firing.rule_uid}:{firing.dedupe_key}".encode()).hexdigest()[:32]
     return f"rt_{digest}"
@@ -129,7 +127,7 @@ def _build_reactive_trigger_health_notice_transaction_id(rule_uid: str, streak_i
     return f"rt_health_{digest}"
 
 
-def build_reactive_trigger_body(
+def _build_reactive_trigger_body(
     *,
     target_text: str,
     rule: ReactiveTriggerRecord,
@@ -553,7 +551,7 @@ async def dispatch_reactive_trigger(
         event_sources=event_sources,
     )
 
-    transaction_id = build_reactive_trigger_transaction_id(firing)
+    transaction_id = _build_reactive_trigger_transaction_id(firing)
     delivered = await send_matrix_message(
         target_bot.client,
         rule.target.room_id,
@@ -796,13 +794,13 @@ def _build_dispatch_content(
         config,
         runtime_paths,
     )
-    plain_text = build_reactive_trigger_body(
+    plain_text = _build_reactive_trigger_body(
         target_text=plain_target,
         rule=rule,
         event=firing.event,
         triage_reason=triage_reason,
     )
-    markdown_text = build_reactive_trigger_body(
+    markdown_text = _build_reactive_trigger_body(
         target_text=markdown_target,
         rule=rule,
         event=firing.event,

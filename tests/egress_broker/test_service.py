@@ -90,12 +90,12 @@ from .conftest import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
+    from mindroom.browser.destination_proxy import BrowserEgress
     from mindroom.constants import RuntimePaths
     from mindroom.egress_broker.secrets import SecretResult
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext, OAuthCredentialsSnapshot
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import WorkerScope
-    from mindroom.worker_computer.browser_proxy import BrowserEgress
 
     from .conftest import RawResponse, Upstream, UpstreamCA
 

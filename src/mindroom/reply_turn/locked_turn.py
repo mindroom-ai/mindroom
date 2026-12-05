@@ -16,6 +16,7 @@ from mindroom import reply_lifecycle as rl
 from mindroom.ai_runtime import bind_mid_turn_conversation_context
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
+from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import mid_turn
 from mindroom.config.resolution import memory_backend
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
@@ -39,8 +40,7 @@ from mindroom.final_delivery import (
     TurnProgress,
 )
 from mindroom.judgment.conversation import conversation_context_before_sources
-from mindroom.memory import store_conversation_memory
-from mindroom.orchestration.runtime import classify_cancel_source, current_task_is_process_shutdown
+from mindroom.memory.functions import store_conversation_memory
 from mindroom.reply_scope import current_span, release_decision, suppress_decision
 from mindroom.reply_turn.request import (
     correlation_id_for_request,

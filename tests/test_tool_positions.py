@@ -32,8 +32,8 @@ from mindroom.custom_tools.matrix_conversation_operations import _message_payloa
 from mindroom.custom_tools.matrix_user_reads import _message_lines
 from mindroom.delivery_gateway import SendTextRequest, _reply_row_wire_content
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
-from mindroom.event_journal import DeliveryStage, MatrixDelivery, matrix_delivery_payload
-from mindroom.event_journal.models import ConversationPage, ReplyRowFacts, VisibleMessage
+from mindroom.event_journal.models import ConversationPage, DeliveryStage, MatrixDelivery, ReplyRowFacts, VisibleMessage
+from mindroom.event_journal.outbox import matrix_delivery_payload
 from mindroom.execution_preparation import _context_body_from_visible_message
 from mindroom.judgment.conversation import conversation_context_before_sources, message_judgment_text
 from mindroom.matrix import large_messages
@@ -112,7 +112,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.event_journal import EventJournalStore, PrincipalStore, ProjectedEvent
+    from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.judgment.state import JudgmentMessage
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 

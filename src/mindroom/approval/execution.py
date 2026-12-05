@@ -35,10 +35,12 @@ from mindroom.delegation.state import DelegationExecutor
 from mindroom.error_handling import StructuredReplyError
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
+from mindroom.history.run_checkpoint import wake_was_folded
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import EMPTY_META, MessageMeta
+from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
@@ -56,7 +58,6 @@ from mindroom.response_turn import (
     pause_without_approval_error,
     paused_attempt_from_response,
     pending_approval_requirements,
-    wake_was_folded,
 )
 from mindroom.run_storage import TerminalRecord, scope_run_storage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -77,7 +78,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler

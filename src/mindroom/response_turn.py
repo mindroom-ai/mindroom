@@ -50,10 +50,11 @@ from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
-from mindroom.history.run_checkpoint import recover_stopped_run, wake_was_folded
+from mindroom.history.run_checkpoint import recover_stopped_run
 from mindroom.history.session_context import load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.llm.messages import EMPTY_META, MessageMeta, wake_prompt_event
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
@@ -76,7 +77,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import SubagentPersona
     from mindroom.dispatch_source import ScheduledHistoryBudget
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import CompactionLifecycle
     from mindroom.hooks import EnrichmentItem
@@ -137,7 +138,6 @@ __all__ = [
     "skip_unapproved_attempt",
     "stream_response_turn",
     "stream_with_llm_request_log_context",
-    "wake_was_folded",
 ]
 
 

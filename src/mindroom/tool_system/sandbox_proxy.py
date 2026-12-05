@@ -1350,7 +1350,6 @@ __all__ = [
     "lease_worker_manager",
     "runner_config_snapshot",
     "save_attachment_to_worker",
-    "to_json_compatible",
     "view_file_from_worker",
     "worker_call",
     "worker_proxy_client_config",

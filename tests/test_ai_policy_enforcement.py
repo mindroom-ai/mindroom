@@ -13,8 +13,8 @@ from structlog.testing import capture_logs
 
 import mindroom.custom_tools.memory as memory_tool_module
 import mindroom.knowledge.rerank as rerank_module
-import mindroom.memory._file_backend as file_memory_module
 import mindroom.memory.config as memory_module
+import mindroom.memory.file_backend as file_memory_module
 from mindroom.ai import ai_response
 from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope, agent_ai_policy_scope
 from mindroom.avatar_generation import _generate_missing_avatars
@@ -40,7 +40,7 @@ from mindroom.llm.errors import AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, TurnCompleted
 from mindroom.matrix_rtc import call_backends
-from mindroom.memory import MemorySearchOutcome
+from mindroom.memory.shared import MemorySearchOutcome
 from mindroom.message_target import MessageTarget
 from mindroom.providers import registry
 from mindroom.reactive_triggers.models import (

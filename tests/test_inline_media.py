@@ -25,8 +25,7 @@ from mindroom.custom_tools.attachments import AttachmentTools
 from mindroom.custom_tools.matrix_api import MatrixApiTools
 from mindroom.custom_tools.matrix_conversation_operations import _message_payload
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, _reply_row_wire_content
-from mindroom.event_journal import DeliveryStage
-from mindroom.event_journal.models import MatrixDelivery, ReplyRowFacts
+from mindroom.event_journal.models import DeliveryStage, MatrixDelivery, ReplyRowFacts
 from mindroom.matrix.client_delivery import (
     build_edit_event_content,
     edit_message_outcome,
@@ -58,7 +57,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.fixture(autouse=True)

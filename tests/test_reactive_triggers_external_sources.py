@@ -26,29 +26,31 @@ from mindroom.config.triggers import (
 )
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
 from mindroom.external_triggers.auth import sign_trigger_request
+from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.external_triggers.store import ExternalTriggerStore, ExternalTriggerTarget, external_trigger_replay_store
-from mindroom.reactive_triggers import (
-    ExternalEventSourceSpec,
+from mindroom.reactive_triggers.external_sources import (
     ExternalSourceAuthError,
     ExternalSourceBadRequestError,
     ExternalSourceReplayError,
     ExternalSourceUnavailableError,
-    GitHubPRCheckpoint,
-    GitHubPRSourceSpec,
     IgnoredExternalEvent,
-    ReactiveTriggerRecord,
-    ReactiveTriggerStore,
-    TriggerEvent,
-    TriggerTargetSpec,
     check_external_event_source_access,
     event_source_replay_store,
     fan_out_external_event,
-    is_source_subscriber_allowed,
     validate_subscription_against_source,
     verify_and_normalize_ed25519_event,
     verify_and_normalize_github_webhook,
     verify_and_normalize_hmac_webhook,
 )
+from mindroom.reactive_triggers.models import (
+    ExternalEventSourceSpec,
+    GitHubPRCheckpoint,
+    GitHubPRSourceSpec,
+    ReactiveTriggerRecord,
+    TriggerEvent,
+    TriggerTargetSpec,
+)
+from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from tests.runtime_fakes import bind_test_embedded_runtime
 
 if TYPE_CHECKING:

@@ -43,7 +43,7 @@ from mindroom.delegation.cost import (
     subagent_cost_metadata,
 )
 from mindroom.delegation.state import CONTINUE_SUBAGENT, DelegationChild
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
 from mindroom.history.storage import new_scope_session

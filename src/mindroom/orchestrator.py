@@ -77,8 +77,7 @@ from mindroom.matrix.users import load_agent_user
 from mindroom.matrix_rtc.call_manager import preload_matrix_call_dependencies
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory import MemoryAutoFlushService
-from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
+from mindroom.memory.auto_flush import MemoryAutoFlushService, migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.plugin_lifecycle import PluginLifespans
@@ -177,13 +176,14 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.desktop.identity import DesktopControllerIdentity
-    from mindroom.event_journal import ApprovalContinuation, ApprovalDeliveryView
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
 
     from .config.main import Config
     from .constants import RuntimePaths
-    from .event_journal import EventJournalStore
     from .orchestration.config_updates import ConfigUpdatePlan
     from .orchestration.services import RuntimeService
     from .workflow_runs.engine import WorkflowEngine

@@ -24,19 +24,14 @@ from mindroom.config.main import Config
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread, has_newer_unresponded_journal_thread_event
-from mindroom.event_journal import (
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    journal,
-    turn_rows,
-)
+from mindroom.event_journal import journal, turn_rows
+from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.message_builder import build_matrix_edit_content
+from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE
 from mindroom.turn_record import RevisionReplay, TurnRecord
 from scripts.testing import fuzz_live_matrix as live_fuzz
 from tests.conftest import make_ingress_facts
@@ -48,8 +43,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from pathlib import Path
 
-    from mindroom.event_journal import PrincipalStore
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.store import PrincipalStore
 
 
 _TURN_TABLES = ("turn_revisions", "turn_aliases", "turn_sources", "turns")
@@ -250,7 +245,7 @@ async def _supersession_case(
             "content": {
                 "msgtype": "m.text",
                 "body": f"LIVE-FUZZ call={call} END call={call}"
-                + ("\n\n" + live_fuzz.RESTART_INTERRUPTED_RESPONSE_NOTE if status == "error" else ""),
+                + ("\n\n" + _RESTART_INTERRUPTED_RESPONSE_NOTE if status == "error" else ""),
                 live_fuzz.STREAM_STATUS_KEY: status,
                 "m.relates_to": {"rel_type": "m.thread", "event_id": "$root", "m.in_reply_to": {"event_id": source}},
             },
@@ -903,7 +898,7 @@ async def test_supersession_accepts_bundled_blocking_final(tmp_path: Path, live_
 async def test_supersession_of_interrupted_placeholder_does_not_claim_generation(tmp_path: Path) -> None:
     """Cleanup before any visible model output needs no invented old model call."""
     case = await _supersession_case(tmp_path, visible_old=True)
-    case.events["$old-reply"]["content"]["body"] = "Thinking...\n\n" + live_fuzz.RESTART_INTERRUPTED_RESPONSE_NOTE
+    case.events["$old-reply"]["content"]["body"] = "Thinking...\n\n" + _RESTART_INTERRUPTED_RESPONSE_NOTE
     try:
         metrics = await case.auditor.audit(room_ids=("!room:example",), sent_records=(), redacted_targets={})
         assert metrics["ledger_superseded_sources"] == 1
@@ -1419,7 +1414,7 @@ async def test_supersession_forward_chain_requires_every_exact_link(tmp_path: Pa
             "m.relates_to": {"rel_type": "m.thread", "event_id": "$root", "m.in_reply_to": {"event_id": "$last"}},
         },
     }
-    case.events["$new-reply"]["content"]["body"] += "\n\n" + live_fuzz.RESTART_INTERRUPTED_RESPONSE_NOTE
+    case.events["$new-reply"]["content"]["body"] += "\n\n" + _RESTART_INTERRUPTED_RESPONSE_NOTE
     case.events["$new-reply"]["content"][live_fuzz.STREAM_STATUS_KEY] = "error"
     case.oracle.expect("op:3", "$last")
     for event in case.events.values():

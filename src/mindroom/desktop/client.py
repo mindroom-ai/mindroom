@@ -23,12 +23,8 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     event_content,
 )
-from mindroom.matrix.olm_to_device import (
-    OlmToDeviceError,
-    PinnedMatrixDevice,
-    authenticated_sender_matches,
-    send_encrypted_to_device,
-)
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import OlmToDeviceError, authenticated_sender_matches, send_encrypted_to_device
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

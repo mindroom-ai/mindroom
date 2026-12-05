@@ -29,14 +29,14 @@ from mindroom.config.schema_hints import redaction_marker_location
 from mindroom.config.tool_aliases import canonical_tool_name, canonical_tool_names
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.logging_config import get_logger
-from mindroom.oauth import oauth_connect_url_requires_host_browser
 from mindroom.oauth.credential_lifecycle import oauth_credentials_worker_target
+from mindroom.oauth.providers import oauth_connect_url_requires_host_browser
 from mindroom.oauth.service import oauth_connect_url
 from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.requester_identity import is_platform_administrator
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.catalog import ToolCategory, ToolStatus
+from mindroom.tool_system.declarations import ToolCategory, ToolStatus
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.yaml_io import safe_dump
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.tool_system.catalog import ToolMetadata
+    from mindroom.tool_system.declarations import ToolMetadata
 
 __all__ = [
     "ConfigManagerTools",

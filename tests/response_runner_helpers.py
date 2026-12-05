@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.response_runner import ResponseRunner

@@ -61,7 +61,7 @@ from tests.test_turn_policy import config as config  # noqa: PLC0414
 
 if TYPE_CHECKING:
     from mindroom.conversation_resolver import MessageContext
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 WELCOME_QUICK_COMMAND_LINES = [
     "\u2022 `/hi` - Show this welcome message again",

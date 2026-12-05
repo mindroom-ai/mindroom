@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.models import unsupported_level_message
 from mindroom.contacts.turns import contact_room
-from mindroom.event_journal import AdmissionResult, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
 from mindroom.hooks import MessageEnvelope, TurnRerunResult
 from mindroom.logging_config import get_logger
 from mindroom.matrix.member_display_names import room_member_display_names
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import JournalEvent
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.hooks import BoundTurnRerunner, TurnRerunStatus
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reply_lifecycle import Reply

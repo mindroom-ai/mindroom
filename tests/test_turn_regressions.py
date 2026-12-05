@@ -12,8 +12,9 @@ import pytest
 
 from mindroom import interactive
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner
-from mindroom.coalescing.gate import CoalescingGate, IngressAdmissionClosedError, LaneSlot, ReadyPendingEvent
-from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.coalescing.ingress_lanes import LaneSlot, ReceiptLaneKey, _IngressAdmissionClosedError
 from mindroom.coalescing.ingress_ticket import IngressTicket
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -105,7 +106,7 @@ async def test_rejected_readiness_admission_releases_its_claim_once_readiness_en
     class RejectingGate:
         def submit_lane_slot(self, *_args: object, **_kwargs: object) -> None:
             msg = "closed"
-            raise IngressAdmissionClosedError(msg)
+            raise _IngressAdmissionClosedError(msg)
 
         def release_lane_slot(self, slot: LaneSlot) -> None:
             slot.released = True
@@ -117,7 +118,7 @@ async def test_rejected_readiness_admission_releases_its_claim_once_readiness_en
     ready_task = asyncio.create_task(ready())
     await asyncio.sleep(0)
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         ticket.admit_ready(
             CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost")),
             ready_task,
@@ -153,7 +154,7 @@ async def test_rejected_readiness_admission_cancelled_before_its_first_step_rele
     ticket = IngressTicket(gate=gate, slot=slot, turn_store=MagicMock(), claim=claim)
     ready_task = asyncio.create_task(ready())
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         ticket.admit_ready(
             CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost")),
             ready_task,

@@ -40,6 +40,108 @@ UNDECLARED_INIT_ALLOWLIST = frozenset(
     },
 )
 
+SDK_FACADES = frozenset(
+    {
+        "automations/__init__.py",
+        "headless.py",
+        "hooks/__init__.py",
+        "plugin_api.py",
+        "plugin_http.py",
+        "tool_system/authoring.py",
+    },
+)
+
+
+def _module_scope(tree: ast.Module) -> list[ast.AST]:
+    """Include conditional imports and definitions, but not bindings in nested scopes."""
+    pending: list[ast.AST] = [tree]
+    nodes = []
+    while pending:
+        node = pending.pop()
+        nodes.append(node)
+        if not isinstance(
+            node,
+            ast.FunctionDef
+            | ast.AsyncFunctionDef
+            | ast.ClassDef
+            | ast.Lambda
+            | ast.ListComp
+            | ast.SetComp
+            | ast.DictComp
+            | ast.GeneratorExp,
+        ):
+            pending.extend(ast.iter_child_nodes(node))
+    return nodes
+
+
+def _listed_reexports(tree: ast.Module, source: str) -> set[str]:
+    """Check names in literal module-scope `__all__` lists against the module's import bindings."""
+    imported = set()
+    defined = set()
+    exports = set()
+    export_targets = set()
+    export_mentions = set()
+    for node in _module_scope(tree):
+        match node:
+            case ast.Import(names=names):
+                imported.update(alias.asname or alias.name.split(".", 1)[0] for alias in names)
+            case ast.ImportFrom(names=names):
+                imported.update(alias.asname or alias.name for alias in names)
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+                defined.add(name)
+            case ast.Name(id="__all__"):
+                export_mentions.add(node)
+            case ast.Name(id=name, ctx=ast.Store()):
+                defined.add(name)
+            case (
+                ast.Assign(targets=[ast.Name(id="__all__") as target], value=value)
+                | ast.AnnAssign(
+                    target=ast.Name(id="__all__") as target,
+                    value=value,
+                )
+            ):
+                assert isinstance(value, ast.List | ast.Tuple), f"{source}:{node.lineno}: keep __all__ literal"
+                assert all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts), (
+                    f"{source}:{node.lineno}: __all__ must contain literal names"
+                )
+                export_targets.add(target)
+                exports.update(item.value for item in value.elts if isinstance(item, ast.Constant))
+    assert export_mentions == export_targets, f"{source}: keep __all__ as an explicit list of exported names"
+    return (exports if "*" in imported else exports & imported) - defined
+
+
+def test_only_sdk_facades_reexport_imported_names() -> None:
+    """Internal callers must import from the defining module; SDK exceptions must remain in use."""
+    violations = []
+    active_facades = set()
+    for source in sorted(MINDROOM_SOURCE.rglob("*.py")):
+        name = source.relative_to(MINDROOM_SOURCE).as_posix()
+        tree = ast.parse(source.read_bytes(), filename=name)
+        listed = _listed_reexports(tree, name)
+        if name in SDK_FACADES:
+            if listed or any(
+                alias.name == alias.asname
+                for node in _module_scope(tree)
+                if isinstance(node, ast.Import | ast.ImportFrom)
+                for alias in node.names
+            ):
+                active_facades.add(name)
+            continue
+        explicit = {
+            (alias.lineno, alias.name)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import | ast.ImportFrom)
+            for alias in node.names
+            if alias.name == alias.asname
+        }
+        violations.extend(f"{name}: __all__ re-exports {symbol}" for symbol in sorted(listed))
+        violations.extend(f"{name}:{line}: explicit self-re-export of {symbol}" for line, symbol in sorted(explicit))
+
+    assert not violations, "Import symbols from their defining modules:\n" + "\n".join(violations)
+    assert active_facades == SDK_FACADES, (
+        f"Remove missing or stale SDK exceptions: {sorted(SDK_FACADES - active_facades)}"
+    )
+
 
 def _is_trivial_init(source: Path) -> bool:
     """Ignore only the module docstring, future imports and an empty export list."""

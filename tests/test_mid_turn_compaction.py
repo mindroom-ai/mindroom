@@ -32,7 +32,7 @@ from mindroom.constants import (
 )
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.event_journal import approval_arguments_digest
+from mindroom.event_journal.approval_calls import approval_arguments_digest
 from mindroom.helper_usage import HelperUsageOwner, helper_usage_owner_context
 from mindroom.history import compaction, mid_turn_compaction
 from mindroom.history.interrupted_replay import stored_turn_input
@@ -70,7 +70,8 @@ from mindroom.hooks import (
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import File, Image
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, is_consumable_runtime_event
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import Message, is_consumable_runtime_event
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     FIXED_5M_PROMPT_CACHE,

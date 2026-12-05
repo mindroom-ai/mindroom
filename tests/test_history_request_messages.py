@@ -33,13 +33,8 @@ from mindroom.history.summary_message import compaction_summary_message, mark_su
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.messages import (
-    Message,
-    MessageMeta,
-    ModelProvenance,
-    included_in_summary_input,
-    is_continuation_notice,
-)
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, included_in_summary_input, is_continuation_notice
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
 from mindroom.media_delivery import VIEWED_IMAGE_ID_PREFIX
 from mindroom.media_inputs import MediaInputs

@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delegation.state import SubagentPersona
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import RunRequirement
     from mindroom.matrix.conversation_reads import ConversationReader

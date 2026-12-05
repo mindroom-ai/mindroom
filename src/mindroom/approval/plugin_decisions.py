@@ -12,7 +12,7 @@ from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.runtime_context import get_tool_runtime_context
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import ApprovalCardView
+    from mindroom.event_journal.approval_cards import ApprovalCardView
     from mindroom.runtime_protocols import OrchestratorRuntime
 
 __all__ = [

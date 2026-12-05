@@ -57,7 +57,7 @@ from mindroom.matrix_rtc.call_tools import (
     build_call_tools,
 )
 from mindroom.matrix_rtc.voice_agent import CallAgentResponse
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.store import ConversationStore

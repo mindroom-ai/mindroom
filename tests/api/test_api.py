@@ -27,7 +27,7 @@ from pydantic import ValidationError
 
 from mindroom import constants, frontend_assets
 from mindroom.agent_cli.session import TurnToolRegistry
-from mindroom.api import auth, config_lifecycle, frontend, homeassistant_integration, main
+from mindroom.api import auth, config_lifecycle, frontend, homeassistant_integration, main, worker_responses
 from mindroom.api import sandbox_runner as sandbox_runner_api
 from mindroom.api import tools as tools_api
 from mindroom.api import workers as workers_api
@@ -42,7 +42,7 @@ from mindroom.credentials.manager import (
     save_scoped_credentials,
 )
 from mindroom.custom_tools.homeassistant import HomeAssistantTools
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.knowledge_graph.store import record_knowledge_graph_failure
 from mindroom.matrix.decrypt_failure import e2ee_stats
 from mindroom.matrix.health import mark_matrix_sync_loop_started, mark_matrix_sync_success, reset_matrix_sync_health
@@ -83,8 +83,8 @@ TEST_WORKER_AUTH = "token"
 
 def test_worker_api_modules_share_response_dtos_and_serializer() -> None:
     """Primary and sandbox worker APIs should share the worker response contract."""
-    assert workers_api.SandboxWorkerListResponse is sandbox_runner_api.SandboxWorkerListResponse
-    assert workers_api.SandboxWorkerCleanupResponse is sandbox_runner_api.SandboxWorkerCleanupResponse
+    assert worker_responses.SandboxWorkerListResponse is sandbox_runner_api.SandboxWorkerListResponse
+    assert worker_responses.SandboxWorkerCleanupResponse is sandbox_runner_api.SandboxWorkerCleanupResponse
     assert workers_api.serialize_sandbox_worker_response is sandbox_runner_api.serialize_sandbox_worker_response
 
     serialized_worker = workers_api.serialize_sandbox_worker_response(

@@ -36,16 +36,9 @@ from mindroom.delegation.activity import (
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, SubagentPersona
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import BackgroundApprovalDecision
-from mindroom.llm.events import (
-    ReportedCall,
-    RunFinished,
-    TextDelta,
-    ToolCallOrigin,
-    ToolCompleted,
-    ToolProgress,
-    ToolStarted,
-)
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
+from mindroom.llm.events import ReportedCall, RunFinished, ToolCallOrigin, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.providers.identity import model_identity

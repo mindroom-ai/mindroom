@@ -21,7 +21,7 @@ from mindroom.credentials.manager import (
 )
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
-from mindroom.tool_system.catalog import builtin_tool_registry
+from mindroom.tool_system.registry import builtin_tool_registry
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths

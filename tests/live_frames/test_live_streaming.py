@@ -31,16 +31,16 @@ from mindroom.history.types import CompactionLifecycleStart
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
-from mindroom.llm.events import ReasoningDelta, ReportedCall, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.provider import TextDelta as ProviderTextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
-from mindroom.reply_presentation import Presentation, Segment, after_restart, render_body
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Presentation, Segment, after_restart, render_body
 from mindroom.reply_scope import current_span
 from mindroom.streaming import (
-    PROGRESS_PLACEHOLDER,
     StreamCompletion,
     StreamingLifecycleSuspensionError,
     _StreamingResponse,
@@ -68,7 +68,7 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 _ROOM_ID = "!room:localhost"
 

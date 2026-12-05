@@ -80,20 +80,10 @@ from mindroom.shell.streaming import CommandStdin, stream_command
 from mindroom.terminal.session import SupportsTerminalLaunch, TerminalError, TerminalLaunch
 from mindroom.timing import elapsed_ms_between, elapsed_ms_since
 from mindroom.tool_jobs.control import JobControl, job_control_context, job_owns_execution
-from mindroom.tool_system.catalog import (
-    ToolConfigOverrideError,
-    ToolInitOverrideError,
-    ToolManagedInitArg,
-    ToolMetadata,
-    ToolValidationInfo,
-    deserialize_tool_validation_snapshot,
-    get_tool_by_name,
-    safe_tool_init_override_fields,
-    sanitize_tool_init_overrides,
-    validate_authored_tool_entry_overrides,
-)
+from mindroom.tool_system.declarations import ToolManagedInitArg, ToolMetadata, ToolValidationInfo
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import encode_media_result
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import (
     OUTPUT_PATH_ARGUMENT,
     ToolOutputFilePolicy,
@@ -113,12 +103,20 @@ from mindroom.tool_system.progress import (
     track_tool_output_writes,
 )
 from mindroom.tool_system.registry import ToolRegistry, builtin_tool_registry
-from mindroom.tool_system.sandbox_proxy import decode_attachment_save_bytes, to_json_compatible
+from mindroom.tool_system.sandbox_proxy import decode_attachment_save_bytes
+from mindroom.tool_system.settings import (
+    ToolConfigOverrideError,
+    ToolInitOverrideError,
+    deserialize_tool_validation_snapshot,
+    safe_tool_init_override_fields,
+    sanitize_tool_init_overrides,
+    validate_authored_tool_entry_overrides,
+)
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import requires_connect, toolkit_function
 from mindroom.tool_system.worker_media import serialize_worker_tool_result
-from mindroom.tool_system.worker_proxy_client import EXECUTE_KEEPALIVE_SECONDS
+from mindroom.tool_system.worker_proxy_client import EXECUTE_KEEPALIVE_SECONDS, to_json_compatible
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
     WorkerScope,

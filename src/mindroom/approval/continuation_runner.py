@@ -54,6 +54,7 @@ from mindroom.approval.response import (
 from mindroom.attachments.storage import load_attachment, parent_attachment_refs_in_history
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.constants import (
     COMPACTIONS_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
@@ -69,12 +70,11 @@ from mindroom.delivery_gateway import (
     SendTextRequest,
 )
 from mindroom.error_handling import StructuredReplyError, describe_reply_error, model_error_labels
-from mindroom.event_journal import (
+from mindroom.event_journal.approval_continuations import (
     ApprovalAdvance,
     ApprovalContinuation,
     ApprovalFailure,
     ApprovalMemoryTurn,
-    MatrixDelivery,
 )
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -107,10 +107,6 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
-from mindroom.orchestration.runtime import (
-    classify_cancel_source,
-    current_task_is_process_shutdown,
-)
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_presentation import (
@@ -156,6 +152,7 @@ if TYPE_CHECKING:
     from mindroom.active_runs import ActiveRunPublisher
     from mindroom.delivery_gateway import ResponseIdentity
     from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.message_target import MessageTarget
     from mindroom.post_response_effects import PostResponseEffectsDeps

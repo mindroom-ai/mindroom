@@ -18,7 +18,7 @@ from mindroom.coalescing.batch import (
     build_prepared_turn,
     requester_coalescing_key,
 )
-from mindroom.coalescing.gate import ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -44,7 +44,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import ConversationPage
+from mindroom.event_journal.models import ConversationPage
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayload, _VoiceNormalizationResult

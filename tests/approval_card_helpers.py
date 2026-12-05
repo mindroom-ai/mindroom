@@ -6,11 +6,15 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY
-from mindroom.event_journal import ApprovalCardView, CallKey, DeliveryStage, RecordedApprovalDecision
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardView, RecordedApprovalDecision
+from mindroom.event_journal.models import DeliveryStage
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import ApprovalDecisionMetadata, DecisionStatus, PrincipalStore
+    from mindroom.event_journal.approval_calls import DecisionStatus
+    from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
     from mindroom.event_journal.approval_store import ApprovalStore
+    from mindroom.event_journal.store import PrincipalStore
 
 
 async def pending_card(approvals: ApprovalStore, *, room_id: str, card_event_id: str) -> ApprovalCardView | None:

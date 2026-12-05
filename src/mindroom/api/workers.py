@@ -13,7 +13,6 @@ from mindroom.api.tailnet_ssh_gateway import active_tailnet_ssh_worker_keys
 from mindroom.api.worker_responses import (
     SandboxWorkerCleanupResponse,
     SandboxWorkerListResponse,
-    SandboxWorkerResponse,
     serialize_sandbox_worker_response,
 )
 from mindroom.workers.backend import maintain_workers
@@ -29,9 +28,6 @@ if TYPE_CHECKING:
 
 
 __all__ = [
-    "SandboxWorkerCleanupResponse",
-    "SandboxWorkerListResponse",
-    "SandboxWorkerResponse",
     "cleanup_idle_workers",
     "list_workers",
     "maintain_leased_workers",

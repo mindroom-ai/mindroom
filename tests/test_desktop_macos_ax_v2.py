@@ -16,7 +16,7 @@ import pytest
 from PIL import Image
 
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
-from mindroom.desktop import macos_capture, macos_input, macos_paste
+from mindroom.desktop import macos_imageio, macos_input, macos_paste
 from mindroom.desktop.accessibility import (
     _MAX_ACCESSIBILITY_ELEMENTS,
     AccessibilityActionOutcomeUnknownError,
@@ -1655,7 +1655,7 @@ def test_imageio_jpeg_fast_path_handles_landscape_portrait_and_pillow_fallback(
 
     # ImageIO can produce a dimension one pixel smaller than predicted on either axis.
     for source, longest_edge, actual in [((901, 503), 320, (320, 178)), ((503, 901), 573, (319, 573))]:
-        capture = macos_capture.encode_cgimage_to_jpeg({"w": source[0], "h": source[1]}, max_width=320, jpeg_quality=20)
+        capture = macos_imageio.encode_cgimage_to_jpeg({"w": source[0], "h": source[1]}, max_width=320, jpeg_quality=20)
         assert capture is not None
         assert (capture.source_width, capture.source_height) == source
         with Image.open(io.BytesIO(capture.content)) as jpeg:
@@ -1663,14 +1663,14 @@ def test_imageio_jpeg_fast_path_handles_landscape_portrait_and_pillow_fallback(
         assert recorded_props[-1] == {"quality": 0.2, "max_pixel_size": longest_edge}
 
     # Already within max_width -> omits max_pixel_size so no upscaling/resampling happens.
-    small = macos_capture.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=85)
+    small = macos_imageio.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=85)
     assert small is not None
     assert (small.image_width, small.image_height) == (800, 600)
     assert recorded_props[-1] == {"quality": 0.85}
 
     # Finalize failure returns None -> signals clean Pillow fallback.
     finalize_result[0] = False
-    assert macos_capture.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=80) is None
+    assert macos_imageio.encode_cgimage_to_jpeg({"w": 800, "h": 600}, max_width=1600, jpeg_quality=80) is None
 
 
 def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
@@ -1714,9 +1714,9 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
 
     # (a) Fast-path succeeds -> Pillow decode is NEVER invoked.
     monkeypatch.setattr(
-        macos_capture,
+        macos_imageio,
         "encode_cgimage_to_jpeg",
-        lambda _cg, *, max_width, **_kw: macos_capture.EncodedCapture(
+        lambda _cg, *, max_width, **_kw: macos_imageio.EncodedCapture(
             content=b"\xff\xd8\xffdirect-imageio",
             source_width=1600,
             source_height=1200,
@@ -1732,7 +1732,7 @@ def test_provider_screenshot_uses_imageio_fast_path_and_falls_back_to_pillow(
     pillow_decode_called.assert_not_called()
 
     # (b) ImageIO unavailable (returns None) -> falls back cleanly to Pillow encoding.
-    monkeypatch.setattr(macos_capture, "encode_cgimage_to_jpeg", lambda *_a, **_kw: None)
+    monkeypatch.setattr(macos_imageio, "encode_cgimage_to_jpeg", lambda *_a, **_kw: None)
     pillow_img = Image.new("RGB", (1600, 1200), color=(10, 20, 30))
     monkeypatch.setattr("mindroom.desktop.provider._pillow_image_from_macos_capture", lambda _cg: pillow_img)
     fallback_capture = provider.screenshot(app_id=APP_ID, state_id="s1")

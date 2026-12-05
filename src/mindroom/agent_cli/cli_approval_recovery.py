@@ -23,11 +23,12 @@ from mindroom.history.interrupted_replay import (
     split_interrupted_tool_trace,
     stored_turn_input,
 )
+from mindroom.history.run_checkpoint import wake_was_folded
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import owner_scope
 from mindroom.hooks import EnrichmentItem
 from mindroom.llm.events import ToolCallOrigin, ToolCompleted, ToolStarted
-from mindroom.llm.messages import EMPTY_META, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.media_inputs import MediaInputs
 from mindroom.owner_run_options import owner_run_metadata, restore_owner_run
 from mindroom.response_turn import (
@@ -37,7 +38,6 @@ from mindroom.response_turn import (
     ResponsePausedForApproval,
     ResponseTurnContext,
     apply_exact_approval_decisions,
-    wake_was_folded,
 )
 from mindroom.session_storage.store import write_with_session_state
 from mindroom.tool_system.agent_tool_calls import AgentToolCallMedia, AgentToolCallStep, execute_agent_tool_call
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.delegation.state import ChildResponseRunner
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import ReportedCall
     from mindroom.llm.runs import RunRecord

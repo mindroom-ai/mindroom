@@ -32,7 +32,7 @@ from mindroom.tool_system.tool_schema import tool_parameters
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from mindroom.event_journal import ScheduledCall, ScheduledCallRefusal
+    from mindroom.event_journal.scheduled_approvals import ScheduledCall, ScheduledCallRefusal
     from mindroom.tool_system.invocation import ToolCall, ToolCallContext, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction

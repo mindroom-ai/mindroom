@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.attachments.storage import _attachment_id_for_event, register_local_attachment
 from mindroom.coalescing.batch import CoalescingKey, PreparedTurn, RequesterCoalescingOwner
-from mindroom.coalescing.gate import CoalescingGate, LaneSlot, ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.constants import (
     ATTACHMENT_IDS_KEY,
     FORK_CONTENT_KEY,
@@ -75,7 +75,8 @@ from tests.conftest import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
+    from mindroom.coalescing.cleanup import ReadyPendingEvent
+    from mindroom.coalescing.ingress_lanes import LaneSlot, ReceiptLaneKey
     from mindroom.matrix.users import AgentMatrixUser
 
 

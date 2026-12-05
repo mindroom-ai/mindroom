@@ -12,7 +12,7 @@ import pytest
 
 import mindroom.ai as ai_module
 import mindroom.knowledge.utils as knowledge_utils
-import mindroom.memory._file_backend as file_backend_module
+import mindroom.memory.file_backend as file_backend_module
 from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
@@ -26,8 +26,8 @@ from mindroom.hooks import render_transient_context
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest
-from mindroom.memory import MemoryPromptParts
-from mindroom.memory._file_backend import FileMemoryBackend
+from mindroom.memory.file_backend import FileMemoryBackend
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.timing import DispatchPipelineTiming
 from tests.conftest import (
     bind_runtime_paths,

@@ -42,7 +42,6 @@ from mindroom.credentials.policy import OAUTH_DYNAMIC_CLIENT_REGISTERED_REDIRECT
 from mindroom.mcp.errors import MCPConnectionError
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.oauth import OAuthClaimValidationError, OAuthProvider
 from mindroom.oauth import credential_lifecycle as oauth_lifecycle
 from mindroom.oauth import credential_store as oauth_credential_store
 from mindroom.oauth import registry as oauth_registry
@@ -55,8 +54,10 @@ from mindroom.oauth.google import GOOGLE_GMAIL_SETTINGS_SCOPE, google_oauth_prov
 from mindroom.oauth.providers import (
     RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
     OAuthCallbackRefusedError,
+    OAuthClaimValidationError,
     OAuthClientConfig,
     OAuthConsentGroup,
+    OAuthProvider,
     OAuthProviderError,
     OAuthRefreshRejectedError,
     OAuthRuntimeEndpoints,
@@ -431,7 +432,7 @@ def test_plugin_config_registers_oauth_provider(tmp_path: Path) -> None:
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del runtime_paths",
@@ -480,7 +481,7 @@ def test_plugin_oauth_provider_rejects_duplicate_service_names(tmp_path: Path) -
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -542,7 +543,7 @@ def test_plugin_oauth_provider_rejects_token_service_without_suffix(tmp_path: Pa
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -581,7 +582,7 @@ def test_plugin_oauth_provider_rejects_ordinary_service_as_token_store(tmp_path:
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -620,7 +621,7 @@ def test_plugin_oauth_provider_rejects_unrelated_tool_config_service_overlap(tmp
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -660,7 +661,7 @@ def test_plugin_oauth_provider_rejects_client_config_token_service_overlap(tmp_p
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",
@@ -699,7 +700,7 @@ def test_plugin_oauth_provider_rejects_provider_specific_client_config_reuse(tmp
     (plugin_dir / "oauth_provider.py").write_text(
         "\n".join(
             [
-                "from mindroom.oauth import OAuthProvider",
+                "from mindroom.oauth.providers import OAuthProvider",
                 "",
                 "def register_oauth_providers(settings, runtime_paths):",
                 "    del settings, runtime_paths",

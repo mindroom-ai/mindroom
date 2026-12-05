@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import ContinueText, StopText
-from mindroom.llm.messages import Message, MessageMeta, is_queued_notice_message
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_queued_notice_message
 from mindroom.logging_config import get_logger
 from mindroom.mid_turn import MidTurnOutcome
 

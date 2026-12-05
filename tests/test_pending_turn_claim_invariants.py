@@ -21,8 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mindroom.coalescing.gate import IngressAdmissionClosedError
-from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
+from mindroom.coalescing.ingress_lanes import ReceiptLaneKey, _IngressAdmissionClosedError
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
@@ -314,7 +313,7 @@ async def test_abandoned_lane_slot_releases_claim_exactly_once(
     """Admission through an abandoned lane slot closes the claim exactly once.
 
     When the lane worker dies, ``_settle_abandoned_lane`` releases the slot and
-    the late submit raises ``IngressAdmissionClosedError``. The claim was
+    the late submit raises ``_IngressAdmissionClosedError``. The claim was
     already moved into the pending event (and taken off the ticket), so closing
     the event releases it, and the ticket's close finds nothing left to release.
     """
@@ -333,7 +332,7 @@ async def test_abandoned_lane_slot_releases_claim_exactly_once(
 
     # The callback's own reservation is the slot whose lane died.
     monkeypatch.setattr(harness.ingress, "reserve_prompt_ingress_order", lambda *_args, **_kwargs: ticket)
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         await harness.ingress.handle_text_event(room, event)
 
     assert ledger.kinds() == ["claim", "release"]
@@ -356,10 +355,10 @@ async def test_media_gate_admission_failure_releases_claim_exactly_once(
     monkeypatch.setattr(
         harness.gate,
         "submit_lane_slot",
-        MagicMock(side_effect=IngressAdmissionClosedError),
+        MagicMock(side_effect=_IngressAdmissionClosedError),
     )
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         await harness.ingress.handle_media_event(room, event)
 
     assert ledger.kinds() == ["claim", "release"]

@@ -16,7 +16,8 @@ from pydantic import BaseModel
 
 from mindroom.agent_loop.prompt import join_sections
 from mindroom.agent_loop.structured import output_format_prompt, parse_structured, structured_answer_text
-from mindroom.llm.messages import Message, ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ProviderCallSink, RequestOverrides, complete, count_turn_usage
 from mindroom.llm.usage import HelperUsage, RequestUsage, RunMetrics
 from mindroom.logging_config import get_logger

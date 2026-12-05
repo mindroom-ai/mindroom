@@ -26,7 +26,7 @@ from mindroom.constants import (
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.delivery_gateway import DeliveryGateway, DeliveryGatewayDeps, ResponseIdentity
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.encrypted_event_metadata import encryption_visible_metadata

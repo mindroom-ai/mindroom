@@ -30,8 +30,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.write_queue import _QueuedWrite
 
 _RETURN_TIMEOUT_SECONDS = 5.0

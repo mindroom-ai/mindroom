@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 __all__ = [
     "TriggerAuthError",
     "TriggerSignatureHeaders",
-    "canonical_trigger_signing_payload",
     "mint_trigger_capability",
     "sign_trigger_request",
     "trigger_capability_matches",
@@ -87,7 +86,7 @@ class TriggerSignatureHeaders:
         signature_headers.validate()
         return signature_headers
 
-    def to_mapping(self) -> dict[str, str]:
+    def _to_mapping(self) -> dict[str, str]:
         """Return lower-case HTTP header names for this signature."""
         return {
             _KEY_ID_HEADER: self.key_id,
@@ -106,7 +105,7 @@ class TriggerSignatureHeaders:
             raise TriggerAuthError(msg)
 
 
-def canonical_trigger_signing_payload(
+def _canonical_trigger_signing_payload(
     *,
     method: str,
     path: str,
@@ -131,7 +130,7 @@ def sign_trigger_request(
     private_key: Ed25519PrivateKey,
 ) -> dict[str, str]:
     """Sign an external trigger request and return its signature headers."""
-    payload = canonical_trigger_signing_payload(
+    payload = _canonical_trigger_signing_payload(
         method=method,
         path=path,
         timestamp=timestamp,
@@ -146,7 +145,7 @@ def sign_trigger_request(
         signature=base64.b64encode(signature).decode("ascii"),
     )
     signature_headers.validate()
-    return signature_headers.to_mapping()
+    return signature_headers._to_mapping()
 
 
 def verify_trigger_request(
@@ -179,7 +178,7 @@ def verify_trigger_request(
 
     signature = _decode_base64(signature_headers.signature, value_name="signature")
     verifier = Ed25519PublicKey.from_public_bytes(public_key_bytes)
-    payload = canonical_trigger_signing_payload(
+    payload = _canonical_trigger_signing_payload(
         method=method,
         path=path,
         timestamp=signature_headers.timestamp,

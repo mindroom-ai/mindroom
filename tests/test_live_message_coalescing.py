@@ -26,7 +26,8 @@ from mindroom.coalescing.batch import (
     build_prepared_turn,
     requester_coalescing_key,
 )
-from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
 from mindroom.commands.parsing import CommandType
 from mindroom.config.agent import AgentConfig
@@ -66,14 +67,9 @@ from mindroom.dispatch_source import (
     source_kind_bypasses_coalescing,
 )
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import (
-    AdmissionResult,
-    EventClass,
-    EventKind,
-    JournalEvent,
-    PendingTurnView,
-    PrincipalStore,
-)
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, JournalEvent
+from mindroom.event_journal.store import PrincipalStore
+from mindroom.event_journal.views import PendingTurnView
 from mindroom.hooks import MessageEnvelope
 from mindroom.inbound_turn_normalizer import (
     BatchMediaAttachmentRequest,

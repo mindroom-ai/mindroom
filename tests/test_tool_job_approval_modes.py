@@ -28,15 +28,14 @@ from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.event_journal import (
+from mindroom.event_journal.approval_calls import (
     JOB_ENDED_REASON,
     REPLY_STOPPED_REASON,
     ApprovalCall,
     BackgroundApprovalDecision,
-    EventJournalStore,
-    ToolJobStore,
     tool_job_run_id,
 )
+from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.reply_scope import ReplyRuntime, SpanHandle, SpanSlot, _current_slot
 from mindroom.scheduling.scheduled_tool_calls import unschedulable_reason
@@ -102,7 +101,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.runs import RunRecord
 
 

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.event_journal import ApprovalFailure, DeliveryStage
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.models import DeliveryStage
 from mindroom.reply_lifecycle import ApprovalFailureKind
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.cancellation import CancelSource
-    from mindroom.event_journal import ApprovalContinuation, MatrixDelivery, PrincipalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.reply_lifecycle import SpanOutcome
 
 __all__ = ["cancelled_failure", "prepare_approval_failure", "read_final"]

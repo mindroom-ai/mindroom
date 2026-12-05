@@ -18,22 +18,13 @@ from mindroom.approval.transport import ApprovalMatrixTransport, _offload_oversi
 from mindroom.constants import TURN_RESTRICTIONS_KEY
 from mindroom.custom_tools.contacts import ContactsTools
 from mindroom.entity_resolution import current_entity_id
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalDecision,
-    ApprovalDeliveryView,
-    CallKey,
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-    MatrixDelivery,
-    PrincipalStore,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker, RecoveryOutcome
+from mindroom.event_journal.models import DeliveryStage, EventClass, EventKind, InboundEvent, MatrixDelivery
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+from mindroom.event_journal.views import ApprovalDeliveryView
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.client_session import MindRoomAsyncClient
 from mindroom.matrix.large_messages import content_fits_normal_event

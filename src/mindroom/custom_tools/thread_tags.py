@@ -12,7 +12,7 @@ from mindroom.custom_tools.attachment_helpers import (
     room_access_allowed,
 )
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
-from mindroom.matrix.room_history_reads import RoomThreadsPageError
+from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.thread_tag_vocabulary import (
     format_tag_vocabulary_for_description,
     load_tag_vocabulary_snapshot,

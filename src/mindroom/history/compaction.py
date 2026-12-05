@@ -739,7 +739,6 @@ def iso_utc_now() -> str:
 __all__ = [
     "CompactionKind",
     "ConversationChangedError",
-    "SummaryBudgetExceededError",
     "commit_compaction",
     "compact_running_turn",
     "compact_scope_history",

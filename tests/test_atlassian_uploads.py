@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.attachments.storage import AttachmentRecord
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.oauth.atlassian import AtlassianProduct
     from mindroom.tool_system.runtime_context import ToolRuntimeContext

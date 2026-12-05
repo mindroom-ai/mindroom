@@ -53,7 +53,8 @@ from mindroom.hooks import (
     HookBindings,
     HookRegistry,
 )
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     ModelIdentity,

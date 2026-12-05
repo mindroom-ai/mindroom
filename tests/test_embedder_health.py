@@ -16,14 +16,11 @@ from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.embeddings import embedder_health
+from mindroom.embeddings import embedder_health, health_state
 from mindroom.embeddings import errors as embedding_errors
 from mindroom.embeddings.embedder_health import (
-    EmbedderHealthRecorder,
-    capture_embedder_health_recorder,
     check_embedder_health,
     embedder_in_use,
-    get_embedder_failure,
     handle_embedder_config_reload,
     probe_embedder,
 )
@@ -32,7 +29,12 @@ from mindroom.embeddings.errors import (
     is_embedder_auth_failure_detail,
 )
 from mindroom.embeddings.factory import create_configured_embedder
-from mindroom.embeddings.health_state import reset_embedder_health_generation
+from mindroom.embeddings.health_state import (
+    EmbedderHealthRecorder,
+    capture_embedder_health_recorder,
+    get_embedder_failure,
+    reset_embedder_health_generation,
+)
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.knowledge_test_support import run_refresh_child_in_process
@@ -554,7 +556,7 @@ async def test_stale_probe_result_is_discarded_after_generation_bump(
     def slow_probe(
         _config: Config,
         _runtime_paths: RuntimePaths,
-        _recorder: embedder_health.EmbedderHealthRecorder,
+        _recorder: health_state.EmbedderHealthRecorder,
     ) -> str:
         # A reload lands while this probe is still in flight.
         reset_embedder_health_generation()
@@ -593,12 +595,12 @@ async def test_probe_captures_health_generation_before_thread_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A reload between scheduling and worker execution invalidates all probe writes."""
-    captured_recorders: list[embedder_health.EmbedderHealthRecorder] = []
+    captured_recorders: list[health_state.EmbedderHealthRecorder] = []
 
     def fake_probe(
         _config: Config,
         _runtime_paths: RuntimePaths,
-        recorder: embedder_health.EmbedderHealthRecorder,
+        recorder: health_state.EmbedderHealthRecorder,
     ) -> str:
         captured_recorders.append(recorder)
         recorder.record(EMBEDDER_AUTH_FAILED_DETAIL)

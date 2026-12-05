@@ -19,19 +19,15 @@ import psycopg
 import pytest
 import pytest_asyncio
 
-from mindroom.event_journal import (
-    ApprovalFailure,
-    DeliveryStage,
-    EventJournalStore,
-    legacy_turn_rows,
-    turn_rows,
-    upgrades,
-)
+from mindroom.event_journal import legacy_turn_rows, turn_rows, upgrades
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import (
     import_legacy_ledger_file,
     legacy_summary_sources,
 )
+from mindroom.event_journal.models import DeliveryStage
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind, ReplyState
 from mindroom.response_sources import ResponseSources
 from mindroom.turn_record import PreparedVoiceSource, TurnRecord

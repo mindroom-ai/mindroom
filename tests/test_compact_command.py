@@ -35,8 +35,9 @@ from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentRo
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import AI_RUN_METADATA_KEY, FORK_CONTENT_KEY, MATRIX_EVENT_ID_METADATA_KEY, SKIP_MENTIONS_KEY
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
-from mindroom.event_journal import EventClass, EventKind, InboundEvent, journal
+from mindroom.event_journal import journal
 from mindroom.event_journal.approval_signals import PausedReply
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.history import session_context as session_context_module
 from mindroom.history.runtime import _manual_summary_cap

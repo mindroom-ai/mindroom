@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.custom_tools.todo_poke import MessageCursor
-    from mindroom.event_journal import ConversationCursor
+    from mindroom.event_journal.models import ConversationCursor
 
 __all__ = ["TodoPokeRuntimeCoordinator"]
 

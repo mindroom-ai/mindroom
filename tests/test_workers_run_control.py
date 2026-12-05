@@ -1448,7 +1448,7 @@ async def test_cancel_during_approval_is_deferred_and_approving_the_card_runs_no
     from functools import partial  # noqa: PLC0415
     from unittest.mock import AsyncMock, patch  # noqa: PLC0415
 
-    from mindroom.event_journal import CallKey  # noqa: PLC0415
+    from mindroom.event_journal.approval_calls import CallKey  # noqa: PLC0415
     from mindroom.final_delivery import TurnProgress  # noqa: PLC0415
     from tests.conftest import unwrap_extracted_collaborator  # noqa: PLC0415
     from tests.test_response_runner_focused import (  # noqa: PLC0415

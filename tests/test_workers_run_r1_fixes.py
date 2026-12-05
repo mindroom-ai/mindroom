@@ -22,7 +22,7 @@ from mindroom.agent_cli.turn import ToolKey
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.shell.output_capture import ShellOutputDestination
 from mindroom.shell.runner import ShellRunResult, _launch_failure, run_foreground
-from mindroom.tool_system.catalog import builtin_tool_registry
+from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.sandbox_proxy import WorkerStandIns
 from mindroom.tool_system.worker_proxy_client import WorkerCallCancellation
 from mindroom.workers.models import WorkerHandle

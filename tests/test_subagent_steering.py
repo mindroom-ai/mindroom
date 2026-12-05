@@ -17,13 +17,14 @@ from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.sessions import reserve_subagent_turn
 from mindroom.delegation.steering import STEERING_UNAVAILABLE, steering_channel
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.history.conversation_text import utterances
 from mindroom.history.interrupted_replay import _is_turn_input
 from mindroom.history.mid_turn_compaction import _current_prompt
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message, MessageMeta, is_parent_steering_message
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_parent_steering_message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.execution_authority import JobTool

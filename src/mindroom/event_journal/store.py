@@ -370,7 +370,7 @@ class ToolJobStore:
         )
 
     async def require_ownership(self) -> None:
-        """Raise ``ToolJobOwnershipLostError`` unless this generation still owns every job."""
+        """Raise ``_ToolJobOwnershipLostError`` unless this generation still owns every job."""
         await self._backend.write(
             lambda transaction: tool_jobs.require_ownership(transaction, self._runtime_generation),
         )

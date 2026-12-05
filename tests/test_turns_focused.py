@@ -45,7 +45,9 @@ from mindroom.coalescing.batch import (
     pending_event_addressing,
     requester_coalescing_key,
 )
-from mindroom.coalescing.gate import CoalescingGate, IngressAdmissionClosedError, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.coalescing.ingress_lanes import _IngressAdmissionClosedError
 from mindroom.command_turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from mindroom.commands.parsing import CommandType, command_parser
 from mindroom.config.access import ResponderAccessConfig
@@ -81,23 +83,21 @@ from mindroom.dispatch_source import (
     ScheduledHistoryBudget,
 )
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import (
+from mindroom.event_journal import journal, turn_rows
+from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import (
     ConversationPage,
     DeliveryStage,
     EventClass,
-    EventJournalStore,
     EventKind,
     InboundEvent,
-    PrincipalStore,
     RefreshRequest,
     SemanticConsumer,
-    TurnRecordStore,
     VisibleMessage,
-    journal,
-    turn_rows,
 )
-from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.opening import open_event_journal
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+from mindroom.event_journal.turn_rows import TurnRecordStore
 from mindroom.execution_preparation import _build_unseen_context_messages, render_prepared_messages_text
 from mindroom.hooks import (
     EVENT_MESSAGE_RECEIVED,
@@ -3018,7 +3018,7 @@ async def test_failed_gate_admission_releases_ingress_claim_once(
     monkeypatch.setattr(
         harness.gate,
         "submit_lane_slot",
-        MagicMock(side_effect=IngressAdmissionClosedError),
+        MagicMock(side_effect=_IngressAdmissionClosedError),
     )
 
     obligation_runner = _obligation_runner(
@@ -3030,7 +3030,7 @@ async def test_failed_gate_admission_releases_ingress_claim_once(
     )
     await admit_dispatch_event(obligation_runner, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         await obligation_runner.callbacks.on_message(room, event)
 
     assert len(claims) == 1
@@ -3054,7 +3054,7 @@ async def test_failed_media_admission_remains_a_pending_exact_callback(
     monkeypatch.setattr(
         harness.gate,
         "submit_lane_slot",
-        MagicMock(side_effect=IngressAdmissionClosedError),
+        MagicMock(side_effect=_IngressAdmissionClosedError),
     )
     obligation_runner = _obligation_runner(
         harness,
@@ -3065,7 +3065,7 @@ async def test_failed_media_admission_remains_a_pending_exact_callback(
     )
     await admit_dispatch_event(obligation_runner, room, event, EventKind.MEDIA, EventClass.ACTIONABLE)
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         await obligation_runner.callbacks.on_message(room, event)
 
     assert await obligation_runner.store.is_pending(event.event_id)

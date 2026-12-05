@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
     from mindroom.api.app_state import EmbeddedRuntime
     from mindroom.constants import RuntimePaths
-    from mindroom.oauth import OAuthProvider
+    from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 pytestmark = pytest.mark.usefixtures("enforce_turn_authorization")

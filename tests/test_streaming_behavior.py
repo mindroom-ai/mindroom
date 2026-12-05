@@ -37,7 +37,8 @@ from mindroom.history.interrupted_replay import (
 from mindroom.hooks import MessageEnvelope
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.live_frames.publisher import LivePublisher
-from mindroom.llm.events import ReportedCall, TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, build_edit_event_content, edit_message_result
 from mindroom.matrix.identity import MatrixID
@@ -47,7 +48,16 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
-from mindroom.reply_presentation import Segment, render_body
+from mindroom.reply_presentation import (
+    _CANCELLED_RESPONSE_NOTE,
+    _CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    ProgressPermission,
+    Segment,
+    clean_partial_reply_text,
+    is_interrupted_partial_reply,
+    render_body,
+)
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
@@ -56,11 +66,7 @@ from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import (
     _INTERRUPTED_RESPONSE_NOTE,
     _PROGRESS_PLACEHOLDER,
-    CANCELLED_RESPONSE_NOTE,
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
     PausePresentationError,
-    ProgressPermission,
     StreamCompletion,
     StreamingDeliveryError,
     StreamingPresentation,
@@ -69,9 +75,6 @@ from mindroom.streaming import (
     _flush_phase_boundary_if_needed,
     _queue_delivery_request,
     _StreamingResponse,
-    build_restart_interrupted_body,
-    clean_partial_reply_text,
-    is_interrupted_partial_reply,
     send_streaming_response,
 )
 from mindroom.streaming import _consume_streaming_chunks as _consume_streaming_chunks_impl
@@ -854,7 +857,7 @@ class TestStreamingBehavior:
 
     def test_is_interrupted_partial_reply_detects_terminal_markers(self) -> None:
         """Interrupted partial-reply detection should recognize shared cancelled/error notes."""
-        assert is_interrupted_partial_reply(f"Draft answer\n\n{CANCELLED_RESPONSE_NOTE}")
+        assert is_interrupted_partial_reply(f"Draft answer\n\n{_CANCELLED_RESPONSE_NOTE}")
         assert is_interrupted_partial_reply("Draft answer\n\n**[Response interrupted by an error: boom]**")
         assert is_interrupted_partial_reply("Draft [cancelled]   ")
         assert not is_interrupted_partial_reply("Discuss [error] in this sentence")
@@ -863,13 +866,13 @@ class TestStreamingBehavior:
 
     def test_is_interrupted_partial_reply_recognises_all_three_variants(self) -> None:
         """Interrupted partial-reply detection should recognize every live cancel note."""
-        assert is_interrupted_partial_reply(f"Draft answer\n\n{CANCELLED_RESPONSE_NOTE}")
+        assert is_interrupted_partial_reply(f"Draft answer\n\n{_CANCELLED_RESPONSE_NOTE}")
         assert is_interrupted_partial_reply(f"Draft answer\n\n{_INTERRUPTED_RESPONSE_NOTE}")
-        assert is_interrupted_partial_reply(build_restart_interrupted_body("Draft answer"))
+        assert is_interrupted_partial_reply(f"Draft answer\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}")
 
     def test_clean_partial_reply_text_strips_shared_markers(self) -> None:
         """Shared partial-reply cleanup should normalize cancelled/error/placeholder bodies."""
-        assert clean_partial_reply_text(f"Draft answer\n\n{CANCELLED_RESPONSE_NOTE}") == "Draft answer"
+        assert clean_partial_reply_text(f"Draft answer\n\n{_CANCELLED_RESPONSE_NOTE}") == "Draft answer"
         assert (
             clean_partial_reply_text("Draft answer\n\n**[Response interrupted by an error: boom]**") == "Draft answer"
         )
@@ -894,8 +897,8 @@ class TestStreamingBehavior:
     @pytest.mark.parametrize(
         "body",
         [
-            pytest.param(f"Draft answer\n\n{CANCELLED_RESPONSE_NOTE}", id="user-stop"),
-            pytest.param(build_restart_interrupted_body("Draft answer"), id="restart"),
+            pytest.param(f"Draft answer\n\n{_CANCELLED_RESPONSE_NOTE}", id="user-stop"),
+            pytest.param(f"Draft answer\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}", id="restart"),
             pytest.param(f"Draft answer\n\n{_INTERRUPTED_RESPONSE_NOTE}", id="interrupted"),
         ],
     )
@@ -903,26 +906,15 @@ class TestStreamingBehavior:
         """User-stop, restart, and generic interruption labels collapse to the canonical interrupted replay marker."""
         assert _render_cleaned_interrupted_replay(body) == f"Draft answer\n\n{_INTERRUPTION_SUMMARY}"
 
-    def test_build_restart_interrupted_body_does_not_stack_duplicate_notes(self) -> None:
-        """Repeated restart interruptions must not stack duplicate consecutive restart notes."""
-        once = build_restart_interrupted_body("Draft answer")
-        assert once == f"Draft answer\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}"
-        assert build_restart_interrupted_body(once) == once
-        assert build_restart_interrupted_body(f"{once}\n\n") == once
-        assert build_restart_interrupted_body(RESTART_INTERRUPTED_RESPONSE_NOTE) == RESTART_INTERRUPTED_RESPONSE_NOTE
-
-        custom_once = build_restart_interrupted_body("Draft answer", note=CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE)
-        assert build_restart_interrupted_body(custom_once, note=CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE) == custom_once
-
     def test_clean_partial_reply_text_strips_repeated_trailing_notes(self) -> None:
         """Historical messages with stacked restart notes are cleaned back to the underlying partial text."""
         stacked = (
-            f"Draft answer\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n"
-            f"{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE}"
+            f"Draft answer\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n"
+            f"{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{_CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE}"
         )
         assert clean_partial_reply_text(stacked) == "Draft answer"
         assert (
-            clean_partial_reply_text(f"{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}")
+            clean_partial_reply_text(f"{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}")
             == ""
         )
 

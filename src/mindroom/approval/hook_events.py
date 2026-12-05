@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from mindroom.approval.events import card_approvable
-from mindroom.event_journal import TIMEOUT_REASON
+from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.event_journal.approval_signals import DecidedCard
 from mindroom.hooks import (
     EVENT_APPROVAL_DECIDED,

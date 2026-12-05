@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.thread_export import ThreadExportStats
+    from mindroom.thread_export.models import ThreadExportStats
 
 __all__ = [
     "app",

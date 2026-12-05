@@ -11,19 +11,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mindroom.event_journal import (
-    JOB_ENDED_REASON,
-    ApprovalCardReservation,
-    BackgroundApprovalDecision,
-    CallKey,
-    DeliveryStage,
-    ToolJobExistsError,
-    ToolJobOwnershipLostError,
-    ToolJobSnapshotUpdate,
-    tool_job_run_id,
-)
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, CallKey, tool_job_run_id
+from mindroom.event_journal.approval_cards import ApprovalCardReservation
+from mindroom.event_journal.models import DeliveryStage
 from mindroom.event_journal.schema import TOOL_JOB_METADATA_COLUMNS
+from mindroom.event_journal.tool_jobs import ToolJobExistsError, ToolJobSnapshotUpdate, _ToolJobOwnershipLostError
 from mindroom.tool_jobs.runtime import ToolJobRuntime
 from tests.approval_card_helpers import pending_card, terminal_edit
 from tests.journal_helpers import PlanRecorder, sqlite_plan_database
@@ -32,8 +25,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.store import EventJournalStore
 
 
 @pytest.mark.asyncio
@@ -81,7 +74,7 @@ async def test_a_newer_runtime_fences_the_older_one(journal_database: Callable[[
         older.save("job", '{"status": "completed"}', '{"value": "late"}', approval_end_reason=JOB_ENDED_REASON),
         older.delete("job"),
     ):
-        with pytest.raises(ToolJobOwnershipLostError):
+        with pytest.raises(_ToolJobOwnershipLostError):
             await write
     assert [(job.job_id, job.job_json) for job in await newer.load_all()] == [("job", '{"status": "running"}')]
     assert await newer.load_payload("job") is None
@@ -92,7 +85,7 @@ async def test_a_newer_runtime_fences_the_older_one(journal_database: Callable[[
 @pytest.mark.asyncio
 async def test_writes_need_ownership(journal_store: EventJournalStore) -> None:
     """A runtime that never took ownership cannot write."""
-    with pytest.raises(ToolJobOwnershipLostError, match=r"Another tool job runtime took over this journal\."):
+    with pytest.raises(_ToolJobOwnershipLostError, match=r"Another tool job runtime took over this journal\."):
         await journal_store.tool_jobs("unowned").accept("job", "{}")
 
 
@@ -189,7 +182,7 @@ async def test_save_many_updates_atomically_respects_ownership_and_denies_ended_
         ToolJobSnapshotUpdate("job-a", '{"status": "completed", "consumed": true}', '{"value": "a"}', JOB_ENDED_REASON),
         ToolJobSnapshotUpdate("job-b", '{"status": "awaiting_approval"}', None, None),
     )
-    with pytest.raises(ToolJobOwnershipLostError):
+    with pytest.raises(_ToolJobOwnershipLostError):
         await older.save_many(updates)
     assert [(job.job_id, job.job_json) for job in await newer.load_all()] == [
         ("job-a", '{"status": "running"}'),
