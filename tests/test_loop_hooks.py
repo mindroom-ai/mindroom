@@ -42,6 +42,7 @@ from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationGate
+from mindroom.providers import registry as provider_registry
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
@@ -49,7 +50,7 @@ from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.teams.members import BuiltTeam
 from mindroom.tool_jobs.execution import JobActor
 from mindroom.tool_system.context_scope import detached_requester_context
-from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, live_config_context
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
+    from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_system.invocation import ToolCall, ToolNext
@@ -333,6 +335,54 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
     assert scopes == expected
     assert native_scopes == expected
     assert native_session_runs == [[stored_run], []]
+
+
+@pytest.mark.asyncio
+async def test_participation_builds_judgment_model_from_live_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reply model stays pinned while the judgment-purpose provider uses the reloaded ID."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {"ai_policy": {"default": ["local"]}, "models": {"default": {"provider": "synthetic", "id": "old"}}},
+    )
+    model = ScriptedModel([answer("old reply model")])
+    build = _agent_build(model)
+    turn = HookTurn(
+        config=config,
+        runtime_paths=paths,
+        model_name="default",
+        storage=None,
+        replay_plan=None,
+        prompt_id=None,
+    )
+    gate = ParticipationGate()
+    hooks = agent_loop_hooks(build, turn, participation=gate)
+    live = config.model_copy(update={"models": {"default": config.models["default"].model_copy(update={"id": "new"})}})
+    judge = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
+    built: list[tuple[str, str]] = []
+
+    def build_model(
+        cfg: Config,
+        _paths: RuntimePaths,
+        alias: str,
+        *,
+        purpose: str,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ScriptedModel:
+        assert execution_identity is None
+        built.append((cfg.models[alias].id, purpose))
+        return judge
+
+    monkeypatch.setattr(provider_registry, "build_model_provider", build_model)
+    with live_config_context(lambda: live):
+        _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
+
+    assert built == [("new", "judgment")]
+    assert gate.approved
+    assert len(judge.requests) == 1
+    assert record.content == "old reply model"
 
 
 def _batch(call_id: str, *, answered: bool) -> list[Message]:

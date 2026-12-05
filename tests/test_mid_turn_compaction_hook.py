@@ -17,13 +17,20 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.types import ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
+from mindroom.llm.usage import MessageMetrics
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.providers import registry as provider_registry
 from mindroom.providers.openai.responses_wire import ResponsesWire, _responses_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.run_storage import RunStorage
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -223,6 +230,110 @@ def _run_local_hook(
         turn_recorder=None,
         compact_context_available=compact_context_available,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["local-fold", "scoped-fold", "enable", "disable", "remove-alias", "explicit-window"],
+)
+async def test_mid_turn_fold_resolves_the_reloaded_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Reload during a tool call, before the next request needs a fold."""
+    window = None if change in {"enable", "explicit-window"} else 48_000 if change.endswith("fold") else 8_000
+    compaction = CompactionConfig(reserve_tokens=500, fallback_model="backup")
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=compaction,
+        models={
+            "default": ModelConfig(provider="openai", id="reply"),
+            "local": ModelConfig(provider="openai", id="old-primary", context_window=window),
+            "backup": ModelConfig(provider="openai", id="old-backup", context_window=48_000),
+        },
+    )
+    models = {
+        **config.models,
+        "local": config.models["local"].model_copy(
+            update={"id": "new-primary", "context_window": None if change == "explicit-window" else 8_000},
+        ),
+        "backup": config.models["backup"].model_copy(update={"id": "new-backup"}),
+    }
+    if change == "remove-alias":
+        del models["local"]
+    defaults = config.defaults
+    if change == "disable":
+        defaults = defaults.model_copy(update={"compaction": CompactionConfig(enabled=False, reserve_tokens=500)})
+    reloaded = config.model_copy(update={"models": models, "defaults": defaults})
+    current = config
+
+    def reload_config() -> str:
+        """Publish the new config and produce a tool result large enough to fold."""
+        nonlocal current
+        current = reloaded
+        return probe()
+
+    refused = ModelSafeguardRefusal(provider="fake", usage=MessageMetrics())
+    primary, backup = summary_model(refused), summary_model(default="BACKUP SUMMARY")
+    built: list[str] = []
+
+    def build(cfg: Config, _paths: RuntimePaths, alias: str) -> ModelProvider:
+        built.append(cfg.models[alias].id)
+        return primary if alias == "local" else backup
+
+    monkeypatch.setattr(provider_registry, "build_model_provider", build)
+    model = ScriptedModel([calls(tool_call("reload_config", "reload")), answer("done")])
+    scope = replace(TEST_AGENT_SCOPE, scope_id="synthetic") if change == "explicit-window" else TEST_AGENT_SCOPE
+    settings = config.resolve_scope("test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=settings,
+        active_model_name="local",
+        active_context_window=8_000 if change == "explicit-window" else None,
+    )
+    storage = replay = None
+    if change == "scoped-fold":
+        store = create_session_storage("test_agent", config, paths, execution_identity=None)
+        storage = RunStorage(store=store, session=_session("session-1"), scope=scope)
+        replay = ResolvedReplayPlan(mode="configured", estimated_tokens=0, add_history_to_context=True)
+    hook = mid_turn_compaction_hook(
+        config=config,
+        runtime_paths=paths,
+        scope=scope,
+        model_name="local",
+        model=model,
+        history_settings=settings,
+        storage=storage,
+        replay_plan=replay,
+        prompt_id=None,
+        lifecycle=None,
+        turn_recorder=None,
+        inputs=inputs,
+    )
+    with live_config_context(lambda: current):
+        await collect(
+            run_agent(
+                spec(model, toolkit(reload_config)),
+                [Message(role="user", content="Do the task")],
+                ctx=context(),
+                hooks=LoopHooks(before_request=(hook,)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    summaries = [message.content for message in model.requests[1].messages if is_compaction_summary(message)]
+    if change == "disable":
+        assert not built
+        assert not summaries
+    else:
+        prefix = "old" if change == "remove-alias" else "new"
+        assert built == [f"{prefix}-primary", f"{prefix}-backup"]
+        assert len(primary.requests) == 1
+        assert backup.requests
+        assert "BACKUP SUMMARY" in str(summaries)
 
 
 @pytest.mark.asyncio

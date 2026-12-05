@@ -1727,6 +1727,7 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
+    "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_hooks",
     "mindroom.usage.storage",
     "mindroom.custom_tools.read_tool_output",
@@ -15649,6 +15650,7 @@ visibility = [
 [[modules]]
 path = "mindroom.mid_turn_judgment"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.config.judgment",
     "mindroom.judgment.evaluator",
@@ -16283,6 +16285,7 @@ depends_on = [
     "mindroom.logging_config",
     "mindroom.history.context_gauge",
     "mindroom.session_storage.summary_rows",
+    "mindroom.tool_system.runtime_context",
 ]
 visibility = [
     "mindroom.ai",
@@ -18441,6 +18444,7 @@ depends_on = [
     "mindroom.tool_system.authoring",
     "mindroom.logging_config",
     "mindroom.tool_system.context_scope",
+    "mindroom.tool_system.runtime_context",
 ]
 
 [[modules]]

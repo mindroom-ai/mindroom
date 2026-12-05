@@ -51,6 +51,7 @@ from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
+from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 
@@ -278,7 +279,7 @@ def _loop_hooks(
         async def judgment_model() -> ModelProvider:
             return await asyncio.to_thread(
                 provider_registry.build_model_provider,
-                turn.config,
+                live_runtime_config() or turn.config,
                 turn.runtime_paths,
                 turn.model_name,
                 execution_identity=turn.execution_identity,

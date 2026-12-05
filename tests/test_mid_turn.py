@@ -48,6 +48,7 @@ from mindroom.mid_turn import (
 )
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
+from mindroom.providers import registry as provider_registry
 from mindroom.redaction import redact_sensitive_text
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator, _Conversation
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -86,6 +87,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.constants import RuntimePaths
     from mindroom.judgment.client import JudgmentClient
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.session_storage.store import ConversationStore
@@ -270,6 +272,54 @@ def test_mid_turn_follows_only_the_configured_agent(tmp_path: Path, room: str, a
         has_media=False,
     )
     assert (gate is not None) is (agent == "helper")
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An already-bound gate uses a new model ID, then abstains when judgment is disabled."""
+    config = Config.model_validate(
+        {
+            "models": {"default": {"provider": "synthetic", "id": "old-judge"}},
+            "judgments": {"default": {"provider": "llm", "model": "default"}},
+            "defaults": {"mid_turn": {}},
+            "agents": {"test_agent": {"display_name": "Test"}},
+        },
+    )
+    current = config
+    old = ScriptedModel([answer('{"decision": false}')])
+    new = ScriptedModel([answer('{"decision": true}')])
+    providers = {"old-judge": old, "new-judge": new}
+
+    def build(cfg: Config, _paths: RuntimePaths, alias: str, *, purpose: str) -> ScriptedModel:
+        assert purpose == "judgment"
+        return providers[cfg.models[alias].id]
+
+    monkeypatch.setattr(provider_registry, "build_model_provider", build)
+    gate = create_mid_turn_gate(
+        config,
+        test_runtime_paths(tmp_path),
+        request_envelope(),
+        prompt="Do the task",
+        has_media=False,
+        config_provider=lambda: current,
+    )
+    assert gate is not None
+    assert await gate.decide((QueuedMessage("$first", "Thanks"),), current=lambda: True) is MidTurnOutcome.WAIT
+    # Let the completed provider build's capacity-release callback run before the next decision.
+    await asyncio.sleep(0)
+    current = config.model_copy(
+        update={"models": {"default": config.models["default"].model_copy(update={"id": "new-judge"})}},
+    )
+    assert await gate.decide((QueuedMessage("$second", "Stop"),), current=lambda: True) is MidTurnOutcome.CANNOT_WAIT
+    await asyncio.sleep(0)
+    current = current.model_copy(update={"defaults": config.defaults.model_copy(update={"mid_turn": None})})
+    assert (
+        await gate.decide((QueuedMessage("$third", "Use another file"),), current=lambda: True) is MidTurnOutcome.PAUSE
+    )
+    assert len(old.requests) == len(new.requests) == 1
 
 
 @pytest.mark.parametrize(

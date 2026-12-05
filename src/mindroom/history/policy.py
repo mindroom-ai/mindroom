@@ -113,6 +113,7 @@ def _resolve_history_execution_plan(
         compaction_context_window=compaction_context_window,
         active_model_name=active_model_name,
         fit_limit_tokens=fit_limit_tokens,
+        active_context_window=effective_active_window,
     )
 
 

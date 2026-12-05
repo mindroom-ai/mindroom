@@ -11,6 +11,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -72,12 +73,13 @@ class CompactContextTools(Toolkit):
         )
         room_id = runtime_context.room_id if runtime_context is not None else None
         thread_id = runtime_context.resolved_thread_id if runtime_context is not None else None
+        config = live_runtime_config() or self._config
 
         compaction_requests = call.context.compaction_requests if call is not None else None
         if compaction_requests is not None:
             plan = resolve_manual_compaction_plan(
                 scope,
-                self._config,
+                config,
                 self._runtime_paths,
                 room_id,
                 thread_id,
@@ -96,7 +98,7 @@ class CompactContextTools(Toolkit):
             agent_name=self._agent_name,
             session_id=session_id,
             runtime_paths=self._runtime_paths,
-            config=self._config,
+            config=config,
             execution_identity=self._execution_identity,
             active_model_name=active_model_name,
             room_id=room_id,

@@ -399,6 +399,8 @@ class ResolvedHistoryExecutionPlan:
     compaction_context_window: int | None = None
     active_model_name: str = ""
     fit_limit_tokens: int | None = None
+    # The active model's window before any replay cap or reserve, including an explicit turn override.
+    active_context_window: int | None = None
 
 
 @dataclass(frozen=True)

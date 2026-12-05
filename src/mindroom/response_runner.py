@@ -285,6 +285,7 @@ def _mid_turn_for_request(
     runtime_paths: RuntimePaths,
     *,
     on_defer: Callable[[str, str], Awaitable[None]] | None,
+    config_provider: Callable[[], Config] | None = None,
 ) -> MidTurnGate | None:
     """Treat deferred attachment registration as incomplete judgment context too."""
     has_media = request.has_media
@@ -295,6 +296,7 @@ def _mid_turn_for_request(
         prompt=request.prompt,
         has_media=has_media,
         on_defer=on_defer,
+        config_provider=config_provider,
     )
     if gate is None:
         return None
@@ -616,6 +618,7 @@ class ResponseRunner:
             self.deps.runtime_paths,
             # A contact turn shows only its 👀, never a deferral's reaction on the other side's message.
             on_defer=None if request.contact is not None else acknowledge_deferred,
+            config_provider=lambda: self.deps.runtime.config,
         )
 
     async def _run_locked_response_lifecycle(

@@ -9,12 +9,18 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
-from mindroom.constants import AI_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY, PRIOR_USAGE_RUN_METADATA_KEY
+from mindroom.constants import (
+    AI_RUN_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+    ROUTER_AGENT_NAME,
+)
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
     ConversationChangedError,
@@ -60,6 +66,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
+from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
 
 if TYPE_CHECKING:
@@ -113,7 +120,8 @@ class _MidTurnCompaction:
     runtime_paths: RuntimePaths
     scope: HistoryScope
     model: ModelProvider
-    policy: _Policy | None
+    model_name: str
+    initial_inputs: HistoryPreparationInputs
     storage: RunStorage | None
     replay_plan: ResolvedReplayPlan | None
     prompt_id: str | None
@@ -126,6 +134,56 @@ class _MidTurnCompaction:
     # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
+    _initial_policy: _Policy | None = field(init=False)
+    _cached_config: Config = field(init=False)
+    _cached_policy: tuple[Config, _Policy | None] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._initial_policy = self._policy_for(self.initial_inputs)
+        self._cached_config = self.config
+        self._cached_policy = self.config, self._initial_policy
+
+    @cached_property
+    def _sizer(self) -> RequestSizer:
+        # Usage anchoring must match the provider that sent the turn's requests, not a reloaded model route.
+        return request_sizer(self.model, self.config, self.model_name)
+
+    def _policy_for(self, inputs: HistoryPreparationInputs) -> _Policy | None:
+        plan = inputs.execution_plan
+        if not plan.text_compaction_available:
+            return None
+        return _Policy(inputs=inputs, limit=plan.limit_tokens, fit_limit=plan.fit_limit_tokens, sizer=self._sizer)
+
+    def resolve_live_policy(self) -> tuple[Config, _Policy | None]:
+        """Keep the helper's model and policy together for one request, resolving again only on reload."""
+        config = live_runtime_config() or self.config
+        if config is self._cached_config:
+            return self._cached_policy
+
+        if config is self.config:
+            policy = self.config, self._initial_policy
+        else:
+            scope_id = self.scope.scope_id
+            settings = self.initial_inputs.history_settings
+            configured = config.agents if self.scope.kind == "agent" else config.teams
+            if scope_id == ROUTER_AGENT_NAME or scope_id in configured:
+                settings = config.resolve_scope(scope_id).history_settings
+            inputs = resolve_history_preparation_inputs(
+                config=config,
+                history_settings=settings,
+                active_model_name=self.model_name,
+                active_context_window=config.get_model_context_window(self.model_name)
+                or self.initial_inputs.execution_plan.active_context_window,
+            )
+            plan = inputs.execution_plan
+            # The alias of the running model can disappear on reload while the turn still uses it.
+            policy = (
+                (self.config, self._initial_policy)
+                if plan.text_compaction_available and plan.compaction_model_name not in config.models
+                else (config, self._policy_for(inputs))
+            )
+        self._cached_config, self._cached_policy = config, policy
+        return policy
 
     def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
         # A member's compact_context call compacts the team leader's request, not its own.
@@ -211,30 +269,20 @@ def mid_turn_compaction_hook(
 
     A fold lands in the scope of ``storage`` when the run's requests replay its stored history under ``replay_plan``;
     ``lifecycle`` shows the fold through the reply's notices and ``turn_recorder`` records the folded calls for an
-    interrupted record. Resolves compaction policy and sizer once for the run attempt.
+    interrupted record. Refreshes the compaction policy after a config reload without changing the request sizer.
     """
     resolved = inputs or resolve_history_preparation_inputs(
         config=config,
         history_settings=history_settings,
         active_model_name=model_name,
     )
-    plan = resolved.execution_plan
-    policy = (
-        _Policy(
-            inputs=resolved,
-            limit=plan.limit_tokens,
-            fit_limit=plan.fit_limit_tokens,
-            sizer=request_sizer(model, config, plan.active_model_name or model_name),
-        )
-        if plan.text_compaction_available
-        else None
-    )
     compaction = _MidTurnCompaction(
         config=config,
         runtime_paths=runtime_paths,
         scope=scope,
         model=model,
-        policy=policy,
+        model_name=resolved.execution_plan.active_model_name or model_name,
+        initial_inputs=resolved,
         storage=storage,
         replay_plan=replay_plan,
         prompt_id=prompt_id,
@@ -340,6 +388,7 @@ async def _size_request_if_compaction_due(
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
+    active_config, policy = compaction.resolve_live_policy()
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
@@ -347,7 +396,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
     requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
-    if (compaction.stopped and not requested) or (policy := compaction.policy) is None:
+    if (compaction.stopped and not requested) or policy is None:
         return
     if not requested and (not policy.inputs.execution_plan.automatic_compaction or policy.limit is None):
         return
@@ -374,6 +423,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             lambda rewritten: compaction.model.request_tokens(
                 replace(state.request(rewritten), native_compaction=None),
             ),
+            active_config=active_config,
             hook_mode=hook_mode,
             focus=focus,
         )
@@ -526,6 +576,7 @@ async def _summarize(
     live_request: ModelRequest,
     size_request: Callable[[list[Message]], int],
     *,
+    active_config: Config,
     hook_mode: CompactionMode = "auto",
     focus: str | None = None,
 ) -> _Fold | None:
@@ -553,7 +604,7 @@ async def _summarize(
                 load_summarizer(
                     inputs.execution_plan,
                     inputs.history_settings,
-                    config=compaction.config,
+                    config=active_config,
                     runtime_paths=compaction.runtime_paths,
                     session_id=record.session_id or "",
                     scope=compaction.scope,
@@ -630,6 +681,7 @@ async def _summarize(
             request_tokens,
             live_request,
             size_request,
+            active_config=active_config,
             store=store,
             session=session,
             max_summary_tokens=None if policy.limit is None else policy.limit - kept_tokens,
@@ -686,6 +738,7 @@ async def _compact_scope(
     live_request: ModelRequest,
     size_request: Callable[[list[Message]], int],
     *,
+    active_config: Config,
     store: ConversationStore,
     session: ConversationSession,
     max_summary_tokens: int | None,
@@ -759,7 +812,7 @@ async def _compact_scope(
                 summarizer=load_summarizer(
                     plan,
                     inputs.history_settings,
-                    config=compaction.config,
+                    config=active_config,
                     runtime_paths=compaction.runtime_paths,
                     session_id=session.session_id,
                     scope=scope,
