@@ -1,5 +1,7 @@
 # ruff: noqa: D100, B018, F821
 # Names vulture would otherwise report as unused (tests/test_vulture_whitelist.py keeps every entry needed); each comment names where vulture reported it.
+_.__dir__  # PEP 562 module hook (src/mindroom/__init__.py)
+_.__getattr__  # PEP 562 module hook (src/mindroom/__init__.py)
 _._canonical_tool_tags  # Pydantic field validator (src/mindroom/config/ai_policy.py)
 _._require_restrictions  # Pydantic model validator (src/mindroom/config/ai_policy.py)
 _.validate_personal_rooms  # Pydantic model validator (src/mindroom/config/main.py)
