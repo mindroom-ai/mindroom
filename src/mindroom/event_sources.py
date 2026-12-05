@@ -65,7 +65,7 @@ class EventSourceInactiveError(RuntimeError):
 
 
 class _EventSourceEmitHandler(Protocol):
-    """Async fan-out callback implemented by ReactiveTriggerService.emit_event."""
+    """Async fan-out callback implemented by ReactiveTriggerService._emit_event."""
 
     async def __call__(
         self,

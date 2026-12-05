@@ -24,23 +24,24 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.event_journal.models import DeliveryStage
 from mindroom.final_delivery import Cancelled
 from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.history.types import CompactionLifecycleStart
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LIVE_EVENT_TYPE, LiveDocs, fitted_tools
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import LiveSendOutcome, frame_fits
-from mindroom.llm.events import ReasoningDelta, ReportedCall, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import ReportedCall, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.provider import TextDelta as ProviderTextDelta
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
-from mindroom.reply_presentation import Presentation, Segment, after_restart, render_body
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER, Presentation, Segment, after_restart, render_body
 from mindroom.reply_scope import current_span
 from mindroom.streaming import (
-    PROGRESS_PLACEHOLDER,
     StreamCompletion,
     StreamingLifecycleSuspensionError,
     _StreamingResponse,
@@ -68,7 +69,7 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 _ROOM_ID = "!room:localhost"
 
@@ -1310,7 +1311,7 @@ async def test_ticks_of_an_unchanged_reply_render_its_markdown_once(
 ) -> None:
     """Each 100 ms tick builds the reply's live state, so an unchanged reply reuses its rendered Markdown."""
     rendered: list[str] = []
-    render = streaming_module.visible_markdown
+    render = visible_markdown
 
     def counting(
         config: Config,

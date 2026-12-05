@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
-from mindroom.memory import ConversationRef, entrypoint_snapshot_path
-from mindroom.memory import _entrypoint_snapshots as snapshots
+from mindroom.memory import entrypoint_snapshots as snapshots
+from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
 
 MEMORY = Path("/workspace/MEMORY.md")
 HOUR = 3600

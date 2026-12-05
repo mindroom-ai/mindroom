@@ -20,8 +20,8 @@ import pytest
 from pydantic import TypeAdapter
 
 import mindroom.knowledge.rerank as rerank_module
-import mindroom.memory._file_backend as file_backend_module
 import mindroom.memory._semantic_file_search as semantic_file_search
+import mindroom.memory.file_backend as file_backend_module
 import mindroom.memory.functions as memory_functions
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeRerankerConfig, RerankerConfig
@@ -33,17 +33,18 @@ from mindroom.knowledge.file_memory_knowledge import resolve_file_memory_knowled
 from mindroom.knowledge.read_protocol import DISTANCE_KEY, SearchHit
 from mindroom.knowledge.utils import KnowledgeBaseAccessResolution
 from mindroom.knowledge.vector_store import KnowledgeCollection, StoredRow
-from mindroom.memory import ConversationRef, MemoryPromptParts
-from mindroom.memory import add_agent_memory as public_add_agent_memory
-from mindroom.memory import build_memory_prompt_parts as public_build_memory_prompt_parts
-from mindroom.memory import delete_agent_memory as public_delete_agent_memory
-from mindroom.memory import get_agent_memory as public_get_agent_memory
-from mindroom.memory import list_all_agent_memories as public_list_all_agent_memories
-from mindroom.memory import search_agent_memories as public_search_agent_memories
-from mindroom.memory import store_conversation_memory as public_store_conversation_memory
-from mindroom.memory import update_agent_memory as public_update_agent_memory
-from mindroom.memory._file_backend import FileMemoryBackend
-from mindroom.memory._shared import MemoryNotFoundError
+from mindroom.memory.entrypoint_snapshots import ConversationRef
+from mindroom.memory.file_backend import FileMemoryBackend
+from mindroom.memory.functions import MemoryPromptParts
+from mindroom.memory.functions import add_agent_memory as public_add_agent_memory
+from mindroom.memory.functions import build_memory_prompt_parts as public_build_memory_prompt_parts
+from mindroom.memory.functions import delete_agent_memory as public_delete_agent_memory
+from mindroom.memory.functions import get_agent_memory as public_get_agent_memory
+from mindroom.memory.functions import list_all_agent_memories as public_list_all_agent_memories
+from mindroom.memory.functions import search_agent_memories as public_search_agent_memories
+from mindroom.memory.functions import store_conversation_memory as public_store_conversation_memory
+from mindroom.memory.functions import update_agent_memory as public_update_agent_memory
+from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.prompt_templates import render_prompt_template
 from mindroom.prompts import PROMPT_DEFAULTS
 from mindroom.timing import timing_scope
@@ -767,7 +768,7 @@ async def test_file_backend_semantic_search_reads_daily_memory_root(storage_path
     (workspace / "memory" / "2026-06-02.md").write_text("Bas prefers small precise plans.\n", encoding="utf-8")
     (workspace / "MEMORY.md").write_text("Entrypoint should not be indexed by default.\n", encoding="utf-8")
 
-    with patch("mindroom.memory._file_backend.search_semantic_file_memories") as semantic_search:
+    with patch("mindroom.memory.file_backend.search_semantic_file_memories") as semantic_search:
         semantic_search.return_value = [
             {
                 "id": "semantic:memory/2026-06-02.md:0",
@@ -793,7 +794,7 @@ async def test_semantic_search_ids_are_read_only_crud_locators(config: Config) -
     semantic_id = "semantic:memory/notes.md:1"
 
     with patch(
-        "mindroom.memory._file_backend.search_semantic_file_memories",
+        "mindroom.memory.file_backend.search_semantic_file_memories",
         return_value=[
             {
                 "id": semantic_id,
@@ -846,7 +847,7 @@ async def test_file_backend_semantic_search_falls_back_to_keyword_on_index_error
     await add_agent_memory("Keyword fallback memory", "general", config)
 
     with patch(
-        "mindroom.memory._file_backend.search_semantic_file_memories",
+        "mindroom.memory.file_backend.search_semantic_file_memories",
         side_effect=RuntimeError("embedder offline"),
     ):
         outcome = await public_search_agent_memories(
@@ -878,7 +879,7 @@ async def test_file_backend_cold_failed_index_degrades_instead_of_healthy_fallba
     custom_note.write_text("Custom semantic-only path.\n", encoding="utf-8")
 
     with patch(
-        "mindroom.memory._file_backend.search_semantic_file_memories",
+        "mindroom.memory.file_backend.search_semantic_file_memories",
         side_effect=semantic_file_search.SemanticFileMemoryIndexUnavailableError(
             "Semantic file-memory index is not ready",
             degraded_reason="embedder authentication failed (HTTP 401)",
@@ -908,7 +909,7 @@ async def test_prompt_parts_carry_degradation_notice_with_keyword_matches(
     await add_agent_memory("Keyword fallback memory", "general", config)
 
     with patch(
-        "mindroom.memory._file_backend.search_semantic_file_memories",
+        "mindroom.memory.file_backend.search_semantic_file_memories",
         side_effect=RuntimeError("embedder offline"),
     ):
         prompt_parts = await public_build_memory_prompt_parts(
@@ -1449,7 +1450,7 @@ async def test_file_backend_private_semantic_search_uses_requester_root(
     with (
         detached_tool_scope(identity),
         patch(
-            "mindroom.memory._file_backend.search_semantic_file_memories",
+            "mindroom.memory.file_backend.search_semantic_file_memories",
         ) as semantic_search,
     ):
         semantic_search.return_value = [
@@ -2341,7 +2342,7 @@ def test_daily_file_date_follows_the_agent_timezone(
     config.agents["general"].timezone = agent_timezone
     instant = datetime(2026, 3, 20, 23, 30, tzinfo=UTC)
 
-    with patch("mindroom.memory._file_backend.datetime") as mock_datetime:
+    with patch("mindroom.memory.file_backend.datetime") as mock_datetime:
         mock_datetime.now.side_effect = instant.astimezone
         append_agent_daily_memory("Daily note", "general", config)
 
@@ -2546,7 +2547,7 @@ async def test_only_edits_of_the_agents_own_memory_refresh_its_semantic_index(
     config.teams = {"pair": MockTeamConfig(agents=["general", "calculator"])}
     refreshed: list[str] = []
     monkeypatch.setattr(
-        "mindroom.memory._file_backend.schedule_semantic_file_memory_refresh",
+        "mindroom.memory.file_backend.schedule_semantic_file_memory_refresh",
         lambda **kwargs: refreshed.append(str(kwargs["scope_user_id"])),
     )
     await store_conversation_memory("Quarterly metrics reviewed", ["general", "calculator"], "session", config)

@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom import response_lifecycle
 from mindroom.bot import AgentBot
 from mindroom.cancellation import (
     current_task_is_process_shutdown,
@@ -46,6 +45,7 @@ from mindroom.hooks import (
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.message_target import MessageTarget
+from mindroom.post_response_effects import apply_post_response_effects
 from mindroom.prompt_message_tags import render_msg_tag
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_sources import Owned
@@ -908,7 +908,7 @@ async def test_generate_team_response_helper_streaming_emits_session_started_aft
     with (
         patch(
             "mindroom.response_lifecycle.apply_post_response_effects",
-            new=AsyncMock(wraps=response_lifecycle.apply_post_response_effects),
+            new=AsyncMock(wraps=apply_post_response_effects),
         ) as effects,
         patch("mindroom.response_runner.should_use_streaming", new=AsyncMock(return_value=True)),
         patch(
@@ -1042,7 +1042,7 @@ async def test_generate_team_response_helper_persists_interrupted_history_when_s
     with (
         patch(
             "mindroom.response_lifecycle.apply_post_response_effects",
-            new=AsyncMock(wraps=response_lifecycle.apply_post_response_effects),
+            new=AsyncMock(wraps=apply_post_response_effects),
         ) as effects,
         patch("mindroom.response_runner.should_use_streaming", new=AsyncMock(return_value=True)),
         patch(
@@ -1601,7 +1601,7 @@ async def test_generate_team_response_helper_streaming_emits_session_started_aft
     with (
         patch(
             "mindroom.response_lifecycle.apply_post_response_effects",
-            new=AsyncMock(wraps=response_lifecycle.apply_post_response_effects),
+            new=AsyncMock(wraps=apply_post_response_effects),
         ) as effects,
         patch.object(
             LockedTurns,

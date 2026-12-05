@@ -13,7 +13,7 @@ from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.delegation.execution import answered_delegation_calls
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import DELEGATION_STATE_KEY, DelegationState, child_execution_identity
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt
 from mindroom.session_storage.agent_storage import create_session_storage

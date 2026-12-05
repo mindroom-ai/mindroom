@@ -27,7 +27,7 @@ from mindroom.dispatch_source import (
     MESSAGE_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.final_delivery import (
     AwaitingApproval,
     FinalDeliveryOutcome,
@@ -70,10 +70,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Sequence
 
     from mindroom.bot import AgentBot
-    from mindroom.coalescing.gate import ReadyPendingEvent
+    from mindroom.coalescing.cleanup import ReadyPendingEvent
     from mindroom.config.knowledge import KnowledgeBaseConfig
     from mindroom.conversation_resolver import MessageContext
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.inbound_turn_normalizer import DispatchPayload
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.media_inputs import MediaInputs

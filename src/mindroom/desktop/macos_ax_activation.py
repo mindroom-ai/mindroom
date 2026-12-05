@@ -98,7 +98,7 @@ class AXEnablementTracker:
             _flipped={},
         )
 
-    def is_chromium_or_electron(self, application: object, app_id: str) -> bool:
+    def _is_chromium_or_electron(self, application: object, app_id: str) -> bool:
         """Return whether ``application`` is a known Chromium/Electron app or embeds Electron/CEF frameworks."""
         pid = _application_pid(application)
         launch_date = _application_launch_date(application)
@@ -134,7 +134,7 @@ class AXEnablementTracker:
         launch_date = _application_launch_date(application)
         if pid in self.enabled_pids and self.enabled_pids[pid] == launch_date:
             return False
-        chromium_electron = self.is_chromium_or_electron(application, app_id)
+        chromium_electron = self._is_chromium_or_electron(application, app_id)
         if not chromium_electron and not allow_unlisted_probe:
             return False
         app_element = services.AXUIElementCreateApplication(pid)

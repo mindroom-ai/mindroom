@@ -20,7 +20,8 @@ from mindroom.config.models import CompactionConfig
 from mindroom.history.replay import scope_visible_runs
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, NativeCompactionReplay, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.native_compaction import replay_basis, request_replay_basis

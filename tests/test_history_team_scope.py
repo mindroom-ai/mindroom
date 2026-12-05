@@ -17,6 +17,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.execution_preparation import prepare_bound_team_run_context, render_prepared_messages_text
+from mindroom.history.runtime import prepare_scope_history
 from mindroom.history.session_context import (
     ScopeSessionContext,
     load_bound_scope_session,
@@ -193,7 +194,7 @@ async def test_the_team_turn_frames_its_requests_with_the_leader_prompt_and_ever
     leader = ScriptedModel([answer("ok")])
     built = _build_pair(config, runtime_paths, monkeypatch, configured_team_name="pair", leader=leader)
     sized: dict[str, Any] = {}
-    real_prepare = execution_preparation.prepare_scope_history
+    real_prepare = prepare_scope_history
 
     async def capture_prepare(**kwargs: Any) -> Any:  # noqa: ANN401
         sized["frame"] = kwargs["frame"]

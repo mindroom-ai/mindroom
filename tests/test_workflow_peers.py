@@ -20,7 +20,6 @@ from mindroom import workflow as workflow_sdk
 from mindroom.agents import create_agent
 from mindroom.api.listener import serve_listener
 from mindroom.approval import manager as approval_manager
-from mindroom.approval.manager import BackgroundApprovalDecision
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.custom_tools.workflow import WorkflowTools
@@ -33,7 +32,7 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.state import DelegationChild, child_execution_identity
-from mindroom.event_journal import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, BackgroundApprovalDecision
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TurnCompleted
 from mindroom.orchestration import tool_job_runtime as coordinator_module

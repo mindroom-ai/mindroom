@@ -6,6 +6,12 @@ import asyncio
 import os
 from typing import TYPE_CHECKING, Any
 
+from mindroom.browser.destination_proxy import (
+    PROXIED_WEBRTC_ONLY_ARG,
+    RELAY_ONLY_PROXY_BYPASS,
+    BrowserDestinationProxy,
+    browser_egress,
+)
 from mindroom.browser.fetch_guard import continue_or_abort_browser_fetch
 from mindroom.logging_config import get_logger
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
@@ -21,12 +27,6 @@ from mindroom.tool_system.declarations import (
     bool_config_field,
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.worker_computer.browser_proxy import (
-    PROXIED_WEBRTC_ONLY_ARG,
-    RELAY_ONLY_PROXY_BYPASS,
-    BrowserDestinationProxy,
-    browser_egress,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Callable

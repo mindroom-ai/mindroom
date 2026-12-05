@@ -70,7 +70,7 @@ def _knowledge(reranker: Reranker | None, *indexes: _Index) -> AgentKnowledge:
 def _serve(monkeypatch: pytest.MonkeyPatch, respond: Callable[[httpx.Request], httpx.Response]) -> None:
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        rerank_module.httpx,
+        httpx,
         "AsyncClient",
         lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
     )

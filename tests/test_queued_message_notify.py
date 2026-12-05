@@ -28,7 +28,8 @@ from mindroom.coalescing.batch import (
     active_follow_up_coalescing_key,
     build_prepared_turn,
 )
-from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
 from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig
@@ -48,7 +49,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import (
     Cancelled,
     Completed,
@@ -65,8 +66,9 @@ from mindroom.hooks import MessageEnvelope
 from mindroom.interactive import InteractiveMetadata
 from mindroom.interactive_models import InteractivePrompt
 from mindroom.llm.media import Image
+from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message as OwnedMessage
-from mindroom.llm.messages import MessageMeta, is_queued_notice_message
+from mindroom.llm.messages import is_queued_notice_message
 from mindroom.llm.runs import AnyRunRecord, RunRecord
 from mindroom.llm.runs import RunStatus as OwnedRunStatus
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
@@ -139,12 +141,12 @@ if TYPE_CHECKING:
     from contextvars import Context
     from pathlib import Path
 
-    from mindroom.ai import ResponseTurnContext
     from mindroom.bot import AgentBot
     from mindroom.delivery_gateway import FinalDeliveryRequest
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+    from mindroom.response_turn import ResponseTurnContext
     from mindroom.turn_origin import TurnOrigin
 
 

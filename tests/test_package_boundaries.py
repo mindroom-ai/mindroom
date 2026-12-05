@@ -51,7 +51,6 @@ ALLOWED_BIDIRECTIONAL_PACKAGE_PAIRS = frozenset(
         ("api", "orchestration"),
         ("api", "slack"),
         ("approval", "delegation"),
-        ("approval", "orchestration"),
         ("approval", "teams"),
         ("approval", "tool_jobs"),
         ("attachments", "matrix"),
@@ -113,10 +112,8 @@ ALLOWED_CYCLIC_PACKAGES = frozenset(CYCLIC_PACKAGE_NAMES.split())
 
 ALLOWED_UPWARD_LAYER_EDGES = frozenset(
     {
-        ("agent_cli", "orchestration"),
         ("agent_cli", "tools"),
         ("approval", "desktop"),
-        ("approval", "orchestration"),
         ("approval", "reply_turn"),
         ("call_transcripts", "api"),
         ("commands", "api"),

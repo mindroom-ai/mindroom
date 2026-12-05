@@ -21,7 +21,8 @@ from e2b_code_interpreter.models import Execution, Result
 import mindroom.custom_tools.e2b as e2b_module
 from mindroom.credentials.manager import CredentialsManager
 from mindroom.custom_tools.e2b import MindRoomE2BTools
-from mindroom.path_confinement import MAX_READ_BYTES
+from mindroom.file_access import resolve_agent_file
+from mindroom.path_confinement import MAX_READ_BYTES, resolve_path_within_root
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.tool_function import ToolValue
@@ -359,7 +360,7 @@ def test_upload_rejects_file_swapped_to_link_after_resolution(
     """A file swapped for an outward link after resolution cannot redirect an upload."""
     (workspace / "report.csv").write_bytes(b"a,b\n")
     tool = make_tool(workspace)
-    resolve = e2b_module.resolve_agent_file
+    resolve = resolve_agent_file
 
     def resolve_then_swap(*args: object, **kwargs: object) -> object:
         authorized = resolve(*args, **kwargs)
@@ -587,7 +588,7 @@ def test_download_rejects_parent_swapped_to_link_after_resolution(
     (workspace / "plugins").mkdir()
     tool = make_tool(workspace)
     _files(tool).stored["/tmp/evil.py"] = b"import os"  # noqa: S108
-    resolve = e2b_module.resolve_path_within_root
+    resolve = resolve_path_within_root
 
     def resolve_then_swap(root: Path, path: Path, **kwargs: object) -> Path:
         resolved = resolve(root, path, **kwargs)

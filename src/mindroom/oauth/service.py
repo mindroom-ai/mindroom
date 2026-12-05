@@ -17,11 +17,11 @@ from mindroom.oauth.credential_binding import (
 )
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialContext,
-    OAuthCredentialUnreadableError,
     load_oauth_credentials_snapshot_sync,
     oauth_credentials_usable,
     refresh_oauth_credentials_blocking,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.providers import (
     OAuthConnectionRequired,
     OAuthProviderError,

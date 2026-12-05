@@ -9,7 +9,7 @@ import nio
 import pytest
 
 from mindroom.approval.inbound import handle_tool_approval_response_event
-from mindroom.approval.tool_approval import ApprovalActionResult
+from mindroom.approval.manager import ApprovalActionResult
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.main import Config
 from mindroom.logging_config import get_logger

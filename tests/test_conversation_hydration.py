@@ -29,7 +29,9 @@ from mindroom.constants import (
     TURN_RESTRICTIONS_KEY,
     UNREADABLE_EDIT_NOTICE,
 )
-from mindroom.event_journal import EventClass, EventKind, HistoryRecoveryState, HydrationPolicy, ProjectedEvent, reads
+from mindroom.event_journal import reads
+from mindroom.event_journal.history_recovery import HistoryRecoveryState
+from mindroom.event_journal.models import EventClass, EventKind, HydrationPolicy
 from mindroom.execution_preparation import _get_unseen_messages_for_sender
 from mindroom.matrix.agent_message_snapshot import AgentMessageSnapshot
 from mindroom.matrix.client_delivery import build_edit_event_content
@@ -61,7 +63,9 @@ if TYPE_CHECKING:
 
     from nio.api import RelationshipType
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore, RefreshRequest
+    from mindroom.event_journal.models import RefreshRequest
+    from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 pytestmark = pytest.mark.asyncio
 

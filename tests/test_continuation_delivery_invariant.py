@@ -28,7 +28,7 @@ import nio
 import pytest
 
 from mindroom.config.models import ModelConfig
-from mindroom.event_journal import DeliveryStage
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT
 from tests.conftest import install_model_providers, unwrap_extracted_collaborator
 from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
@@ -40,15 +40,15 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.event_journal import (
+    from mindroom.event_journal.models import (
         DeliveryAcknowledgement,
         FinalAnswerEnqueue,
         MatrixDelivery,
-        MatrixDeliveryView,
         PermanentDeliveryFailure,
-        ProjectedEvent,
     )
+    from mindroom.event_journal.projection import ProjectedEvent
     from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest, ReplyStore
+    from mindroom.event_journal.views import MatrixDeliveryView
     from mindroom.llm.provider import ModelRequest, StreamEvent
     from mindroom.response_runner import ResponseRunner
 

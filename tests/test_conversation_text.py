@@ -10,7 +10,8 @@ from mindroom.history.conversation_text import own_thread_message, thread_contex
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
 from mindroom.hooks import EnrichmentItem, render_enrichment_block
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.prompt_message_tags import render_msg_tag
 

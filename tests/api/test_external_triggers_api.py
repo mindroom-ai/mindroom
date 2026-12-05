@@ -29,6 +29,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import config_lifecycle
 from mindroom.api import external_triggers as external_triggers_api
 from mindroom.api import main as api_main
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.config.main import Config
 from mindroom.delivery_replay import DeliveryEventClaim, DeliveryReplayStore
 from mindroom.external_triggers import executor as trigger_executor
@@ -36,7 +37,7 @@ from mindroom.external_triggers import heartbeat as trigger_heartbeat
 from mindroom.external_triggers import store as trigger_store
 from mindroom.external_triggers.auth import (
     TriggerSignatureHeaders,
-    canonical_trigger_signing_payload,
+    _canonical_trigger_signing_payload,
     mint_trigger_capability,
     sign_trigger_request,
 )
@@ -251,7 +252,7 @@ def _bind_runtime(
     keep_target_bot: bool = False,
 ) -> object:
     client = object()
-    bound = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+    bound = get_app_state(api_main.app).external_trigger_runtime
     admission_gate = response_admission_gate or ResponseAdmissionGate()
     runtime_config = config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
     assert runtime_config is not None
@@ -665,7 +666,7 @@ def test_oversized_nonce_or_event_id_is_refused_before_replay_claim(
     body, nonce, timestamp = _body(), "n" * 257, str(int(time.time()))
     # The bundled signer refuses long nonces, so sign the canonical payload directly as a hostile client would.
     signature = trigger_api.private_key.sign(
-        canonical_trigger_signing_payload(
+        _canonical_trigger_signing_payload(
             method="POST",
             path="/api/triggers/campground",
             timestamp=timestamp,
@@ -678,7 +679,7 @@ def test_oversized_nonce_or_event_id_is_refused_before_replay_claim(
         timestamp=timestamp,
         nonce=nonce,
         signature=base64.b64encode(signature).decode("ascii"),
-    ).to_mapping()
+    )._to_mapping()
 
     long_nonce = trigger_api.client.post("/api/triggers/campground", content=body, headers=headers)
     long_event_id = _post_signed(trigger_api, body=_body(event_id="e" * 257))
@@ -935,7 +936,7 @@ def test_delivery_snapshot_read_runs_off_event_loop(
 ) -> None:
     """Blocking trigger-store snapshot reads should not run on the event loop."""
     to_thread_calls: list[str] = []
-    real_to_thread = external_triggers_api.asyncio.to_thread
+    real_to_thread = asyncio.to_thread
 
     async def record_to_thread(call: _NamedThreadCall, *args: object, **kwargs: object) -> object:
         to_thread_calls.append(call.__name__)
@@ -944,7 +945,7 @@ def test_delivery_snapshot_read_runs_off_event_loop(
     async def execute_external_trigger(**_kwargs: object) -> str:
         return "$matrix-event"
 
-    monkeypatch.setattr(external_triggers_api.asyncio, "to_thread", record_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", record_to_thread)
     monkeypatch.setattr("mindroom.api.external_triggers.execute_external_trigger", execute_external_trigger)
 
     response = _post_signed(trigger_api)
@@ -1252,7 +1253,7 @@ def test_webhook_delivery_records_last_fired_at_only_on_non_duplicate_success(
     assert first_fired_at is not None
 
     later = first_fired_at + 10
-    monkeypatch.setattr(external_triggers_api.time, "time", lambda: float(later))
+    monkeypatch.setattr(time, "time", lambda: float(later))
     duplicate = trigger_api.client.post(
         "/api/triggers/campground",
         content=body,
@@ -1344,7 +1345,7 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
         api_enabled=True,
         config_provider=lambda: config,
         bots=lambda: {"research": heartbeat_target},
-        memberships=config_lifecycle.app_state(api_main.app).runtime.agent_reply_memberships,
+        memberships=get_app_state(api_main.app).runtime.agent_reply_memberships,
     )
 
     def check(timestamp: int) -> int:
@@ -1445,7 +1446,7 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
             api_enabled=api_enabled,
             config_provider=lambda: config,
             bots=lambda: {"research": heartbeat_target},
-            memberships=config_lifecycle.app_state(api_main.app).runtime.agent_reply_memberships,
+            memberships=get_app_state(api_main.app).runtime.agent_reply_memberships,
         )
         await monitor.sync(config)
         try:
@@ -1488,7 +1489,7 @@ async def test_heartbeat_monitor_prunes_callbacks_only_after_expiry(trigger_api:
 @pytest.fixture
 def heartbeat_target(trigger_api: TriggerApiContext, monkeypatch: pytest.MonkeyPatch) -> AgentBot:
     """Give the bound fake bot a thread and live Matrix membership for the trigger owner."""
-    runtime = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+    runtime = get_app_state(api_main.app).external_trigger_runtime
     assert runtime is not None
     bot = runtime.target_bot("research")
     assert bot is not None
@@ -1858,7 +1859,7 @@ def test_trigger_endpoint_requires_live_human_equivalent_membership(
         usernames={"router": "persisted_router", "research": "persisted_research"},
     )
     _bind_runtime()
-    app_state = config_lifecycle.app_state(api_main.app)
+    app_state = get_app_state(api_main.app)
     runtime = app_state.external_trigger_runtime
     assert runtime is not None
     matrix_client = AsyncMock(spec=nio.AsyncClient)

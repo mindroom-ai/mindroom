@@ -28,6 +28,7 @@ from mindroom.approval.response import continuation_response_kind, continuation_
 from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.background_tasks import run_blocking_until_complete, run_coroutine_until_complete
 from mindroom.bot_runtime_view import RunPhase
+from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.config.judgment_resolution import cold_cache
 from mindroom.config.resolution import entity_timezone, show_reasoning, show_tool_calls
 from mindroom.constants import (
@@ -48,6 +49,7 @@ from mindroom.delegation.background import carried_job_cost
 from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.error_handling import log_reply_error, model_error_labels
+from mindroom.event_journal.models import EventKind
 from mindroom.final_delivery import (
     Cancelled,
     Completed,
@@ -67,18 +69,14 @@ from mindroom.history.storage import has_queued_force_compaction, read_scope_sta
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.hooks.execution import bot_judgment_observation
 from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_cache_model
-from mindroom.llm.messages import EMPTY_META, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.matrix.guarded_rooms import allowed_send, guarded_room
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
-from mindroom.orchestration.runtime import (
-    classify_cancel_source,
-    current_task_is_process_shutdown,
-    log_cancelled_response,
-)
+from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.participation import ParticipationGate
 from mindroom.participation_judgment import create_participation_decider
 from mindroom.post_response_effects import ResponseOutcome
@@ -150,7 +148,8 @@ from mindroom.tool_jobs.follow_ups import (
     follow_up_key,
     follow_up_turn_restrictions,
 )
-from mindroom.tool_jobs.runtime import get_background_runtime, saved_jobs
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
@@ -175,7 +174,6 @@ from .delivery_gateway import (
     SendTextRequest,
     StreamingDeliveryRequest,
 )
-from .event_journal import EventKind
 from .media_inputs import MediaInputs
 from .response_activity import ActiveResponseIdentity
 from .response_admission import ResponseAdmissionRefusedError, admitted_response_decision
@@ -189,7 +187,7 @@ if TYPE_CHECKING:
     from mindroom.approval.continuation_runner import ApprovalContinuationRunner
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import JournalEvent
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.history.types import CompactionLifecycle, HistoryScope
     from mindroom.hooks import EnrichmentItem
     from mindroom.knowledge.search import AgentKnowledge
@@ -197,6 +195,7 @@ if TYPE_CHECKING:
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps
     from mindroom.reply_turn.inbox import InboxResponses
+    from mindroom.response_turn import CompletedAttempt
     from mindroom.tool_jobs.conversation_key import ConversationKey
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -2146,7 +2145,6 @@ class ResponseRunner:
 
         await self.locked.run_and_settle_locked_response(
             request,
-            target=target,
             lifecycle=lifecycle,
             progress=progress,
             response_function=deliver_fixed,
@@ -2382,9 +2380,8 @@ class ResponseRunner:
                 generated = True
                 return delivery
 
-            await self.locked.run_and_settle_locked_response(
+            outcome = await self.locked.run_and_settle_locked_response(
                 request,
-                target=dispatched.runtime.tool_context.target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=generate,
@@ -2406,6 +2403,7 @@ class ResponseRunner:
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
             )
+        self.locked.queue_fallback_login_notice(request, outcome)
 
     @asynccontextmanager
     async def _turn_dispatch_scope(
@@ -2456,7 +2454,9 @@ class ResponseRunner:
                 recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
+        completed: list[CompletedAttempt] = []
         sinks = TurnSinks(
+            on_completed=completed.append,
             turn_recorder=recorder,
             run_metadata_collector=run_metadata_content,
             on_model_resolved=note_resolved_model,
@@ -2525,6 +2525,8 @@ class ResponseRunner:
                 tool_trace=outcome.tool_trace,
                 extra_content=outcome.extra_content,
             )
+        if completed and (login_fallback := completed[-1].login_fallback) is not None:
+            return replace(outcome, login_fallback=login_fallback)
         return outcome
 
     async def _deliver_streamed(

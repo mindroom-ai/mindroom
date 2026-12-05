@@ -333,9 +333,9 @@ def test_source_workspace_env_hook_kills_process_group_on_timeout(
 
     monkeypatch.setattr(sandbox_exec, "_resolve_bash", lambda _base_env: "/fake/bash")
     monkeypatch.setattr(sandbox_exec, "_capture_workspace_env_hook_output", _raise_timeout)
-    monkeypatch.setattr(sandbox_exec.subprocess, "Popen", lambda *_args, **_kwargs: _TimeoutProcess())
-    monkeypatch.setattr(sandbox_exec.os, "getpgid", lambda pid: pid)
-    monkeypatch.setattr(sandbox_exec.os, "killpg", lambda pgid, _sig: killed_pgids.append(pgid))
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: _TimeoutProcess())
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, _sig: killed_pgids.append(pgid))
 
     with pytest.raises(WorkspaceEnvHookError, match="timed out"):
         source_workspace_env_hook(
@@ -375,8 +375,8 @@ def test_source_workspace_env_hook_raises_when_bash_missing(
     workspace.mkdir()
     hook_path = _write_hook(workspace, "export FOO=bar\n")
 
-    monkeypatch.setattr(sandbox_exec.shutil, "which", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(sandbox_exec.os, "access", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(shutil, "which", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(os, "access", lambda *_args, **_kwargs: False)
 
     with pytest.raises(WorkspaceEnvHookError, match="bash is required"):
         source_workspace_env_hook(

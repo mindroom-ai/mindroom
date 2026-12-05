@@ -229,8 +229,8 @@ def test_stop_after_its_request_ended_never_signals_the_reaped_child(
     completed = _stub_execute(manager, bind_stop=stops.append)
     signals: list[tuple[int, int]] = []
     with monkeypatch.context() as patched:
-        patched.setattr(sandbox_forkserver_module.os, "kill", lambda pid, sig: signals.append((pid, sig)))
-        patched.setattr(sandbox_forkserver_module.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+        patched.setattr(os, "kill", lambda pid, sig: signals.append((pid, sig)))
+        patched.setattr(os, "killpg", lambda pid, sig: signals.append((pid, sig)))
         stops[0]()
 
     assert completed.returncode == 0
@@ -256,8 +256,8 @@ def test_stopping_a_request_kills_its_child_and_hangs_up(
             time.sleep(0.05)
         child_pid = int(pid_file.read_text(encoding="utf-8"))
         with monkeypatch.context() as patched:
-            patched.setattr(sandbox_forkserver_module.os, "kill", lambda pid, sig: signals.append((pid, sig)))
-            patched.setattr(sandbox_forkserver_module.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
+            patched.setattr(os, "kill", lambda pid, sig: signals.append((pid, sig)))
+            patched.setattr(os, "killpg", lambda pid, sig: signals.append((pid, sig)))
             stops[0]()
             with pytest.raises(ForkserverError):
                 running.result(timeout=10)
@@ -437,8 +437,8 @@ def test_a_hang_up_kills_the_childs_group_only_before_it_answered(
 ) -> None:
     """A stopped request takes what its tool started with it; once it answered, what the tool left running stays."""
     calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(sandbox_forkserver_module.os, "killpg", lambda pgid, sig: calls.append(("killpg", pgid, sig)))
-    monkeypatch.setattr(sandbox_forkserver_module.os, "_exit", lambda code: calls.append(("exit", code)))
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: calls.append(("killpg", pgid, sig)))
+    monkeypatch.setattr(os, "_exit", lambda code: calls.append(("exit", code)))
     runner_end, child_end = runner_child_sockets
     runner_end.close()
     response_sent = threading.Event()

@@ -60,7 +60,7 @@ from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.response_sources import Owned, ResponseSources, SourceFate
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.startup_errors import PermanentStartupError
-from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins
+from mindroom.tool_system.plugins import PluginGeneration, PluginReloadResult, config_plugins, dispose_plugins
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,
@@ -217,8 +217,8 @@ async def test_watch_skills_task_snapshots_off_event_loop(monkeypatch: pytest.Mo
         clear_calls += 1
 
     monkeypatch.setattr(orchestrator_module, "get_skill_snapshot", direct_snapshot_call)
-    monkeypatch.setattr(orchestrator_module.asyncio, "to_thread", fake_to_thread)
-    monkeypatch.setattr(orchestrator_module.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
     monkeypatch.setattr(orchestrator_module, "clear_skill_cache", fake_clear_skill_cache)
 
     with pytest.raises(StopWatchingError):
@@ -1250,7 +1250,7 @@ def demo_consolidated_tools() -> type[DemoConsolidatedTools]:
             patch.object(
                 orchestrator_module,
                 "dispose_plugins",
-                wraps=orchestrator_module.dispose_plugins,
+                wraps=dispose_plugins,
             ) as dispose_spy,
             pytest.raises(ConfigRuntimeValidationError, match="demo_action_tool"),
         ):

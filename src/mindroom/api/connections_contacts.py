@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_connections_user
 from mindroom.api.connection_agents import CONNECTIONS_HEADERS, EmptyMutation, require_connections_same_origin
 from mindroom.background_tasks import run_blocking_until_complete
@@ -255,7 +256,7 @@ async def _agents_admitted(request: Request, *, admit: bool) -> AsyncIterator[No
     if not admit:
         yield
         return
-    gate = config_lifecycle.app_state(request.app).runtime.response_admission_gate
+    gate = app_state(request.app).runtime.response_admission_gate
     if not gate.admit():
         raise HTTPException(503, _RESTARTING, headers=CONNECTIONS_HEADERS)
     try:
@@ -278,7 +279,7 @@ async def _change(
         agent_name=None,
         config=viewer.config,
         runtime_paths=viewer.runtime_paths,
-        agent_bot=config_lifecycle.app_state(request.app).runtime.agent_bot,
+        agent_bot=app_state(request.app).runtime.agent_bot,
     )
     async with _agents_admitted(request, admit=moves_agents):
         try:

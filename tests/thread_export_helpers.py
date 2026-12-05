@@ -19,8 +19,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
-    from mindroom.thread_export import ThreadExportTarget
-    from mindroom.thread_export.models import ThreadExportRoom
+    from mindroom.thread_export.models import ThreadExportRoom, ThreadExportTarget
 
 
 def thread_export_config(tmp_path: Path) -> Config:

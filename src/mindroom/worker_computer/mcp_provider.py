@@ -13,6 +13,7 @@ from uuid import uuid4
 from mcp import StdioServerParameters
 from mcp.client.stdio import get_default_environment
 
+from mindroom.browser.destination_proxy import RELAY_ONLY_PROXY_BYPASS, BrowserDestinationProxy
 from mindroom.browser.playwright_mcp_session import PlaywrightMCPSession
 from mindroom.browser.profile_locks import clear_stale_singleton_locks
 from mindroom.mcp.results import tool_value_from_call_result
@@ -25,14 +26,13 @@ from mindroom.worker_computer.browser_bundle import (
     COMPUTER_BROWSER_MCP_SERVER,
 )
 from mindroom.worker_computer.browser_guard import BrowserURLVerifier
-from mindroom.worker_computer.browser_proxy import RELAY_ONLY_PROXY_BYPASS, BrowserDestinationProxy
 from mindroom.worker_computer.mcp_catalog import browser_mcp_catalog, verify_browser_mcp_catalog
 
 if TYPE_CHECKING:
     from mcp.types import CallToolResult
 
+    from mindroom.browser.destination_proxy import BrowserEgress
     from mindroom.tool_system.tool_function import ToolValue
-    from mindroom.worker_computer.browser_proxy import BrowserEgress
 
 __all__ = ["WorkerBrowserMCP"]
 

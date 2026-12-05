@@ -16,8 +16,10 @@ import pytest
 from playwright.async_api import async_playwright
 
 from mindroom.attachments.storage import register_local_attachment
+from mindroom.browser.page_snapshot import BrowserTabState as _BrowserTabState
+from mindroom.browser.page_snapshot import copy_within_limit as _copy_within_limit
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.custom_tools.browser import BrowserTools, _BrowserProfileState, _BrowserTabState, _copy_within_limit
+from mindroom.custom_tools.browser import BrowserTools, _BrowserProfileState
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import agent_workspace_root_path

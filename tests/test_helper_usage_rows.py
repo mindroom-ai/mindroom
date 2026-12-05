@@ -40,12 +40,13 @@ from mindroom.helper_usage import HelperUsageOwner
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.runtime import _compact_stored_scope
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import read_scope_state, with_force_compaction
-from mindroom.history.types import HistoryScope
+from mindroom.history.storage import read_scope_state
+from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.knowledge.chunk_context import chunk_contexts
 from mindroom.knowledge_graph.store import _import_graphiti
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TurnCompleted
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import TokenCounts
@@ -204,7 +205,7 @@ def _transcription_reply(monkeypatch: pytest.MonkeyPatch) -> None:
         },
     }
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=reply)),

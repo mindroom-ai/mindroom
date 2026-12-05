@@ -35,7 +35,8 @@ from mindroom.session_storage.schema import (
     quote_identifier,
     table_names,
 )
-from mindroom.session_storage.store import begun, decoded_mapping
+from mindroom.session_storage.store import decoded_mapping
+from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:
     import sqlite3

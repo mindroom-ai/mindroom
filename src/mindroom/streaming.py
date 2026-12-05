@@ -12,6 +12,10 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn, Protocol
 
 from mindroom import interactive
 from mindroom.ai_run_metadata import streaming_ai_run_content
+from mindroom.cancellation import (
+    current_task_is_process_shutdown,
+    request_task_cancel,
+)
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     COMPACTIONS_CONTENT_KEY,
@@ -27,7 +31,8 @@ from mindroom.constants import (
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY, LiveDocs, recover_job_handle
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.live_frames.transport import homeserver_relays_live_frames
-from mindroom.llm.events import ReasoningDelta, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import build_edit_event_content, edit_message_result
 from mindroom.matrix.large_messages import should_send_oversized_nonterminal_streaming_edit
@@ -36,29 +41,14 @@ from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.matrix.room_membership import joined_mention_entity_names
 from mindroom.matrix.utf16 import utf16_length
-from mindroom.orchestration.runtime import (
-    SYNC_RESTART_CANCEL_MSG,
-    USER_STOP_CANCEL_MSG,
-    CancelSource,
-    current_task_is_process_shutdown,
-    log_cancelled_response,
-    request_task_cancel,
-)
+from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.reply_presentation import (
-    CANCELLED_RESPONSE_NOTE,
-    CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE,
     INTERRUPTED_RESPONSE_NOTE,
     PROGRESS_PLACEHOLDER,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
     STREAM_ERROR_RESPONSE_NOTE,
-    TEAM_PROGRESS_PLACEHOLDER,
     Presentation,
     ProgressPermission,
     Segment,
-    build_restart_interrupted_body,
-    clean_partial_reply_text,
-    format_stream_error_note,
-    is_interrupted_partial_reply,
     render_body,
     render_stream_body,
     with_answer,
@@ -98,19 +88,9 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 __all__ = [
-    "CANCELLED_RESPONSE_NOTE",
-    "CONFIG_CHANGE_INTERRUPTED_RESPONSE_NOTE",
-    "INTERRUPTED_RESPONSE_NOTE",
-    "PROGRESS_PLACEHOLDER",
-    "RESTART_INTERRUPTED_RESPONSE_NOTE",
-    "SYNC_RESTART_CANCEL_MSG",
-    "TEAM_PROGRESS_PLACEHOLDER",
-    "USER_STOP_CANCEL_MSG",
-    "CancelSource",
     "InitialSend",
     "PausePresentationError",
     "ProgressDelivered",
-    "ProgressPermission",
     "ProgressPublisher",
     "ProgressState",
     "ProgressStream",
@@ -119,11 +99,6 @@ __all__ = [
     "StreamingDeliveryError",
     "StreamingLifecycleSuspensionError",
     "StreamingPresentation",
-    "build_restart_interrupted_body",
-    "clean_partial_reply_text",
-    "current_task_is_process_shutdown",
-    "format_stream_error_note",
-    "is_interrupted_partial_reply",
     "send_streaming_response",
     "stream_progress_edits",
     "strip_matching_visible_tool_markers",

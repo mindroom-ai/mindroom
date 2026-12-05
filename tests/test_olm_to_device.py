@@ -14,9 +14,9 @@ from nio.crypto import OlmDevice
 from nio.store import SqliteMemoryStore
 
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import (
     OlmToDeviceError,
-    PinnedMatrixDevice,
     authenticated_sender_matches,
     resolve_pinned_device,
     send_encrypted_to_device,

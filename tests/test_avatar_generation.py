@@ -22,7 +22,9 @@ from mindroom import avatar_generation as generate_avatars
 from mindroom import managed_avatars
 from mindroom.config.main import Config
 from mindroom.config.runtime import validate_config_with_runtime
+from mindroom.error_handling import AvatarGenerationError, AvatarSyncError
 from mindroom.matrix import avatar as avatar_module
+from mindroom.model_defaults import OPENAI_AVATAR_IMAGE, OPENAI_AVATAR_PROMPT
 from mindroom.prompts import (
     AVATAR_AGENT_SYSTEM_PROMPT,
     AVATAR_CHARACTER_STYLE,
@@ -543,7 +545,7 @@ async def test_run_avatar_generation_raises_when_missing_avatars_still_fail_gene
     monkeypatch.setattr(generate_avatars, "_generate_prompt", AsyncMock(side_effect=RuntimeError("boom")))
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
 
-    with pytest.raises(generate_avatars.AvatarGenerationError, match="Avatar generation failed"):
+    with pytest.raises(AvatarGenerationError, match="Avatar generation failed"):
         await generate_avatars.run_avatar_generation(_runtime_paths(workspace_avatar_dir.parent))
 
     assert not (workspace_avatar_dir / "agents" / "general.png").exists()
@@ -596,7 +598,7 @@ async def test_generate_prompt_uses_openai_prompt_model() -> None:
 
     assert prompt == f"{AVATAR_CHARACTER_STYLE}, teal and copper, visor eyes"
     kwargs = create_response.await_args.kwargs
-    assert kwargs["model"] == generate_avatars._PROMPT_MODEL
+    assert kwargs["model"] == OPENAI_AVATAR_PROMPT
     assert kwargs["input"] == "Agent name: research\nRole: Finds information\nType: agents"
     assert kwargs["instructions"] == AVATAR_AGENT_SYSTEM_PROMPT
     assert kwargs["reasoning"] == {"effort": "low"}
@@ -691,7 +693,7 @@ async def test_generate_avatar_writes_generated_image(monkeypatch: pytest.Monkey
 
     assert avatar_path.read_bytes() == b"avatar-bytes"
     kwargs = generate_image.await_args.kwargs
-    assert kwargs["model"] == generate_avatars._IMAGE_MODEL
+    assert kwargs["model"] == OPENAI_AVATAR_IMAGE
     assert kwargs["prompt"] == "avatar prompt"
     assert kwargs["size"] == "1024x1024"
     assert kwargs["quality"] == "high"
@@ -1174,7 +1176,7 @@ async def test_set_room_avatars_in_matrix_raises_when_room_avatar_updates_fail(
     )
 
     with pytest.raises(
-        generate_avatars.AvatarSyncError,
+        AvatarSyncError,
         match=r"Failed to set avatars for: room 'war_room'",
     ):
         await generate_avatars.set_room_avatars_in_matrix(_runtime_paths(workspace_avatar_dir.parent))
@@ -1242,7 +1244,7 @@ async def test_set_room_avatars_in_matrix_requires_initialized_router_account(
     monkeypatch.setattr(generate_avatars, "matrix_state_for_runtime", lambda *_args, **_kwargs: state)
 
     with pytest.raises(
-        generate_avatars.AvatarSyncError,
+        AvatarSyncError,
         match="MindRoom owner account unavailable for avatar sync",
     ):
         await generate_avatars.set_room_avatars_in_matrix(_runtime_paths(tmp_path))
@@ -1259,7 +1261,7 @@ async def test_set_room_avatars_in_matrix_wraps_missing_credentials(
         "create_agent_http_client",
         MagicMock(side_effect=ValueError("Saved access token missing")),
     )
-    with pytest.raises(generate_avatars.AvatarSyncError, match="MindRoom owner account unavailable for avatar sync"):
+    with pytest.raises(AvatarSyncError, match="MindRoom owner account unavailable for avatar sync"):
         await generate_avatars.set_room_avatars_in_matrix(_runtime_paths(tmp_path))
 
 
@@ -1473,7 +1475,7 @@ async def test_sync_prints_room_names_whole(
     monkeypatch.setattr(generate_avatars, "set_room_avatar_from_file", set_avatar)
     monkeypatch.setattr(generate_avatars, "get_room_id", lambda room_name, _runtime_paths: room_ids.get(room_name))
 
-    with pytest.raises(generate_avatars.AvatarSyncError):
+    with pytest.raises(AvatarSyncError):
         await generate_avatars.set_room_avatars_in_matrix(_runtime_paths(workspace_avatar_dir.parent))
 
     lines = output.getvalue().splitlines()

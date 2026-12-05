@@ -90,6 +90,8 @@ beforeEach(() => {
     if (path === "/api/connections/egress")
       return json({ agents: [egressAgent] });
     if (path === "/api/connections") return json({ agents: [agent] });
+    if (path === "/api/connections/model-accounts")
+      return json({ accounts: [] });
     if (path === "/api/connections/agents/mind/state")
       return json({ connected: {}, egress_services: [] });
     if (path === "/api/connections/session")

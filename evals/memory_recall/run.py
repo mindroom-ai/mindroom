@@ -26,8 +26,8 @@ import httpx
 
 from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.memory._file_backend import FileMemoryBackend
-from mindroom.memory._prompting import format_memories_as_context
+from mindroom.memory.file_backend import FileMemoryBackend
+from mindroom.memory.prompting import format_memories_as_context
 from mindroom.token_counting.families import load_o200k
 
 from .arms import ARMS, replay
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from mindroom.constants import RuntimePaths
-    from mindroom.memory._shared import MemoryResult
+    from mindroom.memory.shared import MemoryResult
 
     from .arms import Arm
     from .turns import Turn

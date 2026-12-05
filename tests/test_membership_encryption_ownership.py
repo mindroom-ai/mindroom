@@ -14,8 +14,8 @@ from nio.crypto import OlmAccount, OlmDevice
 from nio.durable import open_durable_sync
 from unpaddedbase64 import decode_base64
 
-from mindroom.authorization import ensure_room_membership_synced
 from mindroom.matrix.client_session import MindRoomAsyncClient
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 
 if TYPE_CHECKING:
     from pathlib import Path

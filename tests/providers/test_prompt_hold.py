@@ -7,6 +7,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +16,8 @@ import pytest
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.runtime import _sized_without_held_updates
 from mindroom.history.types import CompactionDecision
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_24H_PROMPT_CACHE
 from mindroom.llm.provider import (
     Capabilities,
@@ -591,7 +593,7 @@ def test_a_passage_that_stands_once_in_each_message_is_told_though_two_messages_
 def test_an_unchanged_system_message_is_never_diffed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Diffing is quadratic in a message's lines, so only a message that changed is diffed."""
     diffed: list[list[str]] = []
-    matcher = prompt_hold.SequenceMatcher
+    matcher = SequenceMatcher
 
     def recording(junk: None, old: list[str], new: list[str], **kwargs: bool) -> object:
         diffed.append(old)

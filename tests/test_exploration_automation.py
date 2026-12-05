@@ -15,6 +15,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.constants import HOOK_SOURCE_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.contacts.store import update_contacts
+from mindroom.history.session_runs import matrix_turns
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -165,7 +166,7 @@ def test_revisit_runs_without_leads_once_due(tmp_path: Path) -> None:
     _finish(check_exploration(context), config)
     _seed(config, paths, "!room:x:$b", [], created_at=int(time.time()) + DAY)
 
-    with patch.object(exploration.time, "time", return_value=time.time() + 3 * DAY):
+    with patch.object(time, "time", return_value=time.time() + 3 * DAY):
         assert check_exploration(context) is not None
 
 
@@ -178,7 +179,7 @@ def test_an_agent_nobody_talks_to_is_not_explored(tmp_path: Path) -> None:
     _seed(config, paths, "!room:x:$a", [], created_at=int(time.time()) - 60)
     _finish(check_exploration(context), config)
 
-    with patch.object(exploration.time, "time", return_value=time.time() + 3 * DAY):
+    with patch.object(time, "time", return_value=time.time() + 3 * DAY):
         assert check_exploration(context) is None
 
 
@@ -190,7 +191,7 @@ def test_new_leads_start_a_run_before_the_revisit(tmp_path: Path) -> None:
     _finish(check_exploration(context), config)
     _seed(config, paths, "!room:x:$t1", [_tool("get_repository", repo="acme/atlas")], created_at=int(time.time()) + 5)
 
-    with patch.object(exploration.time, "time", return_value=time.time() + 10):
+    with patch.object(time, "time", return_value=time.time() + 10):
         ask = check_exploration(context)
 
     assert ask is not None
@@ -355,7 +356,7 @@ def test_an_unreadable_conversation_does_not_stop_exploration(tmp_path: Path) ->
     config, paths = _config(), _paths(tmp_path)
     _seed(config, paths, "!room:x:$bad", [_tool("get_repository", repo="acme/bad")], created_at=100)
     _seed(config, paths, "!room:x:$good", [_tool("get_repository", repo="acme/atlas")], created_at=200)
-    real = exploration.matrix_turns
+    real = matrix_turns
 
     def runs(storage: ConversationStore, session_id: str) -> list[LoggedRun]:
         if session_id == "!room:x:$bad":
@@ -398,12 +399,12 @@ def test_a_turn_approved_after_a_check_is_a_lead_at_the_next(tmp_path: Path) -> 
     run.status = RunStatus.completed
     storage.save_run(session, run, record_usage=False)
     _set_updated_at(storage, session_id, int(time.time()) + 1)
-    with patch.object(exploration.time, "time", return_value=time.time() + 5):
+    with patch.object(time, "time", return_value=time.time() + 5):
         ask = check_exploration(context)
         assert ask is not None
         assert "acme/late" in ask.text
         _finish(ask, config)
-    with patch.object(exploration.time, "time", return_value=time.time() + 10):
+    with patch.object(time, "time", return_value=time.time() + 10):
         again = check_exploration(context)
 
     assert again is None or "acme/late" not in again.text
@@ -428,7 +429,7 @@ def test_a_first_turn_stored_after_a_check_is_a_lead_at_the_next(tmp_path: Path)
         updated_at=now + 1,
     )
 
-    with patch.object(exploration.time, "time", return_value=time.time() + 5):
+    with patch.object(time, "time", return_value=time.time() + 5):
         ask = check_exploration(context)
 
     assert ask is not None

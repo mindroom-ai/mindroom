@@ -6,12 +6,8 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from mindroom.event_sources import EventSource, EventSourceAccessDenial, EventSourceContext, EventSourceDescriptor
-from mindroom.reactive_triggers import (
-    ExternalEventSourceSpec,
-    ReactiveTriggerRecord,
-    TriggerEvent,
-    matches_external_event,
-)
+from mindroom.reactive_triggers.matching import matches_external_event
+from mindroom.reactive_triggers.models import ExternalEventSourceSpec, ReactiveTriggerRecord, TriggerEvent
 
 if TYPE_CHECKING:
     from collections.abc import Callable

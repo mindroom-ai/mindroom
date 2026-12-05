@@ -22,17 +22,23 @@ from yaml.constructor import ConstructorError
 
 from mindroom.constants import safe_replace
 
-__all__ = ["safe_dump", "safe_load", "safe_load_without_aliases", "write_text_atomic"]
+__all__ = ["SafeLoader", "safe_dump", "safe_load", "safe_load_without_aliases", "write_text_atomic"]
 
 try:
     from yaml import CSafeDumper
-    from yaml import CSafeLoader as SafeLoader
+    from yaml import CSafeLoader as _SafeLoader
 except ImportError:
-    from yaml import SafeDumper, SafeLoader
+    from yaml import SafeDumper
+    from yaml import SafeLoader as _SafeLoader
 
     _SAFE_DUMPER = SafeDumper
 else:
     _SAFE_DUMPER = CSafeDumper
+
+
+class SafeLoader(_SafeLoader):  # ty: ignore[unsupported-base] - both PyYAML loaders have the same interface
+    """Common base for MindRoom's safe loaders, preferring libyaml when available."""
+
 
 _MAX_UNTRUSTED_DEPTH = 64
 _MAX_UNTRUSTED_DIRECTIVES = 16
@@ -62,10 +68,10 @@ class _DumpOptions(TypedDict, total=False):
 
 def safe_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:  # noqa: ANN401
     """Parse one YAML document like ``yaml.safe_load``, preferring libyaml."""
-    return yaml.load(stream, Loader=SafeLoader)
+    return yaml.load(stream, Loader=SafeLoader)  # noqa: S506 - SafeLoader subclasses the selected PyYAML safe loader
 
 
-class _UntrustedLoader(SafeLoader):  # ty: ignore[unsupported-base] - both safe loader variants have the same interface
+class _UntrustedLoader(SafeLoader):
     """``SafeLoader`` that refuses values whose construction time grows faster than their length."""
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:

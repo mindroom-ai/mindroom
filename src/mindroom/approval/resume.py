@@ -26,7 +26,7 @@ from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.response_turn import stream_with_llm_request_log_context
 from mindroom.run_storage import TerminalRecord, persist_into
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -37,13 +37,13 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import HistoryScope, ResolvedHistorySettings, ResolvedReplayPlan
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelRequest
+    from mindroom.llm.provider import ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, RunRecord
     from mindroom.run_storage import RunStorage
 
@@ -255,6 +255,7 @@ class ResumeRunner:
     """Whether the resume saves checkpoints: a paused reply's approval settles from the paused row, so its does not."""
     on_usage_updated: Callable[[AnyRunRecord, Sequence[Message]], None] | None = None
     """Receives the live record and messages as the resumed run's usage, model, or tool calls advance."""
+    on_login_fallback: Callable[[ModelSelected], None] | None = None
 
     @cached_property
     def _replay_plan(self) -> ResolvedReplayPlan:
@@ -294,6 +295,7 @@ class ResumeRunner:
                 checkpoints=self.checkpoints,
                 continue_after_text=self.continue_after_text,
                 on_usage_updated=_note_usage if on_usage is not None else None,
+                on_login_fallback=self.on_login_fallback,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),
             ),
             steering=self.steering,

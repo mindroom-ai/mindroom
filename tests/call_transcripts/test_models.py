@@ -18,7 +18,6 @@ from mindroom.config.calls import CallsConfig, CallTranscriptsConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig
-from mindroom.voice import handler as voice_handler
 from tests.conftest import bind_runtime_paths, install_model_providers, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, usage
 
@@ -242,7 +241,7 @@ def _patch_stt(monkeypatch: pytest.MonkeyPatch, response: httpx.Response) -> lis
         return response
 
     monkeypatch.setattr(
-        voice_handler.httpx,
+        httpx,
         "AsyncClient",
         lambda *, timeout: client_type(transport=httpx.MockTransport(handle), timeout=timeout),
     )

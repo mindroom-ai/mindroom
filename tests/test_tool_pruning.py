@@ -19,12 +19,7 @@ from mindroom.history.replay import prompt_visible_history, scope_visible_runs
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.runtime import finalize_history_preparation, prepare_scope_history
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import (
-    read_scope_state,
-    set_force_compaction,
-    update_pruned_tool_outputs,
-    with_pruned_tool_outputs,
-)
+from mindroom.history.storage import read_scope_state, set_force_compaction, update_pruned_tool_outputs
 from mindroom.history.summary_fork import build_scope_fork, holds_fold_basis, prepare_fork_request
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
@@ -36,6 +31,7 @@ from mindroom.history.tool_pruning import (
     select_mid_turn_tier1_prune_ids,
     select_pre_reply_tier1_prune_ids,
 )
+from mindroom.history.types import with_pruned_tool_outputs
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, stable_serialize
 from mindroom.llm.prompt_cache import PromptCacheStatus

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import errno
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -42,6 +43,7 @@ from mindroom.constants import (
     startup_manifest_sha256,
     write_startup_manifest,
 )
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.orchestration.script_checks import script_check_launch_timeout_seconds
 from mindroom.private_storage.private_instance_identity_store import ensure_private_instance_identity
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV
@@ -71,11 +73,8 @@ from mindroom.workers.backends import kubernetes as kubernetes_backend_module
 from mindroom.workers.backends import kubernetes_config as kubernetes_config_module
 from mindroom.workers.backends import kubernetes_resources as kubernetes_resources_module
 from mindroom.workers.backends import legacy_state_root_mounts
-from mindroom.workers.backends.kubernetes import (
-    KubernetesWorkerBackendConfig,
-    _KubernetesWorkerBackend,
-    configure_kubernetes_worker_backend,
-)
+from mindroom.workers.backends.kubernetes import _KubernetesWorkerBackend, configure_kubernetes_worker_backend
+from mindroom.workers.backends.kubernetes_config import KubernetesWorkerBackendConfig
 from mindroom.workers.backends.kubernetes_resources import (
     _ANNOTATION_PRIVATE_AGENT_NAMES,
     _ANNOTATION_RUNNER_TOKEN_HASH,
@@ -974,7 +973,7 @@ def test_kubernetes_backend_loads_kubeconfig_from_runtime_env_file(
         "kubernetes.client.exceptions": SimpleNamespace(ApiException=_FakeApiError),
     }
     monkeypatch.setattr(
-        kubernetes_resources_module.importlib,
+        importlib,
         "import_module",
         lambda module_name: modules[module_name],
     )
@@ -4782,7 +4781,7 @@ def test_kubernetes_retirement_can_free_space_when_a_marker_cannot_be_allocated(
             raise OSError(failure_errno, os.strerror(failure_errno))
         return open_at(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(worker_retirement_module.os, "open", fail_marker_creation)
+    monkeypatch.setattr(os, "open", fail_marker_creation)
     backend.retire_worker(key)
 
     assert worker.worker_id not in apps.deployments
@@ -5056,7 +5055,7 @@ def test_first_kubernetes_subagent_creates_private_state_before_credential_setup
     backend.named_workers_max = 0
     key = subagent_worker_key(_TEST_SCOPED_WORKER_KEY_A, "d" * 32)
     root = backend.storage_root / backend._state_subpath(key)
-    credentials_manager = kubernetes_backend_module.get_runtime_credentials_manager
+    credentials_manager = get_runtime_credentials_manager
 
     def check_manifest_first(paths: RuntimePaths) -> object:
         assert sandbox_startup_manifest_path(root).is_file()
@@ -6148,7 +6147,7 @@ def test_storage_preflight_uses_one_deadline(monkeypatch: pytest.MonkeyPatch) ->
     """A late empty response cannot authorize migration after the deadline."""
     backend, apps_api, _core_api = _backend()
     now = [0.0]
-    monkeypatch.setattr(kubernetes_resources_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
     def late(*_args: object, **kwargs: object) -> _FakeRawResponse:
         assert 0.0 < kwargs["_request_timeout"] <= 5.0
@@ -6419,7 +6418,7 @@ def test_kubernetes_worker_health_read_waits_for_a_successful_answer(monkeypatch
                 raise answer
             return answer
 
-    monkeypatch.setattr(kubernetes_resources_module.httpx, "Client", _HealthClient)
+    monkeypatch.setattr(httpx, "Client", _HealthClient)
     monkeypatch.setattr(kubernetes_resources_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
 
     response = kubernetes_resources_module.KubernetesResourceManager.read_worker_health(
@@ -6450,7 +6449,7 @@ def test_kubernetes_worker_health_read_times_out(monkeypatch: pytest.MonkeyPatch
             message = "connection refused"
             raise httpx.ConnectError(message)
 
-    monkeypatch.setattr(kubernetes_resources_module.httpx, "Client", _UnreachableClient)
+    monkeypatch.setattr(httpx, "Client", _UnreachableClient)
     monkeypatch.setattr(kubernetes_resources_module, "_READY_POLL_INTERVAL_SECONDS", 0.0)
 
     with pytest.raises(WorkerStartTimeoutError, match="did not answer its health check"):
@@ -6488,8 +6487,8 @@ def test_kubernetes_worker_health_read_allows_a_slower_handshake_on_each_retry(
                 raise httpx.ConnectTimeout(message)
             return httpx.Response(200, json={"status": "ok"})
 
-    monkeypatch.setattr(kubernetes_resources_module.httpx, "Client", _SlowHandshakeClient)
-    monkeypatch.setattr(kubernetes_resources_module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(httpx, "Client", _SlowHandshakeClient)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
     read_health = kubernetes_resources_module.KubernetesResourceManager.read_worker_health
 
     assert read_health(backend._resources, "mindroom-worker-abc", timeout_seconds=60.0).status_code == 200
@@ -6548,7 +6547,7 @@ def test_kubernetes_worker_health_read_gives_each_attempt_its_step_or_the_time_l
                 raise httpx.ConnectTimeout(message)
             return httpx.Response(200, json={"status": "ok"})
 
-    monkeypatch.setattr(kubernetes_resources_module.httpx, "Client", _SlowHandshakeClient)
+    monkeypatch.setattr(httpx, "Client", _SlowHandshakeClient)
     monkeypatch.setattr(
         kubernetes_resources_module,
         "time",
@@ -6599,7 +6598,7 @@ def _health_read_on_a_clock(
     def sleep(seconds: float) -> None:
         clock.advance_to(clock.monotonic() + seconds + sleep_overshoot_seconds)
 
-    monkeypatch.setattr(kubernetes_resources_module.httpx, "Client", _InstantClient)
+    monkeypatch.setattr(httpx, "Client", _InstantClient)
     monkeypatch.setattr(kubernetes_resources_module, "time", SimpleNamespace(time=clock.monotonic, sleep=sleep))
     return clock, attempts
 
@@ -6673,7 +6672,7 @@ def test_kubernetes_worker_health_read_fails_when_its_budget_ends(monkeypatch: p
             message = "handshake timed out"
             raise httpx.ConnectTimeout(message)
 
-    monkeypatch.setattr(kubernetes_resources_module.httpx, "Client", _NeverConnectsClient)
+    monkeypatch.setattr(httpx, "Client", _NeverConnectsClient)
     monkeypatch.setattr(
         kubernetes_resources_module,
         "time",
@@ -8519,7 +8518,7 @@ def test_kubernetes_sandbox_empty_scratch_strips_mounts_credentials_and_stamps_l
     )
     runtime_paths = resolve_primary_runtime_paths(config_path=config_path, storage_path=storage_root)
     create_shared_directory(runtime_paths, owner="general", name="shared_out")
-    creds_manager = kubernetes_backend_module.get_runtime_credentials_manager(runtime_paths)
+    creds_manager = get_runtime_credentials_manager(runtime_paths)
     creds_manager.save_credentials("openai", {"api_key": "sk-secret"})
 
     backend, apps_api, _core_api = _backend(

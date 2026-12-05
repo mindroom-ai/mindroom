@@ -11,7 +11,8 @@ from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from mindroom import constants
-from mindroom.api import config_lifecycle, main, usage_export
+from mindroom.api import main, usage_export
+from mindroom.api.app_state import app_state
 from mindroom.api.usage_export import (
     UsageExportContext,
     UsageExportRunner,
@@ -367,7 +368,7 @@ def test_app_cleanup_retires_runner_without_waiting(tmp_path: Path) -> None:
     main.initialize_api_app(api_app, _runtime_paths(tmp_path))
     workers = ManualWorkers()
     runner = UsageExportRunner(start_worker=workers.start)
-    config_state = config_lifecycle.app_state(api_app)
+    config_state = app_state(api_app)
     config_state.usage_export_runner = runner
 
     usage_export.close_usage_export_runner(api_app)
@@ -382,7 +383,7 @@ def test_api_lifespan_shutdown_retires_export_runner(
 ) -> None:
     """The production API lifespan must close and detach its export runner."""
     main.initialize_api_app(main.app, _runtime_paths(tmp_path))
-    config_state = config_lifecycle.app_state(main.app)
+    config_state = app_state(main.app)
     if config_state.usage_export_runner is not None:
         config_state.usage_export_runner.close()
     runner = UsageExportRunner(start_worker=ManualWorkers().start)

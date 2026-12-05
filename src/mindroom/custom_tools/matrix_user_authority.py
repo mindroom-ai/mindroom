@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 from mindroom.contacts.turns import contact_room
 from mindroom.entity_resolution import MissingManagedEntityAccountError, current_entity_id
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
-from mindroom.tool_system.runtime_context import current_execution_identity, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import current_execution_identity
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config

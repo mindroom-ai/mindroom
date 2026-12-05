@@ -29,7 +29,8 @@ from mindroom.ai_policy import (
 from mindroom.config.resolution import memory_backend as agent_memory_backend
 from mindroom.logging_config import get_logger
 from mindroom.matrix_rtc.spoken_turns import spoken_continuation
-from mindroom.memory import add_agent_memory, redact_memory_text
+from mindroom.memory.functions import add_agent_memory
+from mindroom.memory.prompting import redact_memory_text
 from mindroom.path_confinement import open_directory_within_root, open_regular_file_at, read_regular_file_within_root
 from mindroom.runtime_resolution import resolve_agent_runtime
 

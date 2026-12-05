@@ -167,7 +167,6 @@ async def suggest_responder_for_message(
 
 
 __all__ = [
-    "ResponderSelection",
     "suggest_responder",
     "suggest_responder_for_message",
 ]

@@ -37,9 +37,7 @@ from mindroom.path_confinement import open_directory_within_root, read_regular_f
 from mindroom.tool_system.dependencies import ensure_optional_deps, optional_dependency_environment
 from mindroom.tool_system.worker_routing import agent_state_root_path
 
-from ._file_backend import write_scope_markdown_file
 from ._policy import TEAM_SCOPE_PREFIX, team_memory_root, team_scope
-from ._shared import FILE_MEMORY_ENTRY_PATTERN, FILE_MEMORY_ENTRYPOINT, FILE_MEMORY_ENTRYPOINT_HEADER
 from .config import (
     MEM0_COLLECTION_PREFIX,
     create_memory_instance,
@@ -47,6 +45,8 @@ from .config import (
     mem0_collection_name,
     mem0_store_exists,
 )
+from .file_backend import write_scope_markdown_file
+from .shared import FILE_MEMORY_ENTRY_PATTERN, FILE_MEMORY_ENTRYPOINT, FILE_MEMORY_ENTRYPOINT_HEADER
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config

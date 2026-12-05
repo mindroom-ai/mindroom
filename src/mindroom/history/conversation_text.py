@@ -19,13 +19,8 @@ from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_r
 from mindroom.history.run_visibility import is_model_history_visible_run
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.enrichment import strip_enrichment_blocks
-from mindroom.llm.messages import (
-    Message,
-    MessageMeta,
-    is_consumable_runtime_event,
-    is_media_follow_up,
-    is_queued_notice_message,
-)
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message, is_consumable_runtime_event, is_media_follow_up, is_queued_notice_message
 from mindroom.prompt_message_tags import parse_msg_tags
 from mindroom.turn_origin import TurnIntent
 

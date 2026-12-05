@@ -87,7 +87,7 @@ from tests.test_edit_regenerator import _reply
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.session_storage.store import ConversationStore
 
@@ -627,7 +627,7 @@ async def test_edit_registration_after_retention_evicted_the_turn_finds_nothing(
 ) -> None:
     """An edit that loaded a turn retention has since evicted registers nothing and takes the missing-turn path."""
     store = await _store(journal_store)
-    with patch.object(turn_rows.time, "time", return_value=time.time() - 40 * 24 * 60 * 60):
+    with patch.object(time, "time", return_value=time.time() - 40 * 24 * 60 * 60):
         await store.record_turn(_in_room(TurnRecord.create(["$old"])))
     loaded = await store.get_turn_record_after_writes("$old")
     assert loaded is not None

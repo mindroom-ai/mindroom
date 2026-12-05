@@ -59,9 +59,10 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.script_runs.broker import ScriptToolBroker
-    from mindroom.script_runs.manager import ScriptResourceProfileName, ScriptRunManager
+    from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.workers.models import ScriptResourceProfileName
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = ["ResumeAccess", "WorkflowEngine"]
@@ -928,7 +929,7 @@ class WorkflowEngine:
     def resumable(
         self,
         run_id: str,
-        caller: ToolRuntimeContext,
+        caller: ToolExecutionContext,
         rerun: Sequence[str] = (),
         limits: WorkflowLimits | None = None,
         *,
@@ -963,7 +964,7 @@ class WorkflowEngine:
     async def reopen(
         self,
         run_id: str,
-        context: ToolRuntimeContext,
+        context: ToolExecutionContext,
         *,
         source: str | None = None,
         rerun: Sequence[str] = (),

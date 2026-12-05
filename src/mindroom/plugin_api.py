@@ -130,15 +130,9 @@ from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.provider import ModelProvider
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
-from mindroom.oauth import (
-    OAuthConsentGroup,
-    OAuthDiscoveryConfig,
-    OAuthProvider,
-    OAuthProviderError,
-    oauth_runtime_bootstrapper,
-)
+from mindroom.oauth.discovery import OAuthDiscoveryConfig, oauth_runtime_bootstrapper
 from mindroom.oauth.google import google_cloud_oauth_provider
-from mindroom.oauth.providers import OAuthConnectionRequired
+from mindroom.oauth.providers import OAuthConnectionRequired, OAuthConsentGroup, OAuthProvider, OAuthProviderError
 from mindroom.oauth.service import build_oauth_connect_instruction, oauth_connect_url
 from mindroom.path_confinement import open_directory_within_root, read_regular_file_within_root, write_file_within_root
 from mindroom.plugin_context import PluginContext, current_plugin_context
@@ -161,6 +155,7 @@ from mindroom.tool_system.atlassian_connections import (
     register_atlassian_connection_tools,
 )
 from mindroom.tool_system.authoring import CurrentCall, Toolkit, current_call, tool
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import (
     ApprovalAlias,
     ConfigField,
@@ -187,7 +182,6 @@ from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     current_execution_identity,
     emit_custom_event,
-    get_tool_runtime_context,
 )
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_functions

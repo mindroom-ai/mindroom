@@ -33,8 +33,9 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.llm.media import Audio, File, Image, Video, image_format
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video, image_format
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,
@@ -56,7 +57,6 @@ from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.tool_search import portable_tool_search_stream
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.media_delivery import VIEWED_IMAGE_ID_PREFIX
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.providers.pipeline import retry as retry_stage

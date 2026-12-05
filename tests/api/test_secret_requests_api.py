@@ -33,6 +33,7 @@ from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager, load_scoped_credentials
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.egress_broker.secrets import load_secret, save_secret
+from mindroom.egress_broker.secrets import save_secret as secrets_save_secret
 from mindroom.egress_broker.user_services import load_user_services, save_user_service
 from mindroom.http_validation import validation_error_response
 from mindroom.message_target import MessageTarget
@@ -278,7 +279,7 @@ async def test_an_answer_while_the_first_saves_gets_404(
     request = ask()
     saving, release = threading.Event(), threading.Event()
     saved: list[str] = []
-    save_secret = secret_requests.save_secret
+    save_secret = secrets_save_secret
 
     def slow_save(*args: object, **kwargs: object) -> None:
         saved.append(str(args[3]))

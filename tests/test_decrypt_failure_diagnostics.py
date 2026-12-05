@@ -13,7 +13,7 @@ from nio.durable import SyncBatch
 
 from mindroom import conversation_resolver
 from mindroom.background_tasks import wait_for_background_tasks
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.matrix import client_delivery, decrypt_failure
 from mindroom.matrix.decrypt_failure import handle_decrypt_failure
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch

@@ -45,6 +45,7 @@ from mindroom.script_runs.store import (
 )
 from mindroom.tool_jobs.resources import ExecutionResourceReference, current_response_resources
 from mindroom.tool_system.automation_approval import NEVER_PREAPPROVE_TOOLKITS, build_automation_approval_config
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.invocation import (
     DETACHED_SESSION_ID,
     CallResult,
@@ -55,11 +56,7 @@ from mindroom.tool_system.invocation import (
     run_tool_call,
 )
 from mindroom.tool_system.progress import structured_tool_result
-from mindroom.tool_system.runtime_context import (
-    DetachedToolRuntime,
-    get_tool_runtime_context,
-    tool_execution_scope,
-)
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
 from mindroom.tool_system.tool_calls import sanitize_failure_text
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, check_turn_restrictions, turn_restrictions_refusal
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware

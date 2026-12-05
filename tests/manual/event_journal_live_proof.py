@@ -38,19 +38,16 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import nio
 
-from mindroom.event_journal import (
-    DeliveryStage,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-)
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 INSTANCE_REGISTRY = PROJECT_ROOT / "local" / "instances" / "deploy" / "instances.json"

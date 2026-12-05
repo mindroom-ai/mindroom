@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Literal, cast
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
 from mindroom.desktop import os_safety
 from mindroom.desktop.accessibility import (
-    CHROMIUM_APP_IDS,
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBlockingSheetError,
@@ -54,6 +53,7 @@ from mindroom.desktop.command_parameters import (
 from mindroom.desktop.file_actions import execute_file
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
+from mindroom.desktop.macos_ax_activation import CHROMIUM_APP_IDS
 from mindroom.desktop.media import MEDIA_UPLOAD_TIMEOUT_SECONDS, DesktopMediaError, upload_encrypted_media
 from mindroom.desktop.observations import (
     DesktopObservations,
@@ -111,7 +111,6 @@ from mindroom.desktop.shell_actions import caller_shell_status, execute_shell, s
 from mindroom.logging_config import get_logger
 from mindroom.matrix.olm_to_device import (
     OlmToDeviceError,
-    PinnedMatrixDevice,
     authenticated_sender_matches,
     resolve_pinned_device,
     send_encrypted_to_device,
@@ -129,6 +128,7 @@ if TYPE_CHECKING:
     from mindroom.desktop.command_journal import DesktopCommandJournalEntry
     from mindroom.desktop.protocol import EncryptedDesktopMedia
     from mindroom.desktop.shell import DesktopApprovalInterlock, DesktopShellRequest
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 logger = get_logger(__name__)
 

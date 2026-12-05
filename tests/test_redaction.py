@@ -7,7 +7,7 @@ import json
 import random
 import re
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -1259,7 +1259,7 @@ def test_repeated_log_events_normalize_each_key_only_once(monkeypatch: pytest.Mo
 def test_ordinary_mapping_keys_skip_dataclass_inspection(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ordinary log keys must not pay for structured-object introspection."""
     inspected_strings = 0
-    original = redaction.is_dataclass
+    original = is_dataclass
 
     def counting_is_dataclass(value: object) -> bool:
         nonlocal inspected_strings

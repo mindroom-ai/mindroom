@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-__all__ = ["MAX_LONG_POLL_SECONDS", "AgentCliClient", "AgentCliRefusedError", "AgentCliUnavailableError"]
+__all__ = [
+    "AgentCliClient",
+    "AgentCliRefusedError",
+    "AgentCliUnavailableError",
+]
 
 import base64
 import os

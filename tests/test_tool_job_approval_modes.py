@@ -21,6 +21,7 @@ from mindroom.agent_loop.spec import AgentSpec
 from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.auto_approve_windows import start_auto_approve
+from mindroom.approval.response import plan_approval_calls
 from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
@@ -28,15 +29,14 @@ from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.egress_credentials import EgressCredentialsTools
 from mindroom.custom_tools.job import JobTools
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.event_journal import (
+from mindroom.event_journal.approval_calls import (
     JOB_ENDED_REASON,
     REPLY_STOPPED_REASON,
     ApprovalCall,
     BackgroundApprovalDecision,
-    EventJournalStore,
-    ToolJobStore,
     tool_job_run_id,
 )
+from mindroom.event_journal.store import EventJournalStore, ToolJobStore
 from mindroom.llm.runs import RunStatus, ToolExecution
 from mindroom.reply_scope import ReplyRuntime, SpanHandle, SpanSlot, _current_slot
 from mindroom.scheduling.scheduled_tool_calls import unschedulable_reason
@@ -102,7 +102,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
-    from mindroom.event_journal import PrincipalStore
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.llm.runs import RunRecord
 
 
@@ -707,7 +707,7 @@ async def test_a_stop_before_the_job_posts_its_card_leaves_no_card(
     The job posts no card, and a call the policy approves without one does not run either.
     """
     planning, plan = asyncio.Event(), asyncio.Event()
-    original_plan = approvals_module.plan_approval_calls
+    original_plan = plan_approval_calls
 
     async def slow_plan(*args: object, **kwargs: object) -> object:
         planning.set()

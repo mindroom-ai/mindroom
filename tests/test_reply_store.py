@@ -13,22 +13,16 @@ import pytest
 
 from mindroom import reply_lifecycle as rl
 from mindroom import reply_scope, turn_store
-from mindroom.event_journal import (
+from mindroom.event_journal import replies, reply_messages, reply_spans, turn_rows
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.approval_store import ApprovalStore
+from mindroom.event_journal.models import (
     RUNTIME_SOURCE_KINDS,
-    ApprovalFailure,
-    DeliveryStage,
     DepartureSource,
     EventClass,
-    EventJournalStore,
     EventKind,
     InboundEvent,
-    PrincipalStore,
-    replies,
-    reply_messages,
-    reply_spans,
-    turn_rows,
 )
-from mindroom.event_journal.approval_store import ApprovalStore
 from mindroom.event_journal.replies import (
     AppliedTransition,
     ApprovalEnded,
@@ -40,6 +34,7 @@ from mindroom.event_journal.replies import (
     WakeApproval,
 )
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.reply_lifecycle import (
     ApprovalFailureKind,
     ClaimContext,
@@ -50,6 +45,7 @@ from mindroom.reply_lifecycle import (
     SpanKind,
     SpanOutcome,
 )
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import Presentation, encode_presentation
 from mindroom.response_sources import ResponseSources
 from mindroom.stop import SpanRegistry

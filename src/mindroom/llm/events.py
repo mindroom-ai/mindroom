@@ -67,11 +67,9 @@ class RunFinished:
 type RunEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | RunFinished
 
 __all__ = [
-    "ReasoningDelta",
     "ReportedCall",
     "RunEvent",
     "RunFinished",
-    "TextDelta",
     "ToolCallOrigin",
     "ToolCompleted",
     "ToolProgress",

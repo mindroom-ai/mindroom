@@ -19,10 +19,10 @@ from mindroom.logging_config import get_logger
 from mindroom.oauth.client import active_oauth_credential_context
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialContext,
-    OAuthCredentialUnreadableError,
     oauth_credentials_usable,
     refresh_oauth_credentials_blocking,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.providers import (
     OAuthConnectionRequired,

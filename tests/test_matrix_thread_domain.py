@@ -48,7 +48,7 @@ from tests.conftest import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import RelationView
+    from mindroom.event_journal.views import RelationView
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 _THREAD_REPLY_CONTENT = {

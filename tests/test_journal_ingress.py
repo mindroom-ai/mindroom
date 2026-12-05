@@ -43,14 +43,8 @@ from mindroom.dispatch_source import (
     SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
 )
-from mindroom.event_journal import (
-    ApprovalDecisionMetadata,
-    EventClass,
-    EventKind,
-    PendingPage,
-    SemanticConsumer,
-    VisibleMessage,
-)
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind, PendingPage, SemanticConsumer, VisibleMessage
 from mindroom.journal_dispatch import _BINDINGS, JournalCallbacks, JournalDispatcher
 from mindroom.matrix.client_delivery import build_edit_event_content
 from mindroom.matrix.client_visible_messages import (
@@ -85,7 +79,9 @@ from tests.test_event_journal_store import TestApprovalContinuations as _Approva
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sized
 
-    from mindroom.event_journal import EventJournalStore, InboundEvent, JournalEvent, PrincipalStore, ProjectedEvent
+    from mindroom.event_journal.models import InboundEvent, JournalEvent
+    from mindroom.event_journal.projection import ProjectedEvent
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 pytestmark = pytest.mark.asyncio
 

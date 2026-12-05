@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary, WeakSet
 
 from mindroom.browser import page_controller as pc
+from mindroom.browser import page_snapshot
 from mindroom.browser.cdp_session import detach_cdp_session
 from mindroom.browser.destination_proxy import (
     PROXIED_WEBRTC_ONLY_ARG,
@@ -277,12 +278,12 @@ class _LocalPlaywrightDesktopBrowser:
         # PDF still needs a control grant, but even a lazy attach cannot make its result ambiguous.
         may_mutate = browser_action_requires_control(action) and action != "pdf"
         try:
-            return await pc.within_seconds(self._call_timeout_seconds, call)
+            return await page_snapshot.within_seconds(self._call_timeout_seconds, call)
         except PlaywrightActionOutcomeUnknownError as exc:
             if action == "pdf":
                 raise PlaywrightBrowserError(str(exc)) from exc
             raise
-        except pc.BrowserDialogOpenError as exc:
+        except page_snapshot.BrowserDialogOpenError as exc:
             raise PlaywrightBrowserError(str(exc)) from exc
         except (PlaywrightBrowserError, BrowserInputDeniedError):
             raise
@@ -350,8 +351,11 @@ class _LocalPlaywrightDesktopBrowser:
             ):
                 raise
             friendly = (
-                pc.friendly_playwright_browser_error_message(cast("Exception", exc), include_desktop_sandbox_hint=True)
-                if pc.is_playwright_error(exc)
+                page_snapshot.friendly_playwright_browser_error_message(
+                    cast("Exception", exc),
+                    include_desktop_sandbox_hint=True,
+                )
+                if page_snapshot.is_playwright_error(exc)
                 else None
             )
             detail = friendly or truncate_result_text(
@@ -380,11 +384,11 @@ class _LocalPlaywrightDesktopBrowser:
             "proxy": {"server": destination_proxy.endpoint, "bypass": RELAY_ONLY_PROXY_BYPASS},
             "service_workers": "block",
             "user_data_dir": str(profile_dir),
-            "viewport": {"height": pc.VIEWPORT_HEIGHT, "width": pc.VIEWPORT_WIDTH},
+            "viewport": {"height": page_snapshot.VIEWPORT_HEIGHT, "width": page_snapshot.VIEWPORT_WIDTH},
         }
         if (executable := resolve_profile_chromium_executable(playwright, self._executable_path)) is not None:
             launch_kwargs["executable_path"] = str(executable)
-        pc.give_chromium_a_short_tmpdir(launch_kwargs)
+        page_snapshot.give_chromium_a_short_tmpdir(launch_kwargs)
         context = await dispatch_browser_input(playwright.chromium.launch_persistent_context, **launch_kwargs)
         self._context = context
 
@@ -538,15 +542,15 @@ class _LocalPlaywrightDesktopBrowser:
             # Chrome alone decides which tabs to remove; preserve dialogs in all surviving tabs.
             for tab in self.registry.tabs.values():
                 tab.pending_dialog = None
-                pc.clear_active_dialog(tab, cancel_interrupted=True)
+                page_snapshot.clear_active_dialog(tab, cancel_interrupted=True)
         else:
-            await pc.close_tabs_for_teardown(self.registry.tabs.values())
+            await page_snapshot.close_tabs_for_teardown(self.registry.tabs.values())
         context, browser, playwright, proxy, relay, targets = self._clear_live_handles()
         target = context if self._mode == "profile" else browser
         try:
             if target is not None:
                 with suppress(Exception):
-                    await pc.within_seconds(self._call_timeout_seconds, target.close())
+                    await page_snapshot.within_seconds(self._call_timeout_seconds, target.close())
         finally:
             await self._close_resources(
                 playwright=playwright,
@@ -739,7 +743,7 @@ class _LocalPlaywrightDesktopBrowser:
                 mark_browser_dispatch()
                 attempted = True
                 created = await cdp.send("Target.createTarget", params)
-                created_target_id = pc.clean_str(created.get("targetId"))
+                created_target_id = page_snapshot.clean_str(created.get("targetId"))
             return cast("Page", await page_info.value)
         except Exception as exc:
             if cdp is not None and created_target_id is not None:
@@ -753,7 +757,7 @@ class _LocalPlaywrightDesktopBrowser:
             if cdp is not None:
                 await detach_cdp_session(cdp, fast=True)
 
-    async def open_tab(self, *, focus: bool) -> pc.BrowserTabState:  # noqa: C901 - one ownership-scoped Open and retirement
+    async def open_tab(self, *, focus: bool) -> page_snapshot.BrowserTabState:  # noqa: C901 - one ownership-scoped Open and retirement
         """Create a blank tab, install its guards, then make it available for input."""
         owner = relay = None
         extension = self._extension
@@ -823,7 +827,7 @@ class _LocalPlaywrightDesktopBrowser:
         msg = "Local desktop browser context is unavailable."
         raise PlaywrightBrowserError(msg)
 
-    async def _ensure_bound_tab_guards(self, tab: pc.BrowserTabState) -> None:
+    async def _ensure_bound_tab_guards(self, tab: page_snapshot.BrowserTabState) -> None:
         extension = self._extension
         if extension is not None and not extension.has_known_ownership(tab.target_id):
             # LEGACY_COMPAT: Browser extension attaches without ownership metadata.
@@ -875,7 +879,7 @@ class _LocalPlaywrightDesktopBrowser:
         *,
         action: str,
         require_explicit: bool = False,
-    ) -> tuple[str, pc.BrowserTabState]:
+    ) -> tuple[str, page_snapshot.BrowserTabState]:
         """Resolve and verify a live Page handle immediately before dispatch; fail closed on missing/closed tabs."""
         return await self.run_dispatched(action, self._prepare_bound_tab(target_id, action, require_explicit))
 
@@ -884,7 +888,7 @@ class _LocalPlaywrightDesktopBrowser:
         target_id: str | None,
         action: str,
         require_explicit: bool,
-    ) -> tuple[str, pc.BrowserTabState]:
+    ) -> tuple[str, page_snapshot.BrowserTabState]:
         if require_explicit and target_id is None:
             msg = f"targetId is required for action={action}."
             raise PlaywrightBrowserError(msg)
@@ -908,7 +912,7 @@ class _LocalPlaywrightDesktopBrowser:
         resolved_id = target_id or self.registry.active_target_id
         raise self._tab_not_found_error(resolved_id) if resolved_id is not None else self._no_active_tab_error()
 
-    def _pin_extension_input(self, tab: pc.BrowserTabState) -> None:
+    def _pin_extension_input(self, tab: page_snapshot.BrowserTabState) -> None:
         if (guard := BROWSER_INPUT_GUARD.get()) is not None and (extension := self._extension) is not None:
             guard.target_is_current = lambda: extension.is_bound(tab.target_id, tab.page)
 
@@ -959,6 +963,5 @@ def build_desktop_browser_provider(
 
 
 __all__ = [
-    "LocalBrowserMode",
     "build_desktop_browser_provider",
 ]

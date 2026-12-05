@@ -16,7 +16,7 @@ from mindroom.constants import RuntimePaths, resolve_session_state_root
 from mindroom.llm.runs import provider_calls_from_dicts
 from mindroom.llm.usage import TOKEN_FIELDS
 from mindroom.private_storage.legacy_private_storage_aliases import is_verified_private_instance_alias
-from mindroom.private_storage.private_instance_identity import (
+from mindroom.private_storage.private_instance_identity_store import (
     PrivateInstanceIdentityError,
     load_private_instance_identity,
 )

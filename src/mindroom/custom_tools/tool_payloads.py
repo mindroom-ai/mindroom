@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 __all__ = ["custom_tool_payload", "tool_context_or_error"]
 

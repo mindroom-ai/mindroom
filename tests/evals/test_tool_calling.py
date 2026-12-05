@@ -17,7 +17,8 @@ from evals.tool_calling.harness import CaseResult, _collect_traces, evaluate_cas
 from evals.tool_calling.run import resolve_provider, run_cli
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     Capabilities,
     DeferredTools,

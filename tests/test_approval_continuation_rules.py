@@ -29,8 +29,10 @@ from mindroom.approval.continuation_rules import (
     _Trigger,
     next_step,
 )
-from mindroom.event_journal import ApprovalFailure, DeliveryStage, MatrixDelivery
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.models import MatrixDelivery
 from mindroom.reply_lifecycle import ApprovalFailureKind, SpanOutcome
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from mindroom.approval.continuation_rules import Step

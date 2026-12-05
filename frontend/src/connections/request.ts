@@ -14,6 +14,8 @@ export interface RequestErrorMessages {
   notFound?: string;
   /** Show a 403 response's own `detail` when it has one, with `forbidden` as the fallback. */
   forbiddenDetail?: boolean;
+  /** Show a 503 string detail for an endpoint that supplies only public messages. */
+  unavailableDetail?: boolean;
 }
 
 // Conflicts, failed preconditions, oversized bodies, and invalid bodies explain themselves.
@@ -113,6 +115,10 @@ export async function requestConnection<T>(
     // These messages are written for the user and never echo submitted values.
     const message = detailMessage(await readDetail(response));
     if (message) throw new Error(message);
+  }
+  if (response.status === 503 && messages.unavailableDetail) {
+    const detail = await readDetail(response);
+    if (typeof detail === "string" && detail) throw new Error(detail);
   }
   if (!response.ok)
     throw new Error("Could not complete the request. Try again.");

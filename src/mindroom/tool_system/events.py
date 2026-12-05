@@ -14,16 +14,17 @@ from mindroom.constants import (
     DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS,
     DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS,
     DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS,
+    DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     DURABLE_DELIVERY_ID_KEY,
     MAX_TOOL_TRACE_PREVIEW_CHARS,
     NONTERMINAL_STREAM_STATUSES,
     STREAM_STATUS_KEY,
     STREAM_VISIBLE_BODY_KEY,
     TOOL_TRACE_CONTENT_KEY,
+    ToolTracePreviewLimits,
 )
-from mindroom.constants import DEFAULT_TOOL_TRACE_PREVIEW_LIMITS as DEFAULT_TOOL_TRACE_PREVIEW_LIMITS  # noqa: PLC0414
-from mindroom.constants import ToolTracePreviewLimits as ToolTracePreviewLimits  # noqa: PLC0414
-from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.logging_config import get_logger
 from mindroom.redaction import REDACTION_FAILED, redact_sensitive_data, redact_sensitive_text
 

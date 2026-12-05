@@ -40,7 +40,8 @@ from mindroom.llm.errors import (
     WarmCacheUnavailableError,
 )
 from mindroom.llm.media import Audio, File, Image
-from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import PRUNED_MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.prompt_cache import PromptCacheStatus, assess_request_prompt_cache
 from mindroom.llm.provider import (
     ModelRequest,

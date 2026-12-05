@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 

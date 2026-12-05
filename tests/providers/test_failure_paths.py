@@ -35,6 +35,7 @@ from mindroom.llm.errors import (
     CONNECTION_ERROR,
     MALFORMED_TOOL_CALL,
     QUOTA_EXHAUSTED,
+    STREAM_STALLED,
     TOKENS_PER_MINUTE,
     TRANSPORT_TIMEOUT,
     AuthenticationFailed,
@@ -49,7 +50,6 @@ from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ReportedUsage, TextDelta, complete
 from mindroom.providers.pipeline import retry as retry_stage
-from mindroom.providers.pipeline.retry import STREAM_STALLED
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.gemini_ollama_support import build_adapter

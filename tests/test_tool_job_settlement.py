@@ -13,7 +13,7 @@ from mindroom.agent_loop.model_loop import LoopState
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.config.main import Config
-from mindroom.event_journal import ToolJobStore
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
-    from mindroom.event_journal import ToolJobSnapshotUpdate
+    from mindroom.event_journal.tool_jobs import ToolJobSnapshotUpdate
     from mindroom.tool_jobs import runtime as runtime_module
 
 

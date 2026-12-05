@@ -34,12 +34,14 @@ from mindroom.agent_cli.shell_contract import (
 )
 from mindroom.agent_cli.workflow_bridge import CliBackend, record_calls
 from mindroom.config.models import ToolConfigEntry
-from mindroom.llm.events import TextDelta, ToolCompleted
+from mindroom.llm.events import ToolCompleted
 from mindroom.llm.media import File
+from mindroom.llm.provider import TextDelta
 from mindroom.runtime_state import get_api_server_address
 from mindroom.script_runs.launch_contract import ENTRY_ENV, RUN_ID_ENV
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
@@ -109,7 +111,7 @@ async def test_standard_shell_composes_tools_with_inline_python(
     async def read_rows() -> list[dict[str, object]]:
         return [{"id": i, "data": "✓" * 200} for i in range(1000)]
 
-    original = toolkit_builder.get_tool_by_name
+    original = get_tool_by_name
 
     def build(name: str, *args: object, **kwargs: object) -> object:
         if name == "filesystem":

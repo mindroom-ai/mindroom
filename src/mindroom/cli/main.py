@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import typer
 
+from mindroom.cli.setup_wizard import PROVIDER_CHOICES
 from mindroom.constants import RuntimeEnvFileError, ensure_writable_config_path, runtime_matrix_homeserver
 from mindroom.origins import with_api_port
 
@@ -21,7 +22,6 @@ from .banner import make_banner
 from .config import (
     DEFAULT_API_HOST,
     DEFAULT_API_PORT,
-    PROVIDER_CHOICES,
     activate_cli_runtime,
     check_env_keys,
     config_app,
@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.thread_export import ThreadExportStats
+    from mindroom.thread_export.models import ThreadExportStats
 
 __all__ = [
     "app",

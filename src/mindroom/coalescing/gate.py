@@ -42,9 +42,8 @@ from .cleanup import (
     ClaimedSegmentOwner,
     ReadyPendingEvent,
     close_pending_events,
-    close_ready_result,
 )
-from .ingress_lanes import IngressAdmissionClosedError, IngressLanes, LaneSlot, ReceiptLaneKey
+from .ingress_lanes import IngressLanes, LaneSlot, ReceiptLaneKey
 from .policy import (
     QueueKind,
     SubmissionMarker,
@@ -66,10 +65,6 @@ if TYPE_CHECKING:
 __all__ = [
     "CoalescingDrainResult",
     "CoalescingGate",
-    "IngressAdmissionClosedError",
-    "LaneSlot",
-    "ReadyPendingEvent",
-    "close_ready_result",
 ]
 
 _COALESCING_FLUSH_WARNING_SECONDS = 5.0

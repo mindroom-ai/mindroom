@@ -17,7 +17,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools, is_job_function
 from mindroom.delegation.background import delegation_outcome
-from mindroom.event_journal import ToolJobStore
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.history.types import HistoryScope
 from mindroom.llm.media import Image
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
@@ -33,13 +33,13 @@ from mindroom.tool_jobs.consumption import (
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
-from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
+from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, read_result_payload
 from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit, current_call
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, ToolOutputFilePolicy
+from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_tool_helpers import toolkit_offers
 from tests.conftest import bind_runtime_paths
@@ -798,7 +798,7 @@ async def test_collect_reports_the_others_when_one_result_cannot_be_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A result that cannot be read stays unacknowledged for a later collect, and the others still arrive."""
-    original = consumption_module.read_result_payload
+    original = read_result_payload
 
     async def read(runtime: ToolJobRuntime, job: BackgroundJob) -> ToolResultPayload:
         if job.job_id == "job_b":
@@ -910,7 +910,7 @@ async def test_collect_preserves_concurrent_sibling_session_state_update_and_rep
     register_background_runtime(paths, runtime)
     first_read_done = asyncio.Event()
     sibling_updated = asyncio.Event()
-    original_read = consumption_module.read_result_payload
+    original_read = read_result_payload
 
     async def gated_read(target: ToolJobRuntime, job: BackgroundJob) -> ToolResultPayload:
         payload = await original_read(target, job)

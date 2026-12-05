@@ -17,7 +17,7 @@ from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import RouterConfig
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     DepartureSource,
     EventClass,
     EventKind,

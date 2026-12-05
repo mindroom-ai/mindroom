@@ -17,10 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from mindroom.ai_policy import require_embedder_allowed, require_tags_allowed, retained_destination
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
-from mindroom.knowledge_graph.async_support import (
-    UnusableExtractionError,  # noqa: F401 - re-export the extraction error
-    run_on_loop,
-)
+from mindroom.knowledge_graph.async_support import run_on_loop
 from mindroom.knowledge_graph.extraction import ENTITY_TYPES, EXCLUDED_ENTITY_TYPES, extraction_instructions
 from mindroom.knowledge_graph.names import entity_names
 from mindroom.knowledge_graph.usage import usage_target

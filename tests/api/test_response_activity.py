@@ -10,7 +10,8 @@ import httpx
 import pytest
 
 from mindroom import constants, orchestrator
-from mindroom.api import config_lifecycle, main
+from mindroom.api import main
+from mindroom.api.app_state import app_state
 from mindroom.config.main import Config
 from mindroom.response_activity import ActiveResponseIdentity, ActiveScriptRunInfo
 from mindroom.response_admission import ResponseAdmissionGate
@@ -36,7 +37,7 @@ def reset_activity(test_client: TestClient) -> Iterator[None]:
 
 def _unbind_runtime() -> None:
     main.unbind_embedded_runtime(main.app)
-    config_lifecycle.app_state(main.app).openai_responses.clear()
+    app_state(main.app).openai_responses.clear()
     reset_runtime_state()
 
 
@@ -115,7 +116,7 @@ def test_openai_request_blocks_idle(test_client: TestClient) -> None:
     """OpenAI requests count even when the Matrix gate has no admitted work."""
     _bind_runtime()
     set_runtime_ready()
-    config_lifecycle.app_state(main.app).openai_responses.add(ActiveResponseIdentity("helper", "@alice:example.org"))
+    app_state(main.app).openai_responses.add(ActiveResponseIdentity("helper", "@alice:example.org"))
     response = test_client.get("/api/responses/activity")
     assert response.status_code == 200
     assert response.json()["status"] == "busy"
@@ -192,7 +193,7 @@ def test_response_activity_details_lists_responses_without_padding_admission_slo
 ) -> None:
     """Details list each response once, independently of nested admission counts."""
     _configure_details_runtime(test_client, temp_config_file, api_key="test-key")
-    state = config_lifecycle.app_state(test_client.app)
+    state = app_state(test_client.app)
     gate = _bind_runtime()
     assert gate.admit()
     assert gate.admit()
@@ -296,7 +297,7 @@ def test_response_activity_details_uses_api_key_even_with_trusted_upstream(
 
 def test_aggregate_response_activity_never_serializes_identities(test_client: TestClient) -> None:
     """Public aggregate activity remains free of responder, requester, and run metadata."""
-    state = config_lifecycle.app_state(test_client.app)
+    state = app_state(test_client.app)
     _bind_runtime(
         calls=[ActiveResponseIdentity("helper", "@alice:example.org")],
         script_runs=[_script_run("script-1", recoverable=False)],
@@ -338,4 +339,4 @@ async def test_embedded_api_binds_and_clears_live_sources(
     monkeypatch.setattr(orchestrator._SignalAwareUvicornServer, "serve", serve)
     set_runtime_ready()
     await orchestrator._run_api_server("127.0.0.1", 8765, "ERROR", live, shutdown_requested)
-    assert config_lifecycle.app_state(main.app).embedded is None
+    assert app_state(main.app).embedded is None

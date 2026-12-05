@@ -49,13 +49,13 @@ from mindroom.mcp.types import (
 )
 from mindroom.oauth.credential_lifecycle import (
     OAuthCredentialContext,
-    OAuthCredentialUnreadableError,
     load_oauth_credentials_snapshot,
     load_oauth_reset_connection_generation,
     oauth_credentials_usable,
     refresh_oauth_credentials_with_result,
     resolve_oauth_credential_context,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.providers import OAuthConnectionRequired, OAuthProviderError, OAuthRefreshRejectedError
 from mindroom.oauth.service import (
     OAUTH_ACCESS_REJECTED_REASON,

@@ -21,13 +21,8 @@ from uuid import UUID, uuid4
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
 
-from mindroom.agent_cli.client import (
-    MAX_LONG_POLL_SECONDS,
-    AgentCliClient,
-    AgentCliRefusedError,
-    AgentCliUnavailableError,
-)
-from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, canonical_json, read_json
+from mindroom.agent_cli.client import AgentCliClient, AgentCliRefusedError, AgentCliUnavailableError
+from mindroom.agent_cli.json_io import MAX_ENVELOPE_BYTES, MAX_LONG_POLL_SECONDS, canonical_json, read_json
 from mindroom.agent_cli.ptc_runner import run_python
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.script_sdk import MindRoomToolCallError, MindRoomTools

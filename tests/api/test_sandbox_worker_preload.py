@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 import mindroom.api.sandbox_forkserver as sandbox_forkserver_module
 import mindroom.api.sandbox_runner as sandbox_runner_module
 import mindroom.workers.backends.local as local_worker_module
-from mindroom import constants
+from mindroom import __version__, constants
 from mindroom.api import sandbox_exec, sandbox_runner_app
 from mindroom.api.sandbox_forkserver import _SandboxForkserver
 from mindroom.config.main import Config
@@ -28,6 +28,7 @@ from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.plugins import worker_preload_plugin_paths
+from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from tests.api.sandbox_runner_support import execute_call
 
 if TYPE_CHECKING:
@@ -770,7 +771,7 @@ def _http_call(
         "/api/sandbox-runner/execute",
         headers={"X-Mindroom-Sandbox-Token": _TOKEN},
         json={
-            "protocol": sandbox_runner_module.WORKER_PROTOCOL_VERSION,
+            "protocol": WORKER_PROTOCOL_VERSION,
             "tool_name": tool_name,
             "function_name": function_name,
             "args": list(args),
@@ -1044,8 +1045,8 @@ def test_a_worker_whose_manifest_asks_for_no_eager_setup_starts_as_before(
     with TestClient(app) as client:
         assert client.get("/healthz").json() == {
             "status": "ok",
-            "mindroom_version": sandbox_runner_app.__version__,
-            "worker_protocol": sandbox_runner_module.WORKER_PROTOCOL_VERSION,
+            "mindroom_version": __version__,
+            "worker_protocol": WORKER_PROTOCOL_VERSION,
         }
         time.sleep(0.5)
         assert not (worker_root / "venv").exists()

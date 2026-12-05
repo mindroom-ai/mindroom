@@ -97,12 +97,12 @@ repos:
         files: ^(pyproject\.toml|tach\.toml|uv\.lock|src/.*\.py)$
 
       - id: tach-visibility
-        name: Ratchet Tach module coverage and configuration
-        entry: pytest --noconftest -o addopts="" tests/test_tach_visibility.py
+        name: Check Tach configuration and Python import boundaries
+        entry: pytest --noconftest -o addopts="" tests/test_tach_visibility.py tests/test_reexport_ratchet.py
         language: python
         additional_dependencies: ["pytest==9.2.0"]
         pass_filenames: false
-        files: ^(pyproject\.toml|tach\.toml|tests/test_tach_visibility\.py|uv\.lock|src/.*\.py)$
+        files: ^(pyproject\.toml|tach\.toml|uv\.lock|(src|tests|scripts|evals|cluster)/.*\.py)$
 
       - id: privata
         name: Enforce module privacy

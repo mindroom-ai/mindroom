@@ -30,13 +30,15 @@ from mindroom.credentials.manager import (
     save_scoped_credentials,
     sync_shared_credentials_to_worker,
 )
+from mindroom.durable_write import create_directory_durable
 from mindroom.runtime_env_policy import (
     CREDENTIALS_ENCRYPTION_KEY_ENV,
     SANDBOX_RUNTIME_ENV_BY_KEY,
     SHARED_CREDENTIALS_PATH_ENV,
 )
-from mindroom.tool_system.catalog import ToolConfigOverrideError, get_tool_by_name
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.settings import ToolConfigOverrideError
 from mindroom.tool_system.worker_routing import (
     ResolvedWorkerTarget,
     ToolExecutionIdentity,
@@ -167,7 +169,7 @@ class TestCredentialsManager:
         def deny_chmod(_fd: int, _mode: int) -> None:
             raise PermissionError
 
-        monkeypatch.setattr(credentials_module.os, "fchmod", deny_chmod)
+        monkeypatch.setattr(os, "fchmod", deny_chmod)
 
         with pytest.raises(
             PermissionError,
@@ -523,7 +525,7 @@ class TestCredentialsManager:
         """Every newly introduced scoped-directory entry must use the durable creator."""
         manager = CredentialsManager(tmp_path / "credentials")
         created: list[Path] = []
-        real_create = credentials_module.create_directory_durable
+        real_create = create_directory_durable
 
         def record_create(path: Path, *, mode: int) -> None:
             created.append(path)
@@ -548,7 +550,7 @@ class TestCredentialsManager:
         manager = CredentialsManager(tmp_path / "credentials")
         scoped_root = tmp_path / "private_oauth"
         attempted: list[Path] = []
-        real_create = credentials_module.create_directory_durable
+        real_create = create_directory_durable
         failed_once = False
 
         def fail_after_create(path: Path, *, mode: int) -> None:
@@ -1260,7 +1262,7 @@ class TestCredentialsManager:
         def read_only_chmod(_fd: int, _mode: int) -> None:
             raise OSError(errno.EROFS, "Read-only file system")
 
-        monkeypatch.setattr(credentials_module.os, "fchmod", read_only_chmod)
+        monkeypatch.setattr(os, "fchmod", read_only_chmod)
 
         assert CredentialsManager(temp_credentials_dir).load_credentials("openai") == {"api_key": "shared-key"}
 

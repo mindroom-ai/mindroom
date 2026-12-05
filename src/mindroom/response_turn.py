@@ -50,10 +50,11 @@ from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
-from mindroom.history.run_checkpoint import recover_stopped_run, wake_was_folded
+from mindroom.history.run_checkpoint import recover_stopped_run
 from mindroom.history.session_context import load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.llm.messages import EMPTY_META, MessageMeta, wake_prompt_event
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
 from mindroom.llm.runs import RunRequirement, RunStatus, ToolExecution
 from mindroom.logging_config import get_logger
@@ -62,8 +63,9 @@ from mindroom.streaming import StreamingLifecycleSuspensionError, StreamingPrese
 from mindroom.tool_jobs.consumption import finalize_consumption, set_consumption_storage
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, retained_runtime_attachment_ids
+from mindroom.tool_system.runtime_context import retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
 from mindroom.usage.storage import carry_request_usage
 
@@ -76,7 +78,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import SubagentPersona
     from mindroom.dispatch_source import ScheduledHistoryBudget
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import CompactionLifecycle
     from mindroom.hooks import EnrichmentItem
@@ -91,6 +93,7 @@ if TYPE_CHECKING:
     from mindroom.media_inputs import MediaInputs
     from mindroom.owner_run_options import OwnerRun
     from mindroom.participation import ParticipationGate
+    from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
@@ -137,7 +140,6 @@ __all__ = [
     "skip_unapproved_attempt",
     "stream_response_turn",
     "stream_with_llm_request_log_context",
-    "wake_was_folded",
 ]
 
 
@@ -147,6 +149,7 @@ class CompletedApprovalRun:
 
     response_text: str
     metadata_content: dict[str, Any]
+    login_fallback: FallbackLoginNotice | None = None
 
 
 def apply_exact_approval_decisions(
@@ -588,6 +591,7 @@ class TurnRunState:
     # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
     retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
+    prior_login_fallback: FallbackLoginNotice | None = None
 
     @property
     def _can_retry_empty_reply(self) -> bool:
@@ -637,6 +641,7 @@ class CompletedAttempt:
     # attempts' (``TurnRunState.prior_usage``). Building prices the usage, so only a reader of it calls this.
     build_run_metadata: Callable[[], dict[str, Any]] | None = None
     status: RunStatus = RunStatus.completed
+    login_fallback: FallbackLoginNotice | None = None
 
 
 @dataclass(frozen=True)
@@ -1038,12 +1043,14 @@ def _settle_empty_run(
 
 
 def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution: CompletedAttempt) -> None:
-    """Drop the attempt a retry or a continuation follows, keeping its finished calls and its usage for the turn.
+    """Drop the attempt a retry or continuation follows, keeping its finished calls, usage, and login fallback.
 
     A continuation's spent run is stored as a turn with the input it read, so the turn no longer holds it for an
     interrupted record, except for the provenance of an unfolded wake. An empty run is no turn, so its retry still does.
     """
     run.prior_completed_tools = (*run.prior_completed_tools, *resolution.completed_tools)
+    if resolution.login_fallback is not None:
+        run.prior_login_fallback = resolution.login_fallback
     if not resolution.is_empty:
         event = None if run.record.prompt_folded else wake_prompt_event(ctx.prompt_meta)
         run.turn_input = TurnInput(prompt_runtime_event=event)
@@ -1133,6 +1140,8 @@ def _record_completed_turn(
         and run.model_call_budget.stop_reason == "max_model_calls",
     )
     if sinks.on_completed is not None:
+        if resolution.login_fallback is None and run.prior_login_fallback is not None:
+            resolution = replace(resolution, login_fallback=run.prior_login_fallback)
         sinks.on_completed(resolution)
 
 

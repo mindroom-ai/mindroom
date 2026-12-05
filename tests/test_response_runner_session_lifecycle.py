@@ -43,7 +43,8 @@ from mindroom.hooks import (
 )
 from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.events import TextDelta, ToolCompleted
+from mindroom.llm.events import ToolCompleted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import HelperUsage, RunMetrics
 from mindroom.message_target import MessageTarget
@@ -54,10 +55,8 @@ from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import StreamCompletion, StreamingDeliveryError
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import strip_visible_tool_markers
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-)
 from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,

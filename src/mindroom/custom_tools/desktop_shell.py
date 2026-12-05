@@ -17,7 +17,8 @@ from mindroom.desktop.client import DesktopRequestError, desktop_response_router
 from mindroom.desktop.configuration import DesktopConfigurationState, DesktopConfigurationStatus
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
 from mindroom.desktop.protocol import DesktopAction, DesktopCommand, DesktopResponse
-from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.shell import output_capture
 from mindroom.shell.output import (
     ShellOutputBuffer,
@@ -28,7 +29,7 @@ from mindroom.shell.output import (
 )
 from mindroom.shell.policy import shell_args_to_command, shell_call_timeout
 from mindroom.tool_jobs.control import current_job_id
-from mindroom.tool_jobs.runtime import get_background_runtime
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.output_files import ToolOutputFileHandled, current_tool_output_file_request
 from mindroom.tool_system.progress import report_tool_metadata, report_tool_progress
 
