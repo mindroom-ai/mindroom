@@ -745,11 +745,11 @@ def live_config_context(provider: Callable[[], Config | None] | None) -> Iterato
 
 
 def live_runtime_config() -> Config | None:
-    """Return this conversation or detached request's current runtime config, if available."""
+    """Return a live config source's current value, never a detached tool snapshot."""
     if (context := get_tool_runtime_context()) is not None:
-        if context.config_provider is None and context.orchestrator is not None:
-            return context.orchestrator.config
-        return context.current_config
+        if context.config_provider is not None:
+            return context.config_provider()
+        return context.orchestrator.config if context.orchestrator is not None else None
     if (detached := get_detached_requester_context()) is not None:
         return detached.config_provider()
     provider = _LIVE_CONFIG_PROVIDER.get()

@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.judgment_resolution import cold_cache_judgment
 from mindroom.config.main import Config
@@ -19,6 +20,7 @@ from mindroom.judgment.cold_cache import idle_seconds_before_turn, select_cold_c
 from mindroom.judgment.state import MAX_REQUEST_BYTES, JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
+from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.conftest import test_runtime_paths
 from tests.judgment_helpers import install_judgment_post
 
@@ -405,6 +407,42 @@ async def test_select_uses_cold_cache_threshold(
         )
         == expected
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["llm", "typesafe"])
+async def test_cold_cache_uses_reloaded_principal_caps(
+    tmp_path: Path,
+    forbid_outbound_network: list[str],
+    backend: str,
+) -> None:
+    """A queued cold-cache switch cannot send the prompt under the old agent cap."""
+    settings = {"model": "haiku"} if backend == "llm" else {"tags": ["cloud"]}
+    config = _config({}, judgments={"default": {"provider": backend, **settings}})
+    config.models["haiku"].tags = ["cloud"]
+    live = config.model_copy(deep=True)
+    live.agents["assistant"].allow_ai_tags = ["local"]
+    cold_cache = live.agents["assistant"].cold_cache
+    assert cold_cache is not None
+    paths = replace(
+        test_runtime_paths(tmp_path),
+        process_env={"TYPESAFE_API_KEY": "synthetic", "ANTHROPIC_API_KEY": "synthetic"},
+    )
+    with agent_ai_policy_scope(config, "assistant"), capture_logs() as logs:
+        model = await select_cold_cache_model(
+            cold_cache,
+            config=live,
+            runtime_paths=paths,
+            agent_name="assistant",
+            agent_model="opus",
+            cheap_model="haiku",
+            idle_seconds=7200,
+            context=(),
+            prompt="What time is it in Tokyo?",
+        )
+    assert model == "opus"
+    assert [row["failure"] for row in logs if row["event"] == "Judgment evaluated"] == ["policy_blocked"]
+    assert forbid_outbound_network == []
 
 
 @pytest.mark.asyncio

@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
-from mindroom.ai_policy import refresh_active_ai_policy_scope
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -78,7 +77,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestSize, RequestSizer
-    from mindroom.history.summarizer import Summarizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
@@ -193,29 +191,6 @@ class _MidTurnCompaction:
             policy = self._policy_for(inputs, config) if has_summary_window else None
         self._live = config, policy
         return policy
-
-    def load_summarizer(
-        self,
-        inputs: HistoryPreparationInputs,
-        *,
-        config: Config,
-        session_id: str,
-        scope: HistoryScope,
-        on_usage: SummaryUsageRecorder | None,
-        focus: str | None,
-    ) -> Summarizer:
-        """Build both summary providers under this turn's live principal caps."""
-        with refresh_active_ai_policy_scope(config):
-            return load_summarizer(
-                inputs.execution_plan,
-                inputs.history_settings,
-                config=config,
-                runtime_paths=self.runtime_paths,
-                session_id=session_id,
-                scope=scope,
-                on_usage=on_usage,
-                focus=focus,
-            )
 
     def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
         # A member's compact_context call compacts the team leader's request, not its own.
@@ -637,9 +612,11 @@ async def _summarize(
                 *_snapshots(record, layout, inputs),
             ]
             summary, summary_model = await summarize_runs(
-                compaction.load_summarizer(
-                    inputs,
+                load_summarizer(
+                    inputs.execution_plan,
+                    inputs.history_settings,
                     config=policy.config,
+                    runtime_paths=compaction.runtime_paths,
                     session_id=record.session_id or "",
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
@@ -843,9 +820,11 @@ async def _compact_scope(
                 basis=basis,
                 fold=fold,
                 snapshots=snapshots,
-                summarizer=compaction.load_summarizer(
-                    inputs,
+                summarizer=load_summarizer(
+                    inputs.execution_plan,
+                    inputs.history_settings,
                     config=policy.config,
+                    runtime_paths=compaction.runtime_paths,
                     session_id=session.session_id,
                     scope=scope,
                     focus=focus,

@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -19,10 +20,13 @@ import pytest
 
 import mindroom.knowledge.rerank as rerank_module
 import mindroom.knowledge.utils as knowledge_utils
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
 from mindroom.config.knowledge import KnowledgeRerankerConfig
 from mindroom.config.main import Config
 from mindroom.knowledge.read_protocol import SearchHit
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
+from mindroom.tool_system.runtime_context import live_config_context
+from tests.ai_policy_helpers import forbid_outbound_network as forbid_outbound_network  # noqa: PLC0414 - pytest fixture
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -106,6 +110,41 @@ async def test_failed_reranking_keeps_the_interleaved_order() -> None:
     hits = await _knowledge(_LengthReranker(failing=True), _Index(["a", "aaaa"]), _Index(["bbb"])).asearch("q", limit=2)
 
     assert [hit.content for hit in hits] == ["a", "bbb"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["cohere", "typesafe"])
+@pytest.mark.parametrize("use_live", [True, False], ids=["live", "direct"])
+async def test_reranker_keeps_search_order_under_reloaded_principal_caps(
+    tmp_path: Path,
+    forbid_outbound_network: list[str],
+    backend: str,
+    *,
+    use_live: bool,
+) -> None:
+    """A tightened agent cap stops retained and newly configured rerankers before any outbound call."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent"}},
+            "reranker": {
+                "provider": backend,
+                "tags": ["cloud"],
+                **({"model": "test", "api_key": "synthetic"} if backend == "cohere" else {}),
+            },
+        },
+    )
+    live = config.model_copy(deep=True)
+    live.agents["agent"].allow_ai_tags = ["local"]
+    paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": "synthetic"})
+    with agent_ai_policy_scope(config, "agent"), live_config_context(lambda: live) if use_live else nullcontext():
+        reranker = knowledge_utils.configured_reranker(config if use_live else live, paths)
+        assert reranker is not None
+        documents = ["first", "second"]
+        with pytest.raises(AIPolicyError, match="reranker is blocked for rerank"):
+            await reranker.ascore("query", documents)
+        hits = await _knowledge(reranker, _Index(documents)).asearch("query")
+    assert [hit.content for hit in hits] == documents
+    assert forbid_outbound_network == []
 
 
 @pytest.mark.asyncio

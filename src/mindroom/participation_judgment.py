@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope, refresh_active_ai_policy_scope
+from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
 from mindroom.config.judgment_resolution import participation as live_participation
 from mindroom.config.judgment_resolution import participation_judgment
 from mindroom.entity_resolution import current_internal_sender_ids
@@ -59,7 +59,7 @@ def create_participation_decider(
     ) -> tuple[JudgmentConfig, Callable[[JudgmentRequest], Awaitable[JudgmentResult[bool]]], str] | None:
         if (backend := participation_judgment(current_config, settings)) is None:
             return None
-        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(current_config):
+        with rebind_ai_policy_scope(bound_scope):
             evaluate = create_judgment_evaluator(
                 backend,
                 current_config,

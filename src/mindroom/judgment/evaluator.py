@@ -9,7 +9,12 @@ from functools import partial
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 
-from mindroom.ai_policy import check_tags_allowed, current_ai_policy_scope, rebind_ai_policy_scope
+from mindroom.ai_policy import (
+    check_tags_allowed,
+    current_ai_policy_scope,
+    rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+)
 from mindroom.budgets.pricing import model_prices, price_provider_calls
 from mindroom.config.judgment import LLMJudgmentConfig, OpenAIDecisionsJudgmentConfig
 from mindroom.credentials.environment import get_secret_from_env
@@ -56,23 +61,30 @@ def create_judgment_evaluator(
     summary_question_id: str | None = None,
 ) -> _JudgmentEvaluator[bool] | None:
     """Bind a boolean backend without starting an inference request."""
-    if isinstance(settings, LLMJudgmentConfig):
-        evaluate = partial(judge_with_llm, settings=settings, config=config, runtime_paths=runtime_paths, owner=owner)
-    elif _probability_blocked(settings, config):
-        evaluate = _policy_blocked_evaluator
-    else:
-        client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
-        if client is None:
-            return None
-        evaluate = partial(client.judge, owner=owner, allow_network=True)
-    return _logged_evaluator(
-        evaluate,
-        settings,
-        question_id=question_id,
-        threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
-        summary_question_id=summary_question_id,
-        config=config,
-    )
+    with refresh_active_ai_policy_scope(config):
+        if isinstance(settings, LLMJudgmentConfig):
+            evaluate = partial(
+                judge_with_llm,
+                settings=settings,
+                config=config,
+                runtime_paths=runtime_paths,
+                owner=owner,
+            )
+        elif _probability_blocked(settings, config):
+            evaluate = _policy_blocked_evaluator
+        else:
+            client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
+            if client is None:
+                return None
+            evaluate = partial(client.judge, owner=owner, allow_network=True)
+        return _logged_evaluator(
+            evaluate,
+            settings,
+            question_id=question_id,
+            threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
+            summary_question_id=summary_question_id,
+            config=config,
+        )
 
 
 def create_choice_evaluator(
@@ -85,29 +97,30 @@ def create_choice_evaluator(
     threshold: float,
 ) -> _JudgmentEvaluator[ChoiceDecision] | None:
     """Bind a choice backend without starting an inference request."""
-    if isinstance(settings, LLMJudgmentConfig):
-        evaluate = partial(
-            judge_choice_with_llm,
-            settings=settings,
+    with refresh_active_ai_policy_scope(config):
+        if isinstance(settings, LLMJudgmentConfig):
+            evaluate = partial(
+                judge_choice_with_llm,
+                settings=settings,
+                config=config,
+                runtime_paths=runtime_paths,
+                owner=owner,
+            )
+        elif _probability_blocked(settings, config):
+            evaluate = _policy_blocked_evaluator
+        else:
+            client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
+            if client is None:
+                return None
+            evaluate = partial(client.judge_choice, owner=owner, allow_network=True)
+        return _logged_evaluator(
+            evaluate,
+            settings,
+            question_id=question_id,
+            threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
+            kind="choice",
             config=config,
-            runtime_paths=runtime_paths,
-            owner=owner,
         )
-    elif _probability_blocked(settings, config):
-        evaluate = _policy_blocked_evaluator
-    else:
-        client = _probability_client(settings, runtime_paths, question_id=question_id, threshold=threshold)
-        if client is None:
-            return None
-        evaluate = partial(client.judge_choice, owner=owner, allow_network=True)
-    return _logged_evaluator(
-        evaluate,
-        settings,
-        question_id=question_id,
-        threshold=None if isinstance(settings, LLMJudgmentConfig) else threshold,
-        kind="choice",
-        config=config,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +331,10 @@ def _logged_evaluator[T](
         failure: JudgmentFailure | Literal["cancelled"] | None = None
         with capture_provider_calls() if observer is not None else nullcontext(()) as calls:
             try:
-                with rebind_ai_policy_scope(bound_scope):
+                with (
+                    rebind_ai_policy_scope(bound_scope),
+                    refresh_active_ai_policy_scope(config) if config is not None else nullcontext(),
+                ):
                     if not isinstance(settings, LLMJudgmentConfig) and _probability_blocked(settings, config):
                         result = await _policy_blocked_evaluator(request)
                     else:

@@ -4998,6 +4998,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summarizer"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.failure_text",
     "mindroom.history.replay",
     "mindroom.history.summary_call",
@@ -9272,6 +9273,7 @@ visibility = [
     "mindroom.tool_system.tool_hooks",
     "mindroom.tools.approved_egress",
     "mindroom.tools.mem0",
+    "mindroom.knowledge.index_reader",
 ]
 
 [[modules]]
@@ -12751,6 +12753,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.knowledge.collection_lifetime",
     "mindroom.knowledge.vector_store",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
 ]
 
@@ -16150,7 +16153,6 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
-    "mindroom.ai_policy",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
     "mindroom.history.compaction",

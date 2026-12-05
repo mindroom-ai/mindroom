@@ -73,14 +73,7 @@ class CompactContextTools(Toolkit):
         )
         room_id = runtime_context.room_id if runtime_context is not None else None
         thread_id = runtime_context.resolved_thread_id if runtime_context is not None else None
-        config = self._config
-        # A detached catalog context can supply session metadata, but not a live configuration.
-        if (
-            runtime_context is None
-            or runtime_context.config_provider is not None
-            or runtime_context.orchestrator is not None
-        ):
-            config = live_runtime_config() or config
+        config = live_runtime_config() or self._config
         if scope.kind == "agent" and scope.scope_id != ROUTER_AGENT_NAME and scope.scope_id not in config.agents:
             return "Error: Compaction is unavailable for this scope because the agent is no longer configured."
 
