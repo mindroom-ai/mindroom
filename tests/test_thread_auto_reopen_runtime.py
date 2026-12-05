@@ -411,6 +411,10 @@ async def test_thread_resolution_move_and_streaming_stamping(tmp_path: Path) -> 
 
     with (
         patch("mindroom.custom_tools.thread_resolution.set_thread_tag", new=AsyncMock(return_value=resolved)),
+        patch(
+            "mindroom.custom_tools.thread_resolution.get_thread_tag_content",
+            new=AsyncMock(return_value={"set_by": HUMAN, "set_at": SET_AT.isoformat()}),
+        ),
         patch("mindroom.custom_tools.thread_resolution.remove_thread_tag", new=AsyncMock(return_value=empty)),
         tool_runtime_context(ctx),
     ):

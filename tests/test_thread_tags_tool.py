@@ -1331,6 +1331,25 @@ def test_list_thread_tags_schema_exposes_include_untagged_parameter() -> None:
     assert "defaults to False" in function.description
 
 
+def test_thread_tags_descriptions_and_action_schema_match_enum_values() -> None:
+    """Tool metadata, docstring, and action parameter schema should unmistakably name tag/untag/list."""
+    metadata = builtin_tool_registry().entries["thread_tags"]
+    function = toolkit_offers(ThreadTagsTools(), "thread_tags")
+    action_schema = function.parameters["properties"]["action"]
+
+    assert "Add, remove" not in metadata.description
+    for action_name in ("'tag'", "'untag'", "'list'"):
+        assert action_name in metadata.description
+    assert function.description is not None
+    assert function.description.startswith("Tag, untag, or list")
+    assert "Add, remove" not in function.description
+    assert action_schema["enum"] == ["tag", "untag", "list"]
+    for action_name in ("'tag'", "'untag'", "'list'"):
+        assert action_name in action_schema["description"]
+    thread_id_desc = function.parameters["properties"]["thread_id"]["description"]
+    assert "room-wide" in thread_id_desc
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tag", "include_tag", "exclude_tag"),
@@ -1766,7 +1785,8 @@ async def test_tag_thread_refuses_snoozed(method_name: str) -> None:
         ({"action": "list", "note": "nope"}, "cannot be used with action='list'."),
         ({"action": "list", "data": {"k": 1}}, "cannot be used with action='list'."),
         ({"action": "list", "canonical": True}, "cannot be used with action='list'."),
-        ({"action": "bogus"}, "Unsupported thread_tags action 'bogus'."),
+        ({"action": "add", "tag": "topic"}, "Unsupported thread_tags action 'add'. Expected one of: tag, untag, list."),
+        ({"action": "bogus"}, "Unsupported thread_tags action 'bogus'. Expected one of: tag, untag, list."),
     ],
 )
 async def test_thread_tags_validates_action_specific_parameters(

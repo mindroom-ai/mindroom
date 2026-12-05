@@ -133,12 +133,14 @@ async def test_joined_members_raising_503(error: Exception) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("refusals", "status"), [(1, 200), (2, 200), (3, 503)])
+@pytest.mark.parametrize(("refusals", "status"), [(1, 200), (3, 200), (4, 503)])
 async def test_a_member_list_the_client_refuses_for_a_membership_change_is_read_again(
+    monkeypatch: pytest.MonkeyPatch,
     refusals: int,
     status: int,
 ) -> None:
-    """A join applied while the member list is read makes the client refuse it; the lookup reads it again, 3 times at most."""
+    """A join applied while the member list is read makes the client refuse it; the lookup reads it again, 4 times at most."""
+    monkeypatch.setattr("mindroom.matrix.joined_members._RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
     client = _client("@alice:example.org")
     answer = client.joined_members.return_value
     client.joined_members.side_effect = [
@@ -146,7 +148,7 @@ async def test_a_member_list_the_client_refuses_for_a_membership_change_is_read_
         answer,
     ]
     assert await _membership_status(_bound(client)) == status
-    assert client.joined_members.await_count == min(refusals + 1, 3)
+    assert client.joined_members.await_count == min(refusals + 1, 4)
 
 
 @pytest.mark.asyncio

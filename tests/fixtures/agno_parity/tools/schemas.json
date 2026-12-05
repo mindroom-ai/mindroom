@@ -13269,7 +13269,7 @@
     "functions": [
       {
         "name": "thread_tags",
-        "description": "Add, remove, or list topic tags on Matrix threads (only pass parameters for the chosen action; `room_id` defaults to current room).\n- `tag`: add/update `tag` on `thread_id` (defaults to current thread); optional `room_id`, `note`, `data` (JSON object).\n- `untag`: remove `tag` from `thread_id` (defaults to current thread); optional `room_id`, `canonical=True` (skip root lookup).\n- `list`: inspect one thread or room-wide (`thread_id` omitted inspects current thread only when no `room_id`, tag filter, or `include_untagged=True` is passed; otherwise queries room-wide, e.g. unresolved: `action=\"list\", exclude_tag=\"resolved\", include_untagged=True`). Filters: `tag` (exact, excludes untagged), `include_tag` (has tag, excludes untagged), `exclude_tag` (lacks tag, untagged pass), `include_untagged=True` (enumerate every thread root with empty `tags`, including reply-less top-level roots unless `io.mindroom.thread_mode` is `room`, adds `include_untagged` & `truncated`, incompatible with `thread_id`; defaults to False).\n\nTags normalize to lowercase hyphenated slugs (canonical IDs <=50 chars preserved; new free-form tags <=25 chars, e.g. `\"feature-request\"`). Prefer existing tags (1-3 typical, <=5 max). Thread lifecycle state cannot be changed with this tool (use `thread_resolution` / `thread_snooze` when configured).",
+        "description": "Tag, untag, or list topic tags on Matrix threads (actions: 'tag', 'untag', 'list'; only pass parameters for the chosen action; `room_id` defaults to current room).\n- `tag`: set or update `tag` on `thread_id` (defaults to current thread); optional `room_id`, `note`, `data` (JSON object).\n- `untag`: remove `tag` from `thread_id` (defaults to current thread); optional `room_id`, `canonical=True` (skip root lookup).\n- `list`: inspect one thread or room-wide (`thread_id` omitted inspects current thread only when no `room_id`, tag filter, or `include_untagged=True` is passed; otherwise queries room-wide, e.g. unresolved: `action=\"list\", exclude_tag=\"resolved\", include_untagged=True`). Filters: `tag` (exact, excludes untagged), `include_tag` (has tag, excludes untagged), `exclude_tag` (lacks tag, untagged pass), `include_untagged=True` (enumerate every thread root with empty `tags`, including reply-less top-level roots unless `io.mindroom.thread_mode` is `room`, adds `include_untagged` & `truncated`, incompatible with `thread_id`; defaults to False).\n\nTags normalize to lowercase hyphenated slugs (canonical IDs <=50 chars preserved; new free-form tags <=25 chars, e.g. `\"feature-request\"`). Prefer existing tags (1-3 typical, <=5 max). Thread lifecycle state cannot be changed with this tool (use `thread_resolution` / `thread_snooze` when configured).",
         "parameters": {
           "type": "object",
           "properties": {
@@ -13279,38 +13279,48 @@
                 "tag",
                 "untag",
                 "list"
-              ]
+              ],
+              "description": "Action to perform: 'tag', 'untag', or 'list'."
             },
             "tag": {
-              "type": "string"
+              "type": "string",
+              "description": "Tag name (required for 'tag'/'untag'; exact-match filter for 'list')."
             },
             "thread_id": {
-              "type": "string"
+              "type": "string",
+              "description": "Target thread root or reply event ID. Defaults to the active thread in the current room for 'tag'/'untag', and for 'list' only when no room_id, tag filter, or include_untagged=True is passed (otherwise 'list' queries room-wide)."
             },
             "room_id": {
-              "type": "string"
+              "type": "string",
+              "description": "Target room ID, alias, or name; defaults to current room."
             },
             "note": {
-              "type": "string"
+              "type": "string",
+              "description": "Short note attached to the tag ('tag' only)."
             },
             "data": {
               "type": "object",
               "propertyNames": {
                 "type": "string"
               },
-              "additionalProperties": {}
+              "additionalProperties": {},
+              "description": "JSON object attached to the tag ('tag' only)."
             },
             "canonical": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Skip root lookup when thread_id is already canonical ('untag' only)."
             },
             "include_tag": {
-              "type": "string"
+              "type": "string",
+              "description": "Filter requiring this tag ('list' only)."
             },
             "exclude_tag": {
-              "type": "string"
+              "type": "string",
+              "description": "Filter excluding this tag ('list' only)."
             },
             "include_untagged": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "Include untagged thread roots in room-wide queries ('list' only; incompatible with thread_id)."
             },
             "mindroom_output_path": {
               "anyOf": [
