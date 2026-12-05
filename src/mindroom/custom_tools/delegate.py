@@ -202,6 +202,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             if self._minimal_targets
             else ""
         )
+        if self._minimal_sandbox:
+            minimal_guidance += "Use sandbox=true with minimal=true for a Bash-only sandbox.\n"
         background = self._background_jobs_available()
         background_guidance = (
             "Managed Matrix calls accept background_after (null waits or yields the wait on a newer message you "

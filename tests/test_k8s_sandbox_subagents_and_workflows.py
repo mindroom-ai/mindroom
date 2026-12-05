@@ -1727,10 +1727,10 @@ async def test_non_matrix_and_detached_delegate_hides_and_refuses_minimal_while_
         toolkit = DelegateTools("leader", paths, cfg, ws, identity, delegation_depth=0)
         return next(fn for fn in adapt_toolkit(toolkit, key="delegate").functions if fn.name == "run_subagent")
 
-    # Matrix caller with K8s sandbox workers still sees minimal + sandbox options.
+    # Sandbox minimal mode is available to Matrix callers even without regular minimal targets.
     matrix_fn = offered_fn(_identity("leader"))
     assert {"minimal", "sandbox", "mount_dir", "mount_read_only"} <= set(matrix_fn.parameters["properties"])  # type: ignore[attr-defined]
-    assert "minimal=true" in (matrix_fn.description or "")  # type: ignore[attr-defined]
+    assert "sandbox=true with minimal=true" in (matrix_fn.description or "")  # type: ignore[attr-defined]
 
     # Non-Matrix (OpenAI-compat) and identity-less DelegateTools hide minimal, while still advertising sandbox.
     openai_identity = replace(
