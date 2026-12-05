@@ -1101,6 +1101,7 @@ async def test_resolve_accessible_room_id_respects_contact_room_ok(tmp_path: Pat
             "!contact:example.com": ("@member:example.com",),
         },
     )
+    ctx.client.rooms["!contact:example.com"].display_name = "Contact Room"
     record = MagicMock()
     record.party.return_value.owner = "@member:example.com"
 
@@ -1115,6 +1116,10 @@ async def test_resolve_accessible_room_id_respects_contact_room_ok(tmp_path: Pat
             "Not authorized to access the target room.",
         )
         assert await plugin_api.resolve_accessible_room_id(ctx, "!contact:example.com", contact_room_ok=True) == (
+            "!contact:example.com",
+            None,
+        )
+        assert await plugin_api.resolve_accessible_room_id(ctx, "Contact Room", contact_room_ok=True) == (
             "!contact:example.com",
             None,
         )

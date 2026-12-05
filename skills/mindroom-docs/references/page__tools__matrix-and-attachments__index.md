@@ -32,6 +32,10 @@ Unless the call passes explicit IDs, they act on the current room and thread, ex
 `matrix_message`, `matrix_voice_message`, `thread_tags`, `thread_resolution`, `thread_snooze`, `thread_move`, and `thread_summary` accept a reply event ID as `thread_id` and act on its thread root.
 `thread_tags`, `thread_resolution`, `thread_snooze`, `thread_move`, and `thread_summary` refuse a thread target with `Failed to resolve a canonical thread root for the target event.` when the agent cannot read the target message or its thread, for example because it cannot decrypt them, and a `matrix_api` send into such a thread is refused with `Failed to resolve threaded Matrix message send target.`; target a thread whose messages the agent can read.
 `room_id` takes a room ID, alias, or configured room name; `matrix_api` takes only a room ID.
+`matrix_room`, `matrix_message`, `matrix_voice_message`, `thread_tags`, `thread_move`, and `thread_summary` also accept the display name of a room the agent has joined.
+IDs, aliases, and configured names take precedence; among accessible display names, an exact-case match wins over a case-insensitive match.
+If a display name is ambiguous or cannot be verified, pass a room ID or alias instead.
+Display-name lookup is unavailable in contact turns.
 Except [`matrix_user`], tools that accept `room_id` can target another room only when the requester has access to the agent and is currently joined to that room.
 `matrix_api` is the exception: it defaults `room_id` to the current room but never infers event IDs, thread IDs, or state keys from the conversation.
 Attachment IDs (`att_*`) are limited to the current conversation and IDs registered earlier in the same tool run; see [Attachments](https://docs.mindroom.chat/attachments/#attachment-ids).
@@ -168,7 +172,7 @@ It is not in default tool sets, so other agents cannot snooze threads unless an 
 `thread_snooze(action="snooze", until=..., note=None, thread_id=None)` adds the `snoozed` state, and `thread_snooze(action="unsnooze", thread_id=None)` removes it.
 `until` is an ISO-8601 datetime with a time part, such as `2026-11-14T09:00:00+01:00`; a value without an offset is UTC, and a date alone, an unparsable value, or a time that is not in the future returns an error and changes nothing.
 `note` is a reminder the wake message quotes; it is stored unencrypted in room state, even in an encrypted room.
-`thread_snooze(action="unsnooze")` returns `Thread is not snoozed.` when the thread has no snooze.
+If the thread has no valid snooze to remove, `thread_snooze(action="unsnooze")` succeeds with `snoozed=False` and `already_unsnoozed=True` without writing room state.
 Without `thread_id`, both require an active thread; pass a thread root or reply event ID to target another thread in the current room.
 
 When the time comes, the `snoozed` state ends and a message in the thread quotes the note.
