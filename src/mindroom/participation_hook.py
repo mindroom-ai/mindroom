@@ -232,12 +232,8 @@ async def _request_decision(
             fallback = outcome
     logger.info("Participation judged", judge="reply_model", fallback=fallback)
     decision = await _reply_model_decision(model, gate, state, judgment_model)
-    if (
-        decider is not None
-        and compacted_conversation
-        and decision.action == "error"
-        and decision.reason != "policy_blocked"
-    ):
+    # The configured judge checks its own AI policy, even if the reply model was denied for judgment.
+    if decider is not None and compacted_conversation and decision.action == "error":
         outcome = await decider(compacted_conversation)
         if isinstance(outcome, ParticipationDecision):
             logger.info("Participation judged", judge="decisions", fallback=decision.reason)

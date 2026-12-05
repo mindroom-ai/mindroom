@@ -15,13 +15,14 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
-from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
+from mindroom.ai_policy import agent_ai_policy_scope, require_tags_allowed
 from mindroom.attachments.storage import (
     AttachmentRecord,
     format_attachment_annotation,
     format_attachments_prompt,
     format_omitted_inline_files_note,
 )
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
@@ -528,6 +529,8 @@ def _decisions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     probability: float,
+    *,
+    ai_policy: AIPolicyConfig | None = None,
 ) -> tuple[ParticipationGate, dict[str, str], list[dict[str, Any]]]:
     """Return a gate judged by OpenAI Decisions, the agents' Matrix IDs, and the request bodies it posts."""
     paths = test_runtime_paths(tmp_path)
@@ -536,7 +539,8 @@ def _decisions(
         {
             "agents": _AGENTS,
             "models": {"default": {"provider": "openai", "id": "reply"}},
-            "judgments": {"decisions": {"provider": "openai_decisions"}},
+            "judgments": {"decisions": {"provider": "openai_decisions", "tags": ["judge"]}},
+            "ai_policy": ai_policy,
         },
     )
     ids = {name: matrix_id.full_id for name, matrix_id in entity_ids(config, paths).items()}
@@ -855,23 +859,25 @@ async def test_compaction_without_a_new_assistant_reply_falls_back_to_the_reply_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy_blocked", [False, True], ids=["provider-rejected", "policy-denied"])
+@pytest.mark.parametrize(
+    ("allowed_judgment_tags", "reply_failure"),
+    [(["reply", "judge"], "decision_failed"), (["judge"], "policy_blocked"), ([], "policy_blocked")],
+    ids=["provider-rejected", "reply-model-denied", "both-denied"],
+)
 async def test_compaction_can_retry_a_failed_check_with_the_external_judge(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    policy_blocked: bool,
+    allowed_judgment_tags: list[str],
+    reply_failure: str,
 ) -> None:
-    """A provider that cannot disable tools can still reply after compaction, but a policy denial stays final."""
-    gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.9)
-    error = (
-        AIPolicyError("chat", "reply model", {"cloud"}, frozenset({"local"}), None)
-        if policy_blocked
-        else ValueError("This provider does not support tool_choice=none.")
-    )
+    """The external judge enforces its own judgment allowlist after either kind of reply-model failure."""
+    policy = AIPolicyConfig(default=["reply"], purposes={"judgment": allowed_judgment_tags})
+    gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.9, ai_policy=policy)
 
     async def reject_check() -> None:
-        raise error
+        require_tags_allowed(policy, purpose="judgment", destination="models.default", tags={"reply"})
+        msg = "This provider does not support tool_choice=none."
+        raise ValueError(msg)
 
     summary = "The assistant found a copy of the handbook."
     messages = [
@@ -886,12 +892,13 @@ async def test_compaction_can_retry_a_failed_check_with_the_external_judge(
 
     assert model.requests[0].tool_choice == "none"
     judged = [(entry["judge"], entry["fallback"]) for entry in logs if entry["event"] == "Participation judged"]
-    if policy_blocked:
+    if "judge" not in allowed_judgment_tags:
         assert not record.content
         assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
         assert len(model.requests) == 1
         assert posted == []
         assert judged == [("reply_model", "compacted_history")]
+        assert [entry["failure"] for entry in logs if entry["event"] == "Judgment evaluated"] == ["policy_blocked"]
     else:
         assert record.content == "On the wiki."
         assert gate.decision == ParticipationDecision(
@@ -904,7 +911,7 @@ async def test_compaction_can_retry_a_failed_check_with_the_external_judge(
         assert [message["content"] for message in wire["input"]] == [
             'user: <msg from="speaker_1"><![CDATA[Where did you find it?]]></msg>',
         ]
-        assert judged == [("reply_model", "compacted_history"), ("decisions", "decision_failed")]
+        assert judged == [("reply_model", "compacted_history"), ("decisions", reply_failure)]
 
 
 @pytest.mark.asyncio
