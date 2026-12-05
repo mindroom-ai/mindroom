@@ -52,7 +52,7 @@ _MAX_ROOTS = 32
 _MAX_ROOT_LENGTH = 4_096
 MIN_JPEG_QUALITY = 20
 MAX_JPEG_QUALITY = 95
-type _NativeBrowserMode = Literal["extension", "profile", "cdp"]
+type NativeBrowserMode = Literal["extension", "profile", "cdp"]
 _NATIVE_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
 _BROWSER_REQUIRED_KEYS = frozenset({"enabled", "executable_path", "user_data_dir", "timeout_seconds"})
 _BROWSER_OPTIONAL_KEYS = frozenset({"mode", "cdp_url", "profile_dir", "allow_private_networks", "allow_loopback"})
@@ -123,7 +123,7 @@ class NativeBrowserConfig:
     executable_path: Path | None = None
     user_data_dir: Path | None = None
     timeout_seconds: int = 90
-    mode: _NativeBrowserMode = "extension"
+    mode: NativeBrowserMode = "extension"
     cdp_url: str | None = None
     profile_dir: Path | None = None
     allow_private_networks: bool = False
@@ -818,7 +818,7 @@ def _browser_from_payload(raw: object, *, validate_browser_paths: bool) -> Nativ
             minimum=1,
             maximum=120,
         ),
-        mode=cast("_NativeBrowserMode", raw_mode),
+        mode=cast("NativeBrowserMode", raw_mode),
         cdp_url=cdp_url,
         profile_dir=profile_dir,
         allow_private_networks=cast("bool", browser_raw.get("allow_private_networks", False)),
@@ -862,6 +862,7 @@ __all__ = [
     "MAX_JPEG_QUALITY",
     "MIN_JPEG_QUALITY",
     "NativeBrowserConfig",
+    "NativeBrowserMode",
     "NativeCaptureConfig",
     "NativeConfigError",
     "NativeControllerEntry",

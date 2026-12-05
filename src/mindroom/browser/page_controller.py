@@ -122,7 +122,7 @@ def _observe_dialogs(tab: BrowserTabState) -> None:
     tab.page.on("dialogclosed", lambda dialog: _on_page_dialog_closed(tab, dialog))
 
 
-class _TabRegistryState(Protocol):
+class TabRegistryState(Protocol):
     """Minimal state shape shared by profile states and desktop tab registries."""
 
     tabs: dict[str, BrowserTabState]
@@ -283,7 +283,7 @@ def _next_target_id(existing: Mapping[str, object], retired: set[str] | None) ->
 
 
 def register_tab(  # noqa: C901 - one registry transition for passive and already-bound Pages
-    state: _TabRegistryState,
+    state: TabRegistryState,
     page: Page,
     *,
     on_download: Callable[[Download], Awaitable[None]] | None = None,
@@ -333,7 +333,7 @@ def register_tab(  # noqa: C901 - one registry transition for passive and alread
     return target_id
 
 
-def remove_tab(state: _TabRegistryState, target_id: str, *, fallback_active: bool = True) -> None:
+def remove_tab(state: TabRegistryState, target_id: str, *, fallback_active: bool = True) -> None:
     """Remove one tab, safely release dialogs and CDP sessions, clean up staged uploads, and update active_target_id."""
     tab = state.tabs.pop(target_id, None)
     if tab is not None:
@@ -361,7 +361,7 @@ def _is_tab_live(tab: BrowserTabState, live_pages: Collection[Page] | None) -> b
 
 
 def find_existing_tab(
-    state: _TabRegistryState,
+    state: TabRegistryState,
     target_id: str | None,
     *,
     fallback_to_any: bool = True,
@@ -384,7 +384,7 @@ def find_existing_tab(
 
 
 async def list_tabs(
-    state: _TabRegistryState,
+    state: TabRegistryState,
     *,
     title_timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS,
     fallback_active_on_close: bool = True,
@@ -470,6 +470,7 @@ __all__ = [
     "BrowserTabState",
     "PendingDialog",
     "ResolvedRef",
+    "TabRegistryState",
     "arm_dialog",
     "attach_staged_upload",
     "cached_tab_title",

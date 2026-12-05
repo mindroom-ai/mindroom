@@ -124,7 +124,7 @@ _MATRIX_TEAM_THREAD_HISTORY_RENDER_LIMITS = ThreadHistoryRenderLimits(
     max_message_length=200,
     missing_sender_label="Unknown",
 )
-type _TeamStreamChunk = str | StructuredStreamChunk | FailedReply
+type TeamStreamChunk = str | StructuredStreamChunk | FailedReply
 
 
 # ---------------------------------------------------------------------------
@@ -608,7 +608,7 @@ class _TeamTurn:
         *,
         on_model_resolved: Callable[[str], None] | None = None,
         live_ai_run: ReplyAiRunProgress | None = None,
-    ) -> AsyncGenerator[_TeamStreamChunk | AttemptResolved]:
+    ) -> AsyncGenerator[TeamStreamChunk | AttemptResolved]:
         """Stream one team attempt as its document grows, ending with its ``AttemptResolved`` sentinel."""
         attempt, events = await self.start_attempt(
             run,
@@ -907,7 +907,7 @@ def team_response_stream(
     ctx: ResponseTurnContext,
     *,
     sinks: TurnSinks,
-) -> AsyncIterator[_TeamStreamChunk]:
+) -> AsyncIterator[TeamStreamChunk]:
     """Stream one team turn as a live document: a header, one section per member, and the leader's consensus.
 
     The document is rebuilt as events arrive, its members in the configured order. ``ctx`` carries the turn's
@@ -927,7 +927,7 @@ async def _team_response_stream(
     ctx: ResponseTurnContext,
     config: Config,
     sinks: TurnSinks,
-) -> AsyncIterator[_TeamStreamChunk]:
+) -> AsyncIterator[TeamStreamChunk]:
     turn = await asyncio.to_thread(_team_turn, spec, ctx, config)
     if isinstance(turn, FailedReply):
         # A turn whose members cannot run ran nothing to record; its message and this reply stay in the thread.
@@ -952,7 +952,7 @@ async def _team_response_stream(
         active = sinks.active_model() if sinks.active_model is not None else None
         return turn.failure_reply(error, active_model=active)[0]
 
-    adapter = TurnAdapter[_TeamStreamChunk](
+    adapter = TurnAdapter[TeamStreamChunk](
         load_scope=turn.load_scope,
         run_attempt=partial(turn.run_attempt, on_model_resolved=sinks.on_model_resolved, live_ai_run=sinks.live_ai_run),
         make_text_chunk=lambda text: text,
@@ -975,6 +975,7 @@ async def _team_response_stream(
 
 __all__ = [
     "PreparedTeamExecution",
+    "TeamStreamChunk",
     "TeamTurnSpec",
     "prepare_materialized_team_execution",
     "run_prepared_team",

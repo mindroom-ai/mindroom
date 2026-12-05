@@ -19,7 +19,7 @@ from google.oauth2.credentials import Credentials
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.llm.provider import TurnCompleted
-from mindroom.providers.anthropic.messages import _ClaudeProvider, build_provider
+from mindroom.providers.anthropic.messages import ClaudeProvider, build_provider
 from tests.providers.golden_support import (
     Replay,
     claude_stream_events,
@@ -50,7 +50,7 @@ def isolated_provider_environment() -> Iterator[None]:
         yield
 
 
-def provider_for(model_config: dict[str, Any], root: Path, http_client: httpx2.AsyncClient) -> _ClaudeProvider:
+def provider_for(model_config: dict[str, Any], root: Path, http_client: httpx2.AsyncClient) -> ClaudeProvider:
     """Build the adapter of one authored model config exactly as the loader would, over the given HTTP client.
 
     ``vertexai_claude`` gets the static Google credential object JSON cannot carry, as the capture did.
@@ -131,7 +131,7 @@ def sse_reply(
     return sse_response(claude_stream_events(message, context_management=context_management), named=True)
 
 
-def route_provider(route: str, tmp_path: Path, wire: Wire, **config: Any) -> _ClaudeProvider:  # noqa: ANN401
+def route_provider(route: str, tmp_path: Path, wire: Wire, **config: Any) -> ClaudeProvider:  # noqa: ANN401
     """Build the adapter of one Claude route over ``wire``, with ``config`` merged into the route's model config."""
     model_config = {**ROUTE_CONFIGS[route], **config}
     if "extra_kwargs" in config:
@@ -140,7 +140,7 @@ def route_provider(route: str, tmp_path: Path, wire: Wire, **config: Any) -> _Cl
 
 
 def native_settings(
-    provider: _ClaudeProvider,
+    provider: ClaudeProvider,
     *,
     threshold: int | None = 60000,
     history_generation: str = "",
@@ -157,13 +157,13 @@ def native_settings(
     )
 
 
-async def claude_events(provider: _ClaudeProvider, request: ModelRequest) -> list[Any]:
+async def claude_events(provider: ClaudeProvider, request: ModelRequest) -> list[Any]:
     """Return every event of one request, with provider credentials hidden from the SDK."""
     with isolated_provider_environment():
         return [event async for event in provider.stream(request)]
 
 
-async def claude_turn(provider: _ClaudeProvider, request: ModelRequest) -> TurnCompleted:
+async def claude_turn(provider: ClaudeProvider, request: ModelRequest) -> TurnCompleted:
     """Return the finished turn of one request."""
     events = await claude_events(provider, request)
     completed = events[-1]

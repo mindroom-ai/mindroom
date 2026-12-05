@@ -148,7 +148,7 @@ def stop_reason_of(raw: str | None) -> StopReason | None:
 
 
 @dataclass(frozen=True, slots=True)
-class _FormattedConversation:
+class FormattedConversation:
     """The ``messages`` array and the system texts of one request, one per system message in order."""
 
     messages: list[dict[str, Any]]
@@ -161,7 +161,7 @@ def format_claude_messages(
     append_trailing_user_message: bool,
     earlier_thinking: bool,
     provider: str,
-) -> _FormattedConversation:
+) -> FormattedConversation:
     """Turn the conversation into Claude's alternating ``user``/``assistant`` turns.
 
     System messages are extracted, each its own system text. Consecutive same-role turns merge into one, dropping
@@ -192,7 +192,7 @@ def format_claude_messages(
         merged = _merged_turns(_without_earlier_thinking(merged))
     if append_trailing_user_message and merged and merged[-1]["role"] == "assistant":
         merged.append({"role": "user", "content": [{"type": "text", "text": _TRAILING_USER_MESSAGE}]})
-    return _FormattedConversation(messages=merged, system=system_texts(messages))
+    return FormattedConversation(messages=merged, system=system_texts(messages))
 
 
 def _merged_turns(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -570,6 +570,7 @@ def assistant_message_from_response(
 
 
 __all__ = [
+    "FormattedConversation",
     "assistant_message_from_response",
     "checks_thinking_prefix",
     "claude_body_parts",

@@ -107,6 +107,7 @@ __all__ = [
     "TEAM_PROGRESS_PLACEHOLDER",
     "USER_STOP_CANCEL_MSG",
     "CancelSource",
+    "InitialSend",
     "PausePresentationError",
     "ProgressDelivered",
     "ProgressPermission",
@@ -391,7 +392,7 @@ class ProgressWriteAhead(Protocol):
 type ProgressDelivered = Callable[[ProgressState, str], None]
 
 
-class _InitialSend(Protocol):
+class InitialSend(Protocol):
     """Write the stream's first visible event through the reply's records."""
 
     def __call__(
@@ -469,7 +470,7 @@ class _StreamingResponse:
     progress_write_ahead: ProgressWriteAhead = field(kw_only=True)
     progress_delivered: ProgressDelivered = field(kw_only=True)
     # A progress-only stream edits an existing event, so it cannot create one.
-    initial_send: _InitialSend | None = None
+    initial_send: InitialSend | None = None
     # Whether direct transport still speaks for a membership the bot is in.
     # Progressive edits are not a turn's answer, so they never reach the
     # outbox and nothing else would stop them writing into a conversation the
@@ -1955,7 +1956,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     runtime_paths: RuntimePaths,
     response_stream: AsyncIterator[StreamInputChunk],
     *,
-    initial_send: _InitialSend,
+    initial_send: InitialSend,
     progress_write_ahead: ProgressWriteAhead,
     progress_delivered: ProgressDelivered,
     replaces_text: bool = False,

@@ -290,7 +290,7 @@ def test_first_run_setup_prints_the_env_and_config_paths_whole_on_one_line(
     )
     env_path = runtime_paths.env_path
 
-    from mindroom.cli.setup_detection import _KeyCheckResult  # noqa: PLC0415
+    from mindroom.cli.setup_detection import KeyCheckResult  # noqa: PLC0415
 
     config_cli.create_first_run_config(runtime_paths, provider="openai", interactive=False)
     with (
@@ -299,7 +299,7 @@ def test_first_run_setup_prints_the_env_and_config_paths_whole_on_one_line(
         patch("mindroom.cli.setup_detection.detect_single_provider", return_value=None),
         patch(
             "mindroom.cli.setup_detection.verify_provider_api_key",
-            return_value=_KeyCheckResult(status="valid"),
+            return_value=KeyCheckResult(status="valid"),
         ),
     ):
         config_cli.create_first_run_config(runtime_paths, provider="openai", interactive=True)
@@ -3094,7 +3094,7 @@ class TestRunFirstRunSetup:
 
     @pytest.fixture(autouse=True)
     def _interactive_terminal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from mindroom.cli.setup_detection import DetectionSnapshot, _KeyCheckResult  # noqa: PLC0415
+        from mindroom.cli.setup_detection import DetectionSnapshot, KeyCheckResult  # noqa: PLC0415
 
         monkeypatch.setattr("mindroom.cli.main.terminal_is_interactive", lambda: True)
         # Isolate first-run tests from the developer machine's CLIs, local Ollama, and live API key checks.
@@ -3108,7 +3108,7 @@ class TestRunFirstRunSetup:
         )
         monkeypatch.setattr(
             "mindroom.cli.setup_detection.verify_provider_api_key",
-            lambda _preset, _api_key, **_kwargs: _KeyCheckResult(status="valid"),
+            lambda _preset, _api_key, **_kwargs: KeyCheckResult(status="valid"),
         )
         # On a platform without a service manager, first-run setup starts MindRoom in the terminal without asking.
         monkeypatch.setattr(

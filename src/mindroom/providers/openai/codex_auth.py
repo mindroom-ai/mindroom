@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CODEX_BASE_URL",
     "CodexAuthError",
+    "CodexLoginStatus",
     "borrow_codex_key",
     "codex_account_id",
     "codex_installation_metadata",
@@ -38,23 +39,23 @@ class CodexAuthError(CliLoginError):
 
 
 @dataclass(frozen=True, slots=True)
-class _CodexLoginStatus:
+class CodexLoginStatus:
     """Read-only status of the local Codex CLI ChatGPT login."""
 
     signed_in: bool
     plan_type: str | None = None
 
 
-def codex_login_status(*, codex_home: str | Path | None) -> _CodexLoginStatus:
+def codex_login_status(*, codex_home: str | Path | None) -> CodexLoginStatus:
     """Return whether ``auth.json`` holds a usable or refreshable ChatGPT login, without refreshing or writing."""
     tokens = _chatgpt_tokens(codex_home=codex_home)
     if tokens is None or not isinstance(access_token := tokens.get("access_token"), str) or not access_token.strip():
-        return _CodexLoginStatus(signed_in=False)
+        return CodexLoginStatus(signed_in=False)
     refresh_token = tokens.get("refresh_token")
     has_refresh = isinstance(refresh_token, str) and bool(refresh_token.strip())
     if _usable_access_token(tokens) is None and not has_refresh:
-        return _CodexLoginStatus(signed_in=False)
-    return _CodexLoginStatus(signed_in=True, plan_type=_codex_plan_type(tokens))
+        return CodexLoginStatus(signed_in=False)
+    return CodexLoginStatus(signed_in=True, plan_type=_codex_plan_type(tokens))
 
 
 def codex_account_id(*, codex_home: str | Path | None) -> str | None:

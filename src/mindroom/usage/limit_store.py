@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 __all__ = [
+    "PassiveLimitReading",
     "PassiveWindow",
     "WindowKind",
     "build_window",
@@ -61,7 +62,7 @@ class PassiveWindow:
 
 
 @dataclass(frozen=True, slots=True)
-class _PassiveLimitReading:
+class PassiveLimitReading:
     """Latest passively observed windows for one provider account scope."""
 
     windows: tuple[PassiveWindow, ...]
@@ -216,7 +217,7 @@ def record_claude_rate_limit(
     _merge("claude_code", scope_key, [window], observed_at=_utc(now))
 
 
-def get_passive_windows(provider: str, scope_key: str) -> _PassiveLimitReading | None:
+def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | None:
     """Return the latest passively observed windows for ``(provider, scope_key)``, or None."""
     key = (provider, scope_key)
     with _LOCK:
@@ -224,7 +225,7 @@ def get_passive_windows(provider: str, scope_key: str) -> _PassiveLimitReading |
         if state is None or not state[0]:
             return None
         _STORE.move_to_end(key)
-        return _PassiveLimitReading(windows=sort_windows(list(state[0].values())), observed_at=state[1])
+        return PassiveLimitReading(windows=sort_windows(list(state[0].values())), observed_at=state[1])
 
 
 def _clear() -> None:

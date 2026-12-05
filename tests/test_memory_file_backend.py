@@ -31,7 +31,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_memory_knowledge import resolve_file_memory_knowledge
 from mindroom.knowledge.read_protocol import DISTANCE_KEY, SearchHit
-from mindroom.knowledge.utils import _KnowledgeBaseAccessResolution
+from mindroom.knowledge.utils import KnowledgeBaseAccessResolution
 from mindroom.knowledge.vector_store import KnowledgeCollection, StoredRow
 from mindroom.memory import ConversationRef, MemoryPromptParts
 from mindroom.memory import add_agent_memory as public_add_agent_memory
@@ -522,8 +522,8 @@ async def test_semantic_memory_missing_knowledge_index_schedules_refresh_and_rai
     def list_files(*_args: object, **_kwargs: object) -> list[Path]:
         return [memory_file.resolve()]
 
-    async def resolve_access(*_args: object, **_kwargs: object) -> _KnowledgeBaseAccessResolution:
-        return _KnowledgeBaseAccessResolution(knowledge=None, availability=KnowledgeAvailability.INITIALIZING)
+    async def resolve_access(*_args: object, **_kwargs: object) -> KnowledgeBaseAccessResolution:
+        return KnowledgeBaseAccessResolution(knowledge=None, availability=KnowledgeAvailability.INITIALIZING)
 
     monkeypatch.setattr(semantic_file_search, "list_knowledge_files", list_files)
     monkeypatch.setattr(semantic_file_search, "resolve_knowledge_base_access_async", resolve_access)
@@ -559,8 +559,8 @@ async def test_semantic_memory_cold_failed_index_carries_classified_cause(
     def list_files(*_args: object, **_kwargs: object) -> list[Path]:
         return [memory_file.resolve()]
 
-    async def resolve_access(*_args: object, **_kwargs: object) -> _KnowledgeBaseAccessResolution:
-        return _KnowledgeBaseAccessResolution(
+    async def resolve_access(*_args: object, **_kwargs: object) -> KnowledgeBaseAccessResolution:
+        return KnowledgeBaseAccessResolution(
             knowledge=None,
             availability=KnowledgeAvailability.REFRESH_FAILED,
             last_error=(

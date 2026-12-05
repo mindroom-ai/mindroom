@@ -30,13 +30,13 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
 
-type _WarmFrameKey = tuple[Path, str, str]
+type WarmFrameKey = tuple[Path, str, str]
 
 _MAX_WARM_FRAMES = 256
 _DEFAULT_ON_SEND = ModelRequest(messages=()).on_send
 
 _WARM_FRAMES_LOCK = threading.Lock()
-_WARM_FRAMES: OrderedDict[_WarmFrameKey, tuple[ModelRequest, tuple[Message, ...]]] = OrderedDict()
+_WARM_FRAMES: OrderedDict[WarmFrameKey, tuple[ModelRequest, tuple[Message, ...]]] = OrderedDict()
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,13 +57,13 @@ class SummaryFork:
         return fork_input_limit_tokens(self.context_window, self.reserve_tokens)
 
 
-def warm_frame_key(storage_path: Path, scope: HistoryScope, session_id: str) -> _WarmFrameKey:
+def warm_frame_key(storage_path: Path, scope: HistoryScope, session_id: str) -> WarmFrameKey:
     """Return the warm-frame lookup key for one scope session."""
     return (storage_path, scope.key, session_id)
 
 
 def remember_fork_frame(
-    key: _WarmFrameKey,
+    key: WarmFrameKey,
     request: ModelRequest,
     system_messages: Sequence[Message] | None = None,
 ) -> None:
@@ -91,13 +91,13 @@ def remember_fork_frame(
             _WARM_FRAMES.popitem(last=False)
 
 
-def has_fork_frame(key: _WarmFrameKey) -> bool:
+def has_fork_frame(key: WarmFrameKey) -> bool:
     """Check whether a frame exists without refreshing its eviction order."""
     with _WARM_FRAMES_LOCK:
         return key in _WARM_FRAMES
 
 
-def lookup_fork_frame(key: _WarmFrameKey) -> tuple[ModelRequest, tuple[Message, ...]] | None:
+def lookup_fork_frame(key: WarmFrameKey) -> tuple[ModelRequest, tuple[Message, ...]] | None:
     """Return ``(template, system_messages)`` for ``key`` when present."""
     with _WARM_FRAMES_LOCK:
         entry = _WARM_FRAMES.get(key)
@@ -368,6 +368,7 @@ def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
 
 __all__ = [
     "SummaryFork",
+    "WarmFrameKey",
     "build_scope_fork",
     "compaction_fork_request",
     "has_fork_frame",

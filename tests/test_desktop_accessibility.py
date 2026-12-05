@@ -27,9 +27,9 @@ from mindroom.desktop.accessibility import (
     AttachedSheetCapture,
     DesktopRect,
     DesktopWindowInfo,
+    ElementActionTarget,
     KeyboardTarget,
     _element_signature,
-    _ElementActionTarget,
     _MacAccessibilityBackend,
     _ScreenshotOnlyAccessibilityBackend,
     diff_accessibility_states,
@@ -693,7 +693,7 @@ def test_mac_routine_operations_never_activate_background_app(monkeypatch: pytes
     assert (typing.process_id, typing.window_id, typing.window) == (42, 321, state.window)
     typing()
     action_target = backend.element_for_action(state.app_id, state.state_id, 1)
-    assert action_target == _ElementActionTarget(
+    assert action_target == ElementActionTarget(
         replace(state.elements[1], focused=True),
         42,
         window_id=321,
@@ -2332,7 +2332,7 @@ def test_mac_click_element_returns_center_click_fallback_when_axpress_absent(
 
     fallback = backend.click_element(state.app_id, state.state_id, target_el.index)
 
-    assert fallback == _ElementActionTarget(
+    assert fallback == ElementActionTarget(
         target_el,
         42,
         window=state.window,
@@ -2363,7 +2363,7 @@ def test_mac_click_element_handles_pre_action_unsupported_vs_indeterminate_axpre
     for code in (-25206, -25208):
         monkeypatch.setattr(services, "AXUIElementPerformAction", lambda _ref, _action, c=code: c)
         fallback = backend.click_element(state.app_id, state.state_id, button.index)
-        assert fallback == _ElementActionTarget(
+        assert fallback == ElementActionTarget(
             button,
             42,
             window=state.window,

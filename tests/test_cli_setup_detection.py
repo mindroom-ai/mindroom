@@ -24,8 +24,8 @@ from mindroom.cli.main import app
 from mindroom.cli.setup_detection import (
     DetectedProvider,
     DetectionSnapshot,
+    KeyCheckResult,
     OllamaModelInfo,
-    _KeyCheckResult,
     detect_available_providers,
     detect_single_provider,
     run_inline_cli_login,
@@ -538,7 +538,7 @@ class TestLiveApiKeyVerification:
         sample_key = "sk-super-secret-value"
         with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(200)) as mock_get:
             res = verify_provider_api_key("openai", sample_key)
-        assert res == _KeyCheckResult(status="valid")
+        assert res == KeyCheckResult(status="valid")
         assert mock_get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {sample_key}"
         assert mock_get.call_args.kwargs["follow_redirects"] is False
 
@@ -549,7 +549,7 @@ class TestLiveApiKeyVerification:
 
         with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(403)):
             forbidden_res = verify_provider_api_key("openai", sample_key)
-        assert forbidden_res == _KeyCheckResult(status="inconclusive", detail="HTTP 403")
+        assert forbidden_res == KeyCheckResult(status="inconclusive", detail="HTTP 403")
 
         with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(503)):
             assert verify_provider_api_key("openrouter", sample_key).status == "inconclusive"
@@ -579,7 +579,7 @@ class TestLiveApiKeyVerification:
         stock_rt = _runtime(tmp_path, env={"OPENAI_BASE_URL": f"{OPENAI_BASE_URL_DEFAULT}/"})
         with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(200)) as stock_get:
             stock_res = verify_provider_api_key("openai", sample_key, runtime_paths=stock_rt)
-        assert stock_res == _KeyCheckResult(status="valid")
+        assert stock_res == KeyCheckResult(status="valid")
         assert stock_res.custom_endpoint is False
         assert stock_get.call_count == 1
 
@@ -627,7 +627,7 @@ class TestLiveApiKeyVerification:
             patch.object(
                 setup_detection,
                 "verify_provider_api_key",
-                return_value=_KeyCheckResult("rejected", "HTTP 401"),
+                return_value=KeyCheckResult("rejected", "HTTP 401"),
             ),
         ):
             config_cli.create_first_run_config(rt2, provider="openai", interactive=True)
@@ -651,7 +651,7 @@ class TestLiveApiKeyVerification:
             patch.object(
                 setup_detection,
                 "verify_provider_api_key",
-                return_value=_KeyCheckResult("inconclusive", "Could not reach provider."),
+                return_value=KeyCheckResult("inconclusive", "Could not reach provider."),
             ),
         ):
             config_cli.create_first_run_config(rt, provider="anthropic", interactive=True)
@@ -1115,7 +1115,7 @@ class TestInteractiveConfigInit:
 
         with (
             patch.object(setup_detection, "detect_available_providers", side_effect=detect_using_runtime),
-            patch.object(setup_detection, "verify_provider_api_key", return_value=_KeyCheckResult("valid")),
+            patch.object(setup_detection, "verify_provider_api_key", return_value=KeyCheckResult("valid")),
         ):
             result = runner.invoke(
                 app,

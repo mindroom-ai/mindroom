@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from .ingress_lanes import LaneDelivery
 
 __all__ = [
+    "CoalescingDrainResult",
     "CoalescingGate",
     "IngressAdmissionClosedError",
     "LaneSlot",
@@ -108,7 +109,7 @@ class _QueuedEvent:
 
 
 @dataclass(frozen=True)
-class _CoalescingDrainResult:
+class CoalescingDrainResult:
     """Outcome from flushing coalescing work during shutdown."""
 
     completed: bool
@@ -131,7 +132,7 @@ class _MutableDrainResult:
     dispatch_cancelled_count: int = 0
     admission_deferred_count: int = 0
 
-    def freeze(self) -> _CoalescingDrainResult:
+    def freeze(self) -> CoalescingDrainResult:
         completed = not any(
             (
                 self.released_reservation_count,
@@ -142,7 +143,7 @@ class _MutableDrainResult:
                 self.dispatch_cancelled_count,
             ),
         )
-        return _CoalescingDrainResult(
+        return CoalescingDrainResult(
             completed=completed,
             released_reservation_count=self.released_reservation_count,
             cancelled_unready_count=self.cancelled_unready_count,
@@ -947,7 +948,7 @@ class CoalescingGate:
         ready_timeout_seconds: float | None = None,
         shutdown_budget: ShutdownBudget | None = None,
         shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
-    ) -> _CoalescingDrainResult:
+    ) -> CoalescingDrainResult:
         """Flush every active gate and await owned drain tasks."""
         if ready_timeout_seconds is not None and shutdown_budget is not None:
             message = "provide either a ready timeout or a shutdown budget, not both"
@@ -1618,7 +1619,7 @@ class _CoalescingDrainCoordinator:
         if self.gate._active_drain_context is self.context:
             self.gate._active_drain_context = None
 
-    async def run(self) -> _CoalescingDrainResult:
+    async def run(self) -> CoalescingDrainResult:
         self.gate._active_drain_context = self.context
         drain_completed = False
         try:

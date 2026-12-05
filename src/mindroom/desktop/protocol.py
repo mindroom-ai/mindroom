@@ -140,7 +140,7 @@ _DESKTOP_ACTIONS = frozenset(
 
 
 type DesktopObservationMode = Literal["none", "tree", "screenshot", "both"]
-type _DesktopWaitState = Literal["present", "absent"]
+type DesktopWaitState = Literal["present", "absent"]
 type DesktopMediaKind = Literal["screenshot", "output_attachment"]
 
 _MEDIA_MIME_TYPES: dict[DesktopMediaKind, frozenset[str]] = {
@@ -196,7 +196,7 @@ def desktop_settle_ms(
     return value
 
 
-def desktop_wait_state(value: object = "present") -> _DesktopWaitState:
+def desktop_wait_state(value: object = "present") -> DesktopWaitState:
     """Validate the condition polarity for wait_for."""
     if value == "present":
         return "present"
@@ -1350,6 +1350,7 @@ __all__ = [
     "DesktopSetupDescriptor",
     "DesktopSetupOffer",
     "DesktopSetupRequest",
+    "DesktopWaitState",
     "EncryptedDesktopMedia",
     "batch_duration_ms",
     "desktop_app_state_options",

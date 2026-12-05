@@ -32,8 +32,8 @@ from mindroom.thread_tag_vocabulary import (
 )
 from mindroom.thread_tags import (
     THREAD_TAGS_EVENT_TYPE,
+    SetThreadTagsIfEmptyResult,
     ThreadTagsError,
-    _SetThreadTagsIfEmptyResult,
     set_thread_tags_if_empty,
 )
 from tests.conftest import test_runtime_paths
@@ -567,7 +567,7 @@ def test_vocabulary_leaves_out_snoozed(tmp_path: Path) -> None:
     assert snapshot.tags == (_TagUsage(tag="bug", count=3),)
 
 
-async def _set_tags_if_empty_over(current_events: dict[str, dict[str, object]]) -> _SetThreadTagsIfEmptyResult:
+async def _set_tags_if_empty_over(current_events: dict[str, dict[str, object]]) -> SetThreadTagsIfEmptyResult:
     """Run set_thread_tags_if_empty for one thread over the given tag state contents."""
     client = AsyncMock()
     client.user_id = "@mindroom_general:localhost"

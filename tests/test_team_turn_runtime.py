@@ -141,7 +141,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.event_journal import ApprovalCall, MatrixDelivery
-    from mindroom.teams.envelope import _TeamStreamChunk
+    from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
@@ -1877,7 +1877,7 @@ async def test_a_team_reply_shows_the_no_consensus_note_only_once_it_finishes(
         checker=[calls(tool_call("touch", "call-touch", label="dangerous"), content="Let me touch it.")],
         approval_rules=_TOUCH_NEEDS_APPROVAL,
     )
-    live: list[_TeamStreamChunk] = []
+    live: list[TeamStreamChunk] = []
     with pytest.raises(ResponsePausedForApproval) as raised:
         await team.stream(show_tool_calls=False, chunks=live)
     paused = raised.value.paused

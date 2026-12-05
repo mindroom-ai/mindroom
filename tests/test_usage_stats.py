@@ -30,12 +30,12 @@ from mindroom.usage.stats import (
     collect_self_usage,
 )
 from mindroom.usage.stats_storage import (
+    UsageModelMetrics,
+    UsageRequestMetrics,
     UsageRunNode,
     UsageSessionRow,
     UsageStorageDiagnostic,
     UsageStorageSource,
-    _UsageModelMetrics,
-    _UsageRequestMetrics,
 )
 from tests.conftest import create_agno_2_sessions_db, persist_runs, persist_session, seed_session_metrics
 from tests.session_storage.agno_layout import recorded_owner
@@ -116,7 +116,7 @@ def _run(
     )
 
 
-def _baseline(metrics: Mapping[str, object], *models: _UsageModelMetrics) -> UsageRunNode:
+def _baseline(metrics: Mapping[str, object], *models: UsageModelMetrics) -> UsageRunNode:
     """Return the row holding what a session's stored totals counted beyond its runs, as layout version 7 keeps it."""
     return UsageRunNode(
         team_id=None,
@@ -154,8 +154,8 @@ def _model_metrics(
     provider: str | None,
     model: str | None,
     **metrics: int,
-) -> _UsageModelMetrics:
-    return _UsageModelMetrics(provider, model, MappingProxyType(metrics))
+) -> UsageModelMetrics:
+    return UsageModelMetrics(provider, model, MappingProxyType(metrics))
 
 
 @pytest.mark.parametrize(
@@ -323,7 +323,7 @@ def test_admin_exports_reconciled_cumulative_models_separately_from_retained_run
 def test_admin_keeps_cumulative_totals_under_unknown_when_model_detail_is_unusable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    model_metrics: tuple[_UsageModelMetrics, ...] | None,
+    model_metrics: tuple[UsageModelMetrics, ...] | None,
 ) -> None:
     """Unusable attribution of a session's usage row cannot discard its totals or the other rows' models."""
     source = _source()
@@ -1522,7 +1522,7 @@ def test_usage_from_before_per_run_snapshots_leaves_request_detail_incomplete(
     """Requests that reconcile with their run are exported; usage from before per-run snapshots has none."""
     source = _source()
     created_at = datetime(2026, 9, 15, tzinfo=UTC).timestamp()
-    run = replace(_run(created_at=created_at), requests=(_UsageRequestMetrics(created_at, _metrics()),))
+    run = replace(_run(created_at=created_at), requests=(UsageRequestMetrics(created_at, _metrics()),))
     rows = (run, _baseline(_metrics(5))) if baseline else (run,)
     _wire(monkeypatch, (source,), {source.path_label: (_row(source, *rows),)})
 

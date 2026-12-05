@@ -44,6 +44,7 @@ __all__ = [
     "RESOLVED_THREAD_TAG",
     "SNOOZED_THREAD_TAG",
     "THREAD_TAGS_EVENT_TYPE",
+    "SetThreadTagsIfEmptyResult",
     "ThreadTagRecord",
     "ThreadTagsError",
     "ThreadTagsListing",
@@ -165,7 +166,7 @@ class _RoomThreadTagsSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
-class _SetThreadTagsIfEmptyResult:
+class SetThreadTagsIfEmptyResult:
     """Outcome of one conditional automatic-tag batch."""
 
     had_existing_tags: bool
@@ -906,7 +907,7 @@ async def set_thread_tags_if_empty(
     tags: Sequence[str],
     *,
     set_by: str,
-) -> _SetThreadTagsIfEmptyResult:
+) -> SetThreadTagsIfEmptyResult:
     """Set a batch of tags only when the thread has no tags at mutation time."""
     normalized_thread_root_id = _require_non_empty_string(
         thread_root_id,
@@ -918,12 +919,12 @@ async def set_thread_tags_if_empty(
         snapshot = await _get_room_thread_tags_snapshot(client, room_id)
         existing_state = snapshot.tag_state.get(normalized_thread_root_id)
         if existing_state is not None and any(tag != SNOOZED_THREAD_TAG for tag in existing_state.tags):
-            return _SetThreadTagsIfEmptyResult(
+            return SetThreadTagsIfEmptyResult(
                 had_existing_tags=True,
                 applied_tags=(),
             )
         if normalized_thread_root_id in snapshot.observed_thread_root_ids:
-            return _SetThreadTagsIfEmptyResult(
+            return SetThreadTagsIfEmptyResult(
                 had_existing_tags=False,
                 applied_tags=(),
                 skipped_due_to_prior_mutation=True,
@@ -962,7 +963,7 @@ async def set_thread_tags_if_empty(
         if refusal is not None:
             raise refusal
 
-        return _SetThreadTagsIfEmptyResult(
+        return SetThreadTagsIfEmptyResult(
             had_existing_tags=False,
             applied_tags=tuple(applied_tags),
         )

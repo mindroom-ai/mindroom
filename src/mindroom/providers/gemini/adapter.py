@@ -94,7 +94,7 @@ _GEMINI_GENERATION = re.compile(r"gemini-(\d+)(?:[.-]|$)")
 
 
 @dataclass(slots=True, kw_only=True)
-class _GeminiProvider:
+class GeminiProvider:
     """One Gemini model; the SDK client is built on the first request and reused."""
 
     identity: ModelIdentity
@@ -448,7 +448,7 @@ def _vertex_kwargs(authored: dict[str, Any], runtime_paths: RuntimePaths) -> dic
     return with_runtime_application_credentials(kwargs, runtime_paths)
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _GeminiProvider:
+def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> GeminiProvider:
     """Build the adapter for a ``google`` or ``gemini`` model config; its settings record the resolved route."""
     vertexai = gemini_uses_vertexai(model_config, runtime_paths)
     # Vertex AI authenticates with Google Cloud credentials, so it never takes the shared key.
@@ -460,7 +460,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _G
     if vertexai:
         extra_kwargs = _vertex_kwargs(extra_kwargs, runtime_paths)
     settings = settings_from_extra_kwargs(GeminiSettings, extra_kwargs, provider=model_config.provider)
-    return _GeminiProvider(
+    return GeminiProvider(
         identity=model_identity(model_config),
         capabilities=Capabilities(
             prompt_cache=configured_prompt_cache_policy(model_config),
@@ -475,4 +475,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _G
     )
 
 
-__all__ = ["build_provider"]
+__all__ = [
+    "GeminiProvider",
+    "build_provider",
+]

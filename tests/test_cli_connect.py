@@ -307,7 +307,7 @@ def test_run_device_pairing_flags_malformed_owner_user_id() -> None:
     assert result.rejected_owner_user_id == "alice"
 
 
-def _pair_once(responses: list[httpx.Response]) -> cli_connect._PairCompleteResult | None:
+def _pair_once(responses: list[httpx.Response]) -> cli_connect.PairCompleteResult | None:
     return cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",

@@ -123,7 +123,7 @@ class _CloudflareAccessTokenProvider:
             raise CloudflareAccessError(msg)
 
 
-class _CloudflareAccessHeaders(Mapping[str, str]):
+class CloudflareAccessHeaders(Mapping[str, str]):
     """Resolve the Access JWT when nio copies headers for each request."""
 
     def __init__(
@@ -165,9 +165,9 @@ class _CloudflareAccessHeaders(Mapping[str, str]):
 def cloudflare_access_headers(
     app_url: str,
     static_headers: Mapping[str, str] | None = None,
-) -> _CloudflareAccessHeaders:
+) -> CloudflareAccessHeaders:
     """Return request-time Cloudflare Access headers for one application."""
-    return _CloudflareAccessHeaders(_CloudflareAccessTokenProvider.create(app_url), static_headers)
+    return CloudflareAccessHeaders(_CloudflareAccessTokenProvider.create(app_url), static_headers)
 
 
 def _access_token_expiration(token: str) -> float:
@@ -188,5 +188,6 @@ def _access_token_expiration(token: str) -> float:
 
 __all__ = [
     "CloudflareAccessError",
+    "CloudflareAccessHeaders",
     "cloudflare_access_headers",
 ]

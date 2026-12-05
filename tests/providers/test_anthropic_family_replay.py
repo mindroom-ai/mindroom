@@ -38,7 +38,7 @@ from tests.providers.openai_family_support import responses_adapter
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.providers.anthropic.messages import _ClaudeProvider
+    from mindroom.providers.anthropic.messages import ClaudeProvider
 
 _CLAUDE_ROUTES = ("anthropic", "vertexai_claude", "bedrock_claude")
 _PDF = b"%PDF-1.4\n%fake report\n"
@@ -68,7 +68,7 @@ def _notes(blocks: list[dict[str, Any]]) -> list[str]:
     return [block["text"] for block in blocks if block["type"] == "text" and "not sent inline" in block["text"]]
 
 
-async def _sent(provider: _ClaudeProvider, wire: Wire, messages: list[Message], **request: Any) -> dict[str, Any]:  # noqa: ANN401
+async def _sent(provider: ClaudeProvider, wire: Wire, messages: list[Message], **request: Any) -> dict[str, Any]:  # noqa: ANN401
     """Send one request and return its wire body."""
     await claude_turn(provider, ModelRequest(messages=messages, **request))
     return wire.body()
@@ -890,7 +890,7 @@ def _user(text: str) -> Message:
 
 
 async def _recorded_reply(
-    provider: _ClaudeProvider,
+    provider: ClaudeProvider,
     wire: Wire,
     blocks: list[dict[str, Any]],
     *,

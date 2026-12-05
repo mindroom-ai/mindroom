@@ -84,7 +84,7 @@ class _OllamaReply:
 
 
 @dataclass(slots=True, kw_only=True)
-class _OllamaProvider:
+class OllamaProvider:
     """One Ollama model; the SDK client is built on the first request and reused."""
 
     identity: ModelIdentity
@@ -379,7 +379,7 @@ def _stop_reason(reply: _OllamaReply) -> StopReason | None:
     return "tool_use" if reply.tool_calls else "end"
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _OllamaProvider:
+def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> OllamaProvider:
     """Build the adapter for an ``ollama`` model config; without a key of its own it sends ``OLLAMA_API_KEY``."""
     api_key = model_config.configured_api_key() or get_ollama_api_key(runtime_paths)
     extra_kwargs = {**(model_config.extra_kwargs or {}), "api_key": api_key}
@@ -389,7 +389,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _O
         configured_host=settings.effective_host(model_config.host),
         saved_first=False,
     )
-    return _OllamaProvider(
+    return OllamaProvider(
         identity=model_identity(model_config, endpoint=host.rstrip("/")),
         capabilities=Capabilities(
             structured_output="native",
@@ -400,4 +400,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _O
     )
 
 
-__all__ = ["build_provider"]
+__all__ = [
+    "OllamaProvider",
+    "build_provider",
+]

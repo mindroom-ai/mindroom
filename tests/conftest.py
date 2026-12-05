@@ -96,7 +96,7 @@ from mindroom.approval.transport import ApprovalMatrixTransport
 from mindroom.authorization import _ReplyAuthorizationDecision
 from mindroom.bot import AgentBot
 from mindroom.coalescing.batch import PendingEvent
-from mindroom.coalescing.gate import _CoalescingDrainResult
+from mindroom.coalescing.gate import CoalescingDrainResult
 from mindroom.command_turn_executor import CommandTurnExecutor
 from mindroom.config import runtime as config_runtime
 from mindroom.config.ai_policy import AIPurpose
@@ -3553,7 +3553,7 @@ def install_personal_room_shutdown_mock(bot: AgentBot) -> None:
 def install_shutdown_drain_mocks(
     bot: RuntimeBot,
     *,
-    coalescing_drain_result: _CoalescingDrainResult,
+    coalescing_drain_result: CoalescingDrainResult,
     responses_drained: bool,
     response_recovery_complete: bool,
 ) -> None:

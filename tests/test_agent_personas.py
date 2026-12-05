@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom import agents
-from mindroom.agent_cli.minimal_agent import _MinimalTurn, minimal_turn
+from mindroom.agent_cli.minimal_agent import MinimalTurn, minimal_turn
 from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
 from mindroom.ai import ai_response
 from mindroom.config.agent import AgentConfig
@@ -154,7 +154,7 @@ async def _persona_request(
     return request
 
 
-def _minimal(build: AgentBuild) -> _MinimalTurn:
+def _minimal(build: AgentBuild) -> MinimalTurn:
     """Render one minimal turn of ``build`` without memory or enrichment."""
     return minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
 

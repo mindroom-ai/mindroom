@@ -242,7 +242,7 @@ class _AmbientGoogleCredentials:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _ClaudeProvider:
+class ClaudeProvider:
     """A Claude model behind one of the Anthropic Messages routes."""
 
     identity: ModelIdentity
@@ -1116,7 +1116,7 @@ def _bedrock_kwargs(authored: dict[str, Any], runtime_paths: RuntimePaths) -> di
     return kwargs
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _ClaudeProvider:
+def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> ClaudeProvider:
     """Build the adapter for one ``anthropic``, ``vertexai_claude``, or ``bedrock_claude`` model config.
 
     The direct route takes the model's own key, else the shared Anthropic key, unless the model authenticates
@@ -1137,7 +1137,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _C
     capabilities = _claude_capabilities(route, model_config, settings, endpoint)
     if capabilities.provider_default_sampling:
         _warn_dropped_sampling(route, model_config.id, settings)
-    provider = _ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
+    provider = ClaudeProvider(identity=identity, capabilities=capabilities, route=route, settings=settings)
     if not checks_thinking_prefix(settings.sent_model_id(model_config.id), route):
         return provider
     return replace(
@@ -1156,6 +1156,7 @@ def _warn_dropped_sampling(route: ClaudeRouteKind, model_id: str, settings: Clau
 
 
 __all__ = [
+    "ClaudeProvider",
     "build_provider",
     "predates_bedrock_api_2026",
     "send_key_as_x_api_key",

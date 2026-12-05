@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
+    "PairCompleteResult",
     "pair_local_install",
     "self_hosted_pairing_error",
 ]
@@ -70,7 +71,7 @@ _LOST_APPROVAL_WARNING = (
 
 
 @dataclass(frozen=True)
-class _PairCompleteResult:
+class PairCompleteResult:
     """Credentials returned once by the provisioning device-pairing poll endpoint."""
 
     client_id: str
@@ -144,7 +145,7 @@ def _post_json(
     return data
 
 
-def _parse_pair_complete(data: dict[str, object]) -> _PairCompleteResult:
+def _parse_pair_complete(data: dict[str, object]) -> PairCompleteResult:
     """Read credentials from a connected poll response."""
     raw_owner_user_id = data.get("owner_user_id")
     parsed_owner_user_id = parse_owner_matrix_user_id(raw_owner_user_id)
@@ -159,7 +160,7 @@ def _parse_pair_complete(data: dict[str, object]) -> _PairCompleteResult:
     if parsed_namespace is None:
         parsed_namespace = ""
 
-    return _PairCompleteResult(
+    return PairCompleteResult(
         client_id=client_id,
         client_secret=_required_client_credential(data, "client_secret"),
         namespace=parsed_namespace,
@@ -255,7 +256,7 @@ def _wait_for_approval(
     sleep: Callable[[float], None],
     stopped: Callable[[], bool],
     now: Callable[[], datetime],
-) -> _PairCompleteResult | Literal["expired", "claimed", "stopped"]:
+) -> PairCompleteResult | Literal["expired", "claimed", "stopped"]:
     """Poll until the session is approved, has expired, or stopped() reports that waiting is pointless.
 
     Returns "claimed" when the service already handed out this session's credentials in a response that never arrived.
@@ -294,7 +295,7 @@ def _wait_for_approval(
             return outcome
 
 
-def _parse_poll(polled: dict[str, object]) -> _PairCompleteResult | Literal["expired", "pending"]:
+def _parse_poll(polled: dict[str, object]) -> PairCompleteResult | Literal["expired", "pending"]:
     """Read one successful poll response."""
     status = polled.get("status")
     if status == "connected":
@@ -344,7 +345,7 @@ def _run_device_pairing(
     stop_waiting: Callable[[], bool] | None = None,
     warn: Callable[[str], None] | None = None,
     now: Callable[[], datetime] = _utc_now,
-) -> _PairCompleteResult | None:
+) -> PairCompleteResult | None:
     """Wait until a signed-in user approves this machine.
 
     When renew_expired is True, expired sessions and approvals whose credentials never arrived start a new code and announce it again, and transient failures to start a session are retried with backoff.
@@ -392,7 +393,7 @@ def _run_device_pairing(
         )
         if outcome == "stopped":
             return None
-        if isinstance(outcome, _PairCompleteResult):
+        if isinstance(outcome, PairCompleteResult):
             return outcome
         _raise_or_warn_before_renewal(outcome, renew_expired=renew_expired, warn=warn)
 
@@ -415,7 +416,7 @@ def _local_client_fingerprint(*, config_path: Path) -> str:
 def _print_exports(
     console: Console,
     provisioning_url: str,
-    result: _PairCompleteResult,
+    result: PairCompleteResult,
 ) -> None:
     """Print non-persisted exports for local provisioning credentials."""
     import shlex  # noqa: PLC0415
@@ -456,7 +457,7 @@ def pair_local_install(
     renew_expired: bool = True,
     stop_waiting: Callable[[], bool] | None = None,
     confirm_approver: Callable[[], bool] | None = None,
-) -> _PairCompleteResult | None:
+) -> PairCompleteResult | None:
     """Pair this install with the hosted provisioning service and save its credentials.
 
     The approving account is always printed; confirm_approver, given only when a person can answer, asks whether it is theirs before anything is saved.
@@ -603,7 +604,7 @@ def _terminal_pairing_request(session: _DevicePairSession, *, width: int) -> Gro
 
 def _confirm_approver_or_raise(
     console: Console,
-    result: _PairCompleteResult,
+    result: PairCompleteResult,
     confirm_approver: Callable[[], bool] | None,
 ) -> None:
     """Show who approved this machine and, when someone can answer, discard the credentials unless it was them.

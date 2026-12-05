@@ -206,7 +206,7 @@ type RequestDecision = SendRequest | EndRun
 type BeforeRequestHook = Callable[[LoopState], Awaitable[RequestDecision]]
 type AfterTurnHook = Callable[[LoopState, ModelRequest, Message], Awaitable[None]]
 type ContinueAfterTextHook = Callable[[LoopState, TurnCompleted], Awaitable[TextContinuation]]
-type _RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
+type RewriteToolCalls = Callable[[list[dict[str, Any]], Mapping[str, ToolFunction]], list[dict[str, Any]]]
 type AnswerToolCalls = Callable[[Sequence[Message], StopReason | None], list[Message] | None]
 type PlanToolBatchHook = Callable[[LoopState, ToolBatch], Awaitable[ToolBatch]]
 type BeforeDispatchHook = Callable[[LoopState, Sequence[PlannedCall]], Awaitable[None]]
@@ -295,7 +295,7 @@ class LoopHooks:
     after_turn: tuple[AfterTurnHook, ...] = ()
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
     answer_tool_calls: AnswerToolCalls | None = None
-    rewrite_tool_calls: _RewriteToolCalls | None = None
+    rewrite_tool_calls: RewriteToolCalls | None = None
     plan_tool_batch: PlanToolBatchHook | None = None
     before_dispatch: BeforeDispatchHook | None = None
     tool_middleware: tuple[ToolMiddleware, ...] = ()
@@ -318,7 +318,7 @@ class LoopEnded:
     stop_reason: LoopStopReason | None = None
 
 
-type _LoopEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
+type LoopEvent = TextDelta | ReasoningDelta | ToolStarted | ToolProgress | ToolCompleted | LoopEnded
 
 
 @dataclass
@@ -343,7 +343,7 @@ async def run_model_loop(  # noqa: C901, PLR0912, PLR0915
     request_template: ModelRequest,
     resumed: Sequence[RunRequirement] | None = None,
     nested_host: NestedToolHost | None = None,
-) -> AsyncIterator[_LoopEvent]:
+) -> AsyncIterator[LoopEvent]:
     """Request, run the requested tools, and repeat until the run completes or pauses; ``LoopEnded`` comes last.
 
     ``messages`` is the list the run stores from: every assistant and tool message is appended to it.
@@ -1238,6 +1238,7 @@ __all__ = [
     "EndRun",
     "LoopEndHook",
     "LoopEnded",
+    "LoopEvent",
     "LoopHooks",
     "LoopState",
     "LoopStopReason",
@@ -1245,6 +1246,7 @@ __all__ = [
     "PassText",
     "PlanToolBatchHook",
     "RequestDecision",
+    "RewriteToolCalls",
     "SendRequest",
     "StopText",
     "StreamSteerHook",

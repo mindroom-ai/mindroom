@@ -45,9 +45,9 @@ from mindroom.usage.provider_limits import (
     AgentUsage7d,
     DailyAccountUsage,
     ModelUsage7d,
+    ProviderLimitAccount,
+    ProviderUsageSnapshot,
     TokenMix,
-    _ProviderLimitAccount,
-    _ProviderUsageSnapshot,
     fit_to_device_budget,
     get_provider_usage_snapshot,
 )
@@ -110,11 +110,11 @@ def _make_fake_claude_cli(tmp_path: Path, body: str) -> Path:
 def test_wire_contract_fixture_round_trip() -> None:
     """ProviderUsageSnapshot.to_dict matches the locked wire contract fixture verbatim."""
     expected = json.loads(CONTRACT_FIXTURE.read_text(encoding="utf-8"))
-    snapshot = _ProviderUsageSnapshot(
+    snapshot = ProviderUsageSnapshot(
         checked_at="2026-11-23T20:00:00Z",
         partial=False,
         accounts=(
-            _ProviderLimitAccount(
+            ProviderLimitAccount(
                 id="claude_code:default",
                 provider="claude_code",
                 display_name="Claude Code",
@@ -147,7 +147,7 @@ def test_wire_contract_fixture_round_trip() -> None:
                 cost_estimated=False,
                 token_mix_7d=TokenMix(12400000, 1800000, 18500000, 2100000),
             ),
-            _ProviderLimitAccount(
+            ProviderLimitAccount(
                 id="codex:default",
                 provider="codex",
                 display_name="Codex",
@@ -180,7 +180,7 @@ def test_wire_contract_fixture_round_trip() -> None:
                 cost_estimated=False,
                 token_mix_7d=TokenMix(1800000, 700000, 7300000, 0),
             ),
-            _ProviderLimitAccount(
+            ProviderLimitAccount(
                 id="openrouter:1",
                 provider="openrouter",
                 display_name="OpenRouter",
@@ -204,7 +204,7 @@ def test_wire_contract_fixture_round_trip() -> None:
                 cost_estimated=True,
                 token_mix_7d=TokenMix(2100000, 900000, 3400000, 0),
             ),
-            _ProviderLimitAccount(
+            ProviderLimitAccount(
                 id="anthropic:default",
                 provider="anthropic",
                 display_name="Anthropic",
@@ -1562,7 +1562,7 @@ async def test_openrouter_anthropic_sdk_env_overrides_ignore_dotenv_and_secret_f
         cfg: Config = config,
         process_env: dict[str, str],
         dotenv_text: str | None = None,
-    ) -> tuple[list[str], _ProviderLimitAccount]:
+    ) -> tuple[list[str], ProviderLimitAccount]:
         seen_auth.clear()
         case_dir = tmp_path / name
         case_dir.mkdir(parents=True, exist_ok=True)
@@ -1753,7 +1753,7 @@ def _haiku_day_report(tokens: int) -> _DailyScan:
     return _empty_daily_usage((row,))
 
 
-def _acct(snap: _ProviderUsageSnapshot, account_id: str) -> _ProviderLimitAccount:
+def _acct(snap: ProviderUsageSnapshot, account_id: str) -> ProviderLimitAccount:
     return next(acct for acct in snap.accounts if acct.id == account_id)
 
 
@@ -2373,11 +2373,11 @@ async def test_rich_analytics_omission_rules_vertexai_legacy_provider_and_top_12
     assert (len(snapshot.top_models_7d), len(snapshot.top_agents_7d)) == (12, 12)
     assert [a.entity for a in snapshot.top_agents_7d[:4]] == ["agent-infra", "agent-14", "agent-13", "agent-12"]
 
-    empty_wire = _ProviderUsageSnapshot(
+    empty_wire = ProviderUsageSnapshot(
         checked_at="2026-11-23T20:00:00Z",
         partial=False,
         accounts=(
-            _ProviderLimitAccount(
+            ProviderLimitAccount(
                 "anthropic:default",
                 "anthropic",
                 "Anthropic",

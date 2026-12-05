@@ -76,7 +76,7 @@ def _user_id_boundary_pattern(user_ids: list[str]) -> re.Pattern[str]:
 
 
 @dataclass(frozen=True, slots=True)
-class _SegmentedMatrixContent:
+class SegmentedMatrixContent:
     """The first event payload and the continuation event payloads."""
 
     first: dict[str, Any]
@@ -431,7 +431,7 @@ def segment_matrix_content(
     room_encrypted: bool,
     continuation_thread_id: str | None = None,
     continuation_reply_to_event_id: str | None = None,
-) -> _SegmentedMatrixContent | None:
+) -> SegmentedMatrixContent | None:
     """Return lossless rich-text payloads when one event is too large.
 
     The first segment is sized against the edit budget when the source is an
@@ -518,7 +518,12 @@ def segment_matrix_content(
         return None
     if continuations:
         _count_segments(first, first["m.new_content"] if is_edit else first, 1 + len(continuations), first_target)
-    return _SegmentedMatrixContent(first=first, continuations=continuations)
+    return SegmentedMatrixContent(first=first, continuations=continuations)
 
 
-__all__ = ["SEGMENT_COUNT_KEY", "first_segment_target_bytes", "segment_matrix_content"]
+__all__ = [
+    "SEGMENT_COUNT_KEY",
+    "SegmentedMatrixContent",
+    "first_segment_target_bytes",
+    "segment_matrix_content",
+]

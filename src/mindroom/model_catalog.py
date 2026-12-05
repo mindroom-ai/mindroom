@@ -21,7 +21,10 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["ModelCatalog"]
+__all__ = [
+    "ModelCatalog",
+    "ModelCatalogEntry",
+]
 
 _MAX_ICON_BYTES = 1024 * 1024
 _MAX_CACHE_ENTRIES = 256
@@ -29,7 +32,7 @@ _RASTER_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp",
 logger = get_logger(__name__)
 
 
-class _ModelCatalogEntry(TypedDict):
+class ModelCatalogEntry(TypedDict):
     """Allowlisted JSON fields published for one configured model."""
 
     key: str
@@ -136,11 +139,11 @@ class ModelCatalog:
                 self._uploads.popitem(last=False)
             return response.content_uri
 
-    async def snapshot(self, config: Config) -> tuple[list[_ModelCatalogEntry], str]:
+    async def snapshot(self, config: Config) -> tuple[list[ModelCatalogEntry], str]:
         """Publish only model labels/identifiers and Matrix-hosted icon references."""
-        entries: list[_ModelCatalogEntry] = []
+        entries: list[ModelCatalogEntry] = []
         for key, model in sorted(config.models.items()):
-            entry: _ModelCatalogEntry = {
+            entry: ModelCatalogEntry = {
                 "key": key,
                 "display_name": model.display_name or key,
                 "provider": model.provider,

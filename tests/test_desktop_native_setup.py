@@ -16,7 +16,7 @@ import pytest
 
 from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key
-from mindroom.desktop.cloudflare_access import _CloudflareAccessHeaders
+from mindroom.desktop.cloudflare_access import CloudflareAccessHeaders
 from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.native_config import (
     NativeBrowserConfig,
@@ -99,7 +99,7 @@ def _fake_access(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def _assert_setup_headers(headers: object, *, access: bool, static: bool = True) -> None:
     if access:
-        assert isinstance(headers, _CloudflareAccessHeaders)
+        assert isinstance(headers, CloudflareAccessHeaders)
         # The Matrix client prepares the token before every request.
         await headers.prepare()
         assert headers["cf-access-token"] == "access-token"

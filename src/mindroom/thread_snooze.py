@@ -32,6 +32,7 @@ __all__ = [
     "THREAD_SNOOZE_CONTENT_KEY",
     "Snooze",
     "SnoozeClear",
+    "SnoozeDelivery",
     "SnoozeUnavailableError",
     "ThreadSnoozeRuntime",
     "snooze_from_state_event",
@@ -103,7 +104,7 @@ def wake_message_body(note: str | None) -> str:
     return f"⏰ Snooze ended: {one_line_note}"
 
 
-class _SnoozeDelivery(Protocol):
+class SnoozeDelivery(Protocol):
     """Matrix work the runtime needs to wake one thread."""
 
     async def current_until(self, room_id: str, thread_root_id: str) -> datetime | None:
@@ -136,7 +137,7 @@ def _utc_now() -> datetime:
 class ThreadSnoozeRuntime:
     """In-memory index of snoozed threads that wakes each one at its time."""
 
-    def __init__(self, delivery: _SnoozeDelivery, *, clock: Callable[[], datetime] = _utc_now) -> None:
+    def __init__(self, delivery: SnoozeDelivery, *, clock: Callable[[], datetime] = _utc_now) -> None:
         self._delivery = delivery
         self._clock = clock
         self._snoozes: dict[_ThreadKey, _Entry] = {}

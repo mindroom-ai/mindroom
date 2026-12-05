@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.providers.registry import build_model_provider
-from mindroom.providers.synthetic_adapter import _SyntheticProvider
+from mindroom.providers.synthetic_adapter import SyntheticProvider
 from tests.conftest import bind_runtime_paths, runtime_paths_for, test_runtime_paths
 from tests.providers.bare_adapter import bare_adapter
 
@@ -115,6 +115,6 @@ def test_display_metadata_is_not_forwarded_to_model_provider(tmp_path: Path) -> 
 
     adapter = bare_adapter(build_model_provider(config, runtime_paths_for(config), "presented"))
 
-    assert isinstance(adapter, _SyntheticProvider)
+    assert isinstance(adapter, SyntheticProvider)
     assert adapter.identity.id == "synthetic-test"
     assert adapter.settings.seed == 7

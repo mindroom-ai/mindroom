@@ -83,6 +83,7 @@ __all__ = [
     "CredentialLayers",
     "CredentialsManager",
     "CredentialsUnreadableError",
+    "StoredCredentialsUpdate",
     "credential_layers",
     "delete_scoped_credentials",
     "get_runtime_credentials_manager",
@@ -866,7 +867,7 @@ class _SavedDocumentsRemoval:
 
 
 @dataclass(frozen=True, slots=True)
-class _StoredCredentialsUpdate:
+class StoredCredentialsUpdate:
     """How one update across every credential store went."""
 
     rewritten: int
@@ -877,7 +878,7 @@ def update_stored_service_credentials(
     runtime_paths: RuntimePaths,
     service: str,
     update: Callable[[dict[str, Any]], dict[str, Any] | None],
-) -> _StoredCredentialsUpdate:
+) -> StoredCredentialsUpdate:
     """Rewrite one service's document in the primary store and every existing worker store.
 
     ``update`` returns the replacement document, or None to leave that store unchanged.
@@ -908,7 +909,7 @@ def update_stored_service_credentials(
         if updated is not None:
             manager._save_credentials_file(normalized_service, credentials_path, updated)
             rewritten += 1
-    return _StoredCredentialsUpdate(rewritten=rewritten, unreadable=unreadable)
+    return StoredCredentialsUpdate(rewritten=rewritten, unreadable=unreadable)
 
 
 @dataclass(frozen=True, slots=True)

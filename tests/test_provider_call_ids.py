@@ -28,7 +28,7 @@ from mindroom.llm.usage import ProviderCall, RunMetrics, TokenCounts
 from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.providers.synthetic_adapter import SyntheticSettings, _SyntheticProvider
+from mindroom.providers.synthetic_adapter import SyntheticProvider, SyntheticSettings
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, usage
 from tests.providers.golden_support import pipeline_provider
@@ -232,7 +232,7 @@ async def test_interrupted_attempt_keeps_its_pre_yield_usage_snapshot(ending: st
 async def test_synthetic_turn_has_no_provider_attempt(tmp_path: Path) -> None:
     """A local synthetic model completes a turn but never dispatches a request."""
     calls: list[ProviderCall] = []
-    model = _SyntheticProvider(
+    model = SyntheticProvider(
         identity=ModelIdentity(id="synthetic", provider="Synthetic"),
         capabilities=Capabilities(),
         settings=SyntheticSettings(chars_per_second=0),

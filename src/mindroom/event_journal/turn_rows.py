@@ -84,7 +84,7 @@ class PendingTurn:
 
 
 @dataclass(frozen=True, slots=True)
-class _Answered:
+class Answered:
     """The turn is already answered or handed to its final delivery; nothing was written."""
 
 
@@ -93,11 +93,11 @@ class Refused:
     """An answered or delivery-bound turn of another key owns a candidate source; nothing was written."""
 
 
-type _ReshapeResult = PendingTurn | _Answered | Refused
+type ReshapeResult = PendingTurn | Answered | Refused
 
 
 @dataclass(frozen=True, slots=True)
-class _RetentionResult:
+class RetentionResult:
     """What one retention pass removed."""
 
     dropped_turn_count: int
@@ -1379,7 +1379,7 @@ def record_pending_turn(
     record: TurnRecord,
     *,
     room_id: str,
-) -> _ReshapeResult:
+) -> ReshapeResult:
     """Persist a turn's response context before generation starts.
 
     Every reply awaits this write on the journal's single writer before it
@@ -1391,7 +1391,7 @@ def record_pending_turn(
     if isinstance(rows, Refused):
         return rows
     if rows.turn.frozen:
-        return _Answered()
+        return Answered()
     _add_aliases(transaction, agent_name, rows, record)
     _apply_candidate(transaction, agent_name, rows, record)
     return PendingTurn(
@@ -1624,7 +1624,7 @@ class TurnRecordStore:
         max_age_seconds: float,
         max_turns: int,
         unsettled_event_ids: Collection[str],
-    ) -> _RetentionResult:
+    ) -> RetentionResult:
         """Drop turns past the age limit or beyond the count cap that own no unfinished work, then old plaintext.
 
         Choosing reads every turn the agent has, so it runs on a reader: on the
@@ -1647,7 +1647,7 @@ class TurnRecordStore:
             dropped += await self.write(_drop_unchanged, dict(batch), unsettled=unsettled)
         for batch in batched(plan.cleared.items(), _CHUNK, strict=False):
             cleared += await self.write(_clear_settled_voice, dict(batch), unsettled=unsettled)
-        return _RetentionResult(dropped_turn_count=dropped, cleared_voice_turn_count=cleared)
+        return RetentionResult(dropped_turn_count=dropped, cleared_voice_turn_count=cleared)
 
 
 # Retention.
@@ -1831,8 +1831,11 @@ def _clear_settled_voice(
 
 
 __all__ = [
+    "Answered",
     "PendingTurn",
     "Refused",
+    "ReshapeResult",
+    "RetentionResult",
     "RevisionRegistration",
     "TurnRecordStore",
     "bind_final_delivery",

@@ -51,6 +51,8 @@ __all__ = [
     "AgentUsage7d",
     "DailyAccountUsage",
     "ModelUsage7d",
+    "ProviderLimitAccount",
+    "ProviderUsageSnapshot",
     "TokenMix",
     "UnavailableReason",
     "fit_to_device_budget",
@@ -67,7 +69,7 @@ logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
-class _ProviderLimitAccount:
+class ProviderLimitAccount:
     """One billing account's limit windows and 7-day token/cost summary.
 
     ``tokens_7d`` tracks ``TokenCounts.total_tokens``; ``token_mix_7d`` tracks processed tokens
@@ -108,7 +110,7 @@ class _ProviderLimitAccount:
 
 
 @dataclass(frozen=True, slots=True)
-class _ProviderUsageSnapshot:
+class ProviderUsageSnapshot:
     """Complete snapshot of provider limits and 7-day usage attribution.
 
     Optional additive rich analytics (``token_mix_7d``, ``cache_savings_usd_7d``, ``top_models_7d``,
@@ -120,7 +122,7 @@ class _ProviderUsageSnapshot:
 
     checked_at: str
     partial: bool
-    accounts: tuple[_ProviderLimitAccount, ...]
+    accounts: tuple[ProviderLimitAccount, ...]
     daily_7d: tuple[DailyAccountUsage, ...]
     unattributed_tokens_7d: int
     unattributed_cost_usd_7d: float | None
@@ -154,9 +156,9 @@ class _ProviderUsageSnapshot:
 type _CacheKey = tuple[Path, Path, str]
 type _InFlight[T] = WeakKeyDictionary[asyncio.AbstractEventLoop, dict[_CacheKey, asyncio.Task[T]]]
 
-_CACHE: OrderedDict[_CacheKey, tuple[_ProviderUsageSnapshot, float]] = OrderedDict()
+_CACHE: OrderedDict[_CacheKey, tuple[ProviderUsageSnapshot, float]] = OrderedDict()
 _LAST_GOOD: OrderedDict[tuple[tuple[Path, Path], str, str], ProbeResult] = OrderedDict()
-_IN_FLIGHT: _InFlight[_ProviderUsageSnapshot] = WeakKeyDictionary()
+_IN_FLIGHT: _InFlight[ProviderUsageSnapshot] = WeakKeyDictionary()
 _USAGE_REPORT_CACHE: OrderedDict[_CacheKey, tuple[DailyUsageScan, float]] = OrderedDict()
 _USAGE_REPORT_IN_FLIGHT: _InFlight[DailyUsageScan] = WeakKeyDictionary()
 _CACHE_EPOCH = [0]
@@ -201,7 +203,7 @@ def _build_account(
     cost_usd_7d: float | None,
     token_mix_7d: TokenMix | None = None,
     record_last_good: bool = True,
-) -> _ProviderLimitAccount:
+) -> ProviderLimitAccount:
     last_good_key = (runtime_key, spec.id, spec.scope_key)
     chosen: ProbeResult | None = None
     stale = False
@@ -218,7 +220,7 @@ def _build_account(
         if candidates:
             chosen = max(candidates, key=lambda item: item.observed_at or datetime.min.replace(tzinfo=UTC))
             stale = True
-    return _ProviderLimitAccount(
+    return ProviderLimitAccount(
         id=spec.id,
         provider=spec.provider,
         display_name=spec.display_name,
@@ -357,7 +359,7 @@ async def _compute_snapshot(
     force_refresh: bool,
     now: datetime | None,
     epoch: int,
-) -> _ProviderUsageSnapshot:
+) -> ProviderUsageSnapshot:
     current_utc = (datetime.now(UTC) if now is None else now).astimezone(UTC)
     # Include one extra UTC day before the 7-day window so sessions started the prior day with runs in range are read.
     since = datetime.combine(current_utc.date() - timedelta(days=7), dt_time(), UTC).timestamp()
@@ -390,7 +392,7 @@ async def _compute_snapshot(
         )
         for spec, probe in zip(specs, probe_results, strict=True)
     )
-    snapshot = _ProviderUsageSnapshot(
+    snapshot = ProviderUsageSnapshot(
         checked_at=format_utc_iso(current_utc),
         partial=usage_scan is None,
         accounts=accounts,
@@ -413,7 +415,7 @@ async def get_provider_usage_snapshot(
     runtime_paths: RuntimePaths,
     force_refresh: bool = False,
     now: datetime | None = None,
-) -> _ProviderUsageSnapshot:
+) -> ProviderUsageSnapshot:
     """Return cached or freshly probed per-account limits and 7-day usage."""
     cache_key = (runtime_paths.config_path, runtime_paths.storage_root, _config_signature(config))
     min_age = _REFRESH_COOLDOWN_SECONDS if force_refresh else _CACHE_TTL_SECONDS

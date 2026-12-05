@@ -285,7 +285,7 @@ def _transported_gemini(
     respond: Callable[[httpx.Request], httpx.Response],
     runtime_paths: RuntimePaths,
     **client_params: Any,  # noqa: ANN401
-) -> gemini_adapter._GeminiProvider:
+) -> gemini_adapter.GeminiProvider:
     """Build a Gemini adapter whose SDK client sends through ``respond``, with ``client_params`` merged in as given."""
     extra_kwargs = dict(model_config.get("extra_kwargs", {}))
     extra_kwargs["client_params"] = {
@@ -552,7 +552,7 @@ async def test_gemini_resolves_the_http_options_that_reach_generation(tmp_path: 
             patch: dict[str, Any],
             *,
             scope: ResourceScope | None = None,
-        ) -> gemini_adapter._GeminiProvider:
+        ) -> gemini_adapter.GeminiProvider:
             options = HttpOptions(extra_body=patch, headers={"X-Client-Route": "winner"}, base_url_resource_scope=scope)
             return replace(
                 adapter,

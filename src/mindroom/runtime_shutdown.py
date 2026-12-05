@@ -27,6 +27,7 @@ __all__ = [
     "RuntimeLifecycleAction",
     "RuntimeShutdownIntent",
     "ShutdownBudget",
+    "StopReason",
     "close_at_process_shutdown",
     "gather_shutdown_phase",
     "restart_reason_category_for",
@@ -35,7 +36,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-_StopReason = Literal["restart", "entity_removed", "shutdown"]
+StopReason = Literal["restart", "entity_removed", "shutdown"]
 
 SYNC_SHUTDOWN_PREPARATION_TIMEOUT_SECONDS = 5.0
 RESPONSE_FINALIZATION_TIMEOUT_SECONDS = 15.0
@@ -96,7 +97,7 @@ RuntimeLifecycleAction = Literal[
     "drain_then_cancel_response_runtime",
 ]
 
-_STOP_REASON_CATEGORIES: dict[_StopReason | None, RestartReasonCategory] = {
+_STOP_REASON_CATEGORIES: dict[StopReason | None, RestartReasonCategory] = {
     "restart": "config_reload",
     "entity_removed": "agent_shutdown",
     "shutdown": "process_shutdown",
@@ -108,7 +109,7 @@ _STOP_REASON_CATEGORIES: dict[_StopReason | None, RestartReasonCategory] = {
 class RuntimeShutdownIntent:
     """One lifecycle shutdown decision made at the runtime boundary."""
 
-    stop_reason: _StopReason | None
+    stop_reason: StopReason | None
     cancel_source: TaskCancelSource | None = None
     # A config reload, rather than another refresh, replaces the entity.
     config_reload: bool = False

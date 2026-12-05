@@ -76,7 +76,7 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     EncryptedDesktopMedia,
 )
-from mindroom.desktop.provider import BackgroundClickEffectUnverifiedError, DesktopProviderError, _ScreenCapture
+from mindroom.desktop.provider import BackgroundClickEffectUnverifiedError, DesktopProviderError, ScreenCapture
 from mindroom.desktop.reply_fitting import _WIDEST_METRICS
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
@@ -4975,7 +4975,7 @@ async def test_chained_observation_none_and_settle_ms_sequence(transport: AsyncM
                 replace_state_id=replace_state_id,
             )
 
-        def screenshot(self, *, app_id: str, state_id: str) -> _ScreenCapture:
+        def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             timeline.append(("screenshot", state_id))
             return super().screenshot(app_id=app_id, state_id=state_id)
 
@@ -6243,7 +6243,7 @@ async def test_follow_up_screenshot_retries_once_on_window_change_without_repeat
             self.fail_times = fail_times
             self.screenshot_attempts: list[str] = []
 
-        def screenshot(self, *, app_id: str, state_id: str) -> _ScreenCapture:
+        def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             self.screenshot_attempts.append(state_id)
             if self.fail_times > 0:
                 self.fail_times -= 1
@@ -6309,7 +6309,7 @@ async def test_follow_up_retry_respects_ttl_error_type_action_kind_and_scope(
                 raise err
             super().click_element(app_id=app_id, state_id=state_id, element_index=element_index)
 
-        def screenshot(self, *, app_id: str, state_id: str) -> _ScreenCapture:
+        def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             self.screenshot_calls += 1
             if self.on_screenshot is not None:
                 self.on_screenshot()
@@ -8225,7 +8225,7 @@ def _mac_multi_window_batch_harness(
             self.calls.append(("get_app_state", (app_id, window_id)))
             return backend.get_app_state(app_id, include_elements=include_elements, window_id=window_id)
 
-        def screenshot(self, *, app_id: str, state_id: str) -> _ScreenCapture:
+        def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
             screenshot_attempts.append(state_id)
             if screenshot_fail_count[0] > 0:
                 screenshot_fail_count[0] -= 1

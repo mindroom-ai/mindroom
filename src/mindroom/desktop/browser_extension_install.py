@@ -49,7 +49,7 @@ _LINUX_BROWSER_HOST_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 
 @dataclass(frozen=True, slots=True)
-class _InstalledNativeMessagingManifest:
+class InstalledNativeMessagingManifest:
     """One browser Native Messaging host manifest installed on disk."""
 
     browser_name: str
@@ -57,13 +57,13 @@ class _InstalledNativeMessagingManifest:
 
 
 @dataclass(frozen=True, slots=True)
-class _BrowserExtensionInstallResult:
+class BrowserExtensionInstallResult:
     """Paths written by ``install_browser_extension``."""
 
     extension_dir: Path
     extension_id: str
     host_executable: Path
-    manifests: tuple[_InstalledNativeMessagingManifest, ...]
+    manifests: tuple[InstalledNativeMessagingManifest, ...]
 
 
 def _bundled_browser_extension_dir() -> Path:
@@ -316,11 +316,11 @@ def _install_native_messaging_manifests(
     home: Path | None = None,
     platform: str | None = None,
     include_missing: bool = False,
-) -> tuple[_InstalledNativeMessagingManifest, ...]:
+) -> tuple[InstalledNativeMessagingManifest, ...]:
     """Atomically write ``chat.mindroom.browser.json`` for every detected Chromium browser."""
     manifest = _build_native_messaging_manifest(host_executable)
     payload = (json.dumps(manifest, indent=2) + "\n").encode()
-    installed: list[_InstalledNativeMessagingManifest] = []
+    installed: list[InstalledNativeMessagingManifest] = []
     for browser_name, host_dir in _detect_browser_native_messaging_dirs(
         home=home,
         platform=platform,
@@ -328,7 +328,7 @@ def _install_native_messaging_manifests(
     ):
         manifest_path = host_dir / f"{NATIVE_MESSAGING_HOST_NAME}.json"
         _atomic_write_bytes(manifest_path, payload, mode=0o644)
-        installed.append(_InstalledNativeMessagingManifest(browser_name=browser_name, manifest_path=manifest_path))
+        installed.append(InstalledNativeMessagingManifest(browser_name=browser_name, manifest_path=manifest_path))
     return tuple(installed)
 
 
@@ -340,7 +340,7 @@ def install_browser_extension(
     extension_dir: Path | None = None,
     host_executable: Path | None = None,
     include_missing_browsers: bool = False,
-) -> _BrowserExtensionInstallResult:
+) -> BrowserExtensionInstallResult:
     """Sync the unpacked MV3 extension and register its Native Messaging host manifests."""
     target_ext_dir = (
         _default_user_extension_dir(home=home, platform=platform) if extension_dir is None else extension_dir
@@ -356,7 +356,7 @@ def install_browser_extension(
         platform=platform,
         include_missing=include_missing_browsers,
     )
-    return _BrowserExtensionInstallResult(
+    return BrowserExtensionInstallResult(
         extension_dir=synced_dir,
         extension_id=MINDROOM_BROWSER_EXTENSION_ID,
         host_executable=resolved_host,
@@ -365,6 +365,8 @@ def install_browser_extension(
 
 
 __all__ = [
+    "BrowserExtensionInstallResult",
+    "InstalledNativeMessagingManifest",
     "bundled_browser_extension_version",
     "install_browser_extension",
     "is_extension_version_outdated",

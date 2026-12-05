@@ -34,7 +34,7 @@ from mindroom.constants import RuntimePaths
 from mindroom.desktop.account_key import desktop_account_key
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
-from mindroom.desktop.cloudflare_access import _CloudflareAccessHeaders
+from mindroom.desktop.cloudflare_access import CloudflareAccessHeaders
 from mindroom.desktop.command_journal import DesktopCommandJournal, DesktopCommandJournalError, controller_journal_key
 from mindroom.desktop.filesystem import DesktopFilesystem, DesktopFilesystemError
 from mindroom.desktop.media import download_encrypted_media
@@ -1340,7 +1340,7 @@ async def test_runtime_start_uses_the_saved_cloudflare_access_choice(
     try:
         [(_, _, headers)] = [call.args for call in open_client.await_args_list]
         if access:
-            assert isinstance(headers, _CloudflareAccessHeaders)
+            assert isinstance(headers, CloudflareAccessHeaders)
             assert applications == ["https://example.org"]
         else:
             assert headers is None

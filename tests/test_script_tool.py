@@ -13,7 +13,7 @@ from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths
 from mindroom.custom_tools.script import ScriptTools
 from mindroom.message_target import MessageTarget
-from mindroom.script_runs.manager import ScriptRunLimits, _ScriptRunStatus
+from mindroom.script_runs.manager import ScriptRunLimits, ScriptRunStatus
 from mindroom.script_runs.models import ScriptRunRecord, ScriptRunState
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -112,10 +112,10 @@ class _Manager:
         self.calls.append("run")
         return self.run_record
 
-    async def status(self, context: ToolRuntimeContext, *, run_id: str) -> _ScriptRunStatus:
+    async def status(self, context: ToolRuntimeContext, *, run_id: str) -> ScriptRunStatus:
         del context, run_id
         self.calls.append("status")
-        return _ScriptRunStatus(run=self.run_record, output="watching")
+        return ScriptRunStatus(run=self.run_record, output="watching")
 
     async def cancel(
         self,

@@ -10,7 +10,7 @@ from typing import TextIO
 
 import pytest
 
-from mindroom.config.bundle import _BundleChange, classify_bundle_change, install_config_bundle
+from mindroom.config.bundle import BundleChange, classify_bundle_change, install_config_bundle
 from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES
 from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
@@ -818,8 +818,8 @@ def test_include_edits_and_their_new_or_removed_directories_are_sources(tmp_path
     (new / "prompts/helper.md").write_text("Second prompt")
     (new / ".mindroom-bundle.json").write_text("{}")
     sources = ("agents.yaml", "extra", "extra/more.md", "prompts/helper.md")
-    assert classify_bundle_change(old, new, [Path("config.yaml")]) == _BundleChange(sources, ())
-    assert classify_bundle_change(new, old, [Path("config.yaml")]) == _BundleChange(sources, ())
+    assert classify_bundle_change(old, new, [Path("config.yaml")]) == BundleChange(sources, ())
+    assert classify_bundle_change(new, old, [Path("config.yaml")]) == BundleChange(sources, ())
 
 
 @pytest.mark.parametrize(

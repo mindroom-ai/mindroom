@@ -109,7 +109,7 @@ class ToolCall:
     context: ToolCallContext
 
 
-_CallStatus = Literal["ok", "failed", "declined", "denied", "connection_required"]
+CallStatus = Literal["ok", "failed", "declined", "denied", "connection_required"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +123,7 @@ class CallResult:
     call raised.
     """
 
-    status: _CallStatus
+    status: CallStatus
     value: object = None
     error: Exception | None = None
 
@@ -435,6 +435,7 @@ __all__ = [
     "DETACHED_SESSION_ID",
     "MISSING_TOOL_ERROR_TEXT",
     "CallResult",
+    "CallStatus",
     "ToolArgumentError",
     "ToolCall",
     "ToolCallContext",

@@ -99,6 +99,7 @@ __all__ = [
     "ScriptRunLimits",
     "ScriptRunManager",
     "ScriptRunManagerError",
+    "ScriptRunStatus",
     "ScriptRuntimeNotReadyError",
     "script_execution_uses_worker",
     "script_gateway_isolated",
@@ -244,7 +245,7 @@ class ScriptRunLimits:
 
 
 @dataclass(frozen=True, slots=True)
-class _ScriptRunStatus:
+class ScriptRunStatus:
     """One durable run record paired with its latest supervisor output."""
 
     run: ScriptRunRecord
@@ -614,7 +615,7 @@ class ScriptRunManager:
         context: ToolExecutionContext,
         *,
         run_id: str,
-    ) -> _ScriptRunStatus:
+    ) -> ScriptRunStatus:
         """Return one owned run after reconciling its supervisor state."""
         try:
             async with self._run_lock(run_id):
@@ -627,10 +628,10 @@ class ScriptRunManager:
         self,
         context: ToolExecutionContext,
         run: ScriptRunRecord,
-    ) -> _ScriptRunStatus:
+    ) -> ScriptRunStatus:
         """Return status while launch allocation and cleanup are excluded."""
         if run.state in TERMINAL_SCRIPT_RUN_STATES:
-            return _ScriptRunStatus(run=run, output=run.output)
+            return ScriptRunStatus(run=run, output=run.output)
         if run.cancel_requested_at is not None:
             try:
                 reconciled = await self._terminate_durable_run_locked(
@@ -640,16 +641,16 @@ class ScriptRunManager:
             except (ScriptRunManagerError, *_REQUEST_FAILURES):
                 pending = await self._owned_run(context, run.run_id)
                 if pending.finished_at is not None:
-                    return _ScriptRunStatus(run=pending, output=pending.output)
+                    return ScriptRunStatus(run=pending, output=pending.output)
                 status = await self._process_status(pending)
-                return _ScriptRunStatus(run=pending, output=status.output)
-            return _ScriptRunStatus(run=reconciled, output=reconciled.output)
+                return ScriptRunStatus(run=pending, output=status.output)
+            return ScriptRunStatus(run=reconciled, output=reconciled.output)
         if _runtime_expired(run, now=self.clock()):
             reconciled = await self._terminate_durable_run_locked(run.run_id, reason=MAX_RUNTIME_EXCEEDED)
-            return _ScriptRunStatus(run=reconciled, output=reconciled.output)
+            return ScriptRunStatus(run=reconciled, output=reconciled.output)
         status = await self._process_status(run)
         reconciled = await self._apply_process_status(run, status)
-        return _ScriptRunStatus(
+        return ScriptRunStatus(
             run=reconciled,
             output=reconciled.output if reconciled.state in TERMINAL_SCRIPT_RUN_STATES else status.output,
         )

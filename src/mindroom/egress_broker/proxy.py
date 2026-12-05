@@ -39,15 +39,20 @@ if TYPE_CHECKING:
     from mindroom.egress_broker.secrets import SecretRequest, SecretResult
     from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
 
-__all__ = ["EgressBroker", "SecretResolver"]
+__all__ = [
+    "EgressBroker",
+    "RulesProvider",
+    "ScopeInfoProvider",
+    "SecretResolver",
+]
 
 # Called in a thread with the verified requester's claims; returns the rules that requester's traffic matches.
-type _RulesProvider = Callable[[WorkerClaims], EgressRules]
+type RulesProvider = Callable[[WorkerClaims], EgressRules]
 # Awaited on the broker's loop with the matched service's name, the definition its rule came from, and the request's
 # facts: the resolver chooses which executor each blocking lookup runs on.
 type SecretResolver = Callable[[WorkerClaims, str, EgressService, SecretRequest], Awaitable[SecretResult]]
 # Called on the broker's loop when a refusal says who can add a missing key or change a path limit.
-type _ScopeInfoProvider = Callable[[WorkerClaims], ScopeInfo]
+type ScopeInfoProvider = Callable[[WorkerClaims], ScopeInfo]
 
 
 def _parse_connect_target(target: bytes) -> tuple[str, int]:
@@ -108,11 +113,11 @@ class EgressBroker:
         *,
         ca: BrokerCA,
         signer: TokenSigner,
-        rules_provider: _RulesProvider,
+        rules_provider: RulesProvider,
         resolve_secret: SecretResolver,
         audit: AuditLog,
         dial_policy: DialPolicy,
-        scope_info: _ScopeInfoProvider,
+        scope_info: ScopeInfoProvider,
         upstream_ssl_context: ssl.SSLContext | None = None,
         manage_url: str | None = None,
         max_body_bytes: int = 1 << 30,

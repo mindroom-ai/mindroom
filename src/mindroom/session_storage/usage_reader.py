@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
     from mindroom.session_storage.schema import TableNames
 
-type _UnreadableLayout = Literal["session table unavailable", "session schema unsupported", "usage schema unsupported"]
+type UnreadableLayout = Literal["session table unavailable", "session schema unsupported", "usage schema unsupported"]
 
 _SESSION_CHUNK_SIZE = 500
 _USAGE_CHUNK_SIZE = 200
@@ -85,7 +85,7 @@ def _has_supported_columns(connection: sqlite3.Connection, table: str, required:
     )
 
 
-def _unreadable_layout(connection: sqlite3.Connection, names: TableNames) -> _UnreadableLayout | None:
+def _unreadable_layout(connection: sqlite3.Connection, names: TableNames) -> UnreadableLayout | None:
     """Return why the database lacks a table or column these reads need, or None when it has them all.
 
     The sessions table is required; the usage ledger only when the database has one. Tables that shadow SQLite's
@@ -239,7 +239,7 @@ def read_stored_usage(
     names: TableNames,
     *,
     since: float | None,
-) -> StoredUsageRead | _UnreadableLayout:
+) -> StoredUsageRead | UnreadableLayout:
     """Read a database's sessions and usage ledger in bounded chunks without holding one long read lock.
 
     Each chunk commits its short read transaction before the next chunk starts, so concurrent writers in ``DELETE``
@@ -311,5 +311,6 @@ __all__ = [
     "RecordedMeta",
     "StoredSession",
     "StoredUsageRead",
+    "UnreadableLayout",
     "read_stored_usage",
 ]

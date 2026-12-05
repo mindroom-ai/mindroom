@@ -19,9 +19,9 @@ from mindroom.api.script_gateway import bind_script_tool_broker, router
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.script_runs.broker import (
     ScriptBrokerAuthenticationError,
+    ScriptRuntimeResolver,
     ScriptRuntimeUnavailableError,
     ScriptToolBroker,
-    _ScriptRuntimeResolver,
 )
 from mindroom.script_runs.launch_contract import digest_arguments
 from mindroom.script_runs.models import (
@@ -293,7 +293,7 @@ async def test_script_gateway_returns_the_durable_conflict_after_slow_claim_reso
             assert (run_id, call_id) == ("run-1", "call-1")
             return call
 
-    runtime_resolver = MagicMock(spec=_ScriptRuntimeResolver)
+    runtime_resolver = MagicMock(spec=ScriptRuntimeResolver)
     runtime_resolver.is_authorized.return_value = True
     broker = ScriptToolBroker(store=BlockingStore(), runtime_resolver=runtime_resolver)  # type: ignore[arg-type]
     broker.open_call_admission()

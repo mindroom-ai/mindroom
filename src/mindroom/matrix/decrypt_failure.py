@@ -47,7 +47,7 @@ _DECRYPT_FAILURE_NOTICE_BODY = (
 
 
 @dataclass
-class _E2EEStats:
+class E2EEStats:
     """Process-wide counters for encrypted-event handling."""
 
     decrypt_failures: int = 0
@@ -75,10 +75,10 @@ class _E2EEStats:
         }
 
 
-_stats = _E2EEStats()
+_stats = E2EEStats()
 
 
-def e2ee_stats() -> _E2EEStats:
+def e2ee_stats() -> E2EEStats:
     """Return the process-wide encrypted-event counters."""
     return _stats
 
@@ -249,4 +249,8 @@ async def handle_decrypt_failure(
         raise RuntimeError(msg)
 
 
-__all__ = ["e2ee_stats", "handle_decrypt_failure"]
+__all__ = [
+    "E2EEStats",
+    "e2ee_stats",
+    "handle_decrypt_failure",
+]

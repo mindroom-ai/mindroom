@@ -29,7 +29,9 @@ if TYPE_CHECKING:
 __all__ = [
     "PROVIDER_CHOICES",
     "PROVIDER_PRESETS",
+    "PresetInfo",
     "ProviderPreset",
+    "SetupHints",
     "StarterModelSelection",
     "WizardIO",
     "default_model_selection",
@@ -104,7 +106,7 @@ class StarterModelSelection:
 
 
 @dataclass(frozen=True)
-class _SetupHints:
+class SetupHints:
     """What a preset needs before agents can answer, worded for each place setup is described."""
 
     # First-run setup keeps starting MindRoom, which reads `.env` only at startup, so `.env` steps end in a restart.
@@ -115,7 +117,7 @@ class _SetupHints:
 
 
 @dataclass(frozen=True)
-class _PresetInfo:
+class PresetInfo:
     """One provider preset: its menu entry, the extra names `--provider` accepts, and its setup hints."""
 
     label: str
@@ -124,12 +126,12 @@ class _PresetInfo:
     # The `--provider` value help lists, when it is one of the aliases rather than the preset name.
     choice: str | None = None
     # None means the preset needs exactly one API key, which first-run setup asks for.
-    setup: _SetupHints | None = None
+    setup: SetupHints | None = None
 
 
-def _login_hints(command: str) -> _SetupHints:
+def _login_hints(command: str) -> SetupHints:
     """Describe the same login step for each setup path."""
-    return _SetupHints(
+    return SetupHints(
         first_run=f"Run {command} in another terminal",
         hosted=f"Run {command} before starting MindRoom (Matrix homeserver is prefilled)",
         self_hosted=f"Set your Matrix homeserver and run {command} before starting MindRoom",
@@ -137,25 +139,25 @@ def _login_hints(command: str) -> _SetupHints:
 
 
 # Every provider preset in menu order, default first.
-PROVIDER_PRESETS: dict[ProviderPreset, _PresetInfo] = {
-    "openai": _PresetInfo("OpenAI", "API key"),
-    "anthropic": _PresetInfo("Anthropic", "API key", aliases=("claude",)),
-    "openrouter": _PresetInfo("OpenRouter", "API key"),
-    "codex": _PresetInfo(
+PROVIDER_PRESETS: dict[ProviderPreset, PresetInfo] = {
+    "openai": PresetInfo("OpenAI", "API key"),
+    "anthropic": PresetInfo("Anthropic", "API key", aliases=("claude",)),
+    "openrouter": PresetInfo("OpenRouter", "API key"),
+    "codex": PresetInfo(
         "Codex",
         "ChatGPT sign-in through `codex login`",
         setup=_login_hints("`codex login`"),
     ),
-    "claude_code": _PresetInfo(
+    "claude_code": PresetInfo(
         "Claude subscription",
         "Claude sign-in through `claude auth login`",
         setup=_login_hints("`claude auth login`"),
     ),
-    "github_copilot": _PresetInfo(
+    "github_copilot": PresetInfo(
         "GitHub Copilot",
         "GitHub Copilot sign-in through `copilot login`",
         aliases=("copilot", "github-copilot"),
-        setup=_SetupHints(
+        setup=SetupHints(
             first_run="Run `copilot login` in another terminal, or set `COPILOT_GITHUB_TOKEN` in {env_path} "
             "and restart `mindroom run`",
             hosted="Run `copilot login` or set `COPILOT_GITHUB_TOKEN` before starting MindRoom "
@@ -164,56 +166,56 @@ PROVIDER_PRESETS: dict[ProviderPreset, _PresetInfo] = {
             "before starting MindRoom",
         ),
     ),
-    "kimi": _PresetInfo(
+    "kimi": PresetInfo(
         "Kimi Code",
         "Kimi sign-in through `kimi`",
         setup=_login_hints("`kimi` and `/login`"),
     ),
-    "ollama": _PresetInfo(
+    "ollama": PresetInfo(
         "Ollama",
         "Local models served by Ollama",
-        setup=_SetupHints(
+        setup=SetupHints(
             first_run="Start Ollama and pull the local models",
             hosted="Start Ollama and pull the local models (Matrix homeserver is prefilled)",
             self_hosted="Set your Matrix homeserver, start Ollama, and pull the local models",
         ),
     ),
-    "llama_cpp": _PresetInfo(
+    "llama_cpp": PresetInfo(
         "llama.cpp",
         "Local models served by llama.cpp",
         aliases=("llama.cpp", "llama-cpp"),
         choice="llama.cpp",
-        setup=_SetupHints(
+        setup=SetupHints(
             first_run="Start llama.cpp server with the local model",
             hosted="Start llama.cpp server with the local model (Matrix homeserver is prefilled)",
             self_hosted="Set your Matrix homeserver and start llama.cpp server with the local model",
         ),
     ),
-    "azure": _PresetInfo(
+    "azure": PresetInfo(
         "Azure OpenAI",
         "Azure OpenAI key and endpoint in .env",
         aliases=("azure_openai", "azure-openai"),
-        setup=_SetupHints(
+        setup=SetupHints(
             first_run="Set your Azure OpenAI key and endpoint in {env_path}, confirm the config model deployment name, "
             "and restart `mindroom run`",
             hosted="Set your Azure OpenAI key/endpoint and confirm the config model deployment name",
             self_hosted="Set your Matrix homeserver, Azure OpenAI key/endpoint, and config model deployment name",
         ),
     ),
-    "bedrock_claude": _PresetInfo(
+    "bedrock_claude": PresetInfo(
         "AWS Bedrock",
         "Claude on AWS Bedrock, AWS credentials in .env",
-        setup=_SetupHints(
+        setup=SetupHints(
             first_run="Set your AWS Bedrock region and credentials in {env_path} and restart `mindroom run`",
             hosted="Set AWS Bedrock region and credentials (Matrix homeserver is prefilled)",
             self_hosted="Set your Matrix homeserver, AWS Bedrock region, and AWS credentials",
         ),
     ),
-    "vertexai_claude": _PresetInfo(
+    "vertexai_claude": PresetInfo(
         "Vertex AI",
         "Claude on Vertex AI, Google Cloud project in .env",
         aliases=("vertexai", "vertex", "vertexai-anthropic", "vertex-anthropic"),
-        setup=_SetupHints(
+        setup=SetupHints(
             first_run="Set your Vertex AI project and region in {env_path}, sign in with Google auth, "
             "and restart `mindroom run`",
             hosted="Set your Vertex AI project/region and Google auth (Matrix homeserver is prefilled)",

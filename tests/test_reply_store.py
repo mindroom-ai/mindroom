@@ -322,7 +322,7 @@ async def test_settling_a_spans_sources_records_its_turn_answered(journal_store:
         TurnRecord.create(["$source"], completed=False),
         room_id=ROOM,
     )
-    assert isinstance(late, turn_rows._Answered)
+    assert isinstance(late, turn_rows.Answered)
     assert await _answered(journal_store, "$source")
 
 

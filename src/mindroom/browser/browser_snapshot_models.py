@@ -237,7 +237,7 @@ def _element_state_flags(element: SnapshotElement) -> list[str]:
     ]
 
 
-type _DialogActionKind = Literal["prompt_input", "accept", "dismiss"]
+type DialogActionKind = Literal["prompt_input", "accept", "dismiss"]
 
 
 def format_snapshot_element_line(element: SnapshotElement) -> str:
@@ -256,7 +256,7 @@ def build_dialog_snapshot_elements(
     dialog_type: str,
     *,
     prompt_value: str | None = None,
-) -> tuple[tuple[SnapshotElement, _DialogActionKind], ...]:
+) -> tuple[tuple[SnapshotElement, DialogActionKind], ...]:
     """Build synthetic snapshot elements and dialog actions for an active JavaScript dialog."""
     normalized = dialog_type.strip().lower() or "alert"
     if normalized == "alert":
@@ -540,6 +540,7 @@ def extract_ax_elements(
 __all__ = [
     "REDACTED_VALUE",
     "CapturedAXSnapshot",
+    "DialogActionKind",
     "FrameAXContext",
     "SnapshotElement",
     "bounded_snapshot_name",

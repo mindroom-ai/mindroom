@@ -112,6 +112,8 @@ __all__ = [
     "PausedAttempt",
     "ResponsePausedForApproval",
     "ResponseTurnContext",
+    "SkippedAttempt",
+    "StreamAttemptResolution",
     "TurnAdapter",
     "TurnContinuationRunState",
     "TurnPartialSnapshot",
@@ -826,18 +828,18 @@ class HandledAttempt:
 
 
 @dataclass(frozen=True)
-class _SkippedAttempt:
+class SkippedAttempt:
     """One unapproved response attempt with no answer or successful-run effects; its run is no turn."""
 
 
-_StreamAttemptResolution = CompletedAttempt | PausedAttempt | HandledAttempt | _SkippedAttempt
+StreamAttemptResolution = CompletedAttempt | PausedAttempt | HandledAttempt | SkippedAttempt
 
 
 @dataclass(frozen=True)
 class AttemptResolved:
     """Sentinel a streaming attempt yields last to report its resolution."""
 
-    resolution: _StreamAttemptResolution
+    resolution: StreamAttemptResolution
 
 
 @dataclass(frozen=True)
@@ -1074,11 +1076,11 @@ async def _load_scope_session(
     return scope_context
 
 
-def skip_unapproved_attempt(participation: ParticipationGate | None, *, reason: str) -> _SkippedAttempt | None:
+def skip_unapproved_attempt(participation: ParticipationGate | None, *, reason: str) -> SkippedAttempt | None:
     """Resolve an unapproved completion or failure; its run, if any, was stored as no turn (``replays_as_turn``)."""
     if participation is None or not participation.decline(reason):
         return None
-    return _SkippedAttempt()
+    return SkippedAttempt()
 
 
 def is_empty_reply(record: AnyRunRecord) -> bool:
@@ -1349,7 +1351,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
         scope_context = await _load_scope_session(ctx, adapter, run)
         for continuation_count in range(resume.continuation_count, TURN_CONTINUATION_LIMIT + 1):
             cli_lifetime.continuation_count = run.continuation_count = continuation_count
-            resolution: _StreamAttemptResolution | None = None
+            resolution: StreamAttemptResolution | None = None
             keep_going = False
             try:
                 if resumed_attempt is not None:
@@ -1371,7 +1373,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
                 await finalize_consumption()
                 if resolution is None:
                     _raise_missing_stream_resolution(ctx.entity_label)
-                if isinstance(resolution, _SkippedAttempt):
+                if isinstance(resolution, SkippedAttempt):
                     _settle_controls(sinks)
                     run.record.mark_skipped()
                     return

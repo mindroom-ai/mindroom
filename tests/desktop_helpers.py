@@ -29,7 +29,7 @@ from mindroom.desktop.protocol import (
     DesktopCommand,
     EncryptedDesktopMedia,
 )
-from mindroom.desktop.provider import DesktopProviderError, _ScreenCapture
+from mindroom.desktop.provider import DesktopProviderError, ScreenCapture
 from mindroom.desktop.session import DesktopMatrixSession
 from mindroom.desktop.shell import DesktopShell
 from mindroom.shell.output import SpoolCapture
@@ -62,7 +62,7 @@ ELEMENT = AccessibilityElement(
     actions=("AXPress",),
 )
 STATE = AccessibilityState("state-1", APP_ID, "Editor", WINDOW, (ELEMENT,), False)
-SCREENSHOT = _ScreenCapture(
+SCREENSHOT = ScreenCapture(
     b"\xff\xd8\xffimage",
     "image/jpeg",
     1920,
@@ -273,7 +273,7 @@ class FakeProvider:
             root_index=root_element_index,
         )
 
-    def screenshot(self, *, app_id: str, state_id: str) -> _ScreenCapture:
+    def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
         """Record the exact window crop."""
         self.calls.append(("screenshot", (app_id, state_id)))
         if self.screenshot_error:

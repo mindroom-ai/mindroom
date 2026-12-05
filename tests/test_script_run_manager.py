@@ -34,7 +34,7 @@ from mindroom.script_runs.manager import (
     ScriptRunLimits,
     ScriptRunManager,
     ScriptRunManagerError,
-    _ScriptRunStatus,
+    ScriptRunStatus,
 )
 from mindroom.script_runs.models import TERMINAL_SCRIPT_RUN_STATES, ScriptRunRecord, ScriptRunState, ScriptToolGrant
 from mindroom.script_runs.reasons import PROCESS_EXIT_OBSERVED, SUPERVISOR_UNAVAILABLE
@@ -3063,8 +3063,8 @@ async def _settled_status(
     context: ToolRuntimeContext,
     run_id: str,
     *,
-    until: Callable[[_ScriptRunStatus], bool],
-) -> _ScriptRunStatus:
+    until: Callable[[ScriptRunStatus], bool],
+) -> ScriptRunStatus:
     deadline = asyncio.get_running_loop().time() + SETTLE_TIMEOUT_SECONDS
     while True:
         status = await manager.status(context, run_id=run_id)

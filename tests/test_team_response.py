@@ -99,7 +99,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.history.session_context import ScopeSessionContext
-    from mindroom.teams.envelope import _TeamStreamChunk
+    from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.teams.members import BuiltTeam, ResolvedExactTeamMembers
     from mindroom.tool_system.events import StructuredStreamChunk
 
@@ -1062,7 +1062,7 @@ async def _stopped(
     team: TeamTurn,
     ready: Awaitable[object],
     *,
-    chunks: list[_TeamStreamChunk] | None = None,
+    chunks: list[TeamStreamChunk] | None = None,
     **kwargs: Any,  # noqa: ANN401
 ) -> None:
     """Stop the reply once ``ready`` completes, as the Stop button cancels the reply's task.
@@ -1120,7 +1120,7 @@ async def test_a_stop_after_a_member_s_finished_call_records_its_text_and_both_c
         make_visible_message(event_id=EVENT_ID, sender=REQUESTER_ID, body="Hello"),
     ]
 
-    live: list[_TeamStreamChunk] = []
+    live: list[TeamStreamChunk] = []
 
     await _stopped(team, ready.wait(), chunks=live, show_tool_calls=False, thread_history=thread_history)
 

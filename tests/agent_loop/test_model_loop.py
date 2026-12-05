@@ -82,7 +82,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
     from pathlib import Path
 
-    from mindroom.agent_loop.model_loop import _LoopEvent
+    from mindroom.agent_loop.model_loop import LoopEvent
     from mindroom.agent_loop.tools import NestedToolHost, PlannedCall
     from mindroom.llm.provider import StreamEvent
     from mindroom.llm.runs import AnyRunRecord
@@ -96,7 +96,7 @@ def _prompt() -> list[Message]:
     return [Message(role="system", content="You are Code."), Message(role="user", content="hi")]
 
 
-def _names(events: Sequence[_LoopEvent]) -> list[str]:
+def _names(events: Sequence[LoopEvent]) -> list[str]:
     return [type(event).__name__ for event in events]
 
 

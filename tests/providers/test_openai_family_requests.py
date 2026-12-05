@@ -63,7 +63,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import NativeCompactionReplay
     from mindroom.llm.usage import MessageMetrics
-    from mindroom.providers.openai.responses_wire import _ResponsesTurnParts
+    from mindroom.providers.openai.responses_wire import ResponsesTurnParts
 
 _CHECKPOINT = {"type": "compaction", "id": "cmp_latest", "encrypted_content": "opaque-checkpoint"}
 _ANSWER = {
@@ -135,7 +135,7 @@ def _streamed(
     store: bool | None,
     portable_replay: bool = False,
     native_compaction: NativeCompactionReplay | None = None,
-) -> _ResponsesTurnParts:
+) -> ResponsesTurnParts:
     """Return the finished turn of ``response`` streamed as the API streams it (``responses_events``)."""
     stream = ResponsesStream(
         provider="OpenAI Responses",

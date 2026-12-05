@@ -12,6 +12,7 @@ __all__ = [
     "THREAD_MODEL_CONTENT_KEY",
     "CommandResultContent",
     "ModelSelectionRequest",
+    "ModelSelectionResult",
     "ThreadModelChoice",
     "command_result_content_to_dict",
     "freeze_command_result_content",
@@ -41,7 +42,7 @@ class ModelSelectionRequest:
     version: Literal[1] = 1
 
 
-class _ModelSelectionResult(TypedDict):
+class ModelSelectionResult(TypedDict):
     """New acknowledgement wire fields, distinct from permissive recovered metadata."""
 
     version: Literal[1]
@@ -153,9 +154,9 @@ def model_selection_result(
     room_id: str,
     thread_id: str | None,
     error: str | None = None,
-) -> dict[str, _ModelSelectionResult]:
+) -> dict[str, ModelSelectionResult]:
     """Build a correlated result only after validation and the persistence outcome."""
-    result: _ModelSelectionResult = {
+    result: ModelSelectionResult = {
         "version": 1,
         "command_event_id": command_event_id,
         "room_id": room_id,

@@ -100,7 +100,7 @@ def _shell_call(tool_call_id: str) -> dict[str, Any]:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _SyntheticProvider:
+class SyntheticProvider:
     """A model that needs no network: the reply depends only on the seed and the user messages."""
 
     identity: ModelIdentity
@@ -180,10 +180,10 @@ class _SyntheticProvider:
             yield event
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _SyntheticProvider:
+def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> SyntheticProvider:
     """Build the adapter for a ``synthetic`` model config; a configured API key is ignored."""
     del runtime_paths
-    return _SyntheticProvider(
+    return SyntheticProvider(
         identity=model_identity(model_config),
         capabilities=Capabilities(prompt_cache=configured_prompt_cache_policy(model_config)),
         settings=settings_from_extra_kwargs(
@@ -194,4 +194,8 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> _S
     )
 
 
-__all__ = ["SyntheticSettings", "build_provider"]
+__all__ = [
+    "SyntheticProvider",
+    "SyntheticSettings",
+    "build_provider",
+]

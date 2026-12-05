@@ -111,7 +111,7 @@ class _BackgroundPointerTarget:
 
 
 @dataclass(frozen=True, slots=True)
-class _ScreenCapture:
+class ScreenCapture:
     """Encoded screenshot plus its logical desktop and capture geometry."""
 
     content: bytes
@@ -164,7 +164,7 @@ class DesktopProvider(Protocol):
         """Return one fresh app-scoped accessibility state, optionally filtered."""
         ...
 
-    def screenshot(self, *, app_id: str, state_id: str) -> _ScreenCapture:
+    def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
         """Revalidate and capture one app's logical desktop region."""
         ...
 
@@ -469,12 +469,12 @@ class PyAutoGuiDesktopProvider:
         screen_width: int,
         screen_height: int,
         display: DisplayGeometry,
-    ) -> _ScreenCapture:
+    ) -> ScreenCapture:
         capture_scale = encoded.source_width / region.width
         if not math.isclose(capture_scale, encoded.source_height / region.height, rel_tol=0.02):
             msg = "Capture pixels do not match the logical window; request fresh app state."
             raise DesktopProviderError(msg)
-        return _ScreenCapture(
+        return ScreenCapture(
             content=encoded.content,
             mime_type="image/jpeg",
             screen_width=screen_width,
@@ -555,7 +555,7 @@ class PyAutoGuiDesktopProvider:
             ),
         )
 
-    def screenshot(self, *, app_id: str, state_id: str) -> _ScreenCapture:
+    def screenshot(self, *, app_id: str, state_id: str) -> ScreenCapture:
         """Revalidate, capture, and downscale one allowed app as JPEG."""
         target = self._accessibility.prepare_capture(app_id, state_id)
         region = target.state.window
@@ -593,7 +593,7 @@ class PyAutoGuiDesktopProvider:
         image_width, image_height = image.size
         output = io.BytesIO()
         image.convert("RGB").save(output, format="JPEG", quality=self._jpeg_quality, optimize=True)
-        return _ScreenCapture(
+        return ScreenCapture(
             content=output.getvalue(),
             mime_type="image/jpeg",
             screen_width=screen_width,
@@ -2022,6 +2022,7 @@ __all__ = [
     "DesktopProvider",
     "DesktopProviderError",
     "PyAutoGuiDesktopProvider",
+    "ScreenCapture",
     "missing_macos_desktop_permissions",
     "request_macos_desktop_permissions",
 ]

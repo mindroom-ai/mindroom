@@ -31,7 +31,7 @@ from mindroom.config.models import ModelConfig  # noqa: E402
 from mindroom.constants import RuntimePaths, llm_request_log_dir, resolve_runtime_paths, runtime_env_path  # noqa: E402
 from mindroom.llm.messages import Message  # noqa: E402
 from mindroom.llm.provider import ModelRequest, ModelTurn, complete  # noqa: E402
-from mindroom.providers.anthropic.messages import _ClaudeProvider, build_provider  # noqa: E402
+from mindroom.providers.anthropic.messages import ClaudeProvider, build_provider  # noqa: E402
 from mindroom.providers.anthropic.wire import format_claude_messages  # noqa: E402
 from mindroom.providers.cache_ladder import (  # noqa: E402
     MESSAGE_RUNG_COUNT,
@@ -1128,7 +1128,7 @@ def build_probe_model(
     *,
     install_hook: bool,
     max_output_tokens: int,
-) -> _ClaudeProvider:
+) -> ClaudeProvider:
     """Construct the Vertex Claude adapter used for a live probe sequence; the plain one sends no breakpoints."""
     extra_kwargs: dict[str, object] = {
         "project_id": spec.project_id,

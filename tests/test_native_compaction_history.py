@@ -126,7 +126,7 @@ if TYPE_CHECKING:
     )
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
-    from mindroom.providers.anthropic.messages import _ClaudeProvider
+    from mindroom.providers.anthropic.messages import ClaudeProvider
     from mindroom.providers.openai.responses import ResponsesAdapter
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
@@ -1198,7 +1198,7 @@ def _direct_claude_scope(
     reported_tokens: int = 22_000,
     prefix_text: str = _LONG_PREFIX,
     large_tool_output: bool = False,
-) -> tuple[_ClaudeProvider, NativeCompactionReplay, Config, ScopeSessionContext, ModelRequest]:
+) -> tuple[ClaudeProvider, NativeCompactionReplay, Config, ScopeSessionContext, ModelRequest]:
     model = route_provider("anthropic", tmp_path, wire)
     native = native_settings(model, threshold=threshold)
     assert native is not None

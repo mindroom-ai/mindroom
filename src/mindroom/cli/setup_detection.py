@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 __all__ = [
     "DetectedProvider",
     "DetectionSnapshot",
+    "KeyCheckResult",
+    "KeyCheckStatus",
     "OllamaModelInfo",
     "detect_available_providers",
     "detect_single_provider",
@@ -45,7 +47,7 @@ __all__ = [
     "verify_provider_api_key",
 ]
 
-_KeyCheckStatus = Literal["valid", "rejected", "inconclusive"]
+KeyCheckStatus = Literal["valid", "rejected", "inconclusive"]
 
 _CLAUDE_AUTH_STATUS_TIMEOUT_SECONDS = 2.5
 _OLLAMA_PROBE_TIMEOUT_SECONDS = 0.5
@@ -147,10 +149,10 @@ class DetectionSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
-class _KeyCheckResult:
+class KeyCheckResult:
     """Outcome of verifying an API key against a provider's read-only check endpoint."""
 
-    status: _KeyCheckStatus
+    status: KeyCheckStatus
     detail: str = ""
     custom_endpoint: bool = False
 
@@ -191,33 +193,33 @@ def verify_provider_api_key(
     *,
     runtime_paths: RuntimePaths | None = None,
     timeout_seconds: float = _API_KEY_CHECK_TIMEOUT_SECONDS,
-) -> _KeyCheckResult:
+) -> KeyCheckResult:
     """Verify an API key using the provider's cheap read-only endpoint without logging or echoing the key."""
     label = _SUMMARY_LABELS.get(preset, preset)
     if not api_key.isascii() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in api_key):
-        return _KeyCheckResult(status="rejected", detail=f"{label} API key contains invalid characters.")
+        return KeyCheckResult(status="rejected", detail=f"{label} API key contains invalid characters.")
     if (
         runtime_paths is not None
         and (env_key := constants.env_key_for_provider(preset))
         and (endpoint_vars := _custom_endpoint_variables(preset, env_key, runtime_paths))
     ):
-        return _KeyCheckResult(
+        return KeyCheckResult(
             status="inconclusive",
             detail=f"Custom endpoint configured ({', '.join(endpoint_vars)}); skipping {label} key check.",
             custom_endpoint=True,
         )
     check = PROVIDER_KEY_CHECKS.get(preset)
     if check is None:
-        return _KeyCheckResult(status="inconclusive", detail="No verification endpoint for this provider.")
+        return KeyCheckResult(status="inconclusive", detail="No verification endpoint for this provider.")
     url, headers = check.request(api_key)
     try:
         response = httpx.get(url, headers=headers, timeout=timeout_seconds, follow_redirects=False)
     except (httpx.HTTPError, ImportError, OSError):
-        return _KeyCheckResult(status="inconclusive", detail="Could not reach provider.")
+        return KeyCheckResult(status="inconclusive", detail="Could not reach provider.")
     if 200 <= response.status_code < 300:
-        return _KeyCheckResult(status="valid")
-    status: _KeyCheckStatus = "rejected" if response.status_code == 401 else "inconclusive"
-    return _KeyCheckResult(status=status, detail=f"HTTP {response.status_code}")
+        return KeyCheckResult(status="valid")
+    status: KeyCheckStatus = "rejected" if response.status_code == 401 else "inconclusive"
+    return KeyCheckResult(status=status, detail=f"HTTP {response.status_code}")
 
 
 def inline_cli_login_command(preset: str) -> str | None:

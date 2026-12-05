@@ -63,6 +63,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ResponsesReplay",
     "ResponsesStream",
+    "ResponsesTurnParts",
     "ResponsesWire",
     "conversation_digest",
     "replays_encrypted_state",
@@ -527,7 +528,7 @@ def _usage(usage: ResponseUsage) -> MessageMetrics:
 
 
 @dataclass(slots=True, kw_only=True)
-class _ResponsesTurnParts:
+class ResponsesTurnParts:
     """One finished Responses turn before it becomes the assistant message."""
 
     content: str | None = None
@@ -583,7 +584,7 @@ class ResponsesStream:
     conversation_digest: str
     encrypted_replay_reset: str | None = None
     compact_on_demand: bool = False
-    parts: _ResponsesTurnParts = field(default_factory=_ResponsesTurnParts)
+    parts: ResponsesTurnParts = field(default_factory=ResponsesTurnParts)
     # Whether the response ended, completed or incomplete; a stream that stops before then did not finish the turn.
     ended: bool = False
     _content: list[str] = field(default_factory=list)
@@ -690,7 +691,7 @@ class ResponsesStream:
         )
         parts.provider_data[RESPONSE_OUTPUT_KEY] = output
 
-    def finish(self) -> _ResponsesTurnParts:
+    def finish(self) -> ResponsesTurnParts:
         """Return the finished turn after the response ended."""
         self.parts.content = "".join(self._content) or None
         self.parts.reasoning = "".join(self._reasoning) or None

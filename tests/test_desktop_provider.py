@@ -21,8 +21,8 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     AttachedSheetCapture,
     DesktopRect,
+    ElementActionTarget,
     KeyboardTarget,
-    _ElementActionTarget,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control
@@ -152,7 +152,7 @@ class FakeAccessibilityBackend:
     menu_shortcut_result: bool = False
     menu_shortcut_xpc_flags: list[bool] = field(default_factory=list)
     element_bounds: DesktopRect | None = None
-    click_fallback: _ElementActionTarget | None = None
+    click_fallback: ElementActionTarget | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
     editor_values: dict[int | None, str] = field(default_factory=dict)
@@ -242,7 +242,7 @@ class FakeAccessibilityBackend:
         app_id: str,
         state_id: str,
         element_index: int,
-    ) -> _ElementActionTarget:
+    ) -> ElementActionTarget:
         """Record validation and return one element at the configured bounds and its process."""
         self.calls.append(("element_for_action", (app_id, state_id, element_index)))
         element = AccessibilityElement(
@@ -258,7 +258,7 @@ class FakeAccessibilityBackend:
             bounds=self.element_bounds,
             actions=(),
         )
-        return _ElementActionTarget(
+        return ElementActionTarget(
             element,
             self.process_id,
             window_id=self.window_id,
@@ -275,7 +275,7 @@ class FakeAccessibilityBackend:
         *,
         require_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
-    ) -> _ElementActionTarget | None:
+    ) -> ElementActionTarget | None:
         """Record semantic click and return the configured fallback, if any."""
         del require_fallback, is_interrupted
         self.calls.append(("click_element", (app_id, state_id, element_index)))
@@ -290,7 +290,7 @@ class FakeAccessibilityBackend:
         pages: int,
         *,
         is_interrupted: Callable[[], bool] | None = None,
-    ) -> _ElementActionTarget:
+    ) -> ElementActionTarget:
         """Use the wheel fallback in provider tests."""
         del direction, pages, is_interrupted
         return self.element_for_action(app_id, state_id, element_index)
@@ -1536,7 +1536,7 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
         bounds=DesktopRect(150, 120, 80, 40),
         actions=(),
     )
-    fallback = _ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
+    fallback = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
     accessibility.click_fallback = fallback
 
     bg_calls: list[tuple[int, int, int, str, int, int, tuple[str, ...]]] = []
@@ -1943,7 +1943,7 @@ def test_macos_embedded_xpc_sheet_uses_sheet_bounds_and_catches_bounds_drift(
         bounds=DesktopRect(260, 180, 120, 40),
         actions=(),
     )
-    accessibility.click_fallback = _ElementActionTarget(
+    accessibility.click_fallback = ElementActionTarget(
         button,
         42,
         window=parent_rect,
@@ -2092,7 +2092,7 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
         bounds=DesktopRect(260, 180, 120, 40),
         actions=(),
     )
-    accessibility.click_fallback = _ElementActionTarget(
+    accessibility.click_fallback = ElementActionTarget(
         button,
         42,
         window=parent_rect,

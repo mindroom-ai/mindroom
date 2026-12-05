@@ -4686,7 +4686,7 @@ dev = [
     { name = "markdown-gfm-admonition" },
     { name = "pre-commit", specifier = ">=4.2" },
     { name = "pre-commit-uv", specifier = ">=4.1.4" },
-    { name = "privata", specifier = ">=0.9.1" },
+    { name = "privata", specifier = ">=0.9.2" },
     { name = "pytest", specifier = ">=8.4.1" },
     { name = "pytest-asyncio", specifier = ">=1.1" },
     { name = "pytest-cov", specifier = ">=6.2.1" },
@@ -4697,7 +4697,7 @@ dev = [
     { name = "requests", specifier = ">=2.32.4" },
     { name = "ruff", specifier = ">=0.12.5" },
     { name = "tach", specifier = ">=0.34.1" },
-    { name = "ty", specifier = ">=1.0.0" },
+    { name = "ty", specifier = ">=1" },
     { name = "vulture", specifier = ">=2.16" },
     { name = "zensical" },
 ]
@@ -6471,11 +6471,11 @@ wheels = [
 
 [[package]]
 name = "privata"
-version = "0.9.1"
+version = "0.9.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/f2/38/e0e3d17e8a1e7d4ea1a09481ebfa0642d5638ce0f265566113d740f86e08/privata-0.9.1.tar.gz", hash = "sha256:43d86b447ea9c79edd292e5fadb65d3f696772ad23cfe73417b20ad4d56475de", size = 107587, upload-time = "2026-12-05T00:41:44.025Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0a/8f/b7e0fc971e3ba6b53c7524d668f32b6d693b68a32e61901c913dca80c692/privata-0.9.2.tar.gz", hash = "sha256:dbd82e055e136bb06650bd3fbdf350d75876ec0073f24020c417bca180272c8c", size = 114598, upload-time = "2026-12-05T05:42:47.336Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/06/c82aba726c2ce98c5f7f5ce6f7596c1a6f751008b0eb00f16fc928724b4a/privata-0.9.1-py3-none-any.whl", hash = "sha256:50dacc51e61d848174f7bd08b53146432622dc931ac9fb9e4a5156f478c4ed95", size = 33315, upload-time = "2026-12-05T00:41:42.954Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/a2/6cbae2a4d9e11bf8f4b34d426378aca662eafd6f4497e3317432ccc58691/privata-0.9.2-py3-none-any.whl", hash = "sha256:c3efe9ec0ec2507c43f00aff4fb7c8723ac2054a23e1e5ef6b670359ec66ca72", size = 37222, upload-time = "2026-12-05T05:42:46.176Z" },
 ]
 
 [[package]]

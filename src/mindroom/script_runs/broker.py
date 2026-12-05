@@ -89,6 +89,7 @@ __all__ = [
     "ScriptBrokerAuthenticationError",
     "ScriptCallPreparationPendingError",
     "ScriptCheckTickSlot",
+    "ScriptRuntimeResolver",
     "ScriptRuntimeUnavailableError",
     "ScriptRuntimeWorkerAuthority",
     "ScriptToolBroker",
@@ -149,7 +150,7 @@ class ScriptRuntimeUnavailableError(RuntimeError):
     """Raised when valid durable authority cannot be checked against a live bot yet."""
 
 
-class _ScriptRuntimeResolver(Protocol):
+class ScriptRuntimeResolver(Protocol):
     """Resolve live runtime and approval services for one durable script owner."""
 
     def is_authorized(self, run: ScriptRunRecord, *, config: Config | None = None) -> bool | None:
@@ -280,7 +281,7 @@ class ScriptToolBroker:
     """Execute stable script calls through the ordinary registered-tool path."""
 
     store: ScriptRunStore
-    runtime_resolver: _ScriptRuntimeResolver
+    runtime_resolver: ScriptRuntimeResolver
     _tasks: dict[tuple[str, str], asyncio.Task[ScriptCallRecord]] = field(default_factory=dict, init=False)
     _preparing: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
     _preparation_changed: asyncio.Event = field(default_factory=asyncio.Event, init=False)
@@ -1080,7 +1081,7 @@ def _validate_resolved_authority(
         raise ValueError(msg)
 
 
-async def _request_approval(runtime_resolver: _ScriptRuntimeResolver, **request: Any) -> ToolApprovalDecision:  # noqa: ANN401
+async def _request_approval(runtime_resolver: ScriptRuntimeResolver, **request: Any) -> ToolApprovalDecision:  # noqa: ANN401
     """Ask for the requester's decision on one call, and tell the workflow call that waits for it while it does."""
     workflow_call = _WORKFLOW_CALL.get()
     waits = None if workflow_call is None else workflow_call.waits
@@ -1102,7 +1103,7 @@ def _deny_script_check_approval(tick_slot: ScriptCheckTickSlot | None, reason: s
 
 def _build_background_approval_gate(
     *,
-    runtime_resolver: _ScriptRuntimeResolver,
+    runtime_resolver: ScriptRuntimeResolver,
     context: ToolExecutionContext,
     run: ScriptRunRecord,
     call: ScriptCallRecord,
@@ -1158,7 +1159,7 @@ def _build_background_approval_gate(
 
 async def _request_authored_confirmation(
     *,
-    runtime_resolver: _ScriptRuntimeResolver,
+    runtime_resolver: ScriptRuntimeResolver,
     origin: BackgroundScriptToolOrigin,
     context: ToolExecutionContext,
     run: ScriptRunRecord,

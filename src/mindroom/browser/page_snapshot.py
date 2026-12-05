@@ -57,7 +57,7 @@ class BrowserDialogOpenError(ValueError):
     """A native JavaScript dialog blocked an operation before it was sent."""
 
 
-class _UploadSource(Protocol):
+class UploadSource(Protocol):
     """Authorized file source that opens without following untrusted symlinks."""
 
     @property
@@ -843,7 +843,7 @@ def copy_within_limit(source: BinaryIO, output: BinaryIO, max_bytes: int) -> int
 
 
 def stage_upload_files(
-    sources: Sequence[_UploadSource],
+    sources: Sequence[UploadSource],
     staging_dir: Path,
     max_bytes: int,
     *,
@@ -909,6 +909,7 @@ __all__ = [
     "BrowserTabState",
     "PendingDialog",
     "ResolvedRef",
+    "UploadSource",
     "attach_staged_upload",
     "cached_tab_title",
     "capture_pdf",

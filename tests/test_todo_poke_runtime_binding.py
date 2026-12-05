@@ -33,10 +33,10 @@ from mindroom.custom_tools.todo_poke import (
     ThreadHumanActivity,
     TodoPokeDeliveryUnavailableError,
     TodoPokeDeps,
+    TodoPokePolicy,
     TodoPokeRequesterKind,
     TodoPokeWorker,
     _scan_todo_pokes,
-    _TodoPokePolicy,
 )
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.custom_tools.todo_state import todo_item, todos_path
@@ -455,7 +455,7 @@ async def test_scan_waits_for_pending_membership_without_pruning_human_record(tm
         clock=lambda: datetime.now(UTC),
     )
 
-    assert await _scan_todo_pokes(_TodoPokePolicy(quiet_seconds=0), deps) == 0
+    assert await _scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 0
 
     sender.assert_not_awaited()
     assert json.loads(poke_state_path.read_text(encoding="utf-8")) == seeded_state
@@ -528,7 +528,7 @@ async def test_todo_poke_relays_file_denials(tmp_path: Path, mode: str) -> None:
         clock=lambda: datetime.now(UTC) + timedelta(minutes=10),
     )
     with patch("mindroom.hooks.sender.send_matrix_message", send):
-        assert await _scan_todo_pokes(_TodoPokePolicy(), deps) == 1
+        assert await _scan_todo_pokes(TodoPokePolicy(), deps) == 1
     wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
     assert wire.get(TURN_RESTRICTIONS_KEY) == expected
     assert "Final draft" in wire["body"]
@@ -1025,7 +1025,7 @@ async def test_first_poke_waits_for_human_reply_behind_bot_messages(tmp_path: Pa
         requester_kind=coordinator._requester_kind,
         clock=lambda: now,
     )
-    policy = _TodoPokePolicy(quiet_seconds=60)
+    policy = TodoPokePolicy(quiet_seconds=60)
 
     assert await _scan_todo_pokes(policy, deps) == 0
     assert reader.read.await_args_list == [
