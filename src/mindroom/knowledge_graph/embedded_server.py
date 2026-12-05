@@ -147,6 +147,8 @@ async def _wait_until_ready(
     log_offset: int,
 ) -> None:
     from redis.asyncio import Redis  # noqa: PLC0415
+    from redis.asyncio.retry import Retry  # noqa: PLC0415
+    from redis.backoff import NoBackoff  # noqa: PLC0415
     from redis.exceptions import BusyLoadingError, RedisError  # noqa: PLC0415
     from redis.exceptions import TimeoutError as RedisTimeoutError  # noqa: PLC0415
 
@@ -170,7 +172,12 @@ async def _wait_until_ready(
             msg = f"The embedded knowledge graph database did not start within {deadline - started:.0f} seconds"
             raise RuntimeError(msg)
         if Path(server.socket_path).exists():
-            client = Redis(unix_socket_path=server.socket_path, socket_timeout=_PING_TIMEOUT_SECONDS)
+            # Let the readiness loop see LOADING directly instead of having redis-py retry it.
+            client = Redis(
+                unix_socket_path=server.socket_path,
+                socket_timeout=_PING_TIMEOUT_SECONDS,
+                retry=Retry(NoBackoff(), 0),
+            )
             try:
                 async with asyncio.timeout(min(_PING_TIMEOUT_SECONDS, deadline - now)):
                     if await client.ping():
