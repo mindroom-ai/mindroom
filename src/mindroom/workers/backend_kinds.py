@@ -11,7 +11,15 @@ from mindroom.workers.backend import WorkerBackendError
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
-__all__ = ["WorkerBackendKind", "worker_backend_kind"]
+__all__ = [
+    "STATIC_RUNNER_AGENT_STORAGE_ENV",
+    "WorkerBackendKind",
+    "worker_backend_kind",
+    "worker_mounts_agent_workspace",
+]
+
+# Set on the primary when its shared static runner mounts the agents' storage rather than only its own scratch space.
+STATIC_RUNNER_AGENT_STORAGE_ENV = "MINDROOM_STATIC_RUNNER_AGENT_STORAGE"
 
 
 class WorkerBackendKind(StrEnum):
@@ -47,3 +55,8 @@ def worker_backend_kind(runtime_paths: RuntimePaths) -> WorkerBackendKind:
         msg = f"Unsupported worker backend: {raw_value}"
         raise WorkerBackendError(msg)
     return kind
+
+
+def worker_mounts_agent_workspace(runtime_paths: RuntimePaths) -> bool:
+    """Return whether worker-routed tool calls see the agent's workspace rather than runner scratch storage."""
+    return worker_backend_kind(runtime_paths).dedicated or runtime_paths.env_flag(STATIC_RUNNER_AGENT_STORAGE_ENV)

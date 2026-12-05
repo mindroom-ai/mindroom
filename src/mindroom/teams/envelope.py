@@ -16,6 +16,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
 from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.ai_run_metadata import build_prepared_history_metadata_content, model_payload, with_prior_usage
@@ -40,7 +41,7 @@ from mindroom.hooks import render_enrichment_block, render_system_enrichment_blo
 from mindroom.llm.messages import EMPTY_META, Message, wake_prompt_event
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
-from mindroom.llm.runs import RunStatus, run_tool_executions
+from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks, offered_tool_output_version
 from mindroom.media_inputs import MediaInputs
@@ -57,6 +58,8 @@ from mindroom.response_turn import (
     TurnSinks,
     build_llm_request_log_context,
     build_matrix_run_metadata,
+    completed_attempt_followup,
+    discard_empty_reply_messages,
     is_empty_reply,
     pause_without_approval_error,
     paused_attempt_from_response,
@@ -100,7 +103,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import CompactionLifecycle, PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
     from mindroom.llm.provider import ModelSelected
-    from mindroom.llm.runs import AnyRunRecord, TeamRunRecord
+    from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
@@ -259,6 +262,7 @@ def _leader_run(
     on_usage_updated: TeamUsageHook | None = None,
     on_login_fallback: Callable[[ModelSelected], None] | None = None,
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
+    model_call_budget: ModelCallBudget | None = None,
 ) -> LeaderRun:
     """Return how the leader of one prepared turn runs; a fold lands in the scope only when this request replays it."""
     history = prepared.prepared_history
@@ -281,6 +285,7 @@ def _leader_run(
                 pruned_tool_output_version=history.pruned_tool_output_version,
                 continue_after_text=continue_after_text,
                 on_login_fallback=on_login_fallback,
+                model_call_budget=model_call_budget,
             ),
         ),
         request_template=with_native_history(
@@ -540,7 +545,9 @@ class _TeamTurn:
             agents=members.display_names,
             prompt_preview=prepared.prompt_text[:_MAX_LOG_MESSAGE_LENGTH],
         )
-        storage = bind_turn_session(run, replays=self.replays)
+        storage = bind_turn_session(run, replays=partial(self.replays, budget=run.model_call_budget))
+        if run.model_call_budget is not None and run.model_call_budget.limit is not None:
+            storage = replace(storage, before_persist=partial(self._before_persist_attempt, run, continuation_state))
         on_usage_updated = (
             team_usage_progress_hook(
                 live_ai_run,
@@ -564,6 +571,7 @@ class _TeamTurn:
             on_usage_updated=on_usage_updated,
             continue_after_text=owner_effects.continue_after_text,
             on_login_fallback=attempt.login_fallback.note,
+            model_call_budget=run.model_call_budget,
         )
         request_context = self.request_log_context(
             prompt=continuation_state.active_prompt,
@@ -679,6 +687,7 @@ class _TeamTurn:
                 prior_usage,
                 shown=shown is not None,
                 silent_answer=silent_answer,
+                budget_stopped=run.model_call_budget is not None and run.model_call_budget.stops_response,
             ),
         )
 
@@ -728,6 +737,7 @@ class _TeamTurn:
         *,
         shown: bool,
         silent_answer: str | None,
+        budget_stopped: bool,
     ) -> CompletedAttempt:
         """Return the completed attempt: what its reply still has to show, what replays, and the turn's metadata.
 
@@ -743,7 +753,7 @@ class _TeamTurn:
         has_visible_output = bool(body_text)
         is_empty = is_empty_reply(record)
         rendered = header + (body_text or NO_TEAM_RESPONSE)
-        if not (shown or has_visible_output) and reply_ended_for_follow_up():
+        if not (shown or has_visible_output) and (budget_stopped or reply_ended_for_follow_up()):
             rendered = ""
         replayable_text = rendered if has_visible_output else ""
         if silent_answer is not None:
@@ -770,13 +780,30 @@ class _TeamTurn:
             login_fallback=attempt.login_fallback.notice,
         )
 
-    def replays(self, record: AnyRunRecord) -> bool:
-        """Whether the turn stores ``record`` as a turn (``replays_as_turn``), reading an empty reply from it alone.
+    def _before_persist_attempt(
+        self,
+        run: TurnRunState,
+        continuation: TurnContinuationRunState,
+        record: AnyRunRecord,
+    ) -> None:
+        """Decide budget stops before the leader's record is stored."""
+        if not isinstance(record, TeamRunRecord) or record.status is not RunStatus.completed:
+            return
+        empty = is_empty_reply(record)
+        completed_attempt_followup(
+            self.ctx,
+            run,
+            continuation,
+            is_empty=empty,
+            tool_executions=run_tool_executions(record),
+        )
+        if empty and run.model_call_budget is not None and run.model_call_budget.stops_response:
+            discard_empty_reply_messages(record)
 
-        A team run's events reach the attempt through a queue, so its document can lag the record's hand-over; the
-        record's content holds every text the leader finished with, and a leader that called no tool ran no member.
-        """
-        return replays_as_turn(self.ctx, record, is_empty=is_empty_reply(record))
+    def replays(self, record: AnyRunRecord, *, budget: ModelCallBudget | None) -> bool:
+        """Keep a stopped leader's prompt even when its attempt had no output."""
+        stopped = isinstance(record, TeamRunRecord) and budget is not None and budget.stops_response
+        return replays_as_turn(self.ctx, record, is_empty=is_empty_reply(record) and not stopped)
 
     def failure_reply(
         self,
@@ -921,6 +948,10 @@ async def _team_response_stream(
         publish_error_run_metadata(sinks, error_info=error_info)
         yield FailedReply(reply_text, turn.error)
         return
+
+    if sinks.model_call_budget is None:
+        limit = config.resolve_scope(turn.configured_team_name).max_model_calls_per_turn
+        sinks = replace(sinks, model_call_budget=ModelCallBudget(limit))
 
     def unexpected_error_text(error: Exception) -> str:
         active = sinks.active_model() if sinks.active_model is not None else None

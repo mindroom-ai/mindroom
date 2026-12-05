@@ -286,6 +286,7 @@ The agent gets the snapshot only when you are a member of the room the call came
 Otherwise, or when reading the conversation takes longer than 5 seconds, the call starts without it.
 
 When you hang up, the agent posts the call back into that conversation: as a reply in the same thread, or as a new room message for a call started from the main timeline.
+For a main-timeline call in [thread mode](https://docs.mindroom.chat/configuration/threads/#thread-mode-resolution), MindRoom automatically titles the thread rooted at the transcript message.
 The message reads `📞 Voice call · N min` with the spoken transcript collapsed underneath, each turn prefixed with its time in the call as `[m:ss]`, so later replies in the thread know what was said.
 The event also carries `io.mindroom.call_transcript`, `{"duration_seconds": <int>, "turns": [{"sender": <Matrix user ID>, "text": <spoken text>, "offset_seconds": <int>}]}`, so clients can show each turn with its speaker's avatar and name.
 The call's clock starts once the agent can hear the caller, so `duration_seconds` leaves out the time it took to join.

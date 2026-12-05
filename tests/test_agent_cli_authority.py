@@ -26,8 +26,9 @@ from mindroom.agent_cli.session import (
     cli_turn_owner,
 )
 from mindroom.agent_loop.spec import RunContext
-from mindroom.config.agent import AgentConfig
+from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.approval import ApprovalRuleConfig
+from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import RuntimePaths
@@ -640,3 +641,44 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
 
     assert factory_calls == 0
     assert [call.tool_name for call in owner.control_calls] == [CONFIG_RELOAD_CALL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path) -> None:
+    """Editing non-catalog settings (`timezone`, `judgments`, `rooms`, `defaults.markdown`, history limits) does not trigger RELOAD_STOPPED."""
+    runtime = _runtime_context(tmp_path)
+    current = runtime.config.model_copy(deep=True)
+    current.timezone = "America/Los_Angeles"
+    current.judgments["fast"] = LLMJudgmentConfig(provider="llm", model="default")
+    current.rooms["lobby"] = RoomConfig(display_name="Lobby")
+    current.defaults.markdown = False
+    current.defaults.num_history_messages = 20
+    runtime = replace(
+        runtime,
+        orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
+        config_provider=lambda: current,
+    )
+    catalog = _catalog(runtime)
+
+    def calculate() -> str:
+        return "42"
+
+    await catalog.prepare([adapt_toolkit(Toolkit(name="calculator", tools=[calculate]), key="calculator")])
+    async with response_cli_lifetime() as lifetime:
+        owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
+        async with owner._window("bash") as window:
+            receipt = await owner.operation(
+                window=window,
+                operation=ToolCallOperation(
+                    operation="tools.call",
+                    call_id=uuid4(),
+                    toolkit="calculator",
+                    function="calculate",
+                ),
+            )
+            receipt = await settled_receipt(owner, receipt["call_id"])
+
+    assert receipt["status"] == "completed"
+    assert receipt["outcome"] == "42"
+    assert owner.control_calls == []

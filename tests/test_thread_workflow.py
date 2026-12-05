@@ -392,7 +392,9 @@ _NEEDS_ANSWER = {"workflow": "needs_you", "why": "question"}
         ({"scheduled_task_count": 2}, {}, {"workflow": "later"}),
         ({"has_background_job": True}, {}, {"workflow": "working"}),
         ({}, {"replying": True}, {"workflow": "working"}),
-        ({"has_background_approval": True, "snoozed_until_ts": 20_000}, {}, {"workflow": "later", "back_at": 20_000}),
+        ({"snoozed_until_ts": 20_000}, {"replying": True}, {"workflow": "working"}),
+        ({"snoozed_until_ts": 20_000, "has_background_job": True}, {}, {"workflow": "working"}),
+        ({"snoozed_until_ts": 20_000, "has_background_approval": True}, {}, _NEEDS_APPROVAL),
         ({"has_background_approval": True}, {"replying": True}, _NEEDS_APPROVAL),
     ],
 )

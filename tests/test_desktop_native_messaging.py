@@ -137,7 +137,7 @@ def test_extension_manifest_key_permissions_and_icons() -> None:
 
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "MindRoom Browser Control"
-    assert manifest["version"] == bundled_browser_extension_version() == "1.3.1"
+    assert manifest["version"] == bundled_browser_extension_version() == "1.3.2"
     assert manifest["minimum_chrome_version"] == "125"
     assert manifest["homepage_url"] == "https://mindroom.chat"
     assert manifest["permissions"] == ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"]
@@ -645,6 +645,34 @@ async def test_hub_restores_preferred_browser_after_eof_first(short_sock_dir: Pa
 
 
 @pytest.mark.asyncio
+async def test_hub_refuses_paused_tab_controls_before_writing(short_sock_dir: Path) -> None:
+    """The hub stops tab mutations even on a worker whose handlers predate the Pause fix."""
+    hub = BrowserExtensionHub(socket_path=short_sock_dir / "relay.sock")
+    await hub.start()
+    reader, writer = await _connect_raw_peer(hub.socket_path, paused=True, extension_version="1.3.1")
+    sent = asyncio.Event()
+    try:
+        assert (await _read_shim_message(reader))["activePeer"] is True
+        peer = hub.active_peer
+        assert peer is not None
+        for method in ("tabs.remove", "tabs.activate"):
+            with pytest.raises(ExtensionRPCError, match="paused"):
+                await peer.request(method, {"tabId": 1}, before_send=sent.set, timeout_seconds=0.2)
+        assert not sent.is_set()
+        writer.write(_frame_json({"t": "event", "method": "extension.stateChanged", "params": [{"paused": False}]}))
+        await writer.drain()
+        await _wait_until(lambda: not peer.paused)
+        responder = asyncio.create_task(_answer_rpc_error(reader, writer))
+        with pytest.raises(ExtensionRPCError, match="No session"):
+            await peer.request("tabs.activate", {"tabId": 1})
+        await responder
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await hub.stop()
+
+
+@pytest.mark.asyncio
 async def test_hub_stop_with_client_connecting(short_sock_dir: Path) -> None:
     """A socket queued for accept immediately before shutdown must not hold wait_closed open."""
     path = short_sock_dir / "live" / "relay.sock"
@@ -834,7 +862,8 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
     source = shutil.copytree(bundled_browser_extension_dir(), tmp_path / "bundle")
     manifest_file = source / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    manifest_file.write_text(json.dumps({**manifest, "version": "1.3.1"}), encoding="utf-8")
+    manifest["version"] = "1.3.1"
+    manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr(browser_extension_install, "bundled_browser_extension_dir", lambda: source)
     dest = default_user_extension_dir()
     assert dest.is_relative_to(tmp_path)
@@ -860,7 +889,7 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
         if version is None:
             assert not dest.parent.exists()
         else:
-            assert bundled_browser_extension_version(dest) == ("1.3.1" if updated else version)
+            assert bundled_browser_extension_version(dest) == (manifest["version"] if updated else version)
             expected = (source / "background.js").read_bytes() if updated else b"old"
             assert (dest / "background.js").read_bytes() == expected
             assert dest.is_symlink() is (layout == "symlink")

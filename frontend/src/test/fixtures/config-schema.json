@@ -541,6 +541,20 @@
           "description": "Maximum tool calls one turn may execute (per-agent override)",
           "title": "Max Tool Calls Per Turn"
         },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started per turn (per-agent override)",
+          "title": "Max Model Calls Per Turn"
+        },
         "show_tool_calls": {
           "anyOf": [
             {
@@ -2042,6 +2056,20 @@
           "minimum": 1,
           "title": "Max Tool Calls Per Turn",
           "type": "integer"
+        },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started by one agent or team leader per turn (None = unlimited)",
+          "title": "Max Model Calls Per Turn"
         },
         "show_tool_calls": {
           "default": true,
@@ -6390,6 +6418,20 @@
           "default": null,
           "description": "Maximum tool calls the team coordinator may execute in one turn, delegations included (per-team override)",
           "title": "Max Tool Calls Per Turn"
+        },
+        "max_model_calls_per_turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum logical model requests started by the team leader per turn (per-team override)",
+          "title": "Max Model Calls Per Turn"
         }
       },
       "required": [
@@ -7336,6 +7378,7 @@
         "num_history_messages": null,
         "max_tool_calls_from_history": null,
         "max_tool_calls_per_turn": 1000,
+        "max_model_calls_per_turn": null,
         "show_tool_calls": true,
         "tool_trace_preview": {
           "max_arg_value_chars": 2000,

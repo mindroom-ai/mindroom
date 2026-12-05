@@ -2527,6 +2527,29 @@ async def test_batch_and_element_targeted_keypress_validation_and_wire_payload(
 
 
 @pytest.mark.asyncio
+async def test_blocking_sheet_refusal_is_structured_in_tool_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dry refusal reaches the model with both the reason and the delivery outcome."""
+    _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse(
+            "r1",
+            "s",
+            False,
+            error="A blocking sheet prevented input.",
+            result={"refusal_reason": "blocking_sheet", "action_outcome": "not_sent"},
+        ),
+    )
+    tool = _configured_tool(monkeypatch)
+    result = await tool.desktop_control("click_element", app="com.example.Editor", state_id="s1", element_index=0)
+    payload = json.loads(result.content)
+    assert (payload["status"], payload["refusal_reason"], payload["action_outcome"]) == (
+        "error",
+        "blocking_sheet",
+        "not_sent",
+    )
+
+
+@pytest.mark.asyncio
 async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2595,6 +2618,50 @@ async def test_batch_partial_outcome_maps_screenshot_and_state_to_partial_tool_v
     assert (payload3["status"], bool(dec_fail.images)) == ("partial", False)
     assert "1 of 2 steps" in payload3["message"]
     assert "The desktop action completed," not in payload3["message"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_click_with_screenshot_keeps_partial_tool_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fresh screenshot is evidence for inspection, not a completed-action receipt."""
+    result = {
+        "action": "double_click",
+        "action_outcome": "unknown",
+        "warning": "Background click effect is unverified.",
+        "state": {"state_id": "fresh-2", "elements": []},
+    }
+    _route_desktop_requests(monkeypatch, DesktopResponse("r1", "s", True, result=result, screenshot=MEDIA))
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    tool = _configured_tool(monkeypatch)
+
+    receipt = await tool.desktop_control("double_click", app="com.example.Editor", state_id="s1", x=10, y=10)
+
+    payload = json.loads(receipt.content)
+    assert payload["status"] == "partial"
+    assert payload["result"] == result
+    assert receipt.images[0].content == b"jpeg"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_screenshot", [True, False])
+async def test_malformed_click_outcome_is_treated_as_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_screenshot: bool,
+) -> None:
+    """A non-string wire outcome must not obstruct rendering the rest of the receipt."""
+    result = {"action": "double_click", "action_outcome": {"bad": "value"}}
+    _route_desktop_requests(
+        monkeypatch,
+        DesktopResponse("r1", "s", True, result=result, screenshot=MEDIA if with_screenshot else None),
+    )
+    monkeypatch.setattr("mindroom.custom_tools.desktop.download_encrypted_screenshot", AsyncMock(return_value=b"jpeg"))
+    tool = _configured_tool(monkeypatch)
+
+    receipt = await tool.desktop_control("double_click", app="com.example.Editor", state_id="s1", x=10, y=10)
+
+    payload = json.loads(receipt.content)
+    assert payload["status"] == ("ok" if with_screenshot else "error")
+    assert bool(receipt.images) is with_screenshot
 
 
 @pytest.mark.asyncio

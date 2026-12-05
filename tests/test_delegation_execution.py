@@ -2511,6 +2511,57 @@ async def test_an_approved_child_s_switch_for_the_current_response_continues_it_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [2, 3])
+async def test_a_delegated_child_keeps_its_model_budget_after_approval_and_switch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+) -> None:
+    """A model switch only starts a replacement attempt if the child's original turn has room."""
+    paths = _runtime_paths(tmp_path)
+    config = _config(paths, child_tools=("report", "thread_model"))
+    config.agents["code"].max_model_calls_per_turn = limit
+    config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+    leader = ScriptedModel(
+        [calls(tool_call("run_subagent", "delegate-0", agent_name="code", task="Write report")), answer("Parent done")],
+    )
+    switch = tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall")
+    code = ScriptedModel(
+        [
+            calls(tool_call("write_report", "needs-approval")),
+            calls(switch, content="Report written."),
+            calls(tool_call("read_tool_output", "read", tool_call_id="needs-approval"), content="On the new model."),
+            answer("Must not run"),
+        ],
+    )
+    agents = ScriptedAgents({"leader": leader, "code": code})
+    agents.install(monkeypatch)
+    identity = _leader_identity()
+
+    with registered_report_tool():
+        paused = await respond(
+            "leader",
+            "delegate",
+            config=config,
+            runtime_paths=paths,
+            identity=identity,
+            run_id="parent-run",
+        )
+        assert isinstance(paused, PausedAttempt)
+        parent = _parent_record(config, paths, identity, "parent-run")
+        [child] = DelegationState.from_metadata(parent.metadata).children
+        result = await _approve_the_child_s_pending_call(config, paths, paused, "card-0")
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert len(code.requests) == limit
+    assert ("alternate" in agents.built_models) is (limit == 3)
+    store = create_session_storage("code", config, paths, _child_identity(child))
+    records = store.list_runs(child.session_id)
+    assert [record.model_calls for record in records] == ([2, 3] if limit == 3 else [2])
+    assert records[-1].status is RunStatus.completed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("before", ["empty_retry", "model_switch"])
 @pytest.mark.parametrize("after", ["answered", "continued"])
 async def test_a_child_record_reports_the_usage_of_the_attempt_its_turn_spent_before_its_approval_pause(

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     name="matrix_api",
     file_access=ToolFileAccess.NONE,
     display_name="Matrix API",
-    description="Low-level Matrix event, state, and room search operations (send_event, get_state, put_state, redact, get_event, search)",
+    description="Low-level Matrix event, state, and room search operations",
     category=ToolCategory.COMMUNICATION,
     status=ToolStatus.AVAILABLE,
     setup_type=SetupType.NONE,

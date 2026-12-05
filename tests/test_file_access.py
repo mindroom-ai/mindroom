@@ -14,6 +14,7 @@ from mindroom.file_access import (
     open_upload_source,
     read_upload_source,
     resolve_agent_file,
+    write_agent_file,
 )
 from mindroom.path_confinement import open_regular_file_within_root
 
@@ -120,6 +121,119 @@ def test_unrestricted_mode_expands_home(tmp_path: Path, monkeypatch: pytest.Monk
         field_name="attachment",
     )
     assert authorized.display_path == str((tmp_path / "notes.txt").resolve())
+
+
+def test_workspace_mode_rejects_tilde_path_outside_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workspace mode refuses ~/... paths pointing outside the workspace."""
+    workspace = tmp_path / "ws"
+    tmp_home = tmp_path / "home"
+    workspace.mkdir()
+    tmp_home.mkdir()
+    (tmp_home / "secret.txt").write_text("secret")
+    monkeypatch.setenv("HOME", str(tmp_home))
+
+    with pytest.raises(ValueError, match="attachment"):
+        resolve_agent_file(
+            "~/secret.txt",
+            workspace_root=workspace,
+            file_access="workspace",
+            field_name="attachment",
+        )
+
+
+def test_write_agent_file_does_not_double_expand_dot_tilde_in_unrestricted_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrestricted writes keep ./~/... literal under the workspace while still expanding ~/... once."""
+    workspace = tmp_path / "ws"
+    tmp_home = tmp_path / "home"
+    workspace.mkdir()
+    tmp_home.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_home))
+
+    literal_written = write_agent_file(
+        "./~/notes.txt",
+        b"literal",
+        workspace_root=workspace,
+        file_access="unrestricted",
+    )
+    assert literal_written == (workspace / "~" / "notes.txt").resolve()
+    assert literal_written.read_bytes() == b"literal"
+    assert not (tmp_home / "notes.txt").exists()
+    resolved_literal = resolve_agent_file(
+        "./~/notes.txt",
+        workspace_root=workspace,
+        file_access="unrestricted",
+        field_name="f",
+    )
+    assert resolved_literal.display_path == str(literal_written)
+
+    home_written = write_agent_file(
+        "~/notes.txt",
+        b"home",
+        workspace_root=workspace,
+        file_access="unrestricted",
+    )
+    assert home_written == (tmp_home / "notes.txt").resolve()
+    assert home_written.read_bytes() == b"home"
+
+
+def test_tilde_resolution_with_home_equal_to_workspace_matches_file_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When HOME == workspace, workspace mode keeps ~ literal while unrestricted expands to HOME."""
+    workspace = tmp_path / "ws"
+    (workspace / "~").mkdir(parents=True)
+    home_file = workspace / "notes.txt"
+    literal_file = workspace / "~" / "notes.txt"
+    home_file.write_bytes(b"home file")
+    literal_file.write_bytes(b"literal tilde file")
+    monkeypatch.setenv("HOME", str(workspace))
+
+    ws_resolved = resolve_agent_file(
+        "~/notes.txt",
+        workspace_root=workspace,
+        file_access="workspace",
+        field_name="attachment",
+    )
+    assert ws_resolved.display_path == str(literal_file.resolve())
+    with ws_resolved.open() as handle:
+        assert handle.read() == b"literal tilde file"
+
+    ws_written = write_agent_file(
+        "~/notes.txt",
+        b"updated literal",
+        workspace_root=workspace,
+        file_access="workspace",
+    )
+    assert ws_written == literal_file.resolve()
+    assert literal_file.read_bytes() == b"updated literal"
+    assert home_file.read_bytes() == b"home file"
+
+    unrestricted_resolved = resolve_agent_file(
+        "~/notes.txt",
+        workspace_root=workspace,
+        file_access="unrestricted",
+        field_name="attachment",
+    )
+    assert unrestricted_resolved.display_path == str(home_file.resolve())
+    with unrestricted_resolved.open() as handle:
+        assert handle.read() == b"home file"
+
+    unrestricted_written = write_agent_file(
+        "~/notes.txt",
+        b"updated home",
+        workspace_root=workspace,
+        file_access="unrestricted",
+    )
+    assert unrestricted_written == home_file.resolve()
+    assert home_file.read_bytes() == b"updated home"
+    assert literal_file.read_bytes() == b"updated literal"
 
 
 def test_both_modes_reject_missing_files_and_directories(tmp_path: Path) -> None:

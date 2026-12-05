@@ -153,13 +153,26 @@ class ThreadTagsTools(Toolkit):
         exclude_tag: str | None = None,
         include_untagged: bool = False,
     ) -> str:
-        """Add, remove, or list topic tags on Matrix threads (only pass parameters for the chosen action; `room_id` defaults to current room).
+        """Tag, untag, or list topic tags on Matrix threads (actions: 'tag', 'untag', 'list'; only pass parameters for the chosen action; `room_id` defaults to current room).
 
-        - `tag`: add/update `tag` on `thread_id` (defaults to current thread); optional `room_id`, `note`, `data` (JSON object).
+        - `tag`: set or update `tag` on `thread_id` (defaults to current thread); optional `room_id`, `note`, `data` (JSON object).
         - `untag`: remove `tag` from `thread_id` (defaults to current thread); optional `room_id`, `canonical=True` (skip root lookup).
         - `list`: inspect one thread or room-wide (`thread_id` omitted inspects current thread only when no `room_id`, tag filter, or `include_untagged=True` is passed; otherwise queries room-wide, e.g. unresolved: `action="list", exclude_tag="resolved", include_untagged=True`). Filters: `tag` (exact, excludes untagged), `include_tag` (has tag, excludes untagged), `exclude_tag` (lacks tag, untagged pass), `include_untagged=True` (enumerate every thread root with empty `tags`, including reply-less top-level roots unless `io.mindroom.thread_mode` is `room`, adds `include_untagged` & `truncated`, incompatible with `thread_id`; defaults to False).
 
         Tags normalize to lowercase hyphenated slugs (canonical IDs <=50 chars preserved; new free-form tags <=25 chars, e.g. `"feature-request"`). Prefer existing tags (1-3 typical, <=5 max). Thread lifecycle state cannot be changed with this tool (use `thread_resolution` / `thread_snooze` when configured).
+
+        Args:
+            action: Action to perform: 'tag', 'untag', or 'list'.
+            tag: Tag name (required for 'tag'/'untag'; exact-match filter for 'list').
+            thread_id: Target thread root or reply event ID. Defaults to the active thread in the current room for 'tag'/'untag', and for 'list' only when no room_id, tag filter, or include_untagged=True is passed (otherwise 'list' queries room-wide).
+            room_id: Target room ID, alias, or name; defaults to current room.
+            note: Short note attached to the tag ('tag' only).
+            data: JSON object attached to the tag ('tag' only).
+            canonical: Skip root lookup when thread_id is already canonical ('untag' only).
+            include_tag: Filter requiring this tag ('list' only).
+            exclude_tag: Filter excluding this tag ('list' only).
+            include_untagged: Include untagged thread roots in room-wide queries ('list' only; incompatible with thread_id).
+
         """
         args = {k: v for k, v in locals().items() if k not in {"self", "action"}}
         if err := _validate_thread_tags_params(action, args):

@@ -94,6 +94,7 @@ async def test_a_paused_approval_resumes_into_a_completed_run(
             decided=approved_call(waiting, PRODUCT),
             added=[result(call, PRODUCT), receipt],
             answered=_answered(case.code),
+            model_calls=2,
         )
     else:
         reason = "Alice declined the multiplication."
@@ -102,6 +103,7 @@ async def test_a_paused_approval_resumes_into_a_completed_run(
             decided=denied_call(waiting, reason),
             added=[result(call, reason, is_error=True), receipt],
             answered=_answered(case.code),
+            model_calls=2,
         )
     expected = as_stored(expected)
     stored = run.stored()
@@ -148,6 +150,7 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
                 decided=approved_call(child_waiting, PRODUCT),
                 added=[result(child_call, PRODUCT), child_receipt],
                 answered=_answered(case.helper),
+                model_calls=2,
             ),
         ),
     )
@@ -164,6 +167,7 @@ async def test_a_paused_delegation_resumes_its_child_and_then_the_parent(
             decided=replace(waiting, result=handed_over, external_execution_required=False, is_error=False),
             added=[result(call, handed_over), request.messages[-1]],
             answered=_answered(case.code),
+            model_calls=2,
         ),
     )
     stored = run.stored()

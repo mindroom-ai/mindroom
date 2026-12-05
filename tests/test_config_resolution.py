@@ -290,6 +290,29 @@ def test_max_tool_calls_per_turn_defaults_and_validation() -> None:
         AgentConfig(display_name="Broken", max_tool_calls_per_turn=0)
 
 
+def test_model_call_limit_resolves_per_entity_or_from_defaults() -> None:
+    config = _representative_config()
+    assert config.resolve_scope(None).max_model_calls_per_turn is None
+    config.defaults.max_model_calls_per_turn = 8
+    config.agents["overriding_agent"].max_model_calls_per_turn = 3
+    config.teams["overriding_team"].max_model_calls_per_turn = 5
+    assert config.resolve_agent("overriding_agent").max_model_calls_per_turn == 3
+    assert config.resolve_scope("overriding_team").max_model_calls_per_turn == 5
+    for name in (None, "inheriting_agent", "inheriting_team"):
+        assert config.resolve_scope(name).max_model_calls_per_turn == 8
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, 1.5, "2"])
+def test_model_call_limit_requires_a_positive_integer(invalid: object) -> None:
+    for schema, values in (
+        (DefaultsConfig, {}),
+        (AgentConfig, {"display_name": "Agent"}),
+        (TeamConfig, {"display_name": "Team", "role": "Coordinate", "agents": ["agent"]}),
+    ):
+        with pytest.raises(ValueError, match="max_model_calls_per_turn"):
+            schema.model_validate({**values, "max_model_calls_per_turn": invalid})
+
+
 def test_file_access_defaults_to_workspace_and_agent_overrides_it() -> None:
     config = Config.model_validate(
         {

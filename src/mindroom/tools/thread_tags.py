@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     name="thread_tags",
     file_access=ToolFileAccess.NONE,
     display_name="Thread Tags",
-    description="Add, remove, and view tags on conversation threads",
+    description="Tag, untag, and list tags on conversation threads (actions: 'tag', 'untag', 'list')",
     category=ToolCategory.COMMUNICATION,
     status=ToolStatus.AVAILABLE,
     setup_type=SetupType.NONE,

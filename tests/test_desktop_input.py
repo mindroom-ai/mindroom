@@ -71,6 +71,7 @@ def test_mindroom_app_ids_exclude_electron_chat_and_helpers() -> None:
     )
     assert expected_ids == MINDROOM_APP_IDS
     assert app_targetable("com.apple.TextEdit", frozenset(), all_apps=True) is True
+    assert app_targetable("CHAT.MINDROOM.APP", frozenset(), all_apps=True) is False
     for app_id in _ELECTRON_MINDROOM_APP_IDS:
         assert app_targetable(app_id, frozenset(), all_apps=True) is False
         with pytest.raises(NativeConfigError, match="control MindRoom itself"):

@@ -65,11 +65,13 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream, con
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
+from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 
     from mindroom.agent_loop.build import AgentBuild
+    from mindroom.agent_loop.model_loop import ModelCallBudget, TurnLoopControl
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import SubagentPersona
@@ -96,6 +98,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+    from mindroom.turn_continuation import ModelSwitchContinuation
     from mindroom.usage.storage import IndependentUsageKind
     from mindroom.workers.models import WorkerSandboxConfig
 
@@ -122,7 +125,9 @@ __all__ = [
     "build_llm_request_log_context",
     "build_matrix_run_metadata",
     "collect_streamed_response_content",
+    "completed_attempt_followup",
     "detached_turn_context",
+    "discard_empty_reply_messages",
     "is_empty_reply",
     "own_approved_calls",
     "pause_without_approval_error",
@@ -370,6 +375,7 @@ class ResponseTurnContext:
     thread_id: str | None
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
+    recovered_model_calls: int = 0
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
@@ -509,6 +515,8 @@ class TurnSinks:
     subagent_cost: SubagentCost | None = None
     # Receives live provisional io.mindroom.ai_run updates for the reply owning this top-level turn.
     live_ai_run: ReplyAiRunProgress | None = None
+    model_call_budget: ModelCallBudget | None = None
+    loop_control: TurnLoopControl | None = None
 
 
 @dataclass(frozen=True)
@@ -516,7 +524,8 @@ class TurnResume:
     """Where a resumed turn starts: the restored attempt to settle first, if any, and the same-turn attempts spent.
 
     ``prior_usage`` is the usage of the turn's attempts before the first one the resume settles or runs, by the run
-    id of each, which the reply's usage adds (``TurnRunState.prior_usage``).
+    id of each, which the reply's usage adds (``TurnRunState.prior_usage``). ``model_calls`` restores the lead's
+    count across the completed attempts and the resumed run before another attempt can start.
     """
 
     attempt: CompletedAttempt | None = None
@@ -524,6 +533,7 @@ class TurnResume:
     prior_usage: Mapping[str, RunMetrics] = field(default_factory=dict)
     # Approval continuations must not read disk folds before pending redactions are applied.
     include_folded_tool_outputs: bool = True
+    model_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -574,8 +584,22 @@ class TurnRunState:
     # another; a replay's holds the attempts a restart cut short too.
     prior_completed_tools: tuple[ToolTraceEntry, ...] = ()
     prior_usage: dict[str, RunMetrics] = field(default_factory=dict)
+    model_call_budget: ModelCallBudget | None = None
+    continuation_count: int = 0
     empty_response_retried: bool = False
+    # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
+    retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
+
+    @property
+    def can_retry_empty_reply(self) -> bool:
+        """Whether the driver can spend another attempt on an empty reply."""
+        return not self.empty_response_retried and self.continuation_count < TURN_CONTINUATION_LIMIT
+
+    def take_retry_messages(self) -> tuple[Message, ...]:
+        """Consume the already-delivered input carried into the next attempt."""
+        messages, self.retry_messages = self.retry_messages, ()
+        return messages
 
     def partial_snapshot(self) -> TurnPartialSnapshot:
         """Return the running attempt's partial output, empty while no attempt runs."""
@@ -989,6 +1013,7 @@ async def _settle_failure(
                 provider=provider,
             ).to_wire(fallback=failure.reply.text.strip())
         publish_error_run_metadata(sinks, error_info=error_info)
+        failure = replace(failure, error_info=error_info)
     await _record_interrupted(ctx, adapter, sinks, run, continuation, RunStatus.error)
     if sinks.on_failed is not None:
         sinks.on_failed(failure)
@@ -1000,14 +1025,9 @@ def _settle_empty_run(
     run: TurnRunState,
     resolution: CompletedAttempt,
     *,
-    continuation_count: int,
-) -> bool:
-    """Log the empty completed run, which was never stored as a turn; return whether one retry is granted.
-
-    The one-shot retry borrows a continuation slot so the outer loop's iteration
-    budget stays authoritative; a granted retry drops the spent attempt exactly
-    like the continuation handoff.
-    """
+    retry: bool,
+) -> None:
+    """Log the empty run and, if retrying, drop the spent attempt without losing its usage."""
     logger.warning(
         "model_returned_empty_response",
         entity=ctx.entity_label,
@@ -1015,11 +1035,9 @@ def _settle_empty_run(
         run_id=resolution.run_id,
         output_tokens=resolution.usage.tokens.output_tokens if resolution.usage is not None else None,
     )
-    if run.empty_response_retried or continuation_count >= TURN_CONTINUATION_LIMIT:
-        return False
-    run.empty_response_retried = True
-    _drop_spent_attempt(ctx, run, resolution)
-    return True
+    if retry:
+        run.empty_response_retried = True
+        _drop_spent_attempt(ctx, run, resolution)
 
 
 def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution: CompletedAttempt) -> None:
@@ -1114,6 +1132,8 @@ def _record_completed_turn(
         run_metadata=run.run_metadata,
         assistant_text=settle.recorded_text,
         completed_tools=(*run.prior_completed_tools, *settle.recorded_tools),
+        model_call_limit_reached=run.model_call_budget is not None
+        and run.model_call_budget.stop_reason == "max_model_calls",
     )
     if sinks.on_completed is not None:
         sinks.on_completed(resolution)
@@ -1139,22 +1159,90 @@ class _CompletionSettle:
     reports_nothing: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _CompletedAttemptFollowup:
+    """What a completed attempt needs before its turn can settle."""
+
+    retry_empty: bool = False
+    quiet_empty: bool = False
+    model_switch: ModelSwitchContinuation | None = None
+    limit_message: str | None = None
+
+    @property
+    def will_continue(self) -> bool:
+        """Whether the turn still needs to make another attempt."""
+        return self.retry_empty or self.model_switch is not None
+
+
+def discard_empty_reply_messages(record: AnyRunRecord) -> None:
+    """Persist an explicitly stopped empty reply's input without replaying a blank assistant answer."""
+    carry_request_usage(record, [message for message in record.messages if message.role == "assistant"])
+    record.messages = [message for message in record.messages if message.role != "assistant"]
+
+
+def completed_attempt_followup(
+    ctx: ResponseTurnContext,
+    run: TurnRunState,
+    continuation: TurnContinuationRunState,
+    *,
+    is_empty: bool,
+    tool_executions: Sequence[ToolExecution] = (),
+    control_calls: Sequence[ReportedCall] = (),
+) -> _CompletedAttemptFollowup:
+    """Use the same follow-up rules before persisting an attempt and when settling it."""
+    budget = run.model_call_budget
+    if budget is not None and budget.stops_response:
+        return _CompletedAttemptFollowup()
+    if is_empty:
+        quiet = ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up()
+        retry = (
+            not quiet
+            and run.can_retry_empty_reply
+            and (budget is None or not budget.stop_if_exhausted(entity=ctx.entity_label))
+        )
+        return _CompletedAttemptFollowup(retry_empty=retry, quiet_empty=quiet)
+    decision = continuation_decision_from_tools(
+        (*stopped_calls(tool_executions), *control_calls),
+        original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
+        continuation_count=run.continuation_count,
+    )
+    if decision.continuation is not None and budget is not None and budget.stop_if_exhausted(entity=ctx.entity_label):
+        return _CompletedAttemptFollowup()
+    return _CompletedAttemptFollowup(model_switch=decision.continuation, limit_message=decision.limit_message)
+
+
 def _settle_completed_attempt(
     ctx: ResponseTurnContext,
     run: TurnRunState,
     resolution: CompletedAttempt,
     continuation: TurnContinuationRunState,
-    *,
-    continuation_count: int,
 ) -> _CompletionSettle:
     """Settle one completed attempt into a record/deliver plan or a continuation."""
     if resolution.owner_run is not None:
         continuation = replace(continuation, owner_run=resolution.owner_run)
         run.run_metadata = owner_run_metadata(run.run_metadata, resolution.owner_run)
+    settled = _CompletionSettle(
+        keep_going=False,
+        continuation=continuation,
+        recorded_text=resolution.replayable_text,
+        recorded_tools=resolution.completed_tools,
+        response_text=resolution.response_text,
+    )
+    followup = completed_attempt_followup(
+        ctx,
+        run,
+        continuation,
+        is_empty=resolution.is_empty,
+        tool_executions=resolution.tool_executions,
+        control_calls=resolution.control_calls,
+    )
+    if run.model_call_budget is not None and run.model_call_budget.stops_response:
+        return settled
     if resolution.is_empty:
-        if ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up():
+        if followup.quiet_empty:
             return _CompletionSettle(keep_going=False, continuation=continuation)
-        if _settle_empty_run(ctx, run, resolution, continuation_count=continuation_count):
+        _settle_empty_run(ctx, run, resolution, retry=followup.retry_empty)
+        if followup.retry_empty:
             return _CompletionSettle(keep_going=True, continuation=continuation.next_attempt())
         # The notice falls through: run metadata and recorder completion
         # still apply to this notice-only turn.
@@ -1163,45 +1251,24 @@ def _settle_completed_attempt(
             continuation=continuation,
             response_text=ai_runtime.EMPTY_RESPONSE_NOTICE,
         )
-    decision = continuation_decision_from_tools(
-        (*stopped_calls(resolution.tool_executions), *resolution.control_calls),
-        original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
-        continuation_count=continuation_count,
-    )
-    if decision.continuation is not None:
+    if (switch := followup.model_switch) is not None:
         _drop_spent_attempt(ctx, run, resolution)
         return _CompletionSettle(
             keep_going=True,
-            continuation=continuation.advance(
-                continuation_prompt=decision.continuation.prompt,
-                active_model_name=decision.continuation.model_name,
-            ),
+            continuation=continuation.advance(continuation_prompt=switch.prompt, active_model_name=switch.model_name),
         )
-    recorded_text = resolution.replayable_text
-    response_text = resolution.response_text
-    if decision.limit_message is not None:
+    if followup.limit_message is not None:
         if not resolution.has_visible_content:
-            recorded_text = decision.limit_message
-            response_text = decision.limit_message
+            settled = replace(settled, recorded_text=followup.limit_message, response_text=followup.limit_message)
     elif ctx.allow_no_report_response and not resolution.replayable_text.strip():
-        # An approval resume hands its final text over here, where a live attempt
-        # already streamed it. Tool presentation and fallback text are not
-        # semantic prose: the tool records remain part of the completed turn,
-        # but quiet delivery has no final assistant body to publish.
-        return _CompletionSettle(
-            keep_going=False,
-            continuation=continuation,
-            recorded_text=recorded_text,
-            recorded_tools=resolution.completed_tools,
-            reports_nothing=True,
-        )
-    return _CompletionSettle(
-        keep_going=False,
-        continuation=continuation,
-        recorded_text=recorded_text,
-        recorded_tools=resolution.completed_tools,
-        response_text=response_text,
-    )
+        # An approval resume already streamed its final text. Tool presentation is not semantic prose.
+        settled = replace(settled, response_text="", reports_nothing=True)
+    return settled
+
+
+def _settle_controls(sinks: TurnSinks) -> None:
+    if sinks.loop_control is not None:
+        sinks.loop_control.settle()
 
 
 @owned_tool_execution(enabled=lambda ctx, *_args, **_kwargs: ctx.background_tool_jobs)
@@ -1265,9 +1332,16 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     """
     # A replay's run metadata holds what the attempts a restart cut short spent, as a resume names its paused run's.
     prior_usage = merge_usage(prior_usage_by_run(ctx.matrix_run_metadata), resume.prior_usage)
+    if sinks.model_call_budget is not None:
+        sinks.model_call_budget.started = max(
+            sinks.model_call_budget.started,
+            resume.model_calls,
+            ctx.recovered_model_calls,
+        )
     run = TurnRunState(
         record=sinks.turn_recorder or TurnRecorder(),
         prior_usage=prior_usage,
+        model_call_budget=sinks.model_call_budget,
         turn_input=TurnInput(prompt_runtime_event=wake_prompt_event(ctx.prompt_meta)),
     )
     run.record.start(
@@ -1279,7 +1353,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     try:
         scope_context = await _load_scope_session(ctx, adapter, run)
         for continuation_count in range(resume.continuation_count, TURN_CONTINUATION_LIMIT + 1):
-            cli_lifetime.continuation_count = continuation_count
+            cli_lifetime.continuation_count = run.continuation_count = continuation_count
             resolution: StreamAttemptResolution | None = None
             keep_going = False
             try:
@@ -1303,12 +1377,15 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
                 if resolution is None:
                     _raise_missing_stream_resolution(ctx.entity_label)
                 if isinstance(resolution, SkippedAttempt):
+                    _settle_controls(sinks)
                     run.record.mark_skipped()
                     return
                 if isinstance(resolution, PausedAttempt):
+                    _settle_controls(sinks)
                     run.record.mark_suspended()
                     raise ResponsePausedForApproval(replace(resolution, continuation_count=continuation_count))
                 if isinstance(resolution, HandledAttempt):
+                    _settle_controls(sinks)
                     yield await _settle_failure(
                         ctx,
                         adapter,
@@ -1324,11 +1401,11 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
                     run,
                     resolution,
                     continuation,
-                    continuation_count=continuation_count,
                 )
                 continuation = settle.continuation
                 keep_going = settle.keep_going
                 if not keep_going:
+                    _settle_controls(sinks)
                     _record_completed_turn(sinks, run, resolution, settle)
                 if settle.response_text or settle.reports_nothing:
                     yield adapter.make_text_chunk(settle.response_text)
@@ -1344,6 +1421,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     except ResponsePausedForApproval:
         raise
     except Exception as e:
+        _settle_controls(sinks)
         if skip_unapproved_attempt(ctx.participation, reason="run_failed_before_decision"):
             # A failure before the participation decision stays quiet: the turn is skipped.
             run.record.mark_skipped()

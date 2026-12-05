@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, NO_HOOKS, LoopHooks
-from mindroom.agent_loop.run import resume_agent, run_agent
+from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.spec import AgentSpec, RunContext, UnstoredSession
 from mindroom.custom_tools.calculator import CalculatorTools
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
@@ -752,6 +752,40 @@ async def _resume(
     return events, record, store
 
 
+@pytest.mark.parametrize("stored_count", [None, 0, 3])
+def test_a_resumed_record_copy_does_not_infer_a_model_call_count(stored_count: int | None) -> None:
+    """A bare copy preserves an older row's missing count and a newer row's exact count."""
+    paused = RunRecord.from_dict(_golden_run("agent_code", "!room:example.org:$conversation", "run-paused-approval"))
+    paused.model_calls = stored_count
+
+    copied = resumed_record(paused).to_dict()
+
+    assert ("model_calls" in copied) is (stored_count is not None)
+    assert copied.get("model_calls") == stored_count
+
+
+@pytest.mark.asyncio
+async def test_resuming_a_legacy_approval_counts_the_paused_call_against_the_limit() -> None:
+    """Actual resumes account for requests from paused rows predating the explicit count."""
+    paused = RunRecord.from_dict(_golden_run("agent_code", "!room:example.org:$conversation", "run-paused-approval"))
+    assert paused.model_calls is None
+    model = _model("code-model", answer("Must not run"))
+    agent = replace(_agent(model, [_gated_calculator()]), max_model_calls_per_turn=1)
+
+    _events, record, store = await _resume(
+        agent,
+        paused,
+        approved=[_approval("call-multiply", "multiply", {"a": 6, "b": 7})],
+    )
+
+    assert model.requests == []
+    assert record.status is RunStatus.completed
+    assert record.model_calls == 1
+    assert record.messages[-1].role == "tool"
+    assert record.messages[-1].content == PRODUCT
+    assert store.saved == [record.to_dict()]
+
+
 @pytest.mark.asyncio
 async def test_an_approved_call_resumes_into_a_completed_run_with_its_result() -> None:
     paused = RunRecord.from_dict(_golden_run("agent_code", "!room:example.org:$conversation", "run-paused-approval"))
@@ -772,6 +806,7 @@ async def test_an_approved_call_resumes_into_a_completed_run_with_its_result() -
             decided=approved_call(waiting, PRODUCT),
             added=[result(call, PRODUCT)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert record.messages[: len(paused.messages)] == paused.messages
@@ -827,6 +862,7 @@ async def test_a_denied_call_resumes_into_a_completed_run_that_answers_it_with_t
             decided=denied_call(waiting, reason),
             added=[result(call, reason, is_error=True)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)
@@ -866,6 +902,7 @@ async def test_a_team_member_s_approved_call_resumes_into_the_member_s_completed
             decided=approved_call(waiting, PRODUCT),
             added=[result(call, PRODUCT)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert record.parent_run_id == "team-paused"
@@ -893,6 +930,7 @@ async def test_an_external_result_resumes_into_a_completed_run_that_answers_the_
             decided=executed,
             added=[result(call, helper_result, is_error=None)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)

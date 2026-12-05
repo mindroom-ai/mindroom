@@ -61,7 +61,13 @@ from mindroom.owner_run_options import OwnerRun, OwnerRunOption, resolve_owner_r
 from mindroom.redaction import REDACTED
 from mindroom.server_fetch_url import ServerFetchUrlError
 from mindroom.session_storage.types import ConversationSession
+from mindroom.shared_directories.store import (
+    add_shared_directory_member,
+    create_shared_directory,
+    shared_directory_relative_path,
+)
 from mindroom.teams.members import _as_member
+from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
@@ -84,7 +90,11 @@ from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.tool_schema import validated_entrypoint
 from mindroom.tool_system.toolkits import adapt_toolkit
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity, serialize_tool_execution_identity
+from mindroom.tool_system.worker_routing import (
+    ToolExecutionIdentity,
+    agent_workspace_root_path,
+    serialize_tool_execution_identity,
+)
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
 from tests.access_schema_support import joined_members_response, member_event, refresh_memberships
@@ -92,15 +102,18 @@ from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
+from tests.identity_helpers import persist_entity_accounts
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
     from pathlib import Path
+    from typing import Literal
 
     import pydantic_monty
 
+    from mindroom.agent_loop.build import AgentBuild
     from mindroom.hooks import ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.llm.events import RunEvent
     from mindroom.tool_system.invocation import ToolCall, ToolNext
@@ -216,6 +229,7 @@ async def _run(
     hooks: LoopHooks = NO_HOOKS,
     budget: int | None = None,
     agent_name: str = "code",
+    build: AgentBuild | None = None,
 ) -> tuple[list[RunEvent], RunRecord]:
     session_id = authority.target.session_id if isinstance(authority, ToolRuntimeContext) else "session-1"
     run = replace(
@@ -223,15 +237,20 @@ async def _run(
         user_id=authority.requester_id,
         session=ConversationSession(session_id=session_id, kind="agent", owner_id=agent_name),
     )
+    agent = (
+        replace(build.spec, system_messages=prompt_for_turn(build))
+        if build is not None
+        else replace(spec(model, _registered(authority), *other, max_tool_calls_per_turn=budget), id=agent_name)
+    )
 
     async def outside_dispatch() -> AsyncIterator[RunEvent]:
         async for event in run_agent(
-            replace(spec(model, _registered(authority), *other, max_tool_calls_per_turn=budget), id=agent_name),
+            agent,
             [Message(role="user", content="process data")],
             ctx=run,
             hooks=hooks,
             persist=None,
-            request_template=EMPTY_REQUEST,
+            request_template=build.request_template if build is not None else EMPTY_REQUEST,
         ):
             assert _SESSION.get() is None
             yield event
@@ -262,6 +281,180 @@ async def _script_result(
 ) -> str:
     _, record = await _run(_script(code), authority, *other, hooks=hooks)
     return _result(record, error=error)
+
+
+async def _run_configured(
+    model: ScriptedModel,
+    authority: DetachedRequesterContext | ToolRuntimeContext,
+) -> tuple[AgentBuild, RunRecord]:
+    config, paths = authority.config, authority.runtime_paths
+    build = create_agent(
+        "code",
+        config,
+        paths,
+        current_execution_identity(),
+        outside_matrix=isinstance(authority, DetachedRequesterContext),
+        supports_native_tool_approval=True,
+        knowledge=None,
+        model=turn_model(config, paths, "code"),
+        provider=model,
+        plugins=config_plugins(config, paths),
+    )
+    _, record = await _run(model, authority, build=build, hooks=LoopHooks(rewrite_tool_calls=resolve_call_tool_calls))
+    return build, record
+
+
+@pytest.mark.asyncio
+async def test_deferred_filesystem_calls_and_aliases(authority: DetachedRequesterContext) -> None:
+    """The same canonical filesystem bindings serve every helper but never reach the model or tool search."""
+    config = authority.config
+    config.defaults.allow_shell_without_worker = True
+    config.agents["code"].tools = [
+        "code_mode",
+        "shell",
+        ToolConfigEntry(name="filesystem", defer="code_mode", overrides={"exclude_tools": ["grep"]}),
+        ToolConfigEntry(name="sleep", defer=True),
+    ]
+    source = f"""\
+{_REFUSAL}
+all_rows = list_tools()
+rows = [r for r in all_rows if r['toolkit'] == 'filesystem']
+assert sorted(r['function'] for r in rows) == ['edit_file', 'find_files', 'ls', 'read_file', 'write_file']
+assert all(r['toolkit'] not in ('file', 'coding', 'shell') for r in all_rows)
+assert list_tools(toolkit='file') == rows
+for query in ('coding', 'file'):
+    assert search_tools(query, limit=1)[0]['toolkit'] == 'filesystem'
+for query in ('file.read_file', 'coding read'):
+    match = search_tools(query, limit=1)[0]
+    assert (match['toolkit'], match['function']) == ('filesystem', 'read_file')
+read = search_tools('read', toolkit='coding')[0]
+assert (read['toolkit'], read['function']) == ('filesystem', 'read_file')
+assert sorted(d['name'] for d in describe_tool('file')) == sorted(r['function'] for r in rows)
+descriptor = describe_tool('file.read_file')
+assert (descriptor['toolkit'], descriptor['name']) == ('filesystem', 'read_file')
+assert tool('filesystem.write_file', path='notes.txt', content='first').startswith('Wrote')
+tool('filesystem.edit_file', path='notes.txt', edits=[{{'old_text': 'first', 'new_text': 'second'}}])
+assert 'second' in tool('file', 'read_file', path='notes.txt')
+assert 'notes.txt' in tool('file.ls', path='.')
+assert 'notes.txt' in tool('coding.ls', path='.')
+for row in batch([('file', 'ls', {{}}), ('filesystem', 'find_files', {{'pattern': '*.txt'}})]):
+    assert row['ok'] and 'notes.txt' in row['result']
+assert 'not available' in refusal(lambda: tool('file.delete_file', path='notes.txt'), 'delete ran')
+assert 'not available' in refusal(lambda: tool('coding.grep', pattern='second'), 'grep ran')
+assert 'not available' in refusal(lambda: tool('shell.run_shell_command', args='printf blocked'), 'shell ran')
+'files updated'
+"""
+    model = ScriptedModel(
+        [
+            calls(tool_call("tool_search", "search", query="filesystem.read_file")),
+            calls(tool_call("code_mode", "files", code=source)),
+            calls(tool_call("code_mode", "hint", code="file.ls()")),
+            answer("done"),
+        ],
+    )
+    with capture_logs() as logs:
+        build, record = await _run_configured(model, authority)
+
+    assert "run_shell_command" in build.spec.model_functions
+    assert not any(f.registered_toolkit == "filesystem" for f in build.spec.model_functions.values())
+    assert not any(row["toolkit"] == "filesystem" for row in json.loads(_result(record, 0))["matches"])
+    assert "Result: files updated" in _result(record, 1)
+    hint = _result(record, 2, error=True)
+    assert "'file' is an alias for the 'filesystem' toolkit" in hint
+    assert "Call tool('filesystem.<function>', **kwargs) or describe_tool('filesystem')." in hint
+    assert not any(log["event"] == "code_mode_deferred_tools_unreachable" for log in logs)
+    workspace = agent_workspace_root_path(authority.runtime_paths.storage_root, "code")
+    assert (workspace / "notes.txt").read_text(encoding="utf-8") == "second"
+
+
+@pytest.mark.asyncio
+async def test_file_search_still_finds_other_toolkits(authority: DetachedRequesterContext) -> None:
+    """An alias with no target in the catalog remains a normal search term."""
+
+    def download_file() -> str:
+        return "downloaded"
+
+    result = await _script_result(
+        "search_tools('file', limit=1)[0]['function']",
+        authority,
+        toolkit(download_file, name="mail"),
+    )
+    assert "Result: download_file" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_access", ["workspace", "unrestricted"])
+async def test_filesystem_in_code_mode_obeys_path_policy(
+    authority: DetachedRequesterContext,
+    tmp_path: Path,
+    file_access: Literal["workspace", "unrestricted"],
+) -> None:
+    """Ordinary host paths need unrestricted access; workspace mode keeps joined shares read-only."""
+    agent = authority.config.agents["code"]
+    agent.tools = ["code_mode", "filesystem"]
+    agent.file_access = file_access
+    paths = authority.runtime_paths
+    outside = tmp_path / "outside.txt"
+    outside.write_text("original", encoding="utf-8")
+    create_shared_directory(paths, owner="leader", name="report")
+    add_shared_directory_member(paths, owner="leader", name="report", member="code")
+    shared = paths.storage_root / shared_directory_relative_path("leader", "report") / "summary.txt"
+    shared.write_text("shared text", encoding="utf-8")
+    _, record = await _run_configured(
+        _script(f"""\
+outside = {str(outside)!r}
+shared = {str(shared)!r}
+read = tool('filesystem.read_file', path=outside)
+write = tool('filesystem.write_file', path=outside, content='updated')
+assert 'shared text' in tool('filesystem.read_file', path=shared)
+if {file_access!r} == 'workspace':
+    assert 'outside base_dir' in read and 'outside base_dir' in write
+    assert 'only read' in tool('filesystem.write_file', path=shared, content='not allowed')
+else:
+    assert 'original' in read and write.startswith('Wrote')
+'path policy checked'
+"""),
+        authority,
+    )
+    assert "Result: path policy checked" in _result(record)
+    assert outside.read_text(encoding="utf-8") == ("original" if file_access == "workspace" else "updated")
+    assert shared.read_text(encoding="utf-8") == "shared text"
+
+
+@pytest.mark.asyncio
+async def test_worker_routed_filesystem_keeps_its_target_and_approval_policy(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Monty forwards only the authorized call to the worker stand-in with the original turn identity."""
+    authority.config.agents["code"].tools = ["code_mode", ToolConfigEntry(name="filesystem", defer="code_mode")]
+    authority.config.tool_approval.rules = [ApprovalRuleConfig(match="write_file", action="require_approval")]
+    paths = resolve_runtime_paths(
+        config_path=authority.runtime_paths.config_path,
+        process_env={"MINDROOM_SANDBOX_PROXY_URL": "http://sandbox.invalid"},
+    )
+    detached = replace(authority, runtime_paths=paths)
+    identity = current_execution_identity()
+    assert identity is not None
+    dispatch = Mock(return_value="contents from the worker")
+    monkeypatch.setattr(sandbox_proxy, "_call_proxy_sync", dispatch)
+    model = _script(f"""\
+{_REFUSAL}
+assert 'not available' in refusal(lambda: tool('file.write_file', path='notes.txt', content='no'), 'gated write ran')
+tool('file.read_file', path='notes.txt')
+""")
+    with detached_authority_scope(detached, identity):
+        _, record = await _run_configured(model, detached)
+
+    assert "Result: contents from the worker" in _result(record)
+    dispatch.assert_called_once()
+    sent = dispatch.call_args.kwargs
+    assert sent["function_name"] == "read_file"
+    assert sent["kwargs"] == {"path": "notes.txt"}
+    stand_in = sent["stand_ins"]
+    assert stand_in.tool_name == "filesystem"
+    assert stand_in.worker_target.routing_agent_name == "code"
+    assert stand_in.worker_target.execution_identity == identity
 
 
 @pytest.mark.asyncio
@@ -341,7 +534,7 @@ tool('calculator.calculate', action='add', a=40, b=2)
     description = builtin_tool_registry().entries["calculator"].description
     assert (
         "Discover and call these toolkits only through `code_mode` (use `search_tools()` and `describe_tool()`):\n"
-        f"- calculator - {description}"
+        f"- calculator [calculate] - {description}"
     ) in system_text(system)
     assert all("calculate" not in {tool.name for tool in request.tools} for request in model.requests)
     assert _result(record, 0, error=True) == MISSING_TOOL_ERROR_TEXT
@@ -382,13 +575,16 @@ def test_authored_persona_refuses_code_mode_only_calculator_without_a_route(
         )
 
 
-@pytest.mark.parametrize(("toolkit_name", "function_name"), [("filesystem", "read_file"), ("calculator", "calculate")])
+@pytest.mark.parametrize(
+    ("toolkit_name", "function_name"),
+    [("python_sandbox", "python_sandbox"), ("calculator", "calculate")],
+)
 def test_monty_does_not_advertise_unreachable_deferred_tools(
     authority: DetachedRequesterContext,
     toolkit_name: str,
     function_name: str,
 ) -> None:
-    """Monty cannot reach the filesystem or a toolkit whose only function is gated."""
+    """Monty cannot reach Python Sandbox or a toolkit whose only function is gated."""
     config, paths = authority.config, authority.runtime_paths
     config.agents["code"].tools = ["code_mode", {toolkit_name: {"defer": "code_mode"}}]
     config.tool_approval = ToolApprovalConfig(rules=[ApprovalRuleConfig(match="calculate", action="require_approval")])
@@ -710,7 +906,6 @@ async def test_discovery_and_dispatch_share_the_filtered_surface(authority: Deta
                 ("native_only", {"bind_run": _registered(authority).functions[0].bind_run}),
                 ("call_tool", {"registered_toolkit": "dynamic_tools"}),
                 ("run_shell_command", {"registered_toolkit": "shell"}),
-                ("filesystem", {"registered_toolkit": "filesystem"}),
                 ("python_sandbox", {"registered_toolkit": "python_sandbox"}),
                 ("run_desktop_shell", {"registered_toolkit": "desktop"}),
                 *((name, {"registered_toolkit": owner}) for owner, name in dispatchers),
@@ -1020,7 +1215,7 @@ assert list_tools(offset=10 ** 100) == []
 
 @pytest.mark.asyncio
 async def test_batch_clamps_concurrency_but_rejects_invalid_values(authority: DetachedRequesterContext) -> None:
-    """The concurrency cap does not change the strict discovery limits."""
+    """Both batch concurrency and discovery limits clamp above their max while rejecting invalid values."""
     barrier = asyncio.Barrier(8)
     active = peak = 0
 
@@ -1040,8 +1235,11 @@ for value in (0, True, 1.5):
     assert refusal(lambda: batch([], max_concurrent=value), 'invalid concurrency') == (
         'Expected max_concurrent to be a positive integer (clamped to 8).'
     )
-for thunk in (lambda: list_tools(limit=101), lambda: search_tools(limit=101)):
-    assert refusal(thunk, 'invalid limit') == 'Expected an integer between 1 and 100.'
+for value in (0, -1, True, 1.5, '10'):
+    for thunk in (lambda v=value: list_tools(limit=v), lambda v=value: search_tools(limit=v)):
+        assert refusal(thunk, 'invalid limit') == 'Expected limit to be a positive integer (clamped to 100).'
+assert len(list_tools(limit=500)) == 1
+assert len(search_tools('fetch', limit=500)) == 1
 assert batch([('data', 'fetch', {{}})] * 16, max_concurrent=16) == [{{'ok': True, 'result': 42}}] * 16
 'clamped'
 """,
@@ -1282,7 +1480,7 @@ async def test_unknown_guest_function_names_recover_with_hints(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("source", "message"),
-    [("cached", "NameError: name 'cached' is not defined"), ("json.loads('42')", "Did you forget to import 'json'?")],
+    [("cached", "NameError: name 'cached' is not defined"), ("re.search('a', 'a')", "Did you forget to import 're'?")],
 )
 async def test_name_error_keeps_montys_message_without_appending_hints(
     authority: DetachedRequesterContext,
@@ -1330,7 +1528,7 @@ async def test_import_error_hints_survive_long_traceback(
     assert "... (truncated)" in error
     assert f"ModuleNotFoundError: No module named '{module}" in error
     hint = (
-        "Hint: Use print(json.dumps(value, indent=2)) (with import json) instead of pprint."
+        "Hint: Use print(json.dumps(value, indent=2)) instead of pprint."
         if module == "pprint"
         else "Hint: Use batch([(toolkit, function, kwargs), ...], max_concurrent=8) for concurrent tool calls."
     )
@@ -1656,6 +1854,63 @@ assert len(list_tools()) == {0 if blocked else 2}
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("monty", "enforce_turn_authorization")
+async def test_filesystem_in_code_mode_rechecks_function_approvals(tmp_path: Path) -> None:
+    """A gated write stays unavailable, and a live rule can revoke a previously callable read."""
+    config = Config.model_validate(
+        {
+            "agents": {
+                "code": {
+                    "display_name": "Code",
+                    "tools": ["code_mode", "filesystem"],
+                    "access": {"users": [_REQUESTER]},
+                },
+            },
+            "tool_approval": {"rules": [{"match": "write_file", "action": "require_approval"}]},
+            "background_tool_jobs": {"enabled": False},
+        },
+    )
+    current = config
+    runtime = replace(await _matrix_runtime(tmp_path, config, "code"), config_provider=lambda: current)
+    persist_entity_accounts(config, runtime.runtime_paths)
+    path = runtime.agent_workspace_root(create=True) / "notes.txt"
+    path.write_text("original", encoding="utf-8")
+
+    async def require_read_approval() -> None:
+        nonlocal current
+        current = config.model_copy(deep=True)
+        current.tool_approval.rules.append(ApprovalRuleConfig(match="read_file", action="require_approval"))
+
+    before = f"""\
+{_REFUSAL}
+assert 'write_file' not in [r['function'] for r in list_tools(toolkit='file')]
+assert 'not available' in refusal(lambda: tool('file.write_file', path='notes.txt', content='changed'), 'write ran')
+tool('file.read_file', path='notes.txt')
+"""
+    after = """\
+assert 'read_file' not in [r['function'] for r in list_tools(toolkit='coding')]
+assert refusal(lambda: tool('coding.read_file', path='notes.txt'), 'revoked read ran') == refusal(
+    lambda: tool('filesystem.read_file', path='notes.txt'), 'revoked canonical read ran'
+)
+tool('file.ls')
+"""
+    model = ScriptedModel(
+        [
+            calls(tool_call("code_mode", "before", code=before)),
+            [Await(require_read_approval), *calls(tool_call("code_mode", "after", code=after))],
+            answer("done"),
+        ],
+    )
+    with tool_runtime_context(runtime):
+        build, record = await _run_configured(model, runtime)
+
+    assert build.spec.functions["write_file"].gate is ToolGate.POLICY
+    assert "Result: 1| original" in _result(record, 0)
+    assert "Result: notes.txt" in _result(record, 1)
+    assert path.read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("monty", "enforce_turn_authorization")
 async def test_guest_matrix_catalog_survives_trigger_policy_reload(tmp_path: Path) -> None:
     """Keep the prepared tool catalog while reading the live trigger policy in the same turn."""
     github = GitHubEventSourceConfig(
@@ -1676,6 +1931,7 @@ async def test_guest_matrix_catalog_survives_trigger_policy_reload(tmp_path: Pat
     runtime = replace(await _matrix_runtime(tmp_path, config, "code"), config_provider=lambda: current)
 
     def read() -> str:
+        """Read about the external trigger manager."""
         return "visible"
 
     def reload_config() -> None:
@@ -1696,7 +1952,10 @@ def check(expected_events):
     names = sorted(row['function'] for row in list_tools())
     assert names == ['read', 'reload_config', 'triggers_read', 'triggers_write'], names
     assert tool('data.read') == 'visible'
-    listing = json.loads(tool('triggers.triggers_read', action='list'))
+    assert list_tools(toolkit='external_trigger_manager') == list_tools(toolkit='triggers')
+    assert describe_tool('external_trigger_manager.triggers_read')['toolkit'] == 'triggers'
+    assert search_tools('external_trigger_manager', limit=1)[0]['toolkit'] == 'triggers'
+    listing = json.loads(tool('external_trigger_manager.triggers_read', action='list'))
     assert listing['status'] == 'ok', listing
     source = listing['event_sources'][0]
     assert source['source_id'] == 'github'
@@ -1971,21 +2230,34 @@ refusal(lambda: tool('data.read'), 'revoked membership still allowed')
 
 
 @pytest.mark.asyncio
-async def test_os_suspension_is_denied_with_partial_prints(authority: DetachedRequesterContext) -> None:
-    """A real filesystem operation cannot reach the host even when it needs no toolkit call."""
-    path = authority.runtime_paths.config_path.with_name("code-mode-must-not-exist.txt")
-    result = await _script_result(
-        f"""\
-from pathlib import Path
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os\nos.stat({path})",
+        "open({path}).read()",
+        "from pathlib import Path\nPath({path}).read_text()",
+        "from pathlib import Path\nPath({path}).write_text('not written')",
+    ],
+    ids=["os-stat", "open", "path-read", "path-write"],
+)
+async def test_os_suspension_is_denied_with_partial_prints(authority: DetachedRequesterContext, source: str) -> None:
+    """The filesystem toolkit does not give Monty's Python code direct access to the same files."""
+    authority.config.agents["code"].tools = ["code_mode", "filesystem"]
+    workspace = agent_workspace_root_path(authority.runtime_paths.storage_root, "code")
+    workspace.mkdir(parents=True)
+    path = workspace / "notes.txt"
+    path.write_text("host file content", encoding="utf-8")
+    code = f"""\
+assert 'host file' in tool('filesystem.read_file', path='notes.txt')
 print('before OS call')
-Path({str(path)!r}).write_text('should not reach the host')
-""",
-        authority,
-        error=True,
-    )
+{source.format(path=repr(str(path)))}
+"""
+    _, record = await _run_configured(_script(code), authority)
+    result = _result(record, error=True)
     assert "before OS call" in result
-    assert "Tool calls: 0 attempted" in result
-    assert not path.exists()
+    assert "Tool calls: 1 attempted" in result
+    assert "host file content" not in result
+    assert path.read_text(encoding="utf-8") == "host file content"
 
 
 @pytest.mark.parametrize(
@@ -2735,7 +3007,6 @@ async def test_repl_persists_python_namespace_and_resets_in_one_run(authority: D
     """Native snapshots retain functions, imports, aliases, cycles, and non-JSON values."""
     seed = """\
 assert state == {}
-import json
 import re
 cached = 'total: [40, 2]'
 def total():
@@ -2754,7 +3025,8 @@ state['total']
 """
     reset = """\
 assert state == {}
-for read in (lambda: cached, lambda: total, lambda: json, lambda: re):
+assert json.loads('[1, 2]') == [1, 2]
+for read in (lambda: cached, lambda: total, lambda: re):
     try:
         read()
     except NameError:
@@ -2779,7 +3051,7 @@ state['fresh'] = True
     assert "Result: 42" in _result(record, 1)
     error = _result(record, 2, error=True)
     assert 'File "main.py", line 2, in <module>' in error
-    assert 'File "main.py", line 8, in divide' in error
+    assert 'File "main.py", line 7, in divide' in error
     assert "<python-input-" not in error
     assert "ZeroDivisionError" in error
     assert "Result: reset" in _result(record, 3)
@@ -3214,3 +3486,135 @@ async def test_namespace_and_media_do_not_leak_to_run_record_or_tool_calls_jsonl
         assert base64.b64encode(raw).decode() not in log
     assert failed_bytes.decode() not in stored
     assert base64.b64encode(failed_bytes).decode() not in stored
+
+
+def test_code_mode_tool_description_documents_preimported_json_and_sandbox_quirks() -> None:
+    """The tool schema documents pre-imported json, limit clamping, and real Monty sandbox pitfalls."""
+    (function,) = adapt_toolkit(code_mode.CodeModeTools(), key="code_mode").functions
+    description = function.description
+    assert "requires import json" not in description
+    assert "`json` is pre-imported" in description
+    assert "limit clamped to 100" in description
+    assert "`background_after` or `mindroom_output_path`" in description
+    assert "`time.sleep()`" in description
+    assert "generator expressions are not iterators" in description
+
+
+def test_code_mode_only_prompt_surfaces_real_functions_and_concise_actions(tmp_path: Path) -> None:
+    """Nested-only toolkit lines come from live registered functions and narrowed action schemas."""
+    from mindroom.agents import _format_nested_function_summary  # noqa: PLC0415
+
+    config = Config.model_validate(
+        {
+            "administrators": [_REQUESTER],
+            "agents": {
+                "code": {
+                    "display_name": "Code",
+                    "tools": [
+                        "code_mode",
+                        {"matrix_api": {"defer": "code_mode"}},
+                        {"serper": {"defer": "code_mode", "enable_scrape_webpage": False}},
+                        {"website": {"defer": "code_mode"}},
+                        {"browser": {"defer": "code_mode"}},
+                    ],
+                },
+            },
+        },
+    )
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    persist_entity_accounts(config, paths)
+    build = create_agent(
+        "code",
+        config,
+        paths,
+        execution_identity=None,
+        outside_matrix=False,
+        knowledge=None,
+        model=turn_model(config, paths, "code"),
+        provider=ScriptedModel([]),
+        plugins=config_plugins(config, paths),
+    )
+    system = system_text(prompt_for_turn(build))
+    entries = builtin_tool_registry().entries
+
+    assert "(send_event, get_state, put_state, redact, get_event, search)" not in system
+    assert (
+        "- matrix_api [matrix_api_read(action=get_state|get_event|search), "
+        "matrix_api_write(action=send_event|put_state|redact)] - "
+        f"{entries['matrix_api'].description}"
+    ) in system
+    assert (f"- serper [serper(action=web|news|scholar)] - {entries['serper'].description}") in system
+    assert f"- website [website_read_url] - {entries['website'].description}" in system
+    assert f"- browser [browser_read, browser_control] - {entries['browser'].description}" in system
+
+    many_functions = [tool(name=f"fn_{i}")(lambda i=i: i) for i in range(10)]
+    adapted_many = adapt_toolkit(Toolkit(name="many", tools=many_functions), key="many")
+    assert _format_nested_function_summary(adapted_many.functions) == "10 functions"
+
+
+@pytest.mark.asyncio
+async def test_json_is_preimported_persists_across_snapshots_and_survives_reset(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Pre-imported json works on fresh cells, persists in snapshots, and is restored on reset_state=True."""
+    first = """\
+state['parsed'] = json.loads('{"nums": [1, 2]}')
+json.dumps(state['parsed'], sort_keys=True)
+"""
+    second = """\
+assert state['parsed'] == {'nums': [1, 2]}
+assert json.loads('{"ok": true}') == {'ok': True}
+json = 'shadowed'
+json
+"""
+    third = """\
+assert state == {}
+assert json.loads('[3, 4]') == [3, 4]
+import json
+json.dumps({'restored': True})
+"""
+    model = ScriptedModel(
+        [
+            _cm("first", first),
+            _cm("second", second),
+            _cm("third", third, reset_state=True),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority)
+    assert 'Result: {"nums": [1, 2]}' in _result(record, 0)
+    assert "Result: shadowed" in _result(record, 1)
+    assert 'Result: {"restored": true}' in _result(record, 2)
+
+
+@pytest.mark.asyncio
+async def test_list_and_search_tools_clamp_large_limits_and_reject_invalid_values(
+    authority: DetachedRequesterContext,
+) -> None:
+    """list_tools and search_tools clamp limits above 100 instead of raising RuntimeError."""
+    functions = []
+    for index in range(105):
+
+        def _fn(index: int = index) -> int:
+            return index
+
+        _fn.__name__ = f"fn_{index:03d}"
+        functions.append(_fn)
+    catalog = adapt_toolkit(Toolkit(name="bulk", tools=functions), key="bulk")
+
+    result = await _script_result(
+        f"""{_REFUSAL}
+assert len(list_tools(limit=200)) == 100
+assert len(list_tools(limit=500)) == 100
+assert len(list_tools(limit=200, offset=100)) == 5
+assert len(search_tools('fn_', limit=200)) == 100
+assert len(search_tools('fn_', limit=500)) == 100
+for invalid in (0, -5, True, 1.5, '10'):
+    for call in (lambda v=invalid: list_tools(limit=v), lambda v=invalid: search_tools('fn_', limit=v)):
+        assert refusal(call, 'invalid limit') == 'Expected limit to be a positive integer (clamped to 100).'
+'clamped'
+""",
+        authority,
+        catalog,
+    )
+    assert "Result: clamped" in result

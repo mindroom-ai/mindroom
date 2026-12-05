@@ -310,6 +310,20 @@ def test_sdk_describes_a_toolkit_without_sending_a_function(cli_client: Mock) ->
     cli_client.operation.assert_called_once_with({"operation": "tools.describe", "toolkit": "calculator"})
 
 
+def test_sdk_search_tools_clamps_large_limit(cli_client: Mock) -> None:
+    """Inline search_tools() clamps oversized limits to the protocol cap."""
+    cli_client.operation.return_value = {"items": [{"toolkit": "calculator", "function": "calculate"}]}
+
+    assert workflow.search_tools("calculate", toolkit="calculator", limit=200) == [
+        {"toolkit": "calculator", "function": "calculate"},
+    ]
+    cli_client.operation.assert_called_once_with(
+        {"operation": "tools.search", "query": "calculate", "toolkit": "calculator", "limit": 100},
+    )
+    with pytest.raises(workflow.WorkflowError, match="positive integer"):
+        workflow.search_tools("calculate", limit=0)
+
+
 @pytest.mark.asyncio
 async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
     tmp_path: Path,
@@ -705,7 +719,16 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
             gateway = stack.enter_context(FakeWorkflowGateway(tmp_path / "capability"))
             sdk_env(monkeypatch, gateway)
             stack.enter_context(_workflow_lane())
+
+        class _GetItemSequence:
+            def __init__(self, items: list[object]) -> None:
+                self._items = items
+
+            def __getitem__(self, index: int) -> object:
+                return self._items[index]
+
         assert workflow.parallel([first, second], max_concurrent=2) == [1, 2]
+        assert workflow.parallel(_GetItemSequence([lambda: 10, lambda: 20]), max_concurrent=2) == [10, 20]  # type: ignore[arg-type]
         with pytest.raises(workflow.PartialFailure) as caught:
             workflow.foreach([3, 0, 2], divide)
         assert caught.value.items == [3, 0, 2]
@@ -716,6 +739,15 @@ def test_fanout_runs_concurrently_orders_results_and_keeps_errors(
             workflow.parallel([first], max_concurrent=0)
         with pytest.raises(workflow.WorkflowError, match="capture the same loop variable"):
             workflow.parallel([lambda: i for i in range(3)])  # noqa: B023 - exercise the SDK guard
+        expected = r"parallel\(\) takes functions\." if durable else "zero-arg callables"
+        for bad_call in (
+            lambda: workflow.parallel([("calculator.calculate", {"a": 1})]),  # type: ignore[list-item]
+            lambda: workflow.parallel(divide, [1, 2]),  # type: ignore[arg-type]
+            lambda: workflow.parallel(first),  # type: ignore[arg-type]
+            lambda: workflow.parallel(bytearray(b"ab")),  # type: ignore[arg-type]
+        ):
+            with pytest.raises(workflow.WorkflowError, match=expected):
+                bad_call()
 
 
 def test_inline_and_durable_sdk_capabilities(monkeypatch: pytest.MonkeyPatch) -> None:

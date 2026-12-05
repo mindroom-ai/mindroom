@@ -209,6 +209,18 @@ Each call to a tool the run does not offer logs a `tool_not_offered` warning, an
 For legitimate long work, raise that entity's `max_tool_calls_per_turn`.
 Skill reviews also log this record under the reviewed agent's name, with a fixed `budget` of 16 that `max_tool_calls_per_turn` does not change.
 
+### `model_call_limit_reached`
+
+Logged when an agent or team leader would start another model request but has reached its configured [`max_model_calls_per_turn`](../configuration/agents.md#configuration-options) or explicit headless limit.
+The run ends cleanly with the text and settled tool results it already has.
+Finishing on the last permitted request without needing another does not log this event.
+
+| Field | Meaning |
+|-------|---------|
+| `entity` | Agent or team name |
+| `budget` | Maximum logical requests for this turn |
+| `calls` | Logical requests already started, including those started before an approval pause |
+
 ### `failing_tool_call_refused`
 
 Logged for each call refused because its tool keeps failing, as [`max_tool_calls_per_turn`](../configuration/agents.md#configuration-options) describes.

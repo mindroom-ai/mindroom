@@ -291,7 +291,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "Low-level Matrix event, state, and room search operations (send_event, get_state, put_state, redact, get_event, search)",
+      "description": "Low-level Matrix event, state, and room search operations",
       "display_name": "Matrix API",
       "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_api",
       "executes_code": false,
@@ -1041,7 +1041,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "Add, remove, and view tags on conversation threads",
+      "description": "Tag, untag, and list tags on conversation threads (actions: 'tag', 'untag', 'list')",
       "display_name": "Thread Tags",
       "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/#thread_tags",
       "executes_code": false,
@@ -7687,7 +7687,8 @@
       "file_access": "none",
       "function_names": [
         "list_egress_credentials",
-        "request_secret"
+        "request_secret",
+        "edit_egress_service"
       ],
       "helper_text": null,
       "icon": "KeyRound",

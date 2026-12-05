@@ -381,7 +381,7 @@ _DESKTOP_CONTROL_PARAMETERS: dict[str, object] = {
 _DESKTOP_READ_DESCRIPTION = (
     "Inspect the requester's paired local computer.\n"
     "Status: status reports enabled capabilities (apps, folders, shell); gui_mode (observe_only/control) covers app "
-    "control only. Use action='request_status' with request_id to recover unknown/timed-out desktop or shell outcomes "
+    "control only. For a missing or timed-out desktop or shell reply, use action='request_status' with request_id "
     "without repeating the action.\n"
     "Apps: list_apps -> get_app_state, wait_for (poll until text/role is present or absent), or screenshot "
     "(pass window_id from state.windows to target a specific window). "
@@ -423,8 +423,8 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "Never repeat an identical failing or no-op action more than twice—change strategy (e.g. full_state=true) or "
     "stop and ask the user. On interrupted_by_user=true (user pressed Esc), stop immediately and re-observe before "
     "asking to resume. On partial batch completion, inspect the returned fresh state and never auto-repeat completed "
-    "steps. On unknown outcome or timeout, never auto-repeat—recover via "
-    "desktop_read(action='request_status', request_id=...)."
+    "steps. For an unknown-effect receipt, do not auto-repeat: inspect its observation or call get_app_state. "
+    "Only for a missing or timed-out reply, use desktop_read(action='request_status', request_id=...)."
 )
 
 
@@ -1066,6 +1066,13 @@ def _failed_response_error(
                 },
             ),
         )
+    if response.result.get("refusal_reason") == "blocking_sheet":
+        return _error_result(
+            action,
+            error or "A blocking sheet prevented input. Request get_app_state before acting.",
+            refusal_reason="blocking_sheet",
+            action_outcome="not_sent",
+        )
     return _error_result(action, error or "Desktop device rejected the request.")
 
 
@@ -1096,7 +1103,8 @@ async def _tool_result_from_response(
             if action == "request_status"
             else _ok_result(action, response.result)
         )
-    is_partial = response.result.get("action_outcome") == "partial"
+    outcome = response.result.get("action_outcome")
+    is_partial = isinstance(outcome, str) and outcome in {"partial", "unknown"}
     notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
     content = custom_tool_payload(
         "desktop",
@@ -1110,6 +1118,7 @@ async def _tool_result_from_response(
             action,
             response=response,
             content=content,
+            is_partial=is_partial,
             requested_mode=requested_mode,
             notice=notice,
         )
@@ -1198,6 +1207,7 @@ def _result_without_screenshot(
     *,
     response: DesktopResponse,
     content: str,
+    is_partial: bool,
     requested_mode: DesktopObservationMode = "both",
     notice: str | None = None,
 ) -> ToolValue:
@@ -1226,10 +1236,7 @@ def _result_without_screenshot(
             message=_partial_warning(response.result),
             notice=notice,
         )
-    action_may_have_run = response.result.get("action_completed") is True or response.result.get("action_outcome") in {
-        "partial",
-        "unknown",
-    }
+    action_may_have_run = response.result.get("action_completed") is True or is_partial
     if action in DESKTOP_CONTROL_ACTIONS and action_may_have_run:
         return _partial_result(
             action,
@@ -1561,13 +1568,14 @@ def _required_argument(value: str | None, *, name: str) -> str:
     return value
 
 
-def _error_result(action: str, message: str) -> ToolValue:
+def _error_result(action: str, message: str, **fields: object) -> ToolValue:
     return ToolValue(
         content=custom_tool_payload(
             "desktop",
             "error",
             action=action,
             message=message,
+            **fields,
         ),
     )
 

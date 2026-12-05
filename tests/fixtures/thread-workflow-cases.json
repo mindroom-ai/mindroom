@@ -101,7 +101,7 @@
       }
     },
     {
-      "name": "snooze beats work and schedule",
+      "name": "work beats snooze and schedule",
       "now": 1000,
       "status": {
         "snoozed_until_ts": 2000,
@@ -111,20 +111,43 @@
         "next_scheduled_ts": 1500
       },
       "expected": {
+        "workflow": "working"
+      }
+    },
+    {
+      "name": "background job beats snooze",
+      "now": 1000,
+      "status": {
+        "snoozed_until_ts": 2000,
+        "has_background_job": true
+      },
+      "expected": {
+        "workflow": "working"
+      }
+    },
+    {
+      "name": "snooze beats schedule",
+      "now": 1000,
+      "status": {
+        "snoozed_until_ts": 2000,
+        "scheduled_task_count": 1,
+        "next_scheduled_ts": 1500
+      },
+      "expected": {
         "workflow": "later",
         "back_at": 2000
       }
     },
     {
-      "name": "snooze beats background approval",
+      "name": "background approval beats snooze",
       "now": 1000,
       "status": {
         "snoozed_until_ts": 2000,
         "has_background_approval": true
       },
       "expected": {
-        "workflow": "later",
-        "back_at": 2000
+        "workflow": "needs_you",
+        "why": "approval"
       }
     },
     {
@@ -226,6 +249,28 @@
         "is_streaming": true,
         "scheduled_task_count": 1,
         "next_scheduled_ts": 5000
+      },
+      "expected": {
+        "workflow": "working"
+      }
+    },
+    {
+      "name": "work beats active trigger",
+      "now": 1000,
+      "status": {
+        "is_streaming": true,
+        "active_trigger_count": 1
+      },
+      "expected": {
+        "workflow": "working"
+      }
+    },
+    {
+      "name": "background job beats active trigger",
+      "now": 1000,
+      "status": {
+        "has_background_job": true,
+        "active_trigger_count": 1
       },
       "expected": {
         "workflow": "working"

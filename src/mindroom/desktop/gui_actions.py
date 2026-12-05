@@ -52,6 +52,7 @@ async def execute_semantic_control(
     app_id: str,
     state_id: str,
     allow_value_change: bool = False,
+    is_interrupted: Callable[[], bool] | None = None,
 ) -> None:
     """Run one accessibility action on an element of the observed app state."""
     semantic_executors: dict[str, Callable[..., None]] = {
@@ -75,6 +76,8 @@ async def execute_semantic_control(
         _drop_default_click_options(args)
     elif command.action in {"set_value", "select_text"}:
         args["allow_value_change"] = allow_value_change
+    if command.action in {"click_element", "scroll_element", "perform_action"}:
+        args["is_interrupted"] = is_interrupted
     await asyncio.to_thread(executor, app_id=app_id, state_id=state_id, **args)
 
 
@@ -116,8 +119,7 @@ async def execute_fallback_control(
         args["fmt"] = args.pop("format")
     if action in {"type_text", "paste"}:
         args["allow_value_change"] = allow_value_change
-    if action in {"drag", "type_text", "paste", "keypress"}:
-        args["is_interrupted"] = is_interrupted
+    args["is_interrupted"] = is_interrupted
     if allow_window_fallback and "element_index" not in args:
         args["allow_window_fallback"] = True
     await asyncio.to_thread(executor, app_id=app_id, state_id=state_id, **args)
@@ -266,6 +268,7 @@ async def execute_batch_step(
             app_id=app_id,
             state_id=state_id,
             allow_value_change=allow_value_change,
+            is_interrupted=is_interrupted,
         )
         return
     # After an earlier step mutates the AX tree, untargeted keyboard input may still bind to the pinned
