@@ -114,7 +114,7 @@ from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.owner_tools import tool_output_offer
-from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, live_config_context, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent
@@ -1007,6 +1007,60 @@ async def test_a_warm_fork_consumes_the_wake_and_can_fork_again(
         assert len(request.messages) == 1
         assert is_scope_summary(request.messages[0])
     assert len(summary_rows_of(store, TEST_AGENT_SCOPE.key)) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True], ids=["run-local", "scope"])
+async def test_reload_skips_warm_fork_on_pinned_reply_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scoped: bool,
+) -> None:
+    """Even when the live summary model has the same identity, use its new provider instead of forking."""
+    config, paths = _config(tmp_path, context_window=48_000)
+    assert config.defaults.compaction is not None
+    config.defaults.compaction.model = None
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["default"].tags = ["local"]
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "first"), metrics=usage(1_000, 10, cache_read_tokens=900)),
+            answer("Done."),
+            answer("Unexpected request after a stale fork."),
+        ],
+        capabilities=Capabilities(prompt_cache=ELASTIC_PROMPT_CACHE),
+    )
+    fresh = summary_model(default="Fresh summary", model_id=model.identity.id, provider=model.identity.provider)
+    install_model_providers(monkeypatch, {"default": fresh})
+    current = config
+
+    def reload_and_force_fold(state: LoopState) -> None:
+        nonlocal current
+        if any(message.role == "tool" for message in state.messages):
+            current = reloaded
+            assert state.run.compaction_requests is not None
+            state.run.compaction_requests[TEST_AGENT_SCOPE] = None
+
+    store = create_session_storage("test_agent", config, paths, execution_identity=None)
+    agent = _scoped_agent(
+        model,
+        config,
+        paths,
+        store,
+        folds_into_scope=scoped,
+        before_request=(_before_each_request(reload_and_force_fold),),
+    )
+    with live_config_context(lambda: current):
+        record = await _run(agent, "Do the task")
+
+    assert len(model.requests) == 2
+    resumed = model.requests[-1]
+    assert record.content == "Done."
+    assert len(fresh.requests) == 1
+    assert any(
+        is_compaction_summary(message) and "Fresh summary" in message.get_content_string()
+        for message in resumed.messages
+    )
 
 
 @pytest.mark.asyncio

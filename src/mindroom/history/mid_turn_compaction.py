@@ -177,8 +177,15 @@ class _MidTurnCompaction:
                 # The reply provider did not change. Only the summary model gets its window from live config.
                 active_context_window=self.initial_inputs.execution_plan.active_context_window,
             )
-            # A reload can remove the implicit summary alias without replacing the running reply provider.
-            policy = self._policy_for(inputs) if inputs.execution_plan.compaction_model_name in config.models else None
+            plan = inputs.execution_plan
+            policy = None
+            # A removed model cannot summarize, and a replacement cannot inherit the pinned provider's window.
+            if plan.compaction_model_name in config.models and (
+                plan.explicit_compaction_model
+                or config.get_model_context_window(plan.compaction_model_name) is not None
+                or config.models.get(self.model_name) == self.config.models.get(self.model_name)
+            ):
+                policy = self._policy_for(inputs)
         self._cached_config, self._cached_policy = config, policy
         return config, policy
 
@@ -631,7 +638,12 @@ async def _summarize(
                 ),
                 layout.previous_run_local_summary,
                 snapshots,
-                fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains),
+                # A warm fork would send on the turn-start provider, even if the live model has the same identity.
+                fork=(
+                    _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains)
+                    if active_config is compaction.config
+                    else None
+                ),
                 max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
                 model=compaction.model,
             )
@@ -774,14 +786,18 @@ async def _compact_scope(
         logger.warning("Mid-turn compaction skipped because the conversation changed", run_id=record.run_id)
         raise ConversationChangedError
     scope = owner_scope(session)
-    fork = await _select_scope_fold_fork(
-        policy,
-        live_request,
-        layout=layout,
-        basis=basis,
-        scope=scope,
-        session_id=session.session_id,
-        run_id=record.run_id,
+    fork = (
+        await _select_scope_fold_fork(
+            policy,
+            live_request,
+            layout=layout,
+            basis=basis,
+            scope=scope,
+            session_id=session.session_id,
+            run_id=record.run_id,
+        )
+        if active_config is compaction.config
+        else None
     )
     fold = _fold(record, layout)
     folded_calls = _folded_calls(fold)

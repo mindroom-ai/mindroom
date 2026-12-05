@@ -236,10 +236,13 @@ def _run_local_hook(
 
 def _reloaded_compaction_config(config: Config, change: str) -> Config:
     reloaded = config.model_copy(deep=True)
-    reloaded.models["local"].context_window = (
-        48_000 if change in {"local-fold", "scoped-fold", "explicit-window"} else 8_000
-    )
-    if change != "explicit-window":
+    if change in {"replace-without-window", "inherit-runtime-window"}:
+        reloaded.models["local"].context_window = None
+    else:
+        reloaded.models["local"].context_window = (
+            48_000 if change in {"local-fold", "scoped-fold", "explicit-window"} else 8_000
+        )
+    if change not in {"explicit-window", "inherit-runtime-window"}:
         reloaded.models["local"].id = "new-primary"
     reloaded.models["backup"].id = "new-backup"
     if change == "remove-alias":
@@ -264,6 +267,8 @@ def _reloaded_compaction_config(config: Config, change: str) -> Config:
         "disable",
         "remove-alias",
         "explicit-window",
+        "replace-without-window",
+        "inherit-runtime-window",
         "ad-hoc-team",
         "deny-local-fold",
         "deny-scoped-fold",
@@ -275,7 +280,7 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
     change: str,
 ) -> None:
     """Reload during a tool call, before the next request needs a fold."""
-    window = {"enable": None, "explicit-window": 48_000}.get(change, 8_000)
+    window = {"enable": None, "explicit-window": 48_000, "inherit-runtime-window": None}.get(change, 8_000)
     compaction = CompactionConfig(reserve_tokens=500, fallback_model="backup")
     config, paths = _make_config(
         tmp_path,
@@ -320,7 +325,7 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         config=config,
         history_settings=settings,
         active_model_name="local",
-        active_context_window=8_000 if change == "explicit-window" else None,
+        active_context_window=8_000 if change in {"explicit-window", "inherit-runtime-window"} else None,
     )
     storage = replay = None
     if change in {"scoped-fold", "deny-scoped-fold"}:
@@ -355,12 +360,12 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
 
     summaries = [message.content for message in model.requests[1].messages if is_compaction_summary(message)]
     assert record.content == "done"
-    if change in {"disable", "remove-alias"} or change.startswith("deny-"):
+    if change in {"disable", "remove-alias", "replace-without-window"} or change.startswith("deny-"):
         assert not built
         assert not summaries
     else:
         assert built == [
-            "old-primary" if change == "explicit-window" else "new-primary",
+            "old-primary" if change in {"explicit-window", "inherit-runtime-window"} else "new-primary",
             "team-backup" if change == "ad-hoc-team" else "new-backup",
         ]
         assert len(primary.requests) == 1

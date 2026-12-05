@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope, refresh_active_ai_policy_scope
+from mindroom.config.judgment_resolution import participation as live_participation
 from mindroom.config.judgment_resolution import participation_judgment
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.judgment.evaluator import create_judgment_evaluator
@@ -51,9 +52,9 @@ def create_participation_decider(
 
     def bind(
         current_config: Config,
+        settings: ParticipationConfig | None,
     ) -> tuple[JudgmentConfig, Callable[[JudgmentRequest], Awaitable[JudgmentResult[bool]]], str] | None:
-        backend = participation_judgment(current_config, participation)
-        if backend is None:
+        if settings is None or (backend := participation_judgment(current_config, settings)) is None:
             return None
         with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(current_config):
             evaluate = create_judgment_evaluator(
@@ -62,33 +63,34 @@ def create_participation_decider(
                 runtime_paths,
                 owner=f"{runtime_paths.storage_root}:{agent_name}",
                 question_id=PARTICIPATION_QUESTION.id,
-                threshold=participation.threshold,
+                threshold=settings.threshold,
             )
         if evaluate is None:
             return None
         # The judge knows the agent's name, so a message naming it reads as addressed to it.
-        instructions = (
-            f"The assistant is {current_config.entity_display_name(agent_name)}. {participation.instructions}"
-        )
+        instructions = f"The assistant is {current_config.entity_display_name(agent_name)}. {settings.instructions}"
         return backend, evaluate, instructions.strip()
 
-    cached_config = config
-    cached = bind(config)
-    if cached is None:
+    initial = bind(config, participation) if config_provider is None else None
+    if config_provider is None and initial is None:
         return None
 
     async def decide(messages: tuple[JudgmentMessage, ...]) -> ParticipationDecision | str:
-        nonlocal cached_config, cached
         if not messages:
             return "missing_essential_input"
-        if config_provider is not None and (current_config := config_provider()) is not cached_config:
-            cached = bind(current_config)
-            cached_config = current_config
-        if cached is None:
+        current_config = config
+        judge = initial
+        if config_provider is not None:
+            current_config = config_provider()
+            settings = (
+                live_participation(current_config, agent_name) if agent_name in current_config.agents else participation
+            )
+            judge = bind(current_config, settings)
+        if judge is None:
             return "no_judgment_backend"
-        backend, evaluate, instructions = cached
-        agents = current_internal_sender_ids(cached_config, runtime_paths) - {
-            mindroom_user_id(cached_config, runtime_paths),
+        backend, evaluate, instructions = judge
+        agents = current_internal_sender_ids(current_config, runtime_paths) - {
+            mindroom_user_id(current_config, runtime_paths),
         }
         request = fit_judgment_request(
             PARTICIPATION_QUESTION,
