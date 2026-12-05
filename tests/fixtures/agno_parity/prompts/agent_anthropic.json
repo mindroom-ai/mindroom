@@ -255,7 +255,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nAvailable models: default. Omit/null model for normal selection. The caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
+          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -269,7 +269,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Model name or name@level override (omit/null for default)."
+                "description": "Configured model name or name@level override (omit/null for normal selection). Available models: default."
               },
               "title": {
                 "type": "string",
@@ -658,7 +658,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nAvailable models: default. Omit/null model for normal selection. The caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
+          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -672,7 +672,7 @@
               },
               "model": {
                 "type": "string",
-                "description": "Model name or name@level override (omit/null for default)."
+                "description": "Configured model name or name@level override (omit/null for normal selection). Available models: default."
               },
               "title": {
                 "type": "string",

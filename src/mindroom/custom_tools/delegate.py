@@ -145,6 +145,8 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         }
         description = self._build_run_subagent_description()
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
+        model = properties["model"]
+        properties["model"] = {**model, "description": f"{model['description']} {self._model_catalog()}"}
         # Models always name the run with a string; only a call without one, such as one stored before it, runs untitled.
         properties["title"] = {"type": "string", "description": properties["title"]["description"]}
         parameters = closed_parameters(self.run_subagent, {**function.parameters, "properties": properties})
@@ -178,14 +180,21 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             and get_background_runtime(self._runtime_paths) is not None
         )
 
+    def _model_catalog(self) -> str:
+        """List configured model choices in the parameter schema, outside the tool description limit."""
+        header = "Available models"
+        if any(model.reasoning for model in self._config.models.values()):
+            header += " (append @<level> for reasoning effort; * = default)"
+        models = ", ".join(_model_choice(name, model) for name, model in sorted(self._config.models.items()))
+        return f"{header}: {models}."
+
     def _build_run_subagent_description(self) -> str:
         """Build the model-facing function description with this caller's allowlist."""
         available_targets = ", ".join(self._delegate_to)
         minimal_guidance = (
-            "Minimal mode: set minimal=true for a short system prompt + single Bash tool (discovers/calls tools on "
-            "demand; lower tokens, extra discovery steps). Prefer for self-contained tasks when the child's full "
-            "role, instructions, and tool docs are not important in its system prompt; use standard mode when they "
-            "matter or the child needs approval-gated tools (unsupported in minimal). "
+            "Set minimal=true for a short system prompt and one Bash tool that discovers/calls tools on demand. Prefer "
+            "it when the child's full role, instructions, and tool docs are not important in its system prompt. "
+            "Use standard mode for approval-gated tools. "
             f"Subagents that support minimal mode: {', '.join(self._minimal_targets)}.\n"
             if self._minimal_targets
             else ""
@@ -198,13 +207,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             if background
             else ""
         )
-        has_reasoning = any(model.reasoning for model in self._config.models.values())
-        models = ", ".join(_model_choice(name, model) for name, model in sorted(self._config.models.items()))
-        models_header = (
-            "Available models (append @<level> for reasoning effort; * = default)"
-            if has_reasoning
-            else "Available models"
-        )
         return (
             "Run one allowed configured agent as a fresh subagent and wait for its result.\n"
             f"Allowed subagents for this caller: {available_targets}.\n"
@@ -213,7 +215,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             "Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if "
             "allowed).\n"
             f"{background_guidance}"
-            f"{models_header}: {models}. Omit/null model for normal selection. "
             f"{'This' if background else 'The caller waits; this'} does not create a Matrix thread. "
             "Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\n"
             f"{minimal_guidance}"
@@ -221,6 +222,7 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             f"{self._authoring_guidance()}"
             "In Matrix, approval-required child tools pause for the user's approval before continuing. "
             "Returns the child's answer, stable subagent ID, and child-scoped audit reference."
+            f"{self._profile_listing() if self._authoring else ''}"
         )
 
     def _dedicated_worker_guidance(self) -> str:
@@ -247,18 +249,15 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             return ""
         minimal = " or minimal=true" if self._agent_name in self._minimal_targets else ""
         return (
-            "Authoring: pass system_prompt to replace your role/instructions on a fresh copy of yourself, plus "
-            "optional subsets of tools (toolkit or toolkit.function), skills, and knowledge (omitting tools keeps "
-            "all; listing tools restricts skills/knowledge to those listed; keeps workspace, credentials, approvals). "
-            "Or pass profile for a workspace subagents/<name>.md (YAML frontmatter description + optional "
-            f"tools/skills/knowledge/model/mode, body = system_prompt); explicit model{minimal} overrides profile. "
-            "Follow-ups keep the initial prompt.\n"
-            f"{self._profile_listing()}"
+            "On a self-copy, system_prompt replaces your role/instructions. Narrow tools (toolkit or "
+            "toolkit.function), skills, and knowledge as needed; if you list tools, only listed skills and "
+            "knowledge carry over. Or pass profile for subagents/<name>.md (YAML options, body = system_prompt). "
+            f"Explicit model{minimal} overrides profile. Follow-ups keep the initial prompt.\n"
         )
 
     def _profile_listing(self) -> str:
         listing = render_profile_listing(list_profiles(self._workspace_root))
-        return f"Saved profiles:\n{listing}\n" if listing else ""
+        return f"\nSaved profiles:\n{listing}" if listing else ""
 
     async def run_subagent(
         self,
@@ -281,16 +280,15 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
     ) -> str | ToolOutcome:
         """Run a fresh subagent and wait for its response and audit reference.
 
-        The runtime-generated tool description lists caller-specific allowed
-        targets, model guidance, and subagents that support minimal mode. Passing
-        ``mindroom_output_path`` writes the returned text answer in the caller's
-        own workspace on the primary (in-sandbox tool output redirection remains
-        disabled).
+        The tool description lists allowed targets and which support minimal mode.
+        The model parameter lists configured models and reasoning levels.
+        Passing ``mindroom_output_path`` writes the answer in the caller's workspace
+        on the primary (in-sandbox output redirection remains disabled).
 
         Args:
             task: Self-contained task with context, constraints, and expected output.
             agent_name: Allowed subagent name (omit/null selects yourself if allowed).
-            model: Model name or name@level override (omit/null for default).
+            model: Configured model name or name@level override (omit/null for normal selection).
             minimal: Run in token-efficient minimal mode (or Bash-only with sandbox=true).
             system_prompt: Custom prompt replacing your role/instructions on a self-copy.
             tools: Subset of your toolkits or toolkit.function entries (omit to keep all).

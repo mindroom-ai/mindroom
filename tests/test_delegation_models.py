@@ -26,6 +26,7 @@ from tests.delegation_helpers import (
 )
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - agent_cli_api is a pytest fixture
 from tests.test_delegation_direct_audit import _identity
 
 if TYPE_CHECKING:
@@ -150,17 +151,26 @@ async def test_subagent_model_selection(
     assert config.agents["leader"].model == config.agents["worker"].model == "default"
 
 
-def test_the_subagent_tool_description_lists_each_model_s_reasoning_levels(tmp_path: Path) -> None:
-    """The model list in the tool description tells the caller each model's levels and how to name one."""
+@pytest.mark.usefixtures("agent_cli_api")
+@pytest.mark.parametrize("catalog_size", [1, 48], ids=["small", "large"])
+def test_the_subagent_model_catalog_lives_in_the_model_parameter(
+    tmp_path: Path,
+    catalog_size: int,
+) -> None:
+    """Even a large catalog leaves the delegation guidance intact at Claude Code's description limit."""
+    reasoning_models = {
+        f"reasoning-model-{index:02d}": ModelConfig(
+            provider="codex",
+            id="gpt-6.2-sol",
+            reasoning=ReasoningConfig(levels=["low", "high"], default="low"),
+        )
+        for index in range(catalog_size)
+    }
     config = Config(
-        agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"])},
+        agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"], tools=["shell"])},
         models={
             "default": ModelConfig(provider="openai", id="gpt-6-astra"),
-            "sol": ModelConfig(
-                provider="codex",
-                id="gpt-6.2-sol",
-                reasoning={"levels": ["low", "high"], "default": "low"},
-            ),
+            **reasoning_models,
         },
         defaults=DefaultsConfig(tools=[]),
     )
@@ -173,9 +183,18 @@ def test_the_subagent_tool_description_lists_each_model_s_reasoning_levels(tmp_p
         delegation_executor=default_delegation_executor(),
     )
 
-    description = toolkit_offers(tools, "run_subagent").description
+    function = toolkit_offers(tools, "run_subagent")
+    description = function.description
 
     assert description is not None
-    assert (
-        "Available models (append @<level> for reasoning effort; * = default): default, sol[*low|high]. " in description
-    )
+    assert len(description) <= 2048
+    assert "minimal=true" in description
+    assert "profile" in description
+    assert "system_prompt" in description
+    assert "pause for the user's approval" in description
+    assert "Available models" not in description
+
+    model_description = function.parameters["properties"]["model"]["description"]
+    assert "Available models (append @<level> for reasoning effort; * = default): default, " in model_description
+    for name in reasoning_models:
+        assert f"{name}[*low|high]" in model_description
