@@ -77,6 +77,7 @@ def test_only_the_bootstrap_and_required_context_reach_the_provider(tmp_path: Pa
         "call a tool with `mindroom-agent tools call TOOLKIT.FUNCTION '<json>'`."
     ) in system.splitlines()
     assert PYTHON_CLI_NOTE in system.splitlines()
+    assert "`foreach(items, fn)`, `parallel([fn1, fn2])` (zero-arg callables" in system
     assert 'mindroom-agent python -c \'print(tool("toolkit.function", arg="value"))\'' in system
     assert "Copy the exact toolkit and function names from discovery." in system
     assert "See `mindroom-agent python --help` for more." in system

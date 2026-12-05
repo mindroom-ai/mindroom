@@ -291,7 +291,7 @@
       "consumes_workspace_paths": false,
       "default_execution_target": "primary",
       "dependencies": null,
-      "description": "Low-level Matrix event, state, and room search operations (send_event, get_state, put_state, redact, get_event, search)",
+      "description": "Low-level Matrix event, state, and room search operations",
       "display_name": "Matrix API",
       "docs_url": "https://docs.mindroom.chat/tools/matrix-and-attachments/#matrix_api",
       "executes_code": false,
