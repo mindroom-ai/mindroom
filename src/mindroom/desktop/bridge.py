@@ -1446,14 +1446,12 @@ class DesktopBridge:
         blocked = self._follow_up_guard(command, execution, app_id, controller_key, mode=mode)
         if blocked is not None:
             return blocked
-        follow_up_result = (
-            {
-                **execution.result,
-                "warning": _follow_up_warning(execution.result, partial=obs.warning, completed=obs.warning),
+        follow_up_result = execution.result
+        if obs.warning is not None:
+            follow_up_result = {
+                **follow_up_result,
+                "warning": _follow_up_warning(follow_up_result, partial=obs.warning),
             }
-            if obs.warning is not None
-            else execution.result
-        )
         return _Execution(
             result=follow_up_result,
             observed_state=obs.state,
@@ -3016,7 +3014,10 @@ class DesktopBridge:
             )
             if key in result
         }
-        return success_response(command, result={**preserved, "warning": _OMITTED_STATE_WARNING})
+        preserved["warning"] = _follow_up_warning(result, partial=_OMITTED_STATE_WARNING)
+        if not fits_inline(command, preserved):
+            preserved["warning"] = _OMITTED_STATE_WARNING
+        return success_response(command, result=preserved)
 
     def _observation_refused(
         self,
@@ -3230,11 +3231,11 @@ def _without_app_observation(result: dict[str, object]) -> dict[str, object]:
     return receipt
 
 
-def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str) -> str:
+def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str | None = None) -> str:
     if result.get("action_outcome") in {"partial", "unknown"}:
         existing = result.get("warning")
         return f"{existing} {partial}" if isinstance(existing, str) and existing else partial
-    return completed
+    return partial if completed is None else completed
 
 
 def _command_fingerprint(command: DesktopCommand) -> str:

@@ -17,7 +17,7 @@ from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
@@ -7468,6 +7468,43 @@ async def test_dispatched_click_with_unverified_effect_is_not_reported_as_comple
                 assert "The desktop action completed" not in warning
             else:
                 assert response.screenshot is not None
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_oversized_click_follow_up_preserves_unverified_warning(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The receipt still warns against repeating a click when window metadata alone exceeds the limit."""
+    provider = FakeProvider()
+    collect = provider.get_app_state
+    windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
+    monkeypatch.setattr(
+        provider,
+        "double_click",
+        Mock(side_effect=BackgroundClickEffectUnverifiedError("Do not retry.")),
+    )
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state_id = _response(transport).result["state"]["state_id"]
+        monkeypatch.setattr(
+            provider,
+            "get_app_state",
+            lambda app, **kw: replace(collect(app, **kw), windows=windows),
+        )
+        await _send(bridge, "double_click", 2, app=APP_ID, state_id=state_id, x=100, y=200)
+
+        response = _response(transport)
+        assert response.ok
+        assert response.result["action_outcome"] == "unknown"
+        assert "state" not in response.result
+        assert response.screenshot is None
+        warning = str(response.result["warning"])
+        assert "Do not retry." in warning
+        assert "inline reply size limit" in warning
     finally:
         bridge.close()
 
