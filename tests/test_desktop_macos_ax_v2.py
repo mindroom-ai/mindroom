@@ -1318,6 +1318,39 @@ async def test_ax_text_action_honors_escape_before_writing(
 
 
 @pytest.mark.asyncio
+async def test_select_text_honors_escape_while_waiting_for_window_focus(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Esc after AXMain stops the focus poll before any element focus or selection write."""
+    bridge, backend, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    monkeypatch.setattr(bridge._escape_monitor, "start", lambda: True)
+    ax_time = SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _delay: None)
+    monkeypatch.setattr("mindroom.desktop.accessibility.time", ax_time)
+    services.attributes["button"]["role"] = "AXTextArea"
+    services.settable_attributes["button"] = {"focused", "AXSelectedTextRange"}
+    services.windows = ["window-1", "window-2"]
+    state = backend.get_app_state(APP_ID)
+    services.set_attribute_calls.clear()
+    services.window = "window-2"
+    ax_time.sleep = Mock(side_effect=lambda _delay: bridge._on_physical_escape())
+
+    parameters = {"app": APP_ID, "state_id": state.state_id, "element_index": 1, "text": "draft"}
+    command = _command("select_text", parameters=parameters)
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+
+    ax_time.sleep.assert_called_once()
+    assert services.set_attribute_calls == [("window-1", "AXMain", True)]
+    assert isinstance(receipt, DesktopResponse)
+    assert not receipt.ok
+    assert receipt.result["action_outcome"] == "partial"
+    assert (receipt.result["interrupted_by_user"], receipt.result["requires_requery"]) == (True, True)
+
+
+@pytest.mark.asyncio
 async def test_set_value_honors_escape_during_final_verification_wait(
     ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
     monkeypatch: pytest.MonkeyPatch,
