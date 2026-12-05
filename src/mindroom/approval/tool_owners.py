@@ -100,7 +100,6 @@ _NON_CATALOG_AGENT_FIELDS = frozenset(
         "automations",
         "cheap_model",
         "cold_cache",
-        "context_files",
         "display_name",
         "instructions",
         "markdown",
@@ -316,8 +315,9 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
     ``agents`` keeps only this agent's own entry (with ``rooms`` subset-checked on reload), ``personal_agents`` keeps
     only this agent's own template, ``teams`` is re-checked live in ``_prepared_requester_allowed``, and
     ``tool_approval`` is checked per called key in ``_call_approval_authority``. Tools that read excluded fields on
-    invocation (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``,
-    ``thread_mode``/``room_thread_modes``, ``tool_trace_preview``) read ``current_config`` live.
+    invocation (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``, ``tool_trace_preview``) read
+    ``current_config`` live; ``thread_mode`` and ``room_thread_modes`` shape Matrix reply threading rather than tool
+    permissions.
     """
     agent = config.agents.get(agent_name)
     if agent is None:

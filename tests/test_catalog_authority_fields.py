@@ -77,7 +77,7 @@ def _runtime_context(
         config
         if config is not None
         else Config(
-            agents={agent_name: AgentConfig(display_name="Helper")},
+            agents={agent_name: AgentConfig(display_name="Helper", context_files=["SHARED.md"])},
             defaults=DefaultsConfig(tools=[]),
             models={"default": ModelConfig(provider="openai", id="test-model")},
         ),
@@ -154,7 +154,6 @@ _NON_CATALOG_EDITS: dict[str, Callable[[Config], object]] = {
     ),
     "agent.automations": lambda c: setattr(c.agents["helper"], "automations", [DreamingAutomation()]),
     "agent.cold_cache": lambda c: setattr(c.agents["helper"], "cold_cache", ColdCacheConfig(enabled=True)),
-    "agent.context_files": lambda c: setattr(c.agents["helper"], "context_files", ["NOTES.md"]),
     "agent.max_tool_calls_from_history": lambda c: setattr(c.agents["helper"], "max_tool_calls_from_history", 4),
     "agent.mid_turn": lambda c: setattr(c.agents["helper"], "mid_turn", MidTurnConfig(enabled=True)),
     "agent.num_history_messages": lambda c: setattr(c.agents["helper"], "num_history_messages", 10),
@@ -244,6 +243,7 @@ _AUTHORITY_EDITS: dict[str, Callable[[Config], object]] = {
         CompactionOverrideConfig(replay_window_tokens=32000),
     ),
     "agent.contacts": lambda c: setattr(c.agents["helper"], "contacts", ContactsConfig()),
+    "agent.context_files": lambda c: setattr(c.agents["helper"], "context_files", []),
     "agent.created_agents_per_owner": lambda c: setattr(c.agents["helper"], "created_agents_per_owner", 2),
     "agent.credential_managers": lambda c: setattr(
         c.agents["helper"],
