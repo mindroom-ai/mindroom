@@ -1096,7 +1096,8 @@ async def _tool_result_from_response(
             if action == "request_status"
             else _ok_result(action, response.result)
         )
-    is_partial = response.result.get("action_outcome") in {"partial", "unknown"}
+    outcome = response.result.get("action_outcome")
+    is_partial = isinstance(outcome, str) and outcome in {"partial", "unknown"}
     notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
     content = custom_tool_payload(
         "desktop",
@@ -1110,6 +1111,7 @@ async def _tool_result_from_response(
             action,
             response=response,
             content=content,
+            is_partial=is_partial,
             requested_mode=requested_mode,
             notice=notice,
         )
@@ -1198,6 +1200,7 @@ def _result_without_screenshot(
     *,
     response: DesktopResponse,
     content: str,
+    is_partial: bool,
     requested_mode: DesktopObservationMode = "both",
     notice: str | None = None,
 ) -> ToolValue:
@@ -1226,10 +1229,7 @@ def _result_without_screenshot(
             message=_partial_warning(response.result),
             notice=notice,
         )
-    action_may_have_run = response.result.get("action_completed") is True or response.result.get("action_outcome") in {
-        "partial",
-        "unknown",
-    }
+    action_may_have_run = response.result.get("action_completed") is True or is_partial
     if action in DESKTOP_CONTROL_ACTIONS and action_may_have_run:
         return _partial_result(
             action,
