@@ -1,0 +1,327 @@
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ModelAccounts } from "./ModelAccounts";
+import type {
+  ModelAccount,
+  ModelAccountChallenge,
+  ModelAccountsResponse,
+} from "./types";
+
+const path = "/api/connections/model-accounts";
+const verificationUrl = "https://auth.openai.com/codex/device";
+const code = "ABCD-EFGH";
+const disconnected: ModelAccount = {
+  provider: "codex",
+  display_name: "Codex (ChatGPT)",
+  models: ["Sol", "Astra"],
+  connected: false,
+  plan_type: null,
+  cli_available: true,
+  challenge: null,
+};
+const connected: ModelAccount = {
+  ...disconnected,
+  connected: true,
+  plan_type: "pro",
+};
+const pending = (expiresIn = 900): ModelAccountChallenge => ({
+  login_id: "login-1",
+  verification_url: verificationUrl,
+  user_code: code,
+  expires_at: Date.now() / 1000 + expiresIn,
+  status: "pending",
+  error: null,
+});
+const json = (value: ModelAccountsResponse | ModelAccountChallenge) =>
+  new Response(JSON.stringify(value));
+const requests = () =>
+  vi.mocked(fetch).mock.calls.filter(([url]) => url === path);
+const button = (name: string) => screen.getByRole("button", { name });
+const click = (name: string) => act(async () => fireEvent.click(button(name)));
+const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+const show = () => act(async () => render(<ModelAccounts />));
+
+let account: ModelAccount | null;
+let read: () => Response | Promise<Response>;
+const writeText = vi.fn<(text: string) => Promise<void>>();
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal(
+    "navigator",
+    Object.assign(Object.create(navigator), { clipboard: { writeText } }),
+  );
+  writeText.mockReset().mockResolvedValue(undefined);
+  account = disconnected;
+  read = () => json({ accounts: account ? [account] : [] });
+  vi.mocked(fetch).mockImplementation(async (url, options) => {
+    if (options?.method === "GET" && url === path) return read();
+    expect(options).toMatchObject({ method: "POST", body: "{}" });
+    switch (url) {
+      case `${path}/codex/connect`: {
+        const challenge = pending();
+        account = { ...account!, challenge };
+        return json(challenge);
+      }
+      case `${path}/codex/cancel`:
+        account = { ...account!, challenge: null };
+        return new Response(null, { status: 204 });
+      case `${path}/codex/disconnect`:
+        account = disconnected;
+        return new Response(null, { status: 204 });
+      default:
+        throw new Error(`Unexpected request: ${url}`);
+    }
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  window.location.hash = "";
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it("renders nothing when there are no user-scoped model accounts", async () => {
+  account = null;
+  const { container } = await act(async () => render(<ModelAccounts />));
+  expect(requests()).toHaveLength(1);
+  expect(container).toBeEmptyDOMElement();
+});
+
+it("scrolls to the Model accounts deep link once the section has loaded", async () => {
+  window.location.hash = "#model-accounts";
+  await show();
+  expect(
+    screen.getByRole("region", { name: "Model accounts" }),
+  ).toHaveAttribute("id", "model-accounts");
+  expect(Element.prototype.scrollIntoView).toHaveBeenCalledOnce();
+});
+
+it("shows the models, starts sign-in, and polls until Codex is connected", async () => {
+  await show();
+  expect(
+    screen.getByRole("heading", { name: "Codex (ChatGPT)" }),
+  ).toBeVisible();
+  expect(screen.getByText("Models: Sol, Astra")).toBeVisible();
+  expect(screen.getByText("Not connected")).toBeVisible();
+
+  await click("Connect Codex");
+  expect(fetch).toHaveBeenCalledWith(
+    `${path}/codex/connect`,
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(screen.getByText(code)).toBeVisible();
+  const link = screen.getByRole("link", { name: "Open OpenAI sign-in" });
+  expect(link).toHaveAttribute("href", verificationUrl);
+  expect(link).toHaveAttribute("target", "_blank");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  expect(screen.getByText("Waiting for sign-in…")).toBeVisible();
+  await click("Copy code");
+  expect(writeText).toHaveBeenCalledWith(code);
+  expect(screen.getByRole("status")).toHaveTextContent("Copied");
+
+  await advance(2499);
+  expect(requests()).toHaveLength(1);
+  await advance(1);
+  expect(requests()).toHaveLength(2);
+  expect(screen.getByText(code)).toBeVisible();
+  account = {
+    ...connected,
+    challenge: {
+      ...pending(),
+      user_code: "",
+      verification_url: "",
+      status: "completed",
+    },
+  };
+  await advance(2500);
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  expect(screen.queryByText(code)).not.toBeInTheDocument();
+  await advance(5000);
+  expect(requests()).toHaveLength(3);
+});
+
+it("offers manual copying when clipboard access fails", async () => {
+  account = { ...disconnected, challenge: pending() };
+  writeText.mockRejectedValueOnce(new Error("Clipboard unavailable"));
+  await show();
+  await click("Copy code");
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Copy the code manually",
+  );
+  expect(screen.getByText(code)).toBeVisible();
+});
+
+it("cancels sign-in and aborts an in-flight poll before reloading status", async () => {
+  account = { ...disconnected, challenge: pending() };
+  await show();
+  const originalRead = read;
+  let reply!: (response: Response) => void;
+  read = () =>
+    new Promise((resolve) => {
+      reply = resolve;
+    });
+  await advance(2500);
+  const signal = requests()[1][1]?.signal;
+  read = originalRead;
+
+  await click("Cancel");
+  expect(signal?.aborted).toBe(true);
+  expect(fetch).toHaveBeenCalledWith(
+    `${path}/codex/cancel`,
+    expect.objectContaining({ method: "POST" }),
+  );
+  await act(async () =>
+    reply(json({ accounts: [{ ...disconnected, challenge: pending() }] })),
+  );
+  expect(screen.queryByText(code)).not.toBeInTheDocument();
+  expect(button("Connect Codex")).toBeEnabled();
+  await advance(5000);
+  expect(requests()).toHaveLength(3);
+});
+
+it("keeps the existing Codex account connected while polling a reconnect", async () => {
+  account = connected;
+  await show();
+  await click("Reconnect");
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  await advance(2500);
+  expect(screen.getByText("Waiting for sign-in…")).toBeVisible();
+  await advance(2500);
+  expect(requests()).toHaveLength(3);
+  await click("Cancel");
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  expect(button("Reconnect")).toBeEnabled();
+});
+
+it("disconnects a connected account only after confirmation", async () => {
+  account = connected;
+  await show();
+  const dialog = () =>
+    within(screen.getByRole("dialog", { name: /Disconnect Codex/ }));
+  await click("Disconnect");
+  await act(async () =>
+    fireEvent.click(dialog().getByRole("button", { name: "Cancel" })),
+  );
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await click("Disconnect");
+  await act(async () =>
+    fireEvent.click(dialog().getByRole("button", { name: "Disconnect" })),
+  );
+  expect(fetch).toHaveBeenCalledWith(
+    `${path}/codex/disconnect`,
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(screen.getByText("Not connected")).toBeVisible();
+});
+
+it("refreshes once if the credential status was read just before sign-in completed", async () => {
+  account = { ...disconnected, challenge: pending() };
+  await show();
+  const originalRead = read;
+  read = () => {
+    read = originalRead;
+    account = connected;
+    return json({
+      accounts: [
+        {
+          ...disconnected,
+          challenge: {
+            ...pending(),
+            user_code: "",
+            verification_url: "",
+            status: "completed",
+          },
+        },
+      ],
+    });
+  };
+  await advance(2500);
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  await advance(5000);
+  expect(requests()).toHaveLength(3);
+});
+
+it("explains why sign-in is unavailable when the server lacks Codex", async () => {
+  account = { ...disconnected, cli_available: false };
+  await show();
+  expect(
+    screen.getByText(/Codex CLI is not installed on this server/),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Connect Codex" }),
+  ).not.toBeInTheDocument();
+});
+
+it.each([
+  ["failed", "OpenAI sign-in failed.", "OpenAI sign-in failed."],
+  ["expired", null, "Codex sign-in expired."],
+] as const)(
+  "stops polling and allows another attempt when sign-in is %s",
+  async (status, error, message) => {
+    account = { ...disconnected, challenge: pending() };
+    await show();
+    account = {
+      ...disconnected,
+      challenge: {
+        ...pending(),
+        user_code: "",
+        verification_url: "",
+        status,
+        error,
+      },
+    };
+    await advance(2500);
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.queryByText(code)).not.toBeInTheDocument();
+    expect(button("Connect Codex")).toBeEnabled();
+    await advance(5000);
+    expect(requests()).toHaveLength(2);
+  },
+);
+
+it.each(["expiry", "unmount"])("aborts a stalled poll on %s", async (end) => {
+  account = { ...disconnected, challenge: pending(3) };
+  await show();
+  read = () => new Promise(() => {});
+  await advance(2500);
+  const signal = requests()[1][1]?.signal;
+  expect(signal?.aborted).toBe(false);
+  if (end === "unmount") cleanup();
+  else {
+    await advance(500);
+    expect(screen.queryByText(code)).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Codex sign-in expired.",
+    );
+  }
+  expect(signal?.aborted).toBe(true);
+  await advance(5000);
+  expect(requests()).toHaveLength(2);
+});
+
+it("stops on a polling error and lets the user retry the status request", async () => {
+  account = { ...disconnected, challenge: pending() };
+  await show();
+  const originalRead = read;
+  read = () => new Response(null, { status: 503 });
+  await advance(2500);
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Could not complete the request",
+  );
+  await advance(5000);
+  expect(requests()).toHaveLength(2);
+  account = connected;
+  read = originalRead;
+  await click("Retry status");
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
