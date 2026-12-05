@@ -140,8 +140,8 @@ def _write_auth(
 
 
 def codex_oauth_json(response: httpx.Response) -> dict[str, object]:
-    """Require HTTP 200 and a JSON object from the Codex OAuth endpoints."""
-    if response.status_code != 200 or not isinstance(body := response.json(), dict):
+    """Require a successful HTTP response with a JSON object from the Codex OAuth endpoints."""
+    if not response.is_success or not isinstance(body := response.json(), dict):
         msg = "Invalid Codex OAuth response."
         raise CodexAuthError(msg)
     return body

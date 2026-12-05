@@ -28,6 +28,7 @@ from mindroom.providers.openai.codex_auth import (
 )
 from mindroom.providers.pipeline.fallback import clear_cooldowns_for_scope
 from mindroom.runtime_shutdown import close_at_process_shutdown
+from mindroom.tls_trust import verifying_ssl_context
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -78,9 +79,11 @@ def _credentials_changed(owner: _Owner) -> None:
     reset_disconnected_notice(*owner, "codex")
 
 
-def _http_client() -> httpx.AsyncClient:
+def _http_client(paths: RuntimePaths) -> httpx.AsyncClient:
     headers = {"User-Agent": f"mindroom/{__version__}"}
-    return httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), headers=headers)
+    # httpcore mutates ALPN on the context, so this client needs its own.
+    verify = verifying_ssl_context(paths.process_env, shared=False)
+    return httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), headers=headers, verify=verify)
 
 
 async def _poll(client: httpx.AsyncClient, device: dict[str, str], deadline: float, interval: int) -> tuple[str, str]:
@@ -99,7 +102,7 @@ async def _poll(client: httpx.AsyncClient, device: dict[str, str], deadline: flo
 
 async def _run_login(owner: _Owner, login: _Login, paths: RuntimePaths) -> _Status:
     try:
-        client = _http_client()
+        client = _http_client(paths)
         try:
             try:
                 async with asyncio.timeout(_START_TIMEOUT):

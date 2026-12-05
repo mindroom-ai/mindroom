@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import ssl
 import stat
 import time
 from datetime import UTC, datetime
@@ -62,7 +63,7 @@ def mock_auth(monkeypatch: pytest.MonkeyPatch) -> _MockAuth:
     def install(handler: Callable[[httpx.Request], Awaitable[httpx.Response]]) -> list[httpx.AsyncClient]:
         clients: list[httpx.AsyncClient] = []
 
-        def client() -> httpx.AsyncClient:
+        def client(_: RuntimePaths) -> httpx.AsyncClient:
             clients.append(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
             return clients[-1]
 
@@ -102,6 +103,19 @@ async def _settled(manager: _CodexLoginManager, paths: RuntimePaths) -> codex_lo
                 return challenge
 
 
+async def test_http_client_uses_runtime_tls_trust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"SSL_CERT_FILE": str(tmp_path / "ca.pem")})
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    trust = Mock(return_value=context)
+    client = Mock(spec=httpx.AsyncClient)
+    monkeypatch.setattr(codex_login, "verifying_ssl_context", trust)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+
+    assert codex_login._http_client(paths) is client.return_value
+    trust.assert_called_once_with(paths.process_env, shared=False)
+    assert client.call_args.kwargs["verify"] is context
+
+
 @pytest.mark.parametrize(
     ("code_key", "interval", "delay"),
     [("usercode", "2", 2), ("user_code", 0, 1), ("user_code", None, 5)],
@@ -132,7 +146,7 @@ async def test_device_flow_exchanges_once_and_publishes_tokens(
         if path == _START:
             assert json.loads(request.content) == {"client_id": "app_EMoamEEZ73f0CkXaXp7hrann"}
             body = {"device_auth_id": _DEVICE["device_auth_id"], code_key: _DEVICE["user_code"]}
-            return httpx.Response(200, json=body if interval is None else {**body, "interval": interval})
+            return httpx.Response(201, json=body if interval is None else {**body, "interval": interval})
         if path == _POLL:
             assert json.loads(request.content) == _DEVICE
             status = next(polls)

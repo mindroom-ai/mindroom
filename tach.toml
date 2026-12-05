@@ -10835,6 +10835,7 @@ depends_on = [
     "mindroom.runtime_env_policy",
     "mindroom.providers.openai.settings",
     "mindroom.providers.wire_options",
+    "mindroom.tls_trust",
 ]
 
 [[modules]]
