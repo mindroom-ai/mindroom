@@ -352,6 +352,11 @@ For structured callers, pass a non-null JSON value as `structured_content` when 
 If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
 Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.48"` in their manifest.
 
+To show the latest progress while a tool runs, call `report_tool_progress(text)` from `mindroom.plugin_api`.
+Each call replaces the previous update and does nothing when no one is listening, such as when calling the tool method directly.
+If your plugin starts its own thread, copy the calling context with `contextvars.copy_context()` before starting it and run the thread's target with the copied context's `run()` method so `report_tool_progress` reaches the active reporter.
+A plugin that uses it states `"mindroom_plugin_api": "1.55"` in its manifest.
+
 Assign the tool to agents like any built-in tool:
 
 ```yaml

@@ -1732,7 +1732,11 @@ def _serve_workflow_pages(
 
 def _four_roots() -> tuple[list[nio.Event], list[dict[str, object]]]:
     roots = [_thread_event(event_id) for event_id in ("$open", "$resolved", "$snoozed", "$busy")]
-    state = [_tag_event("$resolved", "resolved"), _tag_event("$snoozed", "snoozed", _SNOOZE)]
+    state = [
+        _tag_event("$resolved", "resolved"),
+        _tag_event("$snoozed", "snoozed", _SNOOZE),
+        _tag_event("$busy", "snoozed", _SNOOZE),
+    ]
     return roots, state
 
 
@@ -1766,7 +1770,7 @@ async def test_threads_rows_carry_their_workflow_group() -> None:
     ],
 )
 async def test_threads_workflow_filter_keeps_only_the_asked_group(workflow: str, expected: list[str]) -> None:
-    """Rows of other groups are dropped before their previews are built."""
+    """Active replies beat snoozes; rows from other groups are dropped before previews are built."""
     roots, state = _four_roots()
     ctx = _workflow_context(state)
 
@@ -2290,7 +2294,8 @@ async def test_threads_all_rooms_reports_more_without_storing_unreachable_cursor
 async def test_threads_all_rooms_closed_bucket_only_scans_rooms_with_candidates(workflow: str) -> None:
     """Search a candidate room past its first page, without walking irrelevant or private rooms."""
     ctx = _all_rooms_context()
-    state = [_tag_event("$busy", "snoozed", _SNOOZE)] if workflow == "later" else []
+    candidate = "$busy" if workflow == "working" else "$snoozed"
+    state = [_tag_event(candidate, "snoozed", _SNOOZE)] if workflow == "later" else []
     ctx.client.room_get_state.side_effect = lambda room_id: nio.RoomGetStateResponse(
         events=state if room_id == ctx.room_id else [],
         room_id=room_id,
@@ -2299,13 +2304,13 @@ async def test_threads_all_rooms_closed_bucket_only_scans_rooms_with_candidates(
         ctx,
         {
             (ctx.room_id, None): ([_thread_event("$irrelevant")], "older"),
-            (ctx.room_id, "older"): ([_thread_event("$busy")], "unread"),
+            (ctx.room_id, "older"): ([_thread_event(candidate)], "unread"),
         },
     )
     cached = tuple(room_thread_reads._THREAD_CURSORS)
     with tool_runtime_context(ctx), patch(_APPROVAL_STORE, return_value=None):
         payload = json.loads(await MatrixRoomTools().matrix_room(action="threads", room_id="all", workflow=workflow))
-    assert [(row["room_id"], row["thread_id"]) for row in payload["threads"]] == [(ctx.room_id, "$busy")]
+    assert [(row["room_id"], row["thread_id"]) for row in payload["threads"]] == [(ctx.room_id, candidate)]
     assert not payload["has_more"]
     assert payload["next_token"] is None
     assert counts == {ctx.room_id: 2}
