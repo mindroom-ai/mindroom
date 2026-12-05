@@ -11,7 +11,7 @@ import os
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from functools import partial
@@ -139,7 +139,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_too
 from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.usage.stats import collect_admin_usage
 from tests.access_schema_support import joined_members_response, refresh_memberships
-from tests.conftest import TEST_PASSWORD, test_runtime_paths
+from tests.conftest import TEST_PASSWORD, delivered_matrix_event, test_runtime_paths
 from tests.fakes.token_counter import fake_token_counter
 from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
@@ -544,6 +544,7 @@ def _manager(
     bridge_factory: Callable[[str, bool], FakeBridge] | None = None,
     agent_name: str = "helper",
     policy_config_provider: Callable[[], Config] | None = None,
+    retitle_thread: Callable[[str, str, str, str], None] | None = None,
 ) -> CallManager:
     admission_gate = response_admission_gate or ResponseAdmissionGate()
 
@@ -564,6 +565,7 @@ def _manager(
         agent_reply_memberships=agent_reply_memberships or AgentReplyMembershipIndex(),
         is_accepting_work=is_accepting_work,
         policy_config_provider=policy_config_provider,
+        retitle_thread=retitle_thread,
         **_admission(admission_gate, wait_for_admission_or_shutdown or wait_for_admission),
     )
 
@@ -3998,15 +4000,16 @@ def _patch_call_writeback(
     *,
     access_allowed: bool = True,
     post: AsyncMock | None = None,
+    origin_context: CallOriginContext = _ORIGIN_CONTEXT,
 ) -> tuple[AsyncMock, AsyncMock]:
     """Stub origin resolution, the hang-up access check, and posting; return ``(post, access)``."""
     monkeypatch.setattr(
         "mindroom.matrix_rtc.call_manager.resolve_call_origin_context",
-        AsyncMock(return_value=_ORIGIN_CONTEXT),
+        AsyncMock(return_value=origin_context),
     )
     access = AsyncMock(return_value=access_allowed)
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.room_access_allowed", access)
-    post = post or AsyncMock()
+    post = post or AsyncMock(return_value="$posted")
     monkeypatch.setattr("mindroom.matrix_rtc.call_manager.post_call_writeback", post)
     return post, access
 
@@ -4094,32 +4097,72 @@ async def _talk_then_hang_up(manager: CallManager, client: AsyncMock, bridge: Fa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["threaded", "room-level", "room-mode", "send-failed", "shutdown"])
 async def test_call_stop_posts_transcript_to_validated_origin(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    case: str,
 ) -> None:
-    """Hanging up posts what was said into the conversation the call was started from."""
-    post, _ = _patch_call_writeback(monkeypatch)
+    """Hanging up posts to the origin and only titles newly delivered roots in threaded rooms."""
+    thread_id = "$root" if case == "threaded" else None
+    origin = replace(_ORIGIN_CONTEXT.origin, thread_id=thread_id)
+    post, _ = _patch_call_writeback(
+        monkeypatch,
+        post=AsyncMock(return_value=None if case == "send-failed" else "$posted"),
+        origin_context=replace(_ORIGIN_CONTEXT, origin=origin),
+    )
+    call_event = _agent_call_state_event()
+    call_event["content"]["origin"]["thread_id"] = thread_id
     client = _client()
-    client.room_get_state.return_value = _state_response(_remote_member_event(), _agent_call_state_event())
-    origin_room = _room(room_id=_ORIGIN_CONTEXT.origin.room_id)
+    client.room_get_state.return_value = _state_response(_remote_member_event(), call_event)
+    origin_room = _room(room_id=origin.room_id)
     origin_room.add_member("@alice:example.org", "Alice", None)
     client.rooms = {origin_room.room_id: origin_room}
+    config = _config()
+    if case == "room-mode":
+        config.agents["helper"].room_thread_modes[origin.room_id] = "room"
     bridge = FakeBridge()
-    manager = _manager(client, bridge, tmp_path, tool_support=_origin_tool_support())
+    retitle_thread = MagicMock()
+    manager = _manager(
+        client,
+        bridge,
+        tmp_path,
+        config=config,
+        tool_support=_origin_tool_support(),
+        retitle_thread=retitle_thread,
+    )
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
 
-    await _talk_then_hang_up(manager, client, bridge)
+    if case == "shutdown":
+
+        async def already_committed_send(**_: object) -> str:
+            # Shutdown can cancel a writeback after Matrix has accepted the send.
+            with suppress(asyncio.CancelledError):
+                await asyncio.Future[None]()
+            return "$posted"
+
+        post.side_effect = already_committed_send
+        _record_two_minute_exchange(bridge)
+        await _reconcile_roster(manager, client, _room())
+        post.assert_awaited_once()
+        await manager.shutdown()
+    else:
+        await _talk_then_hang_up(manager, client, bridge)
 
     assert bridge.closed is True
     post.assert_awaited_once()
-    assert post.await_args.kwargs["origin"] == _ORIGIN_CONTEXT.origin
+    assert post.await_args is not None
+    assert post.await_args.kwargs["origin"] == origin
     body = post.await_args.kwargs["writeback"].body
     assert body.startswith("📞 Voice call · 2 min")
     assert "[0:05] @alice:example.org (Alice): Book the train" in body
     assert "[0:11] Helper: Booked" in body
     turns = post.await_args.kwargs["writeback"].transcript["turns"]
     assert [(turn["sender"], turn["offset_seconds"]) for turn in turns] == [("@alice:example.org", 5), (BOT_USER, 11)]
+    if case == "room-level":
+        retitle_thread.assert_called_once_with(origin.room_id, "$posted", "$posted", body)
+    else:
+        retitle_thread.assert_not_called()
     await manager.shutdown()
 
 
@@ -8449,7 +8492,7 @@ async def test_direct_thread_writeback_checks_same_room_membership_at_send(
     manager, room, matrix = direct_call
     caller = "@alice:example.org"
     end = WsCallEnd()
-    send = AsyncMock(return_value=object())
+    send = AsyncMock(return_value=delivered_matrix_event("$posted"))
     monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
 
     async def record_contact(_: str) -> nio.JoinedMembersResponse:
@@ -8504,6 +8547,8 @@ async def test_direct_call_uses_joined_roster_instead_of_lazy_sliding_sync_membe
 ) -> None:
     """A caller absent from the bot's projection can still start, read context, and write back."""
     manager, room, matrix = direct_call
+    retitle_thread = MagicMock()
+    monkeypatch.setattr(manager, "_retitle_thread", retitle_thread)
     caller = "@alice:example.org"
     room.remove_member(caller)
     assert caller not in room.users
@@ -8524,7 +8569,7 @@ async def test_direct_call_uses_joined_roster_instead_of_lazy_sliding_sync_membe
         "mindroom.matrix_rtc.call_manager.resolve_direct_call_origin_context",
         resolve_direct_call_origin_context,
     )
-    send = AsyncMock(return_value=object())
+    send = AsyncMock(return_value=delivered_matrix_event("$posted"))
     monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", send)
     async with manager.open_ws_call(
         room_id=room.room_id,
@@ -8538,6 +8583,11 @@ async def test_direct_call_uses_joined_roster_instead_of_lazy_sliding_sync_membe
         active.transcript.record("user", "Book the train", active.transcript.started_at.timestamp())
     await _drain_background_tasks(manager)
     send.assert_awaited_once()
+    assert send.await_args is not None
+    _, room_id, content = send.await_args.args
+    assert room_id == room.room_id
+    assert "m.relates_to" not in content
+    retitle_thread.assert_called_once_with(room.room_id, "$posted", "$posted", content["body"])
     assert caller not in room.users
 
 
@@ -8579,7 +8629,7 @@ async def test_direct_call_only_writes_back_on_normal_disconnect(
     token = sessions.create(caller).token
     bridge = AsyncMock(spec=WebSocketVoiceBridge)
     monkeypatch.setattr(voice_calls, "WebSocketVoiceBridge", lambda **_: bridge)
-    writeback = AsyncMock(return_value=object())
+    writeback = AsyncMock(return_value=delivered_matrix_event("$posted"))
     monkeypatch.setattr("mindroom.matrix_rtc.call_writeback.send_message_result", writeback)
     frames: asyncio.Queue[Message] = asyncio.Queue()
     frames.put_nowait({"type": "websocket.connect"})
