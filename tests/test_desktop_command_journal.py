@@ -123,6 +123,16 @@ def test_legacy_receipts_import_without_repeating_started_control(tmp_path: Path
     journal.close()
 
 
+def test_dangling_legacy_journal_symlink_is_skipped(tmp_path: Path) -> None:
+    """A missing legacy target is not a reason to refuse SQLite journal startup."""
+    legacy = tmp_path / "command_journal.json"
+    legacy.symlink_to(tmp_path / "missing.json")
+
+    journal = DesktopCommandJournal.load(tmp_path / "commands.sqlite3", legacy_path=legacy)
+    assert journal.queued() == []
+    journal.close()
+
+
 def test_malformed_legacy_import_preserves_existing_work_and_can_retry(tmp_path: Path) -> None:
     """Reject the whole historical batch before adopting any receipt or sequence."""
     path = tmp_path / "commands.sqlite3"

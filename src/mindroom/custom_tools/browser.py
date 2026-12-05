@@ -137,7 +137,8 @@ _ACT_REQUEST_DESCRIPTION = (
     "Kinds: click{ref,doubleClick?,button?,modifiers?}; type{ref,text,submit?,slowly?}; press{key}; hover{ref}; "
     "drag{startRef,endRef}; select{ref,values}; fill{fields:[{ref|selector,value}]}; "
     "scroll{direction:'up'|'down'|'left'|'right',pages?,ref?}; resize{width,height}; "
-    'wait{timeMs?|text?|textGone?}; evaluate{fn:"JS expr or arrow (()=>... or el=>...), no bare return",ref?}; '
+    "wait{timeMs?|text?|textGone?} (mutually exclusive); "
+    'evaluate{fn:"JS expr or arrow (()=>... or el=>...), no bare return",ref?}; '
     "batch{steps:[<=10 of click|fill|type|press|select|scroll|wait|hover],observation?}; "
     "close{}. Interactive actions return an incremental snapshot by default (pass observation:'none' to omit; "
     "evaluate defaults to 'none'). Refs from browser_read(action='snapshot'). "

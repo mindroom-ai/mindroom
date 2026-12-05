@@ -278,7 +278,7 @@ def _homeassistant_tools() -> type[Toolkit]:
         ToolManagedInitArg.WORKER_TARGET,
     ),
     config_fields=[],
-    function_names=("list_egress_credentials", "request_secret"),
+    function_names=("list_egress_credentials", "request_secret", "edit_egress_service"),
 )
 def _egress_credentials_tools() -> type[Toolkit]:
     """Return the egress broker credential status tool."""

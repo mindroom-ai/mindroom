@@ -257,14 +257,11 @@ async def _dispatch_type_act(tab: BrowserTabState, request: Mapping[str, Any]) -
 
 
 async def _dispatch_wait_act(tab: BrowserTabState, request: Mapping[str, Any]) -> dict[str, Any]:
-    time_ms = request.get("timeMs")
-    text = clean_str(request.get("text"))
-    text_gone = clean_str(request.get("textGone"))
-    if isinstance(time_ms, int) and not isinstance(time_ms, bool) and time_ms >= 0:
-        await tab.page.wait_for_timeout(time_ms)
-    elif text is not None:
+    if (delay := request.get("timeMs")) is not None:
+        await tab.page.wait_for_timeout(delay)
+    elif (text := clean_str(request.get("text"))) is not None:
         await tab.page.wait_for_selector(f"text={text}", state="visible", timeout=DEFAULT_TIMEOUT_MS)
-    elif text_gone is not None:
+    elif (text_gone := clean_str(request.get("textGone"))) is not None:
         await tab.page.wait_for_selector(f"text={text_gone}", state="detached", timeout=DEFAULT_TIMEOUT_MS)
     else:
         await tab.page.wait_for_timeout(500)

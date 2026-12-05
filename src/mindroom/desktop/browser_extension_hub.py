@@ -37,6 +37,11 @@ logger = get_logger(__name__)
 
 _DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 _MAX_PENDING_REQUESTS_PER_PEER = 256
+# Keep in sync with PAUSED_RPC_METHODS in browser_extension/background.js.
+_PAUSED_RPC_METHODS = frozenset(
+    {"tabs.create", "tabs.attach", "tabs.keep", "tabs.remove", "tabs.activate", "debugger.sendCommand"},
+)
+_DETACH_CLOSE_FLAGS = {"tabs.detach": "closeAgentTab", "tabs.detachAll": "closeAgentTabs"}
 
 
 class ExtensionRPCError(RuntimeError):
@@ -86,6 +91,18 @@ class ExtensionPeer:
         """Whether this peer transport is still open."""
         return not self._disconnected and not self.writer.is_closing()
 
+    def _apply_pause(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.paused or payload.get("t") != "req":
+            return payload
+        method = payload["method"]
+        if method in _PAUSED_RPC_METHODS:
+            msg = "MindRoom Browser Control is paused. Resume it from the extension toolbar popup and retry."
+            raise ExtensionRPCError(msg)
+        if (close_flag := _DETACH_CLOSE_FLAGS.get(method)) is not None and payload["params"].get(close_flag) is True:
+            # Older workers may still close tabs during teardown. Only send detach while paused.
+            return {**payload, "params": {**payload["params"], close_flag: False}}
+        return payload
+
     async def send_message(
         self,
         payload: dict[str, Any],
@@ -95,14 +112,14 @@ class ExtensionPeer:
         """Encode and send one JSON message over the Unix socket with transparent chunking."""
         if not self.connected:
             raise _ExtensionPeerDisconnectedError
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        if len(raw) > MAX_FRAME_BYTES:
-            msg = f"Outbound extension payload exceeds {MAX_FRAME_BYTES} bytes."
-            raise ValueError(msg)
-        frames = encode_chunked_frames(raw)
         async with self._write_lock:
             if not self.connected:
                 raise _ExtensionPeerDisconnectedError
+            raw = json.dumps(self._apply_pause(payload), separators=(",", ":")).encode("utf-8")
+            if len(raw) > MAX_FRAME_BYTES:
+                msg = f"Outbound extension payload exceeds {MAX_FRAME_BYTES} bytes."
+                raise ValueError(msg)
+            frames = encode_chunked_frames(raw)
             if before_send is not None:
                 before_send()
             for frame in frames:
@@ -124,6 +141,7 @@ class ExtensionPeer:
         if len(self._pending) >= _MAX_PENDING_REQUESTS_PER_PEER:
             msg = "Too many in-flight requests to browser extension."
             raise ExtensionRPCError(msg)
+
         request_id = uuid4().hex
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future

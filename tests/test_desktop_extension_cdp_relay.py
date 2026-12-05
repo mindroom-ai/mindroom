@@ -1993,7 +1993,13 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert.equal(second.calls.frames.find((m) => m.t === "hello").instanceId, instanceId);
   assert.equal(JSON.parse(sessionStore.get("mindroomInstanceId")), instanceId);
   assert((await second.popupMsg({ action: "getStatus" })).status.paused);
-  await assert.rejects(second.api.handleRpc("tabs.attach", { tabId: agent.tabId }), /paused/);
+  for (const method of ["tabs.attach", "tabs.remove", "tabs.activate"]) {
+    await assert.rejects(second.api.handleRpc(method, { tabId: agent.tabId }), /paused/);
+  }
+  await second.api.handleRpc("tabs.detach", { tabId: agent.tabId, closeAgentTab: true });
+  assert(second.tabs.has(agent.tabId));
+  await second.api.handleRpc("tabs.detachAll", { closeAgentTabs: true });
+  assert((await second.api.handleRpc("tabs.list")).some((tab) => tab.tabId === agent.tabId));
   assert.deepEqual(JSON.parse(sessionStore.get("mindroomTabOwnership")), {
     agentCreatedTabs: [agent.tabId, keptAfterReload.tabId],
     userKeptTabs: [kept.tabId], agentTabGroupIds: [[agent.tabId, groupId], [keptAfterReload.tabId, groupId]],
@@ -2008,6 +2014,33 @@ async def test_extension_reload_preserves_pause_instance_and_live_tab_ownership(
   assert(third.tabs.has(kept.tabId));
   assert(third.tabs.has(keptAfterReload.tabId));
   assert(!localStore.has("mindroomReloadHandoff"));
+  console.log("{}");
+})();
+""",
+    )
+
+
+@pytest.mark.asyncio
+async def test_overlapping_detach_preserves_unpaused_close() -> None:
+    """A detach-only operation must not retire an in-flight request to close an owned tab."""
+    await _run_extension_js_harness(
+        _BG_CREATE_ENV_JS
+        + r"""
+(async () => {
+  for (const method of ["tabs.detach", "tabs.detachAll"]) {
+    const { api, tabs, debugger: driver } = createEnv();
+    const { tabId } = await api.handleRpc("tabs.create");
+    let enter, release;
+    const entered = new Promise(resolve => { enter = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    driver.detach = async () => { enter(); await gate; };
+    const closing = api.handleRpc(method, { tabId, closeAgentTab: true, closeAgentTabs: true });
+    await entered;
+    await api.handleRpc("tabs.detachAll");
+    release();
+    assert.deepEqual(Array.from((await closing).removedTabIds), [tabId]);
+    assert(!tabs.has(tabId));
+  }
   console.log("{}");
 })();
 """,
@@ -2343,9 +2376,29 @@ async def test_extension_e2e_reconnect_and_teardown_cleanup(tmp_path: Path, *, s
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interruption", ["pause", "reconnect"])
-async def test_scoped_stop_closes_agent_tabs_without_live_attachments(tmp_path: Path, interruption: str) -> None:
-    """Pause or reconnect can drop the attachment without ending the account's cleanup responsibility."""
+@pytest.mark.parametrize("scoped_cleanup", [False, True], ids=["standalone", "native-account"])
+async def test_stop_while_paused_preserves_agent_tabs(tmp_path: Path, *, scoped_cleanup: bool) -> None:
+    """Even on an older worker, Pause lets the agent stop without closing its tabs."""
+    async with extension_e2e_harness(tmp_path, scoped_cleanup=scoped_cleanup) as (hub, sim, provider):
+        assert provider._extension is not None
+        tab = await provider.open_tab(focus=True)
+        chrome_id = provider._extension._target_id_to_chrome_tab[tab.target_id]
+        peer = hub.active_peer
+        assert peer is not None
+        await sim.pause()
+        await wait_for_condition(lambda: peer.paused)
+
+        stopped = await provider.execute("stop", {})
+
+        assert stopped.payload["running"] is False
+        assert chrome_id in sim._agent_created_tabs
+        assert chrome_id in sim._tab_to_target
+        assert not sim.attached_tab_ids
+
+
+@pytest.mark.asyncio
+async def test_scoped_stop_closes_agent_tabs_without_live_attachments(tmp_path: Path) -> None:
+    """Reconnecting drops the attachment without ending the unpaused account's cleanup responsibility."""
     async with extension_e2e_harness(tmp_path, scoped_cleanup=True) as (hub, sim, provider):
         assert provider._extension is not None
         first = await provider.open_tab(focus=True)
@@ -2356,19 +2409,14 @@ async def test_scoped_stop_closes_agent_tabs_without_live_attachments(tmp_path: 
         assert original_relay is not None
         assert original_peer is not None
 
-        if interruption == "pause":
-            await sim.pause()
-            await wait_for_condition(lambda: original_peer.paused)
-            assert not sim.attached_tab_ids
-        else:
-            await sim.disconnect_uds()
-            await wait_for_condition(lambda: not provider.running)
-            await sim.connect_uds()
-            await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer is not original_peer)
-            second = await provider.open_tab(focus=True)
-            chrome_ids.add(provider._extension._target_id_to_chrome_tab[second.target_id])
-            assert len(chrome_ids) == 2
-            assert provider._extension.relay is not original_relay
+        await sim.disconnect_uds()
+        await wait_for_condition(lambda: not provider.running)
+        await sim.connect_uds()
+        await wait_for_condition(lambda: hub.active_peer is not None and hub.active_peer is not original_peer)
+        second = await provider.open_tab(focus=True)
+        chrome_ids.add(provider._extension._target_id_to_chrome_tab[second.target_id])
+        assert len(chrome_ids) == 2
+        assert provider._extension.relay is not original_relay
 
         relay = provider._extension.relay
         assert relay is not None

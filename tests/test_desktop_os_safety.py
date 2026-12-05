@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import threading
 from collections import OrderedDict, UserList
@@ -31,6 +32,7 @@ from mindroom.desktop.accessibility import (
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
 from mindroom.desktop.displays import DisplayGeometry
+from mindroom.desktop.input import normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
 from mindroom.desktop.os_safety import (
     _MINDROOM_SYNTHETIC_EVENT_USER_DATA,
@@ -48,7 +50,7 @@ from mindroom.desktop.os_safety import (
     redact_sensitive_text,
     tag_macos_synthetic_event,
 )
-from mindroom.desktop.protocol import DESKTOP_COMMAND_EVENT_TYPE, DesktopCommand, DesktopResponse
+from mindroom.desktop.protocol import DESKTOP_APP_ACTIONS, DESKTOP_COMMAND_EVENT_TYPE, DesktopCommand, DesktopResponse
 from mindroom.desktop.provider import DesktopProviderError, PyAutoGuiDesktopProvider
 from mindroom.matrix.olm_to_device import PinnedMatrixDevice
 from tests.desktop_helpers import (
@@ -129,6 +131,8 @@ def test_protected_security_app_ids_and_targetability() -> None:
         assert app_targetable(app_id, frozenset(), all_apps=True) is False
     assert is_protected_system_app("com.apple.TextEdit") is False
     assert app_targetable("com.apple.TextEdit", frozenset(), all_apps=True) is True
+    assert app_targetable("ch.protonmail.desktop", frozenset(), all_apps=True) is True
+    assert app_targetable("com.bitwarden.authenticator", frozenset(), all_apps=True) is True
 
 
 def _fake_app(bundle_id: str, pid: int) -> SimpleNamespace:
@@ -244,6 +248,16 @@ def test_find_visible_protected_security_app_checks_frontmost_windows_and_fail_c
     assert "could not verify" in protected_security_app_error(failed, via_primary_screen=True)
 
 
+def test_visible_password_manager_blocks_direct_targeting_but_not_primary_screen() -> None:
+    """A password manager's visible window does not trigger the Apple-only primary-screen guard."""
+    app_id = "COM.1PASSWORD.1PASSWORD"
+    assert not app_targetable(app_id, frozenset({app_id}), all_apps=False)
+    app = _fake_app(app_id, 101)
+    appkit = _fake_appkit(frontmost=app, running=[app])
+    quartz = _fake_window_quartz([{"kCGWindowOwnerPID": 101, "kCGWindowAlpha": 1.0}])
+    assert find_visible_protected_security_app(appkit_loader=lambda: appkit, quartz_loader=lambda: quartz) is None
+
+
 @pytest.mark.asyncio
 async def test_protected_app_check_off_main_thread_uses_running_application_activity() -> None:
     """The worker-thread check sees a frontmost protected app without asking AppKit for frontmostApplication."""
@@ -312,12 +326,37 @@ def test_find_visible_protected_security_app_handles_non_dict_mapping_bounds() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked_app", sorted(_PROTECTED_SECURITY_APP_IDS))
-async def test_bridge_blocks_protected_security_apps_even_under_computer_scope(
+@pytest.mark.parametrize(
+    ("blocked_app", "error_label", "computer_scope"),
+    [
+        pytest.param("COM.1PASSWORD.1PASSWORD", "password manager", False, id="saved-1password"),
+        *((app_id, "macOS security app", True) for app_id in sorted(_PROTECTED_SECURITY_APP_IDS)),
+        *(
+            (app_id, "password manager", True)
+            for app_id in (
+                "com.1password.1password",
+                "com.1password.safari",
+                "com.agilebits.onepassword7",
+                "com.agilebits.onepassword-osx",
+                "com.bitwarden.desktop",
+                "com.bitwarden.desktop.beta",
+                "com.bitwarden.beta.desktop",
+                "org.keepassxc.keepassxc",
+                "com.dashlane.dashlanephonefinal",
+                "me.proton.pass.electron",
+                "me.proton.pass.catalyst",
+                "in.sinew.Enpass-Desktop",
+            )
+        ),
+    ],
+)
+async def test_bridge_blocks_protected_apps_in_saved_and_computer_scopes(
     monkeypatch: pytest.MonkeyPatch,
     blocked_app: str,
+    error_label: str,
+    computer_scope: bool,
 ) -> None:
-    """Protected macOS security apps are refused for read/control and filtered out of list_apps under computer scope."""
+    """Even when in the saved selection, protected apps stay off the list and every direct action is refused."""
     transport = _stub_bridge_transport(monkeypatch)
     provider = FakeProvider(running_apps=[DesktopApp(blocked_app, "Security UI", True)])
     bridge = DesktopBridge(
@@ -331,7 +370,7 @@ async def test_bridge_blocks_protected_security_apps_even_under_computer_scope(
         ),
         clock=lambda: NOW_SECONDS,
     )
-    bridge.grant_local_control(computer=True)
+    bridge.grant_local_control(None if computer_scope else 60, computer=computer_scope)
 
     await _handle(bridge, _event(_command("list_apps", request_id="r-list", sequence=1)))
     list_resp = _response(transport)
@@ -340,7 +379,7 @@ async def test_bridge_blocks_protected_security_apps_even_under_computer_scope(
     assert APP_ID in listed_ids
     assert blocked_app not in listed_ids
 
-    for seq, action in enumerate(("get_app_state", "launch_app"), start=2):
+    for seq, action in enumerate(sorted(DESKTOP_APP_ACTIONS), start=2):
         transport.reset_mock()
         await _handle(
             bridge,
@@ -349,7 +388,7 @@ async def test_bridge_blocks_protected_security_apps_even_under_computer_scope(
         resp = _response(transport)
         assert resp.ok is False
         assert resp.error is not None
-        assert "protected macOS security app" in resp.error
+        assert f"protected {error_label}" in resp.error
         assert blocked_app in resp.error
     assert provider.calls == [("list_apps", None)]
     bridge.close()
@@ -1734,7 +1773,7 @@ def test_per_app_guidance_hint_covers_expanded_macos_app_families() -> None:
         ),
         "mail": (
             ("com.apple.mail", "com.microsoft.Outlook"),
-            ("Send", "Cmd+Shift+D"),
+            ("confirm with the user before sending",),
         ),
         "terminal": (
             ("com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable"),
@@ -1742,7 +1781,7 @@ def test_per_app_guidance_hint_covers_expanded_macos_app_families() -> None:
         ),
         "editor": (
             ("com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92"),
-            ("file/shell", "Cmd+Shift+P"),
+            ("file/shell", "menu"),
         ),
         "document_deck": (
             ("com.apple.iWork.Pages", "com.apple.iWork.Keynote"),
@@ -1765,6 +1804,8 @@ def test_per_app_guidance_hint_covers_expanded_macos_app_families() -> None:
         assert shared_hint is not None
         for term in expected_terms:
             assert term in shared_hint
+        for chord in re.findall(r"\bCmd(?:\+\w+)+", shared_hint):
+            normalize_key_chord(chord.split("+"))
 
     individual_apps = {
         "com.microsoft.Excel": ("cell", "Return or Tab"),

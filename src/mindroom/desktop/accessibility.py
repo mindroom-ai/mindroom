@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 from mindroom.desktop import macos_skylight, os_safety
-from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, MINDROOM_APP_IDS
+from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, is_mindroom_app
 from mindroom.desktop.macos_ax_activation import (
     CHROMIUM_APP_IDS,
     SPARSE_TREE_INTERACTIVE_THRESHOLD,
@@ -33,7 +33,7 @@ from mindroom.desktop.macos_ax_helpers import (
     rect_coords_from_ax_values,
     resolve_title_ui_element_text,
 )
-from mindroom.desktop.os_safety import is_protected_system_app, protected_security_app_error
+from mindroom.desktop.os_safety import is_protected_app, protected_security_app_error
 from mindroom.desktop.state_diff import AccessibilityStateDiff, diff_accessibility_states, diff_result_fields
 
 if TYPE_CHECKING:
@@ -518,10 +518,8 @@ class DesktopApp:
 
 
 def app_targetable(app_id: str, allowed_app_ids: frozenset[str], *, all_apps: bool) -> bool:
-    """Return whether an app may be targeted: saved or ``all_apps``, never MindRoom or protected security apps."""
-    if is_protected_system_app(app_id):
-        return False
-    return app_id in allowed_app_ids or (all_apps and app_id not in MINDROOM_APP_IDS)
+    """Return whether an app may be targeted: saved or ``all_apps``, never MindRoom or protected apps."""
+    return not (is_mindroom_app(app_id) or is_protected_app(app_id)) and (all_apps or app_id in allowed_app_ids)
 
 
 class AccessibilityBackend(Protocol):
@@ -787,16 +785,14 @@ class _MacAccessibilityBackend:
             str(app.bundleIdentifier()): str(app.localizedName() or app.bundleIdentifier()) for app in applications
         }
         apps: list[DesktopApp] = []
-        listed = {app_id for app_id in self._allowed_app_ids if not is_protected_system_app(app_id)}
+        listed = set(self._allowed_app_ids)
         if self.all_apps:
             # Only apps with a Dock presence; background agents and XPC services stay reachable by bundle id.
-            regular = {
-                str(app.bundleIdentifier())
-                for app in applications
-                if app.activationPolicy() == 0 and not is_protected_system_app(str(app.bundleIdentifier()))
-            }
-            listed = listed | (regular - MINDROOM_APP_IDS) | {PRIMARY_SCREEN_APP_ID}
+            listed.update(str(app.bundleIdentifier()) for app in applications if app.activationPolicy() == 0)
+            listed.add(PRIMARY_SCREEN_APP_ID)
         for app_id in sorted(listed):
+            if not app_targetable(app_id, self._allowed_app_ids, all_apps=self.all_apps):
+                continue
             if app_id == PRIMARY_SCREEN_APP_ID:
                 apps.append(DesktopApp(app_id, "Primary Screen", True))
                 continue
@@ -3285,6 +3281,7 @@ class _ScreenshotOnlyAccessibilityBackend:
                 app_id == PRIMARY_SCREEN_APP_ID,
             )
             for app_id in sorted(self._allowed_app_ids | ({PRIMARY_SCREEN_APP_ID} if self.all_apps else frozenset()))
+            if app_targetable(app_id, self._allowed_app_ids, all_apps=self.all_apps)
         ]
 
     def launch_app(self, app_id: str) -> None:

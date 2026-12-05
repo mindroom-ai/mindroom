@@ -155,7 +155,7 @@ class BrowserProvider(Protocol):
 
 
 def browser_action_requires_control(action: str) -> bool:
-    """Return whether one browser action mutates browser or page state."""
+    """Return whether a browser action requires a local control grant."""
     if action not in ALL_BROWSER_ACTIONS:
         msg = f"Unsupported Playwright browser action: {action}."
         raise PlaywrightBrowserError(msg)

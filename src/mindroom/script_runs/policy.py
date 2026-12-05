@@ -219,6 +219,6 @@ def _grantable(context: ToolExecutionContext, function: ToolFunction) -> bool:
             or offered_without_room(function.registered_toolkit or "", function.name)
         )
         and not function.requires_native_run
-        and not (function.controls_run or function.require_explicit_approval)
+        and not (function.controls_run or function.require_explicit_approval or function.reviews_in_job)
         and (run_filter is None or run_filter(function))
     )

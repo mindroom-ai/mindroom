@@ -75,6 +75,7 @@ __all__ = [
     "ToolApprovalTransportError",
     "UnverifiableApprovalCardError",
     "approval_card_store",
+    "exact_approval_preview",
     "get_approval_store",
     "initialize_approval_store",
     "shutdown_approval_manager",
@@ -207,6 +208,12 @@ def _build_event_arguments(arguments: dict[str, Any]) -> _EventArguments:
     placeholders: dict[str, str] = {}
     full = _build_full_event_arguments(arguments, placeholders)
     return _EventArguments(preview=_build_event_arguments_preview(arguments, placeholders), full=full)
+
+
+def exact_approval_preview(arguments: dict[str, object]) -> bool:
+    """Whether the generic card shows every review argument verbatim, without redaction or truncation."""
+    event_arguments = _build_event_arguments(arguments)
+    return event_arguments.preview == event_arguments.full == arguments
 
 
 def _contact_argument_labels(

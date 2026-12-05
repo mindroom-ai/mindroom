@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
-from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.background_tasks import run_blocking_or_compensate, run_blocking_until_complete
 from mindroom.browser import page_controller as pc
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, check_browser_input
 from mindroom.desktop.browser_contract import (
@@ -432,7 +433,14 @@ async def _run_pdf(host: _LocalBrowserActionHost, parameters: dict[str, object])
     reject_unexpected_browser_params(parameters, frozenset({"targetId"}))
     resolved_id, tab = await host.require_bound_tab(optional_browser_str(parameters, "targetId"), action="pdf")
     pdf_bytes = await host.run_dispatched("pdf", pc.capture_pdf(tab))
-    output_path = await run_blocking_until_complete(write_pdf_artifact, host.output_dir, pdf_bytes)
+    try:
+        output_path = await run_blocking_or_compensate(
+            partial(write_pdf_artifact, host.output_dir, pdf_bytes),
+            lambda path: path.unlink(missing_ok=True),
+        )
+    except OSError as exc:
+        msg = f"Could not save the desktop browser PDF: {exc.strerror or exc}."
+        raise PlaywrightBrowserError(msg) from exc
     return BrowserProviderResult(
         {
             **host.base_payload("pdf", running=True),
