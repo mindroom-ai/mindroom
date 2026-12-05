@@ -25000,7 +25000,7 @@ If any reachable agent has the grant, opt in to local execution (for example, `d
 `workflow_write(action="start", ...)` and `action="resume"` each open a private workflow host for that call only, then return the run ID, terminal status, and report or error.
 They do not require background jobs or accept `background_after`.
 Cancel the awaiting `send()` or `run_turn()` task to stop its workflow; `workflow_write(action="cancel")` does not stop another call's running workflow.
-The same agent and requester in the same conversation can inspect or save the run on a later send.
+The same agent and requester in the same conversation can inspect or save the run on a later send. If the host process exits unexpectedly, the next workflow call can recover the abandoned run; the owner can resume it from the same conversation.
 A subagent's runs belong to its own conversation, not the lead's.
 The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.
 
@@ -25041,9 +25041,10 @@ print(result.state, result.result)
 `request_headers` adds headers to model requests per run, for LLM gateways and proxies that attribute or limit spend per run, such as LiteLLM, Portkey, or Helicone.
 The lead agent and each subagent are separate runs, and a `continue_subagent` follow-up belongs to the run it continues.
 MindRoom calls the function with the `HeadlessRun` sending a model request, compaction summaries included, as it sends that request; it runs on the event loop, so keep it quick and free of blocking calls.
-The headers it returns win over headers of the same name that the model's config sets.
+The headers it returns win over headers of the same name that the model's config sets, subject to SDK-managed authentication.
 Only the agents' own model requests carry them; media downloads for the model, embeddings, the model calls [Mem0](https://docs.mindroom.chat/memory/) makes to store a memory, and requests that tools make do not.
-Google Gemini generation supports request headers on both the Gemini API and Vertex AI, but Files API uploads do not carry them. Ollama does not support request headers; to use a gateway in front of it, configure an `openai` model with the gateway's `base_url` instead.
+Custom non-authentication headers reach generation on both the Gemini API and Vertex AI. An `Authorization` override works on the Gemini API (`vertexai: false`); when Vertex AI uses Application Default Credentials (ADC), the Google SDK supplies its own `Authorization` bearer token instead. Gemini Files API uploads do not carry request headers.
+Ollama does not support request headers; to use a gateway in front of it, configure an `openai` model with the gateway's `base_url` instead.
 
 ```python
 from mindroom.headless import HeadlessRun

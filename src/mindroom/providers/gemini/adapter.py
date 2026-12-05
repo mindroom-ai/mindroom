@@ -216,16 +216,6 @@ class GeminiProvider:
         timer = TurnTimer()
         reply = GeminiReply()
         provider = self.identity.provider
-        _, injected = apply_request_headers({})
-        routing = (
-            cache_route_stamp(
-                self.cache_route_key,
-                self._cache_route_key(injected),
-                warm_only=request.overrides.warm_cache_only,
-            )
-            if injected
-            else None
-        )
         # Client construction reads credentials from disk; its failures are configuration errors, not transient.
         try:
             client = self._sdk_client()
@@ -242,6 +232,16 @@ class GeminiProvider:
                 MediaRoute(provider, upload),
                 # A decision request asks for no server-side tool parts (``without_tool_selection``).
                 server_tool_parts=self._sends_server_tool_parts(request),
+            )
+            _, injected = apply_request_headers({})
+            routing = (
+                cache_route_stamp(
+                    self.cache_route_key,
+                    self._cache_route_key(injected),
+                    warm_only=request.overrides.warm_cache_only,
+                )
+                if injected
+                else None
             )
             config = self._request_config(request, system_instruction, injected)
             # The request dicts use google-genai's field names; the SDK validates them into its types.

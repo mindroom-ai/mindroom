@@ -54,7 +54,7 @@ from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.providers.golden_support import Wire
-from tests.test_headless import _header_config, _Reply, _run_headers, _wire_reply
+from tests.test_headless import _header_config, _last_tool_result, _Reply, _run_headers, _wire_reply
 from tests.test_headless_mcp_minimal import (  # noqa: F401
     _assert_process_gone,
     _cli,
@@ -69,6 +69,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     import httpx2
+
+    from mindroom.workflow_runs.models import WorkflowRun
 
 pytestmark = pytest.mark.skipif(not background_script_supervision_supported(), reason="Requires process supervision.")
 
@@ -701,10 +703,37 @@ async def test_reconciliation_error_is_reported_directly(
         )
 
 
+async def _restarted_workflow_action(
+    monkeypatch: pytest.MonkeyPatch,
+    storage: Path,
+    run: WorkflowRun,
+    action: str,
+) -> str:
+    arguments = {} if action == "list" else {"run_id": run.run_id}
+    if action == "resume":
+        arguments["source"] = "def main(args): return 'resumed'"
+    function = "workflow_read" if action in {"get", "list"} else "workflow_write"
+    model = ScriptedModel([calls(tool_call(function, "recover", action=action, **arguments)), answer("Done")])
+    with monkeypatch.context() as patch:
+        install_model_providers(patch, {"default": model})
+        async with HeadlessSession(
+            _config_with_one_workflow(),
+            agent="coder",
+            storage=storage,
+            session_id=run.room_id,
+        ) as session:
+            assert (await session.send("Inspect or recover the workflow")).text == "Done"
+    return _last_tool_result(model.requests[-1])
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing_lock", [False, True], ids=["unlocked", "missing-lock"])
-async def test_workflow_slot_is_recovered_after_caller_is_killed(tmp_path: Path, *, missing_lock: bool) -> None:
-    """A separate live caller owns its slot; killing it frees the lock without replaying its script."""
+@pytest.mark.parametrize("first_action", ["start", "start-missing-lock", "resume", "get", "list", "cancel"])
+async def test_first_workflow_call_after_owner_dies_recovers_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_action: str,
+) -> None:
+    """A live owner holds its slot; the first call after its death can inspect or resume the abandoned run."""
     storage, ready = tmp_path / "storage", tmp_path / "ready.json"
     directory = storage / "control_state" / "workflow_runs"
     config = _config_with_one_workflow()
@@ -733,6 +762,9 @@ asyncio.run(run_workflow(json.loads(config), agent="coder", storage=Path(storage
             assert live.state is WorkflowRunState.RUNNING
             with pytest.raises(HeadlessConfigError, match="1 workflow runs in progress"):
                 await run_workflow(config, agent="coder", storage=storage, source="def main(args): return 'new'")
+            if first_action == "cancel":
+                response = await _restarted_workflow_action(monkeypatch, storage, live, "cancel")
+                assert "Cancel the awaiting tool call or headless send" in response
             assert store.get_run(live.run_id).state is WorkflowRunState.RUNNING
     finally:
         if caller.returncode is None:
@@ -741,19 +773,32 @@ asyncio.run(run_workflow(json.loads(config), agent="coder", storage=Path(storage
 
     lock = directory / "locks" / f"{live.owner}.lock"
     assert lock.is_file()
-    if missing_lock:
-        lock.unlink()
-    result = await run_workflow(config, agent="coder", storage=storage, source="def main(args): return 'new'")
-    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "new")
+    if first_action.startswith("start"):
+        if first_action == "start-missing-lock":
+            lock.unlink()
+        result = await run_workflow(config, agent="coder", storage=storage, source="def main(args): return 'new'")
+        assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "new")
+    else:
+        report = json.loads(await _restarted_workflow_action(monkeypatch, storage, live, first_action))
+        if first_action == "list":
+            (report,) = report["runs"]
+        assert report["run_id"] == live.run_id
+        assert report["status"] == ("completed" if first_action == "resume" else "interrupted")
+        if first_action == "resume":
+            assert report["report"] == "resumed"
     with closing(WorkflowRunStore(directory / "workflow_runs.sqlite3")) as store:
         recovered = store.get_run(live.run_id)
-        assert recovered.state is WorkflowRunState.INTERRUPTED
-        assert recovered.error == "Headless workflow caller exited unexpectedly."
-        assert recovered.attempt == live.attempt
+        if first_action == "resume":
+            assert recovered.state is WorkflowRunState.COMPLETED
+            assert recovered.attempt == live.attempt + 1
+        else:
+            assert recovered.state is WorkflowRunState.INTERRUPTED
+            assert recovered.error == "Headless workflow caller exited unexpectedly."
+            assert recovered.attempt == live.attempt
     assert not list((directory / "locks").glob("*.lock"))
     info = json.loads(ready.read_text())
     await _closed_socket_and_dead_process(info)
-    assert _assert_stopped(storage, info["attempt"]) is WorkflowRunState.INTERRUPTED
+    assert _assert_stopped(storage, info["attempt"]) is recovered.state
 
 
 @pytest.mark.asyncio

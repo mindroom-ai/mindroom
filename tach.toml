@@ -19768,6 +19768,8 @@ depends_on = [
     "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
     "mindroom.usage.storage",
+    "mindroom.workflow_runs.limits",
+    "mindroom.workflow_runs.start",
     "mindroom.workflow_runs.store",
 ]
 
@@ -20364,7 +20366,6 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.workflow_runs.agent_nodes",
     "mindroom.workflow_runs.engine",
-    "mindroom.workflow_runs.limits",
     "mindroom.workflow_runs.models",
     "mindroom.workflow_runs.start",
     "mindroom.workflow_runs.store",
@@ -20394,6 +20395,7 @@ depends_on = [
 visibility = [
     "mindroom._headless_workflow",
     "mindroom.custom_tools.workflow",
+    "mindroom.headless",
     "mindroom.orchestration.workflow_runtime",
     "mindroom.reply_turn.workflow",
     "mindroom.turn_plan",

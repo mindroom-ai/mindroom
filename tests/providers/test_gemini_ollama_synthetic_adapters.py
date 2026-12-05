@@ -534,7 +534,13 @@ async def test_gemini_dispatch_headers_stamp_only_routing_changes(base: dict[str
         request = _request(on_send=on_send, tools=[WEATHER], tool_choice="none" if base is not GEMINI else None)
         warm = replace(request, overrides=RequestOverrides(warm_cache_only=True))
         static = (adapter.cache_route_key, adapter.context_key(request), adapter.request_tokens(request))
-        callback = Mock(return_value={"X-Request-Id": "trace", "content-type": "application/json"})
+        callback = Mock(
+            return_value={
+                "X-Request-Id": "trace",
+                "content-type": "application/json",
+                "aUtHoRiZaTiOn": "Bearer injected",
+            },
+        )
         with bind_request_headers(callback):
             assert (adapter.cache_route_key, adapter.context_key(request), adapter.request_tokens(request)) == static
             callback.assert_not_called()
@@ -544,6 +550,10 @@ async def test_gemini_dispatch_headers_stamp_only_routing_changes(base: dict[str
             assert wire.requests[-1].headers.get_list("x-tenant-route") == ["authored"]
             assert wire.requests[-1].headers.get_list("x-request-id") == ["trace"]
             assert wire.requests[-1].headers.get_list("content-type") == ["application/json"]
+            # Vertex's SDK-owned Google credentials take precedence over an injected Authorization header.
+            assert wire.requests[-1].headers.get_list("authorization") == [
+                "Bearer injected" if base is GEMINI else "Bearer test-token",
+            ]
 
             callback.return_value = {"X-TeNaNt-RoUtE": "winner", "x-server-timeout": "8"}
             dispatched = _completed([event async for event in adapter.stream(request)])
@@ -557,6 +567,21 @@ async def test_gemini_dispatch_headers_stamp_only_routing_changes(base: dict[str
         assert callback.call_count == 3
         assert len(wire.requests) == on_send.await_count == 2
         assert all("http_options" not in call.args[0]["config"] for call in on_send.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_gemini_missing_attachment_does_not_evaluate_request_headers(tmp_path: Path) -> None:
+    """An unreadable local attachment fails before the generation request or its dispatch hooks."""
+    wire = Wire(gemini_sse(_gemini_chunk({"text": "unexpected request"})))
+    adapter = build_adapter(GEMINI, tmp_path, wire.respond)
+    on_send = AsyncMock()
+    callback = Mock(return_value={"x-request-id": "unused"})
+    message = Message(role="user", content="Look", images=[Image(filepath=str(tmp_path / "missing.png"))])
+    with bind_request_headers(callback), pytest.raises(InvalidRequest, match="attachment could not be read"):
+        _ = [event async for event in adapter.stream(_request(message, on_send=on_send))]
+    callback.assert_not_called()
+    on_send.assert_not_awaited()
+    assert wire.requests == []
 
 
 @pytest.mark.asyncio

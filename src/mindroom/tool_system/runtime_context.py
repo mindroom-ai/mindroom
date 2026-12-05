@@ -42,7 +42,7 @@ from mindroom.turn_restrictions import TurnRestrictions
 from mindroom.workers.placements import placement_for_session
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.limits import WorkflowLimits
     from mindroom.workflow_runs.models import WorkflowRun
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = [
     "CallOutputStream",
@@ -128,6 +129,7 @@ class HeadlessWorkflowHost:
 
     lead: ToolExecutionIdentity
     execute: Callable[[DetachedToolRuntime, Mapping[str, Any], WorkflowLimits, WorkflowResume | None], Awaitable[str]]
+    recover: Callable[[DetachedToolRuntime, WorkflowRunStore, Sequence[WorkflowRun]], Awaitable[list[WorkflowRun]]]
 
 
 @dataclass(frozen=True)

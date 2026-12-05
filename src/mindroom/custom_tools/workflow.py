@@ -256,7 +256,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             if validated == "list":
                 return await self._list(store, context)
             assert run_id is not None
-            run = _owned(store, context, run_id)
+            run = await _current_owned_run(store, context, run_id)
             if validated == "node":
                 assert node_id is not None
                 return await self._node(store, run, node_id)
@@ -431,7 +431,7 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
     async def _cancel(self, run_id: str) -> str:
         if (detached := _headless_context()) is not None:
             with _detached_store(detached) as store:
-                run = _owned(store, detached, run_id)
+                run = await _current_owned_run(store, detached, run_id)
                 if run.state not in TERMINAL_RUN_STATES:
                     msg = "Cancel the awaiting tool call or headless send to stop a live workflow."
                     raise WorkflowRunStoreError(msg)
@@ -480,7 +480,9 @@ class WorkflowTools(Toolkit, ManagedJobToolkit):
             limit=20,
         )
         if isinstance(context, DetachedToolRuntime):
-            runs = [run for run in runs if matches_detached_owner(run, identity)]
+            host = context.authority.workflow_host
+            assert host is not None
+            runs = await host.recover(context, store, runs)
         saved = await _saved(context)
         statuses = {
             run.run_id: display_run_status(run, await asyncio.to_thread(store.nodes, run.run_id, light=True))
@@ -911,6 +913,15 @@ def _owned(store: WorkflowRunStore, context: ToolExecutionContext, run_id: str) 
     run = owned_run(store, run_id, agent_name=context.agent_name, requester_id=context.requester_id)
     if isinstance(context, DetachedToolRuntime) and not matches_detached_owner(run, context.execution_identity):
         raise WorkflowRunNotFoundError(run_id)
+    return run
+
+
+async def _current_owned_run(store: WorkflowRunStore, context: ToolExecutionContext, run_id: str) -> WorkflowRun:
+    run = _owned(store, context, run_id)
+    if isinstance(context, DetachedToolRuntime) and run.state not in TERMINAL_RUN_STATES:
+        host = context.authority.workflow_host
+        assert host is not None
+        (run,) = await host.recover(context, store, [run])
     return run
 
 

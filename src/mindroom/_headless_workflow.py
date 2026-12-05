@@ -6,11 +6,10 @@ import asyncio
 import json
 import os
 import re
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, replace
-from sys import float_info
 from time import monotonic
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -44,13 +43,8 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
-from mindroom.workflow_runs.limits import run_usage, validate_max_cost_usd
 from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
-from mindroom.workflow_runs.start import (
-    reserve_workflow,
-    validate_max_concurrent,
-    workflow_limits,
-)
+from mindroom.workflow_runs.start import reserve_workflow, workflow_limits
 from mindroom.workflow_runs.store import (
     SupersededAttemptError,
     WorkflowRunNotFoundError,
@@ -60,11 +54,10 @@ from mindroom.workflow_runs.store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
     from contextlib import AbstractContextManager
     from pathlib import Path
 
-    from pydantic import JsonValue
     from starlette.types import Receive, Scope, Send
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
@@ -76,58 +69,17 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolExecutionContext, WorkflowResume
     from mindroom.workflow_runs.engine import ResumeAccess
     from mindroom.workflow_runs.limits import WorkflowLimits
-    from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRun
+    from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
 
 __all__ = [
-    "HeadlessWorkflowNode",
-    "HeadlessWorkflowResult",
-    "HeadlessWorkflowUsage",
     "execute_tool_workflow",
     "execute_workflow",
-    "workflow_arguments",
+    "recover_tool_workflows",
     "workflow_problems",
 ]
 
 
 type _NodeScope = Callable[[WorkflowRun | None, WorkflowNode | None], AbstractContextManager[None]]
-
-
-@dataclass(frozen=True, slots=True)
-class HeadlessWorkflowNode:
-    """One current node in the root workflow, in durable sequence order."""
-
-    id: str
-    key: str
-    kind: str
-    label: str
-    name: str | None
-    state: WorkflowNodeState
-    generation: int
-    cached: bool
-
-
-@dataclass(frozen=True, slots=True)
-class HeadlessWorkflowUsage:
-    """Recorded usage; cost is a lower bound when ``cost_unknown`` is true."""
-
-    input_tokens: int
-    output_tokens: int
-    tool_calls: int
-    cost_usd: float
-    cost_unknown: bool
-    attempt_cost_usd: float
-
-
-@dataclass(frozen=True, slots=True)
-class HeadlessWorkflowResult:
-    """The terminal root state, its script report, and a summary of its durable nodes and usage."""
-
-    run_id: str
-    state: WorkflowRunState
-    result: JsonValue
-    error: str | None
-    nodes: tuple[HeadlessWorkflowNode, ...]
-    usage: HeadlessWorkflowUsage
 
 
 def workflow_problems(config: Config, paths: RuntimePaths) -> list[str]:
@@ -140,56 +92,6 @@ def workflow_problems(config: Config, paths: RuntimePaths) -> list[str]:
     if paths.control_state_root != paths.storage_root / "control_state":
         problems.append("Headless workflows require control state under their own storage (no overrides)")
     return problems
-
-
-def workflow_arguments(
-    source: str | None,
-    name: str | None,
-    args: Mapping[str, JsonValue] | None,
-    max_concurrent: int,
-    max_cost_usd: float | None,
-    wall_seconds: float | None,
-) -> dict[str, Any]:
-    """Normalize a headless start and refuse invalid arguments before opening a listener or discovering MCP tools."""
-    if (source is None) == (name is None):
-        msg = "Give exactly one of source or name."
-        raise WorkflowRunStoreError(msg)
-    concurrency = validate_max_concurrent(max_concurrent)
-    if wall_seconds is not None and (
-        isinstance(wall_seconds, bool)
-        or not isinstance(wall_seconds, (int, float))
-        or not 0 < wall_seconds <= float_info.max
-    ):
-        msg = "max_wall_seconds must be positive and finite."
-        raise WorkflowRunStoreError(msg)
-    cost = validate_max_cost_usd(max_cost_usd)
-    try:
-        script_args = json.loads(json.dumps(dict(args) if args is not None else {}, allow_nan=False))
-    except (TypeError, ValueError, RecursionError) as exc:
-        msg = "args must be a JSON-serializable object with finite numbers."
-        raise WorkflowRunStoreError(msg) from exc
-    return {
-        "source": source,
-        "name": name,
-        "args": script_args,
-        "max_concurrent": concurrency,
-        "max_cost_usd": cost,
-    }
-
-
-def _project_result(run: WorkflowRun, store: WorkflowRunStore) -> HeadlessWorkflowResult:
-    nodes = store.nodes(run.run_id, light=True)
-    return HeadlessWorkflowResult(
-        run.run_id,
-        run.state,
-        cast("JsonValue", run.result),
-        run.error,
-        tuple(
-            HeadlessWorkflowNode(f"n{n.seq}", n.key, n.kind, n.label, n.name, n.state, n.generation, n.cached)
-            for n in nodes
-        ),
-        HeadlessWorkflowUsage(**run_usage(store, run.run_id)),
-    )
 
 
 @dataclass(slots=True)
@@ -305,11 +207,12 @@ def _owner_lock(directory: int, owner_id: str, *, create: bool = False) -> Itera
             os.close(fd)
 
 
-async def _recover_abandoned(engine: WorkflowEngine, locks: int) -> None:
-    for run in engine.store.list_runs(include_finished=False):
+async def _recover_abandoned(engine: WorkflowEngine, locks: int, runs: Iterable[WorkflowRun]) -> None:
+    for run in runs:
         owner = run.owner
         if (
-            owner is None
+            run.state in TERMINAL_RUN_STATES
+            or owner is None
             or owner in _ACTIVE_OWNERS
             or not run.room_id.startswith("headless:")
             or not re.fullmatch(r"inline:[0-9a-f]{32}", owner)
@@ -328,6 +231,31 @@ async def _recover_abandoned(engine: WorkflowEngine, locks: int) -> None:
                         reason="Headless workflow caller exited unexpectedly.",
                     ),
                 )
+
+
+def _new_engine(owner: _Owner) -> WorkflowEngine:
+    scripts = ScriptRunStore(owner.context.runtime_paths)
+    broker = ScriptToolBroker(store=scripts, runtime_resolver=owner)
+    return WorkflowEngine(owner.store, ScriptRunManager(scripts, broker, ScriptWorkerClient(), None, ""), broker)
+
+
+async def recover_tool_workflows(
+    context: DetachedToolRuntime,
+    store: WorkflowRunStore,
+    runs: Sequence[WorkflowRun],
+) -> list[WorkflowRun]:
+    """Settle abandoned runs of this caller without opening a gateway or accepting any script calls."""
+    owned = [run for run in runs if matches_detached_owner(run, context.execution_identity)]
+    active = [run for run in owned if run.state not in TERMINAL_RUN_STATES]
+    if not active:
+        return owned
+    with open_directory_within_root(store.directory, "locks", create=True, mode=0o700) as locks:
+        engine = _new_engine(_Owner(context, store))
+        try:
+            await _recover_abandoned(engine, locks, active)
+        finally:
+            await run_coroutine_until_complete(engine.close())
+    return [store.get_run(run.run_id) if run.state not in TERMINAL_RUN_STATES else run for run in owned]
 
 
 async def _reconcile(engine: WorkflowEngine, owned: WorkflowRun) -> WorkflowRun:
@@ -369,6 +297,7 @@ async def _run(engine: WorkflowEngine, run: WorkflowRun, wall_deadline: float | 
     )
 
 
+@asynccontextmanager
 async def execute_workflow(
     context: DetachedToolRuntime,
     arguments: Mapping[str, Any],
@@ -379,8 +308,8 @@ async def execute_workflow(
     wall_deadline: float | None = None,
     limits: WorkflowLimits | None = None,
     resume: WorkflowResume | None = None,
-) -> HeadlessWorkflowResult:
-    """Reserve or reopen an inline root, then launch, settle and return its durable report and ledger."""
+) -> AsyncIterator[tuple[WorkflowRun, WorkflowRunStore]]:
+    """Reserve or reopen an inline root, then launch, settle and yield it while the store is still open."""
     authority, identity, paths = context.authority, context.execution_identity, context.runtime_paths
     # The initiating turn can own a workflow, but neither its script nor its nodes acquire that capability.
     context = replace(context, authority=replace(authority, workflow_host=None))
@@ -397,22 +326,25 @@ async def execute_workflow(
             previous = store.get_run(str(arguments["run_id"]))
             if not matches_detached_owner(previous, identity):
                 raise WorkflowRunNotFoundError(previous.run_id)
-            if previous.state not in TERMINAL_RUN_STATES:
-                msg = f"Run {previous.run_id} is still running in its original call."
-                raise WorkflowRunStoreError(msg)
             owner.run_id = previous.run_id
-        script_store = ScriptRunStore(paths)
-        broker = ScriptToolBroker(store=script_store, runtime_resolver=owner)
-        scripts = ScriptRunManager(script_store, broker, ScriptWorkerClient(), None, "")
-        engine = WorkflowEngine(store, scripts, broker)
+        engine = _new_engine(owner)
         engine.owner_access = owner.authorize
         engine.owner_limits = lambda _context, _agent: limits
         locks = stack.enter_context(open_directory_within_root(directory, "locks", create=True, mode=0o700))
+        # Reclaim this agent and requester's abandoned slots, even across their conversations.
+        active = store.list_runs(
+            agent_name=identity.agent_name,
+            owner_user_id=identity.requester_id,
+            include_finished=False,
+        )
+        await _recover_abandoned(engine, locks, active)
+        if owner.run_id is not None and store.get_run(owner.run_id).state not in TERMINAL_RUN_STATES:
+            msg = f"Run {owner.run_id} is still running in its original call."
+            raise WorkflowRunStoreError(msg)
         owner_id = f"inline:{uuid4().hex}"
         if not stack.enter_context(_owner_lock(locks, owner_id, create=True)):
             msg = "Could not acquire the new headless workflow owner's lock."
             raise WorkflowRunStoreError(msg)
-        await _recover_abandoned(engine, locks)
         bind = await _open_gateway(stack, engine, context, workdir=workdir, mcp=mcp, headers=headers)
         if resume is None:
             run = await reserve_workflow(limits, engine, context, owner_id, arguments)
@@ -428,7 +360,7 @@ async def execute_workflow(
                         engine.cancel(owner.run_id, owner=owner_id, reason="Headless workflow caller stopped."),
                     )
                 raise
-        return await _run_root(stack, owner, engine, run, directory, bind, wall_deadline)
+        yield await _run_root(stack, owner, engine, run, directory, bind, wall_deadline), store
     finally:
         await run_coroutine_until_complete(stack.aclose())
 
@@ -496,7 +428,7 @@ async def execute_tool_workflow(
     headers: _NodeScope,
 ) -> str:
     """Return the ended run's handle and report to its awaiting tool call."""
-    result = await execute_workflow(
+    async with execute_workflow(
         context,
         arguments,
         workdir=workdir,
@@ -504,9 +436,9 @@ async def execute_tool_workflow(
         headers=headers,
         limits=limits,
         resume=resume,
-    )
-    outcome = {"report": result.result} if result.state is WorkflowRunState.COMPLETED else {"error": result.error}
-    return json.dumps({"run_id": result.run_id, "status": result.state.value, **outcome}, ensure_ascii=False)
+    ) as (run, _):
+        outcome = {"report": run.result} if run.state is WorkflowRunState.COMPLETED else {"error": run.error}
+        return json.dumps({"run_id": run.run_id, "status": run.state.value, **outcome}, ensure_ascii=False)
 
 
 async def _run_root(
@@ -517,7 +449,7 @@ async def _run_root(
     directory: Path,
     bind: _NodeScope,
     wall_deadline: float | None,
-) -> HeadlessWorkflowResult:
+) -> WorkflowRun:
     async def stop() -> None:
         with bind(None, None):
             engine.broker.close_call_admission()
@@ -547,6 +479,6 @@ async def _run_root(
         engine.agents = lambda: AgentRuntime(jobs, context.config, context.runtime_paths, bind)
         engine.broker.open_call_admission()
         with bind(None, None):
-            return _project_result(await _run(engine, run, wall_deadline), engine.store)
+            return await _run(engine, run, wall_deadline)
     finally:
         stack.push_async_callback(stop)
