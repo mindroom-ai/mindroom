@@ -46,13 +46,20 @@ async def requester_joined_target_room(context: ToolRuntimeContext, room_id: str
     and an agent relaying another agent's message must stay in their shared
     conversation.
     """
+    return await _requester_joined_status(context, room_id, strict=strict) is True
+
+
+async def _requester_joined_status(context: ToolRuntimeContext, room_id: str, *, strict: bool = False) -> bool | None:
+    """Check requester membership, returning None when the roster cannot be read."""
     if room_id == context.room_id and not strict:
         return True
     config = context.current_config
     if not is_human_requester_id(context.requester_id, config, context.runtime_paths):
         return False
     member_ids = await get_room_members(context.client, room_id)
-    return member_ids is not None and not member_ids.isdisjoint(
+    if member_ids is None:
+        return None
+    return not member_ids.isdisjoint(
         equivalent_requester_ids(context.requester_id, config, context.runtime_paths),
     )
 
@@ -73,6 +80,23 @@ async def room_access_allowed(
     speaks for its owner.
     ``require_membership`` (a listing across rooms) also requires the requester to be joined now, in every room.
     """
+    status = await _room_access_status(
+        context,
+        room_id,
+        contact_room_ok=contact_room_ok,
+        require_membership=require_membership,
+    )
+    return status is True
+
+
+async def _room_access_status(
+    context: ToolRuntimeContext,
+    room_id: str,
+    *,
+    contact_room_ok: bool = False,
+    require_membership: bool = False,
+) -> bool | None:
+    """Check room access, distinguishing a denial from unreadable membership."""
     if not room_id:
         return False
     config = context.current_config
@@ -80,11 +104,7 @@ async def room_access_allowed(
     if contact is not None and not contact_room_ok:
         return False
     if room_id == context.room_id:
-        return not require_membership or await requester_joined_target_room(
-            context,
-            room_id,
-            strict=True,
-        )
+        return await _requester_joined_status(context, room_id, strict=True) if require_membership else True
     if not is_sender_allowed_for_responder(
         context.requester_id,
         context.agent_name,
@@ -94,27 +114,20 @@ async def room_access_allowed(
         context.require_agent_reply_memberships(),
     ):
         return False
-    if contact is None:
-        return await requester_joined_target_room(context, room_id)
-    record, side = contact
-    owner = record.party(side).owner
-    return resolve_human_requester_alias(context.requester_id, config, context.runtime_paths) == owner and (
-        not require_membership or await requester_joined_target_room(context, room_id)
-    )
+    if contact is not None:
+        record, side = contact
+        owner = record.party(side).owner
+        requester_is_owner = resolve_human_requester_alias(context.requester_id, config, context.runtime_paths) == owner
+        if not require_membership or not requester_is_owner:
+            return requester_is_owner
+    return await _requester_joined_status(context, room_id)
 
 
-async def _joined_room_name_matches(context: ToolRuntimeContext, name: str, *, contact_room_ok: bool) -> list[str]:
-    """Return accessible exact matches, falling back to case-insensitive matches."""
-    # A contact turn borrows the owner's identity but must not discover their rooms.
-    try:
-        if contact_room(context.current_config, context.runtime_paths, context.room_id, context.agent_name) is not None:
-            return []
-    except (OSError, ValueError):
-        return []
-
+def _joined_room_name_candidates(context: ToolRuntimeContext, name: str) -> tuple[list[str], list[str]]:
+    """Collect exact-case and remaining case-insensitive candidates, in that order."""
     rooms = getattr(context.client, "rooms", None)
     if not isinstance(rooms, Mapping):
-        return []
+        return [], []
     exact: list[str] = []
     folded: list[str] = []
     folded_name = name.casefold()
@@ -128,16 +141,29 @@ async def _joined_room_name_matches(context: ToolRuntimeContext, name: str, *, c
         }
         if any(candidate.casefold() == folded_name for candidate in names):
             (exact if name in names else folded).append(candidate_id)
+    return exact, folded
 
-    for candidates in (exact, folded):
-        try:
-            matches = [
-                candidate_id
-                for candidate_id in candidates
-                if await room_access_allowed(context, candidate_id, contact_room_ok=contact_room_ok)
-            ]
-        except (OSError, ValueError, ClientError, TimeoutError):
-            return []  # The failed check could hide the intended target or a name collision.
+
+async def _joined_room_name_matches(context: ToolRuntimeContext, name: str, *, contact_room_ok: bool) -> list[str]:
+    """Return accessible exact matches, falling back to case-insensitive matches."""
+    # A contact turn borrows the owner's identity but must not discover their rooms.
+    try:
+        if contact_room(context.current_config, context.runtime_paths, context.room_id, context.agent_name) is not None:
+            return []
+    except (OSError, ValueError):
+        return []
+
+    for candidates in _joined_room_name_candidates(context, name):
+        matches = []
+        for candidate_id in candidates:
+            try:
+                status = await _room_access_status(context, candidate_id, contact_room_ok=contact_room_ok)
+            except (OSError, ValueError, ClientError, TimeoutError):
+                status = None
+            if status is None:
+                return []  # The failed check could hide the intended target or a name collision.
+            if status:
+                matches.append(candidate_id)
         if matches:
             return matches
     return []

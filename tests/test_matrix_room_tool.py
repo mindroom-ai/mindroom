@@ -328,6 +328,35 @@ async def test_joined_room_name_fails_closed_on_unverified_matches(unverified_na
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(
+            nio.JoinedMembersError(message="Too Many Requests", status_code="M_LIMIT_EXCEEDED"),
+            id="response",
+        ),
+        pytest.param(nio.LocalProtocolError("durable sync session is closed"), id="protocol-error"),
+    ],
+)
+async def test_unreadable_exact_room_membership_prevents_name_fallback(
+    failure: nio.JoinedMembersError | nio.LocalProtocolError,
+) -> None:
+    """An unreadable roster is not a confirmed denial and cannot let a differently cased room win."""
+    ctx = _all_rooms_context(ops=failure)
+    ctx.client.rooms["!ops:localhost"].name = "Ops"
+    ctx.client.rooms["!shared:localhost"].name = "OPS"
+    assert await resolve_requested_room_id(ctx, "OPS") == ("!shared:localhost", None)
+    ctx.client.joined_members.reset_mock()
+
+    assert await resolve_requested_room_id(ctx, "Ops") == (
+        None,
+        "Unknown room 'Ops'; pass a room ID, alias, or configured room name.",
+    )
+    ctx.client.joined_members.assert_awaited_once_with("!ops:localhost")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reference", ["ops", "#ops:localhost", "#directory:localhost", "#gone:localhost"])
 async def test_room_references_take_precedence_over_display_names(reference: str) -> None:
     """A configured key or alias wins; an alias error never falls back to display names."""
