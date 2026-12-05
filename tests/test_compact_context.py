@@ -22,12 +22,15 @@ from mindroom.history.session_context import load_scope_session
 from mindroom.history.storage import (
     has_queued_force_compaction,
     read_scope_state,
+    set_force_compaction,
     with_force_compaction,
 )
 from mindroom.history.summary_message import is_scope_summary
-from mindroom.history.types import HistoryScope, with_force_compaction_flag
+from mindroom.history.types import CompactionLifecycleFailure, HistoryScope, with_force_compaction_flag
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.message_target import MessageTarget
+from mindroom.providers.registry import model_token_counter
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.store import ConversationStore, persist_to
 from mindroom.tool_jobs.execution import _detached, approval_can_run_as_job, wait_mode
@@ -57,6 +60,7 @@ from tests.history_helpers import (
     _session,
     completed_outcome,
     folded_run_ids,
+    seed_summary,
 )
 from tests.history_helpers import _make_config as _history_config
 
@@ -293,6 +297,212 @@ async def test_compact_context_accepts_long_focus_and_normalizes_whitespace(
     non_string_focus: Any = 123
     with pytest.raises(ValueError, match=r"focus must be a string\."):
         await tool.compact_context(focus=non_string_focus)
+
+
+@pytest.mark.asyncio
+async def test_compact_context_executes_fold_with_long_focus(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A >2,500-char focus flows all the way through build_summary_input and the summary model fold."""
+    config, runtime_paths = _make_config(tmp_path)
+    identity = _execution_identity()
+    storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=identity)
+    session = _session(
+        "session-1",
+        runs=[
+            RunRecord(
+                run_id="run-1",
+                agent_id="test_agent",
+                status=RunStatus.completed,
+                messages=[
+                    Message(role="user", content="Capture benchmark run 42 results."),
+                    Message(role="assistant", content="Recorded p95 latency 12.4ms on commit abc123."),
+                ],
+            ),
+        ],
+    )
+    seed_session(storage, session)
+    seed_summary(storage, session, _AGENT_SCOPE, "Earlier handoff summary.")
+
+    long_focus = ("Keep benchmark numbers, commit SHAs, and exact file paths. " * 45).strip()
+    assert len(long_focus) > 2_500
+    tool = CompactContextTools("test_agent", config, runtime_paths, identity)
+    assert await tool.compact_context(focus=long_focus) == COMPACT_CONTEXT_SUCCESS
+
+    reloaded = storage.load_session("session-1")
+    assert reloaded is not None
+    summary_provider = summary_model(
+        "folded long-focus summary",
+        token_counter=model_token_counter(config, runtime_paths, "default"),
+    )
+    install_model_providers(monkeypatch, {"default": summary_provider})
+    prepared = await prepare_history_for_run_for_test(
+        agent_name="test_agent",
+        full_prompt="Next question",
+        session_id="session-1",
+        runtime_paths=runtime_paths,
+        config=config,
+        execution_identity=None,
+        storage=storage,
+        session=reloaded,
+    )
+
+    assert prepared.compaction_reply_outcome == "success"
+    assert len(summary_provider.requests) == 1
+    request = summary_provider.requests[0]
+    system_text = "\n".join(str(m.content) for m in request.messages if m.role == "system")
+    user_text = "\n".join(str(m.content) for m in request.messages if m.role == "user")
+    assert f"<compaction_focus>\n{long_focus}\n</compaction_focus>" in system_text
+    assert "Earlier handoff summary." in user_text
+    assert "Recorded p95 latency 12.4ms on commit abc123." in user_text
+
+    persisted = storage.load_session("session-1")
+    assert persisted is not None
+    assert persisted.summary is not None
+    assert persisted.summary.text == "folded long-focus summary"
+    assert persisted.runs == []
+    assert not has_queued_force_compaction(storage, "session-1")
+    assert read_scope_state(persisted).compaction_focus is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mid_turn", [True, False], ids=["mid-turn", "next-reply"])
+async def test_compact_context_rejects_focus_that_leaves_no_room_for_existing_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mid_turn: bool,
+) -> None:
+    """A long focus that passes the bare 2,001-token floor is rejected if the stored handoff leaves no room."""
+    config, runtime_paths = _make_config(tmp_path, context_window=16_384)
+    identity = _execution_identity()
+    storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=identity)
+    existing_handoff = "Keep benchmark numbers and exact file paths in mind. " * 200
+    session = _session(
+        "session-1",
+        runs=[
+            RunRecord(
+                run_id="run-1",
+                agent_id="test_agent",
+                status=RunStatus.completed,
+                messages=[
+                    Message(role="user", content="Follow up on benchmark run 42."),
+                    Message(role="assistant", content="Verified latency regression fix."),
+                ],
+            ),
+        ],
+    )
+    seed_session(storage, session)
+    seed_summary(storage, session, _AGENT_SCOPE, existing_handoff)
+
+    tool = CompactContextTools("test_agent", config, runtime_paths, identity)
+    [function] = adapt_toolkit(tool).functions
+    requests: dict[HistoryScope, str | None] = {}
+    context = ToolCallContext(
+        run_id="current",
+        session_id="session-1",
+        user_id=None,
+        compaction_requests=requests if mid_turn else None,
+    )
+
+    # On a 16K summary model (4,554 input budget), a 2,249-char focus leaves 2,090 tokens (>= 2,001)
+    # but cannot fit beside the ~2,500-token stored handoff.
+    long_focus = ("Keep benchmark details and open questions. " * 55)[:2_249]
+    rejected = await run_tool_call(function, {"focus": long_focus}, context, middleware=())
+    assert rejected.succeeded
+    assert "shorten focus" in str(rejected.value)
+    assert not requests
+    assert not has_queued_force_compaction(storage, "session-1")
+
+    accepted = await run_tool_call(function, {"focus": "Keep benchmark details"}, context, middleware=())
+    assert accepted.succeeded
+    assert "Compaction will run" in str(accepted.value)
+    assert requests == ({_AGENT_SCOPE: "Keep benchmark details"} if mid_turn else {})
+    assert has_queued_force_compaction(storage, "session-1") is not mid_turn
+
+    if not mid_turn:
+        reloaded = storage.load_session("session-1")
+        assert reloaded is not None
+        summary_provider = summary_model(
+            "tight-budget folded summary",
+            token_counter=model_token_counter(config, runtime_paths, "default"),
+        )
+        install_model_providers(monkeypatch, {"default": summary_provider})
+        prepared = await prepare_history_for_run_for_test(
+            agent_name="test_agent",
+            full_prompt="Next question",
+            session_id="session-1",
+            runtime_paths=runtime_paths,
+            config=config,
+            execution_identity=None,
+            storage=storage,
+            session=reloaded,
+        )
+        assert prepared.compaction_reply_outcome == "success"
+        assert len(summary_provider.requests) == 1
+        persisted = storage.load_session("session-1")
+        assert persisted is not None
+        assert persisted.summary is not None
+        assert persisted.summary.text == "tight-budget folded summary"
+
+
+@pytest.mark.asyncio
+async def test_compact_context_stale_queued_focus_fails_with_budget_error_against_grown_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a stored handoff outgrows an already-queued focus, fold execution reports the focus budget error."""
+    config, runtime_paths = _make_config(tmp_path, context_window=16_384)
+    identity = _execution_identity()
+    storage = create_session_storage("test_agent", config, runtime_paths, execution_identity=identity)
+    existing_handoff = "Keep benchmark numbers and exact file paths in mind. " * 200
+    session = _session(
+        "session-1",
+        runs=[
+            RunRecord(
+                run_id="run-1",
+                agent_id="test_agent",
+                status=RunStatus.completed,
+                messages=[
+                    Message(role="user", content="Follow up on benchmark run 42."),
+                    Message(role="assistant", content="Verified latency regression fix."),
+                ],
+            ),
+        ],
+    )
+    seed_session(storage, session)
+    seed_summary(storage, session, _AGENT_SCOPE, existing_handoff)
+
+    long_focus = ("Keep benchmark details and open questions. " * 55)[:2_249]
+    set_force_compaction(storage, session=session, forced=True, focus=long_focus, intent_id="stale-intent")
+    reloaded = storage.load_session("session-1")
+    assert reloaded is not None
+
+    summary_provider = summary_model(
+        "should not be called",
+        token_counter=model_token_counter(config, runtime_paths, "default"),
+    )
+    install_model_providers(monkeypatch, {"default": summary_provider})
+    lifecycle = RecordingCompactionLifecycle()
+    prepared = await prepare_history_for_run_for_test(
+        agent_name="test_agent",
+        full_prompt="Next question",
+        session_id="session-1",
+        runtime_paths=runtime_paths,
+        config=config,
+        execution_identity=None,
+        storage=storage,
+        session=reloaded,
+        compaction_lifecycle=lifecycle,
+    )
+
+    assert prepared.compaction_reply_outcome == "failed"
+    assert summary_provider.requests == []
+    failures = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
+    assert len(failures) == 1
+    assert "shorten focus" in failures[0].failure_reason
+    assert not has_queued_force_compaction(storage, "session-1")
 
 
 @pytest.mark.asyncio

@@ -1023,6 +1023,7 @@ async def _compact_stored_scope(
                     scope=owner_scope(session),
                     on_usage=scope_usage_recorder(storage, session.session_id),
                     focus=state.compaction_focus,
+                    previous_summary=session.summary.text if session.summary is not None else None,
                 ),
                 available_history_budget=history_budget,
                 max_summary_tokens=max_summary_tokens,

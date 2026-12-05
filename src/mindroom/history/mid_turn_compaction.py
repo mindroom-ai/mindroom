@@ -563,6 +563,7 @@ async def _summarize(
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
                     focus=focus,
+                    previous_summary=layout.previous_run_local_summary,
                 ),
                 layout.previous_run_local_summary,
                 snapshots,
@@ -768,6 +769,7 @@ async def _compact_scope(
                     session_id=session.session_id,
                     scope=scope,
                     focus=focus,
+                    previous_summary=basis.summary,
                     # A first turn's fold records its summary usage before any run of the conversation is stored.
                     on_usage=scope_usage_recorder(
                         store,

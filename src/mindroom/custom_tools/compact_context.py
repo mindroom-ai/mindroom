@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.config.main import Config  # noqa: TC001
 from mindroom.constants import RuntimePaths  # noqa: TC001
-from mindroom.history.manual import resolve_manual_compaction_plan, schedule_compaction_before_next_reply
+from mindroom.history.manual import schedule_compaction_before_next_reply, validate_manual_compaction_request
 from mindroom.history.types import HistoryScope
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit
@@ -74,18 +74,19 @@ class CompactContextTools(Toolkit):
 
         compaction_requests = call.context.compaction_requests if call is not None else None
         if compaction_requests is not None:
-            plan = resolve_manual_compaction_plan(
-                scope,
-                self._config,
-                self._runtime_paths,
-                room_id,
-                thread_id,
-                None,
-                active_model_name,
+            unavailable = await validate_manual_compaction_request(
+                scope=scope,
+                session_id=session_id,
+                runtime_paths=self._runtime_paths,
+                config=self._config,
+                execution_identity=self._execution_identity,
+                active_model_name=active_model_name,
+                room_id=room_id,
+                thread_id=thread_id,
                 focus=focus,
             )
-            if isinstance(plan, str):
-                return f"Error: Compaction is unavailable for this scope because {plan}."
+            if unavailable is not None:
+                return f"Error: Compaction is unavailable for this scope because {unavailable}."
             compaction_requests[scope] = focus
             logger.info("Mid-turn compaction requested", agent=self._agent_name, scope=scope.key)
             return "Compaction will run now before the next model request in this scope."

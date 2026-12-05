@@ -4794,7 +4794,10 @@ depends_on = [
     "mindroom.history.policy",
     "mindroom.history.session_context",
     "mindroom.history.storage",
+    "mindroom.history.summary_input",
+    "mindroom.providers.registry",
     "mindroom.session_storage.lanes",
+    "mindroom.token_counting.counts",
     "mindroom.turn_model",
     "mindroom.logging_config",
     "mindroom.history.summary_focus",
@@ -13110,7 +13113,7 @@ depends_on = [
     "mindroom.history.request_messages",
     "mindroom.timing",
 ]
-visibility = ["mindroom.history.summarizer"]
+visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 
 [[modules]]
 path = "mindroom.participation"
