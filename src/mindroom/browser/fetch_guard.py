@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BROWSER_WORKER_BLOCK_SCRIPT",
-    "browser_redirect_hop_blocked",
+    "browser_paused_request_blocked",
     "continue_or_abort_browser_fetch",
     "continue_or_abort_browser_websocket",
     "run_browser_dns_lookup",
@@ -34,22 +34,24 @@ _WEBSOCKET_TO_HTTP_SCHEME = {
 _WS_BLOCKED_CLOSE_CODE = 1008
 _WS_BLOCKED_CLOSE_REASON = "Destination blocked"
 # Playwright route handlers never see redirect hops, and service or shared workers fetch outside the page's
-# request interception. Guarded pages therefore get this init script, which mirrors Playwright's own
-# ``service_workers="block"`` approach, plus a CDP-level redirect hop check.
+# request interception. Guarded pages therefore get this script, which mirrors Playwright's own
+# ``service_workers="block"`` approach, plus a CDP-level paused request check. The properties stay
+# non-configurable so page scripts cannot restore them, and a second run on the same document is a no-op.
 BROWSER_WORKER_BLOCK_SCRIPT = """(() => {
+  const define = (target, name, descriptor) => {
+    try { Object.defineProperty(target, name, descriptor); } catch {}
+  };
   const container = globalThis.ServiceWorkerContainer && ServiceWorkerContainer.prototype;
   if (container) {
     const blocked = () => Promise.reject(new DOMException("Service workers are blocked by the desktop browser policy.", "SecurityError"));
-    Object.defineProperties(container, {
-      register: { value: blocked },
-      getRegistration: { value: () => Promise.resolve(undefined) },
-      getRegistrations: { value: () => Promise.resolve([]) },
-      ready: { get: () => new Promise(() => {}) },
-      controller: { get: () => null },
-    });
+    define(container, "register", { value: blocked });
+    define(container, "getRegistration", { value: () => Promise.resolve(undefined) });
+    define(container, "getRegistrations", { value: () => Promise.resolve([]) });
+    define(container, "ready", { get: () => new Promise(() => {}) });
+    define(container, "controller", { get: () => null });
   }
   if ("SharedWorker" in globalThis) {
-    Object.defineProperty(globalThis, "SharedWorker", { value: undefined });
+    define(globalThis, "SharedWorker", { value: undefined });
   }
 })();"""
 # A page can open many connections to hostnames whose nameservers never answer. Browser lookups therefore
@@ -120,18 +122,19 @@ def validate_browser_websocket_url(
     return normalized_url
 
 
-async def browser_redirect_hop_blocked(
+async def browser_paused_request_blocked(
     paused: Mapping[str, object],
     *,
     allow_private_networks: bool = False,
     allow_loopback: bool | None = None,
+    resolve_hostnames: bool = True,
 ) -> bool:
-    """Return whether one CDP ``Fetch.requestPaused`` event is a redirect hop to a blocked destination.
+    """Return whether one CDP ``Fetch.requestPaused`` event targets a blocked destination.
 
-    Only redirect hops are checked here; first hops already pass through the page's Playwright route guard.
+    Every paused request is checked, not only redirect hops: Chromium restarts cross-origin CORS redirects as a
+    new interception without ``redirectedRequestId``, and Playwright continues those without its route guard.
+    Missing URLs and unexpected lookup failures fail closed so a paused request is never left hanging.
     """
-    if not paused.get("redirectedRequestId"):
-        return False
     request = paused.get("request")
     url = request.get("url") if isinstance(request, dict) else None
     if not isinstance(url, str):
@@ -142,9 +145,9 @@ async def browser_redirect_hop_blocked(
             url,
             allow_private_networks=allow_private_networks,
             allow_loopback=allow_loopback,
-            resolve_hostnames=True,
+            resolve_hostnames=resolve_hostnames,
         )
-    except ValueError:
+    except Exception:
         return True
     return False
 

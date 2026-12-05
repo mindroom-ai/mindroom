@@ -621,9 +621,11 @@ class _LocalPlaywrightDesktopBrowser:
         target_id = await self._extension.bind_new_page(page, relay)
         if target_id is not None and self._extension.is_target_owned(target_id):
             await self._ensure_bound_tab_guards(self.registry.tabs[target_id])
-            # A popup's first load runs before its guards exist; never leave a blocked page readable.
-            with suppress(PlaywrightBrowserError):
-                await self.reject_redirected_url(page)
+            # A new popup's first load runs before its guards exist; never leave a blocked page readable.
+            # Tabs rebound after a reconnect have no opener, so a transient lookup failure cannot blank them.
+            with suppress(Exception):
+                if await page.opener() is not None:
+                    await self.reject_redirected_url(page)
 
     async def _inherit_owned_popup(self, page: Page) -> None:
         opener_fn = getattr(page, "opener", None)

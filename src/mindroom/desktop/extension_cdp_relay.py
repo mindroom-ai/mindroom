@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from aiohttp import WSMsgType, web
 
-from mindroom.browser.fetch_guard import browser_redirect_hop_blocked
+from mindroom.browser.fetch_guard import browser_paused_request_blocked
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
 from mindroom.desktop.browser_extension_install import is_extension_version_outdated
 
@@ -858,21 +858,22 @@ class ExtensionCDPRelay:
             self._child_sessions[child_sid] = _ChildSession(session.chrome_tab_id, child_sid, child_tid, target_info)
         elif cdp_method == "Target.detachedFromTarget" and isinstance(child_sid, str):
             self._cleanup_child_session(child_sid)
-        elif cdp_method == "Fetch.requestPaused" and cdp_params.get("redirectedRequestId"):
-            # Playwright continues redirect hops without consulting its route guard, so check them here.
-            # Fetch is only enabled on tabs Playwright routes, which keeps user-attached tabs untouched.
-            self._spawn(self._check_redirect_hop(session, source_sid, cdp_params, outbound_sid))
+        elif cdp_method == "Fetch.requestPaused":
+            # Playwright continues redirect hops and restarted CORS redirects without its route guard, so
+            # check every paused request here. Fetch is only enabled on tabs Playwright routes, which keeps
+            # user-attached tabs untouched.
+            self._spawn(self._check_paused_request(session, source_sid, cdp_params, outbound_sid))
             return
         self._enqueue_ws_event({"method": cdp_method, "params": cdp_params, "sessionId": outbound_sid})
 
-    async def _check_redirect_hop(
+    async def _check_paused_request(
         self,
         session: _TabSession,
         source_sid: object,
         paused: dict[str, Any],
         outbound_sid: str,
     ) -> None:
-        blocked = await browser_redirect_hop_blocked(
+        blocked = await browser_paused_request_blocked(
             paused,
             allow_private_networks=self._allow_private_networks,
             allow_loopback=self._allow_loopback,

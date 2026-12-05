@@ -322,7 +322,7 @@ In **Browser extension** and **Local CDP** modes, MindRoom also applies that pol
 That includes HTTP redirect hops, except hops inside cross-site iframes in **Local CDP** mode, and service-worker and shared-worker registration is blocked in those tabs.
 If `open` or `navigate` still ends on a blocked destination, MindRoom blanks the tab and returns an error instead of its title or content.
 A popup's first load, including every redirect it follows, can run before the popup's request checks are active in either mode, and opening it with `noopener` does not change that.
-MindRoom blanks an agent-owned popup that lands on a blocked destination, but its requests have already been sent.
+When MindRoom adopts an agent-owned popup that has landed on a blocked destination, it blanks the tab, though its requests have already been sent.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
 

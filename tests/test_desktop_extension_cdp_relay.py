@@ -544,7 +544,8 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
             route=route,
             route_web_socket=route_websocket,
             add_init_script=AsyncMock(),
-            context=Mock(new_cdp_session=AsyncMock(return_value=Mock(send=AsyncMock()))),
+            frames=[],
+            context=Mock(new_cdp_session=AsyncMock(return_value=Mock(send=AsyncMock(), detach=AsyncMock()))),
         ),
     )
     provider = _LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
@@ -589,7 +590,11 @@ async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(
         extension_e2e_harness(
             tmp_path,
             allow_private_networks=False,
-            extra_chromium_args=("--host-resolver-rules=MAP public-popup.example.test 127.0.0.1",),
+            extra_chromium_args=(
+                "--no-proxy-server",
+                "--host-resolver-rules=MAP public-popup.example.test 127.0.0.1",
+                f"--unsafely-treat-insecure-origin-as-secure=http://public-popup.example.test:{port}",
+            ),
         ) as (_hub, sim, provider),
     ):
         await provider.execute("start", {})
@@ -606,6 +611,14 @@ async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(
         await wait_for_condition(lambda: not provider._background_tasks)
 
         assert popup.url == popup_url
+        # Adoption also blocks workers in the popup's already loaded document.
+        assert await popup.evaluate(
+            """async () => {
+                let registered = "resolved";
+                try { await navigator.serviceWorker.register("/sw.js"); } catch (err) { registered = err.name; }
+                return {registered, sharedWorker: typeof SharedWorker};
+            }""",
+        ) == {"registered": "SecurityError", "sharedWorker": "undefined"}
         # Probe from the page, bypassing action dispatch. The loopback server allows CORS, so only a MindRoom
         # guard stops these cross-origin requests.
         assert (await _probe_page_fetch(popup, f"{base_url}/probe")).startswith("blocked:")
