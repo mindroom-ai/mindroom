@@ -106,6 +106,8 @@ def test_message_metrics_add_counters_and_duration_and_keep_the_first_time_to_fi
         duration=1.25,
         time_to_first_token=0.4,
         context=TokenCounts(input_tokens=40),
+        decode_duration=0.5,
+        decode_output_tokens=25,
     )
     second = MessageMetrics(
         tokens=TokenCounts(input_tokens=5, output_tokens=7),
@@ -114,7 +116,8 @@ def test_message_metrics_add_counters_and_duration_and_keep_the_first_time_to_fi
         context=TokenCounts(input_tokens=5, cache_write_tokens=2),
     )
 
-    assert (first + second).to_dict() == {
+    combined = first + second
+    assert combined.to_dict() == {
         "input_tokens": 125,
         "output_tokens": 37,
         "total_tokens": 150,
@@ -123,7 +126,10 @@ def test_message_metrics_add_counters_and_duration_and_keep_the_first_time_to_fi
         "time_to_first_token": 0.4,
         # The context is the later report's, as a retried request's is the answering attempt's.
         "context": {"input_tokens": 5, "cache_write_tokens": 2},
+        "decode_duration": 0.5,
+        "decode_output_tokens": 25,
     }
+    assert MessageMetrics.from_dict(combined.to_dict()) == combined
     assert (MessageMetrics(tokens=TokenCounts(input_tokens=1)) + MessageMetrics()).to_dict() == {"input_tokens": 1}
 
 
@@ -135,6 +141,8 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
             MessageMetrics(
                 tokens=TokenCounts(input_tokens=10, output_tokens=2, total_tokens=12),
                 context=TokenCounts(input_tokens=10),
+                decode_duration=0.25,
+                decode_output_tokens=2,
             ),
         ),
         (
@@ -158,6 +166,8 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
         "output_tokens": 4,
         "total_tokens": 20,
         "cache_read_tokens": 4,
+        "decode_duration": 0.25,
+        "decode_output_tokens": 2,
         "details": {
             "model": [
                 {
@@ -178,6 +188,8 @@ def test_run_metrics_count_each_request_in_the_totals_and_under_its_model() -> N
             ],
         },
     }
+
+    assert RunMetrics.from_dict(owned.to_dict()) == owned
 
 
 def test_run_metrics_add_their_totals_and_each_model_s_entry_and_keep_the_earliest_first_token() -> None:

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from itertools import count
+from time import monotonic
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -38,14 +41,16 @@ def _chunk(*, done: bool = False, **message: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_ollama_streams_native_thinking_as_reasoning(tmp_path: Path) -> None:
-    """A thinking model's ``thinking`` field streams and is stored as reasoning, apart from the answer."""
+async def test_ollama_streams_native_thinking_as_reasoning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native thinking streams apart from the answer, and provider decode timing wins over stream timing."""
+    clock = count(monotonic() + 1, 1.0)
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
     reply = ollama_ndjson(
         _chunk(thinking="Plan"),
         _chunk(thinking=" first."),
         _chunk(content="Hi"),
         _chunk(content=" there"),
-        _chunk(done=True),
+        {**_chunk(done=True), "eval_duration": 250_000_000},
     )
 
     _, events = await run_adapter(_OLLAMA, _REQUEST, tmp_path, reply)
@@ -54,6 +59,7 @@ async def test_ollama_streams_native_thinking_as_reasoning(tmp_path: Path) -> No
     assert (turn.message.content, turn.message.reasoning_content) == ("Hi there", "Plan first.")
     assert "".join(event.text for event in events if isinstance(event, ReasoningDelta)) == "Plan first."
     assert "".join(event.text for event in events if isinstance(event, TextDelta)) == "Hi there"
+    assert (turn.message.metrics.decode_duration, turn.message.metrics.decode_output_tokens) == (0.25, 5)
 
 
 @pytest.mark.asyncio

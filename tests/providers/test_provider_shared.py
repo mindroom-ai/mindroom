@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import httpx
@@ -576,6 +576,43 @@ def test_a_turn_is_timed_from_its_first_output(output: TextDelta | ReasoningDelt
     assert 0 <= message.metrics.time_to_first_token <= message.metrics.duration <= time.monotonic() - timer.started
     assert message.provider_data is None
     assert message.meta.model == ModelProvenance("m", "P")
+
+
+@pytest.mark.parametrize(
+    ("first", "span", "reasoning_tokens", "decode_tokens"),
+    [
+        (TextDelta("Hi"), 0.125, 0, 10),
+        (TextDelta("Hi"), None, 0, 0),
+        (TextDelta("Hi"), 0.01, 0, 0),
+        (ToolCallReady(_CALL), None, 0, 0),
+        (TextDelta("Hi"), 0.125, 6, 4),
+        (ReasoningDelta("Plan"), 0.125, 6, 10),
+        (TextDelta("Hi"), 0.125, 9, 0),
+    ],
+    ids=["text", "single", "burst", "tool-call-only", "hidden-reasoning", "streamed-reasoning", "one-visible-token"],
+)
+def test_decode_only_times_measurable_output(
+    first: TextDelta | ReasoningDelta | ToolCallReady,
+    span: float | None,
+    reasoning_tokens: int,
+    decode_tokens: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timing covers only the output window, and the numerator excludes reasoning not in that window."""
+    clock = iter((0.5, 2.0) if span is None else (0.5, 0.5 + span, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0)
+    metrics = MessageMetrics(tokens=TokenCounts(output_tokens=10, reasoning_tokens=reasoning_tokens))
+
+    timer.output(first)
+    if span is not None:
+        timer.output(TextDelta(" there"))
+    timer.output(UsageReported(metrics))
+    stamp_finished_turn(Message(role="assistant", metrics=metrics), ModelIdentity(id="m", provider="P"), timer)
+
+    assert (metrics.time_to_first_token, metrics.duration) == (0.5, 2.0)
+    assert metrics.decode_duration == (span if decode_tokens else None)
+    assert metrics.decode_output_tokens == decode_tokens
 
 
 @pytest.mark.parametrize(

@@ -34,6 +34,9 @@ __all__ = [
 
 ABNORMAL_STOP_REASONS: frozenset[StopReason] = frozenset({"content_filter", "incomplete", "output_limit", "refusal"})
 
+# Ignore short bursts that can share one network packet.
+_MIN_DECODE_DURATION_SECONDS = 0.05
+
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 
@@ -55,7 +58,7 @@ def _stamp_model(message: Message, identity: ModelIdentity) -> None:
 
 @dataclass(slots=True)
 class TurnTimer:
-    """When one turn's request started and when its first output arrived, as monotonic times.
+    """When one turn's request started and when its output arrived, as monotonic times.
 
     Text, reasoning, and complete tool calls are output; usage reports and stream progress are not. An adapter passes
     every output event it yields through ``output`` or ``chunk``, including the tool calls it completes only after its
@@ -64,11 +67,20 @@ class TurnTimer:
 
     started: float = field(default_factory=time.monotonic)
     first_output_at: float | None = None
+    last_output_at: float | None = None
+    output_events: int = 0
+    saw_reasoning: bool = False
 
     def output(self, event: StreamEvent) -> StreamEvent:
-        """Return ``event``, noting when it is the turn's first output."""
-        if self.first_output_at is None and isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
-            self.first_output_at = time.monotonic()
+        """Return ``event``, tracking when the turn's output arrives."""
+        if isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
+            now = time.monotonic()
+            if self.first_output_at is None:
+                self.first_output_at = now
+            self.last_output_at = now
+            self.output_events += 1
+            if isinstance(event, ReasoningDelta):
+                self.saw_reasoning = True
         return event
 
     def chunk(self, events: Sequence[StreamEvent]) -> Iterator[StreamEvent]:
@@ -82,11 +94,22 @@ class TurnTimer:
 
 
 def stamp_finished_turn(message: Message, identity: ModelIdentity, timer: TurnTimer) -> None:
-    """Record which model answered ``message`` and how long the request took."""
+    """Record which model answered ``message`` and how long the request and decode took."""
     _stamp_model(message, identity)
-    message.metrics.duration = time.monotonic() - timer.started
-    if timer.first_output_at is not None:
-        message.metrics.time_to_first_token = timer.first_output_at - timer.started
+    metrics = message.metrics
+    metrics.duration = time.monotonic() - timer.started
+    if timer.first_output_at is None:
+        return
+    metrics.time_to_first_token = timer.first_output_at - timer.started
+    if metrics.decode_duration is not None or timer.output_events < 2 or timer.last_output_at is None:
+        return
+    decode_duration = timer.last_output_at - timer.first_output_at
+    decode_tokens = metrics.tokens.output_tokens
+    if not timer.saw_reasoning and metrics.tokens.reasoning_tokens > 0:
+        decode_tokens = max(0, decode_tokens - metrics.tokens.reasoning_tokens)
+    if decode_duration >= _MIN_DECODE_DURATION_SECONDS and decode_tokens >= 2:
+        metrics.decode_duration = decode_duration
+        metrics.decode_output_tokens = decode_tokens
 
 
 def finished_turn(

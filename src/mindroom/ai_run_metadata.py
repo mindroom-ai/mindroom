@@ -85,6 +85,7 @@ class ReplyUsage:
     duration: float | None
     # None when the provider reported no usage, whose input then has no split to publish.
     uncached_input_tokens: int | None
+    output_tokens_per_second: float | None = None
 
     @classmethod
     def of(
@@ -106,7 +107,13 @@ class ReplyUsage:
             if metrics.reported
             else None
         )
-        return cls(metrics.tokens, metrics.time_to_first_token, metrics.duration, uncached_input_tokens)
+        decode_duration = metrics.decode_duration
+        throughput = (
+            metrics.decode_output_tokens / decode_duration
+            if decode_duration is not None and decode_duration > 0 and metrics.decode_output_tokens > 0
+            else None
+        )
+        return cls(metrics.tokens, metrics.time_to_first_token, metrics.duration, uncached_input_tokens, throughput)
 
     def to_wire(self, *, include_duration: bool = True) -> dict[str, Any]:
         """Return the published object; the uncached input is published as given, zero included."""
@@ -116,6 +123,8 @@ class ReplyUsage:
         }
         if include_duration:
             values["duration"] = self.duration
+        if (throughput := self.output_tokens_per_second) is not None and throughput > 0:
+            values["output_tokens_per_second"] = throughput
         wire: dict[str, Any] = {
             key: format(value, ".12g") if isinstance(value, float) else value
             for key, value in values.items()

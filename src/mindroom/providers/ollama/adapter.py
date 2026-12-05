@@ -365,7 +365,11 @@ def _read_chunk(reply: _OllamaReply, chunk: ChatResponse) -> list[StreamEvent]:
 
 def _usage(chunk: ChatResponse) -> MessageMetrics:
     counts = TokenCounts(input_tokens=chunk.prompt_eval_count or 0, output_tokens=chunk.eval_count or 0)
-    return MessageMetrics(tokens=counts.with_totals())
+    metrics = MessageMetrics(tokens=counts.with_totals())
+    if isinstance(duration := chunk.eval_duration, int | float) and duration > 0 and counts.output_tokens > 0:
+        metrics.decode_duration = duration / 1e9
+        metrics.decode_output_tokens = counts.output_tokens
+    return metrics
 
 
 def _stop_reason(reply: _OllamaReply) -> StopReason | None:

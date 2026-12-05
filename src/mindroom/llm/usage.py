@@ -143,6 +143,17 @@ def _sum_optional(left: float | None, right: float | None) -> float | None:
     return left + right
 
 
+def _sum_decode(left: MessageMetrics | RunMetrics, right: MessageMetrics | RunMetrics) -> tuple[int, float | None]:
+    """Sum only complete, positive decode samples, excluding untimed tokens."""
+    tokens, duration = 0, 0.0
+    for usage in (left, right):
+        count, elapsed = usage.decode_output_tokens, usage.decode_duration
+        if elapsed is not None and elapsed > 0 and count > 0:
+            tokens += count
+            duration += elapsed
+    return tokens, duration or None
+
+
 @dataclass(slots=True, kw_only=True)
 class MessageMetrics(_Counts):
     """Usage one provider request reported; stored on the assistant message.
@@ -159,9 +170,12 @@ class MessageMetrics(_Counts):
     duration: float | None = None
     time_to_first_token: float | None = None
     context: TokenCounts | None = None
+    decode_duration: float | None = None
+    decode_output_tokens: int = 0
 
     def __add__(self, other: MessageMetrics) -> MessageMetrics:
         """Sum counters and duration; keep the first time to first token and the later report's context."""
+        decode_tokens, decode_duration = _sum_decode(self, other)
         return MessageMetrics(
             tokens=self.tokens + other.tokens,
             duration=_sum_optional(self.duration, other.duration),
@@ -169,6 +183,8 @@ class MessageMetrics(_Counts):
                 self.time_to_first_token if self.time_to_first_token is not None else other.time_to_first_token
             ),
             context=other.context,
+            decode_duration=decode_duration,
+            decode_output_tokens=decode_tokens,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -229,6 +245,8 @@ class RunMetrics(_Counts):
     time_to_first_token: float | None = None
     duration: float | None = None
     details: dict[str, list[ModelMetrics]] | None = None
+    decode_duration: float | None = None
+    decode_output_tokens: int = 0
 
     def add(self, usage: MessageMetrics, *, model_id: str, provider: str) -> None:
         """Count one request's usage under ``details["model"]`` for ``(provider, model_id)`` and in the totals."""
@@ -243,6 +261,7 @@ class RunMetrics(_Counts):
         else:
             entries.append(entry)
         self.tokens = self.tokens + usage.tokens
+        self.decode_output_tokens, self.decode_duration = _sum_decode(self, usage)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the stored dict shape, its ``details`` entries flattened too."""
@@ -267,6 +286,7 @@ class RunMetrics(_Counts):
     def __add__(self, other: RunMetrics) -> RunMetrics:
         """Sum two runs' usage, merging ``details`` by model type, provider, and id."""
         result = RunMetrics(tokens=self.tokens + other.tokens, duration=_sum_optional(self.duration, other.duration))
+        result.decode_output_tokens, result.decode_duration = _sum_decode(self, other)
         first_tokens = [t for t in (self.time_to_first_token, other.time_to_first_token) if t is not None]
         if first_tokens:
             result.time_to_first_token = min(first_tokens)
