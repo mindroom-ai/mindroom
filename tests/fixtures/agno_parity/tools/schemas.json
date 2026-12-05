@@ -3003,7 +3003,7 @@
           "properties": {
             "focus": {
               "type": "string",
-              "description": "What to preserve or omit in the summary (up to 1,000 characters)."
+              "description": "What to preserve or omit in the summary."
             }
           },
           "required": []

@@ -247,6 +247,55 @@ async def test_compact_context_rejects_focus_that_exhausts_the_summary_budget(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mid_turn", [True, False], ids=["mid-turn", "next-reply"])
+async def test_compact_context_accepts_long_focus_and_normalizes_whitespace(
+    tmp_path: Path,
+    *,
+    mid_turn: bool,
+) -> None:
+    """Focus longer than 1,000 characters succeeds within the summary budget; blank focus normalizes to None."""
+    config, paths = _make_config(tmp_path)
+    identity = _execution_identity()
+    store = create_session_storage("test_agent", config, paths, execution_identity=identity)
+    seed_session(store, _session("session-1", runs=[_completed_run("earlier", agent_id="test_agent")]))
+    tool = CompactContextTools("test_agent", config, paths, identity)
+    [function] = adapt_toolkit(tool).functions
+    requests: dict[HistoryScope, str | None] = {}
+    context = ToolCallContext(
+        run_id="current",
+        session_id="session-1",
+        user_id=None,
+        compaction_requests=requests if mid_turn else None,
+    )
+
+    long_focus = ("Keep benchmark numbers and exact file paths. " * 56).strip()
+    assert len(long_focus) > 2_500
+    accepted = await run_tool_call(function, {"focus": f"  \n{long_focus}\n  "}, context, middleware=())
+    assert accepted.succeeded
+    assert "Compaction will run" in str(accepted.value)
+    if mid_turn:
+        assert requests == {_AGENT_SCOPE: long_focus}
+    else:
+        stored = store.load_session("session-1")
+        assert stored is not None
+        assert read_scope_state(stored).compaction_focus == long_focus
+
+    blank = await run_tool_call(function, {"focus": "  \n\t  "}, context, middleware=())
+    assert blank.succeeded
+    assert "Compaction will run" in str(blank.value)
+    if mid_turn:
+        assert requests == {_AGENT_SCOPE: None}
+    else:
+        stored = store.load_session("session-1")
+        assert stored is not None
+        assert read_scope_state(stored).compaction_focus is None
+
+    non_string_focus: Any = 123
+    with pytest.raises(ValueError, match=r"focus must be a string\."):
+        await tool.compact_context(focus=non_string_focus)
+
+
+@pytest.mark.asyncio
 async def test_compact_context_saves_only_the_scope_metadata(tmp_path: Path) -> None:
     """Scheduling writes only the session metadata, so it cannot overwrite runs or tool state a reply saves."""
     config, runtime_paths = _make_config(tmp_path)
