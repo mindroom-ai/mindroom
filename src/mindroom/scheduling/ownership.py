@@ -56,5 +56,5 @@ def legacy_router_task_owner(
 def _may_send_trigger(room: nio.MatrixRoom, user_id: str, workflow: ScheduledWorkflow) -> bool:
     if user_id not in room.users or user_id in room.invited_users:
         return False
-    trigger_type = "m.room.encrypted" if room.encrypted else scheduled_trigger_message_type(workflow)
+    trigger_type = "m.room.encrypted" if room.encrypted else scheduled_trigger_message_type(workflow.silent)
     return room.power_levels.can_user_send_message(user_id, trigger_type)

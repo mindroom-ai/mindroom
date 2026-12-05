@@ -12,7 +12,15 @@ from structlog.testing import capture_logs
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
+from mindroom.constants import (
+    ORIGINAL_SENDER_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SOURCE_KIND_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.dispatch_source import (
     EXTERNAL_TRIGGER_SOURCE_KIND,
     is_automation_source_kind,
@@ -80,6 +88,7 @@ def _snapshot(
     new_thread: bool = False,
     thread_id: str | None = "$thread-root",
     reopen_on_fire: bool = False,
+    silent: bool = False,
 ) -> TriggerDeliverySnapshot:
     return TriggerDeliverySnapshot(
         trigger_id="campground",
@@ -98,6 +107,7 @@ def _snapshot(
             agent="research",
             new_thread=new_thread,
             reopen_on_fire=reopen_on_fire,
+            silent=silent,
         ),
         resolved_room_id=resolved_room_id or room_id,
         auth="ed25519",
@@ -410,6 +420,43 @@ async def test_execute_external_trigger_continues_recorded_thread_instead_of_new
     assert content["m.relates_to"]["m.in_reply_to"]["event_id"] == "$latest-in-thread"
     assert PER_FIRE_THREAD_ROOT_KEY not in content
     assert content[SOURCE_KIND_KEY] == EXTERNAL_TRIGGER_SOURCE_KIND
+
+
+@pytest.mark.asyncio
+async def test_silent_external_trigger_references_thread_without_reopening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thread-targeted wake is hidden but retains its dispatch authority and audit identity."""
+    config = _config(tmp_path)
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$hidden", content_sent={}))
+    reopen = AsyncMock()
+    monkeypatch.setattr("mindroom.external_triggers.executor.send_matrix_message", send)
+    monkeypatch.setattr("mindroom.external_triggers.executor.reopen_thread_if_resolved", reopen)
+    reader = _conversation_reader()
+    snapshot = _snapshot(silent=True, reopen_on_fire=True)
+    assert (
+        await execute_external_trigger(
+            client=AsyncMock(),
+            snapshot=snapshot,
+            payload=_payload(),
+            config=config,
+            runtime_paths=runtime_paths_for(config),
+            conversation_reader=reader,
+        )
+        == "$hidden"
+    )
+
+    reopen.assert_not_awaited()
+    reader.latest_thread_event_id.assert_not_awaited()
+    assert send.await_args.kwargs["message_type"] == SILENT_SCHEDULE_EVENT_TYPE
+    content = send.await_args.args[2]
+    assert content["m.relates_to"] == {"rel_type": "m.reference", "event_id": "$thread-root"}
+    assert content[SOURCE_KIND_KEY] == EXTERNAL_TRIGGER_SOURCE_KIND
+    assert content[ORIGINAL_SENDER_KEY] == snapshot.owner_user_id
+    assert content[SILENT_SCHEDULE_CLEARTEXT_KEY] is content[SUPPRESS_PUSH_KEY] is True
+    assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"task_id": snapshot.trigger_id, "description": "Campground"}
+    assert content["io.mindroom.external_trigger.id"] == snapshot.trigger_id
 
 
 @pytest.mark.asyncio

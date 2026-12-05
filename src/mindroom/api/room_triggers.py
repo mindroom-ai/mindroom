@@ -115,6 +115,7 @@ class TriggerRow:
     target_thread_id: str | None
     thread_mode: _TriggerThreadMode
     reopen_on_fire: bool
+    silent: bool
     enabled: bool
     disabled_reason: str | None
     once: bool
@@ -532,6 +533,7 @@ def _build_trigger_row(
         target_thread_id=None if redacted else target_thread_id,
         thread_mode=thread_mode,
         reopen_on_fire=False if redacted else target.reopen_on_fire,
+        silent=not redacted and target.silent,
         enabled=enabled,
         disabled_reason=disabled_reason,
         once=once,

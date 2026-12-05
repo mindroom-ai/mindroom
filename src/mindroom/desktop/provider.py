@@ -17,6 +17,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityCapture,
     AccessibilityError,
     AccessibilityMenuShortcutDisabledError,
+    AccessibilityScrollPartialError,
     AccessibilityState,
     AttachedSheetCapture,
     DesktopApp,
@@ -189,6 +190,7 @@ class DesktopProvider(Protocol):
         element_index: int,
         value: str,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Set one writable state-scoped semantic element."""
         ...
@@ -317,6 +319,7 @@ class DesktopProvider(Protocol):
         start: int | None = None,
         end: int | None = None,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Select text inside a state-scoped text element via ``AXSelectedTextRange``."""
         ...
@@ -643,7 +646,7 @@ class PyAutoGuiDesktopProvider:
             msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
             raise DesktopProviderError(msg)
         x, y = _rect_center(bounds)
-        self._mapped_display(DesktopRect(x, y, 1, 1))
+        self._mapped_display(DesktopRect(x, y, 1, 1), ax_scroll_sent=fallback_target.ax_scroll_sent)
         self._click_point(
             x,
             y,
@@ -667,12 +670,20 @@ class PyAutoGuiDesktopProvider:
         element_index: int,
         value: str,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Set one writable semantic value without keyboard emulation."""
         if len(value) > 2000:
             msg = "value must not exceed 2000 characters."
             raise DesktopProviderError(msg)
-        self._accessibility.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+        self._accessibility.set_value(
+            app_id,
+            state_id,
+            element_index,
+            value,
+            allow_value_change=allow_value_change,
+            is_interrupted=is_interrupted,
+        )
 
     def scroll_element(
         self,
@@ -698,9 +709,10 @@ class PyAutoGuiDesktopProvider:
             return
         if target.element.bounds is None:
             msg = f"Accessibility element {element_index} has no scrollable screen bounds."
-            raise DesktopProviderError(msg)
+            error = AccessibilityScrollPartialError if target.ax_scroll_sent else DesktopProviderError
+            raise error(msg)
         x, y = _rect_center(target.element.bounds)
-        self._mapped_display(DesktopRect(x, y, 1, 1))
+        self._mapped_display(DesktopRect(x, y, 1, 1), ax_scroll_sent=target.ax_scroll_sent)
         self._scroll_input(
             direction,
             clicks,
@@ -927,6 +939,7 @@ class PyAutoGuiDesktopProvider:
         start: int | None = None,
         end: int | None = None,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Select text inside a state-scoped text element via ``AXSelectedTextRange``."""
         if type(element_index) is not int or element_index < 0:
@@ -943,6 +956,7 @@ class PyAutoGuiDesktopProvider:
             start=start,
             end=end,
             allow_value_change=allow_value_change,
+            is_interrupted=is_interrupted,
         )
 
     @staticmethod
@@ -1543,11 +1557,12 @@ class PyAutoGuiDesktopProvider:
         width, height = self._screen_size()
         return (DisplayGeometry("primary", DesktopRect(0, 0, width, height), width, height),)
 
-    def _mapped_display(self, region: DesktopRect) -> DisplayGeometry:
+    def _mapped_display(self, region: DesktopRect, *, ax_scroll_sent: bool = False) -> DisplayGeometry:
         try:
             return display_for_region(self._display_geometry(), region)
         except DisplayMappingError as exc:
-            raise DesktopProviderError(str(exc)) from exc
+            error = AccessibilityScrollPartialError if ax_scroll_sent else DesktopProviderError
+            raise error(str(exc)) from exc
 
     def _screen_size(self) -> tuple[int, int]:
         size = self._pyautogui.size()

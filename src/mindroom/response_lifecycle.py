@@ -14,7 +14,6 @@ from mindroom.ai_runtime import bind_mid_turn_gate, queued_message_signal_contex
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import current_task_is_process_shutdown
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -1127,10 +1126,10 @@ async def answer_suppression(
 ) -> Suppression | None:
     """Return why a whole answer the hooks left must not be shown, and record a silent schedule's result.
 
-    A hook can suppress it, and neither a silent schedule's no-report answer nor a contact turn's answer is ever shown.
+    A hook can suppress it, and neither a silent wake's no-report answer nor a contact turn's answer is ever shown.
     """
     suppression = Suppression.HOOK if draft.suppress else None
-    if suppression is None and draft.envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+    if suppression is None and draft.envelope.origin.silent:
         no_report_text = draft.response_text
         if draft.tool_trace:
             no_report_text = strip_matching_visible_tool_markers(no_report_text, draft.tool_trace)

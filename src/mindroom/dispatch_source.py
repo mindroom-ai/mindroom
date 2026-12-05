@@ -12,6 +12,7 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
     SOURCE_KIND_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "content_owns_per_fire_thread_root",
     "hook_source_from_content",
     "is_automation_source_kind",
+    "is_silent_wake_content",
     "is_visible_router_voice_echo_content",
     "per_fire_thread_root_event_id_from_content",
     "scheduled_history_limit_from_content",
@@ -159,6 +161,15 @@ def source_kind_from_content(content: Mapping[str, Any]) -> str | None:
     """Return canonical source-kind metadata from Matrix content."""
     source_kind = content.get(SOURCE_KIND_KEY)
     return _source_kind_from_value(source_kind)
+
+
+def is_silent_wake_content(content: Mapping[str, Any]) -> bool:
+    """Recognize silent wake metadata; callers must first authenticate its managed sender."""
+    source_kind = source_kind_from_content(content)
+    return source_kind == SILENT_SCHEDULE_SOURCE_KIND or (
+        source_kind in {REACTIVE_TRIGGER_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND}
+        and content.get(SILENT_SCHEDULE_CLEARTEXT_KEY) is True
+    )
 
 
 def automation_origin_from_content(content: Mapping[str, Any]) -> str | None:

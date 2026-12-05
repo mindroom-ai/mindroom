@@ -27,6 +27,7 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
     MESSAGE_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
     SILENT_SCHEDULE_SOURCE_KIND,
 )
 from mindroom.entity_resolution import current_entity_id
@@ -192,6 +193,7 @@ async def _ended(
     kind: str = "tool",
     adapter: dict[str, object] | None = None,
     source_kind: str = MESSAGE_SOURCE_KIND,
+    silent: bool = False,
 ) -> None:
     """Start a job that ends with ``outcome`` at once, as the turn ``source_event_id`` started it."""
 
@@ -210,6 +212,7 @@ async def _ended(
         source_event_id=source_event_id,
         reply_id=reply_id,
         source_kind=source_kind,
+        silent=silent,
     )
     await wait_for_status(runtime, job_id, outcome.status)
 
@@ -285,8 +288,8 @@ async def test_no_cancel_starts_a_follow_up(tmp_path: Path, route: str) -> None:
         await runtime.shutdown()
 
 
-async def test_a_silent_schedules_jobs_get_a_silent_follow_up(tmp_path: Path) -> None:
-    """Work a silent schedule started gets a silent follow-up that does not yield to a waiting human message."""
+async def test_a_silent_triggers_jobs_get_a_silent_follow_up(tmp_path: Path) -> None:
+    """Work a silent trigger started gets a silent follow-up that does not yield to a waiting human message."""
     bot = _bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     key = replace(_runner_key(bot), silent=True)
@@ -301,7 +304,8 @@ async def test_a_silent_schedules_jobs_get_a_silent_follow_up(tmp_path: Path) ->
             "job_a",
             BackgroundOutcome("completed", "a"),
             owner=owner,
-            source_kind=SILENT_SCHEDULE_SOURCE_KIND,
+            source_kind=REACTIVE_TRIGGER_SOURCE_KIND,
+            silent=True,
         )
         await coordinator._admit_follow_ups(runtime)
         admitting.admit_job_follow_up.assert_awaited_once()
@@ -314,7 +318,7 @@ async def test_a_silent_schedules_jobs_get_a_silent_follow_up(tmp_path: Path) ->
         legacy = replace(event, source={"requester_id": key.requester_id})
         assert follow_up_key(legacy, key.recipient) == replace(key, silent=False)
         request = runner._job_follow_up_request(key, follow_up_id)
-        assert request.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+        assert request.response_envelope.origin.silent
         assert request.response_envelope.origin.intent is TurnIntent.JOB_FOLLOW_UP
         assert request.quiet
         assert request.prompt == bot.config.get_prompt("BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT")

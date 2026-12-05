@@ -405,8 +405,10 @@ class FakeAccessibilityBackend:
         value: str,
         *,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record semantic values, including the empty string used to clear a field."""
+        del is_interrupted
         self.calls.append(("set_value", (app_id, state_id, element_index, value, allow_value_change)))
 
 

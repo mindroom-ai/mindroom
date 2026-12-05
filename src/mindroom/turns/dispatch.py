@@ -41,7 +41,6 @@ from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_journal_thread_event,
 )
 from mindroom.dispatch_source import (
-    SILENT_SCHEDULE_SOURCE_KIND,
     ScheduledHistoryBudget,
     scheduled_history_limit_from_content,
 )
@@ -1383,9 +1382,9 @@ class TurnDispatcher:
 
             schedule = event.source.get("content", {}).get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
             silent_schedule = None
-            if dispatch.envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND and isinstance(schedule, dict):
+            if dispatch.envelope.origin.silent and isinstance(schedule, dict):
                 task_id, description = schedule.get("task_id"), schedule.get("description")
-                if isinstance(task_id, str) and task_id:
+                if isinstance(task_id, str) and task_id.strip():
                     silent_schedule = {
                         "task_id": task_id,
                         "trigger_event_id": route_ids[-1] if route_ids else event.event_id,

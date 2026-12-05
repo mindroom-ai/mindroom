@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from aiohttp import WSMsgType, web
 
+from mindroom.browser.fetch_guard import browser_paused_request_blocked
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
 from mindroom.desktop.browser_extension_install import is_extension_version_outdated
 
@@ -87,8 +88,11 @@ class ExtensionCDPRelay:
         on_tab_detached: Callable[[int, str], None] | None = None,
         on_tab_removed: Callable[[int], None] | None = None,
         on_peer_disconnect: Callable[[], None] | None = None,
+        allow_private_networks: bool = False,
+        allow_loopback: bool = False,
     ) -> None:
         self._hub, self._peer = hub, peer
+        self._allow_private_networks, self._allow_loopback = allow_private_networks, allow_loopback
         self._rpc_timeout_seconds = rpc_timeout_seconds
         self._scoped_cleanup = scoped_cleanup
         self._on_tab_detached, self._on_tab_removed = on_tab_detached, on_tab_removed
@@ -854,7 +858,41 @@ class ExtensionCDPRelay:
             self._child_sessions[child_sid] = _ChildSession(session.chrome_tab_id, child_sid, child_tid, target_info)
         elif cdp_method == "Target.detachedFromTarget" and isinstance(child_sid, str):
             self._cleanup_child_session(child_sid)
+        elif cdp_method == "Fetch.requestPaused":
+            # Playwright continues redirect hops and restarted CORS redirects without its route guard, so
+            # check every paused request here. Fetch is only enabled on tabs Playwright routes, which keeps
+            # user-attached tabs untouched.
+            self._spawn(self._check_paused_request(session, source_sid, cdp_params, outbound_sid))
+            return
         self._enqueue_ws_event({"method": cdp_method, "params": cdp_params, "sessionId": outbound_sid})
+
+    async def _check_paused_request(
+        self,
+        session: _TabSession,
+        source_sid: object,
+        paused: dict[str, Any],
+        outbound_sid: str,
+    ) -> None:
+        blocked = await browser_paused_request_blocked(
+            paused,
+            allow_private_networks=self._allow_private_networks,
+            allow_loopback=self._allow_loopback,
+        )
+        if self._stopped or self._invalidated or self._tab_sessions.get(session.chrome_tab_id) is not session:
+            return
+        if not blocked:
+            self._enqueue_ws_event({"method": "Fetch.requestPaused", "params": paused, "sessionId": outbound_sid})
+            return
+        rpc_params: dict[str, Any] = {
+            "tabId": session.chrome_tab_id,
+            "method": "Fetch.failRequest",
+            "params": {"requestId": paused.get("requestId"), "errorReason": "BlockedByClient"},
+        }
+        if isinstance(source_sid, str) and source_sid:
+            rpc_params["sessionId"] = source_sid
+        # A detached tab or closed page drops its paused request, so a failed reply needs no handling.
+        with suppress(Exception):
+            await self._peer.request("debugger.sendCommand", rpc_params, timeout_seconds=self._rpc_timeout_seconds)
 
     def _attach_from_payload(self, payload: dict[str, Any], *, announce: bool = False) -> _TabSession | None:
         tab_id, raw_info = payload.get("tabId"), payload.get("targetInfo")

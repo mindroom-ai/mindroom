@@ -10,10 +10,9 @@ from typing import TYPE_CHECKING, Any
 from mindroom.attachments.storage import parse_attachment_ids_from_event_source
 from mindroom.dispatch_source import (
     ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
-    SILENT_SCHEDULE_SOURCE_KIND,
     content_owns_per_fire_thread_root,
+    is_silent_wake_content,
     per_fire_thread_root_event_id_from_content,
-    source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix.client_delivery import cached_room as matrix_cached_room
@@ -233,14 +232,14 @@ class ConversationResolver:
             return event_info.thread_id
         return fallback_root_event_id if event_info.can_be_thread_root else None
 
-    def _is_trusted_silent_schedule(self, event_source: dict[str, Any]) -> bool:
+    def _is_trusted_silent_wake(self, event_source: dict[str, Any]) -> bool:
         """Return whether the source is a managed account's silent trigger or handoff."""
         content, sender = event_source.get("content"), event_source.get("sender")
         return (
             isinstance(content, dict)
-            and source_kind_from_content(content) == SILENT_SCHEDULE_SOURCE_KIND
             and isinstance(sender, str)
             and self._sender_is_managed_entity(sender)
+            and is_silent_wake_content(content)
         )
 
     def build_message_target(
@@ -263,8 +262,8 @@ class ConversationResolver:
         automation_fire_root = False
         if event_source is not None:
             event_info = EventInfo.from_event(event_source)
-            if self._is_trusted_silent_schedule(event_source):
-                # An explicit schedule target takes precedence over room mode. Never quote/root at a hidden trigger.
+            if self._is_trusted_silent_wake(event_source):
+                # An explicit wake target takes precedence over room mode. Never quote/root at a hidden trigger.
                 return MessageTarget.resolve(room_id, event_info.thread_id or thread_id, reply_to_event_id=None)
             if event_info.can_be_thread_root and reply_to_event_id is not None:
                 thread_start_root_event_id = reply_to_event_id
@@ -325,7 +324,7 @@ class ConversationResolver:
         ``ThreadMembershipLookupError`` when the scope is unknown for now.
         """
         event_info = EventInfo.from_event(event.source)
-        if self._is_trusted_silent_schedule(event.source):
+        if self._is_trusted_silent_wake(event.source):
             return event_info.thread_id
         if self.room_is_one_conversation(room.room_id):
             return self._trusted_automation_fire_root_event_id(

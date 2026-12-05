@@ -6,6 +6,7 @@ import asyncio
 import inspect
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary, WeakSet
 
 from mindroom.browser import page_controller as pc
@@ -146,6 +147,8 @@ class _LocalPlaywrightDesktopBrowser:
                 scoped_cleanup=scoped_extension_cleanup,
                 call_timeout_seconds=self._call_timeout_seconds,
                 is_closing=self.is_closing,
+                allow_private_networks=allow_private_networks,
+                allow_loopback=allow_loopback,
             )
             if mode == "extension"
             else None
@@ -582,6 +585,7 @@ class _LocalPlaywrightDesktopBrowser:
                 allow_private_networks=self._allow_private_networks,
                 allow_loopback=self._allow_loopback,
                 resolve_hostnames=True,
+                intercept_redirects=self._mode == "cdp",
             )
             self._guarded_pages.add(page)
         finally:
@@ -621,6 +625,11 @@ class _LocalPlaywrightDesktopBrowser:
         target_id = await self._extension.bind_new_page(page, relay)
         if target_id is not None and self._extension.is_target_owned(target_id):
             await self._ensure_bound_tab_guards(self.registry.tabs[target_id])
+            # A new popup's first load runs before its guards exist; never leave a blocked page readable.
+            # Tabs rebound after a reconnect have no opener, so a transient lookup failure cannot blank them.
+            with suppress(Exception):
+                if await page.opener() is not None:
+                    await self.reject_redirected_url(page)
 
     async def _inherit_owned_popup(self, page: Page) -> None:
         opener_fn = getattr(page, "opener", None)
@@ -634,6 +643,7 @@ class _LocalPlaywrightDesktopBrowser:
             self.registry.register(page, attach_dialog_handler=True)
             self.owned_pages.add(page)
             await self._install_page_route(page)
+            await self.reject_redirected_url(page)
 
     async def _attach_cdp_context(self, context: BrowserContext) -> None:
         first = id(context) not in self._watched_context_ids
@@ -913,6 +923,19 @@ class _LocalPlaywrightDesktopBrowser:
             allow_private_networks=self._allow_private_networks,
             allow_loopback=self._allow_loopback,
         )
+
+    async def reject_redirected_url(self, page: Page, requested_url: str | None = None) -> None:
+        """Blank a cdp or extension page whose final URL the policy blocks, so its content is never returned."""
+        final_url = page.url
+        if self._mode == "profile" or final_url == requested_url or urlsplit(final_url).scheme not in {"http", "https"}:
+            return
+        try:
+            await self.validate_url(final_url)
+        except PlaywrightBrowserError:
+            with suppress(Exception):
+                await page.goto("about:blank")
+            msg = "Navigation was redirected to a destination blocked by the desktop browser policy."
+            raise PlaywrightBrowserError(msg) from None
 
 
 def build_desktop_browser_provider(

@@ -13,7 +13,6 @@ from mindroom.constants import (
     SILENT_SCHEDULE_NO_REPLY_TOKEN,
 )
 from mindroom.contacts.turns import contact_room
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.hooks.enrichment import render_enrichment_block
@@ -259,9 +258,9 @@ def with_silent_schedule_delivery(
     items: Sequence[EnrichmentItem],
     envelope: MessageEnvelope,
 ) -> tuple[EnrichmentItem, ...]:
-    """Append quiet-delivery guidance, as a ``persist=False`` item, only for silent schedules."""
+    """Append quiet-delivery guidance, as a ``persist=False`` item, only for silent wakes."""
     enrichment_key = "silent_schedule_delivery"
-    if envelope.source_kind != SILENT_SCHEDULE_SOURCE_KIND:
+    if not envelope.origin.silent:
         return tuple(items)
     filtered_items = tuple(item for item in items if item.key != enrichment_key)
     return (
@@ -270,7 +269,7 @@ def with_silent_schedule_delivery(
             key=enrichment_key,
             minimal_required=True,
             text=(
-                f"Return exactly {SILENT_SCHEDULE_NO_REPLY_TOKEN} when this scheduled check completes "
+                f"Return exactly {SILENT_SCHEDULE_NO_REPLY_TOKEN} when this check completes "
                 "routinely without findings. Report findings or failures normally, and do not include "
                 f"{SILENT_SCHEDULE_NO_REPLY_TOKEN} with a report."
             ),

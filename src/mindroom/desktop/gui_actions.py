@@ -78,9 +78,7 @@ async def execute_semantic_control(
         _drop_default_click_options(args)
     elif command.action in {"set_value", "select_text"}:
         args["allow_value_change"] = allow_value_change
-    if command.action in {"click_element", "scroll_element", "perform_action"}:
-        args["is_interrupted"] = is_interrupted
-    await asyncio.to_thread(executor, app_id=app_id, state_id=state_id, **args)
+    await asyncio.to_thread(executor, app_id=app_id, state_id=state_id, is_interrupted=is_interrupted, **args)
 
 
 async def execute_fallback_control(

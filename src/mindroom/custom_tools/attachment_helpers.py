@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.authorization import is_sender_allowed_for_responder
+from aiohttp import ClientError
+
+from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.contacts.turns import contact_room
 from mindroom.matrix.client_room_admin import get_room_members, resolve_room_reference
 from mindroom.matrix.projected_thread_membership import resolve_thread_root_event_id
@@ -43,13 +46,20 @@ async def requester_joined_target_room(context: ToolRuntimeContext, room_id: str
     and an agent relaying another agent's message must stay in their shared
     conversation.
     """
+    return await _requester_joined_status(context, room_id, strict=strict) is True
+
+
+async def _requester_joined_status(context: ToolRuntimeContext, room_id: str, *, strict: bool = False) -> bool | None:
+    """Check requester membership, returning None when the roster cannot be read."""
     if room_id == context.room_id and not strict:
         return True
     config = context.current_config
     if not is_human_requester_id(context.requester_id, config, context.runtime_paths):
         return False
     member_ids = await get_room_members(context.client, room_id)
-    return member_ids is not None and not member_ids.isdisjoint(
+    if member_ids is None:
+        return None
+    return not member_ids.isdisjoint(
         equivalent_requester_ids(context.requester_id, config, context.runtime_paths),
     )
 
@@ -70,6 +80,23 @@ async def room_access_allowed(
     speaks for its owner.
     ``require_membership`` (a listing across rooms) also requires the requester to be joined now, in every room.
     """
+    status = await _room_access_status(
+        context,
+        room_id,
+        contact_room_ok=contact_room_ok,
+        require_membership=require_membership,
+    )
+    return status is True
+
+
+async def _room_access_status(
+    context: ToolRuntimeContext,
+    room_id: str,
+    *,
+    contact_room_ok: bool = False,
+    require_membership: bool = False,
+) -> bool | None:
+    """Check room access, distinguishing a denial from unverified membership."""
     if not room_id:
         return False
     config = context.current_config
@@ -77,36 +104,87 @@ async def room_access_allowed(
     if contact is not None and not contact_room_ok:
         return False
     if room_id == context.room_id:
-        return not require_membership or await requester_joined_target_room(
-            context,
+        return await _requester_joined_status(context, room_id, strict=True) if require_membership else True
+    try:
+        allowed = is_sender_allowed_for_responder(
+            context.requester_id,
+            context.agent_name,
             room_id,
-            strict=True,
+            config,
+            context.runtime_paths,
+            context.require_agent_reply_memberships(),
+            require_resolved_membership=True,
         )
-    if not is_sender_allowed_for_responder(
-        context.requester_id,
-        context.agent_name,
-        room_id,
-        config,
-        context.runtime_paths,
-        context.require_agent_reply_memberships(),
-    ):
-        return False
-    if contact is None:
-        return await requester_joined_target_room(context, room_id)
-    record, side = contact
-    owner = record.party(side).owner
-    return resolve_human_requester_alias(context.requester_id, config, context.runtime_paths) == owner and (
-        not require_membership or await requester_joined_target_room(context, room_id)
-    )
+    except ReplyMembershipPendingError:
+        allowed = None
+    if allowed is not True:
+        return allowed
+    if contact is not None:
+        record, side = contact
+        owner = record.party(side).owner
+        requester_is_owner = resolve_human_requester_alias(context.requester_id, config, context.runtime_paths) == owner
+        if not require_membership or not requester_is_owner:
+            return requester_is_owner
+    return await _requester_joined_status(context, room_id)
+
+
+def _joined_room_name_candidates(context: ToolRuntimeContext, name: str) -> tuple[list[str], list[str]]:
+    """Collect exact-case and remaining case-insensitive candidates, in that order."""
+    rooms = getattr(context.client, "rooms", None)
+    if not isinstance(rooms, Mapping):
+        return [], []
+    exact: list[str] = []
+    folded: list[str] = []
+    folded_name = name.casefold()
+    for candidate_id, room in rooms.items():
+        if not isinstance(candidate_id, str) or not candidate_id.startswith("!"):
+            continue
+        names = {
+            stripped
+            for attr in ("display_name", "name")
+            if isinstance(value := getattr(room, attr, None), str) and (stripped := value.strip())
+        }
+        if any(candidate.casefold() == folded_name for candidate in names):
+            (exact if name in names else folded).append(candidate_id)
+    return exact, folded
+
+
+async def _joined_room_name_matches(context: ToolRuntimeContext, name: str, *, contact_room_ok: bool) -> list[str]:
+    """Return accessible exact matches, falling back to case-insensitive matches."""
+    # A contact turn borrows the owner's identity but must not discover their rooms.
+    try:
+        if contact_room(context.current_config, context.runtime_paths, context.room_id, context.agent_name) is not None:
+            return []
+    except (OSError, ValueError):
+        return []
+
+    for candidates in _joined_room_name_candidates(context, name):
+        matches = []
+        for candidate_id in candidates:
+            try:
+                status = await _room_access_status(context, candidate_id, contact_room_ok=contact_room_ok)
+            except (OSError, ValueError, ClientError, TimeoutError):
+                status = None
+            if status is None:
+                return []  # The failed check could hide the intended target or a name collision.
+            if status:
+                matches.append(candidate_id)
+        if matches:
+            return matches
+    return []
 
 
 async def resolve_requested_room_id(
     context: ToolRuntimeContext,
     room_id: str | None,
+    *,
+    contact_room_ok: bool = False,
 ) -> tuple[str | None, str | None]:
     """Resolve the requested room target or return a validation error.
 
-    A configured room name or an alias resolves to its room ID; anything that names no room is unknown.
+    Room IDs, aliases, and configured room keys take precedence. Otherwise match joined-room names the requester
+    may access, preferring exact case. Contact turns cannot use name lookup. Callers must still authorize access to
+    the resolved room before acting.
     """
     if room_id is None:
         return context.room_id, None
@@ -114,9 +192,19 @@ async def resolve_requested_room_id(
     if not normalized_room_id:
         return None, "room_id must be a non-empty string."
     resolved_room_id = await resolve_room_reference(context.client, normalized_room_id, context.runtime_paths)
-    if not isinstance(resolved_room_id, str):
-        return None, f"Unknown room {normalized_room_id!r}; pass a room ID, alias, or configured room name."
-    return resolved_room_id, None
+    if isinstance(resolved_room_id, str):
+        return resolved_room_id, None
+    if resolved_room_id is None and normalized_room_id not in context.current_config.managed_room_keys():
+        matches = await _joined_room_name_matches(context, normalized_room_id, contact_room_ok=contact_room_ok)
+        if len(matches) == 1:
+            return matches[0], None
+        if matches:
+            preview = ", ".join(sorted(matches)[:5]) + (", ..." if len(matches) > 5 else "")
+            return None, (
+                f"Ambiguous room name {normalized_room_id!r}; matches multiple rooms ({preview}). "
+                "Pass a room ID or alias instead."
+            )
+    return None, f"Unknown room {normalized_room_id!r}; pass a room ID, alias, or configured room name."
 
 
 def resolve_context_thread_id(

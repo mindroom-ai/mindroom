@@ -259,6 +259,7 @@ class BackgroundJob:
     # The admitted turn whose run started this job, and that turn's ingress source kind; None outside a turn.
     source_event_id: str | None = None
     source_kind: str | None = None
+    silent: bool = False
     adapter: dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -278,6 +279,15 @@ class BackgroundJob:
     reply_stop_order: int | None = None
     # The latest progress its running tool reported, as of this snapshot; live state that is never saved.
     progress: str | None = None
+
+    # LEGACY_COMPAT: Silent schedule jobs encoded quiet delivery in the source kind.
+    # Legacy format: `source_kind="silent_scheduled"` without `silent` (Last legacy release: v2026.12.166).
+    # Handling: Treat the legacy source kind as silent even without the unreleased explicit `silent` flag.
+    # Coverage: tests/test_tool_job_silent_schedules.py::test_quiet_and_visible_results_stay_with_their_own_replies[True].
+    def __post_init__(self) -> None:
+        """Legacy jobs have no silent flag; their schedule source still identifies the quiet bucket."""
+        if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+            object.__setattr__(self, "silent", True)
 
 
 def job_turn_restrictions(job: BackgroundJob) -> TurnRestrictions:
@@ -416,6 +426,7 @@ def _parse_saved_job(saved: SavedToolJob) -> BackgroundJob:
         or "adapter" not in payload
         or not isinstance(job.adapter, dict)
         or not all(isinstance(value, str | None) for value in sources)
+        or not isinstance(payload.get("silent", False), bool)
     ):
         raise ValueError(msg)
     if SOURCE_TURN_KEY in job.adapter:
@@ -675,8 +686,7 @@ def _follow_up_key(job: BackgroundJob) -> ConversationKey | None:
     owner = job.owner
     if owner.room_id is None or owner.requester_id is None:
         return None
-    silent = job.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-    return ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, silent)
+    return ConversationKey(owner.recipient, owner.room_id, owner.resolved_thread_id, owner.requester_id, job.silent)
 
 
 def _owner_bucket(key: ConversationKey) -> tuple[str, str, str | None, str]:
@@ -1342,6 +1352,7 @@ class ToolJobRuntime:
         owner: ToolExecutionIdentity,
         depth: int,
         source_kind: str | None = None,
+        silent: bool = False,
     ) -> tuple[BackgroundJob, JobClaim | None]:
         """Start a prepared *spec* as *job_id* for *owner* at *depth*, passing the live adapter reference."""
         return await self.start(
@@ -1351,6 +1362,7 @@ class ToolJobRuntime:
             kind=spec.kind,
             toolkit_name=spec.toolkit_name,
             source_kind=source_kind,
+            silent=silent,
             adapter=spec.adapter,
             owner=owner,
             operation=spec.operation,
@@ -1379,6 +1391,7 @@ class ToolJobRuntime:
         toolkit_name: str | None = None,
         source_event_id: str | None = None,
         source_kind: str | None = None,
+        silent: bool = False,
         adapter: dict[str, Any],
         owner: ToolExecutionIdentity,
         operation: _Operation,
@@ -1404,6 +1417,7 @@ class ToolJobRuntime:
                 toolkit_name=toolkit_name,
                 source_event_id=source_event_id,
                 source_kind=source_kind,
+                silent=silent,
                 # A subagent job updates this exact mapping; owns_execution verifies its identity.
                 adapter=adapter,
                 reply_id=reply_id,
@@ -1518,8 +1532,7 @@ class ToolJobRuntime:
                 [
                     await self._snapshot(entry)
                     for entry in _active_parent_entries(entries.values(), include)
-                    if (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) == key.silent
-                    and self._grant(entry.job) == "allowed"
+                    if entry.job.silent == key.silent and self._grant(entry.job) == "allowed"
                 ],
             )
 
@@ -2111,7 +2124,7 @@ class ToolJobRuntime:
             has_active = False
             ended: list[BackgroundJob] = []
             for entry in self._by_conversation.get(_owner_bucket(key), {}).values():
-                if (entry.job.source_kind == SILENT_SCHEDULE_SOURCE_KIND) != key.silent:
+                if entry.job.silent != key.silent:
                     continue
                 status = entry.job.status
                 if status == "awaiting_approval":

@@ -407,7 +407,7 @@ _SIGNATURES = {
         "runtime_attachment_ids, runtime_media_attachments, hooks, correlation_id, message_received_depth, "
         "orchestrator, tool_function_filter, persona, membership, membership_turn_id, source_kind, config_provider, "
         "cli_approval_handler, hook_source, tool_output_paths, tool_calls_shown, turn_id, parent_turn_id, "
-        "fork_parent_scopes, automation_origin, *, turn_restrictions)"
+        "fork_parent_scopes, automation_origin, *, silent, turn_restrictions)"
     ),
     "ToolValue": "(*, content, structured_content, images, audios, videos, files)",
     "Toolkit": "(*, name, tools, instructions)",
@@ -428,7 +428,7 @@ _SIGNATURES = {
     "WorkerServiceState": "(state, port, exit_code)",
     "TurnOrigin": (
         "(transport_sender_id, requester_id, sender_entity_name, requester_entity_name, sender_kind, requester_kind, "
-        "intent, source_kind, trust, acts_for_requester, automation_origin, restrictions)"
+        "intent, source_kind, trust, acts_for_requester, automation_origin, restrictions, silent)"
     ),
     "atlassian_connection_oauth_provider": "(connection)",
     "automation": "(name, *, requires_file_memory)",
@@ -825,7 +825,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 55), "9adb936282f6060c84f46e46c90f079c64881cbe40544ea9c533853d255957a2")
+_PINNED_VERSION = ((1, 56), "5605ef41a0c2d5fecbe88c0a01f3b4467398fca8cc74d673a6c654f408077972")
 
 
 def _is_enum(obj: object) -> bool:
@@ -1101,6 +1101,7 @@ async def test_resolve_accessible_room_id_respects_contact_room_ok(tmp_path: Pat
             "!contact:example.com": ("@member:example.com",),
         },
     )
+    ctx.client.rooms["!contact:example.com"].display_name = "Contact Room"
     record = MagicMock()
     record.party.return_value.owner = "@member:example.com"
 
@@ -1115,6 +1116,10 @@ async def test_resolve_accessible_room_id_respects_contact_room_ok(tmp_path: Pat
             "Not authorized to access the target room.",
         )
         assert await plugin_api.resolve_accessible_room_id(ctx, "!contact:example.com", contact_room_ok=True) == (
+            "!contact:example.com",
+            None,
+        )
+        assert await plugin_api.resolve_accessible_room_id(ctx, "Contact Room", contact_room_ok=True) == (
             "!contact:example.com",
             None,
         )

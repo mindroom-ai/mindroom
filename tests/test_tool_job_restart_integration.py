@@ -276,7 +276,7 @@ async def test_crash_after_checkpoint_preserves_mid_turn_consumption_across_rest
     )
     paths = _runtime_paths(tmp_path)
     message_context = replace(_delegate_runtime_context(config, paths), source_kind=MESSAGE_SOURCE_KIND)
-    scheduled_context = replace(message_context, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    scheduled_context = replace(message_context, source_kind=SILENT_SCHEDULE_SOURCE_KIND, silent=True)
     owner = message_context.execution_identity
     assert owner is not None
     assert owner.room_id is not None

@@ -177,7 +177,7 @@ class ThreadMoveTools(Toolkit):
         The original thread gets a link to the copy and is marked resolved.
 
         Args:
-            room_id: Target room ID, alias, or configured room name.
+            room_id: Target room ID, alias, configured room key, or joined-room display name.
             thread_id: Thread root or reply event ID in the current room.
                 Omit to move the active thread.
 
