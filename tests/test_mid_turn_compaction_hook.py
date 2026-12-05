@@ -9,6 +9,7 @@ import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, SendRequest
 from mindroom.agent_loop.run import run_agent
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history import mid_turn_compaction
 from mindroom.history.context_gauge import context_gauge
@@ -17,13 +18,20 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
+from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, TurnCompleted
+from mindroom.llm.usage import MessageMetrics
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.providers import registry as provider_registry
 from mindroom.providers.openai.responses_wire import ResponsesWire, _responses_replay, responses_request_kwargs
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline.wrapped import WrappedProvider
+from mindroom.run_storage import RunStorage
+from mindroom.session_storage.agent_storage import create_session_storage
+from mindroom.tool_system.runtime_context import live_config_context
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
@@ -48,6 +56,7 @@ if TYPE_CHECKING:
     from mindroom.history.summarizer import Summarizer, SummaryModel
     from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelProvider, StreamEvent
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _NATIVE = NativeCompactionReplay(route="test-route", threshold=2000)
 _RESPONSES_WIRE = ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions="")
@@ -223,6 +232,259 @@ def _run_local_hook(
         turn_recorder=None,
         compact_context_available=compact_context_available,
     )
+
+
+def _reloaded_compaction_config(config: Config, change: str) -> Config:
+    reloaded = config.model_copy(deep=True)
+    if change == "remove-alias":
+        del reloaded.models["local"]
+        return reloaded
+    if change == "retag-active":
+        reloaded.models["local"].tags = ["local"]
+        return reloaded
+    if change in {"replace-without-window", "inherit-runtime-window"}:
+        reloaded.models["local"].context_window = None
+    else:
+        reloaded.models["local"].context_window = (
+            48_000 if change in {"local-fold", "scoped-fold", "explicit-window"} else 8_000
+        )
+    if change not in {"explicit-window", "inherit-runtime-window"}:
+        reloaded.models["local"].id = "new-primary"
+    reloaded.models["backup"].id = "new-backup"
+    if change == "disable":
+        reloaded.defaults.compaction = CompactionConfig(enabled=False, reserve_tokens=500)
+    if change == "ad-hoc-team":
+        reloaded.models["emergency"] = ModelConfig(provider="openai", id="team-backup", context_window=48_000)
+        reloaded.defaults.compaction = CompactionConfig(reserve_tokens=500, fallback_model="emergency")
+    if change.startswith("deny-"):
+        reloaded.agents["test_agent"].allow_ai_tags = ["local"]
+    return reloaded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "local-fold",
+        "scoped-fold",
+        "enable",
+        "disable",
+        "remove-alias",
+        "explicit-window",
+        "replace-without-window",
+        "inherit-runtime-window",
+        "retag-active",
+        "ad-hoc-team",
+        "deny-local-fold",
+        "deny-scoped-fold",
+    ],
+)
+async def test_mid_turn_fold_resolves_the_reloaded_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Reload during a tool call, before the next request needs a fold."""
+    window = {
+        "enable": None,
+        "explicit-window": 48_000,
+        "inherit-runtime-window": None,
+        "retag-active": None,
+    }.get(change, 8_000)
+    uses_pinned_window = change in {"explicit-window", "inherit-runtime-window", "retag-active"}
+    compaction = CompactionConfig(
+        reserve_tokens=500,
+        fallback_model="backup",
+        replay_window_tokens=8_000 if change == "enable" else None,
+    )
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=compaction,
+        models={
+            "default": ModelConfig(provider="openai", id="reply"),
+            "local": ModelConfig(provider="openai", id="old-primary", context_window=window, tags=["cloud"]),
+            "backup": ModelConfig(provider="openai", id="old-backup", context_window=48_000),
+        },
+    )
+    reloaded = _reloaded_compaction_config(config, change)
+    current = config
+
+    def reload_config() -> str:
+        """Publish the new config and produce a tool result large enough to fold."""
+        nonlocal current
+        current = reloaded
+        return probe()
+
+    refused = ModelSafeguardRefusal(provider="fake", usage=MessageMetrics())
+    primary, backup = summary_model(refused), summary_model(default="BACKUP SUMMARY")
+    built: list[str] = []
+
+    def build_adapter(
+        model_config: ModelConfig,
+        _config: Config,
+        _paths: RuntimePaths,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        assert execution_identity is None
+        built.append(model_config.id)
+        return primary if model_config.id.endswith("primary") else backup
+
+    monkeypatch.setattr(provider_registry, "_build_adapter", build_adapter)
+    model = ScriptedModel([calls(tool_call("reload_config", "reload")), answer("done")])
+    scope = replace(TEST_AGENT_SCOPE, scope_id="synthetic") if change == "explicit-window" else TEST_AGENT_SCOPE
+    if change == "ad-hoc-team":
+        scope = HistoryScope(kind="team", scope_id="ad-hoc")
+    settings = config.resolve_scope(None if change == "ad-hoc-team" else "test_agent").history_settings
+    inputs = resolve_history_preparation_inputs(
+        config=config,
+        history_settings=settings,
+        active_model_name="local",
+        active_context_window=8_000 if uses_pinned_window else None,
+    )
+    storage = replay = None
+    if change in {"scoped-fold", "deny-scoped-fold"}:
+        store = create_session_storage("test_agent", config, paths, execution_identity=None)
+        storage = RunStorage(store=store, session=_session("session-1"), scope=scope)
+        replay = ResolvedReplayPlan(mode="configured", estimated_tokens=0, add_history_to_context=True)
+    hook = mid_turn_compaction_hook(
+        config=config,
+        runtime_paths=paths,
+        scope=scope,
+        model_name="local",
+        model=model,
+        history_settings=settings,
+        storage=storage,
+        replay_plan=replay,
+        prompt_id=None,
+        lifecycle=None,
+        turn_recorder=None,
+        inputs=inputs,
+    )
+    with live_config_context(lambda: current), agent_ai_policy_scope(config, "test_agent"):
+        _, record = await collect(
+            run_agent(
+                spec(model, toolkit(reload_config)),
+                [Message(role="user", content="Do the task")],
+                ctx=context(),
+                hooks=LoopHooks(before_request=(hook,)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    summaries = [message.content for message in model.requests[1].messages if is_compaction_summary(message)]
+    assert record.content == "done"
+    if change in {"disable", "remove-alias", "replace-without-window"} or change.startswith("deny-"):
+        assert not built
+        assert not summaries
+    else:
+        assert built == [
+            "old-primary" if uses_pinned_window else "new-primary",
+            {"ad-hoc-team": "team-backup", "retag-active": "old-backup"}.get(change, "new-backup"),
+        ]
+        assert len(primary.requests) == 1
+        assert backup.requests
+        assert "BACKUP SUMMARY" in str(summaries)
+
+
+@pytest.mark.asyncio
+async def test_failed_automatic_compaction_retries_after_config_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed fold is not retried until the operator reloads the repaired summary route."""
+    config, paths = _small_window_config(tmp_path)
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["summary"].id = "repaired-summary"
+    current = config
+
+    def reload_config() -> str:
+        """Publish a working summary route after another request on the broken config."""
+        nonlocal current
+        current = reloaded
+        return "Reloaded."
+
+    broken = summary_model(RuntimeError("summary model unavailable"), default=None)
+    repaired = summary_model(default="REPAIRED SUMMARY")
+    summaries = {config.models["summary"].id: broken, "repaired-summary": repaired}
+
+    def build_provider(cfg: Config, _paths: RuntimePaths, name: str) -> ModelProvider:
+        return summaries[cfg.models[name].id]
+
+    monkeypatch.setattr(provider_registry, "build_model_provider", build_provider)
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "first")),
+            calls(tool_call("probe", "second")),
+            calls(tool_call("reload_config", "reload")),
+            answer("Done."),
+        ],
+    )
+    hook = _run_local_hook(config, paths, model)
+    with live_config_context(lambda: current):
+        _, record = await collect(
+            run_agent(
+                spec(model, toolkit(probe, reload_config)),
+                [Message(role="user", content="Do the task")],
+                ctx=context(),
+                hooks=LoopHooks(before_request=(hook,)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    assert record.content == "Done."
+    assert len(broken.requests) == 1
+    assert len(repaired.requests) == 1
+    assert not any(is_compaction_summary(message) for request in model.requests[:-1] for message in request.messages)
+    [summary] = [message for message in model.requests[-1].messages if is_compaction_summary(message)]
+    assert "REPAIRED SUMMARY" in summary.get_content_string()
+
+
+def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
+    """A replacement reply route's declared window cannot shrink the pinned provider's replay budget."""
+    config, paths = _make_config(
+        tmp_path,
+        defaults_compaction=CompactionConfig(model="summary", replay_window_tokens=32_000, reserve_tokens=500),
+        models={
+            "default": ModelConfig(provider="openai", id="reply"),
+            "summary": ModelConfig(provider="openai", id="summary", context_window=48_000),
+        },
+    )
+    compaction = mid_turn_compaction._MidTurnCompaction(
+        config=config,
+        runtime_paths=paths,
+        scope=TEST_AGENT_SCOPE,
+        model=ScriptedModel([]),
+        model_name="default",
+        initial_inputs=resolve_history_preparation_inputs(
+            config=config,
+            history_settings=config.resolve_scope("test_agent").history_settings,
+            active_model_name="default",
+        ),
+        storage=None,
+        replay_plan=None,
+        prompt_id=None,
+        lifecycle=None,
+        turn_recorder=None,
+        allow_tool_output_pruning=False,
+        pruned_tool_output_version=0,
+    )
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["default"] = ModelConfig(provider="openai", id="smaller-reply", context_window=8_000)
+    reloaded.models["summary"].context_window = 16_000
+
+    with live_config_context(lambda: reloaded):
+        policy = compaction.resolve_live_policy()
+
+    assert policy is not None
+    assert policy.config is reloaded
+    plan = policy.inputs.execution_plan
+    assert plan.active_context_window is None
+    assert plan.replay_window_tokens == 32_000
+    assert plan.limit_tokens == plan.fit_limit_tokens == 31_500
+    assert plan.compaction_context_window == 16_000
 
 
 @pytest.mark.asyncio

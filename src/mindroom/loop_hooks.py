@@ -27,8 +27,9 @@ from mindroom import ai_runtime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
 from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
-from mindroom.ai_policy import restricted_ai_policy_scope
+from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
+from mindroom.config.models import ModelTable
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
@@ -53,6 +54,7 @@ from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
+from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 
@@ -237,6 +239,22 @@ def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     )
 
 
+def _pinned_models_with_live_policy(pinned: Config, live: Config) -> Config:
+    """Apply live tags only to matching destinations, without changing pinned routes or fallbacks."""
+    models = {
+        name: model.model_copy(
+            update={
+                "tags": list(live_model.tags)
+                if (live_model := live.models.get(name)) is not None
+                and live_model.configured_destination() == model.configured_destination()
+                else [],
+            },
+        )
+        for name, model in pinned.models.items()
+    }
+    return pinned.model_copy(update={"ai_policy": live.ai_policy, "models": ModelTable(models)})
+
+
 def _loop_hooks(
     turn: HookTurn,
     *,
@@ -278,24 +296,23 @@ def _loop_hooks(
     if participation is not None:
 
         async def judgment_model() -> ModelProvider:
-            return await asyncio.to_thread(
-                provider_registry.build_model_provider,
-                turn.config,
-                turn.runtime_paths,
-                turn.model_name,
-                execution_identity=turn.execution_identity,
-                purpose="judgment",
-            )
+            live = live_runtime_config() or turn.config
+            with refresh_active_ai_policy_scope(live):
+                if not live.ai_policy and restricted_ai_policy_scope() is None:
+                    return model
+                policy_config = (
+                    turn.config if live is turn.config else _pinned_models_with_live_policy(turn.config, live)
+                )
+                return await asyncio.to_thread(
+                    provider_registry.build_model_provider,
+                    policy_config,
+                    turn.runtime_paths,
+                    turn.model_name,
+                    execution_identity=turn.execution_identity,
+                    purpose="judgment",
+                )
 
-        before_request.append(
-            participation_hook(
-                participation,
-                model,
-                judgment_model=judgment_model
-                if turn.config.ai_policy or restricted_ai_policy_scope() is not None
-                else None,
-            ),
-        )
+        before_request.append(participation_hook(participation, model, judgment_model=judgment_model))
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
     before_request.extend(before_compaction)

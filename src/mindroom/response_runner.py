@@ -78,7 +78,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.participation import ParticipationGate
-from mindroom.participation_judgment import create_participation_decider
+from mindroom.participation_judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, Segment
@@ -285,6 +285,7 @@ def _mid_turn_for_request(
     runtime_paths: RuntimePaths,
     *,
     on_defer: Callable[[str, str], Awaitable[None]] | None,
+    config_provider: Callable[[], Config] | None = None,
 ) -> MidTurnGate | None:
     """Treat deferred attachment registration as incomplete judgment context too."""
     has_media = request.has_media
@@ -295,6 +296,7 @@ def _mid_turn_for_request(
         prompt=request.prompt,
         has_media=has_media,
         on_defer=on_defer,
+        config_provider=config_provider,
     )
     if gate is None:
         return None
@@ -310,22 +312,31 @@ def _participation_for_request(
     request: ResponseRequest,
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    config_provider: Callable[[], Config] | None = None,
 ) -> ParticipationGate | None:
     """Own one participation decision from locked preparation through delivery."""
-    if request.participation is None:
+    initial_participation = request.participation
+    if initial_participation is None:
         return None
+    agent_name = request.response_envelope.agent_name
     gate = ParticipationGate(
-        instructions=request.participation.instructions,
+        instructions=initial_participation.instructions,
         on_approved=request.on_participation_approved,
     )
+    if config_provider is not None:
+        gate.is_enabled = lambda: (
+            live_participation_settings(initial_participation, config, config_provider(), agent_name) is not None
+        )
     if request.existing_event_id is not None:
         gate.approve_existing_response()
     else:
         gate.decider = create_participation_decider(
-            request.participation,
+            initial_participation,
             config,
             runtime_paths,
-            agent_name=request.response_envelope.agent_name,
+            agent_name=agent_name,
+            config_provider=config_provider,
         )
     return gate
 
@@ -616,6 +627,7 @@ class ResponseRunner:
             self.deps.runtime_paths,
             # A contact turn shows only its 👀, never a deferral's reaction on the other side's message.
             on_defer=None if request.contact is not None else acknowledge_deferred,
+            config_provider=lambda: self.deps.runtime.config,
         )
 
     async def _run_locked_response_lifecycle(
@@ -2764,7 +2776,12 @@ class ResponseRunner:
                 participation=(
                     None
                     if request.disposition and request.disposition.fixed_reply
-                    else _participation_for_request(request, self.deps.runtime.config, self.deps.runtime_paths)
+                    else _participation_for_request(
+                        request,
+                        self.deps.runtime.config,
+                        self.deps.runtime_paths,
+                        config_provider=lambda: self.deps.runtime.config,
+                    )
                 ),
             ),
         )

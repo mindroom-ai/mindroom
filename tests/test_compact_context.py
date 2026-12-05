@@ -1376,3 +1376,41 @@ async def test_compact_context_under_run_context_without_compaction_requests_fal
 
     assert result.value == COMPACT_CONTEXT_SUCCESS
     assert has_queued_force_compaction(storage, "session-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_turn", [True, False], ids=["in-memory", "durable"])
+@pytest.mark.parametrize("agent_removed", [False, True], ids=["retained", "removed"])
+async def test_compact_context_validates_against_live_config(
+    tmp_path: Path,
+    *,
+    same_turn: bool,
+    agent_removed: bool,
+) -> None:
+    """A reload may supply the missing window, but only a still-configured agent can compact."""
+    config, paths = _make_config(tmp_path, context_window=None)
+    live, _ = _make_config(tmp_path)
+    if agent_removed:
+        del live.agents["test_agent"]
+    identity = _execution_identity()
+    tool = CompactContextTools("test_agent", config, paths, identity)
+    [function] = adapt_toolkit(tool, key="compact_context").functions
+    requests: dict[HistoryScope, str | None] | None = {} if same_turn else None
+    call = ToolCallContext(run_id="run-1", session_id="session-1", user_id=None, compaction_requests=requests)
+    runtime = replace(_member_runtime_context(config, paths), config_provider=lambda: live)
+
+    with tool_runtime_context(runtime):
+        result = await run_tool_call(function, {"focus": "Keep the result"}, call, middleware=())
+
+    if agent_removed:
+        assert (
+            result.value == "Error: Compaction is unavailable for this scope because the agent is no longer configured."
+        )
+        assert not requests
+    elif same_turn:
+        assert requests == {_AGENT_SCOPE: "Keep the result"}
+        assert result.value == "Compaction will run now before the next model request in this scope."
+    else:
+        assert result.value == COMPACT_CONTEXT_SUCCESS
+        storage = create_session_storage("test_agent", live, paths, execution_identity=identity)
+        assert has_queued_force_compaction(storage, "session-1")

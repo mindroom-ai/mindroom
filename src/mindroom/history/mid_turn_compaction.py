@@ -9,12 +9,19 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
-from mindroom.constants import AI_RUN_METADATA_KEY, PRIOR_USAGE_BY_RUN_METADATA_KEY, PRIOR_USAGE_RUN_METADATA_KEY
+from mindroom.ai_policy import refresh_active_ai_policy_scope
+from mindroom.constants import (
+    AI_RUN_METADATA_KEY,
+    PRIOR_USAGE_BY_RUN_METADATA_KEY,
+    PRIOR_USAGE_RUN_METADATA_KEY,
+    ROUTER_AGENT_NAME,
+)
 from mindroom.helper_usage import get_helper_usage_owner
 from mindroom.history.compaction import (
     ConversationChangedError,
@@ -60,6 +67,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
+from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
 
 if TYPE_CHECKING:
@@ -70,6 +78,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestSize, RequestSizer
+    from mindroom.history.summarizer import Summarizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
@@ -113,7 +122,8 @@ class _MidTurnCompaction:
     runtime_paths: RuntimePaths
     scope: HistoryScope
     model: ModelProvider
-    policy: _Policy | None
+    model_name: str
+    initial_inputs: HistoryPreparationInputs
     storage: RunStorage | None
     replay_plan: ResolvedReplayPlan | None
     prompt_id: str | None
@@ -123,9 +133,89 @@ class _MidTurnCompaction:
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
     compact_context_available: bool = False
-    # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
-    # approval resume builds a new hook, so it may try once more.
-    stopped: bool = False
+    # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
+    stopped_config: Config | None = None
+    _live: tuple[Config, _Policy | None] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._live = self.config, self._policy_for(self.initial_inputs, self.config)
+
+    @cached_property
+    def _sizer(self) -> RequestSizer:
+        # Usage anchoring must match the provider that sent the turn's requests, not a reloaded model route.
+        return request_sizer(self.model, self.config, self.model_name)
+
+    def _policy_for(self, inputs: HistoryPreparationInputs, config: Config) -> _Policy | None:
+        plan = inputs.execution_plan
+        if not plan.text_compaction_available:
+            return None
+        return _Policy(
+            inputs=inputs,
+            config=config,
+            reloaded=config is not self.config,
+            limit=plan.limit_tokens,
+            fit_limit=plan.fit_limit_tokens,
+            sizer=self._sizer,
+        )
+
+    def resolve_live_policy(self) -> _Policy | None:
+        """Keep the helper's model and policy together for one request, resolving again only on reload."""
+        config = live_runtime_config() or self.config
+        cached_config, cached_policy = self._live
+        if config is cached_config:
+            return cached_policy
+
+        if config is self.config:
+            policy = self._policy_for(self.initial_inputs, config)
+        else:
+            scope_id = self.scope.scope_id
+            settings = self.initial_inputs.history_settings
+            if self.scope.kind == "team":
+                settings = config.resolve_scope(config.configured_team_name(scope_id)).history_settings
+            elif scope_id == ROUTER_AGENT_NAME or scope_id in config.agents:
+                settings = config.resolve_scope(scope_id).history_settings
+            inputs = resolve_history_preparation_inputs(
+                config=config,
+                history_settings=settings,
+                active_model_name=self.model_name,
+                # The reply provider did not change. Only the summary model gets its window from live config.
+                active_context_window=self.initial_inputs.execution_plan.active_context_window,
+                pin_active_context_window=True,
+            )
+            name = inputs.execution_plan.compaction_model_name
+            # A removed model cannot summarize, and a replacement cannot inherit the pinned provider's window.
+            model = config.models.get(name)
+            pinned = self.config.models.get(name)
+            has_summary_window = model is not None and (
+                model.context_window is not None
+                or (pinned is not None and model.configured_destination() == pinned.configured_destination())
+            )
+            policy = self._policy_for(inputs, config) if has_summary_window else None
+        self._live = config, policy
+        return policy
+
+    def load_summarizer(
+        self,
+        inputs: HistoryPreparationInputs,
+        *,
+        config: Config,
+        session_id: str,
+        scope: HistoryScope,
+        on_usage: SummaryUsageRecorder | None,
+        focus: str | None,
+    ) -> Summarizer:
+        """Build both summary providers under this turn's live principal caps."""
+        with refresh_active_ai_policy_scope(config):
+            return load_summarizer(
+                inputs.execution_plan,
+                inputs.history_settings,
+                config=config,
+                runtime_paths=self.runtime_paths,
+                session_id=session_id,
+                scope=scope,
+                on_usage=on_usage,
+                focus=focus,
+            )
 
     def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
         # A member's compact_context call compacts the team leader's request, not its own.
@@ -211,30 +301,20 @@ def mid_turn_compaction_hook(
 
     A fold lands in the scope of ``storage`` when the run's requests replay its stored history under ``replay_plan``;
     ``lifecycle`` shows the fold through the reply's notices and ``turn_recorder`` records the folded calls for an
-    interrupted record. Resolves compaction policy and sizer once for the run attempt.
+    interrupted record. Refreshes the compaction policy after a config reload without changing the request sizer.
     """
     resolved = inputs or resolve_history_preparation_inputs(
         config=config,
         history_settings=history_settings,
         active_model_name=model_name,
     )
-    plan = resolved.execution_plan
-    policy = (
-        _Policy(
-            inputs=resolved,
-            limit=plan.limit_tokens,
-            fit_limit=plan.fit_limit_tokens,
-            sizer=request_sizer(model, config, plan.active_model_name or model_name),
-        )
-        if plan.text_compaction_available
-        else None
-    )
     compaction = _MidTurnCompaction(
         config=config,
         runtime_paths=runtime_paths,
         scope=scope,
         model=model,
-        policy=policy,
+        model_name=resolved.execution_plan.active_model_name or model_name,
+        initial_inputs=resolved,
         storage=storage,
         replay_plan=replay_plan,
         prompt_id=prompt_id,
@@ -282,6 +362,8 @@ class _Policy:
     """The resolved compaction plan and request limit for one model request."""
 
     inputs: HistoryPreparationInputs
+    config: Config
+    reloaded: bool
     limit: int | None
     # The model's own window minus the reserve; a rewritten request over it would fail at the provider.
     fit_limit: int | None
@@ -340,6 +422,7 @@ async def _size_request_if_compaction_due(
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
+    policy = compaction.resolve_live_policy()
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
@@ -347,7 +430,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
     requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
-    if (compaction.stopped and not requested) or (policy := compaction.policy) is None:
+    if policy is None or (compaction.stopped_config is policy.config and not requested):
         return
     if not requested and (not policy.inputs.execution_plan.automatic_compaction or policy.limit is None):
         return
@@ -381,9 +464,9 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         # Stale basis or rejected append is transient: another writer changed the scope, so a later request can retry.
         return
     if fold is None:
-        # A failed manual compact_context tool request must not disable automatic mid-turn compaction for the run.
+        # A failed manual compact_context request must not stop automatic compaction.
         if not requested:
-            compaction.stopped = True
+            compaction.stopped_config = policy.config
         return
     await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
 
@@ -415,7 +498,10 @@ async def _finish_fold(
             "Compacted request still exceeds the replay window; not compacting again",
             run_id=state.record.run_id,
         )
-        compaction.stopped = True
+        compaction.stopped_config = policy.config
+    else:
+        # A manual fold that brings the request under budget re-enables automatic compaction.
+        compaction.stopped_config = None
 
 
 async def _prune_before_fold(
@@ -503,7 +589,8 @@ def _disable_native_compaction(state: LoopState, *, requested: bool, client_trig
 
 def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, *, prompt_kept: bool) -> SummaryFork | None:
     plan = policy.inputs.execution_plan
-    if plan.compaction_context_window is None:
+    # A warm fork would send on the turn-start provider, even if the live model has the same identity.
+    if policy.reloaded or plan.compaction_context_window is None:
         return None
     return SummaryFork(
         sizer=policy.sizer,
@@ -550,11 +637,9 @@ async def _summarize(
                 *_snapshots(record, layout, inputs),
             ]
             summary, summary_model = await summarize_runs(
-                load_summarizer(
-                    inputs.execution_plan,
-                    inputs.history_settings,
-                    config=compaction.config,
-                    runtime_paths=compaction.runtime_paths,
+                compaction.load_summarizer(
+                    inputs,
+                    config=policy.config,
                     session_id=record.session_id or "",
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
@@ -654,6 +739,8 @@ async def _select_scope_fold_fork(
     run_id: str,
 ) -> SummaryFork | None:
     """Return the warm summary fork when the live history still matches ``basis``, else log the fallback."""
+    if policy.reloaded:
+        return None
     basis_matches = await asyncio.to_thread(
         holds_fold_basis,
         layout.history,
@@ -756,11 +843,9 @@ async def _compact_scope(
                 basis=basis,
                 fold=fold,
                 snapshots=snapshots,
-                summarizer=load_summarizer(
-                    plan,
-                    inputs.history_settings,
-                    config=compaction.config,
-                    runtime_paths=compaction.runtime_paths,
+                summarizer=compaction.load_summarizer(
+                    inputs,
+                    config=policy.config,
                     session_id=session.session_id,
                     scope=scope,
                     focus=focus,

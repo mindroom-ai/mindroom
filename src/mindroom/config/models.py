@@ -1244,6 +1244,10 @@ class ModelConfig(BaseModel):
             raise ValueError(msg)
         return self
 
+    def configured_destination(self) -> tuple[object, ...]:
+        """Return the settings that identify this provider destination, excluding metadata and fallbacks."""
+        return self.provider, self.id, self.api, self.host, self.api_key, self.extra_kwargs
+
     def configured_api_key(self) -> str | None:
         """Return the key set through ``api_key`` or ``extra_kwargs.api_key``, if any."""
         return self.api_key or (self.extra_kwargs or {}).get("api_key")

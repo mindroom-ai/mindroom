@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.attachments.storage import (
     AttachmentRecord,
     format_attachment_annotation,
@@ -28,14 +30,16 @@ from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.hooks.enrichment import render_transient_context
 from mindroom.judgment.observation import bind_judgment_observer
+from mindroom.judgment.state import JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
-from mindroom.participation import ParticipationGate
+from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.participation_hook import participation_hook
 from mindroom.participation_judgment import create_participation_decider
+from mindroom.providers import registry as provider_registry
 from mindroom.tool_system.events import ToolTraceEntry
 from tests.agent_loop.helpers import collect, context, spec
 from tests.conftest import install_model_providers, test_runtime_paths
@@ -356,6 +360,110 @@ async def test_dedicated_llm_uses_same_gate_without_calling_reply_model_for_deci
     assert request.tool_choice == "none"
     assert "Private system prompt" not in str(request.messages)
     assert "Offer technical help." in str(request.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["model-id", "remove-backend", "remove-agent", "disable", "narrow-caps", "initially-unconfigured"],
+)
+async def test_configured_participation_judge_uses_live_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A gate with a config provider resolves its judge at decision time, even if initially unconfigured."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper", "participation": {}}},
+            "models": {"cheap": {"provider": "synthetic", "id": "old-judge", "tags": ["cloud"]}},
+            "judgments": {"default": {"provider": "llm", "model": "cheap"}},
+        },
+    )
+    persist_entity_accounts(config, paths)
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["cheap"].id = "new-judge"
+    reloaded.agents["helper"].display_name = "Reloaded Helper"
+    if change == "remove-backend":
+        reloaded.judgments.clear()
+    elif change == "remove-agent":
+        del reloaded.agents["helper"]
+    elif change == "disable":
+        reloaded.agents["helper"].participation = ParticipationConfig(enabled=False)
+    elif change == "narrow-caps":
+        reloaded.agents["helper"].allow_ai_tags = ["local"]
+    elif change == "initially-unconfigured":
+        config.judgments.clear()
+    current = config
+    judge = ScriptedModel([answer('{"decision": true}')])
+    build = Mock(return_value=judge)
+    monkeypatch.setattr(provider_registry, "_build_adapter", build)
+    with agent_ai_policy_scope(config, "helper"):
+        decide = create_participation_decider(
+            ParticipationConfig(),
+            config,
+            paths,
+            agent_name="helper",
+            config_provider=lambda: current,
+        )
+    current = reloaded
+
+    assert decide is not None
+    outcome = await decide((JudgmentMessage("user", "Any ideas?"),))
+    if change in {"model-id", "initially-unconfigured", "remove-agent"}:
+        assert isinstance(outcome, ParticipationDecision)
+        assert outcome.action == "respond"
+        [adapter_call] = build.call_args_list
+        assert adapter_call.args[0].id == "new-judge"
+        assert len(judge.requests) == 1
+        display_name = "Helper" if change == "remove-agent" else "Reloaded Helper"
+        assert f"The assistant is {display_name}." in str(judge.requests[0].messages)
+    else:
+        expected = {
+            "disable": ParticipationDecision(action="error", reason="participation_disabled"),
+            "narrow-caps": "policy_blocked",
+            "remove-backend": "no_judgment_backend",
+        }
+        assert outcome == expected[change]
+        build.assert_not_called()
+        assert not judge.requests
+
+
+@pytest.mark.asyncio
+async def test_participation_judge_uses_live_alias_threshold_and_instructions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The effective participation settings are resolved again, including inherited defaults."""
+    paths = replace(test_runtime_paths(tmp_path), process_env={"TYPESAFE_API_KEY": "test-secret"})
+    initial = ParticipationConfig(judgment="disabled", threshold=0.5, instructions="Old guidance.")
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper"}},
+            "defaults": {"participation": initial},
+            "judgments": {"strict": {"provider": "typesafe"}},
+        },
+    )
+    persist_entity_accounts(config, paths)
+    current = config
+    decider = create_participation_decider(initial, config, paths, agent_name="helper", config_provider=lambda: current)
+    assert decider is not None
+
+    async def post(_client: JudgmentClient, body: bytes) -> bytes:
+        assert b"Live guidance." in body
+        assert b"Old guidance." not in body
+        return _response(0.75)
+
+    install_judgment_post(monkeypatch, post)
+    current = config.model_copy(deep=True)
+    current.defaults.participation = ParticipationConfig(
+        judgment="strict",
+        threshold=0.8,
+        instructions="Live guidance.",
+    )
+    outcome = await decider((JudgmentMessage("user", "Any ideas?"),))
+    assert outcome == ParticipationDecision(action="stay_silent", reason="judgment_backend=typesafe;decision=False")
 
 
 @pytest.mark.asyncio
