@@ -53,7 +53,7 @@ def _media_list[T](decode: Callable[[Mapping[str, Any]], T], items: list[Mapping
     return [decode(item) for item in items]
 
 
-def _is_parent_steering_message(message: Message) -> bool:
+def is_parent_steering_message(message: Message) -> bool:
     """Return whether this input was sent by the parent of a delegated turn."""
     return message.meta.parent_steering
 
@@ -79,7 +79,7 @@ def is_continuation_notice(message: Message) -> bool:
 
 def is_consumable_runtime_event(message: Message) -> bool:
     """Return whether the runtime sent a one-shot event, rather than standing context or live queue state."""
-    return message.meta.runtime_event is not None or _is_parent_steering_message(message)
+    return message.meta.runtime_event is not None or is_parent_steering_message(message)
 
 
 def wake_prompt_event(meta: MessageMeta | None) -> Literal["wake"] | None:
@@ -429,6 +429,7 @@ __all__ = [
     "is_continuation_notice",
     "is_media_follow_up",
     "is_own_model_message",
+    "is_parent_steering_message",
     "is_queued_notice_message",
     "is_standing_turn_context",
     "media_items",

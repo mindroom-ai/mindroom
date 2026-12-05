@@ -23,7 +23,7 @@ from mindroom.history.interrupted_replay import _is_turn_input
 from mindroom.history.mid_turn_compaction import _current_prompt
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.llm.events import RunFinished
-from mindroom.llm.messages import Message, MessageMeta, _is_parent_steering_message
+from mindroom.llm.messages import Message, MessageMeta, is_parent_steering_message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.tool_jobs.execution import wait_mode
 from mindroom.tool_jobs.execution_authority import JobTool
@@ -106,7 +106,7 @@ async def test_steer_during_tool_batch_appends_after_results(tmp_path: Path, mon
             assert second.messages[: len(first.messages)] == first.messages
             tool_result, steer = second.messages[-2:]
             assert (tool_result.role, tool_result.content) == ("tool", "Partial report")
-            assert _is_parent_steering_message(steer)
+            assert is_parent_steering_message(steer)
             assert str(steer.content).startswith("[PARENT STEERING UPDATE from leader]\nAdd summary\n\n")
             assert "secret-token-123" not in str(steer.content)
             events = _audit_events(tmp_path)
@@ -184,7 +184,7 @@ async def test_unread_steering_triggers_compaction_without_being_folded(
     assert model.request_tokens(compacted) <= budget
     assert is_compaction_summary(compacted.messages[-2])
     assert [
-        message for message in compacted.messages if message.role == "tool" or _is_parent_steering_message(message)
+        message for message in compacted.messages if message.role == "tool" or is_parent_steering_message(message)
     ] == [unread]
     (summary_request,) = summary.requests
     transcript = "\n".join(message.get_content_string() for message in summary_request.messages)
@@ -285,7 +285,7 @@ async def test_steer_waits_for_child_approval(tmp_path: Path, monkeypatch: pytes
             await wait_for_status(conversation.runtime, job_id, "completed")
             result, steer = _child_model(conversation).requests[-1].messages[-2:]
             assert (result.role, result.tool_call_id) == ("tool", "gated")
-            assert _is_parent_steering_message(steer)
+            assert is_parent_steering_message(steer)
             assert str(steer.content).endswith("Explain the decision")
         finally:
             if not cards.decision.done():
@@ -434,7 +434,7 @@ async def test_steering_bounds_and_history(tmp_path: Path, monkeypatch: pytest.M
         await conversation.close()
     steer = Message(role="user", content="Send summary", meta=MessageMeta(parent_steering=True))
     prompt = Message(role="user", content="Original task")
-    assert _is_parent_steering_message(Message.from_dict(steer.to_dict()))
+    assert is_parent_steering_message(Message.from_dict(steer.to_dict()))
     assert _current_prompt([steer, prompt], None) is prompt
     assert not _is_turn_input(steer)
     run = RunRecord(run_id="child", session_id="session", status=RunStatus.completed, messages=[prompt, steer])
