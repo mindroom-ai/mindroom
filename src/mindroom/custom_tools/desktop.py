@@ -1105,19 +1105,14 @@ async def _tool_result_from_response(
         )
     outcome = response.result.get("action_outcome")
     is_partial = isinstance(outcome, str) and outcome in {"partial", "unknown"}
-    notice_fields: dict[str, object] = {"notice": notice} if notice is not None else {}
-    content = custom_tool_payload(
-        "desktop",
-        "ok",
-        action=action,
-        result=response.result,
-        **notice_fields,
-    )
+    fields: dict[str, object] = {"action": action, "result": response.result}
+    if notice is not None:
+        fields["notice"] = notice
     if response.screenshot is None:
         return _result_without_screenshot(
             action,
             response=response,
-            content=content,
+            content=custom_tool_payload("desktop", "ok", **fields),
             is_partial=is_partial,
             requested_mode=requested_mode,
             notice=notice,
@@ -1137,31 +1132,28 @@ async def _tool_result_from_response(
             notice=notice,
         )
     image = Image(content=image_bytes, mime_type=response.screenshot.mime_type)
-    if is_partial:
-        return _partial_result(
-            action,
-            result=response.result,
-            message=_partial_warning(response.result),
-            images=(image,),
-            notice=notice,
-        )
+    partial = is_partial or _app_state_omitted(action, response.result)
+    if partial:
+        fields["message"] = _partial_warning(response.result)
     if return_attachment:
         attachment = register_runtime_screenshot_attachment(
             context,
             response.screenshot,
             filename_prefix="desktop-screenshot",
         )
-        content = custom_tool_payload(
-            "desktop",
-            "ok",
-            action=action,
-            result=response.result,
-            **notice_fields,
-            **screenshot_attachment_result_fields(attachment),
-        )
+        fields.update(screenshot_attachment_result_fields(attachment))
     return ToolValue(
-        content=content,
+        content=custom_tool_payload("desktop", "partial" if partial else "ok", **fields),
         images=(image,),
+    )
+
+
+def _app_state_omitted(action: object, result: dict[str, object]) -> bool:
+    return (
+        isinstance(action, str)
+        and action in DESKTOP_APP_ACTIONS
+        and "state" not in result
+        and isinstance(result.get("warning"), str)
     )
 
 
@@ -1174,6 +1166,13 @@ def _screenshot_decryption_error_result(
     notice: str | None = None,
 ) -> ToolValue:
     partial_payload = _result_without_screenshot_dependent_state_id(result)
+    if _app_state_omitted(action, result):
+        return _partial_result(
+            action,
+            result=partial_payload,
+            message=f"{_partial_warning(result)} The screenshot could not be decrypted; request get_app_state again before acting.",
+            notice=notice,
+        )
     if action in {"get_app_state", "wait_for"}:
         return _partial_result(
             action,
@@ -1671,9 +1670,17 @@ async def _receipt_result(client: nio.AsyncClient, result: dict[str, object], *,
                 f"The recorded reply was found, but its screenshot could not be downloaded or decrypted. {guidance}"
             ),
         )
+    images = (Image(content=image_bytes, mime_type=recorded.screenshot.mime_type),)
+    if _app_state_omitted(shown.get("action"), shown):
+        return _partial_result(
+            "request_status",
+            result=sanitized_result,
+            message=_partial_warning(shown),
+            images=images,
+        )
     return ToolValue(
         content=custom_tool_payload("desktop", "ok", action="request_status", result=sanitized_result),
-        images=(Image(content=image_bytes, mime_type=recorded.screenshot.mime_type),),
+        images=images,
     )
 
 

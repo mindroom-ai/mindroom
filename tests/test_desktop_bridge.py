@@ -77,7 +77,7 @@ from mindroom.desktop.protocol import (
     EncryptedDesktopMedia,
 )
 from mindroom.desktop.provider import BackgroundClickEffectUnverifiedError, DesktopProviderError, ScreenCapture
-from mindroom.desktop.reply_fitting import _WIDEST_METRICS
+from mindroom.desktop.reply_fitting import _WIDEST_METRICS, fits_inline, success_response
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 from mindroom.matrix.olm_to_device import OlmToDeviceError
@@ -4359,7 +4359,7 @@ async def test_app_read_rechecks_live_scope_after_collection(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("variant", ["tree", "oversized_tree", "oversized_wait", "legacy_screenshot"])
+@pytest.mark.parametrize("variant", ["tree", "oversized_tree", "oversized_wait", "oversized_both", "legacy_screenshot"])
 async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
@@ -4367,18 +4367,17 @@ async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
 ) -> None:
     """Delivery, including a request_status lookup, must use current scope, not journal admission scope."""
     provider = FakeProvider()
-    oversized_metadata = variant.startswith("oversized_")
-    if oversized_metadata:
+    if variant.startswith("oversized_"):
         collect = provider.get_app_state
         windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
         monkeypatch.setattr(provider, "get_app_state", lambda app, **kw: replace(collect(app, **kw), windows=windows))
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
     bridge.grant_local_control(computer=True)
-    parameters = {"app": OTHER_APP_ID}
+    parameters = {"app": OTHER_APP_ID, "observation": "both" if variant == "oversized_both" else "tree"}
     action = "get_app_state"
     if variant == "oversized_wait":
         action = "wait_for"
-        parameters.update({"text": "Save", "observation": "tree"})
+        parameters["text"] = "Save"
     cmd = _command(action, request_id="pending-tree", sequence=1, parameters=parameters)
     if variant == "legacy_screenshot":
         legacy = DesktopResponse(cmd.request_id, cmd.session_id, True, {"action": action}, screenshot=MEDIA)
@@ -4386,6 +4385,11 @@ async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
     else:
         await bridge.on_to_device_event(_event(cmd))
         await _execute(bridge)
+    if variant == "oversized_both":
+        entry = bridge._journal.get(cmd.request_id, controller_journal_key(CONTROLLER))
+        assert entry is not None
+        assert entry.response is not None
+        assert entry.response.screenshot == MEDIA
     # Queue a status reply while the observation is still in scope, then revoke before either delivery.
     status = _command("request_status", request_id="receipt", sequence=2, parameters={"request_id": cmd.request_id})
     await bridge.on_to_device_event(_event(status))
@@ -4398,8 +4402,13 @@ async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
         assert response.ok
         assert "state" not in response.result
         assert response.screenshot is None
+        assert "screenshot_app_id" not in response.result
         assert "matched" not in response.result
-        warning = "inline reply size limit" if oversized_metadata else "Access to this application ended"
+        warning = (
+            "inline reply size limit"
+            if variant in {"oversized_tree", "oversized_wait"}
+            else "Access to this application ended"
+        )
         assert warning in response.result["warning"]
     if variant == "tree":
         bridge.grant_local_control(computer=True)
@@ -4410,6 +4419,31 @@ async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
         await _send(bridge, "get_app_state", 4, app=OTHER_APP_ID, observation="tree")
         assert _response(transport).result["state"]["diff"]["base_state_id"] == fresh["state_id"]
     bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_denied_app_receipt_does_not_use_browser_screenshot_exception(transport: AsyncMock) -> None:
+    """A browser command reusing the request ID cannot change the scope of an already queued app receipt."""
+    bridge = DesktopBridge(object(), FakeProvider(), _policy(), clock=lambda: NOW_SECONDS)
+    controller_key = controller_journal_key(CONTROLLER)
+    command = _command("browser_observe")
+    browser_reply = success_response(command, result={}, screenshot=MEDIA)
+    app_receipt = replace(browser_reply, result={"screenshot_app_id": OTHER_APP_ID})
+    try:
+        bridge._journal.remember_response(command, "browser", browser_reply, controller_key)
+        bridge._queue_response(
+            DesktopResponse("query", "session-1", True, {"response": app_receipt.to_content()}),
+            controller_key,
+        )
+        await bridge._deliver_pending()
+        sent = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
+        replies = {reply.request_id: reply for reply in sent}
+        assert replies[command.request_id].screenshot == MEDIA
+        recovered = DesktopResponse.from_content(replies["query"].result["response"])
+        assert recovered.screenshot is None
+        assert "screenshot_app_id" not in recovered.result
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -4513,6 +4547,51 @@ async def test_oversized_capture_warning_and_error_response_are_bounded(
     assert err_response.error is not None
     assert len(err_response.error) == 2048
     assert err_response.error.endswith("...")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_bytes", [0, 1])
+async def test_bounded_app_reply_shortens_warning_before_dropping_screenshot(
+    transport: AsyncMock,
+    extra_bytes: int,
+) -> None:
+    """The reserved envelope fits the shorter warning and media exactly, but not one extra byte."""
+    command = _command("batch")
+    omitted = desktop_bridge_module._OMITTED_STATE_WARNING
+    receipt = {"action_outcome": "partial", "completed_steps": 1}
+    base = success_response(
+        command,
+        result={**receipt, "warning": omitted, "metrics": _WIDEST_METRICS},
+        screenshot=MEDIA,
+    )
+    screenshot = replace(MEDIA, url=MEDIA.url + "a" * (MAX_INLINE_RESPONSE_BYTES - base.content_bytes() + extra_bytes))
+    result = {**receipt, "warning": "Do not repeat.", "debug": "x" * MAX_INLINE_RESPONSE_BYTES}
+    bridge = DesktopBridge(object(), FakeProvider(), _policy(), clock=lambda: NOW_SECONDS)
+    controller_key = controller_journal_key(CONTROLLER)
+    try:
+        bounded = bridge._finalize_app_response(
+            command,
+            result,
+            observed_state=STATE,
+            mode="both",
+            controller_key=controller_key,
+            screenshot=screenshot,
+        )
+        executed = replace(bounded, result={**bounded.result, "metrics": _WIDEST_METRICS})
+        bridge._journal.remember_response(command, "fixture", executed, controller_key)
+        await bridge._deliver_pending()
+        response = _response(transport)
+        assert response.screenshot == (None if extra_bytes else screenshot)
+        assert response.result == {
+            **receipt,
+            "warning": f"Do not repeat. {omitted}" if extra_bytes else omitted,
+            "metrics": _WIDEST_METRICS,
+        }
+        assert fits_inline(command, response.result, screenshot=response.screenshot)
+        if not extra_bytes:
+            assert response.content_bytes() == MAX_INLINE_RESPONSE_BYTES
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
@@ -7576,7 +7655,12 @@ async def test_oversized_follow_up_preserves_recovery_warning(
         assert response.ok
         assert response.result["action_outcome"] == ("partial" if action == "batch" else "unknown")
         assert "state" not in response.result
-        assert response.screenshot is None
+        assert response.screenshot == MEDIA
+        assert "screenshot_app_id" not in response.result
+        assert response.result["metrics"]["screenshot_bytes"] == MEDIA.size
+        shown = {key: value for key, value in response.result.items() if key != "metrics"}
+        assert response.result["metrics"]["structured_bytes"] == len(json.dumps(shown, ensure_ascii=False).encode())
+        assert list(bridge._observations._states) == [state_id]
         warning = str(response.result["warning"])
         assert "inline reply size limit" in warning
         assert "get_app_state" in warning
@@ -7587,6 +7671,9 @@ async def test_oversized_follow_up_preserves_recovery_warning(
             assert "inspect the fresh app state" not in warning
         else:
             assert "Do not retry." in warning
+        await _send(bridge, "request_status", 3, request_id=response.request_id)
+        recorded = DesktopResponse.from_content(_response(transport).result["response"])
+        assert recorded == response
     finally:
         bridge.close()
 
