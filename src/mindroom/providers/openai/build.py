@@ -559,15 +559,27 @@ def _validate_codex_scope(extra: Mapping[str, object]) -> None:
     if scope not in ("shared", "user"):
         msg = 'auth_scope must be "shared" or "user"'
         raise ValueError(msg)
-    if scope == "user" and extra.get("codex_home") is not None:
+    if scope != "user":
+        return
+    if extra.get("codex_home") is not None:
         msg = 'auth_scope "user" cannot be combined with codex_home'
+        raise ValueError(msg)
+    # The host's shared login may be intentionally proxied; users only sign in to OpenAI.
+    params = extra.get("client_params")
+    endpoint = (params.get("base_url") if isinstance(params, Mapping) else None) or extra.get("base_url")
+    if endpoint and (not isinstance(endpoint, str) or endpoint.rstrip("/") != CODEX_BASE_URL):
+        msg = 'auth_scope "user" must use the official Codex endpoint'
         raise ValueError(msg)
 
 
 def _populate_codex_settings(extra_kwargs: dict[str, Any], runtime: ProviderRuntime) -> None:
     _validate_codex_scope(extra_kwargs)
     if extra_kwargs.get("auth_scope") == "user":
-        if runtime.execution_identity is not None and runtime.codex_requester_id is not None:
+        if (
+            runtime.execution_identity is not None
+            and runtime.execution_identity.requester_id
+            and runtime.codex_requester_id is not None
+        ):
             extra_kwargs["codex_home"] = str(
                 user_codex_home(runtime.runtime_paths.storage_root, runtime.codex_requester_id),
             )

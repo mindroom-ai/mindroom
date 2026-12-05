@@ -33,8 +33,9 @@ from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline import fallback
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage.provider_limits import discover_accounts
-from tests.providers.golden_support import httpx2_transport
+from tests.providers.golden_support import encoded_response, httpx2_transport
 from tests.providers.openai_family_support import unsigned_jwt
+from tests.providers.test_openai_family_wire import _completed, _responses_reply, _text_events
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -59,6 +60,15 @@ def test_scope_settings_and_admin_discovery(tmp_path: Path) -> None:
     for extra in ({"auth_scope": []}, {"auth_scope": "other"}, {"auth_scope": "user", "codex_home": "/unused"}):
         with pytest.raises(ValueError, match="auth_scope"):
             registry.check_extra_kwargs(_CODEX.model_copy(update={"extra_kwargs": extra}), paths)
+    with pytest.raises(ValueError, match="official Codex endpoint"):
+        registry.check_extra_kwargs(
+            _CODEX.model_copy(
+                update={
+                    "extra_kwargs": {"auth_scope": "user", "client_params": {"base_url": "https://proxy.example.org"}},
+                },
+            ),
+            paths,
+        )
     with pytest.raises(ValueError, match="auth_scope"):
         registry.check_extra_kwargs(
             ModelConfig(provider="openai", id="gpt-6", extra_kwargs={"auth_scope": "user"}),
@@ -100,6 +110,10 @@ async def test_user_scope_fails_closed_even_with_host_login(tmp_path: Path, monk
     corrupt = user_codex_home(tmp_path, _BOB)
     corrupt.mkdir(parents=True)
     (corrupt / "auth.json").write_text("[]", encoding="utf-8")
+    invalid = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id="@:example.org")
+    assert registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=invalid).endswith(
+        ":anonymous",
+    )
     for identity in (
         None,
         *(
@@ -134,15 +148,17 @@ async def test_runtime_alias_cooldown_and_upstream_rejection_are_user_scoped(
     alice_key = registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=alice)
     assert registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=bob) != alice_key
     assert registry._cooldown_key(config, "default", runtime_paths=paths, execution_identity=alias) == alice_key
-    monkeypatch.setitem(fallback._COOLDOWN_UNTIL, alice_key, time.monotonic() + 120)
-    write_codex_auth(user_codex_home(tmp_path, _BOB), _payload())
+    bob_token = unsigned_jwt({"exp": 4102444800, "sub": "bob"})
+    write_codex_auth(user_codex_home(tmp_path, _BOB), {"auth_mode": "chatgpt", "tokens": {"access_token": bob_token}})
     sent: list[str] = []
 
-    def unauthorized(request: httpx2.Request) -> httpx.Response:
+    def upstream(request: httpx2.Request) -> httpx.Response:
         sent.append(request.headers["authorization"])
+        if sent[-1] == f"Bearer {bob_token}":
+            return encoded_response(_responses_reply(*_text_events("Codex answered"), _completed()))
         return httpx.Response(401, json={"error": {"message": "Login revoked"}})
 
-    async with httpx2.AsyncClient(transport=httpx2_transport(unauthorized)) as client:
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
 
         def build(model: ModelConfig, runtime: ProviderRuntime) -> ResponsesAdapter:
             adapter = build_provider(model, replace(runtime, http_client=client))
@@ -150,10 +166,13 @@ async def test_runtime_alias_cooldown_and_upstream_rejection_are_user_scoped(
             return adapter
 
         monkeypatch.setattr(registry, "build_openai_provider", build)
-        await complete(registry.build_model_provider(config, paths, execution_identity=alias), _REQUEST)
+        turn = await complete(registry.build_model_provider(config, paths, execution_identity=alias), _REQUEST)
+        assert turn.message.meta.fallback_model == "backup"
         assert sent == []
-        await complete(registry.build_model_provider(config, paths, execution_identity=bob), _REQUEST)
-        assert len(sent) == 1
+        monkeypatch.setitem(fallback._COOLDOWN_UNTIL, alice_key, time.monotonic() + 120)
+        turn = await complete(registry.build_model_provider(config, paths, execution_identity=bob), _REQUEST)
+        assert turn.message.content == "Codex answered"
+        assert sent == [f"Bearer {bob_token}"]
         write_codex_auth(user_codex_home(tmp_path, _ALICE), _payload())
         terminal = Config(models={"default": _CODEX}, authorization=config.authorization)
         with pytest.raises(AuthenticationFailed) as error:

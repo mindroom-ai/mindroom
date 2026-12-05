@@ -12,10 +12,13 @@ from unittest.mock import AsyncMock
 import nio
 import pytest
 
+from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, ProviderError, RateLimited
 from mindroom.llm.provider import ModelRequest, ModelSelected
+from mindroom.participation import ParticipationDecision
 from mindroom.providers.login_notices import claim_disconnected_notice, reset_disconnected_notice
 from mindroom.providers.openai.codex_auth import login_required_error
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
@@ -92,19 +95,28 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
         event_id=f"$response-{next(event_ids)}",
         room_id=kwargs["room_id"],
     )
-    install_model_providers(monkeypatch, {"default": _model(login_required_error(), turns=4)})
+    install_model_providers(monkeypatch, {"default": _model(login_required_error(), turns=6)})
     with patch_response_runner_module(
         typing_indicator=_noop_typing_indicator,
         should_use_streaming=AsyncMock(return_value=streaming),
+        create_participation_decider=lambda *_args, **_kwargs: AsyncMock(
+            return_value=ParticipationDecision(action="respond", reason="approved fixture"),
+        ),
     ):
-        for index in range(4):
+        for index in range(6):
             event_id = f"$event-{index}"
             request = _plain_request(_target(reply_to_event_id=event_id), source_event_id=event_id)
             if index == 0:
                 envelope = request.response_envelope
                 origin = replace(envelope.origin, intent=TurnIntent.MANAGED_MESSAGE)
                 request = replace(request, response_envelope=replace(envelope, origin=origin))
-            if index == 3:
+            if index == 1:
+                envelope = request.response_envelope
+                origin = replace(envelope.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+                request = replace(request, response_envelope=replace(envelope, origin=origin))
+            if index == 2:
+                request = replace(request, participation=ParticipationConfig())
+            if index == 5:
                 reset_disconnected_notice(paths.storage_root, "@user:localhost", "codex")
             await runner.generate_response(request)
             notices = [
@@ -113,5 +125,5 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
                 if call.kwargs["content"].get("msgtype") == "m.notice"
                 and "Codex isn't connected" in call.kwargs["content"]["body"]
             ]
-            assert len(notices) == (0, 1, 1, 2)[index]
+            assert len(notices) == (0, 0, 0, 1, 1, 2)[index]
     assert all("I used backup for this reply" in notice for notice in notices)

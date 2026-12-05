@@ -113,10 +113,10 @@ async def _start_challenge(process: Process) -> CodexLoginChallenge:
     _write_rpc(process, "account/login/start", 2, type="chatgptDeviceCode")
     result = await _result(process, 2)
     login_id, url, code = (result.get(key) for key in ("loginId", "verificationUrl", "userCode"))
-    if (
-        not all(isinstance(value, str) and value.strip() for value in (login_id, url, code))
-        or urlsplit(url).scheme != "https"
-    ):
+    if not all(isinstance(value, str) and value.strip() for value in (login_id, url, code)):
+        raise ValueError(_START_ERROR)
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
         raise ValueError(_START_ERROR)
     return CodexLoginChallenge(login_id, url, code, time.time() + _LOGIN_TTL)
 
@@ -177,11 +177,6 @@ async def _app_server(cli: str) -> AsyncIterator[tuple[Process, Path]]:
                 await process.communicate()
 
 
-def _save_login(scratch: Path, owner: _Owner) -> None:
-    auth, _tokens = read_codex_auth(scratch / "auth.json")
-    write_codex_auth(user_codex_home(*owner), auth)
-
-
 async def _run_login(cli: str, owner: _Owner, login: _Login, on_change: _OnChange | None) -> CodexLoginChallenge | None:
     challenge = None
     try:
@@ -192,8 +187,10 @@ async def _run_login(cli: str, owner: _Owner, login: _Login, on_change: _OnChang
             await _wait_for_login(process, challenge)
             # Once success is confirmed, disconnect must wait for the atomic write before deleting it.
             login.saving = True
-            await asyncio.to_thread(_save_login, scratch, owner)
-            _credentials_changed(owner, on_change)
+            auth, _tokens = await asyncio.to_thread(read_codex_auth, scratch / "auth.json")
+        # Reap the process and wipe scratch before waiting on any refresh of the permanent login.
+        await asyncio.to_thread(write_codex_auth, user_codex_home(*owner), auth)
+        _credentials_changed(owner, on_change)
     except TimeoutError:
         status, error = "expired", None
     except (CodexAuthError, OSError, TypeError, ValueError, RecursionError):

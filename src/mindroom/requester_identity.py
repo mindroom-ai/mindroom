@@ -219,9 +219,12 @@ def canonical_human_requester_id(user_id: str | None, config: Config, runtime_pa
     """Resolve a human credential owner; never grant account access through a bot identity."""
     if user_id is None or not (parsed := try_parse_historical_matrix_user_id(user_id.strip())):
         return None
+    if parsed.startswith("@:"):
+        return None
     canonical = try_parse_historical_matrix_user_id(resolve_human_requester_alias(parsed, config, runtime_paths))
     if (
         canonical is None
+        or canonical.startswith("@:")
         or not is_human_requester_id(canonical, config, runtime_paths)
         or any(is_historical_managed_entity_id(owner, config, runtime_paths) for owner in (parsed, canonical))
     ):
