@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.egress_status import agent_services, key_save_refusal, resolve_agent_keys_scope
 from mindroom.egress_broker.secrets import egress_key_path, save_secret, validate_secret
 from mindroom.egress_broker.user_services import (
@@ -132,7 +133,7 @@ async def _apply_answer(
         return await _give_to_conversation(request, pending, target, user, answer.secret, answer.keep or "memory")
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     config = snapshot.runtime_config
-    memberships = config_lifecycle.app_state(request.app).runtime.agent_reply_memberships
+    memberships = app_state(request.app).runtime.agent_reply_memberships
     scope = (
         None
         if config is None

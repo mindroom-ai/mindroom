@@ -5,8 +5,8 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE
 from mindroom.matrix_rtc.events import (
-    CALL_MEMBER_EVENT_TYPE,
     DEFAULT_MEMBERSHIP_EXPIRES_MS,
     ReceivedFrameKey,
     build_key_to_device_content,

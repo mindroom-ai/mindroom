@@ -647,7 +647,7 @@ def test_desktop_dependencies_use_optional_extra_auto_install(monkeypatch: pytes
     """Desktop startup reuses optional-extra installation, including macOS frameworks."""
     ensure = MagicMock()
     runtime_paths = SimpleNamespace()
-    monkeypatch.setattr(desktop_cli.sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr("mindroom.tool_system.dependencies.ensure_optional_deps", ensure)
 
     desktop_cli._ensure_desktop_dependencies(runtime_paths)
@@ -665,7 +665,7 @@ def test_desktop_dependencies_use_optional_extra_auto_install(monkeypatch: pytes
 
 def test_desktop_dependency_install_failure_is_provider_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Disabled or failed auto-install keeps the existing desktop-domain CLI error."""
-    monkeypatch.setattr(desktop_cli.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(
         "mindroom.tool_system.dependencies.ensure_optional_deps",
         MagicMock(side_effect=ImportError("install mindroom[desktop]")),

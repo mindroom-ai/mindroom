@@ -595,7 +595,7 @@ async def test_a_cancellation_during_the_store_write_keeps_the_contact_it_activa
     runtime = _runtime()
     record = await _pending(config, paths, runtime)
     writing, release = threading.Event(), threading.Event()
-    store = flow.update_contacts
+    store = update_contacts
 
     def slow_update(runtime_paths: RuntimePaths, change: Callable[[Any], Any]) -> Any:  # noqa: ANN401
         # The write that activates the contact comes once the room is named.

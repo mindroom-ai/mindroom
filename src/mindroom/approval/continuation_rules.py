@@ -13,12 +13,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, assert_never
 
-from mindroom.event_journal import ApprovalFailure
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.reply_lifecycle import ApprovalFailureKind, SpanOutcome
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import ApprovalContinuation, MatrixDelivery
-    from mindroom.event_journal.approval_continuations import ApprovalContinuationState
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalContinuationState
+    from mindroom.event_journal.models import MatrixDelivery
 
 __all__ = [
     "CliExit",

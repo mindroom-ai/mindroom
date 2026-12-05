@@ -13,7 +13,7 @@ type _ElementPathKey = tuple[tuple[str, str | None], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class AccessibilityStateDiff:
+class _AccessibilityStateDiff:
     """Delta between a previous observation and a current observation of the same app."""
 
     base_state_id: str
@@ -58,7 +58,15 @@ def _same_element_content(previous: AccessibilityElement, current: Accessibility
 def _diff_states_with_paths(
     previous: AccessibilityState,
     current: AccessibilityState,
-) -> tuple[AccessibilityStateDiff, dict[int, _ElementPathKey], dict[int, _ElementPathKey]]:
+) -> tuple[_AccessibilityStateDiff, dict[int, _ElementPathKey], dict[int, _ElementPathKey]]:
+    """Classify the changes and return the paths used to match elements.
+
+    Elements are matched by their root-to-element ``(role, name)`` path via ``parent_index``;
+    duplicate paths are matched pairwise in tree order. Matched elements are compared by
+    their model-visible serialized fields (excluding ``index`` and ``parent_index``) so
+    index shifts in unchanged subtrees do not mark descendants as changed while visible
+    text, value, and bounds updates are always reported.
+    """
     prev_paths = _element_paths(previous.elements)
     curr_paths = _element_paths(current.elements)
     prev_buckets = _group_by_path(previous.elements, prev_paths)
@@ -81,7 +89,7 @@ def _diff_states_with_paths(
         added_indexes.update(element.index for element in curr_group[shared:])
         removed_indexes.update(element.index for element in prev_group[shared:])
 
-    diff = AccessibilityStateDiff(
+    diff = _AccessibilityStateDiff(
         base_state_id=previous.state_id,
         added=tuple(element for element in current.elements if element.index in added_indexes),
         changed=tuple(element for element in current.elements if element.index in changed_indexes),
@@ -89,21 +97,6 @@ def _diff_states_with_paths(
         unchanged_count=unchanged_count,
     )
     return diff, prev_paths, curr_paths
-
-
-def diff_accessibility_states(
-    previous: AccessibilityState,
-    current: AccessibilityState,
-) -> AccessibilityStateDiff:
-    """Return only what changed between a previous and current accessibility state.
-
-    Elements are matched by their root-to-element ``(role, name)`` path via ``parent_index``;
-    duplicate paths are matched pairwise in tree order. Matched elements are compared by
-    their model-visible serialized fields (excluding ``index`` and ``parent_index``) so
-    index shifts in unchanged subtrees do not mark descendants as changed while visible
-    text, value, and bounds updates are always reported.
-    """
-    return _diff_states_with_paths(previous, current)[0]
 
 
 def _diff_element_result(
@@ -186,4 +179,4 @@ def diff_result_fields(
     }
 
 
-__all__ = ["AccessibilityStateDiff", "diff_accessibility_states", "diff_result_fields"]
+__all__ = ["diff_result_fields"]

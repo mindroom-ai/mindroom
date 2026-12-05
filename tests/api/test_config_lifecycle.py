@@ -22,7 +22,7 @@ from starlette.requests import Request
 from mindroom import constants, yaml_io
 from mindroom.api import config_lifecycle
 from mindroom.config import runtime as config_runtime
-from mindroom.config.load_attempt import ConfigLoad
+from mindroom.config.load_attempt import ConfigLoad, load_config_attempt
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.personal_agents import read_personal_agent_roster
 from mindroom.config.runtime import load_config
@@ -452,7 +452,7 @@ class TestFileWatcherReload:
         """A reload that loses the race to a concurrent commit is discarded entirely."""
         state = config_lifecycle.require_api_state(loaded_app)
         runtime_paths = state.snapshot.runtime_paths
-        real_load = config_lifecycle.load_config_attempt
+        real_load = load_config_attempt
 
         def load_then_lose_race(paths: constants.RuntimePaths) -> ConfigLoad:
             attempt = real_load(paths)

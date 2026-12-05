@@ -21,7 +21,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks import EVENT_REACTION_RECEIVED, hook
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.owner_run_options import restore_owner_run

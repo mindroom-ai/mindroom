@@ -28,11 +28,7 @@ from mindroom.constants import (
 )
 from mindroom.history.compaction import compact_scope_history
 from mindroom.history.runtime import _clear_manual_compaction_request
-from mindroom.history.storage import (
-    has_queued_force_compaction,
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.summarizer import ChunkState, Summarizer, SummaryModel, summarize_chunk
 from mindroom.history.summary_call import (
     DEFAULT_SUMMARY_RETRY_POLICY,
@@ -49,6 +45,7 @@ from mindroom.history.types import (
     CompactionOutcome,
     HistoryScope,
     HistoryScopeState,
+    with_force_compaction,
 )
 from mindroom.llm.errors import ContextWindowExceeded, ModelSafeguardRefusal, ProviderError
 from mindroom.llm.messages import Message

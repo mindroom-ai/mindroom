@@ -43,7 +43,7 @@ async def test_export_cli_http_contract(tmp_path: Path, monkeypatch: pytest.Monk
 
     client_type = httpx.AsyncClient
     monkeypatch.setattr(
-        thread_export.httpx,
+        httpx,
         "AsyncClient",
         lambda **kwargs: client_type(transport=httpx.MockTransport(respond), **kwargs),
     )
@@ -74,7 +74,7 @@ async def test_export_cli_unreachable_runtime(tmp_path: Path, monkeypatch: pytes
 
     client_type = httpx.AsyncClient
     monkeypatch.setattr(
-        thread_export.httpx,
+        httpx,
         "AsyncClient",
         lambda **kwargs: client_type(transport=httpx.MockTransport(refuse), **kwargs),
     )
@@ -130,7 +130,7 @@ async def test_export_cli_sends_the_key_only_over_loopback_http_or_https(
     async def stop_watching(_seconds: int) -> None:
         raise typer.Exit(0)
 
-    monkeypatch.setattr(thread_export.httpx, "AsyncClient", client)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
     monkeypatch.setattr("mindroom.cli.main.asyncio.sleep", stop_watching)
     with pytest.raises(typer.Exit) as exit_info:
         await _threads_export(

@@ -35,11 +35,7 @@ from mindroom.history.session_context import (
     ScopeSessionContext,
     load_scope_session,
 )
-from mindroom.history.storage import (
-    read_chunk_basis,
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import read_chunk_basis, read_scope_state
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
     CompactionLifecycleFailure,
@@ -53,6 +49,7 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
     ResolvedHistorySettings,
     ScopeSummary,
+    with_force_compaction,
 )
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.media import Image

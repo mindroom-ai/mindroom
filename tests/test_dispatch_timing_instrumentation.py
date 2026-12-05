@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, patch
@@ -27,7 +28,6 @@ from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.streaming import _queue_delivery_request
-from mindroom.tool_system import tool_hooks as tool_hooks_module
 from mindroom.tool_system.runtime_context import detached_tool_scope
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -400,7 +400,7 @@ async def test_tool_hook_bridge_times_blocked_after_hooks_separately(monkeypatch
             100.027,  # bridge finish
         ],
     )
-    monkeypatch.setattr(tool_hooks_module.time, "perf_counter", perf_counter)
+    monkeypatch.setattr(time, "perf_counter", perf_counter)
 
     with patch(
         "mindroom.tool_system.tool_hooks.emit_timing_event",

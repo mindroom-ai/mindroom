@@ -41,13 +41,10 @@ from mindroom.helper_usage import helper_usage_context
 from mindroom.history.session_context import load_scope_session
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_shutdown import run_process_shutdown_closers
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.usage.stats import collect_admin_usage
 from tests.authorization_helpers import make_test_tool_runtime_context

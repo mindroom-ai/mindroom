@@ -429,7 +429,7 @@ class TestProviderDetection:
                 ],
             },
         )
-        with patch.object(setup_detection.httpx, "Client", side_effect=_mock_ollama_client(mixed_resp, calls)):
+        with patch.object(httpx, "Client", side_effect=_mock_ollama_client(mixed_resp, calls)):
             detected = detect_single_provider("ollama", rt)
         assert detected is not None
         assert detected.ready is True
@@ -452,7 +452,7 @@ class TestProviderDetection:
             json={"models": [{"name": "nomic-embed-text:latest"}, {"name": "all-minilm:latest"}, {"name": "e5-large"}]},
         )
         bare_rt = _runtime(tmp_path, env={"OLLAMA_HOST": "localhost"})
-        with patch.object(setup_detection.httpx, "Client", side_effect=_mock_ollama_client(embed_only, calls)):
+        with patch.object(httpx, "Client", side_effect=_mock_ollama_client(embed_only, calls)):
             detected_embed = detect_single_provider("ollama", bare_rt)
         assert detected_embed == DetectedProvider("ollama", False, "running (no chat models pulled)")
         assert calls == [("http://localhost:11434/api/tags", False)]
@@ -461,7 +461,7 @@ class TestProviderDetection:
         calls.clear()
         empty_resp = httpx.Response(200, json={"models": []})
         port_only_rt = _runtime(tmp_path, env={"OLLAMA_HOST": ":11435"})
-        with patch.object(setup_detection.httpx, "Client", side_effect=_mock_ollama_client(empty_resp, calls)):
+        with patch.object(httpx, "Client", side_effect=_mock_ollama_client(empty_resp, calls)):
             assert detect_single_provider("ollama", port_only_rt) == DetectedProvider(
                 "ollama",
                 False,
@@ -472,7 +472,7 @@ class TestProviderDetection:
         # Explicit non-loopback custom OLLAMA_HOST with 0 models -> trust_env=True, no models pulled.
         calls.clear()
         remote_rt = _runtime(tmp_path, env={"OLLAMA_HOST": "http://ollama.lan:11434/"})
-        with patch.object(setup_detection.httpx, "Client", side_effect=_mock_ollama_client(empty_resp, calls)):
+        with patch.object(httpx, "Client", side_effect=_mock_ollama_client(empty_resp, calls)):
             assert detect_single_provider("ollama", remote_rt) == DetectedProvider(
                 "ollama",
                 False,
@@ -482,7 +482,7 @@ class TestProviderDetection:
 
         # Connection timeout -> fails open to None.
         with patch.object(
-            setup_detection.httpx,
+            httpx,
             "Client",
             side_effect=_mock_ollama_client(httpx.ConnectTimeout("timeout"), []),
         ):
@@ -536,25 +536,25 @@ class TestLiveApiKeyVerification:
     def test_verify_provider_api_key_statuses_invalid_chars_and_custom_endpoint(self, tmp_path: Path) -> None:
         """Validates 2xx/401/5xx/network, rejects non-ASCII/control chars, and skips HTTP when base URL is custom."""
         sample_key = "sk-super-secret-value"
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(200)) as mock_get:
+        with patch.object(httpx, "get", return_value=httpx.Response(200)) as mock_get:
             res = verify_provider_api_key("openai", sample_key)
         assert res == KeyCheckResult(status="valid")
         assert mock_get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {sample_key}"
         assert mock_get.call_args.kwargs["follow_redirects"] is False
 
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(401)):
+        with patch.object(httpx, "get", return_value=httpx.Response(401)):
             res = verify_provider_api_key("anthropic", sample_key)
         assert res.status == "rejected"
         assert sample_key not in res.detail
 
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(403)):
+        with patch.object(httpx, "get", return_value=httpx.Response(403)):
             forbidden_res = verify_provider_api_key("openai", sample_key)
         assert forbidden_res == KeyCheckResult(status="inconclusive", detail="HTTP 403")
 
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(503)):
+        with patch.object(httpx, "get", return_value=httpx.Response(503)):
             assert verify_provider_api_key("openrouter", sample_key).status == "inconclusive"
 
-        with patch.object(setup_detection.httpx, "get", side_effect=httpx.ConnectError("offline")):
+        with patch.object(httpx, "get", side_effect=httpx.ConnectError("offline")):
             assert verify_provider_api_key("openai", sample_key).status == "inconclusive"
 
         # Missing optional proxy backend (e.g. socksio with ALL_PROXY) or unreadable SSL_CERT_FILE fail open.
@@ -562,13 +562,13 @@ class TestLiveApiKeyVerification:
             ImportError("Using SOCKS proxy, but the 'socksio' package is not installed."),
             FileNotFoundError("missing CA"),
         ):
-            with patch.object(setup_detection.httpx, "get", side_effect=exc):
+            with patch.object(httpx, "get", side_effect=exc):
                 assert verify_provider_api_key("openai", sample_key).status == "inconclusive"
 
         assert verify_provider_api_key("unknown_provider", sample_key).status == "inconclusive"
 
         # Non-ASCII (smart quote, zero-width space) and control chars are rejected before HTTP without echoing.
-        with patch.object(setup_detection.httpx, "get", side_effect=AssertionError("must not send HTTP")):
+        with patch.object(httpx, "get", side_effect=AssertionError("must not send HTTP")):
             for bad_key in ("sk-smart\u2019quote", "sk-zero\u200bwidth", "sk-ctrl\x07char"):
                 bad_res = verify_provider_api_key("openai", bad_key)
                 assert bad_res.status == "rejected"
@@ -577,7 +577,7 @@ class TestLiveApiKeyVerification:
 
         # Stock provider base URL (even with trailing slash) still runs live verification.
         stock_rt = _runtime(tmp_path, env={"OPENAI_BASE_URL": f"{OPENAI_BASE_URL_DEFAULT}/"})
-        with patch.object(setup_detection.httpx, "get", return_value=httpx.Response(200)) as stock_get:
+        with patch.object(httpx, "get", return_value=httpx.Response(200)) as stock_get:
             stock_res = verify_provider_api_key("openai", sample_key, runtime_paths=stock_rt)
         assert stock_res == KeyCheckResult(status="valid")
         assert stock_res.custom_endpoint is False
@@ -585,7 +585,7 @@ class TestLiveApiKeyVerification:
 
         # Custom provider endpoint env var skips stock key check with zero HTTP calls.
         custom_rt = _runtime(tmp_path, env={"OPENAI_BASE_URL": "https://gateway.internal/v1"})
-        with patch.object(setup_detection.httpx, "get", side_effect=AssertionError("must not send HTTP")):
+        with patch.object(httpx, "get", side_effect=AssertionError("must not send HTTP")):
             custom_res = verify_provider_api_key("openai", sample_key, runtime_paths=custom_rt)
         assert custom_res.status == "inconclusive"
         assert custom_res.custom_endpoint is True
@@ -603,7 +603,7 @@ class TestLiveApiKeyVerification:
             patch.object(setup_detection, "detect_single_provider", return_value=None),
             patch.object(config_cli, "select", return_value="mindroom.chat"),
             patch.object(config_cli, "secret", side_effect=lambda _msg: next(keys)),
-            patch.object(setup_detection.httpx, "get", return_value=httpx.Response(200)) as mock_get,
+            patch.object(httpx, "get", return_value=httpx.Response(200)) as mock_get,
         ):
             config_cli.create_first_run_config(rt, provider="openai", interactive=True)
 
@@ -663,7 +663,7 @@ class TestLiveApiKeyVerification:
             patch.object(setup_detection, "detect_single_provider", return_value=None),
             patch.object(config_cli, "select", return_value="mindroom.chat"),
             patch.object(config_cli, "secret", return_value="sk-proxy-key"),
-            patch.object(setup_detection.httpx, "get", side_effect=AssertionError("must not send HTTP")),
+            patch.object(httpx, "get", side_effect=AssertionError("must not send HTTP")),
         ):
             config_cli.create_first_run_config(rt_custom, provider="openai", interactive=True)
         assert "OPENAI_BASE_URL" in capsys.readouterr().out

@@ -15,7 +15,7 @@ from nio.crypto import InboundGroupSession, OlmAccount, OutboundGroupSession
 from nio.durable import DurableSyncConfig, RecordKind, SlidingSyncConfig, SyncBatch, SyncRecord, open_durable_sync
 from nio.durable.model import CryptoEvidence
 
-from mindroom.event_journal import EventKind, IngestionBatchIntegrityError
+from mindroom.event_journal.models import EventKind, IngestionBatchIntegrityError
 from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from tests.durable_sync_helpers import skip_crypto_maintenance
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 ACCOUNT = "@bot:example.org"
 SENDER = "@alice:example.org"

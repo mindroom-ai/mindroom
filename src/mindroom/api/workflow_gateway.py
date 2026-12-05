@@ -21,9 +21,9 @@ from mindroom.script_runs.broker import (
 )
 from mindroom.script_runs.models import ScriptRunRecord
 from mindroom.workflow_runs import nodes
-from mindroom.workflow_runs.engine import SupersededAttemptError, WorkflowEngine
+from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.models import NodeRequest
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

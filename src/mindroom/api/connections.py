@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle, oauth
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import dashboard_link, is_administrator, require_connections_user
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
@@ -41,8 +42,8 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
     from mindroom.constants import RuntimePaths
-    from mindroom.oauth import OAuthProvider
-    from mindroom.tool_system.catalog import ToolMetadata
+    from mindroom.oauth.providers import OAuthProvider
+    from mindroom.tool_system.declarations import ToolMetadata
 
 __all__ = [
     "AgentConnections",
@@ -191,7 +192,7 @@ async def _connection_user(request: Request, response: Response) -> ConnectionUs
     user = resolve_connection_user(
         snapshot,
         auth_user.matrix_user_id,
-        membership_index=config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+        membership_index=app_state(request.app).runtime.agent_reply_memberships,
     )
     if not user.visible_agent_names:
         raise HTTPException(403, "No connections are available for this account", headers=CONNECTIONS_HEADERS)
@@ -387,7 +388,7 @@ async def _matrix_display_name(app: FastAPI, user_id: str, runtime_paths: Runtim
     The lookup does not retry, so a homeserver that is down or rate limiting cannot hold up the rest of the identity.
     """
     fallback = user_id.removeprefix("@").split(":", 1)[0] or user_id
-    bots = config_lifecycle.app_state(app).room_bots or {}
+    bots = app_state(app).room_bots or {}
     reader = next((name for name, bot in bots.items() if bot.running), None)
     if reader is None:
         return fallback

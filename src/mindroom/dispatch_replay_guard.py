@@ -18,7 +18,8 @@ if TYPE_CHECKING:
     import structlog
 
     from mindroom.dispatch_handoff import PreparedIngress
-    from mindroom.event_journal import JournalEvent, PendingTurnView
+    from mindroom.event_journal.models import JournalEvent
+    from mindroom.event_journal.views import PendingTurnView
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.turns.facts import IngressFacts, RunIdentity
 

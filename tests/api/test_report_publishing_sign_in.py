@@ -336,7 +336,7 @@ def test_view_link_opens_only_its_own_live_report_while_it_lasts(
 
     later = time.time() + report_routes._VIEW_LINK_SECONDS + 1
     with monkeypatch.context() as patch:
-        patch.setattr(report_routes.time, "time", lambda: later)
+        patch.setattr(time, "time", lambda: later)
         expired = cookieless.get(f"{view}app.js", follow_redirects=False)
     assert (expired.status_code, expired.headers["location"]) == (303, SIGN_IN_PAGE)
 

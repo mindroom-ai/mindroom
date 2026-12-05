@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_agent_reply_in_room
 from mindroom.background_tasks import SupervisedLoop, run_blocking_until_complete
-from mindroom.event_journal import ConversationCursor
+from mindroom.event_journal.models import ConversationCursor
 from mindroom.event_sources import EventSourceRegistry
 from mindroom.hooks.execution import judgment_observation
 from mindroom.logging_config import get_logger
@@ -261,7 +261,7 @@ class ReactiveTriggerService:
         self._in_flight_trigger_ids: set[str] = set()
         self.event_sources = EventSourceRegistry(
             config_provider=self.config_provider,
-            emit_handler=self.emit_event,
+            emit_handler=self._emit_event,
         )
 
     @property
@@ -347,7 +347,7 @@ class ReactiveTriggerService:
             return
         self._wake_event.set()
 
-    async def emit_event(
+    async def _emit_event(
         self,
         source_id: str,
         event: TriggerEvent,
@@ -468,7 +468,7 @@ class ReactiveTriggerService:
         except Exception:
             logger.exception("Reactive trigger thread_tag sync reconciliation failed")
 
-    async def poll_github_prs_once(self) -> int:
+    async def _poll_github_prs_once(self) -> int:
         """Poll due github_pr triggers once and return the number of enqueued firings."""
         return 0 if self._github_pr_poller is None else await self._github_pr_poller.poll_due_once()
 
@@ -489,7 +489,7 @@ class ReactiveTriggerService:
 
         async def _poll() -> None:
             try:
-                await self._run_guarded(self.poll_github_prs_once, "Reactive trigger github_pr poll failed")
+                await self._run_guarded(self._poll_github_prs_once, "Reactive trigger github_pr poll failed")
             finally:
                 if self._github_pr_poll_task is asyncio.current_task():
                     self._github_pr_poll_task = None
@@ -498,7 +498,7 @@ class ReactiveTriggerService:
 
         self._github_pr_poll_task = asyncio.create_task(_poll())
 
-    async def poll_script_checks_once(self) -> int:
+    async def _poll_script_checks_once(self) -> int:
         """Poll due script_check triggers once and return the number of enqueued firings."""
         if self._script_check_poller is None or self._script_checks_stopped:
             return 0
@@ -530,7 +530,7 @@ class ReactiveTriggerService:
             while True:
                 now_mono = time.monotonic()
                 if now_mono >= next_poll_at:
-                    await self._run_guarded(self.poll_room_messages_once, "Reactive trigger room message poll failed")
+                    await self._run_guarded(self._poll_room_messages_once, "Reactive trigger room message poll failed")
                     next_poll_at = time.monotonic() + self._poll_interval_seconds
 
                 self._wake_event.clear()
@@ -546,9 +546,9 @@ class ReactiveTriggerService:
                     await self._schedule_script_check_poll()
                     next_script_check_poll_at = time.monotonic() + self._script_check_poll_interval_seconds
 
-                await self._run_guarded(self.drain_due_firings_once, "Reactive trigger firing drain failed")
+                await self._run_guarded(self._drain_due_firings_once, "Reactive trigger firing drain failed")
                 await self._run_guarded(
-                    self.drain_due_health_notices_once,
+                    self._drain_due_health_notices_once,
                     "Reactive trigger health notice drain failed",
                 )
 
@@ -920,7 +920,7 @@ class ReactiveTriggerService:
         self._room_member_cache[room_id] = (members, time.monotonic())
         return members
 
-    async def poll_room_messages_once(self) -> None:
+    async def _poll_room_messages_once(self) -> None:
         """Poll visible messages for all enabled room_message rules, doing zero journal reads when none exist."""
         if self._store is None:
             return
@@ -1289,7 +1289,7 @@ class ReactiveTriggerService:
         facts = ingress_validator.classify_source(msg.sender, {"content": msg.content}, room_id=room_id)
         return facts.run_requester_id
 
-    async def drain_due_firings_once(self) -> None:
+    async def _drain_due_firings_once(self) -> None:
         """Drain due pending and claimed firings, serializing concurrent executions per trigger_id."""
         if self._store is None:
             return
@@ -1305,7 +1305,7 @@ class ReactiveTriggerService:
                 self._in_flight_firing_ids.discard(firing.id)
                 self._in_flight_trigger_ids.discard(firing.trigger_id)
 
-    async def drain_due_health_notices_once(self) -> int:
+    async def _drain_due_health_notices_once(self) -> int:
         """Deliver due failure and recovery notices in order and return the number delivered."""
         store = self._store
         if store is None:

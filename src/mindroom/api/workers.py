@@ -8,12 +8,12 @@ from typing import TYPE_CHECKING
 from fastapi import APIRouter, HTTPException, Request
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.computers import active_computer_worker_keys
 from mindroom.api.tailnet_ssh_gateway import active_tailnet_ssh_worker_keys
 from mindroom.api.worker_responses import (
     SandboxWorkerCleanupResponse,
     SandboxWorkerListResponse,
-    SandboxWorkerResponse,
     serialize_sandbox_worker_response,
 )
 from mindroom.workers.backend import maintain_workers
@@ -29,9 +29,6 @@ if TYPE_CHECKING:
 
 
 __all__ = [
-    "SandboxWorkerCleanupResponse",
-    "SandboxWorkerListResponse",
-    "SandboxWorkerResponse",
     "cleanup_idle_workers",
     "list_workers",
     "maintain_leased_workers",
@@ -80,7 +77,7 @@ def maintain_leased_workers(
 @router.post("/cleanup", response_model=SandboxWorkerCleanupResponse)
 async def cleanup_idle_workers(request: Request) -> SandboxWorkerCleanupResponse:
     """Run one worker maintenance pass on the configured backend, like the background cleanup does."""
-    touch_live_workers = config_lifecycle.app_state(request.app).runtime.script_worker_keepalive
+    touch_live_workers = app_state(request.app).runtime.script_worker_keepalive
     # Computer sessions live on the app's event loop, so the held keys are read here before the pass leaves it.
     held_worker_keys = active_computer_worker_keys(request.app) | active_tailnet_ssh_worker_keys(request.app)
 

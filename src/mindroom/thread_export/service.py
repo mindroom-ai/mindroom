@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["export_threads_once", "export_threads_to_sources", "export_threads_to_targets_once"]
+__all__ = ["export_threads_once", "export_threads_to_sources"]
 
 type _UnreadableRooms = Sequence[tuple[Sequence[ThreadExportRoom], str]]
 
@@ -318,7 +318,7 @@ async def export_threads_to_sources(
     return tuple(accumulator.stats() for accumulator in accumulators)
 
 
-async def export_threads_to_targets_once(
+async def _export_threads_to_targets_once(
     *,
     source_provider: Callable[[ThreadExportGroup], ThreadExportSource],
     config: Config,
@@ -400,7 +400,7 @@ async def export_threads_once(
     include_invited_rooms: bool = True,
 ) -> ThreadExportStats:
     """Run one thread export pass for a single destination."""
-    stats = await export_threads_to_targets_once(
+    stats = await _export_threads_to_targets_once(
         source_provider=source_provider,
         config=config,
         runtime_paths=runtime_paths,

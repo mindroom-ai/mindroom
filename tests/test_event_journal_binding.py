@@ -24,7 +24,6 @@ from typer.testing import CliRunner
 from mindroom.cli.main import app
 from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_primary_runtime_paths
-from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.opening import (
     EventJournalBindingError,
     _event_journal_binding_path,
@@ -40,6 +39,7 @@ from mindroom.event_journal.opening import (
     open_event_journal,
     pending_event_journal_restart,
 )
+from mindroom.event_journal.store import EventJournalStore
 from tests.conftest import postgres_journal_schema_url
 
 if TYPE_CHECKING:

@@ -79,7 +79,6 @@ from mindroom.providers.anthropic.settings import (
     ClaudeRouteKind,
     ClaudeSettings,
     parse_claude_settings,
-    predates_bedrock_api_2026,
 )
 from mindroom.providers.anthropic.wire import (
     assistant_message_from_response,
@@ -1158,7 +1157,6 @@ def _warn_dropped_sampling(route: ClaudeRouteKind, model_id: str, settings: Clau
 __all__ = [
     "ClaudeProvider",
     "build_provider",
-    "predates_bedrock_api_2026",
     "send_key_as_x_api_key",
     "vertex_project_and_region",
 ]

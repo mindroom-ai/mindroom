@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from mindroom.approval.resume import ResumeDecisions
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import HistoryScope, ResolvedReplayPlan
     from mindroom.hooks import EnrichmentItem
@@ -524,6 +524,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
                     prompt_id=None,
                     checkpoints=False,
                     continue_after_text=owner_effects.continue_after_text,
+                    on_login_fallback=attempt.login_fallback.note,
                 ),
             ),
             request_template=with_native_history(
@@ -597,6 +598,7 @@ async def continue_paused_team_run(  # noqa: PLR0915 - rebuild, resume, and sett
         with receiving_subagent_cost(subagent_cost):
             return CompletedApprovalRun(
                 response_text=response_text,
+                login_fallback=attempt.login_fallback.notice,
                 metadata_content=attempt.metadata_content(
                     config,
                     session_id=session_id,

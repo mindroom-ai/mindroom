@@ -14,17 +14,17 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from mindroom.event_journal import (
-    DeliveryStage,
+from mindroom.event_journal import turn_rows, upgrades
+from mindroom.event_journal.models import (
     EventClass,
-    EventJournalStore,
     EventKind,
     IngestionBatchAdmission,
     IngestionRecordAdmission,
     IngestionRecordDisposition,
-    turn_rows,
-    upgrades,
 )
+from mindroom.event_journal.schema import schema_statements
+from mindroom.event_journal.store import EventJournalStore
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from tests.conftest import postgres_journal_schema_url
 from tests.test_event_journal_store import admit, message
 
@@ -249,7 +249,7 @@ async def test_clean_released_journal_needs_no_manual_adoption(legacy_database: 
 async def test_interrupted_upgrade_rolls_back_and_retries(legacy_database: _LegacyDatabase) -> None:
     """Failed DDL cannot publish the new marker while abandoning only part of old work."""
     legacy_database.execute(_OLD_EVENT)
-    original = upgrades.schema_statements
+    original = schema_statements
     with (
         patch.object(
             upgrades,

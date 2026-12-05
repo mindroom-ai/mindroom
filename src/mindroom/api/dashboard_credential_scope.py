@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, Request
 
-from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth_user import request_auth_user
 from mindroom.authorization import (
     is_sender_allowed_for_agent_credential_management,
@@ -250,7 +250,7 @@ def require_agent_oauth_connection_authorized(
         agent_name,
         config,
         runtime_paths,
-        config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+        app_state(request.app).runtime.agent_reply_memberships,
         requester_owned=requester_owned,
     ):
         raise AgentNotConnectableError(

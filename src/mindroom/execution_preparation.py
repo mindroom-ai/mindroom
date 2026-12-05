@@ -46,14 +46,15 @@ from mindroom.history.runtime import (
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import NO_STORED_HISTORY
-from mindroom.llm.messages import EMPTY_META, Message, MessageMeta
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.media_inputs import MediaInputs
-from mindroom.memory import strip_user_turn_time_prefix
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.prompt_message_tags import render_msg_tag
-from mindroom.streaming import (
+from mindroom.reply_presentation import (
     PROGRESS_PLACEHOLDER,
     TEAM_PROGRESS_PLACEHOLDER,
     clean_partial_reply_text,

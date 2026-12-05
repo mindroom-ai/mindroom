@@ -57,7 +57,7 @@ class _BrowserEvaluateSyntaxError(ValueError, BrowserActionNotSentError):
     """Invalid evaluate source rejected before dispatching any JavaScript."""
 
 
-async def evaluate_script(
+async def _evaluate_script(
     tab: BrowserTabState,
     fn: str,
     selector: str | None,
@@ -353,7 +353,7 @@ async def _dispatch_single_act(  # noqa: C901, PLR0911
     fn = clean_str(request.get("fn"))
     assert fn is not None
     target = resolve_ref(tab, clean_str(request.get("ref")))
-    return {"result": await evaluate_script(tab, fn, target.selector if target is not None else None, target=target)}
+    return {"result": await _evaluate_script(tab, fn, target.selector if target is not None else None, target=target)}
 
 
 async def _execute_batch(
@@ -480,7 +480,5 @@ async def execute_act(
 
 
 __all__ = [
-    "BrowserActionNotSentError",
-    "evaluate_script",
     "execute_act",
 ]

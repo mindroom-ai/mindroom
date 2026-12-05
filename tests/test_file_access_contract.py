@@ -47,7 +47,7 @@ from mindroom.custom_tools.moviepy_video import MoviePyVideoTools
 from mindroom.custom_tools.openai_media import OpenAITools
 from mindroom.custom_tools.outlook_mail import OutlookMailTools
 from mindroom.oauth.microsoft import microsoft_oauth_provider
-from mindroom.path_confinement import MAX_READ_BYTES
+from mindroom.path_confinement import MAX_READ_BYTES, open_directory_within_root
 from mindroom.tool_system.declarations import ToolFileAccess
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
@@ -693,7 +693,7 @@ def test_grep_never_reads_a_planted_link_target(
 
     monkeypatch.setattr(os, "open", recording_open)
     if search == "no-ripgrep":
-        monkeypatch.setattr(filesystem_module.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
     elif search == "ripgrep-raced-through-a-link":
         names = [workspace / name for name in ("leak.json", "d /x.txt", "d/x.txt", "gone.txt", "notes.txt")]
         real_popen = subprocess.Popen
@@ -701,7 +701,7 @@ def test_grep_never_reads_a_planted_link_target(
         def nominating_popen(args: list[str], **kwargs: object) -> object:
             return _NominatingRipgrep(names) if "--files-with-matches" in args else real_popen(args, **kwargs)
 
-        monkeypatch.setattr(filesystem_module.subprocess, "Popen", nominating_popen)
+        monkeypatch.setattr(subprocess, "Popen", nominating_popen)
     if search != "no-ripgrep" and shutil.which("rg") is None:
         pytest.skip("ripgrep is not installed")
     result = FilesystemTools(base_dir=str(workspace)).grep("sk-", context=1)
@@ -728,7 +728,7 @@ def test_worker_path_tool_refuses_a_base_dir_swapped_before_construction(
         (tmp_path / "current").symlink_to(tmp_path, target_is_directory=True)
         (outside / "workspace").mkdir()
         base_dir = tmp_path / "current" / "workspace"
-        open_directory = path_safety_module.open_directory_within_root
+        open_directory = open_directory_within_root
 
         def swap_then_open(root: Path, *args: object, **kwargs: object) -> object:
             (tmp_path / "current").unlink()

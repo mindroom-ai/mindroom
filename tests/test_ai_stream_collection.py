@@ -14,7 +14,8 @@ from mindroom.ai import (
     ai_response,
 )
 from mindroom.config.main import Config
-from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.runs import RunRecord, RunRequirement, ToolExecution
 from mindroom.response_turn import (
     PausedAttempt,

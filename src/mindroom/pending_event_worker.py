@@ -27,7 +27,8 @@ from mindroom.runtime_shutdown import GENERIC_SHUTDOWN, RuntimeShutdownIntent
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
-    from mindroom.event_journal import JournalEvent, ReplayView
+    from mindroom.event_journal.models import JournalEvent
+    from mindroom.event_journal.views import ReplayView
 
 __all__ = ["PendingEventWorker"]
 

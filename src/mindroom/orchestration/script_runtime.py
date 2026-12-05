@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import BackgroundApprovalDecision
+    from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity

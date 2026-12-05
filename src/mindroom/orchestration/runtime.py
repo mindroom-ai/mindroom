@@ -17,8 +17,6 @@ import httpx
 from mindroom import constants
 from mindroom.background_tasks import retry_delay_seconds
 from mindroom.cancellation import (
-    SYNC_RESTART_CANCEL_MSG,
-    USER_STOP_CANCEL_MSG,
     CancelSource,
     classify_cancel_source,
     current_task_is_process_shutdown,
@@ -83,21 +81,15 @@ def _stalled_restart_jitter_seconds() -> float:
 __all__ = [
     "STARTUP_RETRY_INITIAL_DELAY_SECONDS",
     "STARTUP_RETRY_MAX_DELAY_SECONDS",
-    "SYNC_RESTART_CANCEL_MSG",
-    "USER_STOP_CANCEL_MSG",
-    "CancelSource",
     "cancel_logged_task",
     "cancel_task",
-    "classify_cancel_source",
     "create_logged_task",
-    "current_task_is_process_shutdown",
     "is_permanent_startup_error",
     "log_cancelled_response",
     "log_startup_phase_finished",
     "log_startup_phase_started",
     "matrix_ingestion_grace_seconds",
     "matrix_sync_startup_timeout_seconds",
-    "request_task_cancel",
     "run_shutdown_step",
     "run_with_retry",
     "sync_forever_with_restart",

@@ -645,7 +645,7 @@ class ReactiveTriggerStore:
                 msg = f"Cannot update checkpoint for unknown trigger: {trigger_id}"
                 raise ReactiveTriggerStoreError(msg) from exc
 
-    def get_github_pr_checkpoint(self, trigger_id: str) -> GitHubPRCheckpoint | None:
+    def _get_github_pr_checkpoint(self, trigger_id: str) -> GitHubPRCheckpoint | None:
         """Return the persisted GitHub PR checkpoint for a trigger, or None."""
         with self._read_connection() as conn:
             return _get_github_pr_checkpoint(conn, trigger_id)
@@ -1091,7 +1091,7 @@ class ReactiveTriggerStore:
             else:
                 return inserted
 
-    def get_firing(self, firing_id: int) -> FiringRecord | None:
+    def _get_firing(self, firing_id: int) -> FiringRecord | None:
         """Return one firing record by ID, or None if not found."""
         with self._read_connection() as conn:
             row = conn.execute(

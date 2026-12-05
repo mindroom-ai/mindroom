@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from mindroom.cancellation import (
+    classify_cancel_source,
     current_task_is_process_shutdown,
     request_task_cancel,
     task_cancel_source_from_message,
@@ -14,7 +15,7 @@ from mindroom.cancellation import (
 from mindroom.final_delivery import Cancelled
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.presence import is_user_online
-from mindroom.orchestration.runtime import classify_cancel_source, log_cancelled_response
+from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.streaming import StreamingLifecycleSuspensionError
 
 if TYPE_CHECKING:

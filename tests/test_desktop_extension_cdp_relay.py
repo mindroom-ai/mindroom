@@ -22,7 +22,8 @@ from PIL import Image
 from playwright.async_api import Error as PlaywrightError
 
 from mindroom.browser.cdp_session import detach_cdp_session
-from mindroom.browser.page_controller import BrowserTabRegistry, record_active_dialog
+from mindroom.browser.page_controller import BrowserTabRegistry
+from mindroom.browser.page_snapshot import record_active_dialog
 from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay

@@ -31,7 +31,7 @@ from mindroom.agent_loop.run import (
 from mindroom.agent_loop.tools import PreparedTools, sorted_specs, tool_result_content
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.llm.usage import team_run_usage
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.history.tool_output_lookup import ToolOutputReader
     from mindroom.llm.events import RunEvent
-    from mindroom.llm.provider import ModelRequest, ReasoningDelta, ToolSpec
+    from mindroom.llm.provider import ModelRequest, ReasoningDelta, TextDelta, ToolSpec
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.llm.usage import RunMetrics
     from mindroom.teams.delegate_tools import MemberRunner

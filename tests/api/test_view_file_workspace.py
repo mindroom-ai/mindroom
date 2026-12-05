@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -226,7 +227,7 @@ async def test_view_file_transports_workspace_between_storage_mounts(
     )
     monkeypatch.setattr(sandbox_proxy, "lease_primary_worker_manager", lambda *_args, **_kwargs: nullcontext(manager))
     # Replace only the network connection; routing, request validation and media delivery stay real.
-    monkeypatch.setattr(sandbox_proxy.httpx, "Client", lambda **_kwargs: client)
+    monkeypatch.setattr(httpx, "Client", lambda **_kwargs: client)
     tools = AttachmentTools(
         runtime_paths=context.runtime_paths,
         worker_target=target,

@@ -19,9 +19,11 @@ from mindroom.api.openai_streaming_protocol import (
     new_completion_id,
     sse_chunk,
 )
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
+from mindroom.constants import ToolTracePreviewLimits
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, ToolExecution
-from mindroom.tool_system.events import FailedReply, ToolTracePreviewLimits
+from mindroom.tool_system.events import FailedReply
 
 
 def _parse_sse_line(line: str) -> dict:

@@ -46,13 +46,12 @@ if TYPE_CHECKING:
     from datetime import datetime
     from pathlib import Path
 
-    from mindroom.interactive_models import InteractivePrompt
+    from mindroom.interactive_models import InteractivePrompt, InteractiveSelection
     from mindroom.turn_record import TurnRecord
     from mindroom.turn_restrictions import TurnRestrictions
 
     from .approval_continuations import ApprovalContinuation
     from .backend import Backend, Transaction
-    from .interactive_questions import InteractiveSelection
     from .models import (
         AdmissionResult,
         InboundEvent,
@@ -370,7 +369,7 @@ class ToolJobStore:
         )
 
     async def require_ownership(self) -> None:
-        """Raise ``ToolJobOwnershipLostError`` unless this generation still owns every job."""
+        """Raise ``_ToolJobOwnershipLostError`` unless this generation still owns every job."""
         await self._backend.write(
             lambda transaction: tool_jobs.require_ownership(transaction, self._runtime_generation),
         )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import platform
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
-from mindroom.desktop import macos_capture
+from mindroom.desktop import macos_capture, macos_skylight
 from mindroom.desktop.accessibility import AttachedSheetCapture, DesktopRect
 
 REGION = DesktopRect(-1800, 100, 800, 600)
@@ -71,7 +72,7 @@ def framework(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             CGImageGetHeight=lambda _image: 1200,
         ),
     )
-    monkeypatch.setattr(macos_capture.platform, "mac_ver", lambda: ("14.0", ("", "", ""), ""))
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("14.0", ("", "", ""), ""))
     return SimpleNamespace(
         api=api,
         config=config,
@@ -151,7 +152,7 @@ def test_old_macos_is_rejected_before_framework_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Missing screenshot selectors on older macOS have an actionable error."""
-    monkeypatch.setattr(macos_capture.platform, "mac_ver", lambda: ("13.6", ("", "", ""), ""))
+    monkeypatch.setattr(platform, "mac_ver", lambda: ("13.6", ("", "", ""), ""))
     with pytest.raises(macos_capture.MacOSCaptureError, match="macOS 14"):
         macos_capture.capture_window(3, 42, REGION)
     framework.shared.assert_not_called()
@@ -217,7 +218,7 @@ def test_off_space_window_falls_back_to_hw_capture_and_validates_geometry(
     framework.window.isOnScreen = lambda: False
     hw_calls: list[int] = []
     monkeypatch.setattr(
-        macos_capture.macos_skylight,
+        macos_skylight,
         "hw_capture_window",
         lambda wid: hw_calls.append(wid) or "hw-image",
     )
@@ -324,7 +325,7 @@ def test_window_capture_composites_verified_attached_sheets_and_rejects_foreign_
     sheet_window.isOnScreen = lambda: False
     hw_calls: list[int] = []
     monkeypatch.setattr(
-        macos_capture.macos_skylight,
+        macos_skylight,
         "hw_capture_window",
         lambda wid: hw_calls.append(wid) or sheet_img,
     )

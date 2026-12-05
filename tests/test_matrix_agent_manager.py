@@ -1075,7 +1075,7 @@ class TestMatrixRegistration:
             return fake_client(**kwargs)
 
         with (
-            patch.object(provisioning.httpx, "AsyncClient", _client),
+            patch.object(httpx, "AsyncClient", _client),
             patch("mindroom.matrix.users.provisioning_env.registration_token_from_env", return_value=None),
             pytest.raises(PermanentMatrixStartupError, match="invalid or revoked"),
         ):
@@ -1092,7 +1092,7 @@ class TestMatrixRegistration:
 
     @staticmethod
     async def _register_via_provisioning_with_response(response: httpx.Response) -> None:
-        with patch.object(provisioning.httpx, "AsyncClient", _recording_httpx_async_client([], response)):
+        with patch.object(httpx, "AsyncClient", _recording_httpx_async_client([], response)):
             await provisioning.register_user_via_provisioning_service(
                 provisioning_url="https://provisioning.example",
                 client_id="client-123",

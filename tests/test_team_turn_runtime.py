@@ -37,8 +37,9 @@ from mindroom.config.main import Config
 from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.state import DelegationState, child_execution_identity
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
-from mindroom.event_journal import ApprovalDecision
-from mindroom.history.interrupted_replay import _render_interrupted_replay_content
+from mindroom.event_journal.approval_calls import ApprovalDecision
+from mindroom.history.interrupted_replay import _render_interrupted_replay_content, persist_interrupted_replay_snapshot
+from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.storage import read_scope_seen_event_ids
 from mindroom.hooks import (
     EVENT_TOOL_BEFORE_CALL,
@@ -63,21 +64,20 @@ from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.teams import leader as leader_module
 from mindroom.teams.members import _as_member
 from mindroom.teams.presentation import NO_TEAM_RESPONSE
+from mindroom.teams.runtime import run_team
 from mindroom.teams.spec import TeamMode
+from mindroom.tool_jobs.consumption import finalize_consumption as consumption_finalize_consumption
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolManagedInitArg
 from mindroom.tool_system.events import FailedReply, StructuredStreamChunk, tool_markers_in_text
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    detached_tool_scope,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, detached_tool_scope
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_tool_helpers import UnansweredCallTools
@@ -140,7 +140,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ApprovalCall, MatrixDelivery
+    from mindroom.event_journal.approval_calls import ApprovalCall
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.teams.envelope import TeamStreamChunk
     from mindroom.tool_jobs.runtime import BackgroundJob
     from mindroom.tool_system.events import ToolTraceEntry
@@ -995,8 +996,8 @@ async def test_the_leader_runs_with_compaction_bound_to_the_team_scope(
     captured: dict[str, Any] = {}
     # Every member's hooks come from the same builder; the leader's compaction is the one built for the team.
     compactions: list[dict[str, Any]] = []
-    real_run_team = leader_module.run_team
-    real_compaction_hook = loop_hooks.mid_turn_compaction_hook
+    real_run_team = run_team
+    real_compaction_hook = mid_turn_compaction_hook
 
     def capture_run_team(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         captured["hooks"] = kwargs["hooks"]
@@ -1053,7 +1054,7 @@ async def test_approved_team_member_shell_reaches_its_named_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The team resumes the persisted member shell call before running its follow-up."""
-    from mindroom.event_journal import ApprovalCall, approval_arguments_digest  # noqa: PLC0415
+    from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest  # noqa: PLC0415
     from mindroom.workers import named  # noqa: PLC0415
     from mindroom.workers.runtime import idle_worker_cleanup_owner  # noqa: PLC0415
     from tests.test_named_workers import (  # noqa: PLC0415
@@ -3153,7 +3154,7 @@ async def test_a_team_turn_stopped_after_its_run_ended_records_the_finished_docu
     The checker failed before any text and shows its error, which the document added once the team run ended.
     """
     finishing = asyncio.Event()
-    finalize_consumption = response_turn.finalize_consumption
+    finalize_consumption = consumption_finalize_consumption
 
     async def stop_once_the_run_ended() -> None:
         if not finishing.is_set():
@@ -3400,7 +3401,7 @@ async def test_the_driver_writes_the_interrupted_record_after_the_loop_stored_th
     )
     runner = _team_bot(team)._response_runner
     statuses_when_interrupted_record_written: list[RunStatus | None] = []
-    original = response_turn.persist_interrupted_replay_snapshot
+    original = persist_interrupted_replay_snapshot
 
     def spy(**kwargs: Any) -> None:  # noqa: ANN401
         stored = team.storage.get_run(kwargs["run_id"])
@@ -3471,7 +3472,7 @@ async def test_a_stopped_team_turn_cancelled_again_while_its_record_is_stored_en
     team = squad_turn(tmp_path, monkeypatch, leader=_leader_writing_then_waiting(working))
     storing = threading.Event()
     release = threading.Event()
-    original = response_turn.persist_interrupted_replay_snapshot
+    original = persist_interrupted_replay_snapshot
 
     def slow_store(**kwargs: Any) -> None:  # noqa: ANN401
         storing.set()

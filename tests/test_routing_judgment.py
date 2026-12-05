@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from mindroom import routing
+from mindroom import routing, routing_judgment
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.judgment_resolution import router_judgment
@@ -431,7 +431,7 @@ async def test_default_and_jev_fallback_use_same_llm_router(tmp_path: Path, monk
     fallback = await routing.suggest_responder("Help", ["code", "research"], config, paths)
     config.router.judgment = "disabled"
     ordinary = await routing.suggest_responder("Help", ["code", "research"], config, paths)
-    assert fallback == ordinary == routing.ResponderSelection("research")
+    assert fallback == ordinary == routing_judgment.ResponderSelection("research")
     assert len(prompts) == 2
     assert prompts[0] == prompts[1]
     assert aliases == ["cheap_router", "cheap_router"]

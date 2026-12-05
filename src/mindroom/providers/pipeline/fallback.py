@@ -14,7 +14,13 @@ import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from mindroom.llm.errors import ProviderError, ProviderUnavailable, fails_over
+from mindroom.llm.errors import (
+    PROVIDER_LOGIN_REQUIRED,
+    AuthenticationFailed,
+    ProviderError,
+    ProviderUnavailable,
+    fails_over,
+)
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     DeferredTools,
@@ -34,7 +40,7 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["ChainModel", "fallback_stream"]
+__all__ = ["ChainModel", "clear_cooldowns_for_scope", "fallback_stream"]
 
 logger = get_logger(__name__)
 
@@ -121,6 +127,13 @@ def _remember_reset(key: str, error: ProviderError, *, committed: bool = False) 
     _COOLDOWN_UNTIL[key] = max(_COOLDOWN_UNTIL.get(key, 0.0), until)
 
 
+def clear_cooldowns_for_scope(scope_suffix: str) -> None:
+    """Forget cooldowns for the account whose credentials changed."""
+    for key in tuple(_COOLDOWN_UNTIL):
+        if key.endswith(scope_suffix):
+            _COOLDOWN_UNTIL.pop(key, None)
+
+
 def _clear_cooldown(key: str, seen_until: float | None) -> None:
     if _COOLDOWN_UNTIL.get(key) == seen_until:
         _COOLDOWN_UNTIL.pop(key, None)
@@ -202,7 +215,7 @@ def _in_turn(
     return [member for member in members if member not in cooling] + cooling
 
 
-async def fallback_stream(
+async def fallback_stream(  # noqa: C901 - one linear loop over attempts and their stream events
     inner: ModelProvider,
     request: ModelRequest,
     *,
@@ -225,6 +238,7 @@ async def fallback_stream(
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
+    login_required_provider = None
     for member in members:
         is_fallback = member is not primary
         target = (
@@ -239,7 +253,12 @@ async def fallback_stream(
         committed = False
         usage = ReportedUsage()
         try:
-            yield ModelSelected(identity=provider.identity, model_name=member.name, capabilities=provider.capabilities)
+            yield ModelSelected(
+                identity=provider.identity,
+                model_name=member.name,
+                capabilities=provider.capabilities,
+                login_required_provider=login_required_provider if is_fallback else None,
+            )
             events = provider.stream(sent)
             async with closing_async_stream(events):
                 async for event in events:
@@ -260,6 +279,8 @@ async def fallback_stream(
             if committed or not can_fail_over:
                 raise
             failure = (member.name, error)
+            if isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
+                login_required_provider = login_required_provider or error.provider
         else:
             _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
             return

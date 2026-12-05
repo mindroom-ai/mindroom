@@ -14,9 +14,10 @@ import pytest
 import mindroom.knowledge.refresh_runner as refresh_runner_module
 import mindroom.knowledge.refresh_scheduler as refresh_scheduler_module
 from mindroom.ai_policy import AIPolicyError
+from mindroom.config.agent import AgentConfig
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
-from mindroom.config.main import AgentConfig, Config
+from mindroom.config.main import Config
 from mindroom.config.memory import MemorySearchConfig
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime

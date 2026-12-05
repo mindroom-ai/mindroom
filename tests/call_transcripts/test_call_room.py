@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     import io
     from collections.abc import Callable
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 ROOM = "!room:example.org"
 OTHER_ROOM = "!other:example.org"

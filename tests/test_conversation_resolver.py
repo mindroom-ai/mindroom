@@ -22,15 +22,15 @@ from mindroom.constants import ATTACHMENT_IDS_KEY, FORK_CONTENT_KEY, ROUTER_AGEN
 from mindroom.conversation_resolver import ConversationResolver, ConversationResolverDeps
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     ConversationCursor,
     ConversationPage,
     EventClass,
-    EventJournalStore,
     EventKind,
     RefreshRequest,
     VisibleMessage,
 )
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.logging_config import get_logger
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader

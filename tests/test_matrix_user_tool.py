@@ -19,12 +19,9 @@ from mindroom.config.approval import ToolApprovalConfig
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.mcp_gateway import tools as gateway
 from mindroom.teams.members import resolve_exact_team_members
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import tool_markers_out_of_text
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    get_tool_runtime_context,
-    member_tool_scope,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, member_tool_scope
 from mindroom.tool_system.tool_function import ToolGate
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
 from tests.identity_helpers import persist_entity_accounts

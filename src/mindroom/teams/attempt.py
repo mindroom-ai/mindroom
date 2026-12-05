@@ -14,8 +14,10 @@ from mindroom.ai_run_metadata import build_ai_run_metadata_content
 from mindroom.budgets.pricing import model_prices
 from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
+from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.presentation import apply_team_event
@@ -70,6 +72,8 @@ class TeamAttempt:
     # text of each of its runs.
     leader_streamed: bool = field(default=False, init=False)
     streamed_member_runs: set[str] = field(default_factory=set, init=False)
+
+    login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture, init=False)
 
     def terminal_record(self) -> TeamRunRecord:
         """Return the team run's terminal record, which the run hands over before its events end."""

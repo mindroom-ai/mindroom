@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING
 
 from mindroom.agent_loop.model_loop import SendRequest
 from mindroom.approval.receipt_readers import take_unsent_receipt
-from mindroom.event_journal import ApprovalCall, ApprovalDecision
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

@@ -10,7 +10,7 @@ import unicodedata
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
-from mindroom.desktop import macos_capture, macos_input, macos_paste, os_safety
+from mindroom.desktop import macos_capture, macos_imageio, macos_input, macos_paste, os_safety
 from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBackend,
@@ -466,7 +466,7 @@ class PyAutoGuiDesktopProvider:
 
     def _screen_capture_from_encoded(
         self,
-        encoded: macos_capture.EncodedCapture,
+        encoded: macos_imageio.EncodedCapture,
         *,
         region: DesktopRect,
         screen_width: int,
@@ -502,11 +502,11 @@ class PyAutoGuiDesktopProvider:
         *,
         screen_width: int,
         screen_height: int,
-    ) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+    ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
         _validate_region(region, screen_width=screen_width, screen_height=screen_height)
         if (blocked := os_safety.find_visible_protected_security_app()) is not None:
             raise DesktopProviderError(protected_security_app_error(blocked, via_primary_screen=True))
-        encoded: macos_capture.EncodedCapture | None = None
+        encoded: macos_imageio.EncodedCapture | None = None
         image: PillowImage | None = None
         if self._capture_screen is _capture_macos_primary_screen:
             encoded, image = _capture_macos_primary_screen_fast(
@@ -532,7 +532,7 @@ class PyAutoGuiDesktopProvider:
         self,
         target: AccessibilityCapture,
         region: DesktopRect,
-    ) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+    ) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
         assert target.process_id is not None
         if self._capture_app_window is None:
             msg = "Window-bound capture is unavailable for this accessibility backend."
@@ -1607,7 +1607,7 @@ def _capture_macos_primary_screen_fast(
     screen_height: int,
     max_width: int,
     jpeg_quality: int,
-) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
     """Use native CoreGraphics crop + ImageIO JPEG fast-path, falling back to Pillow."""
     cg_image = _capture_macos_primary_screen_cgimage()
     target_cg: object | None = cg_image
@@ -1626,11 +1626,11 @@ def _capture_macos_primary_screen_fast(
             top = round(region.y * src_h / screen_height)
             right = round((region.x + region.width) * src_w / screen_width)
             bottom = round((region.y + region.height) * src_h / screen_height)
-            target_cg = macos_capture.crop_cgimage(cg_image, x=left, y=top, width=right - left, height=bottom - top)
+            target_cg = macos_imageio.crop_cgimage(cg_image, x=left, y=top, width=right - left, height=bottom - top)
         else:
             target_cg = None
     if target_cg is not None:
-        encoded = macos_capture.encode_cgimage_to_jpeg(target_cg, max_width=max_width, jpeg_quality=jpeg_quality)
+        encoded = macos_imageio.encode_cgimage_to_jpeg(target_cg, max_width=max_width, jpeg_quality=jpeg_quality)
         if encoded is not None:
             return encoded, None
     image = _pillow_image_from_macos_capture(cg_image)
@@ -1715,7 +1715,7 @@ def _capture_macos_window_fast(
     allow_xpc_panel: bool = False,
     max_width: int,
     jpeg_quality: int,
-) -> tuple[macos_capture.EncodedCapture | None, PillowImage | None]:
+) -> tuple[macos_imageio.EncodedCapture | None, PillowImage | None]:
     """Encode a captured macOS window ``CGImage`` directly via ImageIO, falling back to Pillow."""
     cg_image = _capture_macos_window_cgimage(
         process_id,
@@ -1724,7 +1724,7 @@ def _capture_macos_window_fast(
         attached_sheets=attached_sheets,
         allow_xpc_panel=allow_xpc_panel,
     )
-    encoded = macos_capture.encode_cgimage_to_jpeg(cg_image, max_width=max_width, jpeg_quality=jpeg_quality)
+    encoded = macos_imageio.encode_cgimage_to_jpeg(cg_image, max_width=max_width, jpeg_quality=jpeg_quality)
     if encoded is not None:
         return encoded, None
     return None, _pillow_image_from_macos_capture(cg_image)

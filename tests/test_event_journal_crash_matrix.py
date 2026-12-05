@@ -28,17 +28,13 @@ from unittest.mock import patch
 import nio
 import pytest
 
-from mindroom.event_journal import (
-    DeliveryStage,
-    DepartureSource,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-)
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
+from mindroom.event_journal.models import DepartureSource, EventClass, EventKind
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.event_journal.views import _DEFAULT_UNACKNOWLEDGED_LIMIT as _UNACKNOWLEDGED_BATCH
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.pending_event_worker import PendingEventWorker
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from tests.conftest import (
     CrashError,
     DiesAfterAcknowledgement,
@@ -49,8 +45,10 @@ from tests.conftest import (
 from tests.journal_membership_helpers import admit_room_membership
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import JournalEvent, MatrixDelivery, MatrixDeliveryView, PrincipalStore
     from mindroom.event_journal.approval_signals import ApprovalSignals
+    from mindroom.event_journal.models import JournalEvent, MatrixDelivery
+    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.event_journal.views import MatrixDeliveryView
 
 pytestmark = pytest.mark.asyncio
 

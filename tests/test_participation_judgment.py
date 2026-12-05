@@ -30,7 +30,8 @@ from mindroom.hooks.enrichment import render_transient_context
 from mindroom.judgment.observation import bind_judgment_observer
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.media import File, Image
-from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
 from mindroom.participation import ParticipationGate
 from mindroom.participation_hook import participation_hook

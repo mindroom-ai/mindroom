@@ -20,6 +20,7 @@ from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
 from mindroom.providers.names import provider_route
+from mindroom.runtime_env_policy import CONTROL_STATE_PATH_ENV
 
 __all__ = [
     "ABSENT_MENTIONED_ENTITIES_ENRICHMENT_KEY",
@@ -38,7 +39,6 @@ __all__ = [
     "COMPACTION_NOTICE_CONTENT_KEY",
     "CONFIG_CONFIRMATION_REACTION_KEY",
     "CONTINUED_RUNS_METADATA_KEY",
-    "CONTROL_STATE_PATH_ENV",
     "CONVERSATION_CONTENT_KEY",
     "COPIED_MENTIONS_KEY",
     "DEFAULT_COMPACTION_TIMEOUT_SECONDS",
@@ -275,7 +275,6 @@ DEFAULT_KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_SECONDS = 3600.0
 
 # Search order for existing files: env var > ./config.yaml > ~/.mindroom/config.yaml
 _CONFIG_SEARCH_PATHS = [Path("config.yaml"), Path.home() / ".mindroom" / "config.yaml"]
-CONTROL_STATE_PATH_ENV = runtime_env_policy.CONTROL_STATE_PATH_ENV
 _RUNTIME_PATH_ENV_KEYS = frozenset({"MINDROOM_CONFIG_PATH", "MINDROOM_STORAGE_PATH", CONTROL_STATE_PATH_ENV})
 _SANDBOX_STARTUP_MANIFEST_RELATIVE_PATH = Path(".runtime") / "startup_manifest.json"
 STARTUP_MANIFEST_EAGER_SETUP_PLUGINS = "eager_setup_plugins"

@@ -21,7 +21,8 @@ from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
-from mindroom.tool_system.invocation import ToolCallContext, current_tool_call, execute_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
 from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.agent_loop.helpers import context
 from tests.agent_tool_helpers import detached_policy

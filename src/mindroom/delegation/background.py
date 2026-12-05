@@ -10,14 +10,9 @@ from mindroom.constants import LEGACY_COST_ID
 from mindroom.delegation.cost import SubagentCost, carried_subagent_cost
 from mindroom.delegation.sessions import SubagentSessionError, subagent_recovery_lock
 from mindroom.delegation.state import TERMINAL_CHILD_STATUSES, DelegationChild, interrupted_by_restart
+from mindroom.event_journal.tool_jobs import job_delegation_id_from_payload
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
-from mindroom.tool_jobs.runtime import (
-    BackgroundJob,
-    BackgroundOutcome,
-    JobRecoveryBlockedError,
-    JobSpec,
-    job_delegation_id_from_payload,
-)
+from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobRecoveryBlockedError, JobSpec
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence

@@ -27,6 +27,7 @@ from mindroom.event_journal.history_recovery import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix_identifiers import storable_matrix_id
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 
 from . import (
@@ -49,7 +50,6 @@ from .models import (
     AdmissionFacts,
     AdmissionResult,
     DeliveryProjectionPendingError,
-    DeliveryStage,
     DepartureSource,
     EventClass,
     EventKind,

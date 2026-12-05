@@ -12,7 +12,7 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.coalescing import gate as gate_module
 from mindroom.coalescing.batch import (
     CoalescingKey,
@@ -24,12 +24,9 @@ from mindroom.coalescing.batch import (
     is_active_follow_up_coalescing_key,
     requester_coalescing_key,
 )
-from mindroom.coalescing.gate import (
-    CoalescingGate,
-    IngressAdmissionClosedError,
-    ReadyPendingEvent,
-)
-from mindroom.coalescing.ingress_lanes import LaneDelivery, ReceiptLaneKey
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.coalescing.ingress_lanes import LaneDelivery, ReceiptLaneKey, _IngressAdmissionClosedError
 from mindroom.coalescing.policy import (
     pending_events_sent_together,
     submission_marker,
@@ -37,7 +34,7 @@ from mindroom.coalescing.policy import (
 )
 from mindroom.commands.parsing import CommandType
 from mindroom.config.main import Config
-from mindroom.constants import DURABLE_DELIVERY_ID_KEY, SUBMISSION_CONTENT_KEY
+from mindroom.constants import DURABLE_DELIVERY_ID_KEY, MID_TURN_MODE_KEY, SUBMISSION_CONTENT_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_active, turn_dispatch_recovery_scope
 from mindroom.dispatch_source import (
@@ -51,7 +48,7 @@ from mindroom.event_journal.approval_signals import PausedReply
 from mindroom.execution_preparation import _messages_with_current_prompt
 from mindroom.matrix.segmented_messages import SEGMENT_COUNT_KEY
 from mindroom.message_target import MessageTarget
-from mindroom.mid_turn import MID_TURN_MODE_KEY, MidTurnGate, MidTurnMode, MidTurnOutcome
+from mindroom.mid_turn import MidTurnGate, MidTurnMode, MidTurnOutcome
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, ResponseLifecycleCoordinator
 from mindroom.runtime_shutdown import SYNC_RESTART_SHUTDOWN
@@ -648,7 +645,7 @@ async def test_submit_rejects_released_lane_slot() -> None:
     slot = gate.enter_lane(ReceiptLaneKey(room_id="!room:localhost", sender_id="@user:localhost"))
     gate.release_lane_slot(slot)
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         gate.submit_lane_slot(
             slot,
             key=CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost")),
@@ -3149,7 +3146,7 @@ async def test_bounded_shutdown_preserves_shutdown_intent_for_drain_tasks() -> N
 
     assert result.completed is False
     assert result.dispatch_cancelled_count == 1
-    assert cancelled_args == [(SYNC_RESTART_CANCEL_MSG,)]
+    assert cancelled_args == [(_SYNC_RESTART_CANCEL_MSG,)]
 
 
 @pytest.mark.asyncio

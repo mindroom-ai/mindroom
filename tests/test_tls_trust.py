@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import certifi
+
 from mindroom import tls_trust
 
 if TYPE_CHECKING:
@@ -13,8 +15,8 @@ if TYPE_CHECKING:
 def test_verifying_context_is_built_once_per_trust_choice(monkeypatch: pytest.MonkeyPatch) -> None:
     """Loading every CA is slow, so each trust choice loads them once; a new context is still available on request."""
     loaded: list[str] = []
-    real_where = tls_trust.certifi.where
-    monkeypatch.setattr(tls_trust.certifi, "where", lambda: loaded.append("certifi") or real_where())
+    real_where = certifi.where
+    monkeypatch.setattr(certifi, "where", lambda: loaded.append("certifi") or real_where())
 
     shared = tls_trust.verifying_ssl_context({})
     operator = tls_trust.verifying_ssl_context({"SSL_CERT_DIR": "/etc/ssl/certs"})

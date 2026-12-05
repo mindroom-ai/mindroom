@@ -38,14 +38,13 @@ from mindroom.delegation import workers as delegation_workers
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.continuation import continued_subagent_job
 from mindroom.delegation.lifecycle import (
-    child_execution_identity,
     child_run_context,
     finish_child_turn,
     prepare_child_turn,
     reserve_child_turn,
     start_child_turn,
 )
-from mindroom.delegation.state import DelegationChild, SubagentPersona
+from mindroom.delegation.state import DelegationChild, SubagentPersona, child_execution_identity
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target, resolve_fresh_target
 from mindroom.delegation.workers import (
     _SandboxedSubagentUnavailableError,
@@ -65,17 +64,13 @@ from mindroom.tool_jobs.execution import agent_tool_middleware, offered_definiti
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import JobAccessError, register_background_runtime
 from mindroom.tool_system import sandbox_proxy as sandbox_proxy_module
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    detached_tool_scope,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope, tool_runtime_context
 from mindroom.tool_system.sandbox_proxy import (
     _build_execute_request,
     _ensure_route_worker,
@@ -766,7 +761,7 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     await finish_child_turn(done_child, config=cfg, runtime_paths=paths, status="completed", reason="done")
     tools = DelegateTools("leader", paths, cfg, ws, ctx_owner, delegation_depth=0)
     # Revoking the self-copy grant refuses the follow-up without checking the retained mount.
-    mount_resolver = MagicMock(wraps=delegation_workers.resolve_worker_sandbox_mount)
+    mount_resolver = MagicMock(wraps=resolve_worker_sandbox_mount)
     with monkeypatch.context() as patch, tool_runtime_context(ctx):
         patch.setattr(cfg.agents["leader"], "delegate_to", ["helper"])
         patch.setattr(delegation_workers, "resolve_worker_sandbox_mount", mount_resolver)

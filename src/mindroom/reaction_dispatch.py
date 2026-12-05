@@ -10,7 +10,7 @@ from mindroom.approval.inbound import handle_tool_approval_action
 from mindroom.commands import config_confirmation
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import SemanticConsumer
+from mindroom.event_journal.models import SemanticConsumer
 from mindroom.hooks import EVENT_REACTION_RECEIVED, ReactionReceivedContext, emit
 from mindroom.matrix_identifiers import storable_matrix_id
 

@@ -9,7 +9,8 @@ import nio
 import pytest
 
 from mindroom.coalescing.batch import CoalescingKey, PreparedTurn, RequesterCoalescingOwner
-from mindroom.coalescing.gate import _MAX_ROOT_PREPARATIONS, CoalescingGate, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import _MAX_ROOT_PREPARATIONS, CoalescingGate
 from tests.conftest import live_turn_claim, make_pending_event, turn_claim_is_live
 from tests.test_turns_focused import _build_harness, _room_with_members, _single_agent_config, _text_event
 

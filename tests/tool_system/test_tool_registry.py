@@ -139,7 +139,7 @@ def test_an_oauth_provider_lookup_runs_no_plugin_module(tmp_path: Path, monkeypa
     imports_path = tmp_path / "imports.log"
     (plugin_root / "oauth_provider.py").write_text(
         "from pathlib import Path\n"
-        "from mindroom.oauth import OAuthProvider\n"
+        "from mindroom.oauth.providers import OAuthProvider\n"
         f"with Path({str(imports_path)!r}).open('a') as log:\n"
         "    log.write('import\\n')\n"
         "\n"

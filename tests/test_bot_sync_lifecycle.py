@@ -18,10 +18,10 @@ from nio.durable import DurableSync, SyncBatch
 from mindroom.api.app_state import ensure_app_state
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.bot_runtime_view import RunPhase
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG, current_task_is_process_shutdown
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, current_task_is_process_shutdown
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks import EVENT_AGENT_STARTED, HookRegistry, hook
 from mindroom.hooks.context import service_hook_bindings
 from mindroom.hooks.registry import HookRegistryState
@@ -490,7 +490,7 @@ class TestBotSyncLifecycle(ThreadingBehaviorTestBase):
         )
 
         assert completed is False
-        assert cancelled_args == [(SYNC_RESTART_CANCEL_MSG,)]
+        assert cancelled_args == [(_SYNC_RESTART_CANCEL_MSG,)]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

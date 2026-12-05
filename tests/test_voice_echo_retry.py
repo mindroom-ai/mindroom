@@ -17,7 +17,8 @@ from mindroom.constants import ORIGINAL_SENDER_KEY, SOURCE_KIND_KEY, VOICE_TRANS
 from mindroom.conversation_resolver import ConversationResolver
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import VOICE_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, TurnRecordStore
+from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.event_journal.turn_rows import TurnRecordStore
 from mindroom.inbound_turn_normalizer import InboundTurnNormalizer, _VoiceNormalizationResult
 from tests.conftest import bind_runtime_paths, test_runtime_paths
 from tests.journal_helpers import admit_dispatch_event

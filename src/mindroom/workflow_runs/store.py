@@ -15,6 +15,7 @@ from mindroom.durable_write import create_directory_durable, write_json_file_dur
 from mindroom.redaction import redact_sensitive_data, redact_sensitive_text
 from mindroom.script_runs.models import utc_timestamp
 from mindroom.sqlite_utils import enter_wal
+from mindroom.tool_system.worker_routing import durable_conversation_scope, serialize_tool_execution_identity
 from mindroom.turn_restrictions import (
     TurnRestrictions,
     decode_stored_turn_restrictions,
@@ -38,6 +39,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
     from pathlib import Path
 
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
 __all__ = [
     "SCHEMA_VERSION",
     "SupersededAttemptError",
@@ -48,6 +51,7 @@ __all__ = [
     "WorkflowRunStore",
     "WorkflowRunStoreError",
     "WorkflowRunWorker",
+    "matches_detached_owner",
     "owned_run",
     "redact_json_text",
 ]
@@ -947,6 +951,16 @@ def _forget_after(connection: sqlite3.Connection, run_id: str, key: str, attempt
             {"dirty": DIRTY_DIGEST, "run": run_id, "attempt": attempt, "lane": lane, "idx": index, "size": len(lane)},
         )
         group = parent_group(lane)
+
+
+def matches_detached_owner(run: WorkflowRun, identity: ToolExecutionIdentity) -> bool:
+    """Require the exact authenticated identity and durable conversation of a detached run."""
+    return run.execution_identity == serialize_tool_execution_identity(identity) and (
+        run.agent_name,
+        run.owner_user_id,
+        run.room_id,
+        run.thread_root_event_id,
+    ) == (identity.agent_name, identity.requester_id, durable_conversation_scope(identity), identity.resolved_thread_id)
 
 
 def owned_run(store: WorkflowRunStore, run_id: str, *, agent_name: str, requester_id: str) -> WorkflowRun:

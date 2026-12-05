@@ -21,7 +21,7 @@ from mindroom.config.calls import CallsConfig, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME, SOURCE_KIND_KEY
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     AdmissionFacts,
     IngestionBatchAdmission,
     IngestionBatchSequenceError,

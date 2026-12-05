@@ -45,7 +45,9 @@ from mindroom.coalescing.batch import (
     pending_event_addressing,
     requester_coalescing_key,
 )
-from mindroom.coalescing.gate import CoalescingGate, IngressAdmissionClosedError, ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.coalescing.ingress_lanes import _IngressAdmissionClosedError
 from mindroom.command_turn_executor import CommandTurnExecutor, CommandTurnExecutorDeps
 from mindroom.commands.parsing import CommandType, command_parser
 from mindroom.config.access import ResponderAccessConfig
@@ -81,23 +83,20 @@ from mindroom.dispatch_source import (
     ScheduledHistoryBudget,
 )
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import (
+from mindroom.event_journal import journal, turn_rows
+from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import (
     ConversationPage,
-    DeliveryStage,
     EventClass,
-    EventJournalStore,
     EventKind,
     InboundEvent,
-    PrincipalStore,
     RefreshRequest,
     SemanticConsumer,
-    TurnRecordStore,
     VisibleMessage,
-    journal,
-    turn_rows,
 )
-from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.opening import open_event_journal
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
+from mindroom.event_journal.turn_rows import TurnRecordStore
 from mindroom.execution_preparation import _build_unseen_context_messages, render_prepared_messages_text
 from mindroom.hooks import (
     EVENT_MESSAGE_RECEIVED,
@@ -116,7 +115,7 @@ from mindroom.inbound_turn_normalizer import (
     _VoiceNormalizationResult,
 )
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
-from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
+from mindroom.interactive_models import InteractivePrompt, InteractiveSelection, interactive_prompt_content
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher, _route_as_message
 from mindroom.llm.media import Audio
 from mindroom.llm.messages import Message
@@ -134,6 +133,7 @@ from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.thread_membership import ThreadMembershipLookupError
 from mindroom.message_target import MessageTarget
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionRefusedError
@@ -2196,7 +2196,7 @@ async def test_a_selection_coalesced_with_another_message_is_refused(config: Con
         room=room,
         facts=_SELECTION_FACTS,
         selection=InteractiveSelectionDispatch(
-            selection=interactive.InteractiveSelection(
+            selection=InteractiveSelection(
                 question_event_id="$question:localhost",
                 question_text="Proceed?",
                 selection_key="1",
@@ -3018,7 +3018,7 @@ async def test_failed_gate_admission_releases_ingress_claim_once(
     monkeypatch.setattr(
         harness.gate,
         "submit_lane_slot",
-        MagicMock(side_effect=IngressAdmissionClosedError),
+        MagicMock(side_effect=_IngressAdmissionClosedError),
     )
 
     obligation_runner = _obligation_runner(
@@ -3030,7 +3030,7 @@ async def test_failed_gate_admission_releases_ingress_claim_once(
     )
     await admit_dispatch_event(obligation_runner, room, event, EventKind.MESSAGE, EventClass.ACTIONABLE)
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         await obligation_runner.callbacks.on_message(room, event)
 
     assert len(claims) == 1
@@ -3054,7 +3054,7 @@ async def test_failed_media_admission_remains_a_pending_exact_callback(
     monkeypatch.setattr(
         harness.gate,
         "submit_lane_slot",
-        MagicMock(side_effect=IngressAdmissionClosedError),
+        MagicMock(side_effect=_IngressAdmissionClosedError),
     )
     obligation_runner = _obligation_runner(
         harness,
@@ -3065,7 +3065,7 @@ async def test_failed_media_admission_remains_a_pending_exact_callback(
     )
     await admit_dispatch_event(obligation_runner, room, event, EventKind.MEDIA, EventClass.ACTIONABLE)
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         await obligation_runner.callbacks.on_message(room, event)
 
     assert await obligation_runner.store.is_pending(event.event_id)
@@ -3866,7 +3866,7 @@ async def test_contact_voice_keeps_local_stt_transcript_when_cloud_normalization
 
     stt_client = partial(httpx.AsyncClient, transport=httpx.MockTransport(transcribe))
     with (
-        patch.object(voice_handler.httpx, "AsyncClient", side_effect=stt_client),
+        patch.object(httpx, "AsyncClient", side_effect=stt_client),
         patch("mindroom.providers.registry._build_adapter", return_value=normalizer),
     ):
         prepared = await readiness.normalizer.prepare_voice_event(
@@ -7284,7 +7284,7 @@ async def test_interactive_selection_acks_generates_and_records_once(config: Con
     """The interactive selection path acks, runs generation, and records the turn."""
     harness = _build_harness(config, tmp_path)
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which role should I use?",
         selection_key="🧭",
@@ -7363,7 +7363,7 @@ async def test_interactive_selection_waits_for_reload_and_rechecks_authorization
     )
     harness = _build_harness(old_config, tmp_path)
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(old_config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -7404,7 +7404,7 @@ async def test_edited_question_selection_uses_its_exact_source_as_turn_identity(
     """Two prompt revisions at one Matrix target each receive their selected response."""
     harness = _build_harness(config, tmp_path)
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    original = interactive.InteractiveSelection(
+    original = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Original?",
         selection_key="1",
@@ -7448,7 +7448,7 @@ async def test_numeric_interactive_selection_defers_to_tool_approval_continuatio
     """A numeric answer stays journal-owned while its response waits for approval."""
     harness = _build_harness(config, tmp_path)
     harness.runner.answers = False
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -7703,7 +7703,7 @@ async def test_interactive_selection_replay_adopts_durable_ack(config: Config, t
     harness = _build_harness(config, tmp_path)
     harness.runner.answers = False
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -7757,7 +7757,7 @@ async def test_interactive_selection_persistence_failure_prevents_ack_and_genera
     """A failed pending-context write must escape before any visible or persisted response."""
     harness = _build_harness(config, tmp_path)
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -7802,7 +7802,7 @@ async def test_interactive_selection_claim_conflict_accepts_racing_terminal_turn
     """A completed owner that wins the pending-record race is a clean terminal outcome."""
     harness = _build_harness(config, tmp_path)
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -7845,7 +7845,7 @@ async def test_interactive_selection_replacement_refusal_uses_checkpoint_replay(
     """A replaced runtime must bubble refusal so its Matrix event is replayed."""
     harness = _build_harness(config, tmp_path)
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -7889,7 +7889,7 @@ async def test_interactive_selection_redacted_after_ack_is_suppressed_under_lock
     """The selection must be pending before ack and recheck aliases at response startup."""
     harness = _build_harness(config, tmp_path)
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -7964,7 +7964,7 @@ async def test_interactive_selection_rehydrates_attachment_context_from_thread(
     )
     _serve_conversation(harness, [triggering_message])
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Process the attached report?",
         selection_key="1",
@@ -8010,7 +8010,7 @@ async def test_interactive_selection_attachment_setup_failure_finalizes_ack(
         fail_attachment_resolution,
     )
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Process the attached report?",
         selection_key="1",
@@ -8040,7 +8040,7 @@ async def test_interactive_selection_without_response_stays_retryable(config: Co
     harness = _build_harness(config, tmp_path)
     harness.runner.answers = False
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="2",
@@ -8075,7 +8075,7 @@ async def test_interactive_selection_interruption_records_handled_selection(
     harness = _build_harness(config, tmp_path)
     harness.runner.deferred_sync_restart_error = asyncio.CancelledError("sync_restart")
     room = nio.MatrixRoom(_ROOM_ID, _entity_user_id(config, "general"))
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="2",

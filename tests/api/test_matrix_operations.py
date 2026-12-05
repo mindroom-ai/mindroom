@@ -15,6 +15,7 @@ from nio.http import TransportResponse
 
 from mindroom import constants
 from mindroom.api import config_lifecycle, main
+from mindroom.api.app_state import app_state
 from mindroom.config.agent import AgentConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.matrix.state import MatrixState
@@ -76,7 +77,7 @@ def _joined_agent_client(monkeypatch: pytest.MonkeyPatch, room_id: str) -> Async
     user_id = "@mindroom_test_agent:localhost"
     client = AsyncMock(user_id=user_id, rooms={room_id: nio.MatrixRoom(room_id, user_id)})
     bots = {"test_agent": Mock(running=True, client=client)}
-    monkeypatch.setattr(config_lifecycle.app_state(main.app), "room_bots", bots)
+    monkeypatch.setattr(app_state(main.app), "room_bots", bots)
     return client
 
 

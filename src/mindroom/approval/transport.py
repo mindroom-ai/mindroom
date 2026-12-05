@@ -9,9 +9,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 import nio
 
 from mindroom.approval import manager as approval_manager
-from mindroom.approval.tool_approval import ToolApprovalTransportError
+from mindroom.approval.manager import ToolApprovalTransportError
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.event_journal import DeliveryStage
 from mindroom.event_journal.identity import agent_of_principal, matrix_user_of_principal
 from mindroom.event_journal.matrix_delivery import MatrixDeliveryWorker
 from mindroom.logging_config import get_logger
@@ -31,17 +30,16 @@ from mindroom.matrix.message_builder import build_matrix_edit_content, build_mes
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT, FrozenContent, TurnOutput, stamped
 from mindroom.matrix.room_history_reads import find_outbox_delivery_event_id_via_room_messages
 from mindroom.matrix_identifiers import storable_text
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mindroom.event_journal import (
-        ApprovalContinuation,
-        ApprovalDeliveryView,
-        MatrixDelivery,
-        PrincipalStore,
-    )
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.matrix_delivery import ResolveDelivered, SendDelivery
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.event_journal.views import ApprovalDeliveryView
 
 __all__ = ["ApprovalMatrixTransport"]
 

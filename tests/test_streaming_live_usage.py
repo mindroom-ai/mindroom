@@ -32,11 +32,11 @@ from mindroom.constants import (
     STREAM_STATUS_STREAMING,
 )
 from mindroom.delegation.cost import SubagentCost
-from mindroom.event_journal import ApprovalCall, ApprovalDecision
-from mindroom.event_journal.approval_calls import approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.types import PreparedHistoryState
 from mindroom.live_frames.publisher import LivePublisher
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelIdentity, TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, RunMetrics, TokenCounts
@@ -44,7 +44,8 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress, build_provisional_ai_run_content
-from mindroom.reply_presentation import AGENT_PLACEHOLDER, NoteKind, Presentation, Segment, encode_presentation
+from mindroom.reply_lifecycle import NoteKind
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, Presentation, Segment, encode_presentation
 from mindroom.reply_scope import SpanHandle, pause_decision
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.session_storage.agent_storage import create_session_storage

@@ -13,7 +13,7 @@ import yaml
 from mindroom.background_tasks import run_blocking_until_complete
 from mindroom.config.main import config_validation_summary
 from mindroom.custom_tools.attachments import AttachmentReadError, read_context_attachment
-from mindroom.media_delivery import MAX_SOURCE_BYTES
+from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 from mindroom.personal_agents import (
     delete_created_agent,
     generated_agent_settings,
@@ -213,7 +213,7 @@ class AgentManagerTools(Toolkit):
             read_context_attachment,
             context,
             attachment_id,
-            byte_limit=MAX_SOURCE_BYTES,
+            byte_limit=MAX_IMAGE_SOURCE_BYTES,
             limit_label="avatar",
         )
         match loaded:

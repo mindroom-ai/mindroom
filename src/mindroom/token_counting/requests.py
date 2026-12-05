@@ -295,18 +295,25 @@ def route_request_tokens(
     *,
     keep_images: bool = False,
     reset_scope: str | None = None,
+    media_messages: Sequence[Message] | None = None,
 ) -> int:
     """Return what ``request`` gives the route's model from message ``start`` on, as ``parts_of`` renders it.
 
-    Media are priced by ``_media_tokens``, for the messages the request replays (``native_replay``, with the route's
-    ``reset_scope``): those its latest native checkpoint did not replace. ``keep_images`` leaves the images to a
+    Media are priced for the messages the request replays: ``media_messages`` when the route projects its own
+    history, otherwise ``native_replay`` with the route's ``reset_scope``. ``keep_images`` leaves the images to a
     route that prices them itself.
     """
     parts = RequestParts(counter)
-    route = request.native_compaction.route if request.native_compaction is not None else None
-    stripped = request.strip_encrypted_replay
-    sent = native_replay(request.messages[start:], route, reset_scope=reset_scope, stripped=stripped).messages
-    parts.cost(_media_tokens(counter, sent, keep_images=keep_images))
+    if media_messages is None:
+        route = request.native_compaction.route if request.native_compaction is not None else None
+        stripped = request.strip_encrypted_replay
+        media_messages = native_replay(
+            request.messages[start:],
+            route,
+            reset_scope=reset_scope,
+            stripped=stripped,
+        ).messages
+    parts.cost(_media_tokens(counter, media_messages, keep_images=keep_images))
     parts_of(replace(request, messages=_without_media(request.messages, keep_images=keep_images)), start, parts)
     return parts.counted()
 

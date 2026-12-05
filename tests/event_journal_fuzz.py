@@ -12,13 +12,16 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-from mindroom.event_journal import AdmissionResult, EventClass, EventKind, InboundEvent, ProjectedEvent, turn_rows
+from mindroom.event_journal import turn_rows
 from mindroom.event_journal.identity import agent_of_principal
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore, VisibleMessage
+    from mindroom.event_journal.models import VisibleMessage
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 
 @dataclass(frozen=True)

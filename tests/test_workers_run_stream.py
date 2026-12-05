@@ -38,6 +38,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.script_runs.launch_contract import RUN_ID_ENV
 from mindroom.shell import streaming
+from mindroom.shell.streaming import stream_command as streaming_stream_command
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.toolkits import toolkit_function
@@ -744,7 +745,7 @@ async def test_output_written_before_the_time_limit_reaches_a_reader_that_was_pa
 ) -> None:
     """A stop at the time limit drops nothing the command had written, however long its reader takes to read it."""
     resume = asyncio.Event()
-    stream_command = sandbox_runner.stream_command
+    stream_command = streaming_stream_command
 
     async def paused(*args: Any, on_output: Any, **kwargs: Any) -> None:  # noqa: ANN401
         async def held(kind: str, chunk: bytes) -> None:
@@ -803,7 +804,7 @@ async def test_a_cancel_after_the_command_ended_on_its_own_does_not_say_it_stopp
 ) -> None:
     """Only the runner's word that the process group is gone says "stopped": a command's own exit leaves it unsaid."""
     child = tmp_path / "child"
-    stream_command = sandbox_runner.stream_command
+    stream_command = streaming_stream_command
 
     async def slow_to_answer(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
         await stream_command(*args, **kwargs)

@@ -3,13 +3,14 @@
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from tests.conftest import unwrap_extracted_collaborator
 
 if TYPE_CHECKING:
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import MatrixDeliveryView, PrincipalStore
     from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowEnqueue, ReplyRowRequest
+    from mindroom.event_journal.store import PrincipalStore
+    from mindroom.event_journal.views import MatrixDeliveryView
 
 
 class _DirectResponseOutbox:

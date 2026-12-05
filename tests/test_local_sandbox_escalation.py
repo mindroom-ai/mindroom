@@ -19,13 +19,9 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
-from mindroom.event_journal import (
-    ApprovalDecision,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-)
+from mindroom.event_journal.approval_calls import ApprovalDecision
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.message_target import MessageTarget
 from mindroom.response_sources import ResponseSources
 from mindroom.tool_jobs.control import JobControl, job_control_context

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from structlog.testing import capture_logs
-from watchfiles import Change
+from watchfiles import Change, awatch
 
 import mindroom.knowledge.watch as knowledge_watch
 from mindroom.knowledge.watch import KnowledgeSourceWatcher
@@ -42,7 +42,7 @@ class _RecordedWatch:
 def recorded_watch(monkeypatch: pytest.MonkeyPatch) -> _RecordedWatch:
     """Record the real watcher's starts and batches without changing what it does."""
     recorded = _RecordedWatch()
-    real_awatch = knowledge_watch.awatch
+    real_awatch = awatch
 
     async def _recording_awatch(*paths: Path, **kwargs: object) -> AsyncIterator[set[tuple[Change, str]]]:
         recorded.starts.append((frozenset(map(str, paths)), bool(kwargs.get("recursive", True))))

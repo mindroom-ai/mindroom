@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import os
 import random
 import re
 import shutil
@@ -46,13 +47,14 @@ from mindroom.plugin_worker_services import (
     stop_worker_service,
 )
 from mindroom.previews import listeners
+from mindroom.previews.listeners import group_sockets
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target, subagent_worker_key
-from mindroom.workers.compatibility import WORKER_PROTOCOL_VERSION
 from mindroom.workers.in_flight import touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
+from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,
@@ -1211,7 +1213,7 @@ async def test_the_relay_reads_a_services_holders_again_only_once_another_socket
 ) -> None:
     """Relaying to a running service reads which processes hold its port once, and again once another socket joins it."""
     reads: list[int] = []
-    read = worker_preview.group_sockets
+    read = group_sockets
 
     def counted(sockets: frozenset[int], group: int) -> frozenset[int]:
         reads.append(group)
@@ -1260,7 +1262,7 @@ def _end_holders(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def ended(pid: int) -> int:
         raise ProcessLookupError(pid)
 
-    monkeypatch.setattr(listeners.os, "getpgid", ended)
+    monkeypatch.setattr(os, "getpgid", ended)
 
 
 @pytest.mark.parametrize("unknown", [_hide_holders, _end_holders], ids=["unreadable", "ended"])

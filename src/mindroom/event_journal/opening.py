@@ -36,8 +36,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.durable_write import write_json_file_durable
-from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.probe import probe_postgres_generation, probe_sqlite_generation
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.file_locks import (
     acquire_shared_file_lock,
     async_exclusive_file_lock,

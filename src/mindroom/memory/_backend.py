@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from mindroom.memory.config import create_memory_instance
 
-from ._file_backend import FileMemoryBackend
 from ._mem0_backend import Mem0MemoryBackend
 from ._policy import caller_memory_backend
+from .file_backend import FileMemoryBackend
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
-    from ._shared import MemoryEntrypointContext, MemoryResult, MemorySearchOutcome
+    from .shared import MemoryEntrypointContext, MemoryResult, MemorySearchOutcome
 
 __all__ = ["ResolvedMemoryBackend", "resolve_memory_backend"]
 

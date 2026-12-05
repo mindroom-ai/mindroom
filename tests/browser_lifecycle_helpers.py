@@ -6,8 +6,8 @@ import asyncio
 import inspect
 from typing import TYPE_CHECKING
 
+from mindroom.browser.destination_proxy import BrowserEgress
 from mindroom.custom_tools.browser import _LaunchSettings
-from mindroom.worker_computer.browser_proxy import BrowserEgress
 
 if TYPE_CHECKING:
     from collections.abc import Callable

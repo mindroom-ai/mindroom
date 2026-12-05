@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mindroom import constants
-from mindroom.api import main, provider_setup
+from mindroom.api import main
 from mindroom.api.main import app, initialize_api_app
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
@@ -58,7 +58,7 @@ def _mock_provider(
 ) -> None:
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
-        provider_setup.httpx,
+        httpx,
         "AsyncClient",
         lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
     )

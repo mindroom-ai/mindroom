@@ -13,8 +13,8 @@ from mcp.server import Server
 from mindroom import __version__
 from mindroom.llm.errors import ProviderError
 from mindroom.logging_config import get_logger
-from mindroom.providers.claude_code.prompt import canonical_arguments
 from mindroom.providers.claude_code.tool_naming import SERVER_NAME, TOOL_PREFIX, offered_name
+from mindroom.providers.session_prompt import canonical_arguments
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

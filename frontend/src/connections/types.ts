@@ -91,6 +91,31 @@ export interface ConnectionStatus {
   service_account: boolean;
 }
 
+export interface ModelAccountChallenge {
+  login_id: string;
+  verification_url: string;
+  user_code: string;
+  /** Unix timestamp in seconds. */
+  expires_at: number;
+  status: "pending" | "completed" | "failed" | "expired";
+  error: string | null;
+}
+
+export interface ModelAccount {
+  provider: "codex";
+  display_name: string;
+  models: string[];
+  connected: boolean;
+  has_credentials: boolean;
+  plan_type: string | null;
+  cli_available: boolean;
+  challenge: ModelAccountChallenge | null;
+}
+
+export interface ModelAccountsResponse {
+  accounts: ModelAccount[];
+}
+
 /** The account a service can use instead of an API key. */
 export interface EgressOAuthStatus {
   provider: string;

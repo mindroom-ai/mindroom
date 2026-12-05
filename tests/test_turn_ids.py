@@ -36,7 +36,8 @@ from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
-from mindroom.tool_system.runtime_context import emit_custom_event, get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import emit_custom_event, tool_runtime_context
 from tests.bot_helpers import _noop_typing_indicator
 from tests.conftest import (
     delivered_matrix_side_effect,

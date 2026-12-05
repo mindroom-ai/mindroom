@@ -247,7 +247,7 @@ async def _policy_write(context: ToolRuntimeContext, action: str, **arguments: o
 
 
 def _cp(store: ReactiveTriggerStore, tid: str) -> GitHubPRCheckpoint:
-    cp = store.get_github_pr_checkpoint(tid)
+    cp = store._get_github_pr_checkpoint(tid)
     assert cp is not None
     return cp
 
@@ -1030,9 +1030,9 @@ async def test_pr_health_notices_survive_rate_limit_revocation_and_terminal_reco
     )
     with monkeypatch.context() as stale_snapshot:
         stale_snapshot.setattr(store, "list_due_health_notices", lambda: [failure])
-        assert await service.drain_due_health_notices_once() == 0
+        assert await service._drain_due_health_notices_once() == 0
     assert store.list_due_health_notices() == [recovery]
-    assert await service.drain_due_health_notices_once() == 2
+    assert await service._drain_due_health_notices_once() == 2
     assert send.await_args_list[0].args[2]["msgtype"] == "m.notice"
     assert send.await_args_list[1].args[2]["body"] == "✅ Trigger `pr-health` recovered."
     for call in send.await_args_list:
@@ -1082,7 +1082,7 @@ async def test_terminal_pr_health_recovery_survives_metadata_edit_and_redundant_
     assert await poller.poll_due_once(now=now) == 0
     (failure,) = store.list_due_health_notices()
     assert failure.error_code == "github_api_error"
-    assert await service.drain_due_health_notices_once() == 1
+    assert await service._drain_due_health_notices_once() == 1
     assert "failed" in send.await_args_list[-1].args[2]["body"]
 
     fake.set_json(path, _pr("ext/repo", 7, state="closed"))
@@ -1102,7 +1102,7 @@ async def test_terminal_pr_health_recovery_survives_metadata_edit_and_redundant_
     assert disabled is not None
     assert disabled.disabled_reason == "pr_closed"
     assert store.list_due_health_notices() == [notice]
-    assert await service.drain_due_health_notices_once() == 1
+    assert await service._drain_due_health_notices_once() == 1
     assert send.await_args_list[-1].args[2]["body"] == f"✅ Trigger `{tid}` recovered."
 
 
@@ -1167,13 +1167,13 @@ async def test_terminal_pr_close_lifecycle_reopen_thread_and_auto_disable_false(
         memberships=AgentReplyMembershipIndex(),
         store=store,
     )
-    await service.drain_due_firings_once()
+    await service._drain_due_firings_once()
     assert (_rule(store, "pr-merge").enabled, _rule(store, "pr-merge").disabled_reason) == (False, "pr_closed")
     merge_f = store.list_firings(trigger_id="pr-merge")[0]
     assert merge_f.status == "claimed"
     with store._write_transaction() as conn:
         conn.execute("UPDATE trigger_firings SET next_retry_at = 0.0 WHERE id = ?", (merge_f.id,))
-    await service.drain_due_firings_once()
+    await service._drain_due_firings_once()
     delivered = store.list_firings(trigger_id="pr-merge")[0]
     assert (delivered.status, delivered.matrix_event_id, room_cli.tag_state["resolved"]) == (
         "delivered",
@@ -1311,14 +1311,14 @@ async def test_service_reconciles_idle_webhook_watches_only_on_start(
         store=store,
     )
     polls: asyncio.Queue[int] = asyncio.Queue()
-    poll = service.poll_github_prs_once
+    poll = service._poll_github_prs_once
 
     async def _record_poll() -> int:
         count = await poll()
         polls.put_nowait(count)
         return count
 
-    monkeypatch.setattr(service, "poll_github_prs_once", _record_poll)
+    monkeypatch.setattr(service, "_poll_github_prs_once", _record_poll)
     async with _patch_github(monkeypatch, fake):
         with tool_runtime_context(_tool_ctx(cfg, paths)):
             watch = await _watch(TriggersTools(), repo=repo, number=5, events=["ci", "merge"], trigger_id=tid)
@@ -1462,8 +1462,8 @@ async def test_service_notify_work_repoll_and_stop_cancels_inflight_poll(
             done2.set()
         return 0
 
-    monkeypatch.setattr(service, "poll_github_prs_once", _controlled_poll)
-    monkeypatch.setattr(service, "poll_room_messages_once", AsyncMock(return_value=0))
+    monkeypatch.setattr(service, "_poll_github_prs_once", _controlled_poll)
+    monkeypatch.setattr(service, "_poll_room_messages_once", AsyncMock(return_value=0))
     service.start()
     try:
         await asyncio.wait_for(started1.wait(), timeout=5.0)
@@ -1489,7 +1489,7 @@ async def test_service_notify_work_repoll_and_stop_cancels_inflight_poll(
                 raise
             return 0
 
-        monkeypatch.setattr(service, "poll_github_prs_once", _slow_poll)
+        monkeypatch.setattr(service, "_poll_github_prs_once", _slow_poll)
         service.notify_work(poll_github_prs=True)
         await asyncio.wait_for(started2.wait(), timeout=5.0)
     finally:

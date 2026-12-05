@@ -21,7 +21,7 @@ from mindroom.managed_room_notice import join_names, responder_display_names
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.thread_forks import fork_parent_scopes, fork_reference
-from mindroom.memory import strip_user_turn_time_prefix
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.teams.presentation import strip_team_display
 from mindroom.tool_system.events import strip_visible_tool_markers
 from mindroom.user_turn_time import prefix_user_turn_time

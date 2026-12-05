@@ -48,23 +48,18 @@ from mindroom.tool_jobs.execution_authority import (
     check_current_execution_authority,
     enclosing_grant,
 )
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.provenance import function_provenance
 from mindroom.tool_jobs.resources import current_execution_resources
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload, encode_tool_result
-from mindroom.tool_jobs.runtime import (
-    BackgroundOutcome,
-    JobSpec,
-    ManagedJobToolkit,
-    call_job_id,
-    get_background_runtime,
-)
+from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, ManagedJobToolkit, call_job_id
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_active
 from mindroom.tool_system.call_record import record_call
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.dynamic_toolkits import search_definition_projection
 from mindroom.tool_system.invocation import run_tool_call
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import owned_sync_tool_completion
 from mindroom.tool_system.toolkits import requires_connect

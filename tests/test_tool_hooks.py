@@ -61,6 +61,7 @@ from mindroom.tool_jobs.runtime import JobAccessError, register_background_runti
 from mindroom.tool_system import tool_hooks
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.call_record import recording_tool_call_summaries, recording_tool_calls
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import format_tool_started_event
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
@@ -68,7 +69,6 @@ from mindroom.tool_system.progress import report_tool_progress, tool_progress_re
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     ToolRuntimeContext,
-    detached_requester_context,
     detached_tool_scope,
     emit_custom_event,
     tool_runtime_context,

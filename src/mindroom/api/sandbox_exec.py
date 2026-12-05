@@ -45,7 +45,6 @@ if TYPE_CHECKING:
     from mindroom.workers.backends.local import LocalWorkerStatePaths
 
 __all__ = [
-    "EXECUTION_ENV_TOOL_NAMES",
     "WorkspaceEnvHookError",
     "generic_subprocess_env",
     "request_execution_env",
@@ -84,7 +83,6 @@ _DERIVED_WORKER_CPU_ENV_NAMES = (
     "PYTEST_XDIST_AUTO_NUM_WORKERS",
     "PYTHON_CPU_COUNT",
 )
-EXECUTION_ENV_TOOL_NAMES = constants.EXECUTION_ENV_TOOL_NAMES
 
 
 def _runner_execution_mode(runtime_paths: RuntimePaths) -> str:
@@ -194,7 +192,7 @@ def request_execution_env(
     extra_env_passthrough: str | None = None,
 ) -> dict[str, str]:
     """Return the effective runtime-scoped execution env for one request."""
-    if tool_name not in EXECUTION_ENV_TOOL_NAMES:
+    if tool_name not in constants.EXECUTION_ENV_TOOL_NAMES:
         return {}
     if execution_env:
         protected_env_names = _protected_dedicated_worker_execution_env_names(runtime_paths)

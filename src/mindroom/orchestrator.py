@@ -77,8 +77,7 @@ from mindroom.matrix.users import load_agent_user
 from mindroom.matrix_rtc.call_manager import preload_matrix_call_dependencies
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
-from mindroom.memory import MemoryAutoFlushService
-from mindroom.memory.auto_flush import migrate_legacy_auto_flush_state
+from mindroom.memory.auto_flush import MemoryAutoFlushService, migrate_legacy_auto_flush_state
 from mindroom.memory.legacy_team_memory import migrate_team_memory
 from mindroom.oauth.spotify import migrate_legacy_spotify_credentials
 from mindroom.plugin_lifecycle import PluginLifespans
@@ -177,13 +176,14 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.desktop.identity import DesktopControllerIdentity
-    from mindroom.event_journal import ApprovalContinuation, ApprovalDeliveryView
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.matrix.users import AgentMatrixUser
 
     from .config.main import Config
     from .constants import RuntimePaths
-    from .event_journal import EventJournalStore
     from .orchestration.config_updates import ConfigUpdatePlan
     from .orchestration.services import RuntimeService
     from .workflow_runs.engine import WorkflowEngine
@@ -1789,6 +1789,7 @@ async def _run_api_server(  # noqa: PLR0915
 ) -> None:
     """Serve the bundled dashboard/API, lending it the runtime's shared state for exactly as long as it serves."""
     from mindroom.api import main as api_main  # noqa: PLC0415
+    from mindroom.api.config_lifecycle import read_app_committed_runtime_config  # noqa: PLC0415
     from mindroom.api.plugin_origins import serve_plugin_origins  # noqa: PLC0415
     from mindroom.api.script_gateway import serve_script_gateway_listener  # noqa: PLC0415
     from mindroom.api.tailnet_ssh_gateway import serve_tailnet_ssh_gateway_listener  # noqa: PLC0415
@@ -1840,9 +1841,7 @@ async def _run_api_server(  # noqa: PLR0915
                 # The broker reads the API's committed config, so service edits apply without a restart.
                 serve_egress_broker(
                     runtime_paths,
-                    config_provider=lambda: api_main.config_lifecycle.read_app_committed_runtime_config(
-                        api_main.app,
-                    )[0],
+                    config_provider=lambda: read_app_committed_runtime_config(api_main.app)[0],
                 ),
                 serve_script_gateway_listener(
                     runtime_paths,

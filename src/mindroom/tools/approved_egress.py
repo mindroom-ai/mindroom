@@ -26,6 +26,7 @@ from mindroom.egress.policy import (
 )
 from mindroom.tool_system.approval_exemptions import register_tool_approval_exemption
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import (
     SetupType,
     ToolCategory,
@@ -35,7 +36,6 @@ from mindroom.tool_system.declarations import (
     bool_config_field,
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import normal_worker_key, subagent_worker_key
 from mindroom.workers.placements import placement_for_session
 

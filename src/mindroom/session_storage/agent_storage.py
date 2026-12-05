@@ -19,7 +19,8 @@ from mindroom.session_storage.schema import (
     layout_version,
     table_names,
 )
-from mindroom.session_storage.store import BUSY_TIMEOUT_SECONDS, ConversationStore, begun, connect_by_name
+from mindroom.session_storage.store import BUSY_TIMEOUT_SECONDS, ConversationStore, connect_by_name
+from mindroom.sqlite_utils import begun
 
 if TYPE_CHECKING:
     import sqlite3

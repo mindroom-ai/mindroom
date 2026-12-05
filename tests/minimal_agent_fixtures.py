@@ -23,6 +23,7 @@ from mindroom.llm.provider import Capabilities, ModelRequest
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.runtime_state import clear_api_server_address, set_api_server_address
 from mindroom.tool_system import toolkit_builder
+from mindroom.tool_system.metadata import get_tool_by_name
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, install_model_providers
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.scripted_model import SYNTHETIC, ScriptedModel, answer, calls, tool_call
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.session import TurnToolRegistry
     from mindroom.agent_loop.spec import RunContext
     from mindroom.llm.provider import ModelIdentity, NativeHistoryRoute, StreamEvent, TokenCounter
+    from mindroom.tool_system.authoring import Toolkit
 
 
 def cli_window() -> str | None:
@@ -50,20 +52,25 @@ def agent_cli_api() -> Iterator[None]:
     clear_api_server_address()
 
 
-def install_scripted_shell(monkeypatch: pytest.MonkeyPatch, run_shell_command: Callable[..., Awaitable[str]]) -> None:
-    """Keep each agent's real shell toolkit, but run ``run_shell_command`` in place of its subprocess."""
-    original = toolkit_builder.get_tool_by_name
+def install_scripted_shell(
+    monkeypatch: pytest.MonkeyPatch,
+    run_shell_command: Callable[..., Awaitable[str]],
+    *,
+    build_tool: Callable[..., Toolkit] = get_tool_by_name,
+) -> Callable[..., Toolkit]:
+    """Install a scripted shell and return the builder so tests can compose their overrides."""
 
-    def build(name: str, *args: object, **kwargs: object) -> object:
+    def build(name: str, *args: object, **kwargs: object) -> Toolkit:
         if name != "shell":
-            return original(name, *args, **kwargs)
+            return build_tool(name, *args, **kwargs)
         # The scripted body runs here, so no call of it is sent to a worker.
-        toolkit = original(name, *args, **{**kwargs, "runs_in_worker": False})
+        toolkit = build_tool(name, *args, **{**kwargs, "runs_in_worker": False})
         if "run_shell_command" in toolkit.functions:
             toolkit.functions["run_shell_command"] = run_shell_command
         return toolkit
 
     monkeypatch.setattr(toolkit_builder, "get_tool_by_name", build)
+    return build
 
 
 def shell_cli_owner(registry: TurnToolRegistry) -> LiveTurnTools:

@@ -52,12 +52,8 @@ from mindroom.desktop.protocol import (
     event_content,
 )
 from mindroom.logging_config import get_logger
-from mindroom.matrix.olm_to_device import (
-    OlmToDeviceError,
-    PinnedMatrixDevice,
-    authenticated_sender_is_current,
-    send_encrypted_to_device,
-)
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import OlmToDeviceError, authenticated_sender_is_current, send_encrypted_to_device
 from mindroom.requester_identity import is_human_requester_id
 
 if TYPE_CHECKING:
