@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.attachments.storage import (
     AttachmentRecord,
     format_attachment_annotation,
@@ -28,14 +30,16 @@ from mindroom.history.interrupted_replay import render_stopped_attempt
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.hooks.enrichment import render_transient_context
 from mindroom.judgment.observation import bind_judgment_observer
+from mindroom.judgment.state import JudgmentMessage
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.llm.media import File, Image
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.model_defaults import OPENAI_DECISIONS_MODEL
-from mindroom.participation import ParticipationGate
+from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.participation_hook import participation_hook
 from mindroom.participation_judgment import create_participation_decider
+from mindroom.providers import registry as provider_registry
 from mindroom.tool_system.events import ToolTraceEntry
 from tests.agent_loop.helpers import collect, context, spec
 from tests.conftest import install_model_providers, test_runtime_paths
@@ -356,6 +360,65 @@ async def test_dedicated_llm_uses_same_gate_without_calling_reply_model_for_deci
     assert request.tool_choice == "none"
     assert "Private system prompt" not in str(request.messages)
     assert "Offer technical help." in str(request.messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["model-id", "remove-backend", "narrow-caps", "initially-unconfigured"])
+async def test_configured_participation_judge_uses_live_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """The configured judge resolves again before deciding, but an initially absent judge stays absent."""
+    paths = test_runtime_paths(tmp_path)
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper"}},
+            "models": {"cheap": {"provider": "synthetic", "id": "old-judge", "tags": ["cloud"]}},
+            "judgments": {"default": {"provider": "llm", "model": "cheap"}},
+        },
+    )
+    persist_entity_accounts(config, paths)
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["cheap"].id = "new-judge"
+    reloaded.agents["helper"].display_name = "Reloaded Helper"
+    if change == "remove-backend":
+        reloaded.judgments.clear()
+    elif change == "narrow-caps":
+        reloaded.agents["helper"].allow_ai_tags = ["local"]
+    elif change == "initially-unconfigured":
+        config.judgments.clear()
+    current = config
+    judge = ScriptedModel([answer('{"decision": true}')])
+    build = Mock(return_value=judge)
+    monkeypatch.setattr(provider_registry, "_build_adapter", build)
+    with agent_ai_policy_scope(config, "helper"):
+        decide = create_participation_decider(
+            ParticipationConfig(),
+            config,
+            paths,
+            agent_name="helper",
+            config_provider=lambda: current,
+        )
+    current = reloaded
+
+    if change == "initially-unconfigured":
+        assert decide is None
+        build.assert_not_called()
+        return
+    assert decide is not None
+    outcome = await decide((JudgmentMessage("user", "Any ideas?"),))
+    if change == "model-id":
+        assert isinstance(outcome, ParticipationDecision)
+        assert outcome.action == "respond"
+        [adapter_call] = build.call_args_list
+        assert adapter_call.args[0].id == "new-judge"
+        assert len(judge.requests) == 1
+        assert "The assistant is Reloaded Helper." in str(judge.requests[0].messages)
+    else:
+        assert outcome == ("no_judgment_backend" if change == "remove-backend" else "policy_blocked")
+        build.assert_not_called()
+        assert not judge.requests
 
 
 @pytest.mark.asyncio

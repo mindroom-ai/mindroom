@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
-from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope
+from mindroom.ai_policy import current_ai_policy_scope, rebind_ai_policy_scope, refresh_active_ai_policy_scope
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.judgment_resolution import mid_turn, mid_turn_judgment
 from mindroom.judgment.evaluator import create_judgment_evaluator
@@ -68,7 +68,7 @@ def create_mid_turn_gate(
     ) -> tuple[Callable[[JudgmentRequest], Awaitable[JudgmentResult[bool]]] | None, float | None]:
         if current_settings is None or (backend := mid_turn_judgment(current_config, current_settings)) is None:
             return None, None
-        with rebind_ai_policy_scope(bound_scope):
+        with rebind_ai_policy_scope(bound_scope), refresh_active_ai_policy_scope(current_config):
             evaluate = create_judgment_evaluator(
                 backend,
                 current_config,

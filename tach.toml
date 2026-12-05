@@ -15558,6 +15558,7 @@ visibility = ["mindroom.response_runner", "mindroom.turn_plan"]
 [[modules]]
 path = "mindroom.participation_judgment"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.config.judgment_resolution",
     "mindroom.entity_resolution",
     "mindroom.judgment.evaluator",
@@ -16262,6 +16263,7 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
     "mindroom.history.compaction",

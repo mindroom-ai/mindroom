@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
+from mindroom.ai_policy import refresh_active_ai_policy_scope
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestSize, RequestSizer
+    from mindroom.history.summarizer import Summarizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
@@ -136,12 +138,12 @@ class _MidTurnCompaction:
     stopped: bool = False
     _initial_policy: _Policy | None = field(init=False)
     _cached_config: Config = field(init=False)
-    _cached_policy: tuple[Config, _Policy | None] = field(init=False)
+    _cached_policy: _Policy | None = field(init=False)
 
     def __post_init__(self) -> None:
         self._initial_policy = self._policy_for(self.initial_inputs)
         self._cached_config = self.config
-        self._cached_policy = self.config, self._initial_policy
+        self._cached_policy = self._initial_policy
 
     @cached_property
     def _sizer(self) -> RequestSizer:
@@ -158,32 +160,50 @@ class _MidTurnCompaction:
         """Keep the helper's model and policy together for one request, resolving again only on reload."""
         config = live_runtime_config() or self.config
         if config is self._cached_config:
-            return self._cached_policy
+            return config, self._cached_policy
 
-        if config is self.config:
-            policy = self.config, self._initial_policy
-        else:
+        policy = self._initial_policy
+        if config is not self.config:
             scope_id = self.scope.scope_id
             settings = self.initial_inputs.history_settings
-            configured = config.agents if self.scope.kind == "agent" else config.teams
-            if scope_id == ROUTER_AGENT_NAME or scope_id in configured:
+            if self.scope.kind == "team":
+                settings = config.resolve_scope(config.configured_team_name(scope_id)).history_settings
+            elif scope_id == ROUTER_AGENT_NAME or scope_id in config.agents:
                 settings = config.resolve_scope(scope_id).history_settings
             inputs = resolve_history_preparation_inputs(
                 config=config,
                 history_settings=settings,
                 active_model_name=self.model_name,
-                active_context_window=config.get_model_context_window(self.model_name)
-                or self.initial_inputs.execution_plan.active_context_window,
+                # The reply provider did not change. Only the summary model gets its window from live config.
+                active_context_window=self.initial_inputs.execution_plan.active_context_window,
             )
-            plan = inputs.execution_plan
-            # The alias of the running model can disappear on reload while the turn still uses it.
-            policy = (
-                (self.config, self._initial_policy)
-                if plan.text_compaction_available and plan.compaction_model_name not in config.models
-                else (config, self._policy_for(inputs))
-            )
+            # A reload can remove the implicit summary alias without replacing the running reply provider.
+            policy = self._policy_for(inputs) if inputs.execution_plan.compaction_model_name in config.models else None
         self._cached_config, self._cached_policy = config, policy
-        return policy
+        return config, policy
+
+    def load_summarizer(
+        self,
+        inputs: HistoryPreparationInputs,
+        *,
+        config: Config,
+        session_id: str,
+        scope: HistoryScope,
+        on_usage: SummaryUsageRecorder | None,
+        focus: str | None,
+    ) -> Summarizer:
+        """Build both summary providers under this turn's live principal caps."""
+        with refresh_active_ai_policy_scope(config):
+            return load_summarizer(
+                inputs.execution_plan,
+                inputs.history_settings,
+                config=config,
+                runtime_paths=self.runtime_paths,
+                session_id=session_id,
+                scope=scope,
+                on_usage=on_usage,
+                focus=focus,
+            )
 
     def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
         # A member's compact_context call compacts the team leader's request, not its own.
@@ -601,11 +621,9 @@ async def _summarize(
                 *_snapshots(record, layout, inputs),
             ]
             summary, summary_model = await summarize_runs(
-                load_summarizer(
-                    inputs.execution_plan,
-                    inputs.history_settings,
+                compaction.load_summarizer(
+                    inputs,
                     config=active_config,
-                    runtime_paths=compaction.runtime_paths,
                     session_id=record.session_id or "",
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
@@ -809,11 +827,9 @@ async def _compact_scope(
                 basis=basis,
                 fold=fold,
                 snapshots=snapshots,
-                summarizer=load_summarizer(
-                    plan,
-                    inputs.history_settings,
+                summarizer=compaction.load_summarizer(
+                    inputs,
                     config=active_config,
-                    runtime_paths=compaction.runtime_paths,
                     session_id=session.session_id,
                     scope=scope,
                     focus=focus,

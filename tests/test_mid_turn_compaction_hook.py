@@ -9,6 +9,7 @@ import pytest
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks, SendRequest
 from mindroom.agent_loop.run import run_agent
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.config.models import CompactionConfig, ModelConfig
 from mindroom.history import mid_turn_compaction
 from mindroom.history.context_gauge import context_gauge
@@ -17,7 +18,7 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.history.types import ResolvedReplayPlan
+from mindroom.history.types import HistoryScope, ResolvedReplayPlan
 from mindroom.hooks.enrichment import runtime_enrichment_message
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.messages import Message
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from mindroom.history.summarizer import Summarizer, SummaryModel
     from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelProvider, StreamEvent
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _NATIVE = NativeCompactionReplay(route="test-route", threshold=2000)
 _RESPONSES_WIRE = ResponsesWire(route="openai", store=True, explicit_breakpoint=False, default_instructions="")
@@ -232,10 +234,40 @@ def _run_local_hook(
     )
 
 
+def _reloaded_compaction_config(config: Config, change: str) -> Config:
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["local"].context_window = (
+        48_000 if change in {"local-fold", "scoped-fold", "explicit-window"} else 8_000
+    )
+    if change != "explicit-window":
+        reloaded.models["local"].id = "new-primary"
+    reloaded.models["backup"].id = "new-backup"
+    if change == "remove-alias":
+        del reloaded.models["local"]
+    if change in {"disable", "remove-alias"}:
+        reloaded.defaults.compaction = CompactionConfig(enabled=False, reserve_tokens=500)
+    if change == "ad-hoc-team":
+        reloaded.models["emergency"] = ModelConfig(provider="openai", id="team-backup", context_window=48_000)
+        reloaded.defaults.compaction = CompactionConfig(reserve_tokens=500, fallback_model="emergency")
+    if change.startswith("deny-"):
+        reloaded.agents["test_agent"].allow_ai_tags = ["local"]
+    return reloaded
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
-    ["local-fold", "scoped-fold", "enable", "disable", "remove-alias", "explicit-window"],
+    [
+        "local-fold",
+        "scoped-fold",
+        "enable",
+        "disable",
+        "remove-alias",
+        "explicit-window",
+        "ad-hoc-team",
+        "deny-local-fold",
+        "deny-scoped-fold",
+    ],
 )
 async def test_mid_turn_fold_resolves_the_reloaded_config(
     tmp_path: Path,
@@ -243,30 +275,18 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
     change: str,
 ) -> None:
     """Reload during a tool call, before the next request needs a fold."""
-    window = None if change in {"enable", "explicit-window"} else 48_000 if change.endswith("fold") else 8_000
+    window = {"enable": None, "explicit-window": 48_000}.get(change, 8_000)
     compaction = CompactionConfig(reserve_tokens=500, fallback_model="backup")
     config, paths = _make_config(
         tmp_path,
         defaults_compaction=compaction,
         models={
             "default": ModelConfig(provider="openai", id="reply"),
-            "local": ModelConfig(provider="openai", id="old-primary", context_window=window),
+            "local": ModelConfig(provider="openai", id="old-primary", context_window=window, tags=["cloud"]),
             "backup": ModelConfig(provider="openai", id="old-backup", context_window=48_000),
         },
     )
-    models = {
-        **config.models,
-        "local": config.models["local"].model_copy(
-            update={"id": "new-primary", "context_window": None if change == "explicit-window" else 8_000},
-        ),
-        "backup": config.models["backup"].model_copy(update={"id": "new-backup"}),
-    }
-    if change == "remove-alias":
-        del models["local"]
-    defaults = config.defaults
-    if change == "disable":
-        defaults = defaults.model_copy(update={"compaction": CompactionConfig(enabled=False, reserve_tokens=500)})
-    reloaded = config.model_copy(update={"models": models, "defaults": defaults})
+    reloaded = _reloaded_compaction_config(config, change)
     current = config
 
     def reload_config() -> str:
@@ -279,14 +299,23 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
     primary, backup = summary_model(refused), summary_model(default="BACKUP SUMMARY")
     built: list[str] = []
 
-    def build(cfg: Config, _paths: RuntimePaths, alias: str) -> ModelProvider:
-        built.append(cfg.models[alias].id)
-        return primary if alias == "local" else backup
+    def build_adapter(
+        model_config: ModelConfig,
+        _config: Config,
+        _paths: RuntimePaths,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ModelProvider:
+        assert execution_identity is None
+        built.append(model_config.id)
+        return primary if model_config.id.endswith("primary") else backup
 
-    monkeypatch.setattr(provider_registry, "build_model_provider", build)
+    monkeypatch.setattr(provider_registry, "_build_adapter", build_adapter)
     model = ScriptedModel([calls(tool_call("reload_config", "reload")), answer("done")])
     scope = replace(TEST_AGENT_SCOPE, scope_id="synthetic") if change == "explicit-window" else TEST_AGENT_SCOPE
-    settings = config.resolve_scope("test_agent").history_settings
+    if change == "ad-hoc-team":
+        scope = HistoryScope(kind="team", scope_id="ad-hoc")
+    settings = config.resolve_scope(None if change == "ad-hoc-team" else "test_agent").history_settings
     inputs = resolve_history_preparation_inputs(
         config=config,
         history_settings=settings,
@@ -294,7 +323,7 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         active_context_window=8_000 if change == "explicit-window" else None,
     )
     storage = replay = None
-    if change == "scoped-fold":
+    if change in {"scoped-fold", "deny-scoped-fold"}:
         store = create_session_storage("test_agent", config, paths, execution_identity=None)
         storage = RunStorage(store=store, session=_session("session-1"), scope=scope)
         replay = ResolvedReplayPlan(mode="configured", estimated_tokens=0, add_history_to_context=True)
@@ -312,8 +341,8 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         turn_recorder=None,
         inputs=inputs,
     )
-    with live_config_context(lambda: current):
-        await collect(
+    with live_config_context(lambda: current), agent_ai_policy_scope(config, "test_agent"):
+        _, record = await collect(
             run_agent(
                 spec(model, toolkit(reload_config)),
                 [Message(role="user", content="Do the task")],
@@ -325,12 +354,15 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         )
 
     summaries = [message.content for message in model.requests[1].messages if is_compaction_summary(message)]
-    if change == "disable":
+    assert record.content == "done"
+    if change in {"disable", "remove-alias"} or change.startswith("deny-"):
         assert not built
         assert not summaries
     else:
-        prefix = "old" if change == "remove-alias" else "new"
-        assert built == [f"{prefix}-primary", f"{prefix}-backup"]
+        assert built == [
+            "old-primary" if change == "explicit-window" else "new-primary",
+            "team-backup" if change == "ad-hoc-team" else "new-backup",
+        ]
         assert len(primary.requests) == 1
         assert backup.requests
         assert "BACKUP SUMMARY" in str(summaries)

@@ -12,11 +12,13 @@ from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_runtime import (
     queued_message_signal_context,
     queued_notice_on_text_continuation,
     reply_ended_for_follow_up,
 )
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
@@ -65,6 +67,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
@@ -338,14 +341,20 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["model-id", "add-policy", "narrow-caps"])
 async def test_participation_builds_judgment_model_from_live_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    change: str,
 ) -> None:
-    """The reply model stays pinned while the judgment-purpose provider uses the reloaded ID."""
+    """The reply model stays pinned, while fallback judgment uses the live model ID and policy."""
     paths = test_runtime_paths(tmp_path)
     config = Config.model_validate(
-        {"ai_policy": {"default": ["local"]}, "models": {"default": {"provider": "synthetic", "id": "old"}}},
+        {
+            "agents": {"general": {"display_name": "General"}},
+            "ai_policy": {"default": ["cloud"]} if change == "model-id" else None,
+            "models": {"default": {"provider": "synthetic", "id": "old", "tags": ["cloud"]}},
+        },
     )
     model = ScriptedModel([answer("old reply model")])
     build = _agent_build(model)
@@ -358,31 +367,42 @@ async def test_participation_builds_judgment_model_from_live_config(
         prompt_id=None,
     )
     gate = ParticipationGate()
-    hooks = agent_loop_hooks(build, turn, participation=gate)
-    live = config.model_copy(update={"models": {"default": config.models["default"].model_copy(update={"id": "new"})}})
+    live = config.model_copy(deep=True)
+    live.models["default"].id = "new"
+    if change == "add-policy":
+        live.ai_policy = AIPolicyConfig(default=["cloud"], purposes={"judgment": []})
+    elif change == "narrow-caps":
+        live.agents["general"].allow_ai_tags = ["local"]
     judge = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
-    built: list[tuple[str, str]] = []
+    built: list[str] = []
 
-    def build_model(
-        cfg: Config,
+    def build_adapter(
+        model_config: ModelConfig,
+        _config: Config,
         _paths: RuntimePaths,
-        alias: str,
         *,
-        purpose: str,
         execution_identity: ToolExecutionIdentity | None,
     ) -> ScriptedModel:
         assert execution_identity is None
-        built.append((cfg.models[alias].id, purpose))
+        built.append(model_config.id)
         return judge
 
-    monkeypatch.setattr(provider_registry, "build_model_provider", build_model)
-    with live_config_context(lambda: live):
-        _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
+    monkeypatch.setattr(provider_registry, "_build_adapter", build_adapter)
+    with agent_ai_policy_scope(config, "general"):
+        hooks = agent_loop_hooks(build, turn, participation=gate)
+        with live_config_context(lambda: live):
+            _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
 
-    assert built == [("new", "judgment")]
-    assert gate.approved
-    assert len(judge.requests) == 1
-    assert record.content == "old reply model"
+    if change == "model-id":
+        assert built == ["new"]
+        assert gate.approved
+        assert len(judge.requests) == 1
+        assert record.content == "old reply model"
+    else:
+        assert gate.decision is not None
+        assert gate.decision.reason == "policy_blocked"
+        assert not built
+        assert not model.requests
 
 
 def _batch(call_id: str, *, answered: bool) -> list[Message]:

@@ -312,6 +312,8 @@ def _participation_for_request(
     request: ResponseRequest,
     config: Config,
     runtime_paths: RuntimePaths,
+    *,
+    config_provider: Callable[[], Config] | None = None,
 ) -> ParticipationGate | None:
     """Own one participation decision from locked preparation through delivery."""
     if request.participation is None:
@@ -328,6 +330,7 @@ def _participation_for_request(
             config,
             runtime_paths,
             agent_name=request.response_envelope.agent_name,
+            config_provider=config_provider,
         )
     return gate
 
@@ -2767,7 +2770,12 @@ class ResponseRunner:
                 participation=(
                     None
                     if request.disposition and request.disposition.fixed_reply
-                    else _participation_for_request(request, self.deps.runtime.config, self.deps.runtime_paths)
+                    else _participation_for_request(
+                        request,
+                        self.deps.runtime.config,
+                        self.deps.runtime_paths,
+                        config_provider=lambda: self.deps.runtime.config,
+                    )
                 ),
             ),
         )

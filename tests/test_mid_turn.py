@@ -14,6 +14,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import resume_agent, run_agent
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_runtime import (
     queued_message_signal_context,
     queued_notice_after_tool_batch,
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
     from pathlib import Path
 
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.client import JudgmentClient
     from mindroom.judgment.state import JudgmentRequest
@@ -94,6 +96,7 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.tool_function import AdaptedToolkit
+    from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 _NOTICE = "WRAP UP NOW"
 _NOTICE_HOOKS = LoopHooks(
@@ -275,14 +278,16 @@ def test_mid_turn_follows_only_the_configured_agent(tmp_path: Path, room: str, a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pause", ["disabled", "denied"])
 async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    pause: str,
 ) -> None:
-    """An already-bound gate uses a new model ID, then abstains when judgment is disabled."""
+    """An already-bound gate uses a new model ID, then abstains when disabled or forbidden."""
     config = Config.model_validate(
         {
-            "models": {"default": {"provider": "synthetic", "id": "old-judge"}},
+            "models": {"default": {"provider": "synthetic", "id": "old-judge", "tags": ["cloud"]}},
             "judgments": {"default": {"provider": "llm", "model": "default"}},
             "defaults": {"mid_turn": {}},
             "agents": {"test_agent": {"display_name": "Test"}},
@@ -290,22 +295,29 @@ async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
     )
     current = config
     old = ScriptedModel([answer('{"decision": false}')])
-    new = ScriptedModel([answer('{"decision": true}')])
+    new = ScriptedModel([answer('{"decision": true}'), answer('{"decision": true}')])
     providers = {"old-judge": old, "new-judge": new}
 
-    def build(cfg: Config, _paths: RuntimePaths, alias: str, *, purpose: str) -> ScriptedModel:
-        assert purpose == "judgment"
-        return providers[cfg.models[alias].id]
+    def build_adapter(
+        model_config: ModelConfig,
+        _config: Config,
+        _paths: RuntimePaths,
+        *,
+        execution_identity: ToolExecutionIdentity | None,
+    ) -> ScriptedModel:
+        assert execution_identity is None
+        return providers[model_config.id]
 
-    monkeypatch.setattr(provider_registry, "build_model_provider", build)
-    gate = create_mid_turn_gate(
-        config,
-        test_runtime_paths(tmp_path),
-        request_envelope(),
-        prompt="Do the task",
-        has_media=False,
-        config_provider=lambda: current,
-    )
+    monkeypatch.setattr(provider_registry, "_build_adapter", build_adapter)
+    with agent_ai_policy_scope(config, "test_agent"):
+        gate = create_mid_turn_gate(
+            config,
+            test_runtime_paths(tmp_path),
+            request_envelope(),
+            prompt="Do the task",
+            has_media=False,
+            config_provider=lambda: current,
+        )
     assert gate is not None
     assert await gate.decide((QueuedMessage("$first", "Thanks"),), current=lambda: True) is MidTurnOutcome.WAIT
     # Let the completed provider build's capacity-release callback run before the next decision.
@@ -315,7 +327,11 @@ async def test_mid_turn_gate_judges_new_queues_with_reloaded_config(
     )
     assert await gate.decide((QueuedMessage("$second", "Stop"),), current=lambda: True) is MidTurnOutcome.CANNOT_WAIT
     await asyncio.sleep(0)
-    current = current.model_copy(update={"defaults": config.defaults.model_copy(update={"mid_turn": None})})
+    current = current.model_copy(deep=True)
+    if pause == "denied":
+        current.agents["test_agent"].allow_ai_tags = ["local"]
+    else:
+        current.defaults.mid_turn = None
     assert (
         await gate.decide((QueuedMessage("$third", "Use another file"),), current=lambda: True) is MidTurnOutcome.PAUSE
     )
