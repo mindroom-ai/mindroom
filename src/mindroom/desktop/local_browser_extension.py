@@ -36,8 +36,11 @@ class ExtensionBrowserController:
         call_timeout_seconds: float = 90.0,
         scoped_cleanup: bool = False,
         is_closing: Callable[[], bool] = lambda: False,
+        allow_private_networks: bool = False,
+        allow_loopback: bool = False,
     ) -> None:
         self._registry = registry
+        self._allow_private_networks, self._allow_loopback = allow_private_networks, allow_loopback
         self._hub = extension_hub
         self._owns_hub = False
         self._call_timeout_seconds = call_timeout_seconds
@@ -124,6 +127,8 @@ class ExtensionBrowserController:
             on_tab_detached=lambda tab, _: self._drop_tab(relay, tab, retire=False),
             on_tab_removed=lambda tab: self._drop_tab(relay, tab),
             on_peer_disconnect=lambda: on_relay_invalidated(relay),
+            allow_private_networks=self._allow_private_networks,
+            allow_loopback=self._allow_loopback,
         )
         try:
             ws_url = await relay.start()

@@ -19,6 +19,8 @@ import httpx
 
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.browser.fetch_guard import (
+    BROWSER_WORKER_BLOCK_SCRIPT,
+    browser_redirect_hop_blocked,
     continue_or_abort_browser_fetch,
     continue_or_abort_browser_websocket,
     run_browser_tool_url_check,
@@ -36,11 +38,12 @@ from mindroom.server_fetch_url import ServerFetchUrlError, is_loopback_url_targe
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from playwright.async_api import Browser, Page, Playwright
+    from playwright.async_api import Browser, CDPSession, Page, Playwright
 
 type LocalBrowserMode = Literal["extension", "profile", "cdp"]
 
 _ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
+_REDIRECT_HOP_TASKS: set[asyncio.Task[None]] = set()
 _LOOPBACK_BLOCKED_GUIDANCE = (
     "Localhost/loopback URLs are blocked by the desktop browser policy. "
     "Enable `Allow localhost & loopback` in Settings -> This Mac -> Browser Control, "
@@ -313,8 +316,13 @@ async def install_browser_page_guards(
     allow_private_networks: bool = False,
     allow_loopback: bool = False,
     resolve_hostnames: bool = True,
+    intercept_redirects: bool = False,
 ) -> None:
-    """Install HTTP fetch and WebSocket destination guards on one bridge-owned CDP page."""
+    """Install HTTP fetch, redirect, worker, and WebSocket destination guards on one bridge-owned CDP page.
+
+    ``intercept_redirects`` adds a page CDP session that checks redirect hops Playwright routes never see.
+    Extension mode leaves it off because its relay checks those hops on the tab's single debugger session.
+    """
     page_route = getattr(page, "route", None)
     if callable(page_route):
         await page_route(
@@ -337,6 +345,58 @@ async def install_browser_page_guards(
                 resolve_hostnames=resolve_hostnames,
             ),
         )
+    if callable(add_init_script := getattr(page, "add_init_script", None)):
+        await add_init_script(BROWSER_WORKER_BLOCK_SCRIPT)
+    new_cdp_session = getattr(getattr(page, "context", None), "new_cdp_session", None)
+    if not callable(new_cdp_session):
+        return
+    session: CDPSession = await new_cdp_session(page)
+    if intercept_redirects:
+        session.on(
+            "Fetch.requestPaused",
+            lambda paused: _spawn_redirect_hop_check(
+                session,
+                paused,
+                allow_private_networks=allow_private_networks,
+                allow_loopback=allow_loopback,
+            ),
+        )
+        # Service worker bypass only applies to sessions with Network enabled. Extension tabs share
+        # Playwright's debugger session, which already enabled it.
+        await session.send("Network.enable")
+        await session.send(
+            "Fetch.enable",
+            {"patterns": [{"urlPattern": "*", "requestStage": "Request"}], "handleAuthRequests": False},
+        )
+    await session.send("Network.setBypassServiceWorker", {"bypass": True})
+
+
+def _spawn_redirect_hop_check(
+    session: CDPSession,
+    paused: dict[str, Any],
+    *,
+    allow_private_networks: bool,
+    allow_loopback: bool,
+) -> None:
+    async def settle() -> None:
+        blocked = await browser_redirect_hop_blocked(
+            paused,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+        )
+        # The page may close while a lookup runs; Chromium then drops the paused request itself.
+        with suppress(Exception):
+            if blocked:
+                await session.send(
+                    "Fetch.failRequest",
+                    {"requestId": paused["requestId"], "errorReason": "BlockedByClient"},
+                )
+            else:
+                await session.send("Fetch.continueRequest", {"requestId": paused["requestId"]})
+
+    task = asyncio.create_task(settle(), name="browser_redirect_hop_check")
+    _REDIRECT_HOP_TASKS.add(task)
+    task.add_done_callback(_REDIRECT_HOP_TASKS.discard)
 
 
 async def validate_local_browser_url(
