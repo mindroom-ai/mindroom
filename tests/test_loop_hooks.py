@@ -344,19 +344,22 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["model-id", "unrestricted-model-id", "add-policy", "narrow-caps"])
+@pytest.mark.parametrize("change", ["model-id", "unrestricted-model-id", "fallback-id", "add-policy", "narrow-caps"])
 async def test_participation_builds_judgment_model_from_live_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
-    """The reply model stays pinned, while fallback judgment uses the live model ID and policy."""
+    """The reply model stays pinned, while fallback judgment uses the live models and policy."""
     paths = test_runtime_paths(tmp_path)
     config = Config.model_validate(
         {
             "agents": {"general": {"display_name": "General", "participation": {}}},
             "ai_policy": {"default": ["cloud"]} if change == "model-id" else None,
-            "models": {"default": {"provider": "synthetic", "id": "old", "tags": ["cloud"]}},
+            "models": {
+                "default": {"provider": "synthetic", "id": "old", "tags": ["cloud"], "fallbacks": ["local"]},
+                "local": {"provider": "synthetic", "id": "old-local"},
+            },
         },
     )
     model = ScriptedModel([answer("old reply model")])
@@ -371,23 +374,27 @@ async def test_participation_builds_judgment_model_from_live_config(
     )
     gate = ParticipationGate()
     live = config.model_copy(deep=True)
-    live.models["default"].id = "new"
+    if change == "fallback-id":
+        live.models["local"].id = "new-local"
+    else:
+        live.models["default"].id = "new"
     if change == "add-policy":
         live.ai_policy = AIPolicyConfig(default=["cloud"], purposes={"judgment": []})
     elif change == "narrow-caps":
         live.agents["general"].allow_ai_tags = ["local"]
     judge = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
-    built: list[str] = []
+    built: list[tuple[str, str]] = []
 
     def build_adapter(
         model_config: ModelConfig,
-        _config: Config,
+        cfg: Config,
         _paths: RuntimePaths,
         *,
         execution_identity: ToolExecutionIdentity | None,
     ) -> ScriptedModel:
         assert execution_identity is None
-        built.append(model_config.id)
+        assert cfg is live
+        built.append((model_config.id, cfg.models["local"].id))
         return judge
 
     monkeypatch.setattr(provider_registry, "_build_adapter", build_adapter)
@@ -396,8 +403,9 @@ async def test_participation_builds_judgment_model_from_live_config(
         with live_config_context(lambda: live):
             _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
 
-    if change in {"model-id", "unrestricted-model-id"}:
-        assert built == ["new"]
+    if change in {"model-id", "unrestricted-model-id", "fallback-id"}:
+        expected = ("old", "new-local") if change == "fallback-id" else ("new", "old-local")
+        assert built == [expected]
         assert gate.approved
         assert len(judge.requests) == 1
         assert record.content == "old reply model"

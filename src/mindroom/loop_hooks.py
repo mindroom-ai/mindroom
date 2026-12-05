@@ -287,13 +287,10 @@ def _loop_hooks(
 
         async def judgment_model() -> ModelProvider:
             config = live_runtime_config() or turn.config
-            model_changed = (
-                config is not turn.config
-                and turn.model_name in config.models
-                and config.models.get(turn.model_name) != turn.config.models.get(turn.model_name)
-            )
+            # An unchanged primary can still reference fallback models whose definitions changed.
+            reloaded = config is not turn.config and turn.model_name in config.models
             with refresh_active_ai_policy_scope(config):
-                if not model_changed and not config.ai_policy and restricted_ai_policy_scope() is None:
+                if not reloaded and not config.ai_policy and restricted_ai_policy_scope() is None:
                     return model
                 return await asyncio.to_thread(
                     provider_registry.build_model_provider,
