@@ -47,6 +47,7 @@ from .context import (
     SessionHookContext,
     SystemEnrichContext,
     ToolAfterCallContext,
+    ToolBeforeBatchContext,
     ToolBeforeCallContext,
     ToolEnvironmentContext,
     ToolResultTransformContext,
@@ -58,6 +59,7 @@ from .types import (
     EVENT_BOT_READY,
     EVENT_JUDGMENT_COMPLETED,
     EVENT_MESSAGE_RECEIVED,
+    EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
     EVENT_TURN_RESOLVE_PLAN,
@@ -77,7 +79,7 @@ if TYPE_CHECKING:
     from mindroom.judgment.observation import JudgmentSummary
     from mindroom.runtime_protocols import OrchestratorRuntime
 
-    from .context import HookBindings, HookContextSupport, TurnPlanContext
+    from .context import HookBindings, HookContextSupport, ToolBatchCall, TurnPlanContext
     from .registry import HookRegistry
 
 __all__ = [
@@ -88,6 +90,7 @@ __all__ = [
     "emit_final_response_transform",
     "emit_gate",
     "emit_policy",
+    "emit_tool_before_batch",
     "emit_tool_result_transform",
     "emit_transform",
     "emit_turn_plan",
@@ -249,6 +252,8 @@ def _bind_hook_context(
         ToolBeforeCallContext | ToolAfterCallContext | ToolResultTransformContext | ToolEnvironmentContext,
     ):
         replacement_kwargs["arguments"] = deepcopy(context.arguments)
+    if isinstance(context, ToolBeforeBatchContext):
+        replacement_kwargs["calls"] = deepcopy(context.calls)
     if isinstance(context, ToolAfterCallContext):
         replacement_kwargs["result"] = _snapshot_tool_observer_value(context.result)
         replacement_kwargs["error"] = _snapshot_tool_observer_error(context.error)
@@ -291,7 +296,15 @@ async def _invoke_hook(hook: RegisteredHook, context: HookContext) -> _HookInvoc
         raise
     except (Exception, SystemExit) as error:
         duration_ms = elapsed_ms_since(started_at, ndigits=2)
-        context.logger.exception(
+        # A batch planner can see every call's arguments; do not log its exception payload.
+        if hook.event_name == EVENT_TOOL_BEFORE_BATCH:
+            log_failure = context.logger.bind(
+                error_type=type(error).__name__,
+                timed_out=isinstance(error, TimeoutError),
+            ).error
+        else:
+            log_failure = context.logger.exception
+        log_failure(
             "Hook execution failed",
             correlation_id=context.correlation_id,
             duration_ms=duration_ms,
@@ -621,6 +634,59 @@ async def emit_policy(
                 return
     finally:
         _EMIT_DEPTH.reset(token)
+
+
+def _valid_batch_decision(call: ToolBatchCall, updated: ToolBatchCall) -> bool:
+    return (
+        isinstance(updated.stage, int)
+        and not isinstance(updated.stage, bool)
+        and updated.stage >= call.stage
+        and isinstance(updated.declined, bool)
+        and isinstance(updated.decline_reason, str)
+        and (updated.declined or not updated.decline_reason)
+        and (not call.declined or (updated.declined and updated.decline_reason == call.decline_reason))
+    )
+
+
+async def emit_tool_before_batch(registry: HookRegistry, context: ToolBeforeBatchContext) -> bool:
+    """Commit each eligible planner's decisions atomically, or decline the remaining calls and return False."""
+    event_name = EVENT_TOOL_BEFORE_BATCH
+    depth = _EMIT_DEPTH.get()
+    if depth >= _MAX_EMIT_DEPTH:
+        logger.warning(
+            "Denying tool batch after recursion limit",
+            event_name=event_name,
+            correlation_id=context.correlation_id,
+        )
+    else:
+        task = asyncio.current_task()
+        assert task is not None
+        token = _EMIT_DEPTH.set(depth + 1)
+        try:
+            for hook in await _eligible_hooks(registry, event_name, context):
+                hook_context = cast("ToolBeforeBatchContext", _bind_hook_context(registry, hook, context))
+                snapshot = hook_context.calls
+                cancelling = task.cancelling()
+                invocation = await _invoke_hook(hook, hook_context)
+                if task.cancelling() > cancelling:
+                    raise asyncio.CancelledError
+                if not invocation.succeeded:
+                    break
+                decisions = tuple(zip(context.calls, snapshot, strict=True))
+                if hook_context.calls is not snapshot or not all(_valid_batch_decision(*pair) for pair in decisions):
+                    hook_context.logger.error("Invalid tool batch plan", correlation_id=context.correlation_id)
+                    break
+                for call, updated in decisions:
+                    if updated.declined:
+                        call.decline(updated.decline_reason)
+                    call.set_stage(updated.stage)
+            else:
+                return True
+        finally:
+            _EMIT_DEPTH.reset(token)
+    for call in context.calls:
+        call.decline("Tool batch planning failed")
+    return False
 
 
 async def emit_tool_result_transform(

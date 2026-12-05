@@ -239,7 +239,7 @@ _THREAD_ROOT = "$root:localhost"
 class _ImmediateLifecycleReservation:
     """A response lifecycle an idle conversation grants at once."""
 
-    async def wait_until_acquired(self) -> None:
+    async def wait_until_acquired(self, *, on_lock_wait: object = None) -> None:  # noqa: ARG002
         return None
 
     async def release(self) -> None:

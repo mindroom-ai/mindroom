@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom import interactive
@@ -170,8 +171,13 @@ class InteractiveSelections:
         async def run_owned_response() -> None:
             response_claim_transferred = False
             try:
+                on_lock_wait = (
+                    partial(self.deps.active_runs.track, room.room_id, response_target.resolved_thread_id)
+                    if self.deps.active_runs is not None and self.deps.can_publish_active_run(room.room_id)
+                    else None
+                )
                 with response_lifecycle_reservation_context(reservation):
-                    await reservation.wait_until_acquired()
+                    await reservation.wait_until_acquired(on_lock_wait=on_lock_wait)
                     response_claim_transferred = True
                     source_handed_off = await self._handle_interactive_selection(
                         room,

@@ -38,7 +38,7 @@ from mindroom.session_storage.lanes import run_session_storage_operation
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from mindroom.history.compaction import CompactionCommitGuard, CompactionKind
+    from mindroom.history.compaction import CompactionKind
     from mindroom.history.request_size import RequestFrame, RequestSizer
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.summary_call import SummaryUsageRecorder
@@ -220,7 +220,6 @@ async def compact_native_scope(
     before_tokens: int,
     threshold_tokens: int,
     warm_clock: Callable[[], float] | None = None,
-    guard_commit: CompactionCommitGuard | None = None,
     before_request: Callable[[], None] | None = None,
     on_usage: SummaryUsageRecorder | None = None,
     complete: _Complete | None = None,
@@ -304,6 +303,8 @@ async def compact_native_scope(
         if compaction_hooks_registered()
         else ()
     )
+    if before_request is not None:
+        before_request()
     outcome = await commit_compaction(
         outcome,
         scope=scope,
@@ -317,8 +318,8 @@ async def compact_native_scope(
             runs=runs,
             checkpoint=checkpoint,
         ),
-        guard_commit=guard_commit,
         reload_session=session,
+        before_commit=before_request,
         hook_run_count=None,
         complete=complete,
     )

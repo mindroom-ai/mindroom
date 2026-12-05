@@ -26,7 +26,15 @@ from mindroom.event_journal import ApprovalCall, approval_arguments_digest
 from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
 from mindroom.history.storage import read_scope_seen_event_ids, remove_runs_answering
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks import (
+    EVENT_TOOL_BEFORE_BATCH,
+    EVENT_TOOL_BEFORE_CALL,
+    EnrichmentItem,
+    HookBindings,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+    hook,
+)
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.utils import (
     KnowledgeAvailabilityDetail,
@@ -51,7 +59,13 @@ from mindroom.teams.presentation import TeamStreamPresentation
 from mindroom.teams.spec import TeamMode
 from mindroom.timing import DispatchPipelineTiming
 from mindroom.tool_system.events import FailedReply
-from tests.conftest import install_model_providers, make_visible_message, seed_session, unstored_team_scope_context
+from tests.conftest import (
+    install_model_providers,
+    make_visible_message,
+    publish_hook_plugin,
+    seed_session,
+    unstored_team_scope_context,
+)
 from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
 from tests.history_helpers import _completed_team_run, _team_session
 from tests.providers.anthropic_family_support import (
@@ -64,15 +78,19 @@ from tests.team_turn_helpers import (
     EVENT_ID,
     PROBE_TOOL,
     REQUESTER_ID,
+    ROOM_ID,
     SESSION_ID,
+    THREAD_ID,
     ProbeToolkit,
     TeamTurn,
     authored_team_config,
     build_team_turn,
     collect_team_reply,
     delegate,
+    member_approval,
     registered_probe,
     rendered,
+    squad_turn,
 )
 from tests.tool_job_helpers import NewerMessageWaits
 
@@ -374,6 +392,74 @@ def _restored(paused: PausedAttempt, config_names: Sequence[str], *, show_tool_c
         state=paused.response_presentation_state,
         tool_trace=paused.tool_trace,
     )
+
+
+@pytest.mark.asyncio
+async def test_delegated_member_batch_planner_uses_member_scope_before_and_after_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[ProbeToolkit],
+) -> None:
+    """The team plans its own delegation; the member can decline and stage its own batches, including after resume."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegation", "checker", "Inspect"), answer("Finished.")],
+        checker=[
+            calls(tool_call("touch", "approval", label="approved"), tool_call("touch", "omit", label="omitted")),
+            calls(tool_call("scope", "late"), tool_call("model", "early")),
+            answer("Checked."),
+        ],
+        approval_rules=[GATED],
+    )
+    seen: list[tuple[str, list[str]]] = []
+    executed: list[str] = []
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("squad",))
+    async def leader_plan(ctx: ToolBeforeBatchContext) -> None:
+        seen.append((ctx.agent_name, [call.tool_call_id for call in ctx.calls]))
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("checker",))
+    async def member_plan(ctx: ToolBeforeBatchContext) -> None:
+        assert (ctx.room_id, ctx.thread_id, ctx.requester_id, ctx.session_id) == (
+            ROOM_ID,
+            THREAD_ID,
+            REQUESTER_ID,
+            SESSION_ID,
+        )
+        seen.append((ctx.agent_name, [call.tool_call_id for call in ctx.calls]))
+        for call in ctx.calls:
+            if call.tool_call_id == "omit":
+                call.decline("Skip this sibling.")
+            elif call.tool_call_id == "late":
+                call.set_stage(1)
+
+    @hook(EVENT_TOOL_BEFORE_CALL, agents=("checker",))
+    async def before_member_call(ctx: ToolBeforeCallContext) -> None:
+        executed.append(ctx.tool_name)
+
+    plugins = publish_hook_plugin(
+        team.config,
+        team.runtime_paths,
+        "batch-planners",
+        [leader_plan, member_plan, before_member_call],
+    )
+    team.runtime = replace(team.runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+
+    paused = await _paused(team)
+    initial_plans = [("squad", ["delegation"]), ("checker", ["approval", "omit"])]
+    assert seen == initial_plans
+    assert probe.calls == []
+    result = await team.resume(paused, approved=True, approvals=(member_approval("approval", "approved"),))
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert seen == [*initial_plans, ("checker", ["late", "early"])]
+    assert probe.calls == ["approved"]
+    assert executed == ["touch", "model", "scope"]
+    checker = team.models["checker-model"]
+    [refusal] = [m for m in checker.requests[1].messages if m.tool_call_id == "omit"]
+    assert (refusal.tool_call_error, refusal.content) == (True, "Skip this sibling.")
+    assert [m.tool_call_id for m in checker.requests[2].messages if m.role == "tool"][-2:] == ["late", "early"]
 
 
 @pytest.mark.asyncio

@@ -1695,6 +1695,7 @@ depends_on = [
     "mindroom.history.native_compaction_hook",
     "mindroom.history.run_checkpoint",
     "mindroom.history.types",
+    "mindroom.hooks",
     "mindroom.llm",
     "mindroom.memory",
     "mindroom.participation_hook",
@@ -1703,6 +1704,7 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
+    "mindroom.tool_system.tool_hooks",
     "mindroom.usage.storage",
     "mindroom.custom_tools.read_tool_output",
     "mindroom.history.tool_pruning",
@@ -11929,6 +11931,7 @@ expose = [
     "EVENT_SESSION_STARTED",
     "EVENT_SYSTEM_ENRICH",
     "EVENT_TOOL_AFTER_CALL",
+    "EVENT_TOOL_BEFORE_BATCH",
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
@@ -11987,6 +11990,8 @@ expose = [
     "SystemEnrichContext",
     "TokenCounts",
     "ToolAfterCallContext",
+    "ToolBatchCall",
+    "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
     "ToolEnvironmentContext",
     "ToolResultTransformContext",
@@ -12008,6 +12013,7 @@ expose = [
     "emit_final_response_transform",
     "emit_gate",
     "emit_policy",
+    "emit_tool_before_batch",
     "emit_tool_result_transform",
     "service_bot_ready_emission",
     "emit_transform",
@@ -12137,6 +12143,11 @@ visibility = ["mindroom.matrix.large_messages"]
 [[interfaces]]
 expose = ["build_tool_hook_middleware", "dispatch_external_tool_hooks", "owned_sync_tool_completion", "run_async_entrypoint_blocking_call", "run_sync_tool_entrypoint", "SyncToolCompletionTracker", "track_sync_tool_completion"]
 from = ["mindroom.tool_system.tool_hooks"]
+
+[[interfaces]]
+expose = ["resolve_tool_batch_hooks"]
+from = ["mindroom.tool_system.tool_hooks"]
+visibility = ["mindroom.loop_hooks"]
 
 [[interfaces]]
 expose = ["mask_given_secret_text"]

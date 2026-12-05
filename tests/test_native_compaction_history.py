@@ -112,11 +112,10 @@ from tests.providers.golden_support import Wire, streamed_reply
 from tests.providers.openai_family_support import openai_family_adapter, responses_adapter
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Sequence
+    from collections.abc import Iterator, Sequence
     from pathlib import Path
 
     from mindroom.config.main import Config
-    from mindroom.history.compaction import CompactionCommitGuard
     from mindroom.history.request_size import RequestFrame
     from mindroom.history.runtime import PreparedScopeHistory
     from mindroom.history.types import (
@@ -1214,13 +1213,12 @@ def _direct_claude_scope(
     return model, native, config, context, warm
 
 
-async def _allow_commit(append: Callable[[], Awaitable[bool]]) -> bool:
-    return await append()
+def _forbid_checkpoint_persist(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> bool:
+        msg = "A skipped compaction must not try to commit"
+        raise AssertionError(msg)
 
-
-async def _refuse_commit(_append: Callable[[], Awaitable[bool]]) -> bool:
-    msg = "A skipped compaction must not try to commit"
-    raise AssertionError(msg)
+    monkeypatch.setattr(native_checkpoint, "persist_native_after_checkpoint", refuse)
 
 
 async def _idle(
@@ -1228,7 +1226,6 @@ async def _idle(
     config: Config,
     context: ScopeSessionContext,
     *,
-    guard: CompactionCommitGuard = _allow_commit,
     age: float = 10,
     threshold: int = 8_000,
 ) -> CompactionOutcome | None:
@@ -1238,7 +1235,6 @@ async def _idle(
         model,
         config,
         idle_threshold=threshold,
-        guard_commit=guard,
         clock=lambda: _WARM_AT + age,
     )
 
@@ -1302,6 +1298,20 @@ def _latest_top_level_seq(db: ConversationStore, session_id: str) -> int | None:
     return tail[0] if tail is not None else None
 
 
+def _inject_native_idle_race(db: ConversationStore, session: ConversationSession, race: str) -> None:
+    separate = db.load_session(session.session_id)
+    assert separate is not None
+    if race == "same-seq-rewrite":
+        run = separate.runs[0]
+        assert run.messages[0].id == session.runs[0].messages[0].id
+        run.messages[0].content = "Edited in place without moving the log sequence."
+        assert db.save_interrupted_record(separate, run) == "written"
+    elif race == "paused-member":
+        _save_paused_member_without_moving_tail(db, separate)
+    elif race == "summary":
+        compact_runs(db, separate, ["earlier"], "A different summary.")
+
+
 def _save_paused_member_without_moving_tail(db: ConversationStore, session: ConversationSession) -> None:
     tail = _latest_top_level_seq(db, session.session_id)
     assert tail is not None
@@ -1314,29 +1324,21 @@ def _save_paused_member_without_moving_tail(db: ConversationStore, session: Conv
 @pytest.mark.parametrize("race", ["none", "same-seq-rewrite", "paused-member", "summary"])
 async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     race: str,
 ) -> None:
-    """Commit updates only the anchor JSON after the guard; a stale call is still billed."""
+    """Commit updates only the anchor JSON when SQLite CAS matches; a stale call is still billed."""
     wire = Wire(httpx.Response(200, json=claude_message([_SIGNED], stop_reason="compaction")))
     model, native, config, context, warm = _direct_claude_scope(tmp_path, wire)
     db, session = context.storage, context.session
     assert session is not None
     before = [message.to_dict() for run in session.runs for message in run.messages]
     marker = compaction_marker(session)
+    real_persist = native_checkpoint.persist_native_after_checkpoint
 
-    async def guard(append: Callable[[], Awaitable[bool]]) -> bool:
-        separate = db.load_session(session.session_id)
-        assert separate is not None
-        if race == "same-seq-rewrite":
-            run = separate.runs[0]
-            assert run.messages[0].id == session.runs[0].messages[0].id
-            run.messages[0].content = "Edited in place without moving the log sequence."
-            assert db.save_interrupted_record(separate, run) == "written"
-        elif race == "paused-member":
-            _save_paused_member_without_moving_tail(db, separate)
-        elif race == "summary":
-            compact_runs(db, separate, ["earlier"], "A different summary.")
-        appended = await append()
+    def persist_with_race(opened: ConversationStore, **kwargs: Any) -> bool:  # noqa: ANN401
+        _inject_native_idle_race(db, session, race)
+        appended = real_persist(opened, **kwargs)
         if appended:
             stored = db.load_session(session.session_id)
             # The checkpoint write itself only changes the anchor JSON.
@@ -1344,9 +1346,11 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
             assert stored.updated_at == session.updated_at
         return appended
 
+    monkeypatch.setattr(native_checkpoint, "persist_native_after_checkpoint", persist_with_race)
+
     if race == "none":
         with capture_logs() as logs:
-            outcome = await _idle(model, config, context, guard=guard)
+            outcome = await _idle(model, config, context)
         _assert_native_idle_completion(outcome, logs)
         stored = db.load_session(session.session_id)
         assert stored is not None
@@ -1368,7 +1372,7 @@ async def test_direct_claude_idle_only_attaches_to_an_unchanged_answer(
         assert not sizing.reported
     else:
         with capture_logs() as logs, pytest.raises(ConversationChangedError):
-            await _idle(model, config, context, guard=guard)
+            await _idle(model, config, context)
         assert not any(log["event"] == "Idle compaction completed" for log in logs)
         assert not any(
             after_checkpoint_items(message, native.route) for run in session.runs for message in run.messages
@@ -1506,23 +1510,21 @@ async def test_native_preflight_keeps_the_entire_prefix_when_the_turn_is_empty(
 
 
 @pytest.mark.asyncio
-async def test_native_idle_rejects_an_oversize_checkpoint_before_hooks_or_write(tmp_path: Path) -> None:
+async def test_native_idle_rejects_an_oversize_checkpoint_before_hooks_or_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The provider's accepted call is billed even if its signed checkpoint would expand replay."""
     verbose = {**_SIGNED, "content": _LONG_PREFIX * 2}
     wire = Wire(httpx.Response(200, json=claude_message([verbose], stop_reason="compaction")))
     model, native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
-    commits: list[bool] = []
-
-    async def commit(append: Callable[[], Awaitable[bool]]) -> bool:
-        commits.append(True)
-        return await append()
+    _forbid_checkpoint_persist(monkeypatch)
 
     with _observe_compaction(config, context) as events, capture_logs() as logs:
-        outcome = await _idle(model, config, context, guard=commit)
+        outcome = await _idle(model, config, context)
     assert outcome is None
     assert any(log["event"] == "Idle compaction skipped" for log in logs)
     assert not events
-    assert not commits
     assert len(wire.requests) == _compaction_usage_count(context.storage) == 1
     stored = context.storage.load_session(context.session_id)
     assert stored is not None
@@ -1582,17 +1584,23 @@ async def test_cancelled_foreground_native_write_finishes_checkpoint_hook_and_no
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("expired", [True, False])
-async def test_direct_claude_idle_logs_a_skipped_checkpoint(tmp_path: Path, *, expired: bool) -> None:
+async def test_direct_claude_idle_logs_a_skipped_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    expired: bool,
+) -> None:
     """An expired cache sends nothing; an unsigned result is billed but not attached or logged as a commit."""
     unsigned = {**_SIGNED, "signature": ""}
     wire = Wire(httpx.Response(200, json=claude_message([unsigned], stop_reason="compaction")))
     model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
+    _forbid_checkpoint_persist(monkeypatch)
     policy = model.capabilities.prompt_cache
     assert policy is not None
     age = policy.warm_ttl_seconds + 1 if expired else 10
 
     with capture_logs() as logs:
-        outcome = await _idle(model, config, context, guard=_refuse_commit, age=age)
+        outcome = await _idle(model, config, context, age=age)
     assert outcome is None
     assert not any(log["event"] == "Idle compaction completed" for log in logs)
     (event,) = [log for log in logs if log["event"] == "Idle compaction skipped"]
@@ -2157,15 +2165,19 @@ async def test_openrouter_claude_idle_text_fork_respects_its_native_context(tmp_
 
 
 @pytest.mark.asyncio
-async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(tmp_path: Path) -> None:
+async def test_native_idle_frame_is_skipped_after_summary_model_hot_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A queued native frame cannot override a newly configured portable summary model."""
     wire = Wire()
     model, _native, config, context, _warm = _direct_claude_scope(tmp_path, wire)
+    _forbid_checkpoint_persist(monkeypatch)
     assert config.defaults.compaction is not None
     config.defaults.compaction.model = "default"  # Explicit even when the same route would serve.
 
     with capture_logs() as logs:
-        assert await _idle(model, config, context, guard=_refuse_commit) is None
+        assert await _idle(model, config, context) is None
     assert any(log.get("fork_skip_reason") == "native_compaction_active" for log in logs)
     assert not wire.requests
 

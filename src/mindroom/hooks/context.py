@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Mapping  # noqa: TC003 - public tool call annotation
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime  # noqa: TC003 - public approval payload annotations are resolved at runtime
 from pathlib import PurePath
@@ -30,6 +32,7 @@ from .state import (
 from .types import (
     EVENT_CONTACT_BEFORE_SEND,
     EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -121,6 +124,8 @@ __all__ = [
     "SessionHookContext",
     "SystemEnrichContext",
     "ToolAfterCallContext",
+    "ToolBatchCall",
+    "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
     "ToolEnvironmentContext",
     "ToolResultTransformContext",
@@ -952,6 +957,52 @@ class CustomEventContext(HookContext):
     message_received_depth: int = 0
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ToolBatchCall:
+    """An admitted tool call at its original batch index, with a detached snapshot of its arguments."""
+
+    tool_call_id: str
+    tool_name: str
+    index: int
+    arguments: Mapping[str, Any]
+    paused: bool = False
+    declined: bool = field(default=False, init=False)
+    decline_reason: str = field(default="", init=False)
+    stage: int = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        """Detach even nested values from the arguments used for execution."""
+        object.__setattr__(self, "arguments", deepcopy(dict(self.arguments)))
+
+    def decline(self, reason: str) -> None:
+        """Decline this call with a model-facing reason; the first decline is final."""
+        if not self.declined:
+            object.__setattr__(self, "decline_reason", reason)
+            object.__setattr__(self, "declined", True)
+
+    def set_stage(self, stage: int) -> None:
+        """Raise this call's execution stage floor to a non-negative integer."""
+        if isinstance(stage, bool) or not isinstance(stage, int) or stage < 0:
+            msg = "Tool call stage must be a non-negative integer"
+            raise ValueError(msg)
+        object.__setattr__(self, "stage", max(self.stage, stage))
+
+
+@dataclass(slots=True, kw_only=True)
+class ToolBeforeBatchContext(HookContext):
+    """Context passed to tool:before_batch hooks after admission, before any call runs."""
+
+    event_name: str = EVENT_TOOL_BEFORE_BATCH
+    calls: tuple[ToolBatchCall, ...]
+    agent_name: str
+    room_id: str | None
+    thread_id: str | None
+    requester_id: str | None
+    session_id: str | None
+    message_received_depth: int = 0
+    shown: bool = False
+
+
 @dataclass(slots=True, kw_only=True)
 class ToolBeforeCallContext(HookContext):
     """Context passed to tool:before_call hook callbacks."""
@@ -1126,7 +1177,8 @@ class ContactBeforeSendContext(HookContext):
 
 # The contexts of hooks that run during one of an agent's tool calls, which name its agent, room, and requester.
 CallHookContext = (
-    ToolBeforeCallContext
+    ToolBeforeBatchContext
+    | ToolBeforeCallContext
     | ToolAfterCallContext
     | ToolResultTransformContext
     | ToolEnvironmentContext
