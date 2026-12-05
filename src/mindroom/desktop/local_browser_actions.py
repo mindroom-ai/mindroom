@@ -107,6 +107,10 @@ class LocalBrowserActionHost(Protocol):
         """Validate a target URL against policy."""
         ...
 
+    async def reject_redirected_url(self, page: Page, requested_url: str | None = None) -> None:
+        """Blank ``page`` and raise when its final URL is blocked by policy."""
+        ...
+
     async def run_dispatched[T](self, action: str, call: Awaitable[T]) -> T:
         """Await a dispatched Playwright call with timeout and error mapping."""
         ...
@@ -154,6 +158,7 @@ async def _run_open(host: LocalBrowserActionHost, parameters: dict[str, object])
             timeout_ms=page_snapshot.DEFAULT_TIMEOUT_MS,
             settle_ms=resolved_settle,
         )
+        await host.reject_redirected_url(tab.page, validated_url)
         obs = await page_act_schema.capture_post_action_observation(
             tab,
             observation=observation,
@@ -263,6 +268,7 @@ async def _run_navigate(host: LocalBrowserActionHost, parameters: dict[str, obje
             timeout_ms=page_snapshot.DEFAULT_TIMEOUT_MS,
             settle_ms=resolved_settle,
         )
+        await host.reject_redirected_url(tab.page, validated_url)
         obs = await page_act_schema.capture_post_action_observation(
             tab,
             observation=observation,

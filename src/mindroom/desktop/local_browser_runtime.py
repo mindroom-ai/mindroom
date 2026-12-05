@@ -19,6 +19,8 @@ import httpx
 
 from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.browser.fetch_guard import (
+    BROWSER_WORKER_BLOCK_SCRIPT,
+    browser_paused_request_blocked,
     continue_or_abort_browser_fetch,
     continue_or_abort_browser_websocket,
     run_browser_tool_url_check,
@@ -34,13 +36,15 @@ from mindroom.path_confinement import open_directory_within_root
 from mindroom.server_fetch_url import ServerFetchUrlError, is_loopback_url_target, validate_server_fetch_url
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
-    from playwright.async_api import Browser, Page, Playwright
+    from playwright.async_api import Browser, CDPSession, Page, Playwright
 
 type LocalBrowserMode = Literal["extension", "profile", "cdp"]
 
 _ALL_WEBSOCKETS_PATTERN = re.compile(r".*")
+_PAUSED_REQUEST_TASKS: set[asyncio.Task[None]] = set()
+_CURRENT_DOCUMENT_BLOCK_TIMEOUT_SECONDS = 1.0
 _LOOPBACK_BLOCKED_GUIDANCE = (
     "Localhost/loopback URLs are blocked by the desktop browser policy. "
     "Enable `Allow localhost & loopback` in Settings -> This Mac -> Browser Control, "
@@ -313,8 +317,14 @@ async def install_browser_page_guards(
     allow_private_networks: bool = False,
     allow_loopback: bool = False,
     resolve_hostnames: bool = True,
+    intercept_redirects: bool = False,
 ) -> None:
-    """Install HTTP fetch and WebSocket destination guards on one bridge-owned CDP page."""
+    """Install HTTP fetch, redirect, worker, and WebSocket destination guards on one bridge-owned CDP page.
+
+    ``intercept_redirects`` adds a page CDP session that checks every paused request, including the redirect
+    hops Playwright routes never see. Extension mode leaves it off because its relay checks those requests on
+    the tab's single debugger session.
+    """
     page_route = getattr(page, "route", None)
     if callable(page_route):
         await page_route(
@@ -337,6 +347,90 @@ async def install_browser_page_guards(
                 resolve_hostnames=resolve_hostnames,
             ),
         )
+    if callable(add_init_script := getattr(page, "add_init_script", None)):
+        await add_init_script(BROWSER_WORKER_BLOCK_SCRIPT)
+    new_cdp_session = getattr(getattr(page, "context", None), "new_cdp_session", None)
+    if not callable(new_cdp_session):
+        return
+    session: CDPSession = await new_cdp_session(page)
+    try:
+        if intercept_redirects:
+            session.on(
+                "Fetch.requestPaused",
+                lambda paused: _spawn_paused_request_check(
+                    session,
+                    paused,
+                    allow_private_networks=allow_private_networks,
+                    allow_loopback=allow_loopback,
+                    resolve_hostnames=resolve_hostnames,
+                ),
+            )
+            # Service worker bypass only applies to sessions with Network enabled. Extension tabs share
+            # Playwright's debugger session, which already enabled it. This session never reads bodies.
+            await session.send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
+            await session.send(
+                "Fetch.enable",
+                {"patterns": [{"urlPattern": "*", "requestStage": "Request"}], "handleAuthRequests": False},
+            )
+        await session.send("Network.setBypassServiceWorker", {"bypass": True})
+        # Arm request checks first so a slow frame cannot delay them.
+        await _block_workers_in_current_documents(page, session)
+    except BaseException:
+        with suppress(Exception):
+            await session.detach()
+        raise
+    if not intercept_redirects:
+        # Bypass outlives this extra session on the shared extension debugger session, so drop it.
+        with suppress(Exception):
+            await session.detach()
+
+
+async def _block_workers_in_current_documents(page: Page, session: CDPSession) -> None:
+    """Block workers in documents loaded before the init script existed, such as an adopted popup's."""
+    # The page session reaches the main frame even when Playwright has not seen its context yet, as on a
+    # tab reattached after an extension reconnect, where ``frame.evaluate`` would wait for a new document.
+    # Each run is bounded because an open dialog pauses the page until someone answers it.
+    main_frame = getattr(page, "main_frame", None)
+    runs = [session.send("Runtime.evaluate", {"expression": BROWSER_WORKER_BLOCK_SCRIPT})]
+    runs += [
+        frame.evaluate(BROWSER_WORKER_BLOCK_SCRIPT) for frame in getattr(page, "frames", ()) if frame is not main_frame
+    ]
+
+    async def bounded(run: Awaitable[object]) -> None:
+        with suppress(Exception):
+            await asyncio.wait_for(run, _CURRENT_DOCUMENT_BLOCK_TIMEOUT_SECONDS)
+
+    await asyncio.gather(*(bounded(run) for run in runs))
+
+
+def _spawn_paused_request_check(
+    session: CDPSession,
+    paused: dict[str, Any],
+    *,
+    allow_private_networks: bool,
+    allow_loopback: bool,
+    resolve_hostnames: bool,
+) -> None:
+    async def settle() -> None:
+        blocked = await browser_paused_request_blocked(
+            paused,
+            allow_private_networks=allow_private_networks,
+            allow_loopback=allow_loopback,
+            resolve_hostnames=resolve_hostnames,
+        )
+        # The page may close while a lookup runs; Chromium then drops the paused request itself.
+        with suppress(Exception):
+            if blocked:
+                await session.send(
+                    "Fetch.failRequest",
+                    {"requestId": paused["requestId"], "errorReason": "BlockedByClient"},
+                )
+            else:
+                await session.send("Fetch.continueRequest", {"requestId": paused["requestId"]})
+
+    task = asyncio.create_task(settle(), name="browser_paused_request_check")
+    _PAUSED_REQUEST_TASKS.add(task)
+    task.add_done_callback(_PAUSED_REQUEST_TASKS.discard)
 
 
 async def validate_local_browser_url(
