@@ -123,6 +123,7 @@ __all__ = [
     "build_llm_request_log_context",
     "build_matrix_run_metadata",
     "collect_streamed_response_content",
+    "completed_attempt_followup",
     "detached_turn_context",
     "is_empty_reply",
     "own_approved_calls",

@@ -535,8 +535,11 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         if isinstance(decision, PassText):
             continue
         if isinstance(decision, ContinueText):
-            # Let the request boundary report the limit without appending a notice for a request it won't send.
-            if decision.notice is not None and state.can_request:
+            limit = state.request_limit
+            if limit == "max_tool_calls":
+                return False
+            # Let the request boundary report a model budget stop without appending an unsent notice.
+            if decision.notice is not None and limit is None:
                 state.messages.append(decision.notice)
             return True
         break
