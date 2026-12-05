@@ -120,7 +120,7 @@ def subscribe(room: MagicMock, identity: str, microphone: Microphone) -> None:
 
 def frame(value: int) -> rtc.AudioFrame:
     """Use distinct fixed PCM samples to detect duplicates and dropped frames."""
-    return rtc.AudioFrame(value.to_bytes(2, "little", signed=True) * 1200, 24000, 1, 1200)
+    return rtc.AudioFrame(value.to_bytes(2, "little", signed=True) * 480, 24000, 1, 480)
 
 
 @pytest.mark.asyncio
@@ -131,11 +131,11 @@ async def test_live_input_emits_paced_silence_before_any_participant_joins() -> 
         started = asyncio.get_running_loop().time()
         frames = [await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS) for _ in range(4)]
         elapsed = asyncio.get_running_loop().time() - started
-        assert elapsed >= 0.15
+        assert elapsed >= 0.06
         assert elapsed < 0.8
         for item in frames:
-            assert (item.sample_rate, item.num_channels, item.samples_per_channel) == (24000, 1, 1200)
-            assert item.data.tobytes() == bytes(2400)
+            assert (item.sample_rate, item.num_channels, item.samples_per_channel) == (24000, 1, 480)
+            assert item.data.tobytes() == bytes(960)
     finally:
         await audio.aclose()
 
@@ -146,10 +146,10 @@ async def test_live_input_resumes_real_frames_after_late_microphone_and_stream_g
     audio, room = await start_audio()
     microphone = Microphone()
     try:
-        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         subscribe(room, "alice", microphone)
         await asyncio.wait_for(microphone.reading.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
-        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         for value in (17, 29):
             microphone.frames.put_nowait(frame(value))
         received = []
@@ -160,13 +160,13 @@ async def test_live_input_resumes_real_frames_after_late_microphone_and_stream_g
                     received.append(item.data.tobytes())
         assert received == [frame(17).data.tobytes(), frame(29).data.tobytes()]
         for _ in range(3):
-            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         microphone.frames.put_nowait(frame(43))
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
             while not any((resumed := await anext(audio)).data):
                 pass
         assert resumed.data.tobytes() == frame(43).data.tobytes()
-        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
     finally:
         await audio.aclose()
     assert microphone.closed
@@ -182,7 +182,7 @@ async def test_live_silence_never_admits_an_unauthorized_microphone() -> None:
     subscribe(room, "outsider", microphone)
     try:
         for _ in range(3):
-            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         assert not microphone.reading.is_set()
         assert microphone.frames.qsize() == 1
     finally:
@@ -210,7 +210,7 @@ async def test_live_cancelled_consumer_keeps_real_frame_and_close_ends_pending_r
             while not any((item := await anext(audio)).data):
                 pass
         assert item.data.tobytes() == frame(89).data.tobytes()
-        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+        assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         pending = asyncio.create_task(anext(audio))
         await asyncio.sleep(0)
         await audio.aclose()
@@ -265,7 +265,7 @@ async def test_live_input_paces_buffered_real_frames_without_duplicates() -> Non
         # A late wakeup only delays its frame, and the next slot stays on the cadence, so the gap between two
         # deliveries can be shorter than a frame; what the backlog cannot do is leave before its slot.
         assert all(delivered >= slot for slot, delivered in zip(slots, delivered_at, strict=True))
-        assert all(after >= before + 0.05 for before, after in pairwise(slots))
+        assert all(after >= before + 0.02 for before, after in pairwise(slots))
     finally:
         await audio.aclose()
 
@@ -292,7 +292,7 @@ async def test_live_input_owns_one_stalled_mixer_read_until_close(monkeypatch: p
     audio, _room = await start_audio()
     try:
         for _ in range(3):
-            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(2400)
+            assert (await asyncio.wait_for(anext(audio), timeout=SETTLE_TIMEOUT_SECONDS)).data.tobytes() == bytes(960)
         assert pending_reads == 1
         assert read_calls == 1
         assert not read_finished.is_set()
@@ -386,15 +386,15 @@ async def test_live_audio_deadlines_absorb_jitter_and_rebase_after_long_pause(mo
     try:
         delivered_at = []
         for _ in range(40):
-            assert (await anext(audio)).data.tobytes() == bytes(2400)
+            assert (await anext(audio)).data.tobytes() == bytes(960)
             delivered_at.append(clock.now)
         # 39 frame intervals, with at most one late wakeup rather than 39 of them.
-        assert delivered_at[-1] - delivered_at[0] <= 1.956
+        assert delivered_at[-1] - delivered_at[0] <= 39 * 0.02 + 0.005 + 1e-9
         clock.now += 1.0
         await anext(audio)
         after_pause = clock.now
         await anext(audio)
-        assert clock.now - after_pause >= 0.05
+        assert clock.now - after_pause >= 0.02
     finally:
         await audio.aclose()
 
@@ -424,9 +424,9 @@ async def test_only_live_audio_bounds_upstream_backlog_to_recent_frames(live: bo
 
     audio, room = await start_audio(live=live, stream_factory=stream_factory)
     subscribe(room, "alice", Microphone())
-    for value in range(1, 21):
+    for value in range(1, 41):
         streams[0].frames.put(frame(value))
-    expected_values = list(range(11, 21)) if live else list(range(1, 21))
+    expected_values = list(range(16, 41)) if live else list(range(1, 41))
     received = []
     try:
         async with asyncio.timeout(SETTLE_TIMEOUT_SECONDS):
