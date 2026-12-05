@@ -54,6 +54,7 @@ from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
@@ -296,7 +297,7 @@ def _loop_hooks(
     if participation is not None:
 
         async def judgment_model() -> ModelProvider:
-            live = live_runtime_config() or turn.config
+            live = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else turn.config)
             with refresh_active_ai_policy_scope(live):
                 if not live.ai_policy and restricted_ai_policy_scope() is None:
                     return model

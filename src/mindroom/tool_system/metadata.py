@@ -14,6 +14,7 @@ from mindroom.shared_directories.paths import shared_directory_roots
 from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.construction import ToolConstruction, tool_config_signature
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import ToolManagedInitArg, is_ai_service_tool
 from mindroom.tool_system.dependencies import (
     auto_install_optional_extra_for_import_retry,
@@ -165,7 +166,7 @@ def _construction_ai_policy_scope(
     config: Config | None,
     worker_target: ResolvedWorkerTarget | None,
 ) -> AbstractContextManager[object]:
-    live = live_runtime_config() or config
+    live = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else config)
     agent_name = worker_target.routing_agent_name if worker_target is not None else None
     if not agent_name and (identity := current_execution_identity()) is not None:
         agent_name = identity.agent_name

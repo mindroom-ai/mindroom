@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import SendRequest
-from mindroom.ai_policy import refresh_active_ai_policy_scope
 from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
@@ -67,6 +66,7 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
 
@@ -78,7 +78,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.request_size import RequestSize, RequestSizer
-    from mindroom.history.summarizer import Summarizer
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import (
@@ -160,7 +159,7 @@ class _MidTurnCompaction:
 
     def resolve_live_policy(self) -> _Policy | None:
         """Keep the helper's model and policy together for one request, resolving again only on reload."""
-        config = live_runtime_config() or self.config
+        config = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else self.config)
         cached_config, cached_policy = self._live
         if config is cached_config:
             return cached_policy
@@ -193,29 +192,6 @@ class _MidTurnCompaction:
             policy = self._policy_for(inputs, config) if has_summary_window else None
         self._live = config, policy
         return policy
-
-    def load_summarizer(
-        self,
-        inputs: HistoryPreparationInputs,
-        *,
-        config: Config,
-        session_id: str,
-        scope: HistoryScope,
-        on_usage: SummaryUsageRecorder | None,
-        focus: str | None,
-    ) -> Summarizer:
-        """Build both summary providers under this turn's live principal caps."""
-        with refresh_active_ai_policy_scope(config):
-            return load_summarizer(
-                inputs.execution_plan,
-                inputs.history_settings,
-                config=config,
-                runtime_paths=self.runtime_paths,
-                session_id=session_id,
-                scope=scope,
-                on_usage=on_usage,
-                focus=focus,
-            )
 
     def maybe_emit_gauge(self, state: LoopState, size: RequestSize, policy: _Policy, *, trigger: int) -> None:
         # A member's compact_context call compacts the team leader's request, not its own.
@@ -637,9 +613,11 @@ async def _summarize(
                 *_snapshots(record, layout, inputs),
             ]
             summary, summary_model = await summarize_runs(
-                compaction.load_summarizer(
-                    inputs,
+                load_summarizer(
+                    inputs.execution_plan,
+                    inputs.history_settings,
                     config=policy.config,
+                    runtime_paths=compaction.runtime_paths,
                     session_id=record.session_id or "",
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
@@ -843,9 +821,11 @@ async def _compact_scope(
                 basis=basis,
                 fold=fold,
                 snapshots=snapshots,
-                summarizer=compaction.load_summarizer(
-                    inputs,
+                summarizer=load_summarizer(
+                    inputs.execution_plan,
+                    inputs.history_settings,
                     config=policy.config,
+                    runtime_paths=compaction.runtime_paths,
                     session_id=session.session_id,
                     scope=scope,
                     focus=focus,

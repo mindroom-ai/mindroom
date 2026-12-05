@@ -1727,6 +1727,7 @@ depends_on = [
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.notices",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.tool_system.tool_hooks",
     "mindroom.usage.storage",
@@ -2664,6 +2665,7 @@ depends_on = [
     "mindroom.embeddings.errors",
     "mindroom.failure_text",
     "mindroom.tool_system.authoring",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.logging_config",
     "mindroom.redaction",
@@ -4998,6 +5000,7 @@ visibility = [
 [[modules]]
 path = "mindroom.history.summarizer"
 depends_on = [
+    "mindroom.ai_policy",
     "mindroom.failure_text",
     "mindroom.history.replay",
     "mindroom.history.summary_call",
@@ -9272,6 +9275,12 @@ visibility = [
     "mindroom.tool_system.tool_hooks",
     "mindroom.tools.approved_egress",
     "mindroom.tools.mem0",
+    "mindroom.custom_tools.memory",
+    "mindroom.history.mid_turn_compaction",
+    "mindroom.knowledge.index_reader",
+    "mindroom.knowledge.utils",
+    "mindroom.loop_hooks",
+    "mindroom.tool_system.metadata",
 ]
 
 [[modules]]
@@ -9304,6 +9313,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.metadata"
 depends_on = [
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
     "mindroom.ai_policy",
     "mindroom.constants",
@@ -11192,6 +11202,7 @@ depends_on = [
     "mindroom.runtime_protocols",
     "mindroom.config.resolution",
     "mindroom.logging_config",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
 ]
 
@@ -12751,6 +12762,7 @@ depends_on = [
     "mindroom.ai_policy",
     "mindroom.knowledge.collection_lifetime",
     "mindroom.knowledge.vector_store",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
 ]
 
@@ -16150,7 +16162,6 @@ visibility = ["mindroom.history.manual", "mindroom.history.summarizer"]
 [[modules]]
 path = "mindroom.history.mid_turn_compaction"
 depends_on = [
-    "mindroom.ai_policy",
     "mindroom.history.message_content",
     "mindroom.history.tool_pruning",
     "mindroom.history.compaction",
@@ -16174,6 +16185,7 @@ depends_on = [
     "mindroom.history.context_gauge",
     "mindroom.session_storage.summary_rows",
     "mindroom.hooks.types",
+    "mindroom.tool_system.context_scope",
     "mindroom.tool_system.runtime_context",
 ]
 visibility = [

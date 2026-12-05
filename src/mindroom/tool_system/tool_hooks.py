@@ -766,7 +766,8 @@ def _tool_ai_policy_scope(config: Config, agent_name: str | None) -> Iterator[No
 
 def _live_tool_ai_policy_scope(config: Config) -> AbstractContextManager[object]:
     identity = current_execution_identity()
-    return _tool_ai_policy_scope(live_runtime_config() or config, identity.agent_name if identity else None)
+    active = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else config)
+    return _tool_ai_policy_scope(active, identity.agent_name if identity else None)
 
 
 @with_ai_policy_scope(lambda *, config, **_: _live_tool_ai_policy_scope(config))

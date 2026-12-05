@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
+from mindroom.ai_policy import refresh_active_ai_policy_scope
 from mindroom.failure_text import failure_text
 from mindroom.history.replay import estimate_summary_text_tokens
 from mindroom.history.summary_call import (
@@ -163,32 +164,33 @@ def load_summarizer(
     if steer and input_budget < COMPACTION_SUMMARY_MIN_INPUT_TOKENS:
         msg = "Not enough summary input budget; shorten focus and try again."
         raise SummaryBudgetExceededError(msg)
-    primary = _summary_model(config, runtime_paths, plan.compaction_model_name, input_budget)
-    fb_name, fb_budget = plan.compaction_fallback_model_name, plan.compaction_fallback_summary_input_budget_tokens
-    if fb_budget is not None:
-        fb_budget = focused_summary_budget(fb_budget, steer)
-    fallback: SummaryModel | None = None
-    if (
-        fb_name
-        and fb_budget is not None
-        and (not steer or fb_budget >= COMPACTION_SUMMARY_MIN_INPUT_TOKENS)
-        and _compaction_fallback_is_distinct(
-            config,
-            primary_model_name=plan.compaction_model_name,
-            fallback_model_name=fb_name,
-        )
-    ):
-        try:
-            fallback = _summary_model(config, runtime_paths, fb_name, fb_budget)
-        except Exception:
-            logger.warning(
-                "Compaction fallback model failed to load; continuing without a fallback",
-                session_id=session_id,
-                scope=scope.key,
-                compaction_model=plan.compaction_model_name,
-                fallback_model=fb_name,
-                exc_info=True,
+    with refresh_active_ai_policy_scope(config):
+        primary = _summary_model(config, runtime_paths, plan.compaction_model_name, input_budget)
+        fb_name, fb_budget = plan.compaction_fallback_model_name, plan.compaction_fallback_summary_input_budget_tokens
+        if fb_budget is not None:
+            fb_budget = focused_summary_budget(fb_budget, steer)
+        fallback: SummaryModel | None = None
+        if (
+            fb_name
+            and fb_budget is not None
+            and (not steer or fb_budget >= COMPACTION_SUMMARY_MIN_INPUT_TOKENS)
+            and _compaction_fallback_is_distinct(
+                config,
+                primary_model_name=plan.compaction_model_name,
+                fallback_model_name=fb_name,
             )
+        ):
+            try:
+                fallback = _summary_model(config, runtime_paths, fb_name, fb_budget)
+            except Exception:
+                logger.warning(
+                    "Compaction fallback model failed to load; continuing without a fallback",
+                    session_id=session_id,
+                    scope=scope.key,
+                    compaction_model=plan.compaction_model_name,
+                    fallback_model=fb_name,
+                    exc_info=True,
+                )
     prompt, timeout = config.get_prompt("COMPACTION_SUMMARY_PROMPT"), plan.compaction_timeout_seconds
     return Summarizer(
         primary,

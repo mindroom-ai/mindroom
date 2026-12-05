@@ -30,10 +30,18 @@ from mindroom.embeddings.embedder_health import probe_embedder
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.error_handling import describe_reply_error
-from mindroom.history.summarizer import _load_compaction_model
+from mindroom.history.policy import resolve_history_preparation_inputs
+from mindroom.history.summarizer import _load_compaction_model, load_summarizer
+from mindroom.history.types import HistoryScope
 from mindroom.hooks.context import HookBindings
 from mindroom.judgment.evaluator import create_choice_evaluator, create_judgment_evaluator
-from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, JudgmentRequest, build_judgment_request
+from mindroom.judgment.state import (
+    ChoiceQuestion,
+    JudgmentMessage,
+    JudgmentQuestion,
+    JudgmentRequest,
+    build_judgment_request,
+)
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve
 from mindroom.knowledge.utils import configured_reranker
 from mindroom.llm.errors import AuthenticationFailed, ProviderError
@@ -60,7 +68,12 @@ from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
+from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
+    live_config_context,
+    live_runtime_config,
+    tool_runtime_context,
+)
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.voice import handler as voice_handler
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers
@@ -217,6 +230,49 @@ def test_secondary_llm_targets_cannot_bypass_policy(
     assert forbid_outbound_network == []
 
 
+@pytest.mark.parametrize("blocked", ["primary", "backup"])
+def test_load_summarizer_uses_reloaded_principal_caps(runtime_paths: RuntimePaths, blocked: str) -> None:
+    """The shared factory refuses a cloud primary or skips a cloud fallback under the new cap."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent", "model": "primary"}},
+            "defaults": {"compaction": {"fallback_model": "backup"}},
+            "models": {
+                name: {
+                    "provider": "openai",
+                    "id": f"test-{name}",
+                    "context_window": 48_000,
+                    "tags": ["cloud" if name == blocked else "local"],
+                }
+                for name in ("primary", "backup")
+            },
+        },
+    )
+    live = config.model_copy(deep=True)
+    live.agents["agent"].allow_ai_tags = ["local"]
+    inputs = resolve_history_preparation_inputs(
+        config=live,
+        history_settings=live.resolve_scope("agent").history_settings,
+        active_model_name="primary",
+    )
+    with (
+        agent_ai_policy_scope(config, "agent"),
+        pytest.raises(AIPolicyError, match="primary") if blocked == "primary" else nullcontext(),
+    ):
+        summarizer = load_summarizer(
+            inputs.execution_plan,
+            inputs.history_settings,
+            config=live,
+            runtime_paths=runtime_paths,
+            session_id="session",
+            scope=HistoryScope(kind="agent", scope_id="agent"),
+            on_usage=None,
+        )
+        if blocked == "backup":
+            assert summarizer.model.name == "primary"
+            assert summarizer.fallback is None
+
+
 @pytest.mark.asyncio
 async def test_embedder_probe_build_gate_and_mem0(
     runtime_paths: RuntimePaths,
@@ -339,6 +395,46 @@ def _judgment_request() -> JudgmentRequest:
         (JudgmentMessage("user", "Sort apple and pear."),),
         instructions="",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope_at_creation", [True, False], ids=["bound", "ambient"])
+async def test_choice_judgment_uses_reloaded_principal_caps(
+    runtime_paths: RuntimePaths,
+    forbid_outbound_network: list[str],
+    *,
+    scope_at_creation: bool,
+) -> None:
+    """Refresh both a captured principal and one supplied only when the evaluator runs."""
+    config = Config.model_validate(
+        {
+            "agents": {"agent": {"display_name": "Agent"}},
+            "judgments": {"judge": {"provider": "typesafe", "tags": ["cloud"]}},
+        },
+    )
+    live = config.model_copy(deep=True)
+    live.agents["agent"].allow_ai_tags = ["local"]
+    request = build_judgment_request(
+        ChoiceQuestion(id="q", instructions="Pick a subject.", options=(("math", "Math"), ("art", "Art"))),
+        (JudgmentMessage("user", "Add two and three."),),
+        instructions="",
+    )
+    # A denial at creation must report policy_blocked even when no credential is available.
+    paths = replace(runtime_paths, process_env={}) if scope_at_creation else runtime_paths
+    with agent_ai_policy_scope(config, "agent") if scope_at_creation else nullcontext():
+        evaluate = create_choice_evaluator(
+            live.judgments["judge"],
+            live,
+            paths,
+            owner="test",
+            question_id="q",
+            threshold=0.5,
+        )
+    assert evaluate is not None
+    with nullcontext() if scope_at_creation else agent_ai_policy_scope(config, "agent"):
+        result = await evaluate(request)
+    assert result.failure == "policy_blocked"
+    assert forbid_outbound_network == []
 
 
 @pytest.mark.asyncio
@@ -526,6 +622,32 @@ def _retained_tool_context(
         conversation_reader=Mock(),
         relations=Mock(),
     )
+
+
+def test_live_runtime_config_uses_only_live_sources(runtime_paths: RuntimePaths) -> None:
+    """A bound snapshot is not live, even with an outer request provider."""
+    snapshot, current = Config(), Config()
+    context = _retained_tool_context(snapshot, runtime_paths)
+    orchestrator = Mock(config=current)
+    detached = DetachedRequesterContext(
+        requester_id=context.requester_id,
+        config=snapshot,
+        runtime_paths=runtime_paths,
+        agent_reply_memberships=isolated_membership_index(),
+        config_provider=lambda: current,
+        budget_monitor=None,
+    )
+    assert live_runtime_config() is None
+    with live_config_context(lambda: snapshot):
+        assert live_runtime_config() is snapshot
+        with detached_requester_context(detached):
+            assert live_runtime_config() is current
+            with tool_runtime_context(context):
+                assert live_runtime_config() is None
+    with tool_runtime_context(replace(context, orchestrator=orchestrator)):
+        assert live_runtime_config() is current
+    with tool_runtime_context(replace(context, orchestrator=orchestrator, config_provider=lambda: snapshot)):
+        assert live_runtime_config() is snapshot
 
 
 @pytest.mark.asyncio
@@ -935,7 +1057,7 @@ async def test_retained_file_memory_search_applies_live_destination_tags(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["policy", "tags", "endpoint", "removed", "scoped-tags"])
+@pytest.mark.parametrize("change", ["policy", "snapshot-policy", "tags", "endpoint", "removed", "scoped-tags"])
 async def test_retained_reranker_keeps_search_order_after_live_denial(
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
@@ -953,7 +1075,7 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
     live = config.model_copy(deep=True)
     assert live.reranker is not None
     match change:
-        case "policy":
+        case "policy" | "snapshot-policy":
             assert live.ai_policy is not None
             live.ai_policy.purposes["rerank"] = []
         case "tags" | "scoped-tags":
@@ -962,7 +1084,11 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
             live.reranker = live.reranker.model_copy(update={"url": "https://new-reranker.example.test"})
         case "removed":
             live.reranker = None
-    context = _retained_tool_context(config, runtime_paths, lambda: live)
+    context = (
+        _retained_tool_context(live, runtime_paths)
+        if change == "snapshot-policy"
+        else _retained_tool_context(config, runtime_paths, lambda: live)
+    )
     candidates = [Candidate("first", "first document", 0.8), Candidate("second", "second document", 0.7)]
 
     scope = _narrow_ai_policy_scope(["trusted"], label="agents.helper") if change == "scoped-tags" else nullcontext()

@@ -34,6 +34,7 @@ from mindroom.memory.functions import (
 from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
@@ -197,16 +198,15 @@ class MemoryTools(Toolkit):
 
     @contextmanager
     def _live_scope(self) -> Iterator[None]:
-        live = live_runtime_config()
-        cfg = live if live is not None else self._config
+        cfg = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else self._config)
         with refresh_active_ai_policy_scope(cfg), agent_ai_policy_scope(cfg, self._agent_name):
             yield
 
     def _live_policy_config(self) -> Config:
         """Apply current trust rules without rebinding the turn's workspace, stores, or destinations."""
         pinned = self._config
-        live = live_runtime_config()
-        if live is None or live is pinned:
+        live = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else pinned)
+        if live is pinned:
             return pinned
         if live.ai_policy is None and restricted_ai_policy_scope() is None:
             return pinned if pinned.ai_policy is None else pinned.model_copy(update={"ai_policy": None})

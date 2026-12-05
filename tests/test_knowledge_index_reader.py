@@ -6,15 +6,22 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 
 import mindroom.knowledge.index_reader as index_reader_module
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
+from mindroom.config.main import Config
 from mindroom.config.memory import MemoryConfig
 from mindroom.knowledge.index_metadata import new_publication, save_publication
 from mindroom.knowledge.index_reader import PublishedIndexReader
 from mindroom.knowledge.indexing_config import IndexingSettings
 from mindroom.knowledge.vector_store import KnowledgeCollection, StoredRow
+from mindroom.message_target import MessageTarget
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from tests.authorization_helpers import make_test_tool_runtime_context
+from tests.conftest import test_runtime_paths
 from tests.knowledge_test_support import collection_meta
 
 if TYPE_CHECKING:
@@ -98,6 +105,36 @@ async def test_search_does_not_need_the_shared_default_executor(tmp_path: Path) 
         busy_executor.shutdown()
 
     assert [hit.content for hit in hits] == ["alpha"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["snapshot", "live-principal"])
+async def test_search_checks_runtime_policy_before_embedding(tmp_path: Path, mode: str) -> None:
+    """A detached policy or a newly tightened live principal cap blocks the retained embedder."""
+    config = Config.model_validate({"agents": {"agent": {"display_name": "Agent"}}})
+    live = config.model_copy(deep=True)
+    live.agents["agent"].allow_ai_tags = ["local"]
+    snapshot = config if mode == "live-principal" else Config.model_validate({"ai_policy": {"default": ["local"]}})
+    context = make_test_tool_runtime_context(
+        agent_name="agent",
+        target=MessageTarget.resolve("!room:localhost", None, "$event"),
+        requester_id="@user:localhost",
+        client=Mock(),
+        config=snapshot,
+        config_provider=(lambda: live) if mode == "live-principal" else None,
+        runtime_paths=test_runtime_paths(tmp_path),
+        conversation_reader=Mock(),
+        relations=Mock(),
+    )
+    embedder = _Embedder()
+    reader = _reader(tmp_path, embedder)
+    with (
+        tool_runtime_context(context),
+        agent_ai_policy_scope(config, "agent"),
+        pytest.raises(AIPolicyError, match=r"memory\.embedder"),
+    ):
+        await reader.asearch("alpha", limit=1)
+    assert embedder.texts == []
 
 
 @pytest.mark.asyncio
