@@ -26,6 +26,7 @@ from mindroom import plugin_api, plugin_http, plugin_testing
 from mindroom.history.types import HistoryScope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system import plugin_imports
+from mindroom.tool_system.progress import tool_progress_reporter
 from tests.access_schema_support import membership_config, membership_index
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup, runtime_paths_for
@@ -215,6 +216,7 @@ _EXPORTS = [
     "register_atlassian_connection_tools",
     "register_google_workspace_tools",
     "register_tool_with_metadata",
+    "report_tool_progress",
     "resolve_accessible_room_id",
     "resolve_agent_file",
     "resolve_config_relative_path",
@@ -469,6 +471,7 @@ _SIGNATURES = {
         "approval_aliases, action_scoped_grants, retired_functions, worker_inert_agent_functions, "
         "managed_init_args, supports_toolkit_filters)"
     ),
+    "report_tool_progress": "(text)",
     "resolve_accessible_room_id": "(context, room_id, *, contact_room_ok)",
     "resolve_agent_file": "(raw_path, *, workspace_root, file_access, field_name)",
     "resolve_config_relative_path": "(raw_path, runtime_paths)",
@@ -813,7 +816,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 53), "496f464554941b9db27690fb95820c5f12f004fafe586268ea807fd3b94bf860")
+_PINNED_VERSION = ((1, 54), "e2749e8301a1b5b56cac138bdef8f659a5406431ff6b360f0f36ce21de8e704b")
 
 
 def _is_enum(obj: object) -> bool:
@@ -838,6 +841,18 @@ def test_plugin_api_exports_exactly_the_supported_names() -> None:
     """Adding or removing a supported name is a deliberate change to this list."""
     assert plugin_api.__all__ == _EXPORTS
     assert all(hasattr(plugin_api, name) for name in plugin_api.__all__)
+
+
+def test_report_tool_progress_only_forwards_to_an_active_reporter() -> None:
+    """A plugin can report progress during a tool call or call the same code without a listener."""
+    reports: list[str] = []
+
+    plugin_api.report_tool_progress("Before the call")
+    with tool_progress_reporter(reports.append):
+        plugin_api.report_tool_progress("Processed 3 of 10 files")
+    plugin_api.report_tool_progress("After the call")
+
+    assert reports == ["Processed 3 of 10 files"]
 
 
 def test_observability_fields_preserve_positional_hook_construction() -> None:
