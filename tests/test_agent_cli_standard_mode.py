@@ -29,6 +29,7 @@ from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.direct import run_direct_child_turn
 from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
+from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, HookBindings, ToolBeforeBatchContext, hook
 from mindroom.llm.events import ToolCompleted, ToolProgress
 from mindroom.llm.messages import is_continuation_notice, system_text
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
@@ -47,7 +48,7 @@ from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
-from tests.conftest import test_runtime_paths
+from tests.conftest import publish_hook_plugin, test_runtime_paths
 from tests.delegation_helpers import ScriptedAgents
 from tests.fakes.scripted_model import ScriptedModel, answer
 from tests.identity_helpers import persist_entity_accounts
@@ -459,6 +460,43 @@ async def test_a_backgrounded_native_shell_masks_cli_secrets_in_job_handle_and_r
         assert f"W{REDACTED}" in surface
         assert token not in surface
         assert window not in surface
+
+
+@pytest.mark.asyncio
+async def test_minimal_bash_runs_provider_batch_in_planned_stages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+) -> None:
+    """The minimal projection plans provider-facing Bash calls, not the shell entrypoints that run them."""
+    runtime = _helper_runtime(tmp_path, running_api)
+    planned: list[list[str]] = []
+    executed: list[str] = []
+
+    @hook(EVENT_TOOL_BEFORE_BATCH, agents=("helper",))
+    async def plan(ctx: ToolBeforeBatchContext) -> None:
+        assert (ctx.room_id, ctx.thread_id, ctx.requester_id) == (
+            runtime.room_id,
+            runtime.resolved_thread_id,
+            runtime.requester_id,
+        )
+        planned.append([call.tool_name for call in ctx.calls])
+        ctx.calls[0].set_stage(1)
+
+    async def run_shell_command(args: str) -> str:
+        executed.append(args)
+        return args
+
+    plugins = publish_hook_plugin(runtime.config, runtime.runtime_paths, "bash-planner", [plan])
+    runtime = replace(runtime, plugins=plugins, hooks=HookBindings(registry=plugins.hooks))
+    install_scripted_shell(monkeypatch, run_shell_command)
+    provider = ScriptedProvider(steps=[[("bash", {"command": "later"}), ("bash", {"command": "first"})], "done"])
+    provider.install(monkeypatch)
+
+    assert "done" in await _respond(runtime, agent_mode="minimal")
+    assert planned == [["bash", "bash"]]
+    assert executed == ["first", "later"]
+    assert _tool_outputs(provider) == ["later", "first"]
 
 
 @pytest.mark.asyncio

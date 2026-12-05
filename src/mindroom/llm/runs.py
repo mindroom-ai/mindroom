@@ -299,8 +299,8 @@ class _RunRecordCommon:
     model_name: str | None = None
     messages: list[Message] = field(default_factory=list)
     tools: list[ToolExecution] | None = None
-    # How many of ``tools`` are refused calls that do not count toward the run's tool-call limit: a call naming no
-    # offered function, one whose arguments do not decode, and one of a cut-off response. A resume counts the rest.
+    # How many of ``tools`` do not count toward the run's tool-call limit: e.g. calls naming no offered function,
+    # calls from a cut-off response, or calls skipped because an earlier stage paused. A resume counts the rest.
     uncounted_tool_calls: int = 0
     # Nested calls count against the turn budget but have no individual tool message.
     nested_tool_calls: int = 0
