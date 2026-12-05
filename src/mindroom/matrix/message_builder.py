@@ -18,7 +18,13 @@ from pygments.formatters.html import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
 from pygments.util import ClassNotFound
 
-from mindroom.constants import EDIT_REPLACEMENT_ONLY_CONTENT_KEYS
+from mindroom.constants import (
+    EDIT_REPLACEMENT_ONLY_CONTENT_KEYS,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.matrix.event_info import UNQUOTED_REPLY_RELATION_KEY
 from mindroom.matrix.identity import valid_matrix_server_name
 
@@ -30,6 +36,8 @@ __all__ = [
     "markdown_fenced_code_ranges",
     "markdown_to_html",
     "opens_with_markdown_block",
+    "silent_wake_extra_content",
+    "wake_event_type",
 ]
 
 # Standard Matrix-safe HTML tags.
@@ -697,6 +705,23 @@ def build_reaction_content(event_id: str, key: str) -> dict[str, Any]:
             "key": key,
         },
     }
+
+
+def wake_event_type(*, silent: bool) -> str:
+    """Return the Matrix event type used for a scheduled or trigger wake."""
+    return SILENT_SCHEDULE_EVENT_TYPE if silent else "m.room.message"
+
+
+def silent_wake_extra_content(task_id: str, description: str, thread_event_id: str | None) -> dict[str, Any]:
+    """Build hidden wake metadata, referencing a thread without counting as one of its replies."""
+    content: dict[str, Any] = {
+        SUPPRESS_PUSH_KEY: True,
+        SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+        SILENT_SCHEDULE_RUN_CONTENT_KEY: {"task_id": task_id, "description": description[:200]},
+    }
+    if thread_event_id is not None:
+        content["m.relates_to"] = {"rel_type": "m.reference", "event_id": thread_event_id}
+    return content
 
 
 def build_message_content(

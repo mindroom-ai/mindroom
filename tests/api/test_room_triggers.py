@@ -204,6 +204,7 @@ class _Harness:
             thread_id=extra.pop("thread_id", None),
             new_thread=extra.pop("new_thread", False),
             reopen_on_fire=extra.pop("reopen_on_fire", False),
+            silent=extra.pop("silent", False),
             prompt=prompt,
         )
         record = ReactiveTriggerRecord(
@@ -476,6 +477,7 @@ def test_list_allowlist_aliases_redaction_and_no_secrets(tmp_path: Path) -> None
         RoomMessageSourceSpec(room_id=ROOM_A),
         thread_id="origin",
         prompt="Triage urgent",
+        silent=True,
         description="Watch same room",
         enabled=False,
         disabled_reason="once_consumed",
@@ -523,6 +525,7 @@ def test_list_allowlist_aliases_redaction_and_no_secrets(tmp_path: Path) -> None
         "target_thread_id": "$deploy_thread",
         "thread_mode": "thread",
         "reopen_on_fire": True,
+        "silent": False,
         "enabled": True,
         "disabled_reason": None,
         "once": False,
@@ -560,6 +563,7 @@ def test_list_allowlist_aliases_redaction_and_no_secrets(tmp_path: Path) -> None
         "target_thread_id": None,
         "thread_mode": "origin",
         "reopen_on_fire": False,
+        "silent": True,
         "enabled": False,
         "disabled_reason": "once_consumed",
         "once": True,

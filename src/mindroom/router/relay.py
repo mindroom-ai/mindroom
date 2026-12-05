@@ -24,10 +24,10 @@ from mindroom.constants import (
 )
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import (
-    SILENT_SCHEDULE_SOURCE_KIND,
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     automation_origin_from_content,
     content_owns_per_fire_thread_root,
+    is_silent_wake_content,
     source_kind_from_content,
 )
 from mindroom.entity_resolution import entity_identity_registry
@@ -280,11 +280,17 @@ def _router_handoff_extra_content(
 ) -> dict[str, Any]:
     """Return router relay metadata normalized through the handoff origin policy."""
     routed_extra_content = dict(extra_content) if extra_content is not None else {}
-    routed_extra_content.pop(PER_FIRE_THREAD_ROOT_EVENT_ID_KEY, None)
-    routed_extra_content.pop(PER_FIRE_THREAD_ROOT_KEY, None)
-    routed_extra_content.pop(AUTOMATION_ORIGIN_KEY, None)
-    routed_extra_content.pop(HOOK_SOURCE_KEY, None)
-    routed_extra_content.pop(MID_TURN_MODE_KEY, None)
+    for key in (
+        PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
+        PER_FIRE_THREAD_ROOT_KEY,
+        AUTOMATION_ORIGIN_KEY,
+        HOOK_SOURCE_KEY,
+        MID_TURN_MODE_KEY,
+        SILENT_SCHEDULE_CLEARTEXT_KEY,
+        SILENT_SCHEDULE_RUN_CONTENT_KEY,
+        SUPPRESS_PUSH_KEY,
+    ):
+        routed_extra_content.pop(key, None)
     if mid_turn_mode is not MidTurnMode.AUTO:
         routed_extra_content[MID_TURN_MODE_KEY] = mid_turn_mode.value
     inherited_original_sender = routed_extra_content.get(ORIGINAL_SENDER_KEY)
@@ -313,10 +319,9 @@ def _router_handoff_extra_content(
             routed_extra_content[PER_FIRE_THREAD_ROOT_EVENT_ID_KEY] = thread_event_id
     if (automation_origin := automation_origin_from_content(event_content)) is not None:
         routed_extra_content[AUTOMATION_ORIGIN_KEY] = automation_origin
-    if source_kind_from_content(event_content) == SILENT_SCHEDULE_SOURCE_KIND:
-        # A silent schedule's route stays one, so its responder runs it as a trigger that named it: quiet, for
-        # whoever the task runs as, and in reply to nothing where the hidden trigger stands in the room.
-        routed_extra_content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND
+    if is_silent_wake_content(event_content):
+        # The responder runs the same automation, quietly and without replying to the hidden wake.
+        routed_extra_content[SOURCE_KIND_KEY] = source_kind_from_content(event_content)
         routed_extra_content[SILENT_SCHEDULE_CLEARTEXT_KEY] = True
         routed_extra_content[SUPPRESS_PUSH_KEY] = True
         if SILENT_SCHEDULE_RUN_CONTENT_KEY in event_content:

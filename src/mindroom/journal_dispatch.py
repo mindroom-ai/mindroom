@@ -27,11 +27,10 @@ from mindroom.constants import (
     ROUTE_EVENT_TYPE,
     ROUTE_PROMPT_FILE_KEY,
     SILENT_SCHEDULE_EVENT_TYPE,
-    SOURCE_KIND_KEY,
 )
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_recovery_context import turn_dispatch_recovery_scope
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_source import is_silent_wake_content
 from mindroom.event_journal import (
     RUNTIME_SOURCE_KINDS,
     TURN_BACKED_KINDS,
@@ -499,7 +498,7 @@ def _scheduled_trigger_as_message(event: nio.UnknownEvent) -> nio.RoomMessageFor
     if not isinstance(content, dict):
         msg = "Schedule trigger content is not an object"
         raise TypeError(msg)
-    if content.get(SOURCE_KIND_KEY) != SILENT_SCHEDULE_SOURCE_KIND:
+    if not is_silent_wake_content(content):
         msg = "Schedule trigger has the wrong source marker"
         raise ValueError(msg)
     body = content.get("body")

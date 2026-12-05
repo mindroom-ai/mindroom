@@ -22,7 +22,6 @@ from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import build_terminal_note_ai_run_metadata_content, model_payload
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.constants import DURABLE_DELIVERY_ID_KEY, ROUTE_EVENT_TYPE, SKIP_MENTIONS_KEY
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.error_handling import describe_reply_error, model_error_labels, with_error_fallback
 from mindroom.event_journal import (
     MatrixDelivery,
@@ -2031,10 +2030,11 @@ class DeliveryGateway:
         suppression: Suppression,
         snapshot: _SilentRunSnapshot,
     ) -> tuple[str, dict[str, Any]] | None:
-        """Build a fitted audit for an unshown schedule; the enqueue rechecks the locked reply."""
+        """Build a fitted audit for an unshown silent wake; the enqueue rechecks the locked reply."""
         source = handle.silent_schedule
         if (
             source is None
+            or not request.identity.response_envelope.origin.silent
             or request.identity.contact_turn
             or suppression not in (Suppression.SILENT_NO_REPORT, Suppression.HOOK)
             or reply is None
@@ -2068,7 +2068,7 @@ class DeliveryGateway:
         content = {
             constants.SUPPRESS_PUSH_KEY: True,
             constants.SILENT_SCHEDULE_CLEARTEXT_KEY: True,
-            constants.SOURCE_KIND_KEY: SILENT_SCHEDULE_SOURCE_KIND,
+            constants.SOURCE_KIND_KEY: request.identity.response_envelope.source_kind,
             constants.SILENT_SCHEDULE_RUN_CONTENT_KEY: metadata,
             **ai_run_content,
             **await _silent_run_trace(handle, captured_trace),
@@ -2440,9 +2440,9 @@ class DeliveryGateway:
     ) -> FinalDeliveryOutcome:
         """A before-response hook raised for a reply span."""
         reply = await self.deps.outbox.replies.load(handle.reply_id)
-        silent = request.identity.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+        silent = request.identity.response_envelope.origin.silent
         if silent and reply is not None and (reply.event_id is None or reply.placeholder_only):
-            # A silent schedule reports its failure durably.
+            # A silent wake reports its failure durably.
             note = note_segment(NoteKind.ERROR, _BEFORE_RESPONSE_HOOK_FAILURE_TEXT)
             return await self._end_reply_span_with_note(
                 handle,

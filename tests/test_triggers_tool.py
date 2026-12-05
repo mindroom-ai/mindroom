@@ -299,6 +299,7 @@ async def test_watch_room_creates_rule_with_origin_default_cursor_and_notify(tmp
         "thread_key": None,
         "thread_key_from_event": False,
         "reopen_on_fire": False,
+        "silent": False,
         "prompt": "Alert me on urgent deploys.",
     }
     assert trigger["triage"] == {
@@ -1459,7 +1460,8 @@ async def test_unified_triggers_schema_size_and_required_arg_validation(tmp_path
     )
     assert len(by_name["triggers_read"].parameters["properties"]) == 8
     write = by_name["triggers_write"]
-    assert len(write.parameters["properties"]) == 42
+    assert len(write.parameters["properties"]) == 43
+    assert write.parameters["properties"]["silent"] == {"type": "boolean"}
     assert write.parameters["properties"]["triage_judgment"] == {"type": "string"}
     assert write.parameters["properties"]["heartbeat_interval_seconds"] == {"type": "integer"}
     assert write.description is not None
@@ -1867,8 +1869,14 @@ async def test_direct_heartbeat_interval_create_update_and_clear_are_owner_only(
             trigger_id="sender",
             public_key=_PUBLIC_KEY,
             heartbeat_interval_seconds=30,
+            silent=True,
         )
         trigger = _payload(created)["trigger"]
+        assert "silent" not in trigger
+        assert trigger["target"]["silent"] is True
+        updated = _payload(await tool.triggers_write(action="update", trigger_id="sender", silent=False))["trigger"]
+        assert updated["target"]["silent"] is False
+        assert updated["heartbeat_interval_seconds"] == 30
         assert trigger["heartbeat_interval_seconds"] == 30
         assert trigger["last_heartbeat_at"] is None
         assert trigger["heartbeat_alerted_at"] is None
@@ -3205,10 +3213,18 @@ async def test_reactive_triggers_room_escape_and_reopen_on_fire(tmp_path: Path) 
             assert conflict["status"] == "error"
             assert "mutually exclusive" in conflict["message"]
 
-        off = _payload(await tool.triggers_write(action="update", trigger_id="wr-room", reopen_on_fire=False))
-        assert (off["status"], off["trigger"]["target"]["reopen_on_fire"]) == ("ok", False)
-        on = _payload(await tool.triggers_write(action="update", trigger_id="wr-room", reopen_on_fire=True))
-        assert (on["status"], on["trigger"]["target"]["reopen_on_fire"]) == ("ok", True)
+        for enabled in (True, False):
+            updated = _payload(
+                await tool.triggers_write(
+                    action="update",
+                    trigger_id="wr-room",
+                    reopen_on_fire=enabled,
+                    silent=enabled,
+                ),
+            )
+            assert updated["status"] == "ok", updated
+            assert updated["trigger"]["target"]["reopen_on_fire"] is enabled
+            assert updated["trigger"]["target"]["silent"] is enabled
 
         bad = _payload(await tool.triggers_write(action="delete", trigger_id="wr-room", reopen_on_fire=True))
         assert bad["status"] == "error"
@@ -3509,6 +3525,75 @@ async def test_shared_room_event_subscriptions_hide_private_and_unknown_sources(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "create_args",
+    [
+        {"action": "create", "public_key": _PUBLIC_KEY},
+        {"action": "watch_room", "prompt": "Check."},
+        {"action": "watch_room", "prompt": "Check.", "thread_key": "sample"},
+    ],
+    ids=["direct", "reactive", "reactive-keyed"],
+)
+async def test_create_and_update_reject_silent_new_thread(tmp_path: Path, create_args: dict[str, Any]) -> None:
+    """An update cannot silently replace an already configured per-fire thread with the shared timeline."""
+    _record_rooms(tmp_path)
+    tool = TriggersTools()
+    with tool_runtime_context(_context(tmp_path)):
+        args = create_args | {"trigger_id": "tr_silent_demo", "new_thread": True}
+        rejected = _payload(await tool.triggers_write(**args, silent=True))
+        assert rejected["status"] == "error"
+        assert "Silent triggers cannot use new_thread=True" in rejected["message"]
+
+        created = _payload(await tool.triggers_write(**args))
+        assert created["status"] == "ok", created
+        rejected = _payload(await tool.triggers_write(action="update", trigger_id="tr_silent_demo", silent=True))
+        assert rejected["status"] == "error"
+        assert "Silent triggers cannot use new_thread=True" in rejected["message"]
+
+        listed = _payload(await tool.triggers_read(action="list"))
+        key = "triggers" if create_args["action"] == "create" else "reactive_triggers"
+        assert listed[key] == [created["trigger"]]
+
+
+@pytest.mark.asyncio
+async def test_silent_subscription_requires_placement_when_source_defaults_to_new_thread(tmp_path: Path) -> None:
+    """A source defaulting to a keyed fresh thread needs an explicit room or fixed thread for silent wakes."""
+    _record_rooms(tmp_path)
+    config = _config()
+    source = EventSource()
+    source.source_id = "demo-feed"
+    source.default_new_thread = source.default_thread_key_from_event = True
+    registry = EventSourceRegistry(lambda: config, AsyncMock(return_value=0))
+    registry.register(source)
+    orchestrator = _make_orchestrator()
+    orchestrator.reactive_triggers.event_sources = registry
+    tool = TriggersTools()
+    with tool_runtime_context(_context(tmp_path, config=config, orchestrator=orchestrator)):
+        args = {"source_id": "demo-feed", "kind": "check.finished", "prompt": "Check."}
+        rejected = _payload(await tool.triggers_write(action="subscribe_event", **args, silent=True))
+        assert rejected["status"] == "error"
+        assert "Silent triggers cannot use new_thread=True" in rejected["message"]
+
+        default = _payload(await tool.triggers_write(action="subscribe_event", **args))
+        assert default["status"] == "ok", default
+        assert default["trigger"]["target"]["thread_key_from_event"] is True
+        rejected_update = _payload(
+            await tool.triggers_write(action="update", trigger_id=default["trigger"]["trigger_id"], silent=True),
+        )
+        assert rejected_update["status"] == "error"
+        assert "Silent triggers cannot use new_thread=True" in rejected_update["message"]
+
+        created = _payload(
+            await tool.triggers_write(action="subscribe_event", **args, silent=True, target_thread_id="room"),
+        )
+        assert created["status"] == "ok", created
+        target = created["trigger"]["target"]
+        assert target["silent"] is True
+        assert target["new_thread"] is False
+        assert target["thread_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> None:
     """A PR seed can be installed locally, without targeting another room or agent."""
     _record_rooms(tmp_path)
@@ -3527,8 +3612,13 @@ async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> Non
             ),
         ),
     ):
-        created = _payload(await TriggersTools().triggers_write(action="watch_pr", repo="org/repo", number=1))
+        created = _payload(
+            await TriggersTools().triggers_write(action="watch_pr", repo="acme/demo", number=42, silent=True),
+        )
     assert created["status"] == "ok", created
+    assert "silent" not in created["trigger"]
+    assert created["trigger"]["target"]["silent"] is True
+    assert created["trigger"]["target"]["reopen_on_fire"] is True
     assert (created["trigger"]["target"]["room_id"], created["trigger"]["target"]["agent"]) == (
         "!lobby:example.org",
         "watcher",

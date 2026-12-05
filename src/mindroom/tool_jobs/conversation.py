@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND, is_automation_source_kind
+from mindroom.dispatch_source import is_automation_source_kind
 from mindroom.reply_lifecycle import SOURCES_PENDING_OUTCOMES, ReplyState
 from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.control import job_owns_execution
@@ -64,7 +64,13 @@ def restored_job_context(context: ToolRuntimeContext, job: BackgroundJob) -> Too
     ):
         restrictions = TurnRestrictions.combine((restrictions, UNATTENDED_TURN_RESTRICTIONS))
     return with_derived_turn_restrictions(
-        replace(context, membership_turn_id=job.source_event_id, source_kind=job.source_kind, **fields),
+        replace(
+            context,
+            membership_turn_id=job.source_event_id,
+            source_kind=job.source_kind,
+            silent=job.silent,
+            **fields,
+        ),
         restrictions,
     )
 
@@ -88,7 +94,7 @@ def current_conversation() -> tuple[ToolJobRuntime, ConversationKey] | None:
         room_id=context.room_id,
         thread_id=context.resolved_thread_id,
         requester_id=context.requester_id,
-        silent=context.source_kind == SILENT_SCHEDULE_SOURCE_KIND,
+        silent=context.silent,
     )
 
 

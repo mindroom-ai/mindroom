@@ -52,7 +52,6 @@ from mindroom.delegation.state import (
 from mindroom.delegation.steering import format_steering_message
 from mindroom.delegation.storage import delegation_storage_config, freeze_delegation_storage, open_child_storage
 from mindroom.delegation.workers import child_placement
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
@@ -559,16 +558,16 @@ def _publish(delegation_id: str, update: Callable[[ActivityFeed], object]) -> No
 def _subagent_sink(context: ToolRuntimeContext, observation: ChildRunObservation) -> SubagentSink | None:
     """Return the sink that streams the child's snapshots as frames to its caller's room.
 
-    None outside a Matrix room or a managed runtime, in a silent schedule's turn, which shows nothing in the room while
-    it runs, or when the operator has live frames off as the feed opens; switching them off later does not stop a feed
-    already open. The account answering the caller's turn sends the frames, through its bot's client at each send: a
-    bot that logs in again has a new client, and a stopped bot none.
+    None outside a Matrix room or a managed runtime, in a silent turn, or when the operator has live frames off as
+    the feed opens. Switching them off later does not stop an open feed. The account answering the caller's turn
+    sends the frames through its bot's client at each send: a bot that logs in again has a new client, and a stopped
+    bot has none.
     """
     orchestrator = context.orchestrator
     if (
         orchestrator is None
         or not context.room_id
-        or context.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+        or context.silent
         or not context.current_config.defaults.streaming.live_frames
     ):
         return None

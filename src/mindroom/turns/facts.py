@@ -77,6 +77,7 @@ class IngressFacts:
     contact_refused: bool = False
     physical_sender_is_human: bool = False
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
+    silent: bool = False
 
     @property
     def routed_event_id(self) -> str | None:
@@ -166,6 +167,7 @@ class IngressFacts:
             routed=self._routed,
             automation_origin=self.automation_origin,
             restrictions=self.restrictions,
+            silent=self.silent,
         )
 
 

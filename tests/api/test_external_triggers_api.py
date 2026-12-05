@@ -1334,7 +1334,7 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
     monkeypatch.setattr(external_triggers_api, "execute_external_trigger", execute)
 
     store = ExternalTriggerStore(runtime_paths)
-    armed = store.update_heartbeat("campground", heartbeat_interval_seconds=60, actor_user_id=_OWNER, config=config)
+    armed = store.update_settings("campground", heartbeat_interval_seconds=60, actor_user_id=_OWNER, config=config)
     now = armed.updated_at
     clock = SimpleNamespace(time=lambda: now)
     monkeypatch.setattr(external_triggers_api, "time", clock)
@@ -1425,7 +1425,7 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
     config, runtime_paths = config_lifecycle.read_app_committed_runtime_config(api_main.app)
     store = ExternalTriggerStore(runtime_paths)
     interval = 7 * 86400
-    armed = store.update_heartbeat(
+    armed = store.update_settings(
         "campground",
         heartbeat_interval_seconds=interval,
         actor_user_id=_OWNER,

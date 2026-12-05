@@ -12,12 +12,8 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
     SCHEDULED_MODEL_KEY,
-    SILENT_SCHEDULE_CLEARTEXT_KEY,
-    SILENT_SCHEDULE_EVENT_TYPE,
-    SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
-    SUPPRESS_PUSH_KEY,
 )
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
@@ -34,7 +30,7 @@ from mindroom.hooks import (
 from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix import client_delivery
 from mindroom.matrix.mentions import format_message_with_mentions
-from mindroom.matrix.message_builder import build_message_content
+from mindroom.matrix.message_builder import build_message_content, silent_wake_extra_content, wake_event_type
 from mindroom.matrix.provenance import FrozenContent
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
@@ -228,10 +224,7 @@ async def _prepare_scheduled_trigger(
         content[ORIGINAL_SENDER_KEY] = workflow.created_by
     content[SOURCE_KIND_KEY] = SILENT_SCHEDULE_SOURCE_KIND if workflow.silent else SCHEDULED_SOURCE_KIND
     if workflow.silent:
-        content[SUPPRESS_PUSH_KEY] = content[SILENT_SCHEDULE_CLEARTEXT_KEY] = True
-        content[SILENT_SCHEDULE_RUN_CONTENT_KEY] = {"task_id": task_id, "description": workflow.description[:200]}
-        if target.resolved_thread_id is not None:
-            content["m.relates_to"] = {"rel_type": "m.reference", "event_id": target.resolved_thread_id}
+        content.update(silent_wake_extra_content(task_id, workflow.description, target.resolved_thread_id))
     elif workflow.new_thread:
         content[PER_FIRE_THREAD_ROOT_KEY] = True
     if workflow.history_limit is not None:
@@ -241,9 +234,9 @@ async def _prepare_scheduled_trigger(
     return content
 
 
-def scheduled_trigger_message_type(workflow: ScheduledWorkflow) -> str:
+def scheduled_trigger_message_type(silent: bool) -> str:
     """Return the Matrix event type a workflow's trigger is sent as."""
-    return SILENT_SCHEDULE_EVENT_TYPE if workflow.silent else "m.room.message"
+    return wake_event_type(silent=silent)
 
 
 async def _deliver_scheduled_trigger(
@@ -274,7 +267,7 @@ async def _deliver_scheduled_trigger(
             return ScheduledWorkflowOutcome(status="retry", failure_reason="owner stopped during preparation")
         occurrence = await prepare_recurring_delivery(occurrence, prepared, client.device_id)
 
-    message_type = scheduled_trigger_message_type(workflow)
+    message_type = scheduled_trigger_message_type(workflow.silent)
     if occurrence is None:
         # A one-time task fires once per saved workflow: a replacement's repeat stays one event, an edit posts anew.
         digest = hashlib.sha256(workflow.model_dump_json().encode()).hexdigest()[:16]

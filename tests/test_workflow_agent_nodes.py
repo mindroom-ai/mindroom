@@ -15,6 +15,7 @@ from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -23,8 +24,10 @@ import pytest_asyncio
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelPricing
+from mindroom.delegation import lifecycle as delegation_lifecycle
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
+from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import BackgroundApprovalDecision
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration import workflow_runtime
@@ -106,6 +109,82 @@ async def test_agent_node_runs_a_child_job_and_saves_the_raw_answer_and_usage(st
     assert [shown["links"] for shown in listed] == [node.links]
     totals = stack.store.usage_summary(stack.run_id).totals
     assert (totals["input_tokens"], totals["output_tokens"]) == (11, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_kind", [None, REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND])
+async def test_inline_workflow_agent_inherits_silent_delivery(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str | None,
+) -> None:
+    """An inline workflow without a job inherits the caller's policy and only sends frames for visible turns."""
+    silent = source_kind is not None
+    stack.context = replace(stack.context, source_kind=source_kind, silent=silent)
+    stack.context.config.defaults.streaming.live_frames = True
+    publish = MagicMock()
+    monkeypatch.setattr(delegation_lifecycle.subagent_frames, "publish", publish)
+    stack.child_script(answer("done"))
+
+    assert await stack.result("@0", "agent", _PROMPT) == "done"
+    job = stack.node_job("@0")
+    assert (job.source_kind, job.silent) == (source_kind, silent)
+    assert publish.called is not silent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_kind", [REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND])
+async def test_workflow_agent_after_restart_restores_owning_jobs_silent_delivery(
+    stack: WorkflowStack,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+) -> None:
+    """A replayed agent call stays quiet even though the rebuilt owner context is not silent."""
+    monkeypatch.setattr(script_manager, "background_script_supervision_supported", lambda: True)
+    await stack.finish_attempt("setup done")
+    stack.continues = lambda job: job.kind == "workflow"
+    origin = replace(stack.context, source_kind=source_kind, silent=True)
+    handle = json.loads(
+        await stack.call("workflow_write", action="start", source="def main(args): return args", context=origin),
+    )
+    stack.run_id, owner_job_id = handle["run_id"], handle["job_id"]
+    await stack.until(lambda: stack.store.get_run(stack.run_id).state is WorkflowRunState.RUNNING)
+    model = stack.child_script([Await(asyncio.Event().wait), *answer("not reached")])
+    await stack.submit("@0", "agent", _PROMPT)
+    await stack.until(lambda: bool(model.requests))
+    before = stack.node_job("@0").job_id
+    if source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+        # Remove the flag after quiescing, so the next process loads a job last saved by the old schema.
+        store, close_journal = stack.jobs._store, stack.jobs.close_journal
+
+        async def close_with_legacy_job() -> None:
+            saved = await store.load_by_id(owner_job_id)
+            assert saved is not None
+            payload = json.loads(saved.job_json)
+            assert payload.pop("silent") is True
+            await store.save(owner_job_id, json.dumps(payload), approval_end_reason=None)
+            await close_journal()
+
+        monkeypatch.setattr(stack.jobs, "close_journal", close_with_legacy_job)
+
+    await stack.restart()
+    assert (stack.context.source_kind, stack.context.silent) == (None, False)
+    restored = stack.jobs.retained_job(owner_job_id)
+    assert restored is not None
+    assert (restored.source_kind, restored.silent) == (source_kind, True)
+    await stack.next_primary()
+    assert stack.store.get_run(stack.run_id).attempt == 2
+    stack.context.config.defaults.streaming.live_frames = True
+    publish = MagicMock()
+    monkeypatch.setattr(delegation_lifecycle.subagent_frames, "publish", publish)
+    stack.child_script(answer("done"))
+
+    assert await stack.result("@0", "agent", _PROMPT) == "done"
+    job = stack.node_job("@0")
+    assert job.job_id != before
+    assert (job.source_kind, job.silent) == (source_kind, True)
+    publish.assert_not_called()
+    await stack.finish_attempt("done")
 
 
 @pytest.mark.asyncio
