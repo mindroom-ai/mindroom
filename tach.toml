@@ -18456,6 +18456,7 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.approval.tool_owners",
     "mindroom.background_tasks",
+    "mindroom.config.tool_aliases",
     "mindroom.constants",
     "mindroom.desktop.client",
     "mindroom.logging_config",
