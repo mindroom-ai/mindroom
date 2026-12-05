@@ -5182,7 +5182,7 @@
     "functions": [
       {
         "name": "list_egress_credentials",
-        "description": "List Agent Keys egress services available to this agent, credential status, and `manage_url`.\nCall after `credential_not_configured` or before asking for credentials. Each service reports `configured`,\n`active_source` (`key`|`oauth`|`github_app`), `source` (`config`|`user`), `oauth_reuse` (whether Agent Keys may\nreuse the service's connected account), `oauth_access` (`read`|`read_write`|null),\n`can_connect_account`/`provider` (when unconfigured), `github_app_repositories` (the only repositories a\n`github_app` service covers; takes no key), and `separate_account` (user account-only; selected via\n`X-Agent-Keys-Service` header). Never ask the user to paste a key in chat—call `request_secret` for missing API\nkeys (`manage_url` is the fallback).",
+        "description": "List Agent Keys egress services available to this agent, credential status, and `manage_url`.\nCall after `credential_not_configured` or before asking for credentials. Each service reports `configured`,\n`active_source` (`key`|`oauth`|`github_app`), `source` (`config`|`user`), `oauth_reuse` (whether Agent Keys may\nreuse the service's connected account), `oauth_access` (`read`|`read_write`|null),\n`can_connect_account`/`provider` (when unconfigured), `github_app_repositories` (the only repositories a\n`github_app` service covers; takes no key), and `separate_account` (user account-only; selected via\n`X-Agent-Keys-Service` header). Never ask the user to paste a key in chat—call `request_secret` for missing API\nkeys (`manage_url` is the fallback). Personal API-key user services also report `restrict_to_rules`.",
         "parameters": {
           "type": "object",
           "properties": {},
@@ -5226,6 +5226,32 @@
           "required": [
             "service",
             "reason"
+          ]
+        },
+        "strict": false,
+        "gate": null,
+        "stop_after_tool_call": false
+      },
+      {
+        "name": "edit_egress_service",
+        "description": "Propose an edit to a personal user-authored API-key service, keeping its key and rules.\nUse a service ID from `list_egress_credentials`. `edit_service` may set only `restrict_to_rules` (boolean),\n`display_name`, and `description`. Propose at most two changes per card; changing the restriction needs\nits own card so the warning fits. A managed conversation job asks the user to approve the exact changes.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "service": {
+              "type": "string"
+            },
+            "edit_service": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "required": [
+            "service",
+            "edit_service"
           ]
         },
         "strict": false,

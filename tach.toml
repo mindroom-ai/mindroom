@@ -9346,6 +9346,9 @@ depends_on = [
     "mindroom.tool_system.runtime_context",
     "mindroom.logging_config",
     "mindroom.secret_requests",
+    "mindroom.tool_jobs.approvals",
+    "mindroom.tool_jobs.control",
+    "mindroom.tool_system.tool_hooks",
 ]
 
 [[modules]]
@@ -14361,6 +14364,7 @@ visibility = [
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_jobs.settings",
+    "mindroom.tool_jobs.approvals",
 ]
 
 [[modules]]
@@ -14387,6 +14391,7 @@ visibility = [
     "mindroom.secret_request_cards",
     "mindroom.shell.policy",
     "mindroom.tools.shell",
+    "mindroom.custom_tools.egress_credentials",
 ]
 
 [[modules]]
@@ -14560,6 +14565,7 @@ visibility = [
     "mindroom.tool_jobs.execution",
     "mindroom.tool_jobs.consumption",
     "mindroom.tool_system.tool_hooks",
+    "mindroom.tool_jobs.approvals",
 ]
 
 [[modules]]
@@ -14840,11 +14846,17 @@ depends_on = [
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.tool_function",
     "mindroom.background_tasks",
+    "mindroom.reply_scope",
+    "mindroom.tool_jobs.execution_authority",
+    "mindroom.tool_jobs.instances",
+    "mindroom.tool_system.invocation",
+    "mindroom.tool_system.runtime_context",
 ]
 visibility = [
     "mindroom.delegation.job_approvals",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.execution",
+    "mindroom.custom_tools.egress_credentials",
 ]
 
 [[modules]]

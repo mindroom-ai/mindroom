@@ -162,6 +162,8 @@ def unschedulable_reason(
         return f"`{tool_name}` needs live input or conversation control, so it cannot run as a scheduled call"
     if function.require_explicit_approval:
         return f"`{tool_name}` requires explicit in-turn approval, so it cannot run as a scheduled call"
+    if function.reviews_in_job:
+        return f"`{tool_name}` requires a live managed conversation job, so it cannot run as a scheduled call"
     return None
 
 

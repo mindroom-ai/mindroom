@@ -197,6 +197,12 @@ def _build_event_arguments(arguments: dict[str, Any]) -> _EventArguments:
     return _EventArguments(preview=_build_event_arguments_preview(arguments, placeholders), full=full)
 
 
+def exact_approval_preview(arguments: dict[str, object]) -> bool:
+    """Whether the generic card shows every review argument verbatim, without redaction or truncation."""
+    event_arguments = _build_event_arguments(arguments)
+    return event_arguments.preview == event_arguments.full == arguments
+
+
 def _contact_argument_labels(
     config: Config,
     runtime_paths: RuntimePaths,
