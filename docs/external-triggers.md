@@ -22,9 +22,9 @@ Agent workers and sandbox runners do not receive the control state path.
 
 ## Silent Wakes
 
-Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`. A silent wake posts no chat message and shows no typing or streaming progress. An exact `NO_REPLY` becomes a collapsed Matrix run record; findings and approval prompts still post normally. Without `silent=True`, `NO_REPLY` does not suppress the reply.
+Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`. A silent wake posts no chat message and shows no typing or streaming progress. An exact `NO_REPLY` suppresses the reply and instead leaves a collapsed Matrix audit card readable by room members; contact rooms do not get an audit card. Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally. Without `silent=True`, `NO_REPLY` does not suppress the reply.
 
-A silent wake can target an existing thread without reopening it until a visible report or approval arrives. An unkeyed `new_thread=True` is allowed, but the hidden wake is not a thread root. Silent new-thread targets cannot use `thread_key` (including signed payloads) or group by an event-derived key.
+`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
 
 ## Configuration
 

@@ -558,10 +558,10 @@ def _publish(delegation_id: str, update: Callable[[ActivityFeed], object]) -> No
 def _subagent_sink(context: ToolRuntimeContext, observation: ChildRunObservation) -> SubagentSink | None:
     """Return the sink that streams the child's snapshots as frames to its caller's room.
 
-    None outside a Matrix room or a managed runtime, in a silent schedule's turn, which shows nothing in the room while
-    it runs, or when the operator has live frames off as the feed opens; switching them off later does not stop a feed
-    already open. The account answering the caller's turn sends the frames, through its bot's client at each send: a
-    bot that logs in again has a new client, and a stopped bot none.
+    None outside a Matrix room or a managed runtime, in a silent turn, or when the operator has live frames off as
+    the feed opens. Switching them off later does not stop an open feed. The account answering the caller's turn
+    sends the frames through its bot's client at each send: a bot that logs in again has a new client, and a stopped
+    bot has none.
     """
     orchestrator = context.orchestrator
     if (

@@ -313,6 +313,9 @@ class TriggerTargetSpec(BaseModel):
     @model_validator(mode="after")
     def validate_thread_placement(self) -> TriggerTargetSpec:
         """Reject conflicting thread placement options."""
+        if self.silent and self.new_thread:
+            msg = "Silent triggers cannot use new_thread=True; target a fixed thread or the room timeline instead."
+            raise ValueError(msg)
         if self.new_thread and self.thread_id is not None:
             msg = "thread_id and new_thread are mutually exclusive"
             raise ValueError(msg)
@@ -321,9 +324,6 @@ class TriggerTargetSpec(BaseModel):
             raise ValueError(msg)
         if self.thread_key_from_event and not self.new_thread:
             msg = "thread_key_from_event requires new_thread=True"
-            raise ValueError(msg)
-        if self.silent and self.new_thread and (self.thread_key is not None or self.thread_key_from_event):
-            msg = "Silent triggers cannot group new threads by thread_key or thread_key_from_event"
             raise ValueError(msg)
         if self.thread_key_from_event and self.thread_key is not None:
             msg = "thread_key_from_event and thread_key are mutually exclusive"

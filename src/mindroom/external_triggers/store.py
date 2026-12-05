@@ -103,6 +103,9 @@ class ExternalTriggerTarget(BaseModel):
     @model_validator(mode="after")
     def validate_thread_placement(self) -> ExternalTriggerTarget:
         """Reject conflicting thread placement modes."""
+        if self.silent and self.new_thread:
+            msg = "Silent triggers cannot use new_thread=True; target a fixed thread or the room timeline instead."
+            raise ValueError(msg)
         if self.new_thread and self.thread_id is not None:
             msg = "thread_id and new_thread are mutually exclusive"
             raise ValueError(msg)

@@ -98,7 +98,7 @@ async def execute_external_trigger(
     extra_content = _external_trigger_content_metadata(
         snapshot,
         payload,
-        per_fire_root=not snapshot.target.silent and snapshot.target.new_thread and continue_thread_event_id is None,
+        per_fire_root=snapshot.target.new_thread and continue_thread_event_id is None,
     )
     if snapshot.target.silent:
         extra_content.update(

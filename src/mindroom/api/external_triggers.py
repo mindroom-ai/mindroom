@@ -123,7 +123,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
         snapshot=trigger_snapshot,
     )
     payload = _parse_payload(body)
-    _validate_payload_for_target(trigger_snapshot, payload)
+    _require_allowed_kind(trigger_snapshot, payload.kind)
     target_bot = _require_trigger_target(request, trigger_snapshot)
     try:
         async with target_bot.new_work_admission_fence():
@@ -137,7 +137,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
                 snapshot=trigger_snapshot,
             )
             payload = _parse_payload(body)
-            _validate_payload_for_target(trigger_snapshot, payload)
+            _require_allowed_kind(trigger_snapshot, payload.kind)
             if _require_trigger_target(request, trigger_snapshot) is not target_bot:
                 # Only the fenced bot is held open; the target changed or its bot was replaced while this waited.
                 raise HTTPException(status_code=503, detail="External trigger target runtime is not available")
@@ -162,10 +162,7 @@ async def post_external_trigger(trigger_id: str, request: Request) -> ExternalTr
         raise HTTPException(status_code=503, detail="External trigger runtime is not available") from exc
 
 
-def _validate_payload_for_target(snapshot: TriggerDeliverySnapshot, payload: ExternalTriggerPayload) -> None:
-    if snapshot.target.silent and snapshot.target.new_thread and payload.thread_key is not None:
-        raise HTTPException(status_code=422, detail="thread_key cannot be used with silent new_thread triggers")
-    kind = payload.kind
+def _require_allowed_kind(snapshot: TriggerDeliverySnapshot, kind: str) -> None:
     if kind == HEARTBEAT_TRIGGER_KIND:
         if snapshot.delivery_mode != "reusable":
             raise HTTPException(

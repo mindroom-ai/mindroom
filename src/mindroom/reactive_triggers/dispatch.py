@@ -869,7 +869,7 @@ def _build_dispatch_content(
                 thread_event_id,
             ),
         )
-    elif per_fire_root:
+    if per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 
     content = build_message_content(

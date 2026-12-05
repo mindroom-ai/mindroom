@@ -1764,7 +1764,7 @@ async def test_silent_reactive_wake_never_owns_or_reopens_a_thread(
     monkeypatch: pytest.MonkeyPatch,
     thread_id: str | None,
 ) -> None:
-    """A wake references a fixed thread, but unkeyed new_thread never roots a thread at the hidden event."""
+    """A wake references a fixed thread or runs on the room timeline without reopening a thread."""
     config = _config(tmp_path)
     paths = runtime_paths_for(config)
     bot = _bot()
@@ -1783,7 +1783,6 @@ async def test_silent_reactive_wake_never_owns_or_reopens_a_thread(
             room_id=_ROOM_B,
             prompt="Check.",
             thread_id=thread_id,
-            new_thread=thread_id is None,
             silent=True,
             reopen_on_fire=True,
         ),
@@ -1813,19 +1812,6 @@ async def test_silent_reactive_wake_never_owns_or_reopens_a_thread(
     assert content.get("m.relates_to") == ({"rel_type": "m.reference", "event_id": thread_id} if thread_id else None)
     reopen.assert_not_awaited()
     bot.conversation_reader.latest_thread_event_id.assert_not_awaited()
-
-
-def test_silent_reactive_target_rejects_event_keyed_new_thread() -> None:
-    """Grouping by a source-supplied key cannot bind a hidden wake any more than a fixed key can."""
-    with pytest.raises(ValidationError, match="thread_key_from_event"):
-        TriggerTargetSpec(
-            agent="research",
-            room_id=_ROOM_B,
-            prompt="Check.",
-            new_thread=True,
-            thread_key_from_event=True,
-            silent=True,
-        )
 
 
 @pytest.mark.asyncio
