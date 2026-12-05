@@ -237,7 +237,7 @@ async def test_chat_tool_call_ready_after_trailing_usage_does_not_extend_decode(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    patch_turn_clock(monkeypatch, 0, 8, 9)
+    patch_turn_clock(monkeypatch, 0, 7, 8, 9)
     reply = _chat_reply(
         _chunk({"content": "Checking.", "tool_calls": [{**_CALL, "index": 0}]}, finish_reason="tool_calls"),
     )
@@ -262,7 +262,7 @@ async def test_openrouter_only_times_visible_text_with_counted_reasoning(
     *,
     encrypted: bool,
 ) -> None:
-    patch_turn_clock(monkeypatch, *([] if encrypted else [0]), 8, 8.25, 9)
+    patch_turn_clock(monkeypatch, 0, 8, 8.25, 8.5, 9)
     details = [{"type": "reasoning.encrypted", "data": "c2VhbGVk", "index": 0}]
     reply = _chat_reply(
         _chunk({"reasoning_details": details} if encrypted else {"reasoning": "A summary."}),
@@ -292,7 +292,7 @@ async def test_chat_omits_decode_for_hosted_search(
     monkeypatch: pytest.MonkeyPatch,
     source: str,
 ) -> None:
-    patch_turn_clock(monkeypatch, 0, 0.25, 1)
+    patch_turn_clock(monkeypatch, 0, 0.25, 0.5, 1)
     reply = _chat_reply(_chunk({"content": "Pack "}), _chunk({"content": "light."}, finish_reason="stop"))
     config: dict[str, Any] = {"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key"}
     if source == "online-model":
@@ -4042,7 +4042,7 @@ async def test_responses_decode_measures_visible_text_not_the_reasoning_summary(
     reasoning: str,
 ) -> None:
     """Neither summaries nor hidden reasoning measure visible decode; reasoning between text deltas interrupts it."""
-    patch_turn_clock(monkeypatch, 0, *([] if reasoning == "hidden-between" else [8]), 8.25, 9)
+    patch_turn_clock(monkeypatch, 0, 1, 9, 9.25, 9.5, 10)
     created, text = _text_events("Pack ")
     usage = {**_RESPONSE_USAGE, "output_tokens": 1020, "output_tokens_details": {"reasoning_tokens": 1000}}
     ended = {**_completed(), "response": _response(output=[_PACK_REASONING, _PACK_MESSAGE], usage=usage)}

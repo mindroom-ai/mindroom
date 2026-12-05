@@ -81,7 +81,7 @@ class TurnTimer:
             self.decode_chunks += 1
         return event
 
-    def _note_output(self, event: StreamEvent) -> bool:
+    def _note_output(self, event: StreamEvent, *, now: float | None = None) -> bool:
         """Record the event's timing and return whether it carries decode output."""
         if isinstance(event, StreamProgress) and event.hosted_tool:
             # Hosted tool output can be billed without appearing in the decode window.
@@ -90,7 +90,8 @@ class TurnTimer:
             return False
         if not isinstance(event, ToolCallReady) and not event.text:
             return False
-        now = time.monotonic()
+        if now is None:
+            now = time.monotonic()
         if self.first_output_at is None:
             self.first_output_at = now
         if isinstance(event, ToolCallReady):
@@ -111,9 +112,10 @@ class TurnTimer:
         A chunk without events, such as a tool-call argument piece or a hosted tool's progress, still shows that
         the provider is working.
         """
+        now = time.monotonic()
         counted = False
         for event in events or [StreamProgress()]:
-            if self._note_output(event) and not counted:
+            if self._note_output(event, now=now) and not counted:
                 self.decode_chunks += 1
                 counted = True
             yield event
@@ -132,13 +134,14 @@ def stamp_finished_turn(message: Message, identity: ModelIdentity, timer: TurnTi
         or timer.decode_chunks < 2
         or timer.first_decode_at is None
         or timer.last_decode_at is None
-        # The streamed text/reasoning window does not account for function-call arguments.
-        or (timer.native_decode_duration is None and message.tool_calls)
     ):
         return
     decode_duration = timer.native_decode_duration
     decode_tokens = metrics.tokens.output_tokens
     if decode_duration is None:
+        # The streamed text/reasoning window does not account for function-call arguments or audio.
+        if message.tool_calls or metrics.tokens.audio_output_tokens > 0:
+            return
         reasoning_tokens = metrics.tokens.reasoning_tokens
         if timer.text_decode_only and timer.saw_reasoning and reasoning_tokens == 0:
             return  # The provider did not separate hidden reasoning from visible tokens.

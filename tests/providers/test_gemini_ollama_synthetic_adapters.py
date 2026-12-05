@@ -1339,7 +1339,7 @@ async def test_gemini_decode_counts_only_visible_tokens_and_skips_hosted_tool_wa
     markers: int,
 ) -> None:
     """The summary is not token-by-token output, and Gemini's reported tool parts do not commit the attempt."""
-    patch_turn_clock(monkeypatch, 0, 8, 16 if hosted else 8.25, 17)
+    patch_turn_clock(monkeypatch, 0, 8, 8.25, 9, 16, 17)
     tools = [
         _gemini_chunk({"toolCall": _SEARCH_CALL}, finish=None, usage=False),
         _gemini_chunk({"toolResponse": _SEARCH_RESULT}, finish=None, usage=False),

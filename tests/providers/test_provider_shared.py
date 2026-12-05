@@ -628,10 +628,25 @@ def test_decode_only_times_measurable_output(
     assert metrics.decode_output_tokens == decode_tokens
 
 
+@pytest.mark.parametrize("native", [None, 0.125], ids=["fallback", "native"])
+def test_audio_tokens_need_native_decode_timing(monkeypatch: pytest.MonkeyPatch, native: float | None) -> None:
+    """A text stream's measured span does not account for billed audio output tokens."""
+    clock = iter((0.5, 0.75, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0, native_decode_duration=native)
+    timer.output(TextDelta("Hi"))
+    timer.output(TextDelta(" there"))
+    metrics = MessageMetrics(tokens=TokenCounts(output_tokens=10, audio_output_tokens=6))
+
+    stamp_finished_turn(Message(role="assistant", metrics=metrics), ModelIdentity(id="m", provider="P"), timer)
+
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == (native, 10 if native is not None else 0)
+
+
 @pytest.mark.parametrize("split", [False, True], ids=["one-chunk", "two-chunks"])
 def test_decode_counts_chunks_not_output_events(monkeypatch: pytest.MonkeyPatch, *, split: bool) -> None:
-    """Reasoning and text from the same chunk are one sample, even when observed at different times."""
-    clock = iter((0.5, 0.75, 2.0))
+    """Reasoning and text from the same chunk count as one sample."""
+    clock = iter((0.5, 0.75, 2.0) if split else (0.5, 2.0))
     monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
     timer = TurnTimer(started=0.0)
     events = [ReasoningDelta("Plan."), TextDelta("Hi.")]
@@ -642,10 +657,25 @@ def test_decode_counts_chunks_not_output_events(monkeypatch: pytest.MonkeyPatch,
     message = Message(role="assistant", metrics=MessageMetrics(tokens=TokenCounts(output_tokens=5)))
     stamp_finished_turn(message, ModelIdentity(id="m", provider="P"), timer)
 
-    assert (timer.first_decode_at, timer.last_decode_at, timer.saw_reasoning) == (0.5, 0.75, True)
+    assert (timer.first_decode_at, timer.last_decode_at, timer.saw_reasoning) == (0.5, 0.75 if split else 0.5, True)
     metrics = message.metrics
     assert metrics.time_to_first_token == 0.5
     assert (metrics.decode_duration, metrics.decode_output_tokens) == ((0.25, 5) if split else (None, 0))
+
+
+def test_chunk_events_share_an_arrival_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Consumer latency between deltas from the same chunk does not extend the decode window."""
+    now = 0.5
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=lambda: now))
+    timer = TurnTimer(started=0.0)
+    reasoning, text = ReasoningDelta("Plan."), TextDelta("Hi.")
+    events = timer.chunk([reasoning, text])
+
+    assert next(events) == reasoning
+    now = 2.0
+    assert list(events) == [text]
+
+    assert (timer.first_output_at, timer.first_decode_at, timer.last_decode_at) == (0.5, 0.5, 0.5)
 
 
 @pytest.mark.parametrize(

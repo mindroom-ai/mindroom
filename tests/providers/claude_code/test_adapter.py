@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from itertools import count
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -59,7 +60,7 @@ from mindroom.providers.claude_code.session import SESSIONS
 from mindroom.providers.names import ROUTE_PROVIDERS
 from tests.fakes.scripted_model import tool_call
 from tests.providers.bare_adapter import completed as completed_turn
-from tests.providers.bare_adapter import drain, drain_into, patch_turn_clock
+from tests.providers.bare_adapter import drain, drain_into
 from tests.providers.claude_code.support import (
     CONVERSATION,
     LOOKUP,
@@ -1749,20 +1750,23 @@ async def test_a_preflight_closes_only_the_process_it_started(tmp_path: Path) ->
 # --- usage ------------------------------------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def quarter_second_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = count(time.monotonic() + 1.0, 0.25)
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+
+
 def _ledger(**counters: int) -> dict[str, int]:
     """Return one model's entry in the ledger a result carries."""
     return {"inputTokens": 0, "cacheCreationInputTokens": 0, "cacheReadInputTokens": 0, "outputTokens": 0, **counters}
 
 
+@pytest.mark.usefixtures("quarter_second_chunks")
 @pytest.mark.parametrize("extra_output", [0, 3], ids=["input-only", "untimed-output"])
 async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     extra_output: int,
 ) -> None:
-    first = time.monotonic() + 1.0
-    clock = iter((first, first + 0.25, first + 0.5))
-    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
     message = {"input_tokens": 3, "cache_creation_input_tokens": 40, "cache_read_input_tokens": 200, "output_tokens": 9}
     # Claude Code also asked another model something for itself, which no model message of the turn shows.
     ledger = {
@@ -1808,24 +1812,22 @@ async def test_what_a_later_turn_used_is_what_the_ledger_of_its_process_grew_by(
     assert len(cli.events("spawn")) == 1
 
 
+@pytest.mark.usefixtures("quarter_second_chunks")
 @pytest.mark.parametrize(
-    ("steps", "events", "count"),
+    ("steps", "count"),
     [
-        (text_turn("Hello."), 2, 5),
-        (text_turn("Hello.", thinking="A plan."), 4, 0),
-        (text_turn("Hello.") + text_turn("Again."), 4, 0),
-        (text_turn("Hello.", complete_only=True) + text_turn("Again.", complete_only=True), 2, 0),
+        (text_turn("Hello."), 5),
+        (text_turn("Hello.", thinking="A plan."), 0),
+        (text_turn("Hello.") + text_turn("Again."), 0),
+        (text_turn("Hello.", complete_only=True) + text_turn("Again.", complete_only=True), 0),
     ],
     ids=["one-stream", "thinking", "multiple-streams", "complete-only"],
 )
 async def test_claude_code_only_times_one_streamed_text_message(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     steps: list[dict[str, Any]],
-    events: int,
     count: int,
 ) -> None:
-    patch_turn_clock(monkeypatch, *(i / 4 for i in range(events + 1)))
     cli = fake_cli(tmp_path, {"turns": [steps]})
 
     answer = await complete(cli.provider(), ModelRequest(messages=[user("Hi")]))

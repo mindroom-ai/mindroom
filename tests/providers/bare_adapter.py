@@ -45,7 +45,7 @@ def completed(events: list[StreamEvent]) -> TurnCompleted:
 
 
 def patch_turn_clock(monkeypatch: pytest.MonkeyPatch, *offsets: float) -> None:
-    """Give the turn's output and finish timestamps fixed gaps without replacing the event loop's clock."""
+    """Give chunk arrivals, standalone output and turn completion fixed times without affecting the event loop."""
     first = monotonic() + 1.0
     clock = iter(first + offset for offset in offsets)
     monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
