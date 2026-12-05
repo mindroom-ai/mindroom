@@ -273,7 +273,7 @@ class ChatAdapter:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
-        timer = TurnTimer()
+        timer = TurnTimer(text_decode_only=self.wire.route == "openrouter")
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),

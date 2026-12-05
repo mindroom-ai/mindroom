@@ -567,6 +567,8 @@ def test_a_turn_is_timed_from_its_first_output(output: TextDelta | ReasoningDelt
     assert list(timer.chunk([output])) == [output]
     first_output_at = timer.first_output_at
     assert first_output_at is not None
+    if isinstance(output, ToolCallReady):
+        assert (timer.first_decode_at, timer.last_decode_at, timer.decode_events) == (None, None, 0)
     assert timer.output(TextDelta("more")) == TextDelta("more")
     message = Message(role="assistant", content="Hi")
     stamp_finished_turn(message, ModelIdentity(id="m", provider="P"), timer)

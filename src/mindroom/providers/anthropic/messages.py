@@ -32,6 +32,7 @@ from anthropic.types.beta import (
     BetaTextDelta,
     BetaThinkingDelta,
     BetaToolUseBlock,
+    BetaUsage,
 )
 
 from mindroom.constants import PROVIDER_ENV_KEYS
@@ -386,6 +387,10 @@ class ClaudeProvider:
             response,
             record_context_management=self.settings.context_management is not None,
         )
+        # Thinking and earlier compaction iterations count toward usage, but may not have streamed.
+        timer.decode_unreliable |= any(block.type in {"thinking", "redacted_thinking"} for block in response.content)
+        if isinstance(response.usage, BetaUsage) and len(response.usage.iterations or ()) > 1:
+            timer.decode_unreliable = True
         stamp_finished_turn(message, self.identity, timer)
         if cache_routing is not None:
             message.meta = replace(message.meta, cache_routing=cache_routing)

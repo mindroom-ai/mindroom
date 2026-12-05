@@ -95,6 +95,7 @@ class _Step:
     unoffered_rounds: int = 0
     unoffered_message: str | None = None
     has_ledger_output: bool = False
+    saw_thinking: bool = False
 
     def _reported(self) -> list[ModelEvent]:
         partial = add_usage(self.usage, None if self.current is None else _metrics(self.current))
@@ -188,10 +189,13 @@ class _Step:
         # A block can start with its first piece, and its deltas bring the rest.
         piece = event.get("content_block" if kind == "content_block_start" else "delta") or {}
         if kind in {"content_block_start", "content_block_delta"}:
-            if piece.get("type") in {"text", "text_delta"} and piece.get("text"):
+            piece_type = piece.get("type")
+            if piece_type in {"text", "text_delta"} and piece.get("text"):
                 return self._say(piece["text"], self.streaming)
-            if piece.get("type") in {"thinking", "thinking_delta"} and piece.get("thinking"):
-                return self._think(piece["thinking"])
+            if piece_type in {"thinking", "thinking_delta", "redacted_thinking"}:
+                self.saw_thinking = True
+                if piece_type != "redacted_thinking" and piece.get("thinking"):
+                    return self._think(piece["thinking"])
         return []
 
     def _stop_message(self, session: LiveSession) -> None:
@@ -237,6 +241,7 @@ class _Step:
         events: list[ModelEvent] = []
         unoffered = False
         for block in message.content:
+            self.saw_thinking |= isinstance(block, ThinkingBlock)
             if isinstance(block, ToolUseBlock):
                 unoffered |= not self._keep_call(block, session)
             elif not self.seen[message.message_id]:
@@ -343,7 +348,9 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         raise ProviderUnavailable(failure, provider=identity.provider)
     for call in step.calls:
         yield timer.output(ToolCallReady(call))
-    timer.decode_unreliable |= step.has_ledger_output
+    timer.decode_unreliable |= (
+        step.has_ledger_output or step.saw_thinking or len(step.seen) != 1 or not all(step.seen.values())
+    )
     content = "".join(step.text) or None
     session.answer = answer_of(content, step.calls) if step.reusable else None
     if step.stop_reason == "output_limit":

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from time import monotonic
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from mindroom.llm.provider import TurnCompleted
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 
 if TYPE_CHECKING:
+    import pytest
+
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
 
@@ -38,3 +42,10 @@ def completed(events: list[StreamEvent]) -> TurnCompleted:
     turn = events[-1]
     assert isinstance(turn, TurnCompleted)
     return turn
+
+
+def patch_turn_clock(monkeypatch: pytest.MonkeyPatch, *offsets: float) -> None:
+    """Give the turn's output and finish timestamps fixed gaps without replacing the event loop's clock."""
+    first = monotonic() + 1.0
+    clock = iter(first + offset for offset in offsets)
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))

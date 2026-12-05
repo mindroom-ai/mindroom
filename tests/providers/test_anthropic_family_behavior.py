@@ -90,6 +90,7 @@ from tests.providers.anthropic_family_support import (
     route_provider,
     sse_reply,
 )
+from tests.providers.bare_adapter import patch_turn_clock
 from tests.providers.golden_support import (
     Wire,
     claude_stream_events,
@@ -387,6 +388,37 @@ async def test_a_server_tool_started_during_output_invalidates_decode_timing(
     metrics = turn.message.metrics
     assert metrics.tokens.output_tokens == CLAUDE_USAGE["output_tokens"]
     assert (metrics.decode_duration, metrics.decode_output_tokens) == ((None, 0) if interrupted else (0.25, 9))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "thinking",
+    [
+        None,
+        {"type": "thinking", "thinking": "", "signature": "sig"},
+        {"type": "redacted_thinking", "data": "opaque"},
+        {"type": "thinking", "thinking": "A summary.", "signature": "sig"},
+    ],
+    ids=["none", "omitted", "redacted", "summary"],
+)
+async def test_anthropic_only_times_a_turn_without_thinking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    thinking: dict[str, str] | None,
+) -> None:
+    """Even an empty or redacted thinking block means billed output is not attributable to the stream."""
+    text = [{"type": "text", "text": part} for part in ("I am ", "ready.")]
+    blocks = text if thinking is None else [thinking, *text]
+    events = claude_stream_events(claude_message(blocks))
+    events = [event for event in events if event.get("delta") != {"type": "thinking_delta", "thinking": ""}]
+    patch_turn_clock(monkeypatch, *([0.0] if thinking and thinking.get("thinking") else []), 1, 1.25, 2)
+    provider = route_provider("anthropic", tmp_path, Wire(sse_response(events, named=True)))
+
+    turn = await claude_turn(provider, ModelRequest(messages=_user()))
+
+    metrics = turn.message.metrics
+    assert metrics.tokens.output_tokens == 9
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == ((0.25, 9) if thinking is None else (None, 0))
 
 
 @pytest.mark.asyncio
@@ -1958,7 +1990,10 @@ async def test_claude_mcp_url_path_reaches_the_wire_but_not_diagnostics(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(tmp_path: Path) -> None:
+async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The request asks Claude to compact; the checkpoint it returns replaces the earlier prefix next time."""
     checkpoint = {"type": "compaction", "content": "Summary so far.", "encrypted_content": "opaque"}
     usage = {
@@ -1981,8 +2016,10 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
             },
         ],
     }
+    text = [{"type": "text", "text": part} for part in ("Do", "ne.")]
+    patch_turn_clock(monkeypatch, 0, 0.25, 1, 2, 3)
     wire = Wire(
-        sse_reply([checkpoint, {"type": "text", "text": "Done."}], usage=usage),
+        sse_reply([checkpoint, *text], usage=usage),
         sse_reply([{"type": "text", "text": "Next."}]),
     )
     provider = route_provider("anthropic", tmp_path, wire, extra_kwargs={"base_url": "https://openrouter.ai/api"})
@@ -2011,7 +2048,7 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
     state = first.message.meta.native_compaction
     assert isinstance(state, dict)
     assert (state["route"], state["threshold"], state["checkpoint_prefix"]) == (replay.route, 60000, True)
-    assert state["items"] == [checkpoint, {"type": "text", "text": "Done."}]
+    assert state["items"] == [checkpoint, *text]
     metrics = first.message.metrics
     assert (metrics.tokens.input_tokens, metrics.tokens.output_tokens, metrics.tokens.total_tokens) == (
         60040,
@@ -2019,6 +2056,7 @@ async def test_native_compaction_sends_the_edit_and_replays_the_recorded_checkpo
         60949,
     )
     assert metrics.context == TokenCounts(input_tokens=40, cache_read_tokens=5, cache_write_tokens=3)
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == (None, 0)
 
     messages = [*_user("Long history."), first.message, Message(role="user", content="Continue.")]
     second = await claude_turn(provider, ModelRequest(messages=messages, native_compaction=replay))

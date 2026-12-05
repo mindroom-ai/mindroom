@@ -43,7 +43,7 @@ from mindroom.providers.pipeline.media import media_fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.fakes.scripted_model import ScriptedModel, answer, tool_call
-from tests.providers.bare_adapter import completed, drain, drain_into
+from tests.providers.bare_adapter import completed, drain, drain_into, patch_turn_clock
 from tests.providers.github_copilot.fake_copilot import MODEL_ID, auto_metadata
 from tests.providers.github_copilot.support import fake_cli
 
@@ -81,7 +81,11 @@ def _result(call_id: str, text: str, *, error: bool = False) -> Message:
     return Message(role="tool", content=text, tool_call_id=call_id, tool_name="lookup", tool_call_error=error)
 
 
-async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_input_tokens(tmp_path: Path) -> None:
+async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_input_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 0.25, 8, 8.25, 9)
     cli = fake_cli(
         tmp_path,
         {
@@ -117,6 +121,7 @@ async def test_a_reply_streams_reasoning_and_text_once_and_preserves_inclusive_i
         reasoning_tokens=6,
     )
     assert turn.message.metrics.tokens == tokens
+    assert (turn.message.metrics.decode_duration, turn.message.metrics.decode_output_tokens) == (0.25, 11)
     assert [(event.final, event.usage.tokens) for event in events if isinstance(event, UsageReported)] == [
         (False, tokens),
         (True, tokens),

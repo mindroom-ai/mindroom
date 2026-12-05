@@ -29,7 +29,14 @@ from google.genai.types import (
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, InvalidRequest, ProviderError
 from mindroom.llm.media import canonical_mime_type, file_text, image_mime_type, is_text_mime_type, rendered_label
 from mindroom.llm.messages import stored_tool_call, system_text, tool_result_view
-from mindroom.llm.provider import ReasoningDelta, TextDelta, ToolCallReady, UsageReported, hosted_tool_started
+from mindroom.llm.provider import (
+    ReasoningDelta,
+    StreamProgress,
+    TextDelta,
+    ToolCallReady,
+    UsageReported,
+    hosted_tool_started,
+)
 from mindroom.llm.tool_search import call_arguments
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.errors import (
@@ -600,6 +607,7 @@ def _read_part(reply: GeminiReply, part: Part) -> list[StreamEvent]:
         events.append(ToolCallReady(call))
     if server_tool := part.model_dump(mode="json", include=set(_SERVER_TOOL_FIELDS), exclude_none=True):
         reply.parts.append(server_tool if signature is None else {**server_tool, "thought_signature": signature})
+        events.append(StreamProgress(hosted_tool=True))
     return events
 
 

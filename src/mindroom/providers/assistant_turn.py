@@ -73,21 +73,28 @@ class TurnTimer:
     saw_reasoning: bool = False
     text_decode_only: bool = False
     decode_unreliable: bool = False
+    native_decode_duration: float | None = None
 
     def output(self, event: StreamEvent) -> StreamEvent:
         """Return ``event``, tracking when the turn's output arrives."""
         if isinstance(event, StreamProgress) and event.hosted_tool and self.first_decode_at is not None:
             self.decode_unreliable = True
-        if isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
-            now = time.monotonic()
-            if self.first_output_at is None:
-                self.first_output_at = now
-            if not self.text_decode_only or isinstance(event, TextDelta):
-                if self.first_decode_at is None:
-                    self.first_decode_at = now
-                self.last_decode_at = now
-                self.decode_events += 1
-                self.saw_reasoning |= isinstance(event, ReasoningDelta)
+        if not isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
+            return event
+        now = time.monotonic()
+        if self.first_output_at is None:
+            self.first_output_at = now
+        if isinstance(event, ToolCallReady):
+            return event
+        if isinstance(event, ReasoningDelta):
+            self.saw_reasoning = True
+            if self.text_decode_only:
+                self.decode_unreliable |= self.first_decode_at is not None
+                return event
+        if self.first_decode_at is None:
+            self.first_decode_at = now
+        self.last_decode_at = now
+        self.decode_events += 1
         return event
 
     def chunk(self, events: Sequence[StreamEvent]) -> Iterator[StreamEvent]:
@@ -114,14 +121,19 @@ def stamp_finished_turn(message: Message, identity: ModelIdentity, timer: TurnTi
         or timer.decode_events < 2
         or timer.first_decode_at is None
         or timer.last_decode_at is None
-        # A text-only window cannot account for the output tokens in a function call.
-        or (timer.text_decode_only and message.tool_calls)
+        # The streamed text/reasoning window does not account for function-call arguments.
+        or (timer.native_decode_duration is None and message.tool_calls)
     ):
         return
-    decode_duration = timer.last_decode_at - timer.first_decode_at
+    decode_duration = timer.native_decode_duration
     decode_tokens = metrics.tokens.output_tokens
-    if not timer.saw_reasoning and metrics.tokens.reasoning_tokens > 0:
-        decode_tokens = max(0, decode_tokens - metrics.tokens.reasoning_tokens)
+    if decode_duration is None:
+        reasoning_tokens = metrics.tokens.reasoning_tokens
+        if timer.text_decode_only and timer.saw_reasoning and reasoning_tokens == 0:
+            return  # The provider did not separate hidden reasoning from visible tokens.
+        decode_duration = timer.last_decode_at - timer.first_decode_at
+        if (timer.text_decode_only or not timer.saw_reasoning) and reasoning_tokens > 0:
+            decode_tokens = max(0, decode_tokens - reasoning_tokens)
     if decode_duration >= _MIN_DECODE_DURATION_SECONDS and decode_tokens >= 2:
         metrics.decode_duration = decode_duration
         metrics.decode_output_tokens = decode_tokens

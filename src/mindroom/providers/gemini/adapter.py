@@ -214,7 +214,7 @@ class GeminiProvider:
 
         Media uploads happen first, so their SDK and transport errors are normalized too.
         """
-        timer = TurnTimer()
+        timer = TurnTimer(text_decode_only=True)
         reply = GeminiReply()
         provider = self.identity.provider
         # Client construction reads credentials from disk; its failures are configuration errors, not transient.

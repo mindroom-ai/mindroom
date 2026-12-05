@@ -171,7 +171,7 @@ class GitHubCopilotProvider:
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Continue the matching conversation, or start fresh with a checkpoint of MindRoom's history."""
         self._check_credentials()
-        timer = TurnTimer()
+        timer = TurnTimer(text_decode_only=True)
         prefixes = await asyncio.to_thread(request_prefixes, self, request, count_queued_notices=True)
         conversation = self._conversation
         answered = max((i for i, message in enumerate(request.messages) if message.role == "assistant"), default=None)

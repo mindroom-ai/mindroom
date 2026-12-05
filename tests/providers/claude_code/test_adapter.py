@@ -59,7 +59,7 @@ from mindroom.providers.claude_code.session import SESSIONS
 from mindroom.providers.names import ROUTE_PROVIDERS
 from tests.fakes.scripted_model import tool_call
 from tests.providers.bare_adapter import completed as completed_turn
-from tests.providers.bare_adapter import drain, drain_into
+from tests.providers.bare_adapter import drain, drain_into, patch_turn_clock
 from tests.providers.claude_code.support import (
     CONVERSATION,
     LOOKUP,
@@ -1806,6 +1806,32 @@ async def test_what_a_later_turn_used_is_what_the_ledger_of_its_process_grew_by(
     assert (first.usage.tokens.input_tokens, second.usage.tokens.input_tokens) == (3, 10)
     assert (first.usage.tokens.output_tokens, second.usage.tokens.output_tokens) == (5, 5)
     assert len(cli.events("spawn")) == 1
+
+
+@pytest.mark.parametrize(
+    ("steps", "events", "count"),
+    [
+        (text_turn("Hello."), 2, 5),
+        (text_turn("Hello.", thinking="A plan."), 4, 0),
+        (text_turn("Hello.") + text_turn("Again."), 4, 0),
+        (text_turn("Hello.", complete_only=True) + text_turn("Again.", complete_only=True), 2, 0),
+    ],
+    ids=["one-stream", "thinking", "multiple-streams", "complete-only"],
+)
+async def test_claude_code_only_times_one_streamed_text_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: list[dict[str, Any]],
+    events: int,
+    count: int,
+) -> None:
+    patch_turn_clock(monkeypatch, *(i / 4 for i in range(events + 1)))
+    cli = fake_cli(tmp_path, {"turns": [steps]})
+
+    answer = await complete(cli.provider(), ModelRequest(messages=[user("Hi")]))
+
+    assert answer.usage.tokens.output_tokens == 5 * len(steps)
+    assert (answer.usage.decode_duration, answer.usage.decode_output_tokens) == (0.25 if count else None, count)
 
 
 async def test_a_plan_limit_reported_while_the_process_rested_still_gives_its_reset_time(tmp_path: Path) -> None:

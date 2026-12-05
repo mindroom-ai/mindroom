@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, ReasoningDelta, TextDelta
-from tests.providers.bare_adapter import completed
+from mindroom.llm.provider import ModelRequest, ReasoningDelta, TextDelta, UsageReported
+from tests.providers.bare_adapter import completed, patch_turn_clock
 from tests.providers.gemini_ollama_support import ollama_ndjson, run_adapter
 from tests.providers.golden_support import hide_provider_environment
 
@@ -60,6 +60,34 @@ async def test_ollama_streams_native_thinking_as_reasoning(tmp_path: Path, monke
     assert "".join(event.text for event in events if isinstance(event, ReasoningDelta)) == "Plan first."
     assert "".join(event.text for event in events if isinstance(event, TextDelta)) == "Hi there"
     assert (turn.message.metrics.decode_duration, turn.message.metrics.decode_output_tokens) == (0.25, 5)
+    [partial] = [event.usage for event in events if isinstance(event, UsageReported) and not event.final]
+    assert (partial.decode_duration, partial.decode_output_tokens) == (None, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks", "tokens", "duration_ns"),
+    [(1, 5, 250_000_000), (2, 1, 250_000_000), (2, 5, 40_000_000)],
+    ids=["one-chunk", "one-token", "below-50ms"],
+)
+async def test_ollama_does_not_publish_ineligible_native_decode_timing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: int,
+    tokens: int,
+    duration_ns: int,
+) -> None:
+    """Eligibility applies even when the server measures generation, and only final usage can publish the rate."""
+    patch_turn_clock(monkeypatch, 0, *([0.25] if chunks == 2 else []), 1)
+    done = {**_chunk(done=True, content="Hi."), "eval_count": tokens, "eval_duration": duration_ns}
+    reply = ollama_ndjson(*([_chunk(content="Well, ")] if chunks == 2 else []), done)
+
+    _, events = await run_adapter(_OLLAMA, _REQUEST, tmp_path, reply)
+
+    reports = [event.usage for event in events if isinstance(event, UsageReported)]
+    assert len(reports) == 2
+    for metrics in [*reports, completed(events).message.metrics]:
+        assert (metrics.decode_duration, metrics.decode_output_tokens) == (None, 0)
 
 
 @pytest.mark.asyncio

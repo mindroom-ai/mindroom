@@ -38,6 +38,7 @@ from mindroom.llm.provider import (
     ModelRequest,
     ReasoningDelta,
     RequestOverrides,
+    StreamProgress,
     TextDelta,
     ToolSpec,
     TurnCompleted,
@@ -52,6 +53,7 @@ from mindroom.providers.gemini import files as gemini_files
 from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
+from tests.providers.bare_adapter import patch_turn_clock
 from tests.providers.gemini_ollama_support import (
     build_adapter,
     gemini_sse,
@@ -1322,6 +1324,39 @@ _SEARCH_CALL = {"id": "search-1", "toolType": "GOOGLE_SEARCH_WEB", "args": {"que
 _SEARCH_RESULT = {"id": "search-1", "toolType": "GOOGLE_SEARCH_WEB", "response": {"results": ["Rain."]}}
 _STORED_SEARCH_CALL = {"id": "search-1", "tool_type": "GOOGLE_SEARCH_WEB", "args": {"queries": ["Paris weather"]}}
 _STORED_SEARCH_RESULT = {"id": "search-1", "tool_type": "GOOGLE_SEARCH_WEB", "response": {"results": ["Rain."]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hosted", [False, True], ids=["summary-only", "hosted-in-text"])
+async def test_gemini_decode_counts_only_visible_tokens_and_skips_hosted_tool_waits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    hosted: bool,
+) -> None:
+    """The summary is not token-by-token output, and Gemini's reported tool parts do not commit the attempt."""
+    patch_turn_clock(monkeypatch, 0, 8, 16 if hosted else 8.25, 17)
+    tools = [
+        _gemini_chunk({"toolCall": _SEARCH_CALL}, finish=None, usage=False),
+        _gemini_chunk({"toolResponse": _SEARCH_RESULT}, finish=None, usage=False),
+    ]
+    end = _gemini_chunk({"text": "raincoat."}, usage=False)
+    end["usageMetadata"] = {"candidatesTokenCount": 20, "thoughtsTokenCount": 1000}
+    response = gemini_sse(
+        _gemini_chunk({"text": "Consider the weather.", "thought": True}, finish=None, usage=False),
+        _gemini_chunk({"text": "Pack a "}, finish=None, usage=False),
+        *(tools if hosted else []),
+        end,
+    )
+
+    _, events = await run_adapter(GEMINI, _request(), tmp_path, response)
+
+    assert [event for event in events if isinstance(event, StreamProgress)] == [
+        StreamProgress(hosted_tool=True),
+    ] * (2 if hosted else 0)
+    metrics = _completed(events).message.metrics
+    assert metrics.tokens.output_tokens == 1020
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == ((None, 0) if hosted else (0.25, 20))
 
 
 @pytest.mark.asyncio

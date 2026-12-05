@@ -409,6 +409,12 @@ class ResponsesAdapter:
                     record_codex_headers(normalize_codex_scope_key(self.settings.codex_home), headers)
         try:
             async for event in sdk_stream:
+                if (
+                    timer.first_decode_at is not None
+                    and event.type == "response.output_item.added"
+                    and event.item.type == "reasoning"
+                ):
+                    timer.decode_unreliable = True
                 if (usage := usage_report(event)) is not None:
                     yield usage
                 for delta in timer.chunk(accumulator.add(event)):
