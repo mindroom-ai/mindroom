@@ -2386,12 +2386,13 @@ async def _wait_for_visibility(page: Any, expected: str, *, timeout_s: float = 2
 
 
 @asynccontextmanager
-async def _real_cdp_chromium(
+async def _launch_cdp_chromium(
     tmp_path: Path,
     initial_url: str,
     *,
     name: str,
-) -> AsyncIterator[_LocalPlaywrightDesktopBrowser]:
+    extra_args: tuple[str, ...] = (),
+) -> AsyncIterator[str]:
     chromium = (
         os.environ.get("MINDROOM_TEST_BROWSER_EXECUTABLE")
         or shutil.which("chromium")
@@ -2400,14 +2401,14 @@ async def _real_cdp_chromium(
         or shutil.which("google-chrome-stable")
     )
     if chromium is None:
-        pytest.skip("System Chromium binary required for real CDP background-tab test")
+        pytest.skip("System Chromium binary required for real CDP integration test")
 
     cdp_profile = tmp_path / f"{name}-cdp-profile"
     cdp_profile.mkdir()
     cdp_stderr_path = tmp_path / f"chromium-{name}-stderr.log"
     launch_kwargs: dict[str, Any] = {}
     give_chromium_a_short_tmpdir(launch_kwargs)
-    proc = provider = None
+    proc = None
     try:
         with cdp_stderr_path.open("wb") as stderr_file:
             proc = await asyncio.create_subprocess_exec(
@@ -2418,6 +2419,7 @@ async def _real_cdp_chromium(
                 "--disable-gpu",
                 "--no-first-run",
                 "--no-default-browser-check",
+                *extra_args,
                 f"--user-data-dir={cdp_profile}",
                 initial_url,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -2425,21 +2427,31 @@ async def _real_cdp_chromium(
                 **launch_kwargs,
             )
         cdp_port = await _wait_for_cdp_port(proc, cdp_profile, cdp_stderr_path)
+        yield f"http://127.0.0.1:{cdp_port}"
+    finally:
+        if proc is not None:
+            await _stop_cdp_chromium(proc)
+
+
+@asynccontextmanager
+async def _real_cdp_chromium(
+    tmp_path: Path,
+    initial_url: str,
+    *,
+    name: str,
+) -> AsyncIterator[_LocalPlaywrightDesktopBrowser]:
+    async with _launch_cdp_chromium(tmp_path, initial_url, name=name) as cdp_url:
         provider = _LocalPlaywrightDesktopBrowser(
             mode="cdp",
             output_dir=tmp_path / f"{name}-cdp-out",
-            cdp_url=f"http://127.0.0.1:{cdp_port}",
+            cdp_url=cdp_url,
             allow_loopback=True,
         )
-        await provider.execute("start", {})
-        yield provider
-    finally:
         try:
-            if provider is not None:
-                await provider.close()
+            await provider.execute("start", {})
+            yield provider
         finally:
-            if proc is not None:
-                await _stop_cdp_chromium(proc)
+            await provider.close()
 
 
 def _ref_for_snapshot_name(snapshot_text: str, name_fragment: str) -> str:

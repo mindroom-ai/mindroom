@@ -57,6 +57,7 @@ async def launch_headless_chromium(
     tmp_path: Path,
     *,
     initial_url: str = "about:blank",
+    extra_args: tuple[str, ...] = (),
 ) -> tuple[asyncio.subprocess.Process, int]:
     """Launch a real headless Chromium process with CDP enabled on an ephemeral loopback port."""
     chromium = find_chromium_binary()
@@ -81,6 +82,7 @@ async def launch_headless_chromium(
             "--disable-extensions",
             "--disable-sync",
             "--disable-dev-shm-usage",
+            *extra_args,
             f"--user-data-dir={profile}",
             initial_url,
             stdout=asyncio.subprocess.DEVNULL,
@@ -649,9 +651,10 @@ async def extension_e2e_harness(
     allow_private_networks: bool = True,
     filesystem: DesktopFilesystem | None = None,
     scoped_cleanup: bool = False,
+    extra_chromium_args: tuple[str, ...] = (),
 ) -> AsyncIterator[tuple[BrowserExtensionHub, SimulatedChromeExtension, _LocalPlaywrightDesktopBrowser]]:
     """Run real headless Chromium + SimulatedChromeExtension + BrowserExtensionHub + LocalPlaywrightDesktopBrowser."""
-    proc, cdp_port = await launch_headless_chromium(tmp_path, initial_url=initial_url)
+    proc, cdp_port = await launch_headless_chromium(tmp_path, initial_url=initial_url, extra_args=extra_chromium_args)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-ext-") as sock_dir:
         sock_path = Path(sock_dir) / "relay.sock"
         hub = BrowserExtensionHub(socket_path=sock_path)
