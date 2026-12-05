@@ -370,16 +370,16 @@ async def test_restart_recovered_turn_includes_prior_attempt_own_and_subagent_co
 
 
 @pytest.mark.asyncio
-async def test_restart_replay_delivers_the_answer_collected_before_the_final_hook(
+async def test_restart_during_final_hook_regenerates_with_a_fresh_model_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A shutdown in message:before_response leaves the finished answer, not another model request."""
+    """A run that finished before delivery does not charge the replacement attempt against its old budget."""
     bot = _priced_bot(tmp_path)
     bot.config.agents["general"].max_model_calls_per_turn = 1
     await bot._take_over_replies()
     runner = unwrap_extracted_collaborator(bot._response_runner)
-    source = "$collected-reply-restart"
+    source = "$delivery-hook-restart"
     await _admit_user_message(bot, source_event_id=source)
     request = _user_request(source_event_id=source)
     session_id = request.response_envelope.target.session_id
@@ -399,7 +399,7 @@ async def test_restart_replay_delivers_the_answer_collected_before_the_final_hoo
         monkeypatch,
         bot,
         runner.generate_response(request),
-        answer("The saved answer.", metrics=_REQ_USAGE),
+        answer("The original answer.", metrics=_REQ_USAGE),
         streamed=False,
         cut_short=True,
     )
@@ -407,25 +407,31 @@ async def test_restart_replay_delivers_the_answer_collected_before_the_final_hoo
     [record] = _stored_runs(runner, session_id)
     assert record.status is RunStatus.completed
     assert record.model_calls == 1
+    assert not is_recovered_run(record)
+    assert MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (record.metadata or {})
     await _simulate_restart(bot, "gen-2")
     replay = await _run_turn(
         monkeypatch,
         bot,
         runner.generate_response(request),
-        answer("Must not run"),
+        answer("The regenerated answer.", metrics=_REQ_USAGE),
         streamed=False,
     )
 
-    assert replay.requests == []
-    assert bodies == ["The saved answer."] * 2
-    assert bot.client.room_send.await_args.kwargs["content"]["m.new_content"]["body"] == "The saved answer. Delivered."
+    assert len(replay.requests) == 1
+    assert bodies == ["The original answer.", "The regenerated answer."]
+    final_content = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+    assert final_content["body"] == "The regenerated answer. Delivered."
     reply = await bot._reply_runtime.store.replies.for_sources((source,))
     assert reply is not None
     assert reply.state is rl.ReplyState.COMPLETED
-    [delivered] = _stored_runs(runner, session_id)
-    assert delivered.run_id == record.run_id
+    original, delivered = _stored_runs(runner, session_id)
+    assert original.run_id == record.run_id
+    assert not is_recovered_run(original)
+    assert delivered.run_id != original.run_id
+    assert delivered.status is RunStatus.completed
+    assert delivered.model_calls == 1
     assert (delivered.metadata or {}).get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY) == reply.event_id
-    assert _final_ai_run_metadata(bot)[1]["cost"] == {"usd": "1.2"}
 
 
 @pytest.mark.asyncio

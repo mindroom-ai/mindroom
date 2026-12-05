@@ -21,12 +21,7 @@ from mindroom.cancellation import request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.constants import (
-    CONTINUED_RUNS_METADATA_KEY,
-    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
-    MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY,
-    resolve_runtime_paths,
-)
+from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, MATRIX_RESPONSE_EVENT_ID_METADATA_KEY, resolve_runtime_paths
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT
 from mindroom.history.conversation_text import utterances
@@ -39,7 +34,6 @@ from mindroom.history.run_checkpoint import (
     link_response_event,
     recover_interrupted_run,
     recover_interrupted_turn,
-    save_collected_answer,
     save_run_checkpoint,
 )
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
@@ -206,63 +200,6 @@ def _wire(request: ModelRequest) -> list[str]:
         provider="anthropic",
     )
     return [json.dumps(turn, sort_keys=True) for turn in formatted.messages]
-
-
-@pytest.mark.parametrize(
-    ("reply", "revision", "reuses_answer"),
-    [
-        (("reply", _EVENT), "$edit", True),
-        (("other-reply", _EVENT), "$edit", False),
-        (("reply", "$other-delivery"), "$edit", False),
-        (("reply", _EVENT), "$new-edit", False),
-    ],
-)
-def test_only_the_same_reply_delivery_and_revision_can_recover_the_collected_answer(
-    tmp_path: Path,
-    reply: tuple[str, str],
-    revision: str,
-    reuses_answer: bool,
-) -> None:
-    """A completed draft cannot answer another delivery or an edited source."""
-    store = _store(_config(tmp_path))
-    run = RunRecord(
-        run_id="completed-run",
-        session_id=_SESSION,
-        agent_id="general",
-        status=RunStatus.completed,
-        content="The answer.",
-        metadata=build_matrix_run_metadata(
-            _EVENT,
-            [],
-            extra_metadata={MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY: {_EVENT: "$edit"}},
-        ),
-    )
-    store.save_run(new_scope_session(session_id=_SESSION, scope=_SCOPE), run, record_usage=False)
-    save_collected_answer(
-        store,
-        _SESSION,
-        run.run_id,
-        reply_id="reply",
-        delivery_id=_EVENT,
-        text="The answer.",
-        tool_trace=(),
-        extra_content=None,
-    )
-
-    turn = recover_interrupted_turn(
-        store,
-        _SESSION,
-        _SCOPE,
-        {_EVENT},
-        natively=True,
-        reply=reply,
-        source_revisions={_EVENT: revision},
-    )
-
-    assert (turn.answer is not None) is reuses_answer
-    if turn.answer is not None:
-        assert turn.answer.text == "The answer."
-        assert turn.answer.run.run_id == run.run_id
 
 
 @pytest.mark.asyncio

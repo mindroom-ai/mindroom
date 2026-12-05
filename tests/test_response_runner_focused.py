@@ -1955,8 +1955,7 @@ async def test_a_replay_continues_from_its_recovered_run_until_the_turn_keeps_be
     await save_run_checkpoint(storage, new_scope_session(session_id="session-1", scope=scope), checkpoint)
     finished = ToolTraceEntry(type="tool_call_completed", tool_name="counter", args_preview="{}", result_preview="1")
     handle = SimpleNamespace(
-        reply_id="reply",
-        span=SimpleNamespace(kind=rl.SpanKind.REPLAY, delivery_id="$source"),
+        span=SimpleNamespace(kind=rl.SpanKind.REPLAY),
         stopped_work=lambda: None,
         runtime=SimpleNamespace(
             interrupted_tool_calls=AsyncMock(return_value=(finished,)),
@@ -2033,8 +2032,7 @@ async def test_restart_does_not_send_a_folded_wake_again(tmp_path: Path, fold: s
 
     finished = ToolTraceEntry(type="tool_call_completed", tool_name="job", result_preview=result.get_content_string())
     handle = SimpleNamespace(
-        reply_id="reply",
-        span=SimpleNamespace(kind=rl.SpanKind.REPLAY, delivery_id="$source"),
+        span=SimpleNamespace(kind=rl.SpanKind.REPLAY),
         stopped_work=lambda: None,
         runtime=SimpleNamespace(
             interrupted_tool_calls=AsyncMock(return_value=(finished,) if fold == "run-local" else ()),
@@ -2103,8 +2101,7 @@ async def test_a_regeneration_a_restart_cut_short_continues_from_its_recovered_r
     )
     await save_run_checkpoint(storage, new_scope_session(session_id="session-1", scope=scope), checkpoint)
     handle = SimpleNamespace(
-        reply_id="reply",
-        span=SimpleNamespace(kind=rl.SpanKind.REGENERATION, delivery_id="$edit"),
+        span=SimpleNamespace(kind=rl.SpanKind.REGENERATION),
         stopped_work=lambda: None,
         runtime=SimpleNamespace(
             interrupted_tool_calls=AsyncMock(return_value=()),
@@ -2146,8 +2143,7 @@ async def test_redacting_a_replayed_reply_removes_the_recovered_attempt_it_conti
     )
     await save_run_checkpoint(storage, new_scope_session(session_id="session-1", scope=scope), checkpoint)
     handle = SimpleNamespace(
-        reply_id="reply",
-        span=SimpleNamespace(kind=rl.SpanKind.REPLAY, delivery_id="$source"),
+        span=SimpleNamespace(kind=rl.SpanKind.REPLAY),
         stopped_work=lambda: None,
         runtime=SimpleNamespace(
             interrupted_tool_calls=AsyncMock(return_value=()),

@@ -15944,7 +15944,6 @@ visibility = [
 [[modules]]
 path = "mindroom.history.run_checkpoint"
 depends_on = [
-    "mindroom.tool_system.events",
     "mindroom.owner_run_options",
     "mindroom.history.interrupted_replay",
     "mindroom.agent_loop",
