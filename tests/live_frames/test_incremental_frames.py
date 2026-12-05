@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from bisect import bisect_left
 from dataclasses import replace
 from types import SimpleNamespace
@@ -28,8 +29,9 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER
 from mindroom.streaming import _StreamingResponse
-from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry
+from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry, tool_trace_identity
 from mindroom.tool_system.runtime_context import WorkerProgressEvent
 from mindroom.workers.models import WorkerReadyProgress
 from tests.conftest import bind_runtime_paths, make_matrix_client_mock, runtime_paths_for, test_runtime_paths
@@ -171,7 +173,7 @@ class _Harness:
         self.now = start
         self.sent: list[dict[str, object]] = []
         self.outcome = LiveSendOutcome.SENT
-        monkeypatch.setattr(publisher_module.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(time, "monotonic", lambda: self.now)
 
         async def _send(
             _client: object,
@@ -206,11 +208,7 @@ def _oracle_docs(streaming: _StreamingResponse) -> tuple[str, LiveDocs]:
         streaming.accumulated_text,
         check_cutoff_mention=True,
     )
-    md = (
-        ""
-        if display == streaming_module._PROGRESS_PLACEHOLDER
-        else visible_markdown(streaming.config, streaming.runtime_paths, display)
-    )
+    md = "" if display == PROGRESS_PLACEHOLDER else visible_markdown(streaming.config, streaming.runtime_paths, display)
     tools = events_module.serialize_tool_trace(streaming.tool_trace) if streaming.show_tool_calls else ()
     if tools:
         progress = streaming.tool_progress
@@ -558,7 +556,7 @@ async def test_randomized_stream_matches_oracle_byte_for_byte(
         if harness.sent:
             assert Api.to_json(harness.sent[-1]) == Api.to_json(oracle.sent[-1])
         normalize = streaming_module._normalize_stream_accumulated_text
-        identity = streaming_module._tool_trace_identity
+        identity = tool_trace_identity
         ack = streaming._acknowledged_progress
         delivered_text, delivered_trace, delivered_state = (
             (ack.span.text, ack.span.tool_trace, ack.span.team_state) if ack is not None else ("", [], None)

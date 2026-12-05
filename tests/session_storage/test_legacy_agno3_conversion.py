@@ -35,7 +35,11 @@ from mindroom.session_storage.legacy_agno3_conversion import (
     migrate_conversation_storage,
 )
 from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames, agno_schema_sql
-from mindroom.session_storage.legacy_conversion_backup import ConversionSpaceError
+from mindroom.session_storage.legacy_conversion_backup import (
+    ConversionSpaceError,
+    leave_write_ahead_log,
+    write_conversion_backup,
+)
 from mindroom.session_storage.legacy_scope_metadata import LEGACY_COMPACTION_METADATA_KEY
 from mindroom.session_storage.schema import LOG_VERSION, SESSION_COLUMNS, TableNames, table_names
 from mindroom.session_storage.store import ConversationStore, connect_by_name
@@ -1571,7 +1575,7 @@ def test_the_marker_is_read_again_under_the_write_lock(tmp_path: Path, monkeypat
     """A converter that read no marker before another one converted the file leaves it, and its backup, alone."""
     database, names = _restore(GOLDEN_DUMPS[0], tmp_path)
     original = database.read_bytes()
-    leave_wal_mode = legacy_agno3_conversion.leave_write_ahead_log
+    leave_wal_mode = leave_write_ahead_log
     converts = []
 
     def other_opener_converts_first(connection: sqlite3.Connection, path: Path) -> None:
@@ -1882,7 +1886,7 @@ async def test_the_startup_sweep_converts_every_store_and_skips_what_it_cannot(
     garbage.write_bytes(b"not a database")
     (root / "agents/empty/sessions").mkdir(parents=True)
     locked, full = _store_at(root / "agents/locked"), _store_at(root / "agents/full")
-    write_backup = legacy_agno3_conversion.write_conversion_backup
+    write_backup = write_conversion_backup
 
     def backup_without_space(database: Path, descriptors: ExitStack, **sizes: Any) -> None:  # noqa: ANN401
         if database == full:

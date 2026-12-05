@@ -14,7 +14,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.custom_tools.workflow import _handle_workflow_control, handle_workflow_event
-from mindroom.event_journal import EventKind
+from mindroom.event_journal.models import EventKind
 from mindroom.journal_dispatch import _BINDINGS
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE, WORKFLOW_CONTROL_EVENT_TYPE
 from mindroom.script_runs import manager as manager_module

@@ -43,10 +43,10 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.entity_resolution import mindroom_user_id
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.matrix.state import MatrixState
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
     _MALFORMED_TURN_RESTRICTIONS,

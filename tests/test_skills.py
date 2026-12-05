@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.skill_learning import library
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
+from mindroom.tool_system.skill_usage import record_skill_use
 from mindroom.tool_system.skills import RefusedWorkspaceSkill, Skill, SkillsToolkit, build_skills_toolkit
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
@@ -264,7 +266,7 @@ def test_skill_eligibility_requires_bins(tmp_path: Path, monkeypatch: pytest.Mon
     def only_git(name: str) -> str | None:
         return "/bin/git" if name == "git" else None
 
-    monkeypatch.setattr(skills_module.shutil, "which", only_git)
+    monkeypatch.setattr(shutil, "which", only_git)
     missing = _build_skills(
         "code",
         config,
@@ -273,7 +275,7 @@ def test_skill_eligibility_requires_bins(tmp_path: Path, monkeypatch: pytest.Mon
     )
     assert _skill_names(missing) == []
 
-    monkeypatch.setattr(skills_module.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
     available = _build_skills(
         "code",
         config,
@@ -293,7 +295,7 @@ def test_skill_eligibility_any_bins(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     def only_fd(name: str) -> str | None:
         return "/bin/fd" if name == "fd" else None
 
-    monkeypatch.setattr(skills_module.shutil, "which", only_fd)
+    monkeypatch.setattr(shutil, "which", only_fd)
     eligible = _build_skills(
         "code",
         config,
@@ -302,7 +304,7 @@ def test_skill_eligibility_any_bins(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     assert _skill_names(eligible) == ["anybins"]
 
-    monkeypatch.setattr(skills_module.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
     ineligible = _build_skills(
         "code",
         config,
@@ -1274,7 +1276,7 @@ async def test_workspace_skill_loads_on_the_event_loop_record_usage_in_a_thread(
     skills = _load_workspace_only(tmp_path, storage)
     assert skills is not None
     writers: list[threading.Thread] = []
-    record = skills_module.record_skill_use
+    record = record_skill_use
 
     def spy(skill_path: Path) -> None:
         writers.append(threading.current_thread())

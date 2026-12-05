@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.memory import MemoryPromptParts
+    from mindroom.memory.functions import MemoryPromptParts
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.turn_model import TurnModel
 

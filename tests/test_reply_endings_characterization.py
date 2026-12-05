@@ -60,7 +60,9 @@ from mindroom.constants import (
 from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.approval_calls import CallKey
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Owed, Suppressed, Suppression
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
@@ -90,7 +92,9 @@ from mindroom.matrix.users import AgentMatrixUser
 from mindroom.matrix.visible_body import visible_content_from_content
 from mindroom.message_target import MessageTarget
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption, restore_owner_run
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
     AGENT_PLACEHOLDER,
     TEAM_PLACEHOLDER,
     Presentation,
@@ -100,7 +104,7 @@ from mindroom.reply_presentation import (
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.response_sources import Owned, SourceFate
-from mindroom.streaming import RESTART_INTERRUPTED_RESPONSE_NOTE, _flush_phase_boundary_if_needed
+from mindroom.streaming import _flush_phase_boundary_if_needed
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.events import tool_markers_in_text
 from mindroom.tool_system.runtime_context import (
@@ -145,7 +149,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.models import ToolConfigEntry
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import MatrixDelivery
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.history.types import HistoryScope
     from mindroom.ingress_validation import _InboundEvent
     from mindroom.llm.runs import AnyRunRecord
@@ -1828,7 +1832,7 @@ async def test_a_silent_schedule_replayed_after_a_restart_stopped_its_approved_r
         if show_tool_calls
         else ("Let me check.", answer_calls_hidden)
     )
-    assert turn.homeserver.bodies[-1] == f"{shown}\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{answered}"
+    assert turn.homeserver.bodies[-1] == f"{shown}\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{answered}"
     # The edit carries a tool call for each marker it shows, in order.
     shown_calls = [event["tool_name"] for event in _trace_events(turn.homeserver.writes[-1])]
     assert shown_calls == re.findall(r"🔧 `(\w+)`", turn.homeserver.bodies[-1])
@@ -2290,7 +2294,7 @@ async def test_a_transformed_final_only_replay_freezes_display_but_keeps_structu
     assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
 
     reply = await turn.reply()
-    segments = [("answer", "Earlier work."), ("note", RESTART_INTERRUPTED_RESPONSE_NOTE), ("answer", "New answer.")]
+    segments = [("answer", "Earlier work."), ("note", _RESTART_INTERRUPTED_RESPONSE_NOTE), ("answer", "New answer.")]
     assert [(segment.kind, segment.text) for segment in (await turn.presentation()).segments] == segments
     combined = "\n\n".join(text for _, text in segments)
     assert turn.hooks.names == ["transform", "after"]
@@ -2324,7 +2328,7 @@ async def test_a_streamed_replay_keeps_the_newline_after_a_code_fence_for_the_tr
 
     assert await turn.runner.generate_response(_plain_request(_target())) == Owned()
 
-    combined = f"Earlier work.\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{code}"
+    combined = f"Earlier work.\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n{code}"
     assert turn.homeserver.bodies[-1] == f"{combined}(checked)"
     assert turn.hooks.payload("transform")["text"] == combined
 
@@ -2392,7 +2396,7 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(  # noqa: PLR0
 
     assert paused_wire[STREAM_STATUS_KEY] == STREAM_STATUS_APPROVAL_PENDING
     prior = "🔧 `echo` [1]\n\nEarlier work." if show_tool_calls else "Earlier work."
-    parts = [prior, RESTART_INTERRUPTED_RESPONSE_NOTE]
+    parts = [prior, _RESTART_INTERRUPTED_RESPONSE_NOTE]
     if new_text is not None:
         parts.append(new_text)
     if show_tool_calls:
@@ -2400,7 +2404,7 @@ async def test_a_replay_pauses_below_one_copy_of_the_stopped_work(  # noqa: PLR0
     body = "\n\n".join(parts)
     assert render_body(paused)[0] == body
     if withheld:
-        assert _body(paused_wire).rstrip() == f"{prior}\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nNew work."
+        assert _body(paused_wire).rstrip() == f"{prior}\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nNew work."
         assert [entry.tool_call_id for entry in paused.segments[-1].tool_trace] == ["call-new"]
         assert (await turn.reply()).state is rl.ReplyState.CANCELLED
         assert "unfinished" not in turn.homeserver.bodies[-1]

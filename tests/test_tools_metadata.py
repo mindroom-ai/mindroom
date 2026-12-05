@@ -36,7 +36,7 @@ import mindroom.tool_system.plugins as plugins_module
 import mindroom.tools  # noqa: F401
 import mindroom.tools.custom_api as custom_api_module
 from mindroom import public_fetch
-from mindroom.browser.destination_proxy import _UpstreamProxy
+from mindroom.browser.destination_proxy import BrowserDestinationProxy, BrowserEgress, _UpstreamProxy
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import load_config, validate_config_with_runtime
@@ -77,7 +77,6 @@ from mindroom.tools.crawl4ai import crawl4ai_tools
 from mindroom.tools.custom_api import custom_api_tools
 from mindroom.tools.newspaper4k import newspaper4k_tools
 from mindroom.tools.trafilatura import trafilatura_tools
-from mindroom.worker_computer.browser_proxy import BrowserDestinationProxy, BrowserEgress
 from tests.browser_egress_helpers import socks5_connect
 from tests.conftest import SETTLE_TIMEOUT_SECONDS, preserved_builtin_tools
 from tests.public_fetch_helpers import TrickleBody, public_dns, serve

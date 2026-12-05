@@ -12,17 +12,14 @@ import pytest
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.matrix.users import INTERNAL_USER_ACCOUNT_KEY
-from mindroom.thread_export import (
-    ThreadExportSource,
-    ThreadExportTarget,
+from mindroom.thread_export.models import ThreadExportGroup, ThreadExportRoom, ThreadExportSource, ThreadExportTarget
+from mindroom.thread_export.projected_history import export_conversation_reader
+from mindroom.thread_export.service import (
+    _export_threads_to_targets_once,
     export_threads_once,
     export_threads_to_sources,
-    export_threads_to_targets_once,
 )
-from mindroom.thread_export import service as thread_export_service
-from mindroom.thread_export.models import ThreadExportGroup, ThreadExportRoom
-from mindroom.thread_export.projected_history import export_conversation_reader
-from mindroom.thread_export.storage import _ROOT_MARKER_FILENAME, _ROOT_MARKER_TEXT
+from mindroom.thread_export.storage import _ROOT_MARKER_FILENAME, _ROOT_MARKER_TEXT, prepare_export_root
 from tests.conftest import runtime_paths_for
 from tests.thread_export_helpers import (
     mark_thread_export_root,
@@ -197,7 +194,7 @@ async def test_export_threads_once_continues_after_one_owner_is_unavailable(tmp_
             new=AsyncMock(side_effect=successful_group_result),
         ) as export_group,
     ):
-        stats = await export_threads_to_targets_once(
+        stats = await _export_threads_to_targets_once(
             source_provider=_source_for_group,
             config=config,
             runtime_paths=runtime_paths,
@@ -250,7 +247,7 @@ async def test_an_unavailable_owner_fails_only_the_targets_that_wanted_it(tmp_pa
     write_thread_export_matrix_state(tmp_path, account_keys=(INTERNAL_USER_ACCOUNT_KEY,))
     write_invited_rooms(runtime_paths, "general", ["!user-room:localhost"])
 
-    stats = await export_threads_to_targets_once(
+    stats = await _export_threads_to_targets_once(
         source_provider=Mock(side_effect=RuntimeError("owner unavailable")),
         config=config,
         runtime_paths=runtime_paths,
@@ -292,7 +289,7 @@ async def test_full_pass_retains_scoped_exports_when_account_group_cannot_run(tm
             side_effect=RuntimeError("No usable Matrix account"),
         ),
     ):
-        stats = await export_threads_to_targets_once(
+        stats = await _export_threads_to_targets_once(
             source_provider=_source_for_group,
             config=config,
             runtime_paths=runtime_paths,
@@ -405,7 +402,7 @@ async def test_aliased_target_output_directories_are_all_skipped(tmp_path: Path)
         patch("mindroom.thread_export.service.build_export_groups") as build_export_groups,
         patch("mindroom.thread_export.service.logger.warning") as warning,
     ):
-        stats = await export_threads_to_targets_once(
+        stats = await _export_threads_to_targets_once(
             source_provider=_source_for_group,
             config=config,
             runtime_paths=runtime_paths,
@@ -473,7 +470,7 @@ async def test_nested_target_output_directories_are_all_skipped(
     nested_output_dir = parent_output_dir / "nested"
     ordered_dirs = (nested_output_dir, parent_output_dir) if nested_first else (parent_output_dir, nested_output_dir)
 
-    stats = await export_threads_to_targets_once(
+    stats = await _export_threads_to_targets_once(
         source_provider=_source_for_group,
         config=config,
         runtime_paths=runtime_paths,
@@ -499,7 +496,7 @@ async def test_symlink_loop_target_output_directory_fails_closed(tmp_path: Path)
     second_link.symlink_to(first_link, target_is_directory=True)
     output_dir = first_link / "thread_exports"
 
-    stats = await export_threads_to_targets_once(
+    stats = await _export_threads_to_targets_once(
         source_provider=_source_for_group,
         config=config,
         runtime_paths=runtime_paths,
@@ -524,7 +521,7 @@ async def test_symlinked_final_target_is_skipped_without_touching_destination(tm
     output_dir = tmp_path / "thread_exports"
     output_dir.symlink_to(outside, target_is_directory=True)
 
-    stats = await export_threads_to_targets_once(
+    stats = await _export_threads_to_targets_once(
         source_provider=_source_for_group,
         config=config,
         runtime_paths=runtime_paths,
@@ -552,7 +549,7 @@ async def test_trusted_root_target_rejects_parent_replaced_after_validation(
     outside.mkdir()
     sentinel = outside / "keep.txt"
     sentinel.write_text("keep", encoding="utf-8")
-    original_prepare = thread_export_service.prepare_export_root
+    original_prepare = prepare_export_root
     swapped = False
 
     def swap_before_prepare(path: Path, *, trusted_root: Path | None = None) -> None:
@@ -566,7 +563,7 @@ async def test_trusted_root_target_rejects_parent_replaced_after_validation(
         "mindroom.thread_export.service.prepare_export_root",
         side_effect=swap_before_prepare,
     ):
-        stats = await export_threads_to_targets_once(
+        stats = await _export_threads_to_targets_once(
             source_provider=_source_for_group,
             config=config,
             runtime_paths=runtime_paths,
@@ -605,7 +602,7 @@ async def test_terminal_traversal_output_directory_is_rejected(
     keep.write_text("unrelated", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
 
-    stats = await export_threads_to_targets_once(
+    stats = await _export_threads_to_targets_once(
         source_provider=_source_for_group,
         config=config,
         runtime_paths=runtime_paths,
@@ -630,7 +627,7 @@ async def test_explicit_broad_output_directory_is_rejected(tmp_path: Path) -> No
     documents_file.write_text("document", encoding="utf-8")
     cache_file.write_text("cache", encoding="utf-8")
 
-    stats = await export_threads_to_targets_once(
+    stats = await _export_threads_to_targets_once(
         source_provider=_source_for_group,
         config=config,
         runtime_paths=runtime_paths,
@@ -679,7 +676,7 @@ async def test_aliased_targets_are_skipped_while_unique_target_completes(
             new=AsyncMock(side_effect=successful_group_result),
         ) as export_group,
     ):
-        stats = await export_threads_to_targets_once(
+        stats = await _export_threads_to_targets_once(
             source_provider=_source_for_group,
             config=config,
             runtime_paths=runtime_paths,
@@ -709,7 +706,7 @@ async def test_full_pass_with_zero_exported_rooms_skips_reconciliation(tmp_path:
         patch("mindroom.thread_export.service.reconcile_room_directories") as reconcile,
         patch("mindroom.thread_export.service.logger.warning") as warning,
     ):
-        stats = await export_threads_to_targets_once(
+        stats = await _export_threads_to_targets_once(
             source_provider=_source_for_group,
             config=config,
             runtime_paths=runtime_paths,

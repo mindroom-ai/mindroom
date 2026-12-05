@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.reply_turn.request import ResponseRequest
 
 pytestmark = pytest.mark.asyncio

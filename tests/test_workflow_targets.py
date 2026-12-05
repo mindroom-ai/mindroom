@@ -16,8 +16,8 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
+from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.delegation.lifecycle import (
-    MAX_DELEGATION_DEPTH,
     DelegationPendingError,
     authorize_delegation,
     caller_grants_child,

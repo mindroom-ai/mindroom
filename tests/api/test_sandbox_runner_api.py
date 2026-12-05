@@ -46,12 +46,14 @@ import mindroom.tool_system.output_files as output_files_module
 import mindroom.tool_system.placement as placement_module
 import mindroom.tool_system.registration as registration_module
 from mindroom import __version__, runtime_env_policy, yaml_io
+from mindroom.api import sandbox_request_cancellation
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig
 from mindroom.config.authored_overrides import AUTHORED_OVERRIDE_INHERIT
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import (
+    DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
     resolve_primary_runtime_paths,
     resolve_runtime_paths,
     serialize_public_runtime_paths,
@@ -84,7 +86,7 @@ from mindroom.tool_system.placement import primary_owns_tool_settings
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.settings import serialize_tool_validation_snapshot
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolValue
 from mindroom.tool_system.worker_proxy_client import WorkerProxyClientConfig, execute_worker_proxy_request
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -189,7 +191,7 @@ def _write_startup_manifest(
     public_runtime: bool = False,
     tool_validation_snapshot: dict[str, object] | None = None,
 ) -> Path:
-    return sandbox_runner_module.constants.write_startup_manifest(
+    return constants_module.write_startup_manifest(
         runtime_paths.storage_root,
         runtime_paths,
         tool_validation_snapshot=tool_validation_snapshot,
@@ -859,7 +861,7 @@ def test_dedicated_worker_startup_runtime_does_not_rehydrate_dotenv_credentials(
     payload = serialize_runtime_paths(payload_runtime)
     payload["env_file_values"] = {"MINDROOM_NAMESPACE": "alpha1234"}
     manifest_path = _write_startup_manifest(
-        runtime_paths=sandbox_runner_module.constants.deserialize_runtime_paths(payload),
+        runtime_paths=constants_module.deserialize_runtime_paths(payload),
     )
     _set_startup_manifest(monkeypatch, manifest_path=manifest_path)
     monkeypatch.setenv("MINDROOM_SANDBOX_PROXY_TOKEN", "from-env")
@@ -1008,7 +1010,7 @@ async def test_dedicated_worker_inprocess_shell_does_not_see_runner_local_env(
     payload = serialize_runtime_paths(payload_runtime)
     payload["env_file_values"] = {"MINDROOM_NAMESPACE": "alpha1234"}
     manifest_path = _write_startup_manifest(
-        runtime_paths=sandbox_runner_module.constants.deserialize_runtime_paths(payload),
+        runtime_paths=constants_module.deserialize_runtime_paths(payload),
     )
     _set_startup_manifest(monkeypatch, manifest_path=manifest_path)
     monkeypatch.setenv("MINDROOM_SANDBOX_PROXY_TOKEN", SANDBOX_TOKEN)
@@ -1075,7 +1077,7 @@ def test_public_startup_runtime_still_allows_shell_execution_env(
 ) -> None:
     """Public startup payloads may stay secret-free while shell execution receives explicit env per request."""
     _set_sandbox_token(monkeypatch)
-    child_runtime = sandbox_runner_module.constants.deserialize_runtime_paths(
+    child_runtime = constants_module.deserialize_runtime_paths(
         serialize_public_runtime_paths(
             resolve_primary_runtime_paths(
                 config_path=tmp_path / "config.yaml",
@@ -1278,7 +1280,7 @@ async def test_execute_request_inprocess_ignores_empty_tool_output_path(
             tool_name="file",
             function_name="list_files",
             args=[],
-            kwargs={sandbox_runner_module.OUTPUT_PATH_ARGUMENT: raw_output_path},
+            kwargs={OUTPUT_PATH_ARGUMENT: raw_output_path},
         ),
     )
 
@@ -1470,7 +1472,7 @@ def test_subprocess_runtime_payload_preserves_parent_env_file_values(
             kwargs={},
         ),
     )
-    child_runtime = sandbox_runner_module.constants.deserialize_runtime_paths(captured_payload)
+    child_runtime = constants_module.deserialize_runtime_paths(captured_payload)
 
     assert response.ok is True
     assert child_runtime.env_file_values["MINDROOM_NAMESPACE"] == "alpha1234"
@@ -1533,7 +1535,7 @@ def test_subprocess_shell_runtime_payload_omits_credentials_encryption_key(
             kwargs={},
         ),
     )
-    child_runtime = sandbox_runner_module.constants.deserialize_runtime_paths(captured_payload)
+    child_runtime = constants_module.deserialize_runtime_paths(captured_payload)
 
     assert response.ok is True
     assert child_runtime.env_value(runtime_env_policy.CREDENTIALS_ENCRYPTION_KEY_ENV) is None
@@ -1661,7 +1663,7 @@ def test_subprocess_execution_preloads_encrypted_persisted_config_without_runtim
             kwargs={},
         ),
     )
-    child_runtime = sandbox_runner_module.constants.deserialize_runtime_paths(captured_envelope["runtime_paths"])
+    child_runtime = constants_module.deserialize_runtime_paths(captured_envelope["runtime_paths"])
     request_payload = captured_envelope["request"]
 
     assert response.ok is True
@@ -2498,7 +2500,7 @@ def test_prepare_execute_request_preserves_dedicated_worker_runtime_contract(
     )
 
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared_worker = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared_worker = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key="v1:default:shared:code",
@@ -2560,7 +2562,7 @@ def test_prepared_dedicated_shell_request_preserves_explicit_execution_env(tmp_p
         env_file_values=runtime_paths.env_file_values,
     )
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared_worker = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared_worker = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key="v1:default:unscoped:code",
@@ -2619,7 +2621,7 @@ def test_prepared_shell_execution_env_resolved_env_wins_over_extra_passthrough(t
         process_env={"HTTP_PROXY": "http://runtime-proxy:18080"},
     )
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared_worker = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared_worker = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key="v1:default:unscoped:code",
@@ -2885,7 +2887,7 @@ def test_cancelling_a_running_request_stops_it_without_blaming_the_worker(
     _refresh_runner_app_from_env()
     failures: list[object] = []
     monkeypatch.setattr(
-        sandbox_runner_module.sandbox_worker_prep,
+        sandbox_worker_prep_module,
         "record_worker_failure",
         lambda *args: failures.append(args),
     )
@@ -2946,7 +2948,7 @@ def test_request_cancelled_while_its_worker_is_prepared_never_starts(
 
     def prepare_then_cancel(*args: object, **kwargs: object) -> object:
         prepared = prepare(*args, **kwargs)
-        sandbox_runner_module.sandbox_request_cancellation.cancel_request(request_id)
+        sandbox_request_cancellation.cancel_request(request_id)
         return prepared
 
     monkeypatch.setattr(sandbox_runner_module, "_prepare_execute_request", prepare_then_cancel)
@@ -2988,12 +2990,12 @@ async def test_runner_shutdown_still_cancels_a_request_the_primary_cancelled() -
         return ExecuteResponse(ok=True)
 
     async def handler() -> ExecuteResponse:
-        with sandbox_runner_module.sandbox_request_cancellation.track_request(request_id):
+        with sandbox_request_cancellation.track_request(request_id):
             return await sandbox_runner_module._run_cancellable(execution())
 
     request = asyncio.create_task(handler())
     await started.wait()
-    sandbox_runner_module.sandbox_request_cancellation.cancel_request(request_id)
+    sandbox_request_cancellation.cancel_request(request_id)
     request.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -5802,7 +5804,7 @@ def test_primary_pod_limit_markers_do_not_leak_into_request_execution_env(tmp_pa
         },
     )
     for tool_name in ("shell", "python"):
-        env = sandbox_runner_module.constants.build_execution_tool_env(
+        env = constants_module.build_execution_tool_env(
             tool_name,
             runtime_paths,
             extra_env_passthrough="*",
@@ -6528,7 +6530,7 @@ def test_workspace_home_contract_overrides_request_env_for_platform_and_worker_n
     workspace = storage_root / "agents" / "general" / "workspace"
     worker_key = "v1:tenant-123:shared:general"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key=worker_key,
@@ -6595,7 +6597,7 @@ def test_workspace_home_contract_uses_prepared_default_worker_workspace_without_
     config = sandbox_runner_module._runtime_config_or_empty(runtime_paths)
     worker_key = "worker-a"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key=worker_key,
@@ -6647,7 +6649,7 @@ def test_workspace_home_contract_protects_owned_names_after_hook_overlay(tmp_pat
     workspace = storage_root / "agents" / "general" / "workspace"
     worker_key = "v1:tenant-123:shared:general"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key=worker_key,
@@ -6725,7 +6727,7 @@ def test_workspace_home_contract_protects_owned_names_after_hook_overlay(tmp_pat
 def test_workspace_home_contract_keys_match_shared_constant(tmp_path: Path) -> None:
     """The constructed workspace contract must stay synced with the shared env-name set."""
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key="worker-key",
@@ -6762,7 +6764,7 @@ async def test_subprocess_child_preserves_parent_workspace_home_env(
     workspace = storage_root / "agents" / "general" / "workspace"
     worker_key = "v1:tenant-123:shared:general"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key=worker_key,
@@ -6853,7 +6855,7 @@ def test_worker_routed_shell_subprocess_cwd_is_agent_workspace(
     workspace = storage_root / "agents" / "general" / "workspace"
     worker_key = "v1:tenant-123:shared:general"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
-    prepared = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key=worker_key,
@@ -6921,7 +6923,7 @@ def test_worker_routed_shell_subprocess_creates_missing_workspace_cwd(
     worker_key = "worker-a"
     worker_paths = local_workers_module.local_worker_state_paths_for_root(tmp_path / "worker-root")
     workspace = worker_paths.root / "custom-workspace"
-    prepared = sandbox_runner_module.sandbox_worker_prep.PreparedWorkerRequest(
+    prepared = sandbox_worker_prep_module.PreparedWorkerRequest(
         handle=WorkerHandle(
             worker_id="worker-1",
             worker_key=worker_key,
@@ -8873,7 +8875,7 @@ def test_shell_direct_supervised_dispatch_publishes_in_supervisor(
     )
 
     # Cross the combined threshold without triggering either stream's hard cap.
-    stream_size = output_files_module.DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES // 2 + 512
+    stream_size = DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES // 2 + 512
     with _direct_shell_env(runner_client, monkeypatch, execution_mode) as post_shell:
         auto_saved = post_shell(
             rf"head -c {stream_size} /dev/zero | tr '\0' 'x'; head -c {stream_size} /dev/zero | tr '\0' 'y' >&2",

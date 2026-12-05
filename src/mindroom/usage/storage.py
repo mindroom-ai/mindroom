@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import InvalidStamp, ModelProvenance
+from mindroom.llm.message_meta import InvalidStamp, ModelProvenance
 from mindroom.llm.runs import TeamRunRecord
 from mindroom.llm.usage import TOKEN_FIELDS, RequestUsage, TokenCounts
 

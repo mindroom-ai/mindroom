@@ -21,7 +21,7 @@ from PIL import Image as PILImage
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
-from mindroom.browser import page_controller as pc
+from mindroom.browser import cdp_targeting, page_snapshot
 from mindroom.browser.browser_settle import (
     _MAX_SETTLE_MS,
     DEFAULT_SETTLE_MAX_WAIT_MS,
@@ -51,7 +51,7 @@ from tests.test_desktop_client import FakeClient
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
 def _chromium_executable() -> Path:
@@ -817,8 +817,8 @@ async def test_host_screenshot_preserves_full_resolution_artifact_on_disk(tmp_pa
             context = await browser.new_context(viewport={"width": 1280, "height": 720}, device_scale_factor=2)
             page = await context.new_page()
             await page.set_content(html)
-            tab = pc.BrowserTabState(target_id="retina", page=page)
-            shot_bytes, resolved_type, _selector = await pc.capture_screenshot(tab, image_type="png")
+            tab = page_snapshot.BrowserTabState(target_id="retina", page=page)
+            shot_bytes, resolved_type, _selector = await page_snapshot.capture_screenshot(tab, image_type="png")
             assert resolved_type == "png"
             with PILImage.open(io.BytesIO(shot_bytes)) as img:
                 assert img.size == (1568, 882)
@@ -1009,7 +1009,7 @@ async def test_batch_and_settle_integrate_with_cdp_shadow_dom_refs_and_untargeta
         assert tab.ref_targets[sh_go_ref].needs_cdp_targeting is True
 
         # Untargetable ref inside a batch step is rejected cleanly before dispatching any step.
-        tab.ref_targets["e99"] = pc.ResolvedRef(ref="e99", selector=None, backend_dom_node_id=None)
+        tab.ref_targets["e99"] = cdp_targeting.ResolvedRef(ref="e99", selector=None, backend_dom_node_id=None)
         with pytest.raises(PlaywrightBrowserError, match="not targetable"):
             await provider.execute(
                 "act",
@@ -1495,7 +1495,7 @@ async def test_settle_never_passes_zero_timeout_and_act_preserves_receipt_on_sna
 
             return SimpleNamespace(first=SimpleNamespace(click=_click))
 
-    tab = pc.BrowserTabState(target_id="tab-1", page=_ActPage(), refs={"e1": "#go"})  # type: ignore[arg-type]
+    tab = page_snapshot.BrowserTabState(target_id="tab-1", page=_ActPage(), refs={"e1": "#go"})  # type: ignore[arg-type]
     monkeypatch.setattr(
         "mindroom.browser.page_act.capture_observation_snapshot",
         AsyncMock(side_effect=RuntimeError("renderer busy")),
@@ -1785,7 +1785,7 @@ async def test_cdp_click_oopif_attach_failure_is_not_sent() -> None:
     frame = SimpleNamespace(url="https://frame.example.org", is_detached=lambda: False)
     attach = AsyncMock(side_effect=PlaywrightError("No target with given id found"))
     page = SimpleNamespace(frames=[frame], context=SimpleNamespace(new_cdp_session=attach))
-    target = pc.ResolvedRef(
+    target = cdp_targeting.ResolvedRef(
         ref="e1",
         selector=None,
         backend_dom_node_id=1,
@@ -1806,8 +1806,8 @@ async def test_cdp_click_probe_timeout_invalidates_warm_session() -> None:
     fresh = SimpleNamespace(detach=AsyncMock())
     context = SimpleNamespace(new_cdp_session=AsyncMock(side_effect=[stalled, fresh]))
     page = SimpleNamespace(context=context)
-    tab = pc.BrowserTabState(target_id="tab", page=page)
-    target = pc.ResolvedRef(ref="e1", selector="#target", backend_dom_node_id=1)
+    tab = page_snapshot.BrowserTabState(target_id="tab", page=page)
+    target = cdp_targeting.ResolvedRef(ref="e1", selector="#target", backend_dom_node_id=1)
 
     with pytest.raises(TimeoutError, match="probe stalled"):
         await dispatch_click(page, target, {}, warm_cdp=tab.cdp_session)
@@ -1871,7 +1871,7 @@ async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture
         open_ref = _ref_for_name(snap_text, "Open Shadow Button")
         closed_ref = _ref_for_name(snap_text, "Closed Shadow Button")
         assert tab.ref_targets[main_ref].needs_cdp_targeting is False
-        assert tab.ref_targets[main_ref].has_cdp_target is True
+        assert tab.ref_targets[main_ref]._has_cdp_target is True
         assert tab.ref_targets[open_ref].needs_cdp_targeting is True
         assert tab.ref_targets[closed_ref].needs_cdp_targeting is True
 
@@ -1899,7 +1899,11 @@ async def test_cdp_click_shadow_root_hit_test_modal_obstruction_and_user_gesture
                 bid = int((await orig_send("DOM.describeNode", {"objectId": obj_id}))["node"]["backendNodeId"])
             finally:
                 await orig_send("Runtime.releaseObject", {"objectId": obj_id})
-            tab.ref_targets[ref_key] = pc.ResolvedRef(ref=ref_key, selector=selector, backend_dom_node_id=bid)
+            tab.ref_targets[ref_key] = cdp_targeting.ResolvedRef(
+                ref=ref_key,
+                selector=selector,
+                backend_dom_node_id=bid,
+            )
 
         # Unobstructed hidden checkbox succeeds via userGesture=True fallback; unpositioned plain left-click is refused.
         await provider.execute(

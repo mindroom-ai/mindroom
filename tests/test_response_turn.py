@@ -28,7 +28,8 @@ from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persis
 from mindroom.history.session_context import ScopeSessionContext, load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import RunMetrics, TokenCounts
 from mindroom.participation import ParticipationGate
@@ -993,7 +994,7 @@ async def test_interrupted_record_is_stored_off_the_event_loop(monkeypatch: pyte
     async def _attempt(_run: TurnRunState, _c: TurnContinuationRunState) -> CompletedAttempt:
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(response_turn_module.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
     monkeypatch.setattr(response_turn_module, "persist_interrupted_replay_snapshot", _persist)
     with pytest.raises(asyncio.CancelledError):
         await _collect_turn(_streamed(_attempt))

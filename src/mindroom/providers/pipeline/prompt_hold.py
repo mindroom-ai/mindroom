@@ -42,7 +42,8 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 from mindroom.file_locks import advisory_file_lock
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import FIXED_24H_PROMPT_CACHE, assess_idle_prompt_cache
 from mindroom.llm.provider import TurnCompleted
 from mindroom.llm.request_identity import message_digest, request_prefixes

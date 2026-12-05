@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
-from mindroom.event_journal import ApprovalCall, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.llm.runs import ToolExecution
 from mindroom.reply_presentation import Segment, decode_presentation
 from mindroom.response_turn import CompletedApprovalRun, ResponsePausedForApproval

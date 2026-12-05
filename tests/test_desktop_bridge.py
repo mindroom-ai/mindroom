@@ -25,7 +25,7 @@ import pytest_asyncio
 from nio import AuthenticatedDevice, AuthenticatedToDeviceEvent
 
 from mindroom import __version__
-from mindroom.browser import page_controller as pc
+from mindroom.browser import cdp_targeting, page_act, page_snapshot
 from mindroom.browser.input_authority import mark_browser_dispatch
 from mindroom.browser.page_snapshot import BrowserTabState, record_active_dialog
 from mindroom.desktop import bridge as desktop_bridge_module
@@ -79,7 +79,8 @@ from mindroom.desktop.protocol import (
 from mindroom.desktop.provider import BackgroundClickEffectUnverifiedError, DesktopProviderError, ScreenCapture
 from mindroom.desktop.reply_fitting import _WIDEST_METRICS
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
-from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
+from mindroom.matrix.olm_to_device import OlmToDeviceError
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.desktop_helpers import (
     _LARGE_OUTPUT,
@@ -2085,8 +2086,8 @@ async def test_esc_stops_both_browser_batches_and_gates_each_controller_until_re
                         unwinding.set()
                         await release.wait()
 
-            tab = pc.BrowserTabState(target, SimpleNamespace(keyboard=SimpleNamespace(press=press)))
-            _, payload = await pc.execute_act(tab, request, observation="none", settle_ms=0)
+            tab = page_snapshot.BrowserTabState(target, SimpleNamespace(keyboard=SimpleNamespace(press=press)))
+            _, payload = await page_act.execute_act(tab, request, observation="none", settle_ms=0)
             return BrowserProviderResult(payload)
 
     def batch(sequence: int, target: str, *keys: str) -> DesktopCommand:
@@ -2465,7 +2466,7 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
             tab = browser.registry.tabs[target]
             if path == "cdp":
                 monkeypatch.setattr("mindroom.browser.cdp_targeting._cdp_fill", fill_and_open_dialog)
-                tab.ref_targets["e1"] = pc.ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1)
+                tab.ref_targets["e1"] = cdp_targeting.ResolvedRef(ref="e1", selector=None, backend_dom_node_id=1)
                 ref, submit = "e1", ("press", "Enter")
             else:
                 monkeypatch.setattr("mindroom.browser.page_act.resilient_fill", fill_and_open_dialog)

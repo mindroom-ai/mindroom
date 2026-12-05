@@ -30,6 +30,7 @@ from mindroom.agent_run_context import prepend_knowledge_availability_notice
 from mindroom.ai import AIStreamChunk, ai_response, stream_agent_response
 from mindroom.ai_run_metadata import reply_cost_usd
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.open_access import open_access_rejection
 from mindroom.api.openai_request_parsing import (
     AUTO_MODEL_NAME,
@@ -66,7 +67,8 @@ from mindroom.failure_text import failure_text
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.session_context import ScopeSessionContext, load_bound_scope_session
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail, resolve_agent_knowledge_access_async
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.request_context import RequestAttribution
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
@@ -92,11 +94,11 @@ from mindroom.teams.members import (
 from mindroom.teams.runtime import MemberEvent, team_usage, team_usage_runs
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     detached_judgment_observation,
-    detached_requester_context,
     detached_tool_scope,
     live_config_context,
 )
@@ -473,7 +475,7 @@ def _requester_authority(
     if not is_human_requester_id(requester_id, config, runtime_paths):
         return error_response(403, "API requester must be a human identity", code="permission_denied")
 
-    runtime = config_lifecycle.app_state(request.app).runtime
+    runtime = app_state(request.app).runtime
     return DetachedRequesterContext(
         requester_id=requester_id,
         config=config,
@@ -717,7 +719,7 @@ async def _chat_completions(
         thread_id=None,
         resolved_thread_id=None,
     )
-    runtime = config_lifecycle.app_state(request.app).runtime
+    runtime = app_state(request.app).runtime
     knowledge_refresh_scheduler = runtime.knowledge_refresh_scheduler
     budget_monitor = runtime.budget_monitor
     budget = TurnBudget(monitor=budget_monitor, requester_id=execution_identity.requester_id)

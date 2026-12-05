@@ -21,7 +21,7 @@ from mindroom.agents import create_agent
 from mindroom.approval.tool_owners import required_approval_tool_names
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.delegation.state import SubagentPersona
-from mindroom.event_journal import ApprovalCall
+from mindroom.event_journal.approval_calls import ApprovalCall
 from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed, toolkit_authority
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.placement import tool_placement

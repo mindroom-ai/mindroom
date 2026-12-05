@@ -72,7 +72,6 @@ import mindroom.knowledge.refresh_scheduler as knowledge_refresh_scheduler_modul
 import mindroom.live_frames.subagents as subagent_frames_module
 import mindroom.managed_avatars as managed_avatars_module
 import mindroom.matrix.client_room_admin as client_room_admin_module
-import mindroom.matrix.rooms as matrix_rooms_module
 import mindroom.reply_turn.locked_turn as locked_turn_module
 import mindroom.reply_turn.request as reply_request_module
 import mindroom.response_runner as response_runner_module
@@ -115,26 +114,24 @@ from mindroom.dispatch_handoff import (
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, ScheduledHistoryBudget
 from mindroom.edit_regenerator import EditRegenerator
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-from mindroom.event_journal import (
+from mindroom.event_journal import turn_rows
+from mindroom.event_journal.membership_state import claim_membership_epoch
+from mindroom.event_journal.models import (
     AdmissionResult,
     ConversationPage,
     DeliveryAcknowledgement,
-    DeliveryStage,
     EventClass,
     EventKind,
     FinalAnswerEnqueue,
     InboundEvent,
     MatrixDelivery,
-    MatrixDeliveryView,
     PermanentDeliveryFailure,
-    PrincipalStore,
-    ProjectedEvent,
-    RelationView,
     VisibleMessage,
-    turn_rows,
 )
-from mindroom.event_journal import reads as journal_reads
 from mindroom.event_journal.outbox import matrix_delivery_payload
+from mindroom.event_journal.projection import ProjectedEvent
+from mindroom.event_journal.store import PrincipalStore
+from mindroom.event_journal.views import MatrixDeliveryView, RelationView
 from mindroom.execution_preparation import _build_unseen_context_messages
 from mindroom.file_locks import advisory_file_lock
 from mindroom.final_delivery import Completed, Failed, FailureCause, FinalDeliveryOutcome, TurnEnding
@@ -183,6 +180,7 @@ from mindroom.providers.pipeline import connectivity as connectivity_pipeline
 from mindroom.providers.pipeline import media as media_pipeline
 from mindroom.providers.pipeline import webp as webp_pipeline
 from mindroom.reaction_dispatch import ReactionDispatcher
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_admission import ResponseAdmissionGate
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation
@@ -257,8 +255,9 @@ if TYPE_CHECKING:
     from mindroom.agent_cli.session import CliTurnOwner
     from mindroom.approval.recovery import ApprovalRecovery
     from mindroom.dispatch_handoff import DispatchEvent
-    from mindroom.event_journal import ApprovalDeliveryView, EventJournalStore
     from mindroom.event_journal.backend import Backend, Operation
+    from mindroom.event_journal.store import EventJournalStore
+    from mindroom.event_journal.views import ApprovalDeliveryView
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.orchestrator import _MultiAgentOrchestrator
@@ -534,7 +533,7 @@ async def membership_epoch_is_active(store: PrincipalStore, room_id: str, epoch:
     """Probe the journal's row-locked active-membership predicate."""
     # This is deliberately white-box: production callers use higher-level store guards.
     return await store._backend.write(
-        lambda transaction: journal_reads.claim_membership_epoch(
+        lambda transaction: claim_membership_epoch(
             transaction,
             store._principal_id,
             room_id=room_id,
@@ -1481,7 +1480,7 @@ async def journal_database(
     each other is a question only a second store over the same database can ask,
     and every store this hands out is closed when the test ends.
     """
-    from mindroom.event_journal import EventJournalStore  # noqa: PLC0415
+    from mindroom.event_journal.store import EventJournalStore  # noqa: PLC0415
 
     backend = str(request.param)
     if backend == "sqlite":
@@ -2465,7 +2464,7 @@ def install_runtime_journal_support(bot: RuntimeBot) -> RuntimeBot:
                     client.invited_rooms.pop(room_id, None)
             return joined
         if target_membership == "leave":
-            return await matrix_rooms_module.leave_room(client, room_id)
+            return await client_room_admin_module.leave_room(client, room_id)
         msg = f"Unsupported test room membership target: {target_membership}"
         raise ValueError(msg)
 

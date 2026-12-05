@@ -40,7 +40,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from mindroom.event_journal import HydrationPolicy
+from mindroom.event_journal.models import HydrationPolicy
 from mindroom.matrix.conversation_hydration import ConversationHydrator
 from mindroom.matrix.conversation_reads import ConversationReader, projected_visible_messages
 from mindroom.path_confinement import MAX_READ_BYTES

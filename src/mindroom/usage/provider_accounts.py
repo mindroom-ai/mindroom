@@ -24,6 +24,7 @@ from mindroom.providers.credentials import (
 from mindroom.providers.identity import model_identity
 from mindroom.providers.key_checks import model_uses_probe_origin
 from mindroom.providers.names import ROUTE_PROVIDERS, provider_route
+from mindroom.providers.openai.codex_auth import is_user_scoped_codex_model
 from mindroom.usage.limit_store import normalize_codex_scope_key
 
 if TYPE_CHECKING:
@@ -219,6 +220,8 @@ def discover_accounts(config: Config, runtime_paths: RuntimePaths) -> list[Accou
 
     for model_key in sorted(config.models):
         mc = config.models[model_key]
+        if is_user_scoped_codex_model(mc):
+            continue
         route, identity, extra = provider_route(mc.provider), model_identity(mc), mc.extra_kwargs or {}
         if route == "codex":
             raw_home = extra.get("codex_home")

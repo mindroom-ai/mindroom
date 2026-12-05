@@ -26,7 +26,7 @@ from mindroom.knowledge.memory_entries import MEMORY_ENTRIES_STRATEGY_ID
 from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 from mindroom.knowledge.utils import resolve_agent_knowledge_access, resolve_agent_knowledge_access_async
 from mindroom.knowledge.vector_store import KnowledgeCollection
-from mindroom.memory._file_backend import FileMemoryBackend
+from mindroom.memory.file_backend import FileMemoryBackend
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.conftest import bind_runtime_paths, test_runtime_paths
@@ -488,7 +488,7 @@ async def test_file_memory_write_reuses_trust_zone_refresh_gate(
     )
     refreshed: list[str] = []
     monkeypatch.setattr(
-        "mindroom.memory._file_backend.schedule_semantic_file_memory_refresh",
+        "mindroom.memory.file_backend.schedule_semantic_file_memory_refresh",
         lambda **kwargs: refreshed.append(str(kwargs["scope_user_id"])) or True,
     )
 

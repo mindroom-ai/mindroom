@@ -15,7 +15,7 @@ from nio.crypto import InboundGroupSession, OlmAccount, OutboundGroupSession
 from nio.durable import DurableSyncConfig
 
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.event_journal import EventJournalStore
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix._owned_session import MatrixCredentials, OwnedMatrixSession, open_owned_matrix_session
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from tests.conftest import make_visible_message, serve_conversation_reader

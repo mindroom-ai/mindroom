@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from mindroom.config.legacy_fields import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.oauth.atlassian import (
     ATLASSIAN_PRODUCTS,
     AtlassianProduct,

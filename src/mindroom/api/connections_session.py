@@ -12,6 +12,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth import CONNECTIONS_SIGN_IN_REQUIRED, is_administrator, require_connections_user
 from mindroom.api.connection_agents import (
     CONNECTIONS_HEADERS,
@@ -133,7 +134,7 @@ async def verified_connections_user(openid_token: MatrixOpenIDToken, request: Re
     except MatrixOpenIDError as error:
         raise HTTPException(error.status_code, error.detail, headers=CONNECTIONS_HEADERS) from error
     # Any homeserver user can obtain a valid token, so only users with portal access get a session.
-    app_state = config_lifecycle.app_state(request.app)
+    app_state = get_app_state(request.app)
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     user = resolve_connection_user(snapshot, matrix_user_id, membership_index=app_state.runtime.agent_reply_memberships)
     if not user.visible_agent_names:

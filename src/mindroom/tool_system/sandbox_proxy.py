@@ -32,10 +32,10 @@ from mindroom.runtime_env_policy import KUBERNETES_POD_LIMIT_ENV_NAMES
 from mindroom.shell.background_scope import current_shell_background_scope
 from mindroom.shell.policy import shell_request_budget_seconds
 from mindroom.timing import reply_timing_binding
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import SupportsPrimaryCallPlacement
 from mindroom.tool_system.dedicated_threads import WORKER_PROXY_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import decode_media_result, is_media_result_envelope
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 from mindroom.tool_system.placement import primary_owns_tool_settings, sandbox_proxy_config
 from mindroom.tool_system.progress import report_tool_metadata, structured_result_requested, structured_tool_result
 from mindroom.tool_system.runtime_context import (
@@ -43,13 +43,17 @@ from mindroom.tool_system.runtime_context import (
     WorkerProgressPump,
     get_call_output_stream,
     get_call_progress_sink,
-    get_tool_runtime_context,
     get_worker_progress_pump,
     note_call_cancelled_never_ran,
     note_call_refusal,
 )
 from mindroom.tool_system.tool_environment import ToolEnvironment, current_tool_environment
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
+    ToolOutcome,
+    ToolValue,
+    normalize_output_path_argument,
+)
 from mindroom.tool_system.worker_proxy_client import (
     STOP_CONFIRMATION_SECONDS,
     WorkerCallCancellation,
@@ -1350,7 +1354,6 @@ __all__ = [
     "lease_worker_manager",
     "runner_config_snapshot",
     "save_attachment_to_worker",
-    "to_json_compatible",
     "view_file_from_worker",
     "worker_call",
     "worker_proxy_client_config",

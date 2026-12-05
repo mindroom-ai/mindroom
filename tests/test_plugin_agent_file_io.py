@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.tool_function import ToolFunction
+    from mindroom.workers.protocol import ExecuteResponse
 
 # The example tool of docs/plugins.md's "Agent files" section, which imports only the supported plugin surface.
 _AGENT_FILES_EXAMPLE = re.search(
@@ -164,7 +165,7 @@ async def test_plugin_tool_writes_and_reads_agent_files_in_a_worker(
     """A worker gives the tool the agent's workspace there and the agent's file_access from the request's config."""
     config, runtime_paths = _notes_runtime(tmp_path, file_access)
 
-    async def call(function_name: str, **kwargs: str) -> sandbox_runner_module.ExecuteResponse:
+    async def call(function_name: str, **kwargs: str) -> ExecuteResponse:
         request = execute_call(
             runtime_paths,
             config,

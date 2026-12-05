@@ -24,7 +24,7 @@ from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.file_locks import async_exclusive_file_lock
 from mindroom.journal_dispatch import JournalDispatcher
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent, send_message_result

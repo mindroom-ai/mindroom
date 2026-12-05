@@ -13,7 +13,7 @@ import pytest
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.constants import HOOK_SOURCE_KEY, SOURCE_KIND_KEY
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
-from mindroom.event_journal import ConversationPage, VisibleMessage
+from mindroom.event_journal.models import ConversationPage, VisibleMessage
 from mindroom.llm.provider import TokenCounter
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
@@ -230,9 +230,12 @@ def _resolve_context(*, rooms: dict | None = None) -> SimpleNamespace:
 
 
 @pytest.fixture
-def _allow_access(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(call_origin, "room_access_allowed", AsyncMock(return_value=True))
+def allowed_access(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Grant room access and return the mock for assertions about when it runs."""
+    allowed = AsyncMock(return_value=True)
+    monkeypatch.setattr(call_origin, "room_access_allowed", allowed)
     monkeypatch.setattr(call_origin, "current_internal_sender_ids", lambda _config, _paths: frozenset({AGENT}))
+    return allowed
 
 
 def _history(*messages: ResolvedVisibleMessage) -> ThreadHistoryResult:
@@ -261,7 +264,7 @@ def _page(*messages: tuple[str, str | None, dict]) -> ConversationPage:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_builds_labelled_snapshot_with_thread_title(monkeypatch: pytest.MonkeyPatch) -> None:
     """A thread origin yields its labelled messages and the agent-written title, with one-line names."""
     mallory = "@mallory:example.org"
@@ -293,7 +296,7 @@ async def test_resolve_builds_labelled_snapshot_with_thread_title(monkeypatch: p
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_labels_hook_output_from_the_agent_account_apart_from_its_replies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -323,7 +326,7 @@ async def test_resolve_labels_hook_output_from_the_agent_account_apart_from_its_
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_labels_members_so_display_names_cannot_pose_as_agent_or_caller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -358,7 +361,7 @@ async def test_resolve_labels_members_so_display_names_cannot_pose_as_agent_or_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_brief_names_the_caller_by_matrix_id_apart_from_a_namesake(monkeypatch: pytest.MonkeyPatch) -> None:
     """A member with the caller's display name is not mistaken for the caller, even when the caller wrote nothing."""
     eve = "@eve:example.org"
@@ -379,7 +382,7 @@ async def test_brief_names_the_caller_by_matrix_id_apart_from_a_namesake(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_ignores_thread_summaries_from_untrusted_senders(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only a runtime-owned sender can set the title the agent is told."""
     history = _history(
@@ -400,7 +403,7 @@ async def test_resolve_ignores_thread_summaries_from_untrusted_senders(monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_skips_empty_bodies_and_falls_back_to_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     """Blank messages are dropped, unknown senders keep their id, and an unnamed room uses nio's computed name."""
     stranger = "@stranger:example.org"
@@ -428,7 +431,7 @@ async def test_resolve_skips_empty_bodies_and_falls_back_to_ids(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_reads_the_bounded_room_conversation_for_room_origin() -> None:
     """A room-level origin reads the room's own conversation and needs no thread root."""
     context = _resolve_context()
@@ -459,8 +462,10 @@ async def test_resolve_rejects_caller_without_origin_access(monkeypatch: pytest.
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
-async def test_resolve_rejects_the_call_room_as_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_resolve_rejects_the_call_room_as_origin(
+    monkeypatch: pytest.MonkeyPatch,
+    allowed_access: AsyncMock,
+) -> None:
     """An origin in the call room itself is rejected before any read."""
     read = AsyncMock()
     monkeypatch.setattr(call_origin, "complete_thread_history", read)
@@ -471,12 +476,12 @@ async def test_resolve_rejects_the_call_room_as_origin(monkeypatch: pytest.Monke
         context=context,  # type: ignore[arg-type]
     )
     assert resolved is None
-    call_origin.room_access_allowed.assert_not_awaited()
+    allowed_access.assert_not_awaited()
     read.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_rejects_origin_room_the_agent_is_not_in(monkeypatch: pytest.MonkeyPatch) -> None:
     """An origin room the agent has not joined is rejected before any read."""
     read = AsyncMock()
@@ -490,7 +495,7 @@ async def test_resolve_rejects_origin_room_the_agent_is_not_in(monkeypatch: pyte
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 @pytest.mark.parametrize(
     "messages",
     [(), (replace(_message("$other", CALLER, "Different thread"), thread_id="$elsewhere"),)],
@@ -509,7 +514,7 @@ async def test_resolve_rejects_event_that_is_not_the_thread_root(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_rejects_a_thread_reply_stamped_as_the_root() -> None:
     """A reply inside another thread is not a root, even though reading it by id returns it first."""
     reply_content = {
@@ -535,7 +540,7 @@ async def test_resolve_rejects_a_thread_reply_stamped_as_the_root() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_rejects_an_edited_thread_reply_stamped_as_the_root() -> None:
     """An edit drops the reply's relation from its visible content, but its stored thread still shows it is a reply."""
     context = _resolve_context()
@@ -552,7 +557,7 @@ async def test_resolve_rejects_an_edited_thread_reply_stamped_as_the_root() -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_accepts_a_thread_whose_root_is_a_rich_reply() -> None:
     """A root that replies to an earlier message still roots its thread."""
     root_content = {
@@ -576,7 +581,7 @@ async def test_resolve_accepts_a_thread_whose_root_is_a_rich_reply() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_accepts_a_long_thread_whose_root_fell_off_the_bounded_page() -> None:
     """The bounded read keeps the newest replies, so a valid root can be missing from the page."""
     context = _resolve_context()
@@ -595,7 +600,7 @@ async def test_resolve_accepts_a_long_thread_whose_root_fell_off_the_bounded_pag
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_rejects_when_origin_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failing read never raises into the call join."""
     monkeypatch.setattr(call_origin, "complete_thread_history", AsyncMock(side_effect=RuntimeError("boom")))
@@ -726,7 +731,7 @@ def test_handoff_note_points_at_the_origin_never_the_call_room(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 async def test_resolve_drops_tool_markers_from_agent_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     """The call brief carries what the agent wrote, not its tool display markers."""
     trace = build_tool_trace_content([ToolTraceEntry(type="tool_call_completed", tool_name="shell")]) or {}
@@ -756,7 +761,7 @@ def test_build_call_brief_fits_the_budget_as_its_recipient_counts_tokens() -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_allow_access")
+@pytest.mark.usefixtures("allowed_access")
 @pytest.mark.parametrize("thread_id", [None, "$root", "$reply"])
 async def test_direct_origin_snapshots_only_its_own_room_or_thread(thread_id: str | None) -> None:
     """The direct transport uses the joined conversation and never treats a reply as a root."""

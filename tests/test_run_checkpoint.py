@@ -40,7 +40,8 @@ from mindroom.history.storage import new_scope_session, remove_history_of_redact
 from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBeforeBatchContext, hook
 from mindroom.hooks.enrichment import continuation_notice_message
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance, is_continuation_notice
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, is_continuation_notice
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
 from mindroom.llm.request_identity import request_prefixes
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
@@ -360,14 +361,14 @@ async def test_checkpoints_leave_a_turn_that_finishes_and_the_turn_after_it_unch
         return model.requests, stored_runs(config, runtime_paths_for(config), _SESSION)
 
     saves: list[RunStatus] = []
-    save_checkpoint = loop_hooks.checkpoint_hooks.__globals__["save_run_checkpoint"]
+    save_checkpoint = checkpoint_hooks.__globals__["save_run_checkpoint"]
 
     async def counting(*args: Any, **kwargs: Any) -> object:  # noqa: ANN401
         outcome = await save_checkpoint(*args, **kwargs)
         saves.append(args[2].status)
         return outcome
 
-    monkeypatch.setitem(loop_hooks.checkpoint_hooks.__globals__, "save_run_checkpoint", counting)
+    monkeypatch.setitem(checkpoint_hooks.__globals__, "save_run_checkpoint", counting)
     requests, runs = await converse(tmp_path / "checkpointed")
     # Each tool batch saved before it ran, and each later request of its run saved what it sends.
     assert saves == [RunStatus.cancelled] * 4

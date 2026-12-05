@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from mindroom import constants
+from mindroom import constants, yaml_io
 from mindroom.matrix import state as matrix_state
 from mindroom.matrix.state import MatrixState, _load_matrix_state_file_cached, matrix_state_for_runtime
 from tests.conftest import test_runtime_paths
@@ -120,14 +120,14 @@ def test_resolve_room_aliases_does_not_reparse_yaml(
     _load_matrix_state_file_cached.cache_clear()
 
     safe_load_calls = 0
-    real_safe_load = matrix_state.yaml_io.safe_load
+    real_safe_load = yaml_io.safe_load
 
     def _counting_safe_load(stream: object) -> object:
         nonlocal safe_load_calls
         safe_load_calls += 1
         return real_safe_load(stream)
 
-    monkeypatch.setattr(matrix_state.yaml_io, "safe_load", _counting_safe_load)
+    monkeypatch.setattr(yaml_io, "safe_load", _counting_safe_load)
 
     matrix_state.resolve_room_aliases(["dev", "#external:localhost"], runtime_paths)
     matrix_state.resolve_room_aliases(["dev", "#external:localhost"], runtime_paths)
@@ -152,7 +152,7 @@ def test_matrix_state_cached_reads_do_not_stat_the_file(tmp_path: Path, monkeypa
             stat_calls += 1
         return original_stat(self, *args, **kwargs)
 
-    monkeypatch.setattr(matrix_state.Path, "stat", counting_stat)
+    monkeypatch.setattr(Path, "stat", counting_stat)
 
     second = matrix_state_for_runtime(runtime_paths)
     third = matrix_state_for_runtime(runtime_paths)
@@ -258,7 +258,7 @@ def test_matrix_state_cache_observes_external_write_after_stat_ttl(tmp_path: Pat
     external = first.model_copy(deep=True)
     external.add_room("research", room_id="!research:localhost", alias="#research:localhost", name="research")
     state_file.write_text(
-        matrix_state.yaml_io.safe_dump(
+        yaml_io.safe_dump(
             external.model_dump(mode="json"),
             default_flow_style=False,
             sort_keys=False,

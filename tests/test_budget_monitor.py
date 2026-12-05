@@ -103,9 +103,9 @@ class _Scans:
         self.release.set()
         self.error: Exception | None = None
         self.unavailable = 0
-        monkeypatch.setattr(monitor_module, "collect_monthly_spend", self._collect)
+        monkeypatch.setattr(monitor_module, "collect_monthly_spend", self.collect)
 
-    def _collect(self, _config: Config, _paths: RuntimePaths, now: datetime, _prices: object) -> SpendSnapshot:
+    def collect(self, _config: Config, _paths: RuntimePaths, now: datetime, _prices: object) -> SpendSnapshot:
         self.calls += 1
         self.release.wait(5)
         if self.error is not None:
@@ -422,11 +422,10 @@ def test_bridge_bot_requesters_are_never_budgeted(tmp_path: Path) -> None:
 async def test_rescans_wait_for_the_minimum_interval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     scans = _Scans(monkeypatch, {})
     started: list[float] = []
-    collect = monitor_module.collect_monthly_spend
 
     def timed(*args: object) -> SpendSnapshot:
         started.append(time.monotonic())
-        return collect(*args)  # type: ignore[arg-type]
+        return scans.collect(*args)  # type: ignore[arg-type]
 
     monkeypatch.setattr(monitor_module, "collect_monthly_spend", timed)
     current = [_config()]
@@ -451,12 +450,11 @@ async def test_slow_scans_are_spaced_by_their_duration(tmp_path: Path, monkeypat
     """A scan holds the GIL the event loop needs, so a slow scan must not restart right after it ends."""
     scans = _Scans(monkeypatch, {})
     started: list[float] = []
-    collect = monitor_module.collect_monthly_spend
 
     def slow(*args: object) -> SpendSnapshot:
         started.append(time.monotonic())
         time.sleep(0.1)
-        return collect(*args)  # type: ignore[arg-type]
+        return scans.collect(*args)  # type: ignore[arg-type]
 
     monkeypatch.setattr(monitor_module, "collect_monthly_spend", slow)
     monitor = BudgetMonitor(

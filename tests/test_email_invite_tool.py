@@ -14,7 +14,7 @@ from mindroom.config.models import ModelConfig, RouterConfig
 from mindroom.custom_tools import email_invite as tool_module
 from mindroom.custom_tools.email_invite import EmailInviteTools
 from mindroom.email_invites import store
-from mindroom.email_invites.mail import EmailInviteMailError, invite_link
+from mindroom.email_invites.mail import EmailInviteMailError, build_invite_mail, invite_link
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
@@ -314,7 +314,7 @@ async def test_cap_texts(harness: Harness, limit: str, text: str) -> None:
     def raise_limit(*_args: object, **_kwargs: object) -> None:
         raise store.EmailInviteLimitError(limit)  # type: ignore[arg-type]
 
-    harness.monkeypatch.setattr(tool_module.store, "issue_code", raise_limit)
+    harness.monkeypatch.setattr(store, "issue_code", raise_limit)
     result = await harness.call("email_invite_write", BAS, "invite", "alice@example.com")
     assert result == f"Error: limit reached: {text}."
     assert harness.mails == []
@@ -394,7 +394,7 @@ async def test_resend_at_cap_keeps_old_link(harness: Harness) -> None:
 @pytest.mark.asyncio
 async def test_unbuildable_mail_cancels_the_invite(harness: Harness) -> None:
     """A sender with a line break cancels the invite with a clean error and leaves no row shown as sent."""
-    real = tool_module.build_invite_mail
+    real = build_invite_mail
     bad_sender = {"sender": "a@example.org\nBcc: x@example.org"}
     harness.monkeypatch.setattr(tool_module, "build_invite_mail", lambda **kwargs: real(**{**kwargs, **bad_sender}))
     result = await harness.call("email_invite_write", BAS, "invite", "alice@example.com")

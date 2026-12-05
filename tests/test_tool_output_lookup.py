@@ -22,14 +22,10 @@ from mindroom.approval.resume import resume_inputs
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY
 from mindroom.dispatch_source import ScheduledHistoryBudget
-from mindroom.history.storage import (
-    remove_history_of_redacted_events,
-    update_pruned_tool_outputs,
-    with_pruned_tool_outputs,
-)
+from mindroom.history.storage import remove_history_of_redacted_events, update_pruned_tool_outputs
 from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputReader, bind_tool_output_reader
 from mindroom.history.tool_pruning import apply_pruned_tool_outputs
-from mindroom.history.types import HistoryScope
+from mindroom.history.types import HistoryScope, with_pruned_tool_outputs
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import Capabilities

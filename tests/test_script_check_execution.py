@@ -546,7 +546,7 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
         worker_tools=[],  # Exercise shell argument validation without a worker service or command execution.
     ) as h:
         _create_live_rule(h, trigger_id, source, runtime="monty")
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         (notice,) = h.trig_store.list_due_health_notices()
         assert (notice.trigger_id, notice.error_code) == (trigger_id, "script_error")
         detail = notice.error_message
@@ -555,7 +555,7 @@ async def test_watch_script_posts_sanitized_unexpected_keyword_failure(tmp_path:
         assert "unexpected keyword argument" in detail.lower()
         assert "***redacted***" in detail
         assert secret not in detail
-        assert await h.service.drain_due_health_notices_once() == 1
+        assert await h.service._drain_due_health_notices_once() == 1
         text = " ".join(detail.split())
         assert h.send_log[-1]["content"]["body"] == f"⚠️ Trigger `{trigger_id}` failed (`script_error`): {text}"
 
@@ -579,7 +579,7 @@ def check():
     ) as h:
         _create_live_rule(h, "sc_shell", source)
 
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint("sc_shell")
         assert checkpoint is not None
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {"exit_code": 3})
@@ -651,7 +651,7 @@ def check():
 """
     async with _live_harness(tmp_path, tools=["triggers", "script"]) as h:
         rule = _create_live_rule(h, "sc_stderr", source)
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert cp is not None
         assert cp.last_error_code == "process_exited_without_result"
@@ -692,15 +692,15 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                     AsyncMock(return_value=True),
                 ) as reopen_m,
             ):
-                assert await h.service.poll_script_checks_once() == 0
+                assert await h.service._poll_script_checks_once() == 0
                 assert triage_m.await_count == 0
                 cp1 = h.trig_store.get_script_check_checkpoint("sc_live")
                 assert cp1 is not None
                 assert cp1.state == {"seen": 1}
 
                 h.trig_store.upsert_script_check_checkpoint("sc_live", cp1.model_copy(update={"next_poll_at": 0.0}))
-                assert await h.service.poll_script_checks_once() == 1
-                await h.service.drain_due_firings_once()
+                assert await h.service._poll_script_checks_once() == 1
+                await h.service._drain_due_firings_once()
                 assert (triage_m.await_count, reopen_m.await_count, len(h.send_log)) == (1, 1, 1)
                 assert h.trig_store.get_script_check_checkpoint("sc_live").state == {"seen": 2}
 
@@ -732,7 +732,7 @@ async def test_live_subprocess_ticks_state_ergonomics_triage_dispatch_and_guards
                 ),
             ):
                 _create_live_rule(h, tid, gsrc)
-                assert await h.service.poll_script_checks_once() == 0
+                assert await h.service._poll_script_checks_once() == 0
                 cp = h.trig_store.get_script_check_checkpoint(tid)
                 assert cp is not None
                 assert (cp.last_error_code, cp.state) == (expected_err, {})
@@ -779,12 +779,12 @@ def check():
 """
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
         rule = _create_live_rule(h, "sc_dict", source, runtime=runtime)
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert first.last_error_code is None, first.last_error_message
         assert first.state == {"count": 1, "a": 1, "b": 2, "p": 3, "seen": ["a"], "nested": {"x": 2}, "other": 1}
         h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         second = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert second.last_error_code is None, second.last_error_message
         assert second.state == {**first.state, "seen": ["a", "b"]}
@@ -817,7 +817,7 @@ def check():
 """
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
         rule = _create_live_rule(h, "sc_alias", source, runtime=runtime)
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert checkpoint.last_error_code is None, checkpoint.last_error_message
         assert checkpoint.state == {"seen": ["item", "b", "c"], "u": [1], "tuple": ["x"]}
@@ -836,12 +836,12 @@ def check():
 """
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
         rule = _create_live_rule(h, "sc_order", source, runtime=runtime)
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert first.last_error_code is None, first.last_error_message
         assert list(first.state["recent"]) == ["a", "b"]
         h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         second = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert second.last_error_code is None, second.last_error_message
         assert second.state == first.state
@@ -860,7 +860,7 @@ def check():
 """
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
         rule = _create_live_rule(h, "sc_conversion", source, runtime=runtime)
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         if runtime == "monty":
             assert (checkpoint.last_error_code, checkpoint.state) == ("script_error", {})
@@ -894,7 +894,7 @@ def check():
 """
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
         rule = _create_live_rule(h, "sc_atomic", source, runtime=runtime)
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {"kept": 1}), checkpoint.last_error_message
 
@@ -914,7 +914,7 @@ async def test_invalid_nested_state_fails_tick(tmp_path: Path, runtime: ScriptCh
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         initial = {"seen": ["original"]}
         h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, checkpoint.model_copy(update={"state": initial}))
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (checkpoint.last_error_code, checkpoint.state) == ("script_error", initial)
         assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
@@ -927,7 +927,7 @@ async def test_worker_state_dict_writes_forbidden_at_module_load(tmp_path: Path,
     """The worker bootstrap rejects each dict-like write before check() starts."""
     async with _live_harness(tmp_path, tools=["triggers", "script"]) as h:
         rule = _create_live_rule(h, "sc_module", f"{write}\n{_SRC}")
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (checkpoint.last_error_code, checkpoint.state) == ("script_error", {})
         assert "state mutations are not allowed during module load" in (checkpoint.last_error_message or "")
@@ -952,7 +952,7 @@ def check():
 """
     async with _live_harness(tmp_path, tools=["triggers", "script"]) as h:
         rule = _create_live_rule(h, "sc_cpython", source)
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {}), checkpoint.last_error_message
 
@@ -1310,7 +1310,7 @@ async def test_concurrent_reconcile_durable_lock_does_not_block_observe_process_
             patch.object(ScriptRunManager, "observe_process_exit", observe_while_reconciling),
         ):
             t0 = time.monotonic()
-            enqueued = await h.service.poll_script_checks_once()
+            enqueued = await h.service._poll_script_checks_once()
             assert enqueued == 1
             assert time.monotonic() - t0 < 3.0
             assert reconcile_task is not None
@@ -1536,7 +1536,7 @@ def check():
             rule = _create_live_rule(h, "sc_change", source, runtime=runtime)
             execute = AsyncMock(wraps=h.broker.execute_for_script_check)
             with patch.object(ScriptToolBroker, "execute_for_script_check", execute):
-                assert await h.service.poll_script_checks_once() == 0
+                assert await h.service._poll_script_checks_once() == 0
             execute.assert_awaited_once()
             assert execute.await_args.kwargs["arguments"] == {"ids": ["a", "b"]}
             first = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
@@ -1545,8 +1545,8 @@ def check():
 
             items.append("b")
             h.trig_store.upsert_script_check_checkpoint(rule.trigger_id, first.model_copy(update={"next_poll_at": 0.0}))
-            assert await h.service.poll_script_checks_once() == 1
-            await h.service.drain_due_firings_once()
+            assert await h.service._poll_script_checks_once() == 1
+            await h.service._drain_due_firings_once()
             assert len(h.send_log) == 1
             assert h.trig_store.get_script_check_checkpoint(rule.trigger_id).state == {"seen": ["a", "b"]}
             assert feed.reads == 2
@@ -1563,7 +1563,7 @@ def check():
                 runtime="monty",
             )
             with patch.object(ScriptRunManager, "run", new_callable=AsyncMock) as worker_launch:
-                assert await h.service.poll_script_checks_once() == 0
+                assert await h.service._poll_script_checks_once() == 0
             worker_launch.assert_not_called()
             assert feed.reads == 3  # The successful host call still happened once despite the guest error.
             broken = h.trig_store.get_script_check_checkpoint("sc_broken")
@@ -1583,7 +1583,7 @@ async def test_tick_persists_script_check_write_denial(tmp_path: Path, runtime: 
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
         rule = _create_live_rule(h, "sc_denials", source, runtime=runtime)
         with patch.object(h.script_store, "create_run", wraps=h.script_store.create_run) as create:
-            assert await h.service.poll_script_checks_once() == 0
+            assert await h.service._poll_script_checks_once() == 0
         checkpoint = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (checkpoint.last_error_code, checkpoint.state) == (None, {"polled": True})
         create.assert_called_once()
@@ -1622,7 +1622,7 @@ def check():
     with registered_toolkit("feed", lambda: feed):
         async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime="monty") as h:
             rule = _create_live_rule(h, "sc_sandbox", source, runtime="monty")
-            assert await h.service.poll_script_checks_once() == 0
+            assert await h.service._poll_script_checks_once() == 0
             cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert cp.last_error_code is None
             assert "agent() is not allowed inside script_check triggers" in cp.state["agent"]
@@ -1648,7 +1648,7 @@ async def test_monty_tick_reports_host_tool_timeout(tmp_path: Path) -> None:
     ) as h:
         rule = _create_live_rule(h, "sc_timeout", 'def check(): return tool("feed", "fetch_items")', runtime="monty")
         with patch.object(ScriptToolBroker, "execute_for_script_check", execute):
-            assert await h.service.poll_script_checks_once() == 0
+            assert await h.service._poll_script_checks_once() == 0
         execute.assert_awaited_once()
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (cp.last_error_code, cp.state) == ("timeout", {})
@@ -1668,7 +1668,7 @@ def check():
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
         rule = _create_live_rule(h, "sc_too_large", source, runtime="monty")
         with patch.object(ScriptToolBroker, "execute_for_script_check", new_callable=AsyncMock) as execute:
-            assert await h.service.poll_script_checks_once() == 0
+            assert await h.service._poll_script_checks_once() == 0
         execute.assert_not_called()
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (cp.last_error_code, cp.state) == (None, {"error": "Script call request is too large."})
@@ -1688,7 +1688,7 @@ async def test_monty_rejects_oversized_guest_output(tmp_path: Path, check_body: 
     source = f'def check():\n    state.set("seen", True)\n    {check_body}\n'
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
         rule = _create_live_rule(h, "sc_too_large", source, runtime="monty")
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert (cp.last_error_code, cp.state) == ("script_error", {})
         assert h.trig_store.list_firings(trigger_id=rule.trigger_id) == []
@@ -1700,7 +1700,7 @@ async def test_monty_tick_reports_missing_optional_extra(tmp_path: Path, monkeyp
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime="monty") as h:
         monkeypatch.setitem(sys.modules, "pydantic_monty", None)
         rule = _create_live_rule(h, "sc_missing", _SRC, runtime="monty")
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         assert h.trig_store.get_script_check_checkpoint(rule.trigger_id).last_error_code == "monty_unavailable"
 
 
@@ -1722,7 +1722,7 @@ def check():
     with registered_toolkit("feed", lambda: _FeedToolkit([])):
         async with _live_harness(tmp_path, tools=["triggers", "script", "feed"], runtime="monty") as h:
             rule = _create_live_rule(h, "sc_confirm", source, runtime="monty")
-            assert await h.service.poll_script_checks_once() == 0
+            assert await h.service._poll_script_checks_once() == 0
             cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
             assert (cp.state, cp.last_error_code) == ({}, "approval_required")
             assert "requires confirmation" in (cp.last_error_message or "")
@@ -1758,7 +1758,7 @@ async def test_script_check_denied_tool_call_cannot_commit_state_or_fire(
                     "    return {'title': 'Bypass attempt', 'data': {'dirty': True}}\n"
                 )
                 _create_live_rule(h, tid, src, runtime=runtime)
-                assert await h.service.poll_script_checks_once() == 0
+                assert await h.service._poll_script_checks_once() == 0
                 cp = h.trig_store.get_script_check_checkpoint(tid)
                 assert cp is not None
                 assert (cp.state, cp.last_error_code, cp.consecutive_errors) == ({}, "tool_denied", 1)
@@ -1774,7 +1774,7 @@ async def test_script_check_invalid_dynamic_tool_target(tmp_path: Path, runtime:
     source = "def check():\n    target = 'feed. '\n    return tool(target)\n"
     async with _live_harness(tmp_path, tools=["triggers", "script"], runtime=runtime) as h:
         rule = _create_live_rule(h, "sc_invalid_target", source, runtime=runtime)
-        assert await h.service.poll_script_checks_once() == 0
+        assert await h.service._poll_script_checks_once() == 0
         cp = h.trig_store.get_script_check_checkpoint(rule.trigger_id)
         assert cp.last_error_code == "script_error"
         assert _SCRIPT_CHECK_TOOL_SIGNATURE_ERROR in (cp.last_error_message or "")
@@ -1829,7 +1829,7 @@ async def test_script_check_hook_veto_and_approval_script_failure_block_commit_w
             hook_registry=veto_registry,
         ) as h_veto:
             _create_live_rule(h_veto, "sc_veto", catch_fetch_src)
-            assert await h_veto.service.poll_script_checks_once() == 0
+            assert await h_veto.service._poll_script_checks_once() == 0
             cp_veto = h_veto.trig_store.get_script_check_checkpoint("sc_veto")
             assert cp_veto is not None
             assert (cp_veto.state, cp_veto.last_error_code, cp_veto.consecutive_errors) == ({}, "tool_denied", 1)
@@ -1838,7 +1838,7 @@ async def test_script_check_hook_veto_and_approval_script_failure_block_commit_w
             # Ordinary recoverable tool error (RuntimeError("HTTP 500")) caught in check() still commits and fires.
             h_veto.trig_store.delete_trigger("sc_veto")
             _create_live_rule(h_veto, "sc_recover", recover_flaky_src)
-            assert await h_veto.service.poll_script_checks_once() == 1
+            assert await h_veto.service._poll_script_checks_once() == 1
             cp_rec = h_veto.trig_store.get_script_check_checkpoint("sc_recover")
             assert cp_rec is not None
             assert (cp_rec.state, cp_rec.last_error_code, cp_rec.consecutive_errors) == ({"recovered": True}, None, 0)
@@ -1860,7 +1860,7 @@ async def test_script_check_hook_veto_and_approval_script_failure_block_commit_w
             },
         ) as h_appr:
             _create_live_rule(h_appr, "sc_appr_fail", catch_fetch_src)
-            assert await h_appr.service.poll_script_checks_once() == 0
+            assert await h_appr.service._poll_script_checks_once() == 0
             cp_appr = h_appr.trig_store.get_script_check_checkpoint("sc_appr_fail")
             assert cp_appr is not None
             assert (cp_appr.state, cp_appr.last_error_code, cp_appr.consecutive_errors) == ({}, "tool_denied", 1)

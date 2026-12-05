@@ -20,7 +20,7 @@ import pytest
 
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths, workspace_home_identity_env
-from mindroom.path_confinement import MAX_READ_BYTES
+from mindroom.path_confinement import MAX_READ_BYTES, sweep_generated_output
 from mindroom.shell.background_log import BackgroundLogPolicy, open_background_log
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.environment import _workspace_home_contract_env_from_process_env, shell_subprocess_env
@@ -1704,7 +1704,7 @@ async def test_background_log_sweep_filters_generated_names_and_kill_all_trailer
         recent.write_text("live", encoding="utf-8")
         recent_files.append(recent)
     with background_log_module._open_log_dir(log_dir) as dir_fd:
-        background_log_module.sweep_generated_output(
+        sweep_generated_output(
             dir_fd,
             name_pattern=background_log_module._BACKGROUND_LOG_NAME_RE,
             active_names=set(),

@@ -16,7 +16,8 @@ from mindroom import reply_lifecycle as rl
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
-from mindroom.event_journal import ApprovalFailure, DeliveryStage, EventClass, EventKind
+from mindroom.event_journal.approval_continuations import ApprovalFailure
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.final_delivery import Failed, FailureCause, TurnProgress
 from mindroom.history.types import HistoryScope
@@ -27,6 +28,7 @@ from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.message_target import MessageTarget
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
 from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_scope import ReplyRuntime, current_span
 from mindroom.response_sources import ResponseSources
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt, ResponsePausedForApproval
@@ -57,7 +59,9 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
-    from mindroom.event_journal import ApprovalContinuation, EventJournalStore, MatrixDelivery, PrincipalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_store import TurnStore
     from mindroom.turns.ingress import TurnIngress
@@ -619,7 +623,6 @@ async def test_failed_pause_handoff_keeps_the_regenerated_answer(
         ):
             await runner.locked.run_and_settle_locked_response(
                 request,
-                target=request.response_envelope.target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=AsyncMock(),

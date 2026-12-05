@@ -28,11 +28,8 @@ from mindroom.delegation.workers import (
     validate_sandbox_child,
 )
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.tool_system.runtime_context import (
-    get_detached_requester_context,
-    get_tool_runtime_context,
-    live_plugins,
-)
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import live_plugins
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

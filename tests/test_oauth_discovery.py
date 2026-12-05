@@ -17,15 +17,16 @@ from mindroom.credentials.policy import (
     OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY,
     RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY,
 )
-from mindroom.oauth import OAuthDiscoveryConfig, OAuthProvider, oauth_runtime_bootstrapper
 from mindroom.oauth.discovery import (
     _DISCOVERY_CACHE,
     _DYNAMIC_CLIENT_REGISTRATION_LOCKS,
+    OAuthDiscoveryConfig,
     _cross_loop_lock,
     _discover_metadata,
     _stored_registration,
+    oauth_runtime_bootstrapper,
 )
-from mindroom.oauth.providers import OAuthProviderError
+from mindroom.oauth.providers import OAuthProvider, OAuthProviderError
 from mindroom.server_fetch_url import ServerFetchUrlError
 from tests.oauth_test_utils import oauth_authorization_url
 

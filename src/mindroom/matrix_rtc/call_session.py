@@ -18,8 +18,8 @@ import nio
 
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE
 from mindroom.matrix_rtc.events import (
-    CALL_MEMBER_EVENT_TYPE,
     DEFAULT_MEMBERSHIP_EXPIRES_MS,
     CallMember,
     ReceivedFrameKey,

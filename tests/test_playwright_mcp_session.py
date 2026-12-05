@@ -7,8 +7,9 @@ import json
 import os
 import shutil
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
@@ -24,8 +25,15 @@ from tests.process_helpers import linux_pid_is_running
 _TURN_OWNER: contextvars.ContextVar[object] = contextvars.ContextVar("turn_owner")
 
 
+@dataclass(frozen=True)
+class _Transport:
+    events: list[str]
+    session_type: type
+    stdio: Callable[[StdioServerParameters], AbstractAsyncContextManager[tuple[object, object]]]
+
+
 @pytest.fixture
-def transport(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def fake_transport(monkeypatch: pytest.MonkeyPatch) -> _Transport:
     """Record actual actor ordering and context cleanup around an async session seam."""
     events: list[str] = []
 
@@ -64,7 +72,13 @@ def transport(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
     monkeypatch.setattr("mindroom.browser.playwright_mcp_session.ClientSession", Session)
     monkeypatch.setattr("mindroom.browser.playwright_mcp_session.stdio_client", stdio)
-    return events
+    return _Transport(events, Session, stdio)
+
+
+@pytest.fixture
+def transport(fake_transport: _Transport) -> list[str]:
+    """Return the ordered lifecycle events from the fake transport."""
+    return fake_transport.events
 
 
 @pytest.mark.asyncio
@@ -80,12 +94,12 @@ async def test_shared_actor_serializes_calls_and_closes(transport: list[str]) ->
 
 @pytest.mark.asyncio
 async def test_actor_does_not_keep_the_context_of_the_call_that_opened_it(
-    transport: list[str],
+    fake_transport: _Transport,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The long-lived actor serves later calls, so it must not hold the opening turn's contextvars."""
     contexts: list[contextvars.Context] = []
-    session_type = playwright_mcp_session.ClientSession
+    session_type = fake_transport.session_type
     original_call_tool = session_type.call_tool
 
     async def recording_call_tool(self: object, name: str, arguments: dict[str, object], **kwargs: object) -> object:
@@ -102,7 +116,7 @@ async def test_actor_does_not_keep_the_context_of_the_call_that_opened_it(
     await asyncio.create_task(turn())
     await actor.call_tool("two", {})
     await actor.close()
-    assert transport[-2:] == ["closed", "reaped"]
+    assert fake_transport.events[-2:] == ["closed", "reaped"]
     assert len(contexts) == 2
     assert all(_TURN_OWNER not in context for context in contexts)
 
@@ -172,7 +186,7 @@ async def test_retirement_settles_active_and_queued_calls_without_queued_dispatc
 @pytest.mark.parametrize("operation", ["close", "timeout", "cancel"])
 @pytest.mark.parametrize("cleanup_failure", [False, True])
 async def test_cancellation_during_close_propagates_after_cleanup_and_settlement(  # noqa: PLR0915
-    transport: list[str],
+    fake_transport: _Transport,
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
     *,
@@ -181,11 +195,11 @@ async def test_cancellation_during_close_propagates_after_cleanup_and_settlement
     """Cancelling a cleanup waiter must not report success or the earlier timeout."""
     cleanup_started = asyncio.Event()
     finish_cleanup = asyncio.Event()
-    original_stdio = playwright_mcp_session.stdio_client
+    transport = fake_transport.events
 
     @asynccontextmanager
     async def paused_stdio(parameters: StdioServerParameters) -> AsyncIterator[tuple[object, object]]:
-        async with original_stdio(parameters) as streams:
+        async with fake_transport.stdio(parameters) as streams:
             try:
                 yield streams
             finally:

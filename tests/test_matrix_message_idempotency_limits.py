@@ -13,7 +13,8 @@ import pytest
 
 from mindroom.custom_tools import matrix_message_idempotency as durable
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
-from mindroom.file_locks import file_lock_is_held
+from mindroom.durable_write import write_json_file_durable
+from mindroom.file_locks import async_exclusive_file_lock, file_lock_is_held
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.test_matrix_message_idempotency import context as context  # noqa: PLC0414
 from tests.test_matrix_message_idempotency import transport as transport  # noqa: PLC0414
@@ -147,7 +148,7 @@ async def test_expired_receipt_pruning_frees_admission(
             await MatrixMessageTools().matrix_message(action="send", message="second", idempotency_key="new"),
         )
         assert full["status"] == "error"
-        monkeypatch.setattr(durable.time, "time", lambda: now + 9 * 86400)
+        monkeypatch.setattr(time, "time", lambda: now + 9 * 86400)
         admitted = json.loads(
             await MatrixMessageTools().matrix_message(action="send", message="second", idempotency_key="new"),
         )
@@ -242,7 +243,7 @@ async def test_lock_wait_uses_the_claim_deadline(
     with tool_runtime_context(context):
         await MatrixMessageTools().matrix_message(action="send", message="first", idempotency_key="first")
         monkeypatch.setattr(durable, "_CLAIM_TIMEOUT_SECONDS", 0.05)
-        async with durable.async_exclusive_file_lock(_state_path(context).with_suffix(".lock")):
+        async with async_exclusive_file_lock(_state_path(context).with_suffix(".lock")):
             async with asyncio.timeout(1):
                 result = json.loads(
                     await MatrixMessageTools().matrix_message(
@@ -262,7 +263,7 @@ async def test_deadline_settles_durable_write_before_unlocking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Deadline cancellation cannot release a claim while its writer still owns state."""
-    original_write = durable.write_json_file_durable
+    original_write = write_json_file_durable
     entered = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()

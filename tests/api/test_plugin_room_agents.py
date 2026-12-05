@@ -33,8 +33,9 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.orchestration.plugin_http_runtime import bind_room_members
 from mindroom.plugin_http import AgentWorkspace, RoomReader, require_room_reader
 from mindroom.runtime_resolution import ResolvedAgentRuntime, resolve_agent_runtime
-from mindroom.tool_system.catalog import ToolConfigOverrideError, get_tool_by_name
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
+from mindroom.tool_system.settings import ToolConfigOverrideError
 from mindroom.tool_system.worker_routing import build_tool_execution_identity, normal_worker_key
 from tests.access_schema_support import joined_members_response
 from tests.conftest import bind_runtime_paths, publish_test_plugins, test_runtime_paths

@@ -14,6 +14,7 @@ import pytest_asyncio
 
 from mindroom import workflow as sdk
 from mindroom.config.agent import AgentPrivateConfig
+from mindroom.runtime_env_policy import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.script_runs.models import ScriptRunState
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system import sandbox_proxy
@@ -28,7 +29,6 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.tools.shell import shell_tools as build_shell_tools
 from mindroom.workers import named as named_module
-from mindroom.workers.backends.kubernetes_config import KUBERNETES_WORKER_BACKEND_CONFIG_ENV_BY_KEY
 from mindroom.workers.models import WorkerSandboxConfig
 from mindroom.workers.named import named_worker_owner
 from mindroom.workers.runtime import idle_worker_cleanup_owner

@@ -32,7 +32,9 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
+from mindroom.browser import page_act, page_act_schema, page_forms, page_snapshot
 from mindroom.browser import page_controller as pc
+from mindroom.browser.cdp_targeting import ResolvedRef
 from mindroom.browser.destination_proxy import PROXIED_WEBRTC_ONLY_ARG, RELAY_ONLY_PROXY_BYPASS
 from mindroom.browser.fetch_guard import (
     continue_or_abort_browser_fetch,
@@ -40,11 +42,7 @@ from mindroom.browser.fetch_guard import (
     validate_browser_websocket_url,
 )
 from mindroom.browser.input_authority import BROWSER_INPUT_GUARD, BrowserInputDeniedError, BrowserInputGuard
-from mindroom.browser.page_snapshot import (
-    ResolvedRef,
-    friendly_playwright_browser_error_message,
-    give_chromium_a_short_tmpdir,
-)
+from mindroom.browser.page_snapshot import friendly_playwright_browser_error_message, give_chromium_a_short_tmpdir
 from mindroom.desktop.browser_contract import (
     STABLE_BROWSER_CONTROL_ACTIONS,
     PlaywrightActionOutcomeUnknownError,
@@ -1005,7 +1003,7 @@ async def test_wait_validation_rejects_bad_steps_before_batch_dispatch(
         ({"timeMs": 45_000}, ("wait_ms", 45_000)),
         (
             {"timeMs": None, "text": "Ready", "textGone": None},
-            ("wait_selector", "text=Ready", "visible", pc.DEFAULT_TIMEOUT_MS),
+            ("wait_selector", "text=Ready", "visible", page_snapshot.DEFAULT_TIMEOUT_MS),
         ),
     ],
     ids=["bare", "all-null", "delay-exceeds-selector-timeout", "null-fields-do-not-shadow-text"],
@@ -1103,7 +1101,7 @@ async def test_failed_batch_requires_next_full_snapshot_on_its_tab(
             try:
                 with pytest.raises(PlaywrightBrowserError, match="stale or unknown") as caught:
                     await provider.execute("act", params)
-                assert isinstance(caught.value.__cause__, pc.BrowserRefError)
+                assert isinstance(caught.value.__cause__, page_act_schema.BrowserRefError)
                 assert guard.dispatches == 0
             finally:
                 BROWSER_INPUT_GUARD.reset(token)
@@ -1338,7 +1336,7 @@ async def test_guarded_gesture_limits(  # noqa: C901, PLR0915 - exercise the pro
 ) -> None:
     """Guard before the gesture, and release the input even after cancellation or a failed press."""
     page = _FakePage()
-    tab = pc.BrowserTabState("tab", page)
+    tab = page_snapshot.BrowserTabState("tab", page)
     tab.ref_targets["e1"] = ResolvedRef("e1", None, backend_dom_node_id=1, is_oopif=True)
     request, expected, preparation = {
         "hidden-drag": ({"kind": "drag", "startRef": "#target", "endRef": "#end"}, "move down move up", 1),
@@ -1396,7 +1394,7 @@ async def test_guarded_gesture_limits(  # noqa: C901, PLR0915 - exercise the pro
     token = BROWSER_INPUT_GUARD.set(guard)
     try:
         async with asyncio.timeout(3):
-            task = asyncio.create_task(pc.execute_act(tab, request, observation="none", settle_ms=0))
+            task = asyncio.create_task(page_act.execute_act(tab, request, observation="none", settle_ms=0))
             if mode == "denied":
                 with pytest.raises(BrowserInputDeniedError, match="permission revoked"):
                     await task
@@ -1431,9 +1429,9 @@ async def test_guarded_gesture_limits(  # noqa: C901, PLR0915 - exercise the pro
 @pytest.mark.parametrize(
     ("error", "already_dispatched", "expected_prefix", "expected_type"),
     [
-        (pc.BrowserActionNotSentError("gesture not sent"), False, True, PlaywrightBrowserError),
-        (pc.BrowserActionNotSentError("gesture not sent"), True, True, PlaywrightBrowserError),
-        (pc.BrowserActionNotSentError("No click was sent. missing target"), True, True, PlaywrightBrowserError),
+        (page_forms.BrowserActionNotSentError("gesture not sent"), False, True, PlaywrightBrowserError),
+        (page_forms.BrowserActionNotSentError("gesture not sent"), True, True, PlaywrightBrowserError),
+        (page_forms.BrowserActionNotSentError("No click was sent. missing target"), True, True, PlaywrightBrowserError),
         (RuntimeError("driver failure"), False, False, PlaywrightBrowserError),
         (RuntimeError("driver failure"), True, False, PlaywrightActionOutcomeUnknownError),
     ],
@@ -1448,7 +1446,7 @@ async def test_dry_click_wording_requires_proof_of_no_input(
     expected_prefix: bool,
 ) -> None:
     """Dry clicks get one explicit prefix, not a claim of safety for ordinary driver errors."""
-    monkeypatch.setattr(pc, "execute_act", AsyncMock(side_effect=error))
+    monkeypatch.setattr(page_act, "execute_act", AsyncMock(side_effect=error))
     provider = _guarded_profile(monkeypatch, tmp_path)
     try:
         target_id = (await provider.execute("start", {})).payload["tabs"][0]["targetId"]
@@ -1478,8 +1476,8 @@ async def test_guarded_upload_quota_tracks_file_handoff(  # noqa: PLR0915 - exer
     """Only a file handed off to the driver stays staged and charged to the tab's quota."""
     source = tmp_path / "fixture.txt"
     source.write_bytes(b"abc")
-    monkeypatch.setattr(pc, "MAX_STAGED_UPLOAD_BYTES", 3)
-    copy = pc.stage_upload_files
+    monkeypatch.setattr(page_snapshot, "MAX_STAGED_UPLOAD_BYTES", 3)
+    copy = page_snapshot.stage_upload_files
     staged: list[Path] = []
 
     def copy_paths(*args: Any) -> tuple[list[str], int]:  # noqa: ANN401
@@ -1487,7 +1485,7 @@ async def test_guarded_upload_quota_tracks_file_handoff(  # noqa: PLR0915 - exer
         staged.extend(map(Path, paths))
         return paths, size
 
-    monkeypatch.setattr(pc, "stage_upload_files", copy_paths)
+    monkeypatch.setattr(page_snapshot, "stage_upload_files", copy_paths)
     page = _FakePage()
     set_files = AsyncMock(side_effect=TimeoutError("fake driver timeout"))
     locator = Mock(set_input_files=set_files)

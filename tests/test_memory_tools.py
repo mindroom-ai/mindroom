@@ -17,7 +17,8 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
 from mindroom.embeddings.errors import EmbedderRequestError, openai_embedder_error
 from mindroom.embeddings.ollama_embedder import OllamaEmbedder
-from mindroom.memory import MemoryNotFoundError, MemorySearchOutcome, search_agent_memories
+from mindroom.memory.functions import search_agent_memories
+from mindroom.memory.shared import MemoryNotFoundError, MemorySearchOutcome
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.conftest import bind_runtime_paths, runtime_paths_for
@@ -217,7 +218,7 @@ class TestMemoryTools:
         semantic_hit = {"id": "semantic:memory/notes.md:0", "memory": existing_text}
 
         with patch(
-            "mindroom.memory._file_backend.search_semantic_file_memories",
+            "mindroom.memory.file_backend.search_semantic_file_memories",
             new_callable=AsyncMock,
             return_value=[semantic_hit],
         ):

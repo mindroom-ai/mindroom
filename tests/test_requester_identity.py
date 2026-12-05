@@ -17,6 +17,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.matrix import state as matrix_state
 from mindroom.matrix.state import MatrixState
+from mindroom.matrix_identifiers import agent_username_localpart
 from mindroom.requester_identity import (
     is_human_requester_id,
     is_managed_entity_id,
@@ -103,7 +104,7 @@ def test_authorizing_a_message_derives_entity_identities_once_for_every_responde
     monkeypatch.setattr(
         requester_identity,
         "agent_username_localpart",
-        counted("generated ID", requester_identity.agent_username_localpart),
+        counted("generated ID", agent_username_localpart),
     )
     monkeypatch.setattr(
         entity_resolution,

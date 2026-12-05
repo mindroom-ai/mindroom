@@ -367,6 +367,8 @@ function installApi(overrides: Record<string, () => Promise<Response>> = {}) {
     const path = String(input);
     if (path === "/api/connections") return fixtureRoute(await fixture());
     if (overrides[path]) return overrides[path]();
+    if (path === "/api/connections/model-accounts")
+      return json({ accounts: [] });
     const state = /^\/api\/connections\/agents\/([^/]+)\/state$/.exec(path);
     if (state)
       return fixtureRoute(await fixture(), decodeURIComponent(state[1]));
@@ -509,6 +511,7 @@ describe("connections", () => {
         "/api/connections/mcp/clients",
         "/api/connections/mcp/selection",
         "/api/connections/me",
+        "/api/connections/model-accounts",
       ].sort(),
     );
   });

@@ -403,7 +403,7 @@ def test_sqlite_migration_to_v6_preserves_existing_data(tmp_path: Path, legacy_v
         } <= tables
     assert upgraded.get_trigger("legacy_room") is not None
     if legacy_version >= 2:
-        assert upgraded.get_github_pr_checkpoint("legacy_pr") is not None
+        assert upgraded._get_github_pr_checkpoint("legacy_pr") is not None
     assert upgraded.has_migration("slack_watches_v1") == (legacy_version >= 3)
     if legacy_version >= 4:
         _assert_legacy_script_health(upgraded, checkpoint)

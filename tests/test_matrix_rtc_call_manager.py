@@ -55,9 +55,14 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.contacts.store import ContactParty, ContactRecord, ContactSide, update_contacts
-from mindroom.event_journal import ConversationPage, IngestionRecordAdmission, IngestionRecordDisposition
+from mindroom.event_journal.models import ConversationPage, IngestionRecordAdmission, IngestionRecordDisposition
 from mindroom.helper_usage import HelperUsageOwner, get_helper_usage_owner
 from mindroom.llm.usage import TokenCounts
+from mindroom.matrix.event_types import (
+    CALL_ENCRYPTION_KEYS_EVENT_TYPE,
+    CALL_MEMBER_EVENT_TYPE,
+    RTC_NOTIFICATION_EVENT_TYPE,
+)
 from mindroom.matrix.personal_room_store import PersonalRoomRecord, personal_room_record_path, write_personal_room
 from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.state import MatrixState
@@ -98,10 +103,7 @@ from mindroom.matrix_rtc.call_origin import (
 from mindroom.matrix_rtc.call_session import CallJoinError, CallSession, CallSessionDeps, CallStartRevokedError
 from mindroom.matrix_rtc.call_tools import CallAgentTooling
 from mindroom.matrix_rtc.events import (
-    CALL_ENCRYPTION_KEYS_EVENT_TYPE,
-    CALL_MEMBER_EVENT_TYPE,
     DEFAULT_MEMBERSHIP_EXPIRES_MS,
-    RTC_NOTIFICATION_EVENT_TYPE,
     CallMember,
     ReceivedFrameKey,
     build_key_to_device_content,

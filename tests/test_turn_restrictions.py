@@ -15,8 +15,9 @@ from mindroom.constants import HOOK_SOURCE_KEY, TURN_RESTRICTIONS_KEY
 from mindroom.hooks import HookBindings
 from mindroom.matrix.provenance import TurnOutput, stamped
 from mindroom.tool_system.authoring import tool
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID, ToolCallContext, run_tool_call
-from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_requester_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, check_turn_restrictions
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable

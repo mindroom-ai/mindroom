@@ -16,7 +16,7 @@ from nio.exceptions import ProtocolError
 from pydantic import BaseModel, ConfigDict, Field
 
 from mindroom.api import config_lifecycle
-from mindroom.api.app_state import ensure_app_state
+from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.client_sessions import allowed_client_origin, offered_credential
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.logging_config import get_logger
@@ -110,7 +110,7 @@ def _store(app: FastAPI) -> ComputerSessionStore:
 
 
 def _runtime(connection: Request | WebSocket) -> ComputerRuntime:
-    state = config_lifecycle.app_state(connection.app)
+    state = app_state(connection.app)
     snapshot = config_lifecycle.require_api_state(connection.app).snapshot
     runtime = state.computer_runtime
     if runtime is None or not snapshot.runtime_paths.env_flag(WORKER_COMPUTER_ENABLED_ENV):
@@ -301,7 +301,7 @@ def withdraw_computer_runtime(app: FastAPI) -> None:
 
 def active_computer_worker_keys(app: FastAPI) -> frozenset[str]:
     """Collect live Computer worker keys on the app's owning event loop."""
-    sessions = config_lifecycle.app_state(app).computer_sessions
+    sessions = app_state(app).computer_sessions
     return sessions.active_worker_keys() if sessions is not None else frozenset()
 
 

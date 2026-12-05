@@ -7,9 +7,9 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.plugin_identity import plugin_state_root
 from mindroom.tool_system.plugins import PluginInactiveError, config_plugins
-from mindroom.tool_system.runtime_context import get_detached_requester_context, get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

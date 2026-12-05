@@ -16,7 +16,6 @@ from mindroom.config.legacy_access import (
     validate_access_migration_source,
 )
 from mindroom.config.legacy_fields import (
-    RETIRED_CONSOLIDATED_FUNCTIONS,
     approval_rule_a_file_rename_escapes,
     retired_action_argument_approval_error,
     retired_builtin_approval_error,
@@ -37,6 +36,7 @@ from mindroom.config.personal_agents import (
     read_personal_agent_roster_file,
 )
 from mindroom.config.resolution import agent_policy, agent_tool_facts
+from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.config.yaml_includes import (
     attach_partial_source_files,

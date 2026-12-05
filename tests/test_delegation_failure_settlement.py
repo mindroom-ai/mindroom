@@ -5,25 +5,18 @@ from __future__ import annotations
 import time
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mindroom.approval import continuation_runner
 from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.delivery_gateway import DeliveryGateway
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalCardReservation,
-    ApprovalContinuation,
-    ApprovalDecisionMetadata,
-    ApprovalFailure,
-    CallKey,
-    EventJournalStore,
-    PrincipalStore,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, CallKey
+from mindroom.event_journal.approval_cards import ApprovalCardReservation, ApprovalDecisionMetadata
+from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
 from mindroom.event_journal.approval_store import ApprovalStore
+from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from tests.approval_continuation_helpers import admit_approval_source, approval_continuation
 from tests.conftest import unwrap_extracted_collaborator
@@ -59,22 +52,23 @@ def _settling(
     *,
     finish: Callable[[str], Awaitable[bool]],
     cancel: Callable[..., Awaitable[None]] | None = None,
-) -> Iterator[ApprovalContinuationRunner]:
+) -> Iterator[tuple[ApprovalContinuationRunner, AsyncMock]]:
     """Run the paused reply's settlement over ``continuation``, which is already fenced and has its cards expired."""
     store = MagicMock(spec=ApprovalStore)
     store.approval_continuation = AsyncMock(return_value=continuation)
     deps = unwrap_extracted_collaborator(_bot(tmp_path)._response_runner).deps
     runner = runner_for(replace(deps, approval_store=store))
+    cancel_children = AsyncMock(side_effect=cancel)
     with (
         patch.object(runner.approvals, "_answer_stands", new=AsyncMock(return_value=False)),
         patch(
             "mindroom.approval.continuation_runner.prepare_approval_failure",
             new=AsyncMock(return_value=continuation),
         ),
-        patch("mindroom.approval.continuation_runner.cancel_approval_delegations", new=AsyncMock(side_effect=cancel)),
+        patch("mindroom.approval.continuation_runner.cancel_approval_delegations", new=cancel_children),
         patch.object(runner.deps.replies, "finish_approval", new=AsyncMock(side_effect=finish)),
     ):
-        yield runner.approvals
+        yield runner.approvals, cancel_children
 
 
 @pytest.mark.asyncio
@@ -90,9 +84,8 @@ async def test_source_failure_cancels_children_before_finishing(tmp_path: Path) 
         order.append("source")
         return True
 
-    with _settling(tmp_path, continuation, finish=finish, cancel=cancel) as approvals:
+    with _settling(tmp_path, continuation, finish=finish, cancel=cancel) as (approvals, cancel_children):
         assert await approvals._settle(continuation, ApprovalFailure(ApprovalFailureKind.USER_STOP))
-        cancel_children = cast("AsyncMock", continuation_runner.cancel_approval_delegations)
         cancel_children.assert_awaited_once_with(
             continuation,
             config=approvals.deps.runtime.config,
@@ -175,7 +168,7 @@ async def test_a_failure_detail_is_redacted_on_the_reply_note_and_the_card_edit(
     )
     write_note = AsyncMock(return_value=True)
     with (
-        _settling(tmp_path, continuation, finish=AsyncMock(side_effect=[False, True])) as approvals,
+        _settling(tmp_path, continuation, finish=AsyncMock(side_effect=[False, True])) as (approvals, _),
         patch.object(DeliveryGateway, "write_approval_failure_note", new=write_note),
     ):
         assert await approvals._settle(continuation, failure)
@@ -201,7 +194,7 @@ async def test_failure_reply_is_marked_interrupted(tmp_path: Path, failure: Appr
     continuation = _continuation()
     write_note = AsyncMock(return_value=True)
     with (
-        _settling(tmp_path, continuation, finish=AsyncMock(side_effect=[False, True])) as approvals,
+        _settling(tmp_path, continuation, finish=AsyncMock(side_effect=[False, True])) as (approvals, _),
         patch.object(DeliveryGateway, "write_approval_failure_note", new=write_note),
     ):
         assert await approvals._settle(continuation, failure)

@@ -39,7 +39,7 @@ from mindroom.path_confinement import (
     resolve_path_within_root,
 )
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.skills import workspace_entry_names
 from mindroom.turn_restrictions import TurnRestrictions
 

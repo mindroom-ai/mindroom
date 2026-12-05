@@ -24,21 +24,16 @@ from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON
-from mindroom.event_journal import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
 from mindroom.matrix import state as matrix_state
 from mindroom.mcp.toolkit import MindRoomMCPToolkit
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call, check_current_execution_authority
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.provenance import function_provenance
-from mindroom.tool_jobs.runtime import (
-    BackgroundJob,
-    BackgroundOutcome,
-    JobAccessError,
-    get_background_runtime,
-    register_background_runtime,
-)
+from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobAccessError, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction, tool_config_signature
 from mindroom.tool_system.invocation import ToolCallContext

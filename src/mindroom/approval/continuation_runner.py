@@ -54,6 +54,7 @@ from mindroom.approval.response import (
 from mindroom.attachments.storage import load_attachment, parent_attachment_refs_in_history
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.cancellation import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.constants import (
     COMPACTIONS_CONTENT_KEY,
     RESOLVED_IN_TURN_KEY,
@@ -69,12 +70,11 @@ from mindroom.delivery_gateway import (
     SendTextRequest,
 )
 from mindroom.error_handling import StructuredReplyError, describe_reply_error, model_error_labels
-from mindroom.event_journal import (
+from mindroom.event_journal.approval_continuations import (
     ApprovalAdvance,
     ApprovalContinuation,
     ApprovalFailure,
     ApprovalMemoryTurn,
-    MatrixDelivery,
 )
 from mindroom.final_delivery import (
     AwaitingApproval,
@@ -107,16 +107,11 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
-from mindroom.orchestration.runtime import (
-    classify_cancel_source,
-    current_task_is_process_shutdown,
-)
 from mindroom.post_response_effects import ResponseOutcome
-from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
     TEAM_PLACEHOLDER,
-    NoteKind,
     Presentation,
     current_answer,
     decode_presentation,
@@ -156,6 +151,7 @@ if TYPE_CHECKING:
     from mindroom.active_runs import ActiveRunPublisher
     from mindroom.delivery_gateway import ResponseIdentity
     from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.llm.runs import AnyRunRecord, RunRequirement
     from mindroom.message_target import MessageTarget
     from mindroom.post_response_effects import PostResponseEffectsDeps
@@ -452,6 +448,7 @@ class ApprovalContinuationRunner:
                 scheduled_history_budget=request.scheduled_history_budget,
                 silent_schedule=request.silent_schedule,
                 origin=request.response_envelope.origin,
+                participation_turn=request.participation is not None,
                 memory_prompt=request.prompt,
                 memory_thread_history=tuple(
                     ApprovalMemoryTurn(
@@ -961,24 +958,22 @@ class ApprovalContinuationRunner:
             )
         current = await self.deps.approval_store.approval_continuation(claimed.approval_id) or claimed
         if isinstance(result, CompletedApprovalRun):
-            return (
-                await self.deps.delivery_gateway.deliver_final(
-                    FinalDeliveryRequest(
-                        target=target,
-                        existing_event_id=claimed.response_event_id,
-                        response_text=result.response_text,
-                        identity=identity,
-                        tool_trace=tool_trace if claimed.show_tool_calls else None,
-                        hidden_tool_trace=(
-                            tuple(tool_trace) if request.silent_schedule and not claimed.show_tool_calls else ()
-                        ),
-                        extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
-                        live_checkpoint=progress.live_checkpoint if progress is not None else None,
-                        empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
+            outcome = await self.deps.delivery_gateway.deliver_final(
+                FinalDeliveryRequest(
+                    target=target,
+                    existing_event_id=claimed.response_event_id,
+                    response_text=result.response_text,
+                    identity=identity,
+                    tool_trace=tool_trace if claimed.show_tool_calls else None,
+                    hidden_tool_trace=(
+                        tuple(tool_trace) if request.silent_schedule and not claimed.show_tool_calls else ()
                     ),
+                    extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
+                    live_checkpoint=progress.live_checkpoint if progress is not None else None,
+                    empty_reply_text=model_call_limit_notice(recorder, quiet=request.quiet),
                 ),
-                current,
             )
+            return replace(outcome, login_fallback=result.login_fallback), current
         if current.state in {"waiting", "ready"}:
             return (
                 FinalDeliveryOutcome(
@@ -1087,9 +1082,8 @@ class ApprovalContinuationRunner:
                     return owed
                 return outcome
 
-            await self.locked.run_and_settle_locked_response(
+            outcome = await self.locked.run_and_settle_locked_response(
                 request,
-                target=target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=continue_response,
@@ -1100,9 +1094,10 @@ class ApprovalContinuationRunner:
                 ),
                 post_response_deps=lambda: self._approval_post_response_deps(claimed),
             )
-            ending = progress.ending
-            assert ending is not None, "a settled resume has its ending"
+            ending = outcome.ending
             await self._settle_claimed_resume_ending(post_effect_continuation, ending, target=target)
+        if not claimed.participation_turn:
+            self.locked.queue_fallback_login_notice(request, outcome)
         return ending
 
     async def _settle_claimed_resume_ending(

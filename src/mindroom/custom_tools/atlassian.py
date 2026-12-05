@@ -51,12 +51,12 @@ from mindroom.oauth.atlassian import (
 )
 from mindroom.oauth.client import active_oauth_credential_context
 from mindroom.oauth.credential_lifecycle import (
-    OAuthCredentialUnreadableError,
     oauth_credentials_have_required_scopes,
     oauth_credentials_have_scopes,
     oauth_credentials_usable,
     refresh_oauth_credentials_with_result,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.providers import (
     OAuthConnectionRequired,
     OAuthProviderError,
@@ -71,7 +71,8 @@ from mindroom.oauth.service import (
     oauth_connection_required,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id
 from mindroom.tool_system.sandbox_proxy import INLINE_ATTACHMENT_BYTES_ENV, inline_attachment_byte_limit
 from mindroom.tools.native_helpers import unexpected_action_args_error
 

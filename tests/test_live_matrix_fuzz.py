@@ -25,10 +25,12 @@ import yaml
 from nio.durable.store import DurableStore
 
 from mindroom.config.main import Config
-from mindroom.event_journal import DeliveryStage, EventClass, EventJournalStore, EventKind, InboundEvent
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.matrix.conversation_hydration import ConversationHydrator
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from scripts.testing import fuzz_live_matrix
 from scripts.testing.fuzz_live_matrix import (
     DEFAULT_ROOT_FANOUT,
@@ -86,7 +88,7 @@ import scripts.testing.fuzz_live_matrix as live_fuzz
 from mindroom.constants import SOURCE_KIND_KEY
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal import turn_rows
-from mindroom.streaming import INTERRUPTED_RESPONSE_NOTE, RESTART_INTERRUPTED_RESPONSE_NOTE
+from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE, INTERRUPTED_RESPONSE_NOTE
 from mindroom.turn_record import RevisionReplay, TurnRecord
 from mindroom.turn_store import TurnStore, TurnStoreDeps
 from scripts.testing.fuzz_live_matrix import (
@@ -3735,7 +3737,7 @@ async def test_exact_reply_oracle_rejects_response_to_router_relay_after_interru
                 event_id="$interrupted",
                 thread_root="$root",
                 in_reply_to="$root",
-                body=f"partial {RESTART_INTERRUPTED_RESPONSE_NOTE}",
+                body=f"partial {_RESTART_INTERRUPTED_RESPONSE_NOTE}",
             ),
         )
         oracle._ingest_event(
@@ -3923,7 +3925,7 @@ class _ChatteringSyncClient:
                     event_id="$a-reply",
                     thread_root="$root",
                     in_reply_to="$a",
-                    body=f"partial {RESTART_INTERRUPTED_RESPONSE_NOTE}",
+                    body=f"partial {_RESTART_INTERRUPTED_RESPONSE_NOTE}",
                 ),
             )
         events.extend(
@@ -3940,7 +3942,7 @@ class _ChatteringSyncClient:
                     event_id=f"{relay}-answer",
                     thread_root="$root",
                     in_reply_to=relay,
-                    body=f"partial {RESTART_INTERRUPTED_RESPONSE_NOTE}",
+                    body=f"partial {_RESTART_INTERRUPTED_RESPONSE_NOTE}",
                 ),
             ],
         )
@@ -4942,7 +4944,7 @@ def _continued_restart_reply(stack: ManagedTuwunelStack) -> tuple[dict[str, Any]
         "$interrupted",
         "$continued",
         "LIVE-FUZZ runtime-generation=replacement partial\n\n"
-        f"{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n"
+        f"{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n"
         "LIVE-FUZZ runtime-generation=recovered END call=1",
         ts=2,
     )
@@ -5004,7 +5006,7 @@ async def test_restart_observation_rejects_answer_to_router_relay(
         "$interrupted",
         stack.agent_id,
         "$fresh",
-        body=f"partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}",
+        body=f"partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}",
     )
     relay = _restart_response("$relay", stack.router_id, "$interrupted", body="@agent continue")
     relay["content"][SOURCE_KIND_KEY] = TRUSTED_INTERNAL_RELAY_SOURCE_KIND
@@ -5759,7 +5761,7 @@ def test_body_call_id_parses_only_canonical_prefixes() -> None:
     assert _body_call_id("LIVE-FUZZ call=17 segment-000 END call=17") == 17
     # A reply continued in place after a restart belongs to its newest attempt's call.
     continued = (
-        f"LIVE-FUZZ call=172\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nLIVE-FUZZ call=175 segment-000 END call=175"
+        f"LIVE-FUZZ call=172\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nLIVE-FUZZ call=175 segment-000 END call=175"
     )
     assert _body_call_id(continued) == 175
     # An attempt cut short right after its ID still names its call.
@@ -6860,7 +6862,7 @@ async def test_an_edit_whose_regeneration_a_restart_cut_short_counts_as_declined
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("note", [INTERRUPTED_RESPONSE_NOTE, RESTART_INTERRUPTED_RESPONSE_NOTE])
+@pytest.mark.parametrize("note", [INTERRUPTED_RESPONSE_NOTE, _RESTART_INTERRUPTED_RESPONSE_NOTE])
 async def test_supersession_proof_reads_the_interrupted_reply_of_an_unanswered_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -7224,7 +7226,7 @@ def _interrupted_reply(thread_root: str = "$root") -> dict[str, Any]:
     interrupted = _agent_reply_event(
         "$source",
         "$reply",
-        f"LIVE-FUZZ call=9 {RESTART_INTERRUPTED_RESPONSE_NOTE}",
+        f"LIVE-FUZZ call=9 {_RESTART_INTERRUPTED_RESPONSE_NOTE}",
     )
     interrupted["content"]["m.relates_to"]["event_id"] = thread_root
     return interrupted
@@ -7355,7 +7357,7 @@ async def test_interrupted_note_reply_settles_only_when_superseded(superseded: b
     """Replay continues a reply below its restart note, so the note is terminal only after proven supersession."""
     oracle = _streaming_oracle()
     try:
-        note_body = f"partial stream {RESTART_INTERRUPTED_RESPONSE_NOTE}"
+        note_body = f"partial stream {_RESTART_INTERRUPTED_RESPONSE_NOTE}"
         oracle._ingest_event(_agent_reply_event("$source", "$reply", note_body))
         if superseded:
             oracle.supersession_proofs["$source"] = live_fuzz.SupersessionProof(
@@ -11730,14 +11732,14 @@ def test_final_source_recheck_rejects_post_attestation_mutation(
     [
         ("LIVE-FUZZ call=2 END call=2", "LIVE-FUZZ call=2 END call=2"),
         (
-            f"LIVE-FUZZ call=1 partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nLIVE-FUZZ call=2 END call=2",
+            f"LIVE-FUZZ call=1 partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nLIVE-FUZZ call=2 END call=2",
             "LIVE-FUZZ call=2 END call=2",
         ),
         (
-            f"partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nmore\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nLIVE-FUZZ call=3 END call=3",
+            f"partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nmore\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\nLIVE-FUZZ call=3 END call=3",
             "LIVE-FUZZ call=3 END call=3",
         ),
-        (f"partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}", f"partial\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}"),
+        (f"partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}", f"partial\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}"),
     ],
     ids=["single_attempt", "continued_once", "continued_twice", "stopped_before_continuing"],
 )

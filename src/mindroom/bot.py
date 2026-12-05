@@ -23,6 +23,7 @@ from mindroom.desktop.pairing_receiver import register_desktop_pairing_receiver
 from mindroom.email_invites.receiver import register_email_invite_receiver, revoke_orphaned_sends
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_responses_file_path
+from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
 from mindroom.hooks import (
     EVENT_AGENT_STARTED,
     EVENT_AGENT_STOPPED,
@@ -68,6 +69,7 @@ from mindroom.runtime_shutdown import (
     restart_reason_category_for,
 )
 from mindroom.timestamp_formatting import format_timestamp_ms
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.usage.limits_receiver import register_provider_usage_receiver
@@ -91,13 +93,6 @@ from .delivery_gateway import (
 )
 from .edit_regenerator import EditRegenerator, EditRegeneratorDeps
 from .entity_rooms import get_rooms_for_entity
-from .event_journal import (
-    AdmissionResult,
-    EventClass,
-    EventKind,
-    InboundEvent,
-    PrincipalStore,
-)
 from .inbound_turn_normalizer import InboundTurnNormalizer, InboundTurnNormalizerDeps
 from .ingress_validation import IngressValidator, IngressValidatorDeps
 from .journal_dispatch import (
@@ -131,7 +126,6 @@ from .steward_duties import (
 from .thread_tags import THREAD_TAGS_EVENT_TYPE
 from .tool_jobs.client_cancel import cancel_room_jobs, cancel_stopped_reply_jobs, handle_job_cancel_event
 from .tool_jobs.follow_ups import follow_up_event, has_working_jobs_for_reply
-from .tool_jobs.runtime import get_background_runtime
 from .turn_policy import TurnPolicy, TurnPolicyDeps
 from .turn_rerun import bind_turn_rerunner, prepare_rerun_replay
 from .turn_store import TurnStore, TurnStoreDeps
@@ -154,8 +148,9 @@ if TYPE_CHECKING:
     from nio.durable import DurableSync, SyncRecord
 
     from mindroom.config.main import Config
-    from mindroom.event_journal import AdmissionFacts, IngestionRecordAdmission
     from mindroom.event_journal.approval_signals import EndedApproval
+    from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
+    from mindroom.event_journal.store import PrincipalStore
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting

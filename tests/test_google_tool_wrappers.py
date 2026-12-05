@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Never, cast
 
 import pytest
 from google.auth.exceptions import RefreshError, TransportError
+from google.auth.transport import requests
 from google.oauth2.credentials import Credentials as GoogleOAuthCredentials
 from googleapiclient import http as google_http_module
 from googleapiclient.errors import HttpError
@@ -45,6 +46,7 @@ from mindroom.oauth.credential_lifecycle import (
     load_oauth_credentials_snapshot_sync,
     oauth_credential_generation,
     oauth_credentials_worker_target,
+    refresh_oauth_credentials_sync,
     reset_oauth_credentials,
 )
 from mindroom.oauth.credential_store import _oauth_credential_database_path
@@ -746,7 +748,7 @@ def test_google_refresh_request_bounds_provider_io(monkeypatch: pytest.MonkeyPat
             captured.update(kwargs)
             return object()
 
-    monkeypatch.setattr(oauth_client_module.google_requests, "Request", _Request)
+    monkeypatch.setattr(requests, "Request", _Request)
 
     request = oauth_client_module._google_refresh_request()
     request(url="https://oauth2.googleapis.com/token", method="POST")
@@ -789,7 +791,7 @@ def test_google_authorized_http_lazy_refresh_uses_bounded_provider_request(
             captured_timeouts.append(kwargs.get("timeout"))
             return object()
 
-    monkeypatch.setattr(oauth_client_module.google_requests, "Request", _BoundedRequest)
+    monkeypatch.setattr(requests, "Request", _BoundedRequest)
 
     def rotate(credentials: GoogleOAuthCredentials, request: Callable[..., object]) -> None:
         request(url="https://oauth2.googleapis.com/token", method="POST")
@@ -1498,7 +1500,7 @@ def test_google_lazy_refresh_serializes_local_snapshot_publication(  # noqa: PLR
         credentials.expiry = datetime.fromtimestamp(4_102_444_800.0, tz=UTC)  # type: ignore[attr-defined]
 
     monkeypatch.setattr("google.oauth2.credentials.Credentials.refresh", rotate)
-    real_refresh = oauth_client_module.refresh_oauth_credentials_sync
+    real_refresh = refresh_oauth_credentials_sync
     lifecycle_calls = 0
     lifecycle_calls_lock = threading.Lock()
     second_lifecycle_entered = threading.Event()

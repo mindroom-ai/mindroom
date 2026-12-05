@@ -22,6 +22,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.job import JobTools
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.hooks import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -64,7 +65,6 @@ from mindroom.tool_jobs.results import (
     read_result_payload,
 )
 from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
     BackgroundJob,
     BackgroundOutcome,
     JobAccessError,
@@ -135,7 +135,7 @@ def _hold_job_outcomes(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
     A job that finished before its caller's wait looked would return its result inline instead.
     """
     reply_returned = threading.Event()
-    encode = execution.encode_result_payload
+    encode = encode_result_payload
 
     def held(payload: ToolResultPayload) -> dict[str, object]:
         assert reply_returned.wait(JOB_TEST_TIMEOUT)

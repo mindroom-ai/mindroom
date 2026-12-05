@@ -21,7 +21,7 @@ import idna
 from authlib.common.errors import AuthlibBaseError
 from authlib.deprecate import AuthlibDeprecationWarning
 
-from mindroom.credentials.manager import get_runtime_credentials_manager, validate_service_name
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.credentials.policy import (
     OAUTH_DYNAMIC_CLIENT_REGISTERED_REDIRECT_URI_KEY,
     OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY,
@@ -30,6 +30,7 @@ from mindroom.credentials.policy import (
     is_oauth_client_config_service,
     is_oauth_token_service,
 )
+from mindroom.credentials.service_names import validate_service_name
 from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url, local_api_origin
 from mindroom.server_fetch_url import ServerFetchUrlError

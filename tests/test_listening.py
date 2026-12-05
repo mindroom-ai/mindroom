@@ -18,6 +18,7 @@ from structlog.testing import capture_logs
 
 from mindroom import ai as ai_module
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.agents import create_agent as agents_create_agent
 from mindroom.ai import TurnResult
 from mindroom.background_tasks import create_background_task, wait_for_background_tasks
 from mindroom.config.main import Config
@@ -34,7 +35,7 @@ from mindroom.constants import (
 )
 from mindroom.custom_tools import scheduler as scheduler_module
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
-from mindroom.event_journal import ConversationCursor, EventKind, RefreshRequest
+from mindroom.event_journal.models import ConversationCursor, EventKind, RefreshRequest
 from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, ToolBeforeCallContext, hook
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.listening import service as service_module
@@ -55,10 +56,11 @@ from mindroom.script_runs.models import ScriptToolGrant
 from mindroom.script_runs.policy import resolve_script_launch_grants
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.schema import quote_identifier
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import ToolRuntimeSupport, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.tool_system.tool_function import ToolOutcome
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.turn_restrictions import (
@@ -97,7 +99,7 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget
     from mindroom.response_turn import ResponseTurnContext, TurnResume, TurnSinks
@@ -2009,7 +2011,7 @@ async def test_a_silent_turns_shell_offers_no_agent_cli(
     bot = _bot(config, runtime_paths, journal_store.principal("agent@scribe"))
     install_model_providers(monkeypatch, {"default": ScriptedModel([answer("")])})
     builds: list[object] = []
-    create_agent = ai_module.create_agent
+    create_agent = agents_create_agent
 
     def recording_create_agent(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401 - create_agent's own signature
         builds.append(kwargs["agent_cli_in_shell"])

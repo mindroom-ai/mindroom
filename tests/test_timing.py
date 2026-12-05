@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
@@ -537,7 +538,7 @@ def test_dispatch_pipeline_visible_reply_milestones_are_first_write_wins(
 ) -> None:
     """Placeholder and substantive reply marks should preserve their earliest milestones."""
     perf_counter = Mock(side_effect=[1.5, 9.0])
-    monkeypatch.setattr(timing_module.time, "perf_counter", perf_counter)
+    monkeypatch.setattr(time, "perf_counter", perf_counter)
     timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
 
     timing.mark_first_visible_reply("placeholder")
@@ -553,7 +554,7 @@ def test_dispatch_pipeline_visible_reply_milestones_are_first_write_wins(
 
 def test_dispatch_pipeline_startup_excludes_prior_model_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Retry and continuation latency must not be misreported as initial startup."""
-    monkeypatch.setattr(timing_module.time, "perf_counter", Mock(side_effect=[2.0, 12.0]))
+    monkeypatch.setattr(time, "perf_counter", Mock(side_effect=[2.0, 12.0]))
     timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
     timing.marks["message_received"] = 1.0
     timing.mark_model_request()
@@ -572,7 +573,7 @@ def test_dispatch_pipeline_placeholder_only_omits_substantive_reply_metrics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed turn with only a placeholder should not report words as delivered."""
-    monkeypatch.setattr(timing_module.time, "perf_counter", Mock(return_value=1.5))
+    monkeypatch.setattr(time, "perf_counter", Mock(return_value=1.5))
     logger = Mock()
     timing = DispatchPipelineTiming(source_event_id="$event", room_id="!room")
     timing.marks["message_received"] = 0.0

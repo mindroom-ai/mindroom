@@ -15,6 +15,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME
+from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.matrix import mentions as mentions_module
 from mindroom.matrix.mentions import (
     format_message_with_mentions,
@@ -23,7 +24,7 @@ from mindroom.matrix.mentions import (
 )
 from mindroom.matrix.state import MatrixState
 from mindroom.thread_utils import RoomMentionAnalysis, analyze_message_mentions
-from mindroom.tool_system.events import _TOOL_TRACE_KEY, ToolTraceEntry
+from mindroom.tool_system.events import ToolTraceEntry
 from tests.cpu_budget_helpers import cpu_budget
 from tests.identity_helpers import entity_ids, persist_actual_entity_accounts
 from tests.matrix_state_helpers import save_matrix_state

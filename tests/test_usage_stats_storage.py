@@ -27,8 +27,9 @@ from mindroom.session_storage.agent_storage import (
     prepare_conversation_database,
 )
 from mindroom.session_storage.schema import LEDGER_TOTALS_VERSION, TableNames, quote_identifier, table_names
-from mindroom.session_storage.store import begun, connect_conversation_database
+from mindroom.session_storage.store import connect_conversation_database
 from mindroom.session_storage.types import ConversationSession
+from mindroom.sqlite_utils import begun
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_key, worker_dir_name
 from mindroom.usage.stats import collect_admin_usage
 from mindroom.usage.stats_storage import (

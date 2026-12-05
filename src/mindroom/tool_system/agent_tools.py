@@ -178,6 +178,7 @@ class AgentTools:
         *,
         depth: int = 0,
         room_tools: bool = True,
+        headless_workflow: bool = False,
         deferred: Iterable[str] | None = None,
         portable_search: bool = False,
     ) -> tuple[EffectiveToolConfig, ...]:
@@ -185,7 +186,8 @@ class AgentTools:
 
         ``deferred`` limits which authored deferred toolkits attach, and None attaches all of them; deferred toolkits
         marked ``initial`` always attach. ``room_tools`` keeps the toolkits that need a room, and ``portable_search``
-        adds the deferred-tool search when a toolkit defers to tool search.
+        adds the deferred-tool search when a toolkit defers to tool search. ``headless_workflow`` admits a granted
+        workflow toolkit when an invocation can host it inline.
         Which candidates a build actually offers also depends on filters and construction, which the build owns.
         """
         deferred_entries = [entry for entry in self._available_authored() if entry.defer]
@@ -227,7 +229,7 @@ class AgentTools:
             entry
             for entry in entries
             if (entry.name != "delegate" or depth < MAX_DELEGATION_DEPTH)
-            and (room_tools or not self._needs_room(entry.name))
+            and (room_tools or not self._needs_room(entry.name) or (headless_workflow and entry.name == "workflow"))
         )
 
     def functions_for(

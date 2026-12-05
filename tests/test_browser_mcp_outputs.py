@@ -14,6 +14,7 @@ from mcp import StdioServerParameters
 from mcp.types import CallToolResult, ImageContent, TextContent, Tool
 
 from mindroom.browser.playwright_mcp_session import PlaywrightMCPSession
+from mindroom.media_delivery import image_result
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.worker_computer import mcp_provider
 from mindroom.worker_computer.mcp_catalog import browser_mcp_catalog
@@ -84,7 +85,7 @@ async def test_inline_screenshot_preparation_does_not_block_browser_loop(
     release_preparation = threading.Event()
     released_by_test: list[bool] = []
 
-    original_image_result = mcp_provider.image_result
+    original_image_result = image_result
 
     def held_image_result(data: bytes, *, metadata: dict[str, object]) -> ToolValue:
         preparation_threads.append(threading.get_ident())

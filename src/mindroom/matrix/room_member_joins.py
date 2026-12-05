@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import DispatchView
+    from mindroom.event_journal.views import DispatchView
 
 __all__ = ["RoomMemberJoin", "RoomMemberLeave", "emit_room_member_join_at_least_once", "room_member_left_from_event"]
 

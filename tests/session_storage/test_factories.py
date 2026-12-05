@@ -23,6 +23,7 @@ from mindroom.session_storage.agent_storage import (
 )
 from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX
 from mindroom.session_storage.schema import TableNames, table_names
+from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.conftest import bind_runtime_paths, create_agno_2_sessions_db, delete_runs, runtime_paths_for, seed_session
@@ -31,8 +32,6 @@ from tests.session_storage.agno_layout import replacing_database
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-    from mindroom.session_storage.store import ConversationStore
 
 
 _NAMES = TableNames("code")
@@ -65,7 +64,7 @@ def test_the_conversion_runs_under_the_preflight_lock_before_the_store_opens(
         yield
         order.append("preflight released")
 
-    real_store = agent_storage.ConversationStore
+    real_store = ConversationStore
 
     def open_store(*args: object, **kwargs: object) -> ConversationStore:
         order.append("open")

@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import urlsplit
 
 from mindroom.desktop.input import (
-    DESKTOP_SAFE_KEYS,
     DESKTOP_SCROLL_DIRECTIONS,
     PASTE_FORMATS,
     normalize_click_modifiers,
@@ -1318,7 +1317,6 @@ __all__ = [
     "DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE",
     "DESKTOP_PAIRING_CONFIRM_EVENT_TYPE",
     "DESKTOP_RESPONSE_EVENT_TYPE",
-    "DESKTOP_SAFE_KEYS",
     "DESKTOP_SEMANTIC_CONTROL_ACTIONS",
     "DESKTOP_SETUP_OFFER_EVENT_TYPE",
     "DESKTOP_SETUP_REQUEST_EVENT_TYPE",

@@ -10797,6 +10797,14 @@ A plugin's `tool:before_call` or `tool:environment` hook that declines `workflow
 A restart of MindRoom while the run is unfinished is the exception: the continued job delivers the report to the conversation, and the `tool:after_call` hooks of the call that started it do not run.
 Do not rely on an after-call hook running exactly once for a workflow call.
 
+### Headless turns
+
+With [headless turns](https://docs.mindroom.chat/headless/#let-an-agent-run-a-workflow), a `workflow` grant allows a standard or minimal agent to start and resume workflows inline.
+These calls wait for `{run_id, status, report}` (or `error`) instead of starting background jobs, and require local process supervision on Linux or macOS.
+Only the exact owning headless conversation can read, save, resume, or check a run's status with `cancel`.
+To stop a live headless run, cancel the task awaiting the tool call or turn; `cancel` only returns the existing status of an ended run.
+Workflow nodes and Code Mode cannot call the workflow toolkit.
+
 ## Functions
 
 Workflow operations are split into read-only `workflow_read(action=...)` and mutating `workflow_write(action=...)`:
@@ -19627,6 +19635,20 @@ Users choose the agents and tools the optional [MCP Gateway](https://docs.mindro
 Users signed in from Chat have no email, so when MCP accounts are [SCIM-provisioned](https://docs.mindroom.chat/deployment/mcp-gateway/#managed-account-provisioning), that section uses the one active account whose `userName` maps to the signed-in Matrix user through `MINDROOM_TRUSTED_UPSTREAM_EMAIL_TO_MATRIX_USER_ID_TEMPLATE` and `MINDROOM_TRUSTED_UPSTREAM_EMAIL_DOMAIN`, the mapping a trusted upstream sign-in with that email uses.
 Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUSTED_UPSTREAM_JWT_MATRIX_USER_ID_CLAIM` (a signed Matrix claim takes precedence over the template), or when more than one active account maps to the same Matrix user, the section works only for users who sign in through the trusted upstream.
 
+## Model Accounts
+
+**Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.
+The default `auth_scope: shared` uses the server's Codex login instead; `user` never uses that login and cannot be combined with `extra_kwargs.codex_home`.
+Install a Codex CLI that supports device-code sign-in on the MindRoom server's `PATH`, and give the model a [fallback](https://docs.mindroom.chat/configuration/models/#fallback-models) so it can still answer when the user needs to sign in.
+
+In **Connections → Model accounts**, select **Connect Codex**, copy the one-time code, and enter it after opening **Open OpenAI sign-in**.
+If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
+Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
+**Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
+If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
+Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
+Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with previously saved personal Codex logins to reconnect.
+
 ## Sessions And Dashboard Access
 
 The session lasts one hour.
@@ -19992,6 +20014,10 @@ The knowledge graph database lives in the primary-only `knowledge_graph/` storag
 Knowledge indexes, including private agents' indexes and their publication and refresh-status files, live in the primary-only `knowledge_db/` storage directory, like knowledge Git directories, so no worker can write the index files the primary opens.
 
 The Slack app's credentials (`slack_app`: bot token, signing secret, and app-level token) and each person's Slack user token (`slack_oauth`) stay in the primary runtime: `slack` always runs there, and `slack_app` can never be granted to a worker through `worker_grantable_credentials`.
+
+Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
+Even when encryption is enabled, the CLI writes its login in plaintext in a private `mindroom-codex-login-*` scratch directory that MindRoom removes on normal completion or graceful shutdown.
+An abrupt exit, such as `SIGKILL` or power loss, can leave plaintext login data there until the OS cleans it up if the temp directory persists.
 
 Egress broker secrets (credential services named `egress_*`) are stored in primary-only credential stores and never reach worker-writable locations, matching the placement of primary-built tool settings.
 When the broker is enabled, the `shell` calls of agents with the `egress_credentials` tool receive a signed proxy token in their environment, and the broker injects the configured secret when such a request matches a service rule; other agents' calls get no token and no secret.
@@ -24988,6 +25014,19 @@ Call `session.steer("Focus on short names")` from another task on the same loop 
 
 Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
 
+## Let an agent run a workflow
+
+`run_turn()` and `HeadlessSession.send()` offer the [workflow tool](https://docs.mindroom.chat/tools/workflows/) to agents with a `workflow` grant, including subagents in minimal mode.
+To enable the tool, opt in to local execution (for example, `defaults.allow_shell_without_worker: true`), use Linux or macOS process supervision, and keep control state under `storage`. A turn can still run without the tool when those requirements aren’t met.
+**Grant `workflow` only to trusted agents:** their Python scripts run with local process access.
+
+`workflow_write(action="start", ...)` and `action="resume"` each open a private workflow host for that call only, then return the run ID, terminal status, and report or error.
+They do not require background jobs or accept `background_after`.
+Cancel the awaiting `send()` or `run_turn()` task to stop its workflow; `workflow_write(action="cancel")` does not stop another call's running workflow.
+Only the same agent and requester in the same conversation can inspect, save, or resume a run. Starting or resuming a workflow frees slots left by crashed hosts across that agent and requester’s conversations, without stopping live runs or granting access to other conversations’ runs.
+A subagent's runs belong to its own conversation, not the lead's.
+The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.
+
 ## Run a Python workflow
 
 `mindroom.headless.run_workflow(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](https://docs.mindroom.chat/tools/workflows/) to completion without Matrix.
@@ -25018,16 +25057,17 @@ print(result.state, result.result)
 
 `HeadlessWorkflowResult` contains `run_id`, terminal `state`, the script's JSON `result` or `error`, current `nodes` in sequence order, and `usage`. Each `HeadlessWorkflowNode` has its display `id`, SDK `key`, `kind`, `label`, `name`, `state`, `generation`, and `cached` flag. `HeadlessWorkflowUsage` reports input and output tokens, tool calls recorded in agent turns (not Python `tool()` nodes), total and attempt costs, and `cost_unknown` when the recorded cost is only a lower bound.
 
-`max_concurrent` respects the configured workflow ceilings. `max_cost_usd` controls admission based on recorded usage: in-flight calls may overshoot, and some calls may not have a known price. `max_wall_seconds` includes setup. If the budget runs out before launch, the script does not start; otherwise an unfinished run is interrupted. Cleanup can take longer than the deadline. Caller cancellation instead stops the script and agent jobs, closes the listener, and re-raises `CancelledError`. Durable records remain in `storage`. If a caller crashes, the next invocation using that storage marks its abandoned run interrupted without replaying the script.
+`max_concurrent` respects the configured workflow ceilings. `max_cost_usd` controls admission based on recorded usage: in-flight calls may overshoot, and some calls may not have a known price. `max_wall_seconds` includes setup. If the budget runs out before launch, the script does not start; otherwise an unfinished run is interrupted. Cleanup can take longer than the deadline. Caller cancellation instead stops the script and agent jobs, closes the listener, and re-raises `CancelledError`. Durable records remain in `storage`. If a caller crashes, the next standalone `run_workflow()` using that storage marks abandoned headless runs interrupted without replaying their scripts, even if it runs as a different agent.
 
 ## Request headers
 
 `request_headers` adds headers to model requests per run, for LLM gateways and proxies that attribute or limit spend per run, such as LiteLLM, Portkey, or Helicone.
 The lead agent and each subagent are separate runs, and a `continue_subagent` follow-up belongs to the run it continues.
 MindRoom calls the function with the `HeadlessRun` sending a model request, compaction summaries included, as it sends that request; it runs on the event loop, so keep it quick and free of blocking calls.
-The headers it returns win over headers of the same name that the model's config sets.
+The headers it returns win over headers of the same name that the model's config sets, subject to SDK-managed authentication.
 Only the agents' own model requests carry them; media downloads for the model, embeddings, the model calls [Mem0](https://docs.mindroom.chat/memory/) makes to store a memory, and requests that tools make do not.
-Models on the `google` and `ollama` providers send no request headers; reach a gateway in front of them through an `openai` model with the gateway's `base_url` instead.
+Custom non-authentication headers reach generation on both the Gemini API and Vertex AI. An `Authorization` override works on the Gemini API (`vertexai: false`); when Vertex AI uses Application Default Credentials (ADC), the Google SDK supplies its own `Authorization` bearer token instead. Gemini Files API uploads do not carry request headers.
+Ollama does not support request headers; to use a gateway in front of it, configure an `openai` model with the gateway's `base_url` instead.
 
 ```python
 from mindroom.headless import HeadlessRun

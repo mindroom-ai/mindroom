@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from typing import Literal
 
     from mindroom.api.connection_agents import AgentToolContext
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.tool_system.invocation import ToolMiddleware
 
 _OAUTH_MESSAGE = "Connect Google to continue."

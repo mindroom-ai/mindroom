@@ -14,7 +14,7 @@ from mindroom.approval.continuation_rules import (
     next_step,
 )
 from mindroom.approval.failure import prepare_approval_failure, read_final
-from mindroom.event_journal import ApprovalFailure
+from mindroom.event_journal.approval_continuations import ApprovalFailure
 from mindroom.logging_config import get_logger
 from mindroom.reply_lifecycle import ApprovalFailureKind
 
@@ -22,7 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
     from mindroom.approval.manager import ApprovalManager
-    from mindroom.event_journal import ApprovalContinuation, EventJournalStore
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
+    from mindroom.event_journal.store import EventJournalStore
 
 __all__ = ["ApprovalRecovery"]
 

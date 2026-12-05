@@ -11,11 +11,12 @@ import pytest
 from mindroom import yaml_io
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.tool_system.catalog import serialize_tool_validation_snapshot
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.sandbox_proxy import runner_config_snapshot
+from mindroom.tool_system.settings import serialize_tool_validation_snapshot
 from mindroom.workers import runtime as workers_runtime_module
 from mindroom.workers.backend import WorkerBackendError
+from mindroom.workers.backends.kubernetes import configure_kubernetes_worker_backend
 from mindroom.workers.models import ConfiguredWorkerBackend
 
 if TYPE_CHECKING:
@@ -293,7 +294,7 @@ def _kubernetes_runtime_paths(tmp_path: Path) -> RuntimePaths:
 
 def _build_kubernetes_backend_with(monkeypatch: pytest.MonkeyPatch, build: MagicMock) -> None:
     """Keep reading the real Kubernetes backend settings, but build each manager through ``build``."""
-    configure = workers_runtime_module.configure_kubernetes_worker_backend
+    configure = configure_kubernetes_worker_backend
     monkeypatch.setattr(
         workers_runtime_module,
         "configure_kubernetes_worker_backend",

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import os
 import stat
@@ -18,7 +19,7 @@ from structlog.testing import capture_logs
 
 import mindroom.tool_system.output_files as output_files_module
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.constants import resolve_runtime_paths
+from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
@@ -34,8 +35,6 @@ from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.events import format_tool_combined
 from mindroom.tool_system.invocation import ToolCallContext, run_tool_call
 from mindroom.tool_system.output_files import (
-    DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES,
-    OUTPUT_PATH_ARGUMENT,
     ToolOutputFileHandled,
     ToolOutputFilePolicy,
     _with_optional_output_path,
@@ -44,7 +43,7 @@ from mindroom.tool_system.output_files import (
     write_bytes_to_output_path,
 )
 from mindroom.tool_system.progress import structured_tool_result
-from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolFunction, ToolOutcome, ToolValue
 from mindroom.tool_system.toolkits import adapt_toolkit, configure_toolkit_functions
 from tests.agent_tool_helpers import detached_policy
 
@@ -1324,7 +1323,7 @@ async def test_async_tool_small_result_without_output_path_has_zero_thread_hops(
     async def fail_to_thread(*_args: object, **_kwargs: object) -> object:
         pytest.fail("asyncio.to_thread must not be called on the async fast path")
 
-    monkeypatch.setattr(output_files_module.asyncio, "to_thread", fail_to_thread)
+    monkeypatch.setattr(asyncio, "to_thread", fail_to_thread)
 
     assert await function.entrypoint("small") == "small"
     assert await function.entrypoint("small", mindroom_output_path="   ") == "small"

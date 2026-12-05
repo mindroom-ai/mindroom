@@ -125,7 +125,7 @@ def test_a_failed_vocabulary_load_retries_after_a_pause(monkeypatch: pytest.Monk
     assert families._loaded("o200k_base") is None
     assert not encoder.started, "the pause after a failure has not passed"
 
-    monkeypatch.setattr(families.time, "monotonic", lambda: encoder.retry_at)
+    monkeypatch.setattr(time, "monotonic", lambda: encoder.retry_at)
     families._loaded("o200k_base")
 
     assert encoder.started

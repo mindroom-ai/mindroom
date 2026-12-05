@@ -10,7 +10,7 @@ from mindroom.constants import (
     STREAM_STATUS_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
-from mindroom.event_journal import replacement_target, thread_root
+from mindroom.event_journal.projection import replacement_target, thread_root
 from mindroom.thread_snooze import THREAD_SNOOZE_CONTENT_KEY
 
 if TYPE_CHECKING:

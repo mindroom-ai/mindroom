@@ -11,7 +11,7 @@ from nio.durable import DurableSync
 from nio.durable.transport import HttpError
 from structlog.testing import capture_logs
 
-from mindroom.event_journal import RoomMembershipPosition
+from mindroom.event_journal.models import RoomMembershipPosition
 from mindroom.matrix.durable_membership import change_local_membership
 
 if TYPE_CHECKING:

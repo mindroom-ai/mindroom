@@ -30,7 +30,7 @@ from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, validate_thread_summary_text
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.invocation import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess

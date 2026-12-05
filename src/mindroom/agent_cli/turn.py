@@ -66,7 +66,7 @@ from mindroom.tool_system.agent_tool_calls import (
 )
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation
-from mindroom.tool_system.invocation import client_tool_result, tool_outcome
+from mindroom.tool_system.invocation import client_tool_result
 from mindroom.tool_system.progress import (
     shown_progress,
     structured_result_requested,
@@ -79,7 +79,7 @@ from mindroom.tool_system.runtime_context import (
     retained_runtime_attachment_ids,
 )
 from mindroom.tool_system.tool_access import ToolKey, UnknownToolError, search_tool_metadata, tool_definition
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import ToolOutcome, ToolValue, tool_outcome
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 
 if TYPE_CHECKING:

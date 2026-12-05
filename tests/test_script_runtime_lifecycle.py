@@ -31,7 +31,7 @@ from mindroom.approval.tool_approval import (
 )
 from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.config_updates import ConfigUpdatePlan, build_config_update_plan
 from mindroom.orchestration.runtime import cancel_task

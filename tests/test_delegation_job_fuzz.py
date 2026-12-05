@@ -16,7 +16,7 @@ from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, precondition, rule, run_state_machine_as_test
 
 from mindroom.delegation import job_approvals, lifecycle
-from mindroom.event_journal import ToolJobStore
+from mindroom.event_journal.store import ToolJobStore
 from mindroom.llm.runs import RunStatus
 from mindroom.reply_scope import ReplyRuntime
 from mindroom.tool_jobs import runtime as job_runtime
@@ -27,7 +27,7 @@ from tests.reply_span_helpers import reply_span
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Sequence
 
-    from mindroom.event_journal import ToolJobSnapshotUpdate
+    from mindroom.event_journal.tool_jobs import ToolJobSnapshotUpdate
 
 
 _SCRIPTS = st.builds(

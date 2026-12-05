@@ -20,7 +20,6 @@ from uuid import uuid4
 from mindroom.desktop import macos_skylight, os_safety
 from mindroom.desktop.input import DESKTOP_SCROLL_DIRECTIONS, is_mindroom_app
 from mindroom.desktop.macos_ax_activation import (
-    CHROMIUM_APP_IDS,
     SPARSE_TREE_INTERACTIVE_THRESHOLD,
     AXEnablementTracker,
 )
@@ -34,7 +33,7 @@ from mindroom.desktop.macos_ax_helpers import (
     resolve_title_ui_element_text,
 )
 from mindroom.desktop.os_safety import is_protected_app, protected_security_app_error
-from mindroom.desktop.state_diff import AccessibilityStateDiff, diff_accessibility_states, diff_result_fields
+from mindroom.desktop.state_diff import diff_result_fields
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -4097,11 +4096,9 @@ def _expected_menu_shortcut(keys: Sequence[str]) -> tuple[str, int] | None:
 
 
 __all__ = [
-    "CHROMIUM_APP_IDS",
     "MAX_RETAINED_STATES",
     "PRIMARY_SCREEN_APP_ID",
     "STATE_TTL_SECONDS",
-    "AXEnablementTracker",
     "AccessibilityActionOutcomeUnknownError",
     "AccessibilityBackend",
     "AccessibilityBlockingSheetError",
@@ -4110,7 +4107,6 @@ __all__ = [
     "AccessibilityError",
     "AccessibilityMenuShortcutDisabledError",
     "AccessibilityState",
-    "AccessibilityStateDiff",
     "AccessibilityWindowChangedError",
     "AttachedSheetCapture",
     "BoundedBackoff",
@@ -4121,7 +4117,6 @@ __all__ = [
     "KeyboardTarget",
     "app_targetable",
     "create_accessibility_backend",
-    "diff_accessibility_states",
     "matches_wait_condition",
     "rect_inside",
     "state_fingerprint",

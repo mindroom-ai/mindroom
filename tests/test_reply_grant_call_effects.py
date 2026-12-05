@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import AdmissionFacts
+    from mindroom.event_journal.models import AdmissionFacts
     from tests.runtime_fakes import ReadyRuntime
 
 GRANT_ROOM_ID = "!grant:localhost"

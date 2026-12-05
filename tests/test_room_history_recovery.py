@@ -12,16 +12,10 @@ import pytest
 
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
-from mindroom.event_journal import (
-    ConversationCursor,
-    DepartureSource,
-    HistoryRecoveryOutcome,
-    HistoryRecoveryState,
-    HydrationPolicy,
-    ProjectedEvent,
-    RoomHistoryRecovery,
-)
+from mindroom.event_journal.history_recovery import HistoryRecoveryOutcome, HistoryRecoveryState, RoomHistoryRecovery
 from mindroom.event_journal.identity import journal_principal_id
+from mindroom.event_journal.models import ConversationCursor, DepartureSource, HydrationPolicy
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.matrix import conversation_hydration
 from mindroom.matrix.conversation_hydration import (
     _MESSAGES_PAGE_LIMIT,
@@ -38,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 pytestmark = pytest.mark.asyncio
 

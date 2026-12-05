@@ -20,13 +20,8 @@ from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.conversation_resolver import DegradedThreadHistoryError, read_fresh_thread_history
-from mindroom.event_journal import (
-    RUNTIME_SOURCE_KINDS,
-    EventClass,
-    EventJournalStore,
-    EventKind,
-    InboundEvent,
-)
+from mindroom.event_journal.models import RUNTIME_SOURCE_KINDS, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.history import session_context as session_context_module
 from mindroom.history.session_context import (
     ScopeSessionContext,

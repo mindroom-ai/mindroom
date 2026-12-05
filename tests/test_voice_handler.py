@@ -14,7 +14,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.ai_policy import AIPolicyError, _reset_reported_blocks
-from mindroom.authorization import classify_responder_candidates_from_cached_room, ensure_room_membership_synced
+from mindroom.authorization import classify_responder_candidates_from_cached_room
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.voice import VoiceConfig, VoiceSTTConfig, _VoiceLLMConfig
@@ -27,6 +27,7 @@ from mindroom.constants import (
 )
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Audio
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.model_defaults import LOCAL_OPENAI_API_KEY_DEFAULT
 from mindroom.model_selection import THREAD_MODEL_CONTENT_KEY
 from mindroom.voice import handler as voice_handler

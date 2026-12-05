@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.config.models import ModelConfig
-from mindroom.llm.messages import Message, ModelProvenance
+from mindroom.llm.message_meta import ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.provider import (
     ModelRequest,
     ReasoningDelta,

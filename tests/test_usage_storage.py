@@ -16,7 +16,8 @@ from mindroom.budgets.spend import collect_monthly_spend
 from mindroom.config.main import Config
 from mindroom.config.models import ModelPricing
 from mindroom.history.types import HistoryScope
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
 from mindroom.session_storage.agent_storage import create_agent_state_storage

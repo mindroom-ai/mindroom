@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Annotated
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
 
-from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_operator_key
 from mindroom.response_activity import (
     ActiveResponseIdentity,
@@ -27,7 +27,7 @@ router = APIRouter(prefix="/api/responses", tags=["responses"])
 
 async def track_openai_request(request: Request) -> AsyncIterator[ActiveResponseIdentity]:
     """Observe one HTTP request through its normal response-body lifecycle."""
-    responses = config_lifecycle.app_state(request.app).openai_responses
+    responses = app_state(request.app).openai_responses
     identity = ActiveResponseIdentity()
     responses.add(identity)
     try:
@@ -38,7 +38,7 @@ async def track_openai_request(request: Request) -> AsyncIterator[ActiveResponse
 
 async def _response_activity_snapshot(request: Request) -> DetailedResponseActivity:
     """Capture every live source, reading in-memory counters after the off-loop script read."""
-    state = config_lifecycle.app_state(request.app)
+    state = app_state(request.app)
     runtime = state.runtime
     script_runs = await runtime.active_script_runs()
     recoverable_script_runs = sum(run.recoverable for run in script_runs)

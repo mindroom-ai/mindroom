@@ -25,14 +25,13 @@ from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.entity_resolution import (
     MissingManagedEntityAccountError,
     current_internal_sender_ids,
-    mindroom_user_id,
     persisted_bot_user_ids,
 )
 from mindroom.logging_config import get_logger
 from mindroom.matrix.agent_authored import carries_agent_authored_marker
 from mindroom.matrix.client_room_admin import get_joined_rooms
 from mindroom.matrix.provenance import TurnOutput
-from mindroom.requester_identity import is_human_requester_id
+from mindroom.requester_identity import is_human_requester_id, mindroom_user_id
 from mindroom.scheduling.tasks import pending_schedule_thread_ids_from_state
 from mindroom.thread_workflow import suppressed_lifecycle_thread_ids
 
@@ -45,7 +44,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.custom_tools.todo_poke import MessageCursor
-    from mindroom.event_journal import ConversationCursor
+    from mindroom.event_journal.models import ConversationCursor
 
 __all__ = ["TodoPokeRuntimeCoordinator"]
 

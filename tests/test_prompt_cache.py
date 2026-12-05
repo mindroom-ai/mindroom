@@ -11,7 +11,8 @@ from pydantic import BaseModel
 
 from mindroom.config.models import ModelConfig
 from mindroom.history.request_size import RequestSizer
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,

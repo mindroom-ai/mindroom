@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import httpx2
 
 from mindroom.llm.errors import WarmCacheUnavailableError
-from mindroom.llm.messages import MessageMeta, system_texts
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import system_texts
 from mindroom.llm.provider import ToolCallReady
 from mindroom.llm.request_context import apply_request_headers
 from mindroom.llm.request_identity import v2_digest, wire_context_key

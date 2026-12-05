@@ -26,6 +26,7 @@ from structlog.testing import capture_logs
 from mindroom import constants
 from mindroom.api import config_lifecycle, main
 from mindroom.api import mcp_gateway as mcp_gateway_api
+from mindroom.api.app_state import app_state
 from mindroom.api.connections_session_cookie import connections_session_cookie, issue_connections_session
 from mindroom.api.mcp_gateway import GatewayRuntime, gateway_cors_origins, gateway_lifespan, install_gateway_routes
 from mindroom.config.plugin import PluginEntryConfig
@@ -830,7 +831,7 @@ def test_invalid_onboarding_consumes_source_allowance_before_oauth_validation(
         follow_redirects=False,
         client=("192.0.2.10", 41000),
     ) as client:
-        runtime = config_lifecycle.app_state(gateway_app).mcp_gateway_runtime
+        runtime = app_state(gateway_app).mcp_gateway_runtime
         assert runtime is not None
         calls = 0
         original_handle = runtime.register.handle
@@ -932,7 +933,7 @@ def test_consent_storage_capacity_is_private_and_preserves_nonce(
     _, url = _authorize(gateway_client)
     headers = signed_headers("alice")
     fields = _consent(gateway_client, url, headers)
-    runtime = config_lifecycle.app_state(gateway_app).mcp_gateway_runtime
+    runtime = app_state(gateway_app).mcp_gateway_runtime
     assert runtime is not None
     budget = runtime.provider.store.max_bytes
     runtime.provider.store.max_bytes = 1
@@ -965,7 +966,7 @@ def test_token_storage_capacity_preserves_authorization_code(
 ) -> None:
     """SDK token exchange propagates capacity and can retry the same valid code."""
     client_id, code = _code(gateway_client, signed_headers("alice"))
-    runtime = config_lifecycle.app_state(gateway_app).mcp_gateway_runtime
+    runtime = app_state(gateway_app).mcp_gateway_runtime
     assert runtime is not None
     budget = runtime.provider.store.max_bytes
     runtime.provider.store.max_bytes = 1

@@ -31,7 +31,7 @@ from mindroom.history.types import PreparedHistoryState
 from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
-from mindroom.memory import MemoryPromptParts
+from mindroom.memory.functions import MemoryPromptParts
 from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome, apply_post_response_effects
 from mindroom.providers import registry as provider_registry
 from mindroom.providers.identity import model_identity

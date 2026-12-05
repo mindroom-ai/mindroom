@@ -26,7 +26,7 @@ from mindroom.background_tasks import create_background_task
 from mindroom.config.resolution import agent_policy
 from mindroom.logging_config import get_logger
 from mindroom.tool_jobs.resources import current_response_resources
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, normalize_output_path_argument
 from mindroom.tool_system.worker_routing import (
     named_worker_key,
     pinned_worker_state_scope_key,

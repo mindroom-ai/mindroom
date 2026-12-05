@@ -20,7 +20,7 @@ import nio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from nio.durable import DurableSyncConfig
+from nio.durable import DurableSyncConfig, open_durable_sync
 from nio.durable.transport import Transport
 from nio.store.database import DefaultStore, SqliteStore
 from structlog.testing import capture_logs
@@ -35,8 +35,8 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
-from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.models import IngestionConsumer
+from mindroom.event_journal.store import EventJournalStore
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.matrix import _owned_session, client_session
 from mindroom.matrix.client_delivery import send_frozen_outcome, send_message_result, send_room_event_result
@@ -798,7 +798,7 @@ async def test_owned_matrix_session_factory_failure_closes_http_and_reopens(
         "access-token",
     )
     config = DurableSyncConfig(sync_timeout_ms=30_000)
-    real_open = _owned_session.open_durable_sync
+    real_open = open_durable_sync
     failed_clients: list[nio.AsyncClient] = []
     transfer_error = RuntimeError("owned transfer failed")
 
@@ -999,7 +999,7 @@ async def test_owned_crypto_directory_is_private(tmp_path: Path, existing_direct
 async def test_credential_renewal_requests_the_existing_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A soft-logged-out device keeps its identity instead of getting a new stream."""
     runtime_paths = _runtime_paths(tmp_path)
-    temporary = _owned_session.create_matrix_http_client("https://example.org", runtime_paths, "@bot:example.org")
+    temporary = create_matrix_http_client("https://example.org", runtime_paths, "@bot:example.org")
     requested_devices = []
 
     async def login(_password: str) -> nio.LoginResponse:
@@ -1028,7 +1028,7 @@ async def test_restore_only_renews_a_soft_logged_out_device(
 ) -> None:
     """A deleted server device cannot be recreated with stale published crypto state."""
     runtime_paths = _runtime_paths(tmp_path)
-    temporary = _owned_session.create_matrix_http_client("https://example.org", runtime_paths, "@bot:example.org")
+    temporary = create_matrix_http_client("https://example.org", runtime_paths, "@bot:example.org")
     monkeypatch.setattr(
         temporary,
         "whoami",
@@ -1065,7 +1065,7 @@ def test_matrix_tls_trusts_certifi_roots_when_system_paths_are_missing(
     tmp_path: Path,
 ) -> None:
     """Matrix logins verify certificates even when the Python build cannot find the system trust store."""
-    monkeypatch.setattr(client_session.ssl_module, "create_default_context", _bare_tls_context)
+    monkeypatch.setattr(ssl, "create_default_context", _bare_tls_context)
     runtime_paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
 
     context = client_session.maybe_ssl_context("https://mindroom.chat", runtime_paths=runtime_paths)
@@ -1102,7 +1102,7 @@ def test_matrix_ssl_verify_opt_out_covers_only_the_configured_homeserver(
 
 def test_matrix_tls_respects_explicit_trust_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """An operator's SSL_CERT_FILE or SSL_CERT_DIR choice is left to OpenSSL without adding certifi."""
-    monkeypatch.setattr(client_session.ssl_module, "create_default_context", _bare_tls_context)
+    monkeypatch.setattr(ssl, "create_default_context", _bare_tls_context)
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         process_env={"SSL_CERT_FILE": str(tmp_path / "private-ca.pem")},

@@ -42,7 +42,6 @@ from mindroom.history.types import (
     history_scope_state_from_metadata,
     owner_scope,
     replayed_summary_text,
-    with_force_compaction,  # noqa: F401 - re-export the metadata helper
     with_force_compaction_flag,
     with_pending_idle_compaction,
     with_pruned_tool_outputs,
@@ -50,12 +49,6 @@ from mindroom.history.types import (
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.store import ConversationStore, save_compaction_usage, seen_event_ids, source_event_ids
-from mindroom.session_storage.summary_rows import (
-    Fold,  # noqa: TC001 - re-exported storage contract
-    FoldBasis,  # noqa: TC001 - re-exported storage contract
-    StoredPrefixProof,  # noqa: TC001 - re-exported storage contract
-    summarized_tool_call_ids,  # noqa: F401 - re-exported fold helper
-)
 from mindroom.session_storage.types import ConversationSession
 
 if TYPE_CHECKING:
@@ -65,6 +58,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelIdentity
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
+    from mindroom.session_storage.summary_rows import Fold, FoldBasis, StoredPrefixProof
 
 __all__ = [
     "append_compaction_chunk",

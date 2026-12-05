@@ -7,6 +7,8 @@ import asyncio
 import sys
 import threading
 import time
+import time as time_module
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -180,7 +182,7 @@ def test_scheduler_lag_summary_timestamps_the_worst_sample_and_resets(monkeypatc
     loop = _LoopClock()
     detector._loop = loop
     detector._scheduler_lag_window_started_at = 0.0
-    monkeypatch.setattr(event_loop_stall.time, "time", lambda: 1_700_000_000.0 + loop.now)
+    monkeypatch.setattr(time_module, "time", lambda: 1_700_000_000.0 + loop.now)
     detector._schedule_heartbeat(1.0)
 
     with capture_logs() as logs:
@@ -206,7 +208,7 @@ def test_scheduler_lag_preserves_scheduled_time_across_clock_adjustment(monkeypa
     loop = _LoopClock()
     detector._loop = loop
     wall_clock = SimpleNamespace(now=1_700_000_000.0)
-    monkeypatch.setattr(event_loop_stall.time, "time", lambda: wall_clock.now)
+    monkeypatch.setattr(time_module, "time", lambda: wall_clock.now)
     detector._schedule_heartbeat(1.0)
     loop.now = 1.4
     wall_clock.now = 1_700_003_601.4
@@ -229,7 +231,7 @@ def test_separate_stalls_share_a_stack_capture_budget(monkeypatch: pytest.Monkey
         captures.append(None)
         return {}
 
-    monkeypatch.setattr(event_loop_stall.sys, "_current_frames", capture_frames)
+    monkeypatch.setattr(sys, "_current_frames", capture_frames)
     with capture_logs() as logs:
         for last_beat, detected_at, recovered_at in ((1.0, 1.2, 1.3), (1.3, 1.5, 1.6), (2.0, 2.2, 2.3)):
             heartbeat = event_loop_stall._Heartbeat(monotonic_seconds=last_beat, process_cpu_seconds=0.0)
@@ -291,7 +293,7 @@ async def test_detector_logs_blocking_stack_and_stall_duration() -> None:
 async def test_detector_logs_process_cpu_and_other_python_thread_stacks(monkeypatch: pytest.MonkeyPatch) -> None:
     """A stall report must distinguish process activity and expose competing Python work."""
     # Other test modules may have already started provider or journal threads.
-    monkeypatch.setattr(event_loop_stall, "_MAX_OTHER_THREAD_STACKS", len(event_loop_stall.sys._current_frames()) + 4)
+    monkeypatch.setattr(event_loop_stall, "_MAX_OTHER_THREAD_STACKS", len(sys._current_frames()) + 4)
     worker_started = threading.Event()
     release_worker = threading.Event()
     detector = _detector()
@@ -348,7 +350,7 @@ def test_other_thread_stacks_uses_frame_snapshot_for_low_level_thread() -> None:
     try:
         assert worker_started.wait(timeout=1.0)
         detector = _detector()
-        frames = event_loop_stall.sys._current_frames()
+        frames = sys._current_frames()
         stacks, omitted = detector._other_thread_stacks({worker_ident[0]: frames[worker_ident[0]]})
     finally:
         release_worker.set()
@@ -369,11 +371,11 @@ def test_other_thread_stacks_keeps_snapshot_frame_when_thread_metadata_has_gone_
     detector = _detector()
     frame_ident = 123
     frame = _FakeFrame()
-    monkeypatch.setattr(event_loop_stall.sys, "_current_frames", lambda: {frame_ident: frame})
-    monkeypatch.setattr(event_loop_stall.threading, "enumerate", list)
-    monkeypatch.setattr(event_loop_stall.traceback, "format_stack", lambda *_args, **_kwargs: ["snapshot-frame"])
+    monkeypatch.setattr(sys, "_current_frames", lambda: {frame_ident: frame})
+    monkeypatch.setattr(threading, "enumerate", list)
+    monkeypatch.setattr(traceback, "format_stack", lambda *_args, **_kwargs: ["snapshot-frame"])
 
-    frames = event_loop_stall.sys._current_frames()
+    frames = sys._current_frames()
     stacks, omitted = detector._other_thread_stacks(frames)
 
     assert stacks == [
@@ -394,9 +396,9 @@ def test_other_thread_stacks_keeps_complete_thread_name(monkeypatch: pytest.Monk
     frame_ident = 123
     frame = _FakeFrame()
     complete_name = "thread-name-" + "x" * 200
-    monkeypatch.setattr(event_loop_stall.traceback, "format_stack", lambda *_args, **_kwargs: ["snapshot-frame"])
+    monkeypatch.setattr(traceback, "format_stack", lambda *_args, **_kwargs: ["snapshot-frame"])
     monkeypatch.setattr(
-        event_loop_stall.threading,
+        threading,
         "enumerate",
         lambda: [SimpleNamespace(ident=frame_ident, name=complete_name, daemon=False)],
     )
@@ -425,9 +427,9 @@ def test_other_thread_stacks_excludes_loop_and_watcher_and_bounds_output(monkeyp
     frames = {ident: _FakeFrame() for ident in (loop_ident, watcher_ident, *candidate_idents)}
     names = {ident: SimpleNamespace(ident=ident, name=f"thread-{ident}", daemon=False) for ident in candidate_idents}
     detector._loop_thread_ident = loop_ident
-    monkeypatch.setattr(event_loop_stall.threading, "enumerate", lambda: list(names.values()))
+    monkeypatch.setattr(threading, "enumerate", lambda: list(names.values()))
     monkeypatch.setattr(
-        event_loop_stall.traceback,
+        traceback,
         "format_stack",
         lambda *_args, **_kwargs: ["unimportant\n" + "x" * 2_000, "active-frame\n"],
     )
@@ -447,10 +449,10 @@ def test_other_thread_stack_truncation_keeps_the_active_frame_tail(monkeypatch: 
     detector = _detector()
     frame_ident = 123
     frame = _FakeFrame()
-    monkeypatch.setattr(event_loop_stall.sys, "_current_frames", lambda: {frame_ident: frame})
-    monkeypatch.setattr(event_loop_stall.threading, "enumerate", list)
+    monkeypatch.setattr(sys, "_current_frames", lambda: {frame_ident: frame})
+    monkeypatch.setattr(threading, "enumerate", list)
     monkeypatch.setattr(
-        event_loop_stall.traceback,
+        traceback,
         "format_stack",
         lambda *_args, **_kwargs: ["unimportant\n", "active-frame\n"],
     )
@@ -471,9 +473,9 @@ def test_other_thread_stacks_counts_frame_limit_truncation(monkeypatch: pytest.M
     frame_ident = 123
     frame = _fake_frame_chain(event_loop_stall._MAX_STACK_FRAMES + 1)
     observed_limits: list[int | None] = []
-    monkeypatch.setattr(event_loop_stall.threading, "enumerate", list)
+    monkeypatch.setattr(threading, "enumerate", list)
     monkeypatch.setattr(
-        event_loop_stall.traceback,
+        traceback,
         "format_stack",
         lambda *_args, limit=None: observed_limits.append(limit) or ["active-frame\n"],
     )
@@ -524,7 +526,7 @@ def test_watch_passes_the_observed_heartbeat_snapshot_to_stall_reporting(monkeyp
 
     detector._stop_event = _OnePollStopEvent()  # type: ignore[assignment]
     monkeypatch.setattr(detector, "_report_scheduler_lag", lambda _now: None)
-    monkeypatch.setattr(event_loop_stall.time, "monotonic", lambda: 2.0)
+    monkeypatch.setattr(time_module, "monotonic", lambda: 2.0)
     monkeypatch.setattr(detector, "_note_stalled", lambda _now, seen: observed.append(seen))
 
     detector._watch()
@@ -590,8 +592,8 @@ def _short_stall_detector(monkeypatch: pytest.MonkeyPatch) -> tuple[EventLoopSta
         captures.append(None)
         return {1: _FakeFrame()}
 
-    monkeypatch.setattr(event_loop_stall.sys, "_current_frames", capture_frames)
-    monkeypatch.setattr(event_loop_stall.traceback, "format_stack", lambda *_args, **_kwargs: ["blocking-frame"])
+    monkeypatch.setattr(sys, "_current_frames", capture_frames)
+    monkeypatch.setattr(traceback, "format_stack", lambda *_args, **_kwargs: ["blocking-frame"])
     return detector, captures
 
 
@@ -679,8 +681,8 @@ def test_gc_timing_is_deferred_and_keeps_collecting_thread_cpu(monkeypatch: pyte
     detector._gc_tracking = True
     monotonic = iter((10.0, 12.0))
     cpu = iter((3.0, 4.5))
-    monkeypatch.setattr(event_loop_stall.time, "monotonic", lambda: next(monotonic))
-    monkeypatch.setattr(event_loop_stall.time, "thread_time", lambda: next(cpu))
+    monkeypatch.setattr(time_module, "monotonic", lambda: next(monotonic))
+    monkeypatch.setattr(time_module, "thread_time", lambda: next(cpu))
     with capture_logs() as logs:
         detector._gc_callback("start", {"generation": 2})
         detector._gc_callback("stop", {"generation": 2, "collected": 7, "uncollectable": 1})
@@ -702,7 +704,7 @@ def test_gc_records_are_bounded_and_report_overflow(monkeypatch: pytest.MonkeyPa
     detector = _detector()
     detector._gc_tracking = True
     ticks = iter(float(i) for i in range(600))
-    monkeypatch.setattr(event_loop_stall.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(time_module, "monotonic", lambda: next(ticks))
     for _ in range(300):
         detector._gc_callback("start", {"generation": 0})
         detector._gc_callback("stop", {"generation": 0, "collected": 0, "uncollectable": 0})
@@ -741,7 +743,7 @@ def test_gc_overflow_count_survives_watcher_draining_during_record_creation(
     detector = _detector()
     detector._gc_tracking = True
     ticks = iter(float(i) for i in range(2 * (event_loop_stall._MAX_GC_RECORDS + 1)))
-    monkeypatch.setattr(event_loop_stall.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(time_module, "monotonic", lambda: next(ticks))
     for _ in range(event_loop_stall._MAX_GC_RECORDS):
         detector._gc_callback("start", {"generation": 0})
         detector._gc_callback("stop", {"generation": 0, "collected": 0, "uncollectable": 0})

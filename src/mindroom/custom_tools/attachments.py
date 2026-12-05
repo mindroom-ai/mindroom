@@ -21,6 +21,7 @@ from mindroom.config.main import Config  # noqa: TC001  # resolved by tool contr
 from mindroom.constants import SKIP_MENTIONS_KEY, SUPPRESS_PUSH_KEY
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.file_access import resolve_agent_file
+from mindroom.llm.image_encoding import MAX_IMAGE_SOURCE_BYTES
 from mindroom.llm.media import Audio, File, Video, is_document_mime_type, named_mime_type
 from mindroom.matrix.client_delivery import (
     DeliveredMatrixEvent,
@@ -35,16 +36,16 @@ from mindroom.matrix.inline_media import register_inline_media
 from mindroom.matrix.media import resolve_image_mime_type
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
-from mindroom.media_delivery import MAX_SOURCE_BYTES, image_result, media_error, view_agent_image
+from mindroom.media_delivery import image_result, media_error, view_agent_image
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
     ToolOutputFileRequest,
     current_tool_workdir,
     finalize_tool_output_file,
-    normalize_output_path_argument,
     prepare_tool_output_file,
     saved_tool_output_receipt,
     validate_output_path,
@@ -54,7 +55,6 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.runtime_context import (
     append_tool_runtime_attachment_id,
     attachment_id_available_in_tool_runtime_context,
-    get_tool_runtime_context,
     get_tool_runtime_media_attachment,
     list_tool_runtime_attachment_ids,
 )
@@ -63,7 +63,7 @@ from mindroom.tool_system.sandbox_proxy import (
     save_attachment_to_worker,
     view_file_from_worker,
 )
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolValue, normalize_output_path_argument
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
@@ -250,7 +250,7 @@ def _view_attachment(  # noqa: PLR0911
         return media_error(attachment, metadata=metadata)
     payload = _read_attachment_bytes(
         attachment,
-        byte_limit=MAX_SOURCE_BYTES,
+        byte_limit=MAX_IMAGE_SOURCE_BYTES,
         limit_label="media viewing",
     )
     if isinstance(payload, AttachmentReadError):
@@ -919,8 +919,8 @@ class AttachmentTools(Toolkit):
     ) -> tuple[str, str] | str:
         if not room_encrypted:
             return "Inline images in unencrypted rooms need plaintext media, not encrypted Matrix media."
-        if record.size > MAX_SOURCE_BYTES:
-            return f"Attachment is too large to use as an inline image ({record.size} bytes; max {MAX_SOURCE_BYTES})."
+        if record.size > MAX_IMAGE_SOURCE_BYTES:
+            return f"Attachment is too large to use as an inline image ({record.size} bytes; max {MAX_IMAGE_SOURCE_BYTES})."
         register_inline_media(room_id, record.url, record.encrypted_file_content())
         return record.url, record.filename
 
@@ -967,7 +967,7 @@ class AttachmentTools(Toolkit):
             data = await asyncio.to_thread(
                 _read_attachment_bytes,
                 record,
-                byte_limit=MAX_SOURCE_BYTES,
+                byte_limit=MAX_IMAGE_SOURCE_BYTES,
                 limit_label="inline image",
             )
             if isinstance(data, AttachmentReadError):

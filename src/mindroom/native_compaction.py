@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mindroom.llm.messages import UNSET
+from mindroom.llm.message_meta import UNSET
 from mindroom.llm.provider import NativeCompactionReplay
 from mindroom.logging_config import get_logger
 

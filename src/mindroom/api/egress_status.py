@@ -60,7 +60,7 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.egress_broker.audit import AuditRecord
     from mindroom.egress_broker.key_access import ServiceKeyRefusal
-    from mindroom.oauth import OAuthProvider
+    from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = [

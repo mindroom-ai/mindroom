@@ -10,11 +10,11 @@ import httpx
 import pytest
 from openai import AuthenticationError
 
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.errors import (
     EMBEDDER_EMPTY_VECTOR_DETAIL,
     EmbedderRequestError,
 )
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 
 if TYPE_CHECKING:

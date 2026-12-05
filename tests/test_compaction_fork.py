@@ -62,7 +62,8 @@ from mindroom.llm.errors import (
 )
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Image
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import (
     ELASTIC_PROMPT_CACHE,
     EXTENDED_PROMPT_CACHE,
