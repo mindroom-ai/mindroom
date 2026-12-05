@@ -1198,12 +1198,7 @@ def _prompt_tool_capabilities(
 
     discoverable = _discoverable_functions(offered, portable_deferred_tools=portable_deferred_tools)
     function_keys = {(function.registered_toolkit, function.name) for function in discoverable}
-    has_code_mode = any(
-        function.name == function.registered_toolkit == "code_mode"
-        for entry in offered
-        if entry.adapted.model_visible and (entry.deferral is None or not portable_deferred_tools)
-        for function in entry.adapted.functions
-    )
+    has_code_mode = ("code_mode", "code_mode") in function_keys
     nested_reachable = tuple(
         function
         for entry in offered

@@ -267,7 +267,7 @@ def test_workspace_skill_authoring_gating(
     assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is expected
 
 
-@pytest.mark.parametrize("case", ["writable", "excluded", "approval-gated", "skill-manage"])
+@pytest.mark.parametrize("case", ["writable", "deferred-code-mode", "excluded", "approval-gated", "skill-manage"])
 def test_monty_workspace_skill_authoring_without_output_redirect(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -277,7 +277,8 @@ def test_monty_workspace_skill_authoring_without_output_redirect(
     pytest.importorskip("pydantic_monty")
     writers = ("write_file", "edit_file")
     filesystem: dict[str, Any] = {"defer": "code_mode"}
-    tools = ["code_mode", {"filesystem": filesystem}]
+    code_mode = {"code_mode": {"defer": True}} if case == "deferred-code-mode" else "code_mode"
+    tools = [code_mode, {"filesystem": filesystem}]
     if case == "excluded":
         filesystem["exclude_tools"] = list(writers)
     if case == "skill-manage":
@@ -287,8 +288,14 @@ def test_monty_workspace_skill_authoring_without_output_redirect(
         monkeypatch,
         agent_cfg={"tools": tools},
         approval_matches=writers if case == "approval-gated" else (),
+        native_tool_search=False,
     )
-    assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is (case == "writable")
+    if case == "deferred-code-mode":
+        assert {"tool_search", "call_tool"} <= build.spec.model_functions.keys()
+        assert build.request_template.deferred_tools.portable
+        assert "code_mode" in build.request_template.deferred_tools.names
+    expected = case in {"writable", "deferred-code-mode"}
+    assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is expected
     assert OUTPUT_REDIRECT_PROMPT not in build.prompt.instructions
 
 
