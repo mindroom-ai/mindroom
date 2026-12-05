@@ -106,7 +106,8 @@ If OpenAI asks you to enable device-code authorization in your ChatGPT security 
 Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
-Background system tasks such as thread summaries, routing, and context compaction use the configured fallback model instead of your personal Codex sign-in.
+Background system tasks without a requester identity, such as routing and thread summaries, use the configured fallback model instead of a personal Codex sign-in.
+Enabling or rotating `MINDROOM_CREDENTIALS_ENCRYPTION_KEY` requires users with previously saved personal Codex logins to reconnect.
 
 ## Sessions And Dashboard Access
 
