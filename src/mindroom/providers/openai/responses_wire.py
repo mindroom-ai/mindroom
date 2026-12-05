@@ -98,6 +98,7 @@ class ResponsesWire:
     default_instructions: str
     # Route scope for persisted sticky-replay reset boundaries (OpenRouter Responses only).
     reset_scope: str | None = None
+    strict_encrypted_route: bool = False
 
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
@@ -197,9 +198,11 @@ def _continuable(message: Message, before: Sequence[Message], cache_route_key: s
 
 
 def _matches_encrypted_route(message: Message, encrypted_route_key: str | None) -> bool:
-    """Accept encrypted state unless the message records a different known route."""
+    """Require an explicit matching route stamp when encrypted state is scoped to one personal account."""
+    if encrypted_route_key is None:
+        return True
     stamped_route = message.meta.cache_routing
-    return encrypted_route_key is None or not is_v2_stamp(stamped_route) or stamped_route == encrypted_route_key
+    return is_v2_stamp(stamped_route) and stamped_route == encrypted_route_key
 
 
 def responses_replay(
@@ -262,7 +265,7 @@ def request_replay(
         reset_scope=wire.reset_scope,
         strip_encrypted=request.strip_encrypted_replay,
         cache_route_key=cache_route_key,
-        encrypted_route_key=cache_route_key if wire.route == "codex" else None,
+        encrypted_route_key=cache_route_key if wire.strict_encrypted_route else None,
     )
 
 

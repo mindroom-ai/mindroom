@@ -22,8 +22,8 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
 from mindroom.llm.media import File
-from mindroom.llm.messages import Message
-from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.providers import registry
@@ -362,15 +362,15 @@ async def test_personal_codex_login_owns_authentication_and_account_routing(
     assert headers["x-ambient"] == headers["x-client"] == headers["x-request"] == headers["x-injected"] == "kept"
 
 
-def _replay_runtime(paths: RuntimePaths, client: httpx2.AsyncClient) -> ProviderRuntime:
+def _replay_runtime(paths: RuntimePaths, client: httpx2.AsyncClient, *, requester: str = _ALICE) -> ProviderRuntime:
     return ProviderRuntime(
         runtime_paths=paths,
         execution_identity=build_requester_execution_identity(
             agent_name="agent",
             runtime_paths=paths,
-            requester_id=_ALICE,
+            requester_id=requester,
         ),
-        codex_requester_id=_ALICE,
+        codex_requester_id=requester,
         codex_default_instructions="",
         http_client=client,
     )
@@ -385,6 +385,19 @@ def _save_account(paths: RuntimePaths, account: str, *, shared_home: Path | None
         },
         credentials_manager=get_runtime_credentials_manager(paths) if shared_home is None else None,
     )
+
+
+def _reasoned_output(label: str, text: str) -> list[dict[str, object]]:
+    return [
+        {"id": f"rs_{label}", "type": "reasoning", "summary": [], "encrypted_content": f"reasoning-for-{label}"},
+        {
+            "id": f"msg_{label}",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -466,6 +479,134 @@ async def test_codex_rebuilds_foreign_reasoning_but_keeps_text_and_tool_history(
         {"role": "assistant", "content": text},
         {key: value for key, value in call.items() if key != "id"},
         {"type": "function_call_output", "call_id": "call_1", "output": "sun"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_checkpoint", [False, True], ids=["reasoning-only", "with-checkpoint"])
+async def test_personal_codex_rebuilds_unstamped_shared_history(tmp_path: Path, *, with_checkpoint: bool) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _save_account(paths, "personal")
+    text = "I will check the forecast."
+    canonical_call = {
+        "type": "function_call",
+        "call_id": "call_weather",
+        "name": "weather",
+        "arguments": "{}",
+        "status": "completed",
+    }
+    legacy = Message(
+        role="assistant",
+        content=text,
+        tool_calls=[
+            {
+                "id": "fc_weather",
+                "call_id": "call_weather",
+                "type": "function",
+                "function": {"name": "weather", "arguments": "{}"},
+            },
+        ],
+        provider_data={
+            RESPONSE_OUTPUT_KEY: [*_reasoned_output("legacy", text), {**canonical_call, "id": "fc_weather"}],
+        },
+        meta=MessageMeta(),
+    )
+    native = NativeCompactionReplay(route="conversation-route", threshold=60_000)
+    if with_checkpoint:
+        legacy.meta = MessageMeta(
+            native_compaction={
+                "route": native.route,
+                "threshold": native.threshold,
+                "checkpoint_prefix": True,
+                "items": [{"id": "cmp_legacy", "type": "compaction", "encrypted_content": "checkpoint-for-legacy"}],
+            },
+        )
+    own_output = _reasoned_output("personal", "Sunny.")
+    sent: list[httpx2.Request] = []
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        sent.append(request)
+        if b"reasoning-for-legacy" in request.content or b"checkpoint-for-legacy" in request.content:
+            return httpx.Response(400, json={"error": {"code": "invalid_encrypted_content"}})
+        return encoded_response(_responses_reply(*_text_events("Sunny."), _completed(own_output)))
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        adapter = build_provider(_CODEX, _replay_runtime(paths, client))
+        assert isinstance(adapter, ResponsesAdapter)
+        newer_question = Message(role="user", content="What did the forecast say?")
+        own = (await complete(adapter, ModelRequest(messages=[newer_question]))).message
+        assert own.meta.cache_routing == adapter.cache_route_key
+        follow_up = ModelRequest(
+            messages=[
+                Message(role="user", content="Check the forecast."),
+                legacy,
+                Message(role="tool", tool_call_id="call_weather", content="sun"),
+                newer_question,
+                own,
+                Message(role="user", content="And tomorrow?"),
+            ],
+            native_compaction=native,
+        )
+        await complete(adapter, follow_up)
+        rebuilt = replace(
+            follow_up,
+            messages=[
+                follow_up.messages[0],
+                replace(legacy, meta=MessageMeta(), provider_data=None),
+                *follow_up.messages[2:],
+            ],
+        )
+        with bind_request_headers(lambda: pytest.fail("estimates must not read bound headers")):
+            assert adapter.request_tokens(follow_up) == adapter.request_tokens(rebuilt)
+
+    assert json.loads(sent[1].content)["input"] == [
+        {"role": "user", "content": "Check the forecast."},
+        {"role": "assistant", "content": text},
+        canonical_call,
+        {"type": "function_call_output", "call_id": "call_weather", "output": "sun"},
+        {"role": "user", "content": newer_question.content},
+        *own_output,
+        {"role": "user", "content": "And tomorrow?"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_shared_codex_replays_unstamped_and_other_requesters_reasoning(tmp_path: Path) -> None:
+    paths = _encrypted_paths(tmp_path)
+    home = tmp_path / "shared-codex"
+    _save_account(paths, "shared", shared_home=home)
+    model = _CODEX.model_copy(update={"extra_kwargs": {"auth_scope": "shared", "codex_home": str(home)}})
+    alice_output = _reasoned_output("alice", "Sunny.")
+    legacy_output = _reasoned_output("legacy", "Stormy.")
+    legacy = Message(role="assistant", content="Stormy.", provider_data={RESPONSE_OUTPUT_KEY: legacy_output})
+    sent: list[httpx2.Request] = []
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        sent.append(request)
+        return encoded_response(_responses_reply(*_text_events("Sunny."), _completed(alice_output)))
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        alice = build_provider(model, _replay_runtime(paths, client))
+        bob = build_provider(model, _replay_runtime(paths, client, requester=_BOB))
+        assert isinstance(bob, ResponsesAdapter)
+        request = ModelRequest(messages=[*_REQUEST.messages, legacy, Message(role="user", content="And today?")])
+        answer = (await complete(alice, request)).message
+        assert is_v2_stamp(answer.meta.cache_routing)
+        assert answer.meta.cache_routing != bob.cache_route_key
+        await complete(
+            bob,
+            replace(request, messages=[*request.messages, answer, Message(role="user", content="Thanks")]),
+        )
+
+    assert [request.headers["chatgpt-account-id"] for request in sent] == ["shared", "shared"]
+    first, second = (json.loads(request.content) for request in sent)
+    assert first["prompt_cache_key"] != second["prompt_cache_key"]
+    assert second["input"] == [
+        {"role": "user", "content": "Hello"},
+        *legacy_output,
+        {"role": "user", "content": "And today?"},
+        *alice_output,
+        {"role": "user", "content": "Thanks"},
     ]
 
 

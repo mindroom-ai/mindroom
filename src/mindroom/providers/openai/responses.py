@@ -272,7 +272,7 @@ class ResponsesAdapter:
         counter, scope = self.token_counter, self.wire.reset_scope
         route = self._possible_cache_route_key()
         media_messages = None
-        if self.wire.route == "codex" and request.native_compaction is not None:
+        if self.wire.strict_encrypted_route and request.native_compaction is not None:
             suffix = replace(request, messages=request.messages[start:]) if start else request
             media_messages = request_replay(self.wire, suffix, cache_route_key=route).history
         size = partial(
@@ -350,9 +350,9 @@ class ResponsesAdapter:
         )
 
     def _possible_cache_route_key(self) -> str | None:
-        # Only dispatch reads bound headers. Estimate Codex replay using the configured login; other routes with
-        # bound headers may still chain and carry server-side reasoning into the context.
-        return self.cache_route_key if self.wire.route == "codex" or not has_bound_request_headers() else None
+        # Only dispatch reads bound headers. Estimate personal Codex replay using the configured login; other
+        # routes with bound headers may still chain and carry server-side reasoning into the context.
+        return self.cache_route_key if self.wire.strict_encrypted_route or not has_bound_request_headers() else None
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""
