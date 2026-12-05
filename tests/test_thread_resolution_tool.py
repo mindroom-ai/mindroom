@@ -9,7 +9,15 @@ from typing import TYPE_CHECKING, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from nio import RoomGetEventError, RoomGetEventResponse
+from nio import (
+    JoinedMembersResponse,
+    RoomGetEventError,
+    RoomGetEventResponse,
+    RoomGetStateEventError,
+    RoomGetStateEventResponse,
+    RoomGetStateResponse,
+    RoomMember,
+)
 
 import mindroom.tools  # noqa: F401
 from mindroom.config.agent import AgentConfig
@@ -21,6 +29,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     SNOOZED_THREAD_TAG,
+    THREAD_TAGS_EVENT_TYPE,
     ThreadTagRecord,
     ThreadTagsError,
     ThreadTagsState,
@@ -44,6 +53,15 @@ if TYPE_CHECKING:
 
 ROOM_ID = "!room:localhost"
 THREAD_ID = "$thread:localhost"
+_RESOLVED_AT = datetime(2026, 12, 4, tzinfo=UTC)
+
+
+def _resolved_content() -> dict[str, object]:
+    return {"set_by": "@user:localhost", "set_at": _RESOLVED_AT.isoformat()}
+
+
+def _resolved_record() -> ThreadTagRecord:
+    return ThreadTagRecord(set_by="@user:localhost", set_at=_RESOLVED_AT)
 
 
 def _context(tmp_path: Path, *, thread_id: str | None = THREAD_ID) -> ToolRuntimeContext:
@@ -135,21 +153,149 @@ async def test_reopen_thread_removes_lifecycle_tag(tmp_path: Path) -> None:
     context = _context(tmp_path)
 
     with (
+        patch(
+            "mindroom.custom_tools.thread_resolution.get_thread_tag_content",
+            new=AsyncMock(return_value=_resolved_content()),
+        ),
         patch("mindroom.custom_tools.thread_resolution.remove_thread_tag", new=AsyncMock()) as mock_remove,
         tool_runtime_context(context),
     ):
         payload = json.loads(await ThreadResolutionTools().thread_resolution("reopen"))
 
-    assert payload["status"] == "ok"
-    assert payload["action"] == "reopen"
-    assert payload["resolved"] is False
+    assert payload == {
+        "action": "reopen",
+        "resolved": False,
+        "room_id": ROOM_ID,
+        "status": "ok",
+        "thread_id": THREAD_ID,
+        "tool": "thread_resolution",
+    }
     mock_remove.assert_awaited_once_with(
         context.client,
         ROOM_ID,
         THREAD_ID,
         RESOLVED_THREAD_TAG,
         requester_user_id=context.requester_id,
+        expected_record=_resolved_record(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state_response",
+    [
+        RoomGetStateEventError("not found", status_code="M_NOT_FOUND"),
+        RoomGetStateEventResponse(
+            content={},
+            event_type=THREAD_TAGS_EVENT_TYPE,
+            state_key=f"{THREAD_ID}:{RESOLVED_THREAD_TAG}",
+            room_id=ROOM_ID,
+        ),
+        RoomGetStateEventResponse(
+            content={"unexpected": True},
+            event_type=THREAD_TAGS_EVENT_TYPE,
+            state_key=f"{THREAD_ID}:{RESOLVED_THREAD_TAG}",
+            room_id=ROOM_ID,
+        ),
+    ],
+    ids=["missing", "empty", "invalid"],
+)
+async def test_reopen_already_open_thread_succeeds_idempotently(
+    tmp_path: Path,
+    state_response: RoomGetStateEventError | RoomGetStateEventResponse,
+) -> None:
+    """Reopening an already-open thread succeeds as a no-op without writing state events."""
+    context = _context(tmp_path)
+    context.resolved_thread_ids.add(THREAD_ID)
+    context.client.room_get_state_event = AsyncMock(return_value=state_response)
+
+    with (
+        patch("mindroom.custom_tools.thread_resolution.remove_thread_tag", new=AsyncMock()) as mock_remove,
+        tool_runtime_context(context),
+    ):
+        payload = json.loads(await ThreadResolutionTools().thread_resolution("reopen"))
+
+    assert payload == {
+        "action": "reopen",
+        "already_open": True,
+        "resolved": False,
+        "room_id": ROOM_ID,
+        "status": "ok",
+        "thread_id": THREAD_ID,
+        "tool": "thread_resolution",
+    }
+    assert THREAD_ID not in context.resolved_thread_ids
+    mock_remove.assert_not_awaited()
+    context.client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reopen_thread_concurrently_reopened_before_remove_succeeds_idempotently(tmp_path: Path) -> None:
+    """A resolved tag cleared concurrently between the read and remove still reopens idempotently without writing."""
+    context = _context(tmp_path)
+    context.client.user_id = "@mindroom_general:localhost"
+    context.client.joined_members = AsyncMock(
+        return_value=JoinedMembersResponse(
+            members=[
+                RoomMember("@mindroom_general:localhost", "General", None),
+                RoomMember(context.requester_id, "User", None),
+            ],
+            room_id=ROOM_ID,
+        ),
+    )
+
+    async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> RoomGetStateEventResponse:
+        if event_type == THREAD_TAGS_EVENT_TYPE:
+            return RoomGetStateEventResponse(
+                content=_resolved_content(),
+                event_type=event_type,
+                state_key=state_key,
+                room_id=room_id,
+            )
+        return RoomGetStateEventResponse(
+            content={"users": {"@mindroom_general:localhost": 50, context.requester_id: 50}, "state_default": 50},
+            event_type=event_type,
+            state_key=state_key,
+            room_id=room_id,
+        )
+
+    context.client.room_get_state_event = AsyncMock(side_effect=get_state_event)
+    context.client.room_get_state = AsyncMock(return_value=RoomGetStateResponse(events=[], room_id=ROOM_ID))
+
+    with tool_runtime_context(context):
+        payload = json.loads(await ThreadResolutionTools().thread_resolution("reopen"))
+
+    assert payload == {
+        "action": "reopen",
+        "resolved": False,
+        "room_id": ROOM_ID,
+        "status": "ok",
+        "thread_id": THREAD_ID,
+        "tool": "thread_resolution",
+    }
+    context.client.room_put_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reopen_thread_surfaces_read_errors(tmp_path: Path) -> None:
+    """State read failures on reopen stay structured errors instead of treating the thread as open."""
+    context = _context(tmp_path)
+
+    with (
+        patch(
+            "mindroom.custom_tools.thread_resolution.get_thread_tag_content",
+            new=AsyncMock(side_effect=ThreadTagsError("read failed")),
+        ),
+        patch("mindroom.custom_tools.thread_resolution.remove_thread_tag", new=AsyncMock()) as mock_remove,
+        tool_runtime_context(context),
+    ):
+        payload = json.loads(await ThreadResolutionTools().thread_resolution("reopen"))
+
+    assert payload["status"] == "error"
+    assert payload["action"] == "reopen"
+    assert payload["thread_id"] == THREAD_ID
+    assert payload["message"] == "read failed"
+    mock_remove.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -181,6 +327,10 @@ async def test_thread_resolution_targets_explicit_thread(
     requester_kwarg = "requester_user_id" if reopen else "set_by"
 
     with (
+        patch(
+            "mindroom.custom_tools.thread_resolution.get_thread_tag_content",
+            new=AsyncMock(return_value=_resolved_content()),
+        ),
         patch(f"mindroom.custom_tools.thread_resolution.{dependency}", new=AsyncMock()) as mock_write,
         tool_runtime_context(context),
     ):
@@ -190,12 +340,15 @@ async def test_thread_resolution_targets_explicit_thread(
     assert payload["thread_id"] == "$other-root:localhost"
     assert payload["room_id"] == ROOM_ID
     assert payload["resolved"] is not reopen
+    expected_kwargs: dict[str, object] = {requester_kwarg: context.requester_id}
+    if reopen:
+        expected_kwargs["expected_record"] = _resolved_record()
     mock_write.assert_awaited_once_with(
         context.client,
         ROOM_ID,
         "$other-root:localhost",
         RESOLVED_THREAD_TAG,
-        **{requester_kwarg: context.requester_id},
+        **expected_kwargs,
     )
     context.client.room_get_event.assert_awaited_once_with(ROOM_ID, target_id)
 
@@ -275,6 +428,10 @@ async def test_thread_resolution_surfaces_state_errors(
     tool = ThreadResolutionTools()
 
     with (
+        patch(
+            "mindroom.custom_tools.thread_resolution.get_thread_tag_content",
+            new=AsyncMock(return_value=_resolved_content()),
+        ),
         patch(
             f"mindroom.custom_tools.thread_resolution.{dependency}",
             new=AsyncMock(side_effect=ThreadTagsError("state failed")),
@@ -356,6 +513,10 @@ async def test_reopen_thread_reports_a_resolve_written_again_meanwhile(tmp_path:
     context = _context(tmp_path)
 
     with (
+        patch(
+            "mindroom.custom_tools.thread_resolution.get_thread_tag_content",
+            new=AsyncMock(return_value=_resolved_content()),
+        ),
         patch(
             "mindroom.custom_tools.thread_resolution.remove_thread_tag",
             new=AsyncMock(return_value=_state_with(RESOLVED_THREAD_TAG)),
