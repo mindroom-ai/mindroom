@@ -378,6 +378,60 @@ async def test_mid_turn_fold_resolves_the_reloaded_config(
         assert "BACKUP SUMMARY" in str(summaries)
 
 
+@pytest.mark.asyncio
+async def test_failed_automatic_compaction_retries_after_config_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed fold is not retried until the operator reloads the repaired summary route."""
+    config, paths = _small_window_config(tmp_path)
+    reloaded = config.model_copy(deep=True)
+    reloaded.models["summary"].id = "repaired-summary"
+    current = config
+
+    def reload_config() -> str:
+        """Publish a working summary route after another request on the broken config."""
+        nonlocal current
+        current = reloaded
+        return "Reloaded."
+
+    broken = summary_model(RuntimeError("summary model unavailable"), default=None)
+    repaired = summary_model(default="REPAIRED SUMMARY")
+    summaries = {config.models["summary"].id: broken, "repaired-summary": repaired}
+
+    def build_provider(cfg: Config, _paths: RuntimePaths, name: str) -> ModelProvider:
+        return summaries[cfg.models[name].id]
+
+    monkeypatch.setattr(provider_registry, "build_model_provider", build_provider)
+    model = ScriptedModel(
+        [
+            calls(tool_call("probe", "first")),
+            calls(tool_call("probe", "second")),
+            calls(tool_call("reload_config", "reload")),
+            answer("Done."),
+        ],
+    )
+    hook = _run_local_hook(config, paths, model)
+    with live_config_context(lambda: current):
+        _, record = await collect(
+            run_agent(
+                spec(model, toolkit(probe, reload_config)),
+                [Message(role="user", content="Do the task")],
+                ctx=context(),
+                hooks=LoopHooks(before_request=(hook,)),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    assert record.content == "Done."
+    assert len(broken.requests) == 1
+    assert len(repaired.requests) == 1
+    assert not any(is_compaction_summary(message) for request in model.requests[:-1] for message in request.messages)
+    [summary] = [message for message in model.requests[-1].messages if is_compaction_summary(message)]
+    assert "REPAIRED SUMMARY" in summary.get_content_string()
+
+
 def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
     """A replacement reply route's declared window cannot shrink the pinned provider's replay budget."""
     config, paths = _make_config(

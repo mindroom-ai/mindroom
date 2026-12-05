@@ -41,7 +41,7 @@ from mindroom.hooks import (
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
-from mindroom.llm.provider import DeferredTools, ModelRequest
+from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay
 from mindroom.llm.runs import FailingTool, RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
@@ -401,6 +401,59 @@ async def test_participation_builds_judgment_model_from_live_config(
         assert gate.decision.reason == "policy_blocked"
         assert not built
         assert not model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reload", [False, True], ids=["same-provider", "reloaded-provider"])
+async def test_participation_judgment_replays_portably_only_on_a_rebuilt_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reload: bool,
+) -> None:
+    """Only a judgment on the pinned provider can keep the reply route's replay state."""
+    config = Config.model_validate({"models": {"default": {"provider": "synthetic", "id": "old"}}})
+    live = config.model_copy(deep=True) if reload else config
+    if reload:
+        live.models["default"].id = "replacement"
+    decision = answer('{"action":"respond","reason":"Can help"}')
+    reply = answer("Pinned reply")
+    model = ScriptedModel([reply] if reload else [decision, reply])
+    judge = ScriptedModel([decision])
+    monkeypatch.setattr(provider_registry, "build_model_provider", Mock(return_value=judge))
+    gate = ParticipationGate()
+    build = _agent_build(model)
+    hooks = agent_loop_hooks(build, _hook_turn(config, test_runtime_paths(tmp_path)), participation=gate)
+    template = ModelRequest(
+        messages=(),
+        native_compaction=NativeCompactionReplay(route="original-route", threshold=2_000),
+        compact_on_demand=True,
+        portable_replay=False,
+        retry_budget=object(),
+        prompt_hold=tmp_path / "held-prompt.json",
+        prompt_hold_pin=[None],
+    )
+
+    with live_config_context(lambda: live):
+        _, record = await run_loop(
+            build.spec,
+            [Message(role="user", content="Need a hand")],
+            hooks=hooks,
+            request_template=template,
+        )
+
+    assert gate.approved
+    assert record.content == "Pinned reply"
+    request = (judge if reload else model).requests[0]
+    assert request.tool_choice == "none"
+    assert request.native_compaction == (None if reload else template.native_compaction)
+    assert request.compact_on_demand is not reload
+    assert request.portable_replay is reload
+    assert request.strip_encrypted_replay is reload
+    assert request.retry_budget is (None if reload else template.retry_budget)
+    assert request.prompt_hold == (None if reload else template.prompt_hold)
+    assert request.prompt_hold_pin is (None if reload else template.prompt_hold_pin)
+    assert model.requests[-1].native_compaction == template.native_compaction
 
 
 @pytest.mark.asyncio

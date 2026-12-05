@@ -223,12 +223,22 @@ async def _reply_model_decision(
     decision_messages = [deepcopy(message) for message in state.messages]
     decision_messages.append(Message(role="user", content=render_transient_context([prompt])))
     try:
+        request = replace(state.request(decision_messages), tool_choice="none")
         if judgment_model is not None:
-            model = await judgment_model()
-        turn = await complete(
-            model,
-            replace(state.request(decision_messages), tool_choice="none"),
-        )
+            resolved_model = await judgment_model()
+            if resolved_model is not model:
+                model = resolved_model
+                request = replace(
+                    request,
+                    native_compaction=None,
+                    compact_on_demand=False,
+                    portable_replay=True,
+                    strip_encrypted_replay=True,
+                    retry_budget=None,
+                    prompt_hold=None,
+                    prompt_hold_pin=None,
+                )
+        turn = await complete(model, request)
         assert state.record.metrics is not None
         count_turn_usage(state.record.metrics, turn, model.identity)
         if turn.tool_calls or not isinstance(turn.message.content, str):

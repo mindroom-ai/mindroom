@@ -133,9 +133,8 @@ class _MidTurnCompaction:
     pruned_tool_output_version: int
     on_handoff_folded: Callable[[], None] | None = None
     compact_context_available: bool = False
-    # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
-    # approval resume builds a new hook, so it may try once more.
-    stopped: bool = False
+    # Don't retry failed or ineffective automatic folds until a reload or a new hook on approval resume.
+    stopped_config: Config | None = None
     _live: tuple[Config, _Policy | None] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -428,7 +427,7 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
     requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
-    if (compaction.stopped and not requested) or policy is None:
+    if policy is None or (compaction.stopped_config is policy.config and not requested):
         return
     if not requested and (not policy.inputs.execution_plan.automatic_compaction or policy.limit is None):
         return
@@ -462,9 +461,9 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
         # Stale basis or rejected append is transient: another writer changed the scope, so a later request can retry.
         return
     if fold is None:
-        # A failed manual compact_context tool request must not disable automatic mid-turn compaction for the run.
+        # A failed manual compact_context request must not stop automatic compaction.
         if not requested:
-            compaction.stopped = True
+            compaction.stopped_config = policy.config
         return
     await _finish_fold(compaction, state, policy, fold, folded_messages=layout.folded, requested=requested)
 
@@ -496,7 +495,9 @@ async def _finish_fold(
             "Compacted request still exceeds the replay window; not compacting again",
             run_id=state.record.run_id,
         )
-        compaction.stopped = True
+        compaction.stopped_config = policy.config
+    else:
+        compaction.stopped_config = None
 
 
 async def _prune_before_fold(
