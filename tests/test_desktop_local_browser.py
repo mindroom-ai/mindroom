@@ -1950,6 +1950,11 @@ async def test_fetch_guard_permissive_mode_blocks_metadata_and_link_local(
     await permissive_cdp.close()
 
 
+def _chromium_keychain_args() -> tuple[str, ...]:
+    # The test HOME has no login keychain. Playwright adds this flag on its own launches.
+    return ("--use-mock-keychain",) if sys.platform == "darwin" else ()
+
+
 async def _wait_for_cdp_port(
     proc: asyncio.subprocess.Process,
     profile_dir: Path,
@@ -2159,6 +2164,7 @@ async def test_cdp_bridge_owned_tab_blocks_loopback_websocket_and_private_dns_in
                 "--disable-extensions",
                 "--disable-sync",
                 "--disable-dev-shm-usage",
+                *_chromium_keychain_args(),
                 f"--user-data-dir={cdp_profile}",
                 "about:blank",
                 stdout=asyncio.subprocess.DEVNULL,
@@ -2417,6 +2423,7 @@ async def _launch_cdp_chromium(
                 "--disable-gpu",
                 "--no-first-run",
                 "--no-default-browser-check",
+                *_chromium_keychain_args(),
                 *extra_args,
                 f"--user-data-dir={cdp_profile}",
                 initial_url,
@@ -2429,6 +2436,25 @@ async def _launch_cdp_chromium(
     finally:
         if proc is not None:
             await _stop_cdp_chromium(proc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("platform", "expect_mock_keychain"), [("darwin", True), ("linux", False)])
+async def test_external_chromium_uses_mock_keychain_only_on_macos(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    platform: str,
+    expect_mock_keychain: bool,
+) -> None:
+    """Chromium launched outside Playwright must not need the login keychain under pytest's fake HOME."""
+    monkeypatch.setenv("MINDROOM_TEST_BROWSER_EXECUTABLE", "chromium")
+    monkeypatch.setattr(sys, "platform", platform)
+    spawn = AsyncMock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(sys.modules[__name__], "_wait_for_cdp_port", AsyncMock(return_value=9222))
+
+    async with _launch_cdp_chromium(tmp_path, "about:blank", name="keychain"):
+        assert ("--use-mock-keychain" in spawn.call_args.args) == expect_mock_keychain
 
 
 @asynccontextmanager
