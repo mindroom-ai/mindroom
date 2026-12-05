@@ -1346,6 +1346,8 @@ def test_thread_tags_descriptions_and_action_schema_match_enum_values() -> None:
     assert action_schema["enum"] == ["tag", "untag", "list"]
     for action_name in ("'tag'", "'untag'", "'list'"):
         assert action_name in action_schema["description"]
+    thread_id_desc = function.parameters["properties"]["thread_id"]["description"]
+    assert "room-wide" in thread_id_desc
 
 
 @pytest.mark.asyncio

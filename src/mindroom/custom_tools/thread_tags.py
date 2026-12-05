@@ -164,7 +164,7 @@ class ThreadTagsTools(Toolkit):
         Args:
             action: Action to perform: 'tag', 'untag', or 'list'.
             tag: Tag name (required for 'tag'/'untag'; exact-match filter for 'list').
-            thread_id: Target thread root or reply event ID; defaults to active thread.
+            thread_id: Target thread root or reply event ID. Defaults to the active thread in the current room for 'tag'/'untag', and for 'list' only when no room_id, tag filter, or include_untagged=True is passed (otherwise 'list' queries room-wide).
             room_id: Target room ID, alias, or name; defaults to current room.
             note: Short note attached to the tag ('tag' only).
             data: JSON object attached to the tag ('tag' only).

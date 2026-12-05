@@ -17,6 +17,7 @@ from nio import (
     RoomGetStateEventResponse,
     RoomGetStateResponse,
     RoomMember,
+    RoomPutStateResponse,
 )
 
 import mindroom.tools  # noqa: F401
@@ -230,8 +231,8 @@ async def test_reopen_already_open_thread_succeeds_idempotently(
 
 
 @pytest.mark.asyncio
-async def test_reopen_thread_concurrently_reopened_before_remove_succeeds_idempotently(tmp_path: Path) -> None:
-    """A resolved tag cleared concurrently between the read and remove still reopens idempotently without writing."""
+async def test_resolve_then_reopen_twice_is_idempotent(tmp_path: Path) -> None:
+    """Resolve -> reopen -> reopen removes the tag once and treats the second reopen as a no-op."""
     context = _context(tmp_path)
     context.client.user_id = "@mindroom_general:localhost"
     context.client.joined_members = AsyncMock(
@@ -243,29 +244,58 @@ async def test_reopen_thread_concurrently_reopened_before_remove_succeeds_idempo
             room_id=ROOM_ID,
         ),
     )
+    tag_state: dict[str, dict[str, object]] = {}
 
-    async def get_state_event(room_id: str, event_type: str, state_key: str = "") -> RoomGetStateEventResponse:
-        if event_type == THREAD_TAGS_EVENT_TYPE:
+    async def get_state_event(
+        room_id: str,
+        event_type: str,
+        state_key: str = "",
+    ) -> RoomGetStateEventResponse | RoomGetStateEventError:
+        if event_type == "m.room.power_levels":
             return RoomGetStateEventResponse(
-                content=_resolved_content(),
+                content={"users": {"@mindroom_general:localhost": 50, context.requester_id: 50}, "state_default": 50},
                 event_type=event_type,
                 state_key=state_key,
                 room_id=room_id,
             )
+        if state_key not in tag_state:
+            return RoomGetStateEventError("not found", status_code="M_NOT_FOUND")
         return RoomGetStateEventResponse(
-            content={"users": {"@mindroom_general:localhost": 50, context.requester_id: 50}, "state_default": 50},
+            content=tag_state[state_key],
             event_type=event_type,
             state_key=state_key,
             room_id=room_id,
         )
 
+    async def put_state(
+        room_id: str,
+        event_type: str,
+        content: dict[str, object],
+        state_key: str = "",
+    ) -> RoomPutStateResponse:
+        assert event_type == THREAD_TAGS_EVENT_TYPE
+        tag_state[state_key] = content
+        return RoomPutStateResponse(event_id=f"$state-{len(tag_state)}", room_id=room_id)
+
+    async def get_state(room_id: str) -> RoomGetStateResponse:
+        events = [
+            {"type": THREAD_TAGS_EVENT_TYPE, "state_key": key, "content": content} for key, content in tag_state.items()
+        ]
+        return RoomGetStateResponse(events=events, room_id=room_id)
+
     context.client.room_get_state_event = AsyncMock(side_effect=get_state_event)
-    context.client.room_get_state = AsyncMock(return_value=RoomGetStateResponse(events=[], room_id=ROOM_ID))
+    context.client.room_put_state = AsyncMock(side_effect=put_state)
+    context.client.room_get_state = AsyncMock(side_effect=get_state)
+    tool = ThreadResolutionTools()
 
     with tool_runtime_context(context):
-        payload = json.loads(await ThreadResolutionTools().thread_resolution("reopen"))
+        resolved = json.loads(await tool.thread_resolution("resolve"))
+        first_reopen = json.loads(await tool.thread_resolution("reopen"))
+        second_reopen = json.loads(await tool.thread_resolution("reopen"))
 
-    assert payload == {
+    assert resolved["status"] == "ok"
+    assert resolved["resolved"] is True
+    assert first_reopen == {
         "action": "reopen",
         "resolved": False,
         "room_id": ROOM_ID,
@@ -273,7 +303,16 @@ async def test_reopen_thread_concurrently_reopened_before_remove_succeeds_idempo
         "thread_id": THREAD_ID,
         "tool": "thread_resolution",
     }
-    context.client.room_put_state.assert_not_awaited()
+    assert second_reopen == {
+        "action": "reopen",
+        "already_open": True,
+        "resolved": False,
+        "room_id": ROOM_ID,
+        "status": "ok",
+        "thread_id": THREAD_ID,
+        "tool": "thread_resolution",
+    }
+    assert context.client.room_put_state.await_count == 2
 
 
 @pytest.mark.asyncio

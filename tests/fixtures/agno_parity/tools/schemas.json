@@ -13262,7 +13262,7 @@
             },
             "thread_id": {
               "type": "string",
-              "description": "Target thread root or reply event ID; defaults to active thread."
+              "description": "Target thread root or reply event ID. Defaults to the active thread in the current room for 'tag'/'untag', and for 'list' only when no room_id, tag filter, or include_untagged=True is passed (otherwise 'list' queries room-wide)."
             },
             "room_id": {
               "type": "string",
