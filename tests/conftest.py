@@ -4462,13 +4462,7 @@ def bypass_authorization(request: pytest.FixtureRequest) -> Generator[None]:
                 )
                 stack.enter_context(
                     patch(
-                        "mindroom.custom_tools.attachment_helpers.requester_joined_target_room",
-                        new=allow_target_room,
-                    ),
-                )
-                stack.enter_context(
-                    patch(
-                        "mindroom.custom_tools.matrix_message_idempotency.requester_joined_target_room",
+                        "mindroom.custom_tools.attachment_helpers._requester_joined_status",
                         new=allow_target_room,
                     ),
                 )

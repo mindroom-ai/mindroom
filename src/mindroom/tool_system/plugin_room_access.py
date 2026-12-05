@@ -31,7 +31,11 @@ async def resolve_accessible_room_id(
     )
 
     try:
-        resolved_room_id, room_error = await resolve_requested_room_id(context, room_id)
+        resolved_room_id, room_error = await resolve_requested_room_id(
+            context,
+            room_id,
+            contact_room_ok=contact_room_ok,
+        )
         if room_error is not None or resolved_room_id is None:
             return None, room_error or "Unknown room."
         if not await room_access_allowed(context, resolved_room_id, contact_room_ok=contact_room_ok):

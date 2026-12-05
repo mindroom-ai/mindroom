@@ -280,7 +280,7 @@ class MatrixMessageTools(Toolkit):
             action: send, read, edit, or react.
             message: Text to send/edit, or reaction emoji.
             recipient: Agent/team name to request a response from; send only.
-            room_id: Room ID, alias, or configured room name; current room by default.
+            room_id: Room ID, alias, configured room key, or joined-room display name; current room by default.
             thread_id: Thread root ID; current conversation by default, "room" for room timeline.
             new_thread: Start a separate thread; send only, cannot combine with thread_id.
             title: Pinned thread title; send + new_thread only.
@@ -326,7 +326,7 @@ class MatrixMessageTools(Toolkit):
             return self._payload("error", message="Use either new_thread=True or thread_id, not both.")
         if event_id is not None and action not in {"edit", "react"}:
             return self._payload("error", message="event_id is only supported for edit and react.")
-        resolved_room_id, room_error = await resolve_requested_room_id(context, room_id)
+        resolved_room_id, room_error = await resolve_requested_room_id(context, room_id, contact_room_ok=True)
         if room_error is not None or resolved_room_id is None:
             return self._payload("error", message=room_error)
         try:
