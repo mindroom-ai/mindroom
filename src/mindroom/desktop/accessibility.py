@@ -216,6 +216,13 @@ class AccessibilityActionOutcomeUnknownError(AccessibilityError):
     """An accessibility action failed after it may have changed local state."""
 
 
+class AccessibilityScrollPartialError(AccessibilityError):
+    """Native scrolling succeeded, but unusable bounds prevented pointer fallback."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"AX scrolling succeeded, but no follow-up pointer input was sent. {reason}")
+
+
 class AccessibilityMenuShortcutDisabledError(AccessibilityError):
     """A matching menu binding was disabled; no shortcut was sent."""
 
@@ -661,6 +668,7 @@ class AccessibilityBackend(Protocol):
         start: int | None = None,
         end: int | None = None,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Select a substring or character range inside a text element via ``AXSelectedTextRange``."""
         ...
@@ -712,6 +720,7 @@ class AccessibilityBackend(Protocol):
         value: str,
         *,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Set one accessibility value after verifying it is writable."""
         ...
@@ -1360,8 +1369,7 @@ class _MacAccessibilityBackend:
         self._check_ax_dispatch(current, is_interrupted=is_interrupted)
         if self._services.AXUIElementPerformAction(reference, "AXScrollToVisible") != self._services.kAXErrorSuccess:
             return element, False
-        fresh_bounds = self._element_rect(reference)
-        return (replace(element, bounds=fresh_bounds) if fresh_bounds is not None else element), True
+        return replace(element, bounds=self._element_rect(reference)), True
 
     def click_element(
         self,
@@ -1410,7 +1418,8 @@ class _MacAccessibilityBackend:
         self._check_ax_dispatch(current, input_sent=ax_scroll_sent, is_interrupted=is_interrupted)
         if element.bounds is None or not rect_inside(element.bounds, current.public.window):
             msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
-            raise AccessibilityError(msg)
+            error = AccessibilityScrollPartialError if ax_scroll_sent else AccessibilityError
+            raise error(msg)
         process_id = None if current.application is None else int(current.application.processIdentifier())
         return ElementActionTarget(
             element,
@@ -1518,7 +1527,8 @@ class _MacAccessibilityBackend:
             current.attached_sheets,
         ):
             msg = f"Accessibility element {element_index} is outside the allowed app window."
-            raise AccessibilityError(msg)
+            error = AccessibilityScrollPartialError if ax_scroll_sent else AccessibilityError
+            raise error(msg)
         process_id = None if current.application is None else int(current.application.processIdentifier())
         return ElementActionTarget(
             element,
@@ -1620,6 +1630,7 @@ class _MacAccessibilityBackend:
         start: int | None = None,
         end: int | None = None,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Select text inside one nonsecure text element via ``AXSelectedTextRange``."""
         current, current_index = self._current_action_state(
@@ -1643,11 +1654,19 @@ class _MacAccessibilityBackend:
         if ax_range is None:
             msg = "macOS CFRange AXValue creation is unavailable for text selection."
             raise AccessibilityError(msg)
+        check_dispatch = partial(self._check_ax_dispatch, current, is_interrupted=is_interrupted)
+        focus_sent = False
+
+        def before_focus() -> None:
+            nonlocal focus_sent
+            check_dispatch(input_sent=focus_sent)
+            focus_sent = True
+
         if self._attribute_settable(reference, self._services.kAXFocusedAttribute):
-            self._ensure_window_main_for_focus(current, before_focus=partial(self._check_ax_dispatch, current))
-            self._check_ax_dispatch(current)
+            self._ensure_window_main_for_focus(current, before_focus=before_focus, is_interrupted=is_interrupted)
+            before_focus()
             self._services.AXUIElementSetAttributeValue(reference, self._services.kAXFocusedAttribute, True)
-        self._check_ax_dispatch(current)
+        check_dispatch(input_sent=focus_sent)
         error = self._services.AXUIElementSetAttributeValue(reference, selected_range_attr, ax_range)
         if error != self._services.kAXErrorSuccess:
             msg = f"macOS accessibility select_text returned error {error}; the outcome is unknown."
@@ -1763,6 +1782,7 @@ class _MacAccessibilityBackend:
         current: _StoredMacState,
         *,
         before_focus: Callable[[], None] | None = None,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> object | None:
         if current.application is None:
             return None
@@ -1777,11 +1797,19 @@ class _MacAccessibilityBackend:
                 before_focus()
             # Give the app its local responder before asking AppKit to make the pinned window main.
             if current.window_id is not None:
-                macos_skylight.activate_without_raise(pid, current.window_id)
+                activated = macos_skylight.activate_without_raise(pid, current.window_id)
+                if is_interrupted is not None:
+                    self._check_ax_dispatch(current, input_sent=activated, is_interrupted=is_interrupted)
             main_attr = getattr(self._services, "kAXMainAttribute", "AXMain")
             self._services.AXUIElementSetAttributeValue(window, main_attr, True)
+
+            def window_is_focused() -> bool:
+                if is_interrupted is not None and is_interrupted():
+                    raise os_safety.UserInterruptedError(partial=True)
+                return self._copy_attribute(app_reference, focused_attr) == window
+
             _poll_until(
-                lambda: self._copy_attribute(app_reference, focused_attr) == window,
+                window_is_focused,
                 delays=_ELEMENT_FOCUS_BACKOFF_SECONDS,
                 timeout_seconds=_ELEMENT_FOCUS_CONFIRM_TIMEOUT_SECONDS,
             )
@@ -2229,6 +2257,7 @@ class _MacAccessibilityBackend:
         value: str,
         *,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Set a writable AXValue after refreshing the element reference without raising the app."""
         current, current_index = self._current_action_state(
@@ -2242,12 +2271,12 @@ class _MacAccessibilityBackend:
         element = current.public.elements[current_index]
         focus_sent = element.role in _FOCUS_BEFORE_SET_ROLES and self._services.kAXPressAction in element.actions
         if focus_sent:
-            self._check_ax_dispatch(current)
+            self._check_ax_dispatch(current, is_interrupted=is_interrupted)
             focus_error = self._services.AXUIElementPerformAction(reference, self._services.kAXPressAction)
             if focus_error != self._services.kAXErrorSuccess:
                 msg = f"macOS accessibility focus action returned error {focus_error}; the outcome is unknown."
                 raise AccessibilityActionOutcomeUnknownError(msg)
-        self._check_ax_dispatch(current, input_sent=focus_sent)
+        self._check_ax_dispatch(current, input_sent=focus_sent, is_interrupted=is_interrupted)
         error = self._services.AXUIElementSetAttributeValue(
             reference,
             self._services.kAXValueAttribute,
@@ -2256,7 +2285,7 @@ class _MacAccessibilityBackend:
         if error != self._services.kAXErrorSuccess:
             msg = f"macOS accessibility value action returned error {error}; the outcome is unknown."
             raise AccessibilityActionOutcomeUnknownError(msg)
-        self._verify_value_update(reference, value)
+        self._verify_value_update(reference, value, is_interrupted=is_interrupted)
 
     def perform_action(
         self,
@@ -3340,12 +3369,22 @@ class _MacAccessibilityBackend:
             raise AccessibilityError(msg)
         return reference
 
-    def _verify_value_update(self, reference: object, requested_value: str) -> None:
+    def _verify_value_update(
+        self,
+        reference: object,
+        requested_value: str,
+        *,
+        is_interrupted: Callable[[], bool] | None,
+    ) -> None:
         for _ in range(_VALUE_VERIFICATION_ATTEMPTS):
+            if is_interrupted is not None and is_interrupted():
+                raise os_safety.UserInterruptedError(input_sent=True)
             observed_value = self._copy_attribute(reference, self._services.kAXValueAttribute)
             if observed_value == requested_value:
                 return
             time.sleep(_STATE_STABILIZATION_DELAY_SECONDS)
+        if is_interrupted is not None and is_interrupted():
+            raise os_safety.UserInterruptedError(input_sent=True)
         msg = "macOS accepted the accessibility value action but did not expose the requested value; the outcome is unknown."
         raise AccessibilityActionOutcomeUnknownError(msg)
 
@@ -3517,9 +3556,10 @@ class _ScreenshotOnlyAccessibilityBackend:
         start: int | None = None,
         end: int | None = None,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Reject text selection on a screenshot-only backend."""
-        del text, start, end, allow_value_change
+        del text, start, end, allow_value_change, is_interrupted
         self.element_for_action(app_id, state_id, element_index)
 
     def prepare_typing(
@@ -3576,9 +3616,10 @@ class _ScreenshotOnlyAccessibilityBackend:
         value: str,
         *,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Reject semantic value changes on a screenshot-only backend."""
-        del value, allow_value_change
+        del value, allow_value_change, is_interrupted
         self.element_for_action(app_id, state_id, element_index)
 
     def perform_action(
@@ -4109,6 +4150,7 @@ __all__ = [
     "AccessibilityElement",
     "AccessibilityError",
     "AccessibilityMenuShortcutDisabledError",
+    "AccessibilityScrollPartialError",
     "AccessibilityState",
     "AccessibilityStateDiff",
     "AccessibilityWindowChangedError",

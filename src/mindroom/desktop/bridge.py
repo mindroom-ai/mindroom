@@ -24,6 +24,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBlockingSheetError,
     AccessibilityError,
+    AccessibilityScrollPartialError,
     AccessibilityWindowChangedError,
     BoundedBackoff,
     app_targetable,
@@ -2036,6 +2037,7 @@ class DesktopBridge:
         state_id = required_str_parameter(parameters, "state_id")
         if self._is_controller_interrupted(controller_key):
             return self._user_interrupted_response(command)
+        result: dict[str, object]
         with self._active_control_scope(controller_key):
             try:
                 if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
@@ -2060,6 +2062,14 @@ class DesktopBridge:
             except BackgroundClickEffectUnverifiedError as exc:
                 self._observations.invalidate_diff_bases(app_id)
                 result = self._unknown_control_result(command, exc)
+            except AccessibilityScrollPartialError as exc:
+                self._observations.invalidate_diff_bases(app_id)
+                result = {
+                    "action": command.action,
+                    "action_completed": False,
+                    "action_outcome": "partial",
+                    "warning": str(exc),
+                }
             else:
                 result = {"action": command.action, "action_completed": True}
             finally:
@@ -2074,7 +2084,7 @@ class DesktopBridge:
             self._with_chromium_browser_hint(result, app_id),
             follow_up_app=app_id,
             pinned_window_id=prepared.pinned_window_id,
-            previous_fingerprint=prepared.previous_fingerprint,
+            previous_fingerprint=prepared.previous_fingerprint if result.get("action_outcome") != "partial" else None,
         )
 
     async def _execute_app_state_read(
@@ -2298,16 +2308,17 @@ class DesktopBridge:
         except (AccessibilityError, DesktopProviderError, DesktopProtocolError) as exc:
             if isinstance(exc, AccessibilityError):
                 self._observations.invalidate_diff_bases(app_id)
+            partial_scroll = isinstance(exc, AccessibilityScrollPartialError)
             return self._batch_safe_failure(
                 command,
                 app_id=app_id,
                 completed_steps=completed_steps,
-                had_side_effect=had_side_effect,
+                had_side_effect=had_side_effect or partial_scroll,
                 total_steps=total_steps,
                 failed_index=index,
                 failed_action=step.action,
                 error=str(exc),
-                pinned_window_id=pinned_window_id,
+                pinned_window_id=step.pinned_window_id if partial_scroll else pinned_window_id,
                 blocking_sheet=exc if isinstance(exc, AccessibilityBlockingSheetError) else None,
             )
         except Exception:
