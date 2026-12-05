@@ -20,7 +20,8 @@ from mindroom.delegation import continuation, recovery
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import child_card_id
-from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, tool_job_run_id
+from mindroom.event_journal.approval_calls import CallKey, tool_job_run_id
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.workflow_runs import engine as engine_module
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
-    from mindroom.event_journal import BackgroundApprovalDecision
+    from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
     from mindroom.workflow_runs.models import WorkflowNode
 
 _PROMPT: dict[str, object] = {"prompt": "Write a, then b and c"}
@@ -322,7 +323,7 @@ async def test_child_with_a_started_unrecorded_call_is_indeterminate(
 
     monkeypatch.setattr(recovery, "paused_for_approval", unloadable)
     await gated.kill()
-    read = continuation.read_child_run
+    read = read_child_run
 
     async def with_open_call(*args: object, **options: object) -> object:
         run = await read(*args, **options)  # type: ignore[arg-type]

@@ -59,10 +59,10 @@ if TYPE_CHECKING:
 
     from mindroom.delegation.state import DelegationState
     from mindroom.history.interrupted_replay import InterruptedReplaySnapshot
-    from mindroom.history.storage import FoldBasis, StoredPrefixProof
     from mindroom.history.types import HistoryScope
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore, SaveOutcome
+    from mindroom.session_storage.summary_rows import FoldBasis, StoredPrefixProof
     from mindroom.session_storage.types import ConversationSession
     from tests.storage_oracle.actions import Action, ScenarioKind
     from tests.storage_oracle.backend import FoldInput

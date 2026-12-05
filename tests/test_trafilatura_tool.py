@@ -19,6 +19,7 @@ from trafilatura.downloads import USER_AGENT
 import mindroom.tools.trafilatura as trafilatura_module
 from mindroom import public_fetch
 from mindroom.tools.trafilatura import trafilatura_tools
+from mindroom.trafilatura_call_limit import CALL_SECONDS
 from tests.public_fetch_helpers import TrickleBody, public_dns, serve, serve_routes
 
 if TYPE_CHECKING:
@@ -376,7 +377,7 @@ def test_trafilatura_batch_stops_downloading_at_its_time_limit(monkeypatch: pyte
     monkeypatch.setattr(public_fetch, "_DEADLINE_SECONDS", 3600)
 
     def trickle(_request: httpx.Request) -> httpx.Response:
-        elapsed[0] = trafilatura_module.CALL_SECONDS
+        elapsed[0] = CALL_SECONDS
         return httpx.Response(200, stream=TrickleBody())
 
     # The call's clock spends the whole limit once the first download starts, which still trickles for the 0.3 s it
@@ -415,7 +416,7 @@ def test_trafilatura_crawl_stops_visiting_pages_at_half_its_time_limit_and_extra
     """A long robots.txt crawl delay ends the crawl's visits at half the time limit, and the other half extracts."""
     homepage = "https://example.com/"
     # Trafilatura also waits after fetching robots.txt. Allow the homepage, but not the whole crawl.
-    crawl_delay = int(trafilatura_module.CALL_SECONDS / 4)
+    crawl_delay = int(CALL_SECONDS / 4)
     serve_routes(
         monkeypatch,
         {
@@ -429,7 +430,7 @@ def test_trafilatura_crawl_stops_visiting_pages_at_half_its_time_limit_and_extra
 
     crawl = json.loads(toolkit.trafilatura_crawl_website(homepage, extract_content=True))
 
-    assert crawl_clock() == trafilatura_module.CALL_SECONDS / 2
+    assert crawl_clock() == CALL_SECONDS / 2
     assert crawl["to_visit"]
     assert set(crawl["to_visit"]) <= {"https://example.com/docs", "https://example.com/guide"}
     for unvisited in crawl["to_visit"]:
@@ -455,7 +456,7 @@ def test_trafilatura_crawl_times_out_before_fetching_homepage(
 
     result = trafilatura_tools()().trafilatura_crawl_website(homepage, extract_content=True)
 
-    assert crawl_clock() == trafilatura_module.CALL_SECONDS / 2
+    assert crawl_clock() == CALL_SECONDS / 2
     assert [str(request.url) for request in requests] == [robots_url]
     assert result == f"Error crawling website {homepage}: Crawl time limit reached before fetching the homepage"
     reset_caches.assert_called_once_with()
@@ -495,7 +496,7 @@ def test_trafilatura_crawl_does_not_fetch_homepage_refresh_after_crawl_budget(
 
     result = trafilatura_tools()().trafilatura_crawl_website(homepage, extract_content=False)
 
-    assert crawl_clock() == trafilatura_module.CALL_SECONDS / 2
+    assert crawl_clock() == CALL_SECONDS / 2
     assert [str(request.url) for request in requests] == [robots_url, homepage]
     assert json.loads(result)["homepage"] == homepage
 

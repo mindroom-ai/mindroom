@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from importlib import util
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -32,7 +33,7 @@ _PLUGIN_PROCESS_SCRIPT = textwrap.dedent(
     from mindroom.tool_jobs.authorization import authority_snapshot, locally_allowed, toolkit_authority
     from mindroom.tool_jobs.execution_authority import JobTool
     from mindroom.tool_jobs.provenance import function_provenance
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.event_journal.opening import _event_journal_sqlite_path
     from mindroom.tool_jobs.runtime import BackgroundOutcome, ToolJobRuntime
     from mindroom.tool_system.toolkits import toolkit_function
@@ -313,7 +314,7 @@ def test_prepare_module_restores_package_chain_on_spec_failure(
     ]
     existing_package = ModuleType(package_names[0])
     sys.modules[package_names[0]] = existing_package
-    monkeypatch.setattr(plugin_imports.util, "spec_from_file_location", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(util, "spec_from_file_location", lambda *_args, **_kwargs: None)
 
     try:
         module_execution = plugin_imports._prepare_module(

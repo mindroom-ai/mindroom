@@ -22,7 +22,7 @@ from mindroom.desktop.client import (
     desktop_response_router,
 )
 from mindroom.desktop.protocol import DESKTOP_RESPONSE_EVENT_TYPE, DesktopCommand, DesktopResponse
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 TARGET = PinnedMatrixDevice("@desktop:example.org", "DESKTOP", "fingerprint")
 

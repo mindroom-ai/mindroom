@@ -22,7 +22,6 @@ __all__ = [
     "ListableToolJob",
     "SavedToolJob",
     "ToolJobExistsError",
-    "ToolJobOwnershipLostError",
     "ToolJobSnapshotUpdate",
     "accept",
     "delete",
@@ -75,7 +74,7 @@ class ToolJobExistsError(ValueError):
     """A job with this ID was already accepted."""
 
 
-class ToolJobOwnershipLostError(RuntimeError):
+class _ToolJobOwnershipLostError(RuntimeError):
     """A newer runtime took over the tool jobs, so this one may no longer change them."""
 
 
@@ -268,7 +267,7 @@ def require_ownership(transaction: Transaction, runtime_generation: str) -> None
     )
     if row is None:
         msg = "Another tool job runtime took over this journal."
-        raise ToolJobOwnershipLostError(msg)
+        raise _ToolJobOwnershipLostError(msg)
 
 
 def accept(transaction: Transaction, runtime_generation: str, job_id: str, job_json: str) -> None:

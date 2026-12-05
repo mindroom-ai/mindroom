@@ -70,7 +70,7 @@ def _valid_plugin(root: Path) -> Path:
                 "    del ctx\n"
             ),
             "oauth.py": (
-                "from mindroom.oauth import OAuthProvider\n"
+                "from mindroom.oauth.providers import OAuthProvider\n"
                 "def register_oauth_providers(settings, runtime_paths):\n"
                 "    assert settings == {}\n"
                 "    assert runtime_paths.process_env == {}\n"
@@ -447,7 +447,7 @@ def test_plugins_check_cli_prints_compatibility_as_json(tmp_path: Path) -> None:
         "skills": ["skills"],
         "internal_imports": [
             {"path": "hooks.py", "line": 1, "name": "mindroom.hooks.hook"},
-            {"path": "oauth.py", "line": 1, "name": "mindroom.oauth.OAuthProvider"},
+            {"path": "oauth.py", "line": 1, "name": "mindroom.oauth.providers.OAuthProvider"},
             {"path": "tools.py", "line": 2, "name": "mindroom.tool_system.declarations.ToolCategory"},
             {"path": "tools.py", "line": 2, "name": "mindroom.tool_system.declarations.ToolFileAccess"},
             {"path": "tools.py", "line": 3, "name": "mindroom.tool_system.registration.register_tool_with_metadata"},

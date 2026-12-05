@@ -31,7 +31,7 @@ from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_source import HOOK_DISPATCH_SOURCE_KIND, SCHEDULED_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.event_journal import EventClass, EventKind
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES
 from mindroom.matrix.conversation_reads import ConversationReader
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.bot import AgentBot
-    from mindroom.event_journal import ConversationPage
+    from mindroom.event_journal.models import ConversationPage
 
 from tests.conftest import (
     TEST_PASSWORD,

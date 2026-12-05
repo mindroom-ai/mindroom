@@ -32,6 +32,7 @@ from urllib.parse import urlparse
 from mindroom.credentials.manager import get_runtime_shared_credentials_manager
 from mindroom.file_locks import current_inherited_file_lock
 from mindroom.git_invocation import hardened_git_command, hardened_git_env
+from mindroom.git_urls import credential_free_repo_url
 from mindroom.github_app_auth import (
     GitHubAppTokenProvider,
     get_runtime_github_app_token_provider,
@@ -44,7 +45,6 @@ from mindroom.knowledge.file_listing import (
 from mindroom.knowledge.legacy_git_checkout import adopt_in_tree_git_dir
 from mindroom.knowledge.redaction import (
     MAX_REDACTABLE_TOKEN_LENGTH,
-    credential_free_repo_url,
     embedded_http_userinfo,
     fully_unquoted,
     redact_credentials_in_text,

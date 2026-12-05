@@ -67,25 +67,23 @@ from mindroom.hooks import (
     render_transient_context,
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
-from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import EMPTY_META, Message, is_parent_steering_message, wake_prompt_event
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import EMPTY_META
+from mindroom.llm.messages import Message, is_parent_steering_message, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
+from mindroom.llm.provider import ReasoningDelta, TextDelta
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, offered_tool_output_version
-from mindroom.memory import (
-    ConversationRef,
-    MemoryPromptParts,
-    build_memory_prompt_parts,
-    conversation_entrypoint_preamble,
-    entrypoint_snapshot_path,
-    strip_user_turn_time_prefix,
-)
+from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
+from mindroom.memory.functions import MemoryPromptParts, build_memory_prompt_parts, conversation_entrypoint_preamble
+from mindroom.memory.prompting import strip_user_turn_time_prefix
 from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import NO_OWNER_EFFECTS, resolve_owner_run, restore_owner_run
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.redaction import redact_sensitive_text
@@ -126,18 +124,14 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
     StreamingToolTracker,
     append_stream_text,
 )
-from mindroom.tool_system.runtime_context import (
-    current_plugins,
-    detached_tool_scope,
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
 if TYPE_CHECKING:
@@ -157,7 +151,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import ReportedCall, RunEvent
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
     from mindroom.media_inputs import MediaInputs
@@ -304,6 +298,7 @@ class _StreamingAttemptState:
     finished: bool = False
     first_token_logged: bool = False
     error: Exception | None = None
+    login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
 
     @property
     def pending_tools(self) -> list[Any]:
@@ -646,6 +641,7 @@ def _agent_loop_hooks(
     storage: RunStorage,
     *,
     on_usage_updated: TurnProgressHook | None = None,
+    on_login_fallback: Callable[[ModelSelected], None] | None = None,
 ) -> LoopHooks:
     """Return the hooks of one agent run: the turn's gate, lifecycle, recorder, and skill capture around the shared set.
 
@@ -672,6 +668,7 @@ def _agent_loop_hooks(
             allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
             pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
+            on_login_fallback=on_login_fallback if ctx.delegation_depth == 0 else None,
             execution_identity=ctx.execution_identity,
             continue_after_text=run_context.owner_effects.continue_after_text,
             model_call_budget=run_context.model_call_budget,
@@ -692,6 +689,7 @@ async def _start_agent_run(
     terminal: TerminalRecord[RunRecord],
     include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
+    on_login_fallback: Callable[[ModelSelected], None] | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Run one attempt on the agent loop, storing its terminal record where the turn's scope stores.
 
@@ -718,7 +716,12 @@ async def _start_agent_run(
         ),
     )
     spec = prepared.spec
-    hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
+    hooks = _agent_loop_hooks(
+        run_context,
+        storage,
+        on_usage_updated=on_usage_updated,
+        on_login_fallback=on_login_fallback,
+    )
     if build.surface.mode == "minimal":
         spec, hooks = await minimal_attempt(
             build,
@@ -1645,6 +1648,7 @@ async def _stream_agent_attempt_chunks(
                 terminal=state.terminal,
                 include_folded_tool_outputs=include_folded_tool_outputs,
                 on_usage_updated=on_usage_updated,
+                on_login_fallback=state.login_fallback.note,
             )
         events = stream_with_llm_request_log_context(run_events, request_context=request_context)
         chunks = _process_stream_events(
@@ -1890,6 +1894,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         yield AttemptResolved(
             CompletedAttempt(
                 status=final_status,
+                login_fallback=state.login_fallback.notice,
                 replayable_text=state.assistant_text or final_text,
                 has_visible_content=bool(state.assistant_text or final_text),
                 is_empty=is_empty,

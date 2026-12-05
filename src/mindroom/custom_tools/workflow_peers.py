@@ -13,8 +13,7 @@ from uuid import uuid4
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.delegation.state import child_execution_identity
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.invocation import current_tool_call
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.workflow_runs.interactions import ask_child_question, peer_send, wait_for_messages
 from mindroom.workflow_runs.peers import NodeRef, get_state, list_peers, peer_op_id, set_state, valid_wait_seconds
 from mindroom.workflow_runs.store import WorkflowRunStoreError

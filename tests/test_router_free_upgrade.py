@@ -22,11 +22,12 @@ from mindroom.approval.recovery import ApprovalRecovery
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.event_journal import ApprovalCardView, DeliveryStage
+from mindroom.event_journal.approval_cards import ApprovalCardView
 from mindroom.hooks import EVENT_MESSAGE_RECEIVED, MessageReceivedContext, hook
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.orchestration.config_warnings import warn_about_config_risks
 from mindroom.prompt_message_tags import render_msg_tag
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.scheduling import runtime as scheduling_runtime
 from tests.conftest import (
     bind_runtime_paths,
@@ -60,7 +61,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from mindroom.event_journal import MatrixDelivery
+    from mindroom.event_journal.models import MatrixDelivery
     from tests.test_legacy_approval_records import _Journal
 
 pytestmark = pytest.mark.asyncio

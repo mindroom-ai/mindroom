@@ -727,7 +727,7 @@ class TestWatchPaths:
         async def on_change() -> None:
             return
 
-        monkeypatch.setattr(file_watcher.asyncio, "to_thread", fake_to_thread)
+        monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
         watch_task = asyncio.create_task(file_watcher.watch_paths(lambda: (path,), on_change, stop_event))
         await asyncio.sleep(0.05)
         stop_event.set()

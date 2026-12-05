@@ -14,7 +14,6 @@ from mindroom.config.main import Config
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
 from mindroom.custom_tools.filesystem import FilesystemTools
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
-from mindroom.shared_directories import paths as shared_paths
 from mindroom.shared_directories.paths import shared_directory_roots
 from mindroom.shared_directories.store import add_shared_directory_member, create_shared_directory
 from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
@@ -439,7 +438,7 @@ def test_worker_roots_mounted_read_only_refuse_writes(tmp_path: Path, monkeypatc
         fields[8] |= os.ST_RDONLY
         return os.statvfs_result(fields)
 
-    monkeypatch.setattr(shared_paths.os, "statvfs", statvfs)
+    monkeypatch.setattr(os, "statvfs", statvfs)
     runtime_paths = resolve_runtime_paths(
         config_path=tmp_path / "config.yaml",
         storage_path=tmp_path / "dedicated",

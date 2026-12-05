@@ -70,13 +70,10 @@ from mindroom.config.memory import MemoryConfig  # noqa: E402
 from mindroom.config.models import ModelConfig  # noqa: E402
 from mindroom.config.voice import SpeechServiceConfig  # noqa: E402
 from mindroom.constants import resolve_runtime_paths  # noqa: E402
+from mindroom.matrix.event_types import CALL_MEMBER_EVENT_TYPE  # noqa: E402
 from mindroom.matrix.state import MatrixState  # noqa: E402
 from mindroom.matrix_rtc import call_manager as cm  # noqa: E402
-from mindroom.matrix_rtc.events import (  # noqa: E402
-    CALL_MEMBER_EVENT_TYPE,
-    build_membership_content,
-    membership_state_key,
-)
+from mindroom.matrix_rtc.events import build_membership_content, membership_state_key  # noqa: E402
 from mindroom.matrix_rtc.focus import OpenIDToken, request_sfu_grant  # noqa: E402
 from mindroom.response_admission import ResponseAdmissionGate, admitted_response_decision  # noqa: E402
 from mindroom.runtime_env_policy import CREDENTIALS_ENCRYPTION_KEY_ENV  # noqa: E402

@@ -38,7 +38,7 @@ from tests.test_conversation_hydration import ROOM, FakeClient, admit_all, hydra
 from tests.threading_helpers import _emote_event, _image_event, _text_event
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.message_content import VisibleRoomMessage
 
 _AUTHOR = "@author:localhost"

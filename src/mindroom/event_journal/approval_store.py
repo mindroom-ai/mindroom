@@ -24,7 +24,12 @@ from .principal_rows import PrincipalRows
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mindroom.tool_approval_grants import ApprovalGrant, ApprovalGrantRevocation, ApprovalGrantScope
+    from mindroom.tool_approval_grants import (
+        ApprovalGrant,
+        ApprovalGrantRevocation,
+        ApprovalGrantScope,
+        ScheduledCallBinding,
+    )
 
     from .approval_calls import BackgroundApprovalDecision, CallKey, DecisionStatus
     from .approval_cards import (
@@ -40,7 +45,6 @@ if TYPE_CHECKING:
     from .scheduled_approvals import (
         ScheduledApprovalArmState,
         ScheduledCall,
-        ScheduledCallBinding,
         ScheduledCallClaim,
         ScheduledCallOutcome,
         ScheduledCallRefusal,

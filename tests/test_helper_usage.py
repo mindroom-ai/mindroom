@@ -22,7 +22,7 @@ from mindroom.config.agent import AgentConfig, AgentPrivateConfig, TeamConfig
 from mindroom.config.approval import ToolApprovalConfig
 from mindroom.config.models import ModelConfig, ToolConfigEntry
 from mindroom.custom_tools.calculator import CalculatorTools
-from mindroom.event_journal import ApprovalCall, ApprovalDecision, approval_arguments_digest
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.helper_usage import (
     HelperUsageOwner,
     get_helper_usage_owner,
@@ -38,7 +38,8 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks import HookRegistry
 from mindroom.llm import usage as llm_usage
 from mindroom.llm.errors import ProviderError
-from mindroom.llm.messages import Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import HelperUsage, TokenCounts
 from mindroom.memory._mem0_usage import counted_mem0_usage, install_mem0_usage_capture, mem0_usage

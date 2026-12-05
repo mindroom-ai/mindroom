@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.approval.response import require_ordered_pause_presentation
-from mindroom.llm.events import ReportedCall, TextDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.matrix.message_builder import markdown_to_html
 from mindroom.redaction import redact_sensitive_text

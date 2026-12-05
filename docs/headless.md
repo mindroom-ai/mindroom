@@ -106,6 +106,19 @@ Call `session.steer("Focus on short names")` from another task on the same loop 
 
 Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
 
+## Let an agent run a workflow
+
+`run_turn()` and `HeadlessSession.send()` offer the [workflow tool](tools/workflows.md) to agents with a `workflow` grant, including subagents in minimal mode.
+To enable the tool, opt in to local execution (for example, `defaults.allow_shell_without_worker: true`), use Linux or macOS process supervision, and keep control state under `storage`. A turn can still run without the tool when those requirements aren’t met.
+**Grant `workflow` only to trusted agents:** their Python scripts run with local process access.
+
+`workflow_write(action="start", ...)` and `action="resume"` each open a private workflow host for that call only, then return the run ID, terminal status, and report or error.
+They do not require background jobs or accept `background_after`.
+Cancel the awaiting `send()` or `run_turn()` task to stop its workflow; `workflow_write(action="cancel")` does not stop another call's running workflow.
+Only the same agent and requester in the same conversation can inspect, save, or resume a run. Starting or resuming a workflow frees slots left by crashed hosts across that agent and requester’s conversations, without stopping live runs or granting access to other conversations’ runs.
+A subagent's runs belong to its own conversation, not the lead's.
+The workflow toolkit is not exposed to workflow nodes or Code Mode, and there are no human approvals or `ask_user` calls.
+
 ## Run a Python workflow
 
 `mindroom.headless.run_workflow(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](tools/workflows.md) to completion without Matrix.
@@ -136,16 +149,17 @@ print(result.state, result.result)
 
 `HeadlessWorkflowResult` contains `run_id`, terminal `state`, the script's JSON `result` or `error`, current `nodes` in sequence order, and `usage`. Each `HeadlessWorkflowNode` has its display `id`, SDK `key`, `kind`, `label`, `name`, `state`, `generation`, and `cached` flag. `HeadlessWorkflowUsage` reports input and output tokens, tool calls recorded in agent turns (not Python `tool()` nodes), total and attempt costs, and `cost_unknown` when the recorded cost is only a lower bound.
 
-`max_concurrent` respects the configured workflow ceilings. `max_cost_usd` controls admission based on recorded usage: in-flight calls may overshoot, and some calls may not have a known price. `max_wall_seconds` includes setup. If the budget runs out before launch, the script does not start; otherwise an unfinished run is interrupted. Cleanup can take longer than the deadline. Caller cancellation instead stops the script and agent jobs, closes the listener, and re-raises `CancelledError`. Durable records remain in `storage`. If a caller crashes, the next invocation using that storage marks its abandoned run interrupted without replaying the script.
+`max_concurrent` respects the configured workflow ceilings. `max_cost_usd` controls admission based on recorded usage: in-flight calls may overshoot, and some calls may not have a known price. `max_wall_seconds` includes setup. If the budget runs out before launch, the script does not start; otherwise an unfinished run is interrupted. Cleanup can take longer than the deadline. Caller cancellation instead stops the script and agent jobs, closes the listener, and re-raises `CancelledError`. Durable records remain in `storage`. If a caller crashes, the next standalone `run_workflow()` using that storage marks abandoned headless runs interrupted without replaying their scripts, even if it runs as a different agent.
 
 ## Request headers
 
 `request_headers` adds headers to model requests per run, for LLM gateways and proxies that attribute or limit spend per run, such as LiteLLM, Portkey, or Helicone.
 The lead agent and each subagent are separate runs, and a `continue_subagent` follow-up belongs to the run it continues.
 MindRoom calls the function with the `HeadlessRun` sending a model request, compaction summaries included, as it sends that request; it runs on the event loop, so keep it quick and free of blocking calls.
-The headers it returns win over headers of the same name that the model's config sets.
+The headers it returns win over headers of the same name that the model's config sets, subject to SDK-managed authentication.
 Only the agents' own model requests carry them; media downloads for the model, embeddings, the model calls [Mem0](memory.md) makes to store a memory, and requests that tools make do not.
-Models on the `google` and `ollama` providers send no request headers; reach a gateway in front of them through an `openai` model with the gateway's `base_url` instead.
+Custom non-authentication headers reach generation on both the Gemini API and Vertex AI. An `Authorization` override works on the Gemini API (`vertexai: false`); when Vertex AI uses Application Default Credentials (ADC), the Google SDK supplies its own `Authorization` bearer token instead. Gemini Files API uploads do not carry request headers.
+Ollama does not support request headers; to use a gateway in front of it, configure an `openai` model with the gateway's `base_url` instead.
 
 ```python
 from mindroom.headless import HeadlessRun

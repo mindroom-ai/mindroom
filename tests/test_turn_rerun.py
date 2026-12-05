@@ -15,7 +15,8 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
 from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, TURN_RESTRICTIONS_KEY
-from mindroom.event_journal import ApprovalDecisionMetadata, EventClass, EventKind
+from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
+from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks import EVENT_REACTION_RECEIVED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, hook
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
 from mindroom.matrix.users import AgentMatrixUser

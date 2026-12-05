@@ -25,9 +25,10 @@ from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths, runtime_paths_with_storage_root
 from mindroom.knowledge.file_memory_knowledge import resolve_agent_file_memory_knowledge
 from mindroom.knowledge.manager import KnowledgeManager
-from mindroom.memory import _semantic_file_search, build_memory_prompt_parts
-from mindroom.memory._file_backend import _RECALL_SEARCH_LIMIT, _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory import _semantic_file_search
 from mindroom.memory._semantic_file_search import search_semantic_file_memories
+from mindroom.memory.file_backend import _RECALL_SEARCH_LIMIT, _RECALL_SELECTION, _retrieve_memories
+from mindroom.memory.functions import build_memory_prompt_parts
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from tests.knowledge_test_support import install_knowledge_embedder
 
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.memory._shared import MemoryResult
+    from mindroom.memory.shared import MemoryResult
 
 FIXTURE_MEMORY = Path(__file__).parent / "fixtures" / "memory_recall" / "memory"
 CONFIG_YAML = """\

@@ -32,14 +32,13 @@ from mindroom.egress_broker.secrets import (
 )
 from mindroom.logging_config import get_logger
 from mindroom.oauth.credential_lifecycle import (
-    OAuthCredentialUnreadableError,
     load_oauth_credentials_snapshot_sync,
     oauth_account_label,
-    oauth_credentials_may_exist,
     oauth_credentials_usable,
     refresh_oauth_credentials_blocking,
     resolve_oauth_credential_context,
 )
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError, oauth_credentials_may_exist
 from mindroom.oauth.providers import OAuthProviderError, OAuthRefreshRejectedError
 from mindroom.oauth.service import (
     OAUTH_REFRESH_REJECTED_REASON,

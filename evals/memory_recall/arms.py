@@ -35,8 +35,8 @@ from mindroom.knowledge.manager import KnowledgeManager
 from mindroom.knowledge.memory_entries import MEMORY_ENTRIES_STRATEGY_ID, split_memory_entries
 from mindroom.knowledge.read_protocol import SOURCE_PATH_KEY
 from mindroom.knowledge.utils import resolve_knowledge_base_access_async
-from mindroom.memory._file_backend import _RECALL_SEARCH_LIMIT, _RECALL_SELECTION, _retrieve_memories
 from mindroom.memory._semantic_file_search import _memory_results_from_hits
+from mindroom.memory.file_backend import _RECALL_SEARCH_LIMIT, _RECALL_SELECTION, _retrieve_memories
 from mindroom.path_globs import matches_root_glob
 from mindroom.runtime_resolution import resolve_knowledge_binding
 from mindroom.token_counting.families import load_o200k
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.file_memory_knowledge import _FileMemoryKnowledgeResolution
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.knowledge.search import AgentKnowledge
-    from mindroom.memory._shared import MemoryResult
+    from mindroom.memory.shared import MemoryResult
 
     from .turns import Turn
 

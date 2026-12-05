@@ -35,12 +35,15 @@ from mindroom.delegation.state import DelegationExecutor
 from mindroom.error_handling import StructuredReplyError
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
+from mindroom.history.run_checkpoint import wake_was_folded
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
-from mindroom.llm.events import TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import EMPTY_META, MessageMeta
+from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
+from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -56,7 +59,6 @@ from mindroom.response_turn import (
     pause_without_approval_error,
     paused_attempt_from_response,
     pending_approval_requirements,
-    wake_was_folded,
 )
 from mindroom.run_storage import TerminalRecord, scope_run_storage
 from mindroom.session_storage.agent_storage import create_session_storage
@@ -77,7 +79,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import ApprovalContinuation
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.hooks import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
@@ -242,6 +244,7 @@ async def _continue_persisted_agent(
             )
 
         on_usage_updated = _note_resumed_usage
+    login_fallback = FallbackLoginCapture()
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -254,6 +257,7 @@ async def _continue_persisted_agent(
         continue_after_text=continue_after_text,
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
+        on_login_fallback=login_fallback.note,
     )
     native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner)
     events = drive_delegation_stream(
@@ -309,6 +313,7 @@ async def _continue_persisted_agent(
         tool_executions=collected.tool_executions,
         owner_run=restore_owner_run(response),
         completed_tools=tuple(presentation.tool_trace),
+        login_fallback=login_fallback.notice,
         build_run_metadata=partial(
             agent_run_metadata_content,
             config,
@@ -496,7 +501,11 @@ async def _stream_continuation_turn(
         raise RuntimeError(message)
     if presentation.show_tool_calls:
         tool_trace_collector.extend(tool_trace)
-    return CompletedApprovalRun(response_text=response_text, metadata_content=run_metadata)
+    return CompletedApprovalRun(
+        response_text=response_text,
+        metadata_content=run_metadata,
+        login_fallback=completed[-1].login_fallback or (resume.attempt.login_fallback if resume.attempt else None),
+    )
 
 
 @dataclass(frozen=True)

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.browser.destination_proxy import browser_egress, proxy_env_setting
 from mindroom.config.egress_broker import EgressBrokerConfig
 from mindroom.constants import trusted_tool_runtime_env_values
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -57,18 +58,17 @@ from mindroom.runtime_env_policy import (
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.tool_environment import ToolEnvironment
 from mindroom.tool_system.worker_routing import normal_worker_key
-from mindroom.worker_computer.browser_proxy import browser_egress, proxy_env_setting
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping
 
+    from mindroom.browser.destination_proxy import BrowserEgress
     from mindroom.config.egress_broker import EgressService
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.egress_broker.secrets import SecretRequest
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
-    from mindroom.worker_computer.browser_proxy import BrowserEgress
 
 __all__ = [
     "active_audit_log",

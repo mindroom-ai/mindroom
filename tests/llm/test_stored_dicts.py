@@ -14,16 +14,8 @@ import pytest
 
 from mindroom.llm import usage as llm_usage
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.messages import (
-    EMPTY_META,
-    UNSET,
-    InvalidStamp,
-    Message,
-    MessageMeta,
-    ModelProvenance,
-    is_queued_notice_message,
-    stable_serialize,
-)
+from mindroom.llm.message_meta import EMPTY_META, UNSET, InvalidStamp, MessageMeta, ModelProvenance
+from mindroom.llm.messages import Message, is_queued_notice_message, stable_serialize
 from mindroom.llm.request_identity import message_digest
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts

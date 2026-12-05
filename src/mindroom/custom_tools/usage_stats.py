@@ -8,15 +8,13 @@ from typing import TYPE_CHECKING, Literal
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.requester_identity import is_platform_administrator, resolve_human_requester_alias
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import (
-    ToolRuntimeContext,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tools.native_helpers import restrict_actions
 from mindroom.usage.stats import collect_admin_usage, collect_private_usage, collect_self_usage
 
 if TYPE_CHECKING:
     from mindroom.config.main import Config
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
 __all__ = ["UsageStatsTools"]

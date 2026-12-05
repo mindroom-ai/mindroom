@@ -14,7 +14,9 @@ from unittest.mock import Mock
 import pytest
 from fastapi import HTTPException
 
+from mindroom.path_confinement import open_directory_within_root
 from mindroom.workspace_files import watch
+from mindroom.workspace_files.operations import is_hidden
 from mindroom.workspace_files.watch import workspace_changes
 
 if TYPE_CHECKING:
@@ -329,7 +331,7 @@ def test_an_entry_that_vanishes_mid_scan_leaves_its_neighbours_in_the_scan(
         with real_scandir(directory) as entries:
             yield [_Vanishing(entry) for entry in sorted(entries, key=lambda entry: entry.name != "tmp.swap")]
 
-    monkeypatch.setattr(watch.os, "scandir", scandir_with_a_vanishing_entry)
+    monkeypatch.setattr(os, "scandir", scandir_with_a_vanishing_entry)
     during = watch._scan(root)
 
     assert watch._changed(before, during) == {"proj/tmp.swap"}
@@ -354,7 +356,7 @@ def test_entries_a_scan_leaves_out_count_toward_its_cap(tmp_path: Path, monkeypa
         os.mkfifo(root / f"pipe{index}")
     (root / "notes.md").write_text("x")
     monkeypatch.setattr(watch, "_MAX_ENTRIES", 5)
-    examined = Mock(wraps=watch.is_hidden)
+    examined = Mock(wraps=is_hidden)
     monkeypatch.setattr(watch, "is_hidden", examined)
 
     watch._scan(root)
@@ -388,7 +390,7 @@ def test_a_scan_stops_once_its_paths_reach_the_cap_s_bytes(tmp_path: Path, monke
         # 26 characters, 50 bytes.
         (root / f"{index}{'é' * 24}x").write_text("x")
     monkeypatch.setattr(watch, "_MAX_PATH_BYTES", 100)
-    examined = Mock(wraps=watch.is_hidden)
+    examined = Mock(wraps=is_hidden)
     monkeypatch.setattr(watch, "is_hidden", examined)
 
     assert len(watch._scan(root)) == 2
@@ -405,7 +407,7 @@ def test_names_a_scan_leaves_out_by_type_count_toward_its_bytes(
     for index in range(10):
         os.mkfifo(root / f"{index}{'p' * 49}")
     monkeypatch.setattr(watch, "_MAX_PATH_BYTES", 100)
-    examined = Mock(wraps=watch.is_hidden)
+    examined = Mock(wraps=is_hidden)
     monkeypatch.setattr(watch, "is_hidden", examined)
 
     assert watch._scan(root) == {}
@@ -431,7 +433,7 @@ def test_a_folder_swapped_for_a_link_mid_scan_is_never_entered(tmp_path: Path, m
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.txt").write_text("x")
-    real_open = watch.open_directory_within_root
+    real_open = open_directory_within_root
 
     def open_after_a_swap(root_or_fd: Path | int, relative_path: str | Path = Path()) -> AbstractContextManager[int]:
         if relative_path == "sub":

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import venv
 from pathlib import Path
 
 import pytest
@@ -78,7 +79,7 @@ def test_regular_worker_seeds_bundled_pip_offline_without_stdlib_bootstrap(
     def unexpected_bootstrap(*_args: object) -> None:
         pytest.fail("regular workers must seed bundled pip through uv when available")
 
-    monkeypatch.setattr(local_workers.venv.EnvBuilder, "_setup_pip", unexpected_bootstrap)
+    monkeypatch.setattr(venv.EnvBuilder, "_setup_pip", unexpected_bootstrap)
     local_workers.ensure_local_worker_state_locked(paths)
     _assert_seeded_worker_environment(paths)
 
@@ -205,7 +206,7 @@ def test_an_eager_setup_leaves_a_venv_only_python_can_create_to_the_first_reques
     """Without uv the venv is created in this process, which no time limit can end, so an eager setup does not try."""
     created: list[Path] = []
     monkeypatch.setattr(shutil, "which", lambda _command: None)
-    monkeypatch.setattr(local_workers.venv.EnvBuilder, "create", lambda _self, venv_dir: created.append(venv_dir))
+    monkeypatch.setattr(venv.EnvBuilder, "create", lambda _self, venv_dir: created.append(venv_dir))
     paths = local_workers.local_worker_state_paths_for_root(tmp_path / "worker")
 
     with pytest.raises(WorkerBackendError, match="uv"):

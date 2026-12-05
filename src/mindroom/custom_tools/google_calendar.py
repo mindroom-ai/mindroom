@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from googleapiclient.errors import HttpError
 
-from mindroom.config.legacy_fields import RETIRED_CONSOLIDATED_FUNCTIONS
+from mindroom.config.retired_tool_renames import RETIRED_CONSOLIDATED_FUNCTIONS
 from mindroom.custom_tools.google_service import (
     GoogleApiToolkit,
     filter_google_tools,

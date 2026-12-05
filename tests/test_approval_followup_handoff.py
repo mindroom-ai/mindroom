@@ -12,15 +12,9 @@ import nio
 import pytest
 
 from mindroom.constants import AI_RUN_METADATA_KEY
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalContinuation,
-    ApprovalDecision,
-    EventClass,
-    EventKind,
-    InboundEvent,
-    ProjectedEvent,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned
@@ -34,6 +28,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.response_sources import SourceFate

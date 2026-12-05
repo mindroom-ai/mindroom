@@ -15,12 +15,7 @@ from mindroom.approval.tool_approval import (
     toolkit_approval_alias,
 )
 from mindroom.delegation.state import member_slot_id, pending_call_slot
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalContinuation,
-    ApprovalDecision,
-    approval_arguments_digest,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.message_target import MessageTarget
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.events import tool_markers_match_trace
@@ -35,6 +30,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.event_journal.approval_continuations import ApprovalContinuation
     from mindroom.event_journal.approval_store import ApprovalStore
     from mindroom.llm.runs import ToolExecution
     from mindroom.response_turn import PausedAttempt

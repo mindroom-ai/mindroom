@@ -17,7 +17,7 @@ import pytest
 
 from mindroom import secret_requests
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv, bound_agent_cli_shell_env
-from mindroom.api import sandbox_runner
+from mindroom.api import sandbox_runner, sandbox_worker_prep
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths, resolve_runtime_paths
@@ -522,7 +522,7 @@ async def test_a_hook_s_path_keeps_the_entries_a_dedicated_worker_adds(tmp_path:
     prepared = sandbox_runner._prepare_execute_request(
         execute_call(
             worker_runtime,
-            prepared_worker=sandbox_runner.sandbox_worker_prep.PreparedWorkerRequest(
+            prepared_worker=sandbox_worker_prep.PreparedWorkerRequest(
                 handle=handle,
                 paths=worker_paths,
                 base_dir=workspace,

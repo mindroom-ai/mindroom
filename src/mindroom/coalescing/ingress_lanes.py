@@ -25,7 +25,6 @@ if TYPE_CHECKING:
     from .batch import CoalescingKey, CoalescingOwner
 
 __all__ = [
-    "IngressAdmissionClosedError",
     "IngressLanes",
     "IngressRetryError",
     "LaneDelivery",
@@ -52,7 +51,7 @@ class ReceiptLaneKey:
         return None
 
 
-class IngressAdmissionClosedError(RuntimeError):
+class _IngressAdmissionClosedError(RuntimeError):
     """Raised when ingress tries to admit through a released or closed lane slot."""
 
 
@@ -90,7 +89,7 @@ class LaneSlot:
     settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
 
     @property
-    def lane_key(self) -> ReceiptLaneKey:
+    def _lane_key(self) -> ReceiptLaneKey:
         """Return this slot's receipt-lane identity."""
         return ReceiptLaneKey(room_id=self.room_id, sender_id=self.sender_id)
 
@@ -174,7 +173,7 @@ class IngressLanes:
         """Load one slot with its conversation key and ready payload."""
         if slot.released or slot.closed:
             msg = "Cannot admit through a released ingress lane slot"
-            raise IngressAdmissionClosedError(msg)
+            raise _IngressAdmissionClosedError(msg)
         if (ready_result is None) == (ready_task is None):
             msg = "Provide exactly one of ready_result or ready_task"
             raise ValueError(msg)
@@ -189,7 +188,7 @@ class IngressLanes:
             submission_id=submission_id,
         )
         slot.loaded.set()
-        self._ensure_worker(slot.lane_key)
+        self._ensure_worker(slot._lane_key)
 
     def release(self, slot: LaneSlot) -> None:
         """Release one slot that will not deliver; its lane worker settles it."""

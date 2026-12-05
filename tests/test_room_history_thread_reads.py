@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -15,11 +16,8 @@ from aioresponses import aioresponses
 
 from mindroom.constants import CALL_CONTENT_KEY, CONVERSATION_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE, ROUTE_EVENT_TYPE
 from mindroom.matrix import room_thread_reads as reads
-from mindroom.matrix.room_history_reads import (
-    RoomThreadsPageError,
-    enumerate_room_thread_root_ids,
-    get_room_threads_page,
-)
+from mindroom.matrix.room_thread_pages import RoomThreadsPageError, ThreadRootEvent
+from mindroom.matrix.room_thread_reads import enumerate_room_thread_root_ids, get_room_threads_page
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -619,7 +617,7 @@ async def test_filtered_native_scan_advances_past_skips_and_replays_boundary_pag
     }
     client = _matrix(native, {}, mode="room")
 
-    async def accept(events: Sequence[reads.ThreadRootEvent]) -> set[str]:
+    async def accept(events: Sequence[ThreadRootEvent]) -> set[str]:
         return {event.event_id for event in events if event.event_id not in {"$resolved", "$question"}}
 
     options = {
@@ -694,7 +692,7 @@ async def test_filtered_closed_bucket_stops_when_all_matches_seen_including_reje
 
 async def test_buffered_cursor_expires_and_evicts_oldest_at_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
     """A token lives for at most its TTL; a full cache evicts earlier tokens first."""
-    now = reads.monotonic()
+    now = monotonic()
     monkeypatch.setattr(reads, "monotonic", lambda: now)
     monkeypatch.setattr(reads, "_MAX_THREAD_CURSORS", 2)
     client = _matrix({None: {"chunk": []}}, {None: _page(_message("first", 2), _message("old"))})

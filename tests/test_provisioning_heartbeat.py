@@ -49,7 +49,7 @@ def _install_transport(
         client_kwargs.append(kwargs)
         return real_async_client(transport=transport, **kwargs)
 
-    monkeypatch.setattr(provisioning_heartbeat.httpx, "AsyncClient", _client_factory)
+    monkeypatch.setattr(httpx, "AsyncClient", _client_factory)
     return requests, client_kwargs
 
 

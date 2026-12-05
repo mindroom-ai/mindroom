@@ -15,7 +15,7 @@ from mindroom.knowledge.read_protocol import DISTANCE_KEY, SOURCE_PATH_KEY
 from mindroom.knowledge.refresh_scheduler import runtime_refresh_scheduler
 from mindroom.knowledge.utils import resolve_knowledge_base_access_async
 from mindroom.logging_config import get_logger
-from mindroom.memory._shared import MemoryResult
+from mindroom.memory.shared import MemoryResult
 from mindroom.timing import emit_elapsed_timing
 
 if TYPE_CHECKING:

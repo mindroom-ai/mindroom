@@ -21,12 +21,7 @@ from pydantic import ValidationError
 
 import mindroom.embeddings.vertex_ai_embedder as vertex_ai_embedder_module
 from mindroom.config.main import Config
-from mindroom.embeddings.embedder_health import (
-    capture_embedder_health_recorder,
-    embedder_in_use,
-    get_embedder_failure,
-    probe_embedder,
-)
+from mindroom.embeddings.embedder_health import embedder_in_use, probe_embedder
 from mindroom.embeddings.errors import (
     EMBEDDER_EMPTY_VECTOR_DETAIL,
     EmbedderRequestError,
@@ -34,6 +29,7 @@ from mindroom.embeddings.errors import (
     embedder_failure_is_transient,
 )
 from mindroom.embeddings.factory import create_configured_embedder
+from mindroom.embeddings.health_state import capture_embedder_health_recorder, get_embedder_failure
 from mindroom.embeddings.signatures import effective_knowledge_embedder_signature
 from mindroom.embeddings.vertex_ai_embedder import VertexAIEmbedder
 from tests.conftest import bind_runtime_paths, test_runtime_paths
@@ -126,7 +122,7 @@ def _serve_clients(
             kwargs = {**kwargs, "project": kwargs.get("project") or "test-project", "credentials": test_credentials}
         return real_client(**{**kwargs, "http_options": http_options})
 
-    monkeypatch.setattr(vertex_ai_embedder_module.genai, "Client", client_on_server)
+    monkeypatch.setattr(genai, "Client", client_on_server)
     return built
 
 
@@ -351,14 +347,14 @@ def test_vertex_ai_embedder_builds_its_client_off_the_event_loop(
     """A search builds the client on a worker thread: without a project, google-genai looks up credentials, which blocks."""
     runtime_paths = test_runtime_paths(tmp_path)
     _serve_clients(monkeypatch, [[0.5] * 8], [])
-    serve = vertex_ai_embedder_module.genai.Client
+    serve = genai.Client
     built_on: list[int] = []
 
     def record_thread(**kwargs: object) -> genai.Client:
         built_on.append(threading.get_ident())
         return serve(**kwargs)
 
-    monkeypatch.setattr(vertex_ai_embedder_module.genai, "Client", record_thread)
+    monkeypatch.setattr(genai, "Client", record_thread)
     embedder = create_configured_embedder(_vertex_config(runtime_paths), runtime_paths)
 
     async def search() -> int:
@@ -399,7 +395,7 @@ def test_vertex_ai_embedder_retries_each_text_through_a_brief_outage(
 def test_vertex_ai_embedder_waits_as_long_as_vertex_ai_asks(monkeypatch: pytest.MonkeyPatch) -> None:
     """A throttled request is sent again after the ``Retry-After`` wait Vertex AI names."""
     waits: list[float] = []
-    monkeypatch.setattr(vertex_ai_embedder_module.time, "sleep", waits.append)
+    monkeypatch.setattr(time, "sleep", waits.append)
     throttled = httpx.Response(429, headers={"Retry-After": "3"}, json={"error": {"code": 429}})
     embedder = _embedder([throttled, [0.5] * 8], [])
 

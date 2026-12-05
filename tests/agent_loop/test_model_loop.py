@@ -41,12 +41,14 @@ from mindroom.llm.errors import (
     ProviderUnavailable,
     RateLimited,
 )
-from mindroom.llm.events import ReasoningDelta, ToolCompleted, ToolStarted
+from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.media import Image
-from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message, MessageMeta, ModelProvenance
+from mindroom.llm.message_meta import MessageMeta, ModelProvenance
+from mindroom.llm.messages import MEDIA_FOLLOW_UP_TEXT, Message
 from mindroom.llm.provider import (
     DeferredTools,
     ModelRequest,
+    ReasoningDelta,
     StreamProgress,
     TextDelta,
     ToolCallReady,

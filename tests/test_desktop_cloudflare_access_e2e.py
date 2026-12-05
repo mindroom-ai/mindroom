@@ -40,7 +40,7 @@ from mindroom.desktop.pairing_receiver import _DesktopPairingReceiver
 from mindroom.desktop.protocol import DesktopCommand, DesktopResponse, desktop_pairing_verification
 from mindroom.desktop.session import load_desktop_session
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
-from mindroom.matrix.olm_to_device import PinnedMatrixDevice
+from mindroom.matrix.device_identity import PinnedMatrixDevice
 from tests.conftest import test_runtime_paths as make_runtime_paths
 
 if TYPE_CHECKING:

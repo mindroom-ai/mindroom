@@ -23,6 +23,7 @@ from jwt import PyJWKClient, PyJWTError
 from pydantic import BaseModel
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth_user import (
     STANDALONE_USER_ID,
     AuthSource,
@@ -376,7 +377,7 @@ def _build_trusted_upstream_jwt_client(settings: _TrustedUpstreamAuthSettings) -
 
 def _app_auth_state(api_app: FastAPI, runtime_paths: RuntimePaths) -> ApiAuthState:
     """Return the app's auth state for `runtime_paths`, rebuilt when the app last built it for another runtime."""
-    app_state = config_lifecycle.app_state(api_app)
+    app_state = get_app_state(api_app)
     with _auth_state_build_lock:
         state = app_state.api_auth_state
         if state is None or state.runtime_paths != runtime_paths:

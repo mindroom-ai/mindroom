@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.config.agent import RoomReplyMode
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.turn_policy import _ResponderAvailability

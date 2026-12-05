@@ -21,9 +21,10 @@ from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import ACKNOWLEDGED_BY, _job_acknowledgers, carried_job_cost
 from mindroom.delegation.cost import receipts_metadata
-from mindroom.event_journal import ToolJobStore
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
+from mindroom.event_journal.store import ToolJobStore
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import _Conversation
@@ -63,7 +64,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
@@ -1641,7 +1642,7 @@ async def test_a_stopped_caller_does_not_wait_for_work_that_ignores_cancellation
         release.set()
         drain = runtime._entries["stubborn"].drain
         assert drain is not None
-        assert (await asyncio.wait_for(drain, JOB_TEST_TIMEOUT)).status in runtime_module.TERMINAL_STATUSES
+        assert (await asyncio.wait_for(drain, JOB_TEST_TIMEOUT)).status in TERMINAL_STATUSES
     finally:
         release.set()
         await runtime.shutdown()
@@ -2896,7 +2897,7 @@ async def test_recover_parses_pending_jobs_in_one_thread_offload_and_surfaces_in
     restored = await tool_job_runtime(tmp_path)
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(runtime_module.asyncio, "to_thread", counting_to_thread)
+            patch.setattr(asyncio, "to_thread", counting_to_thread)
             await restored.recover()
         assert parse_offloads == [3]
         for job_id in ("job-1", "job-2", "job-3"):

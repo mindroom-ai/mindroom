@@ -281,7 +281,7 @@ class Harness:
 
     async def drain_triggers(self) -> None:
         """Drain queued reactive trigger firings through ReactiveTriggerService."""
-        await self.reactive_triggers.drain_due_firings_once()
+        await self.reactive_triggers._drain_due_firings_once()
 
     async def deliver(
         self,

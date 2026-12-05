@@ -24,7 +24,7 @@ from mindroom.shared_directories.store import (
     remove_shared_directory_member,
 )
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tools.native_helpers import validate_action_params
 
 if TYPE_CHECKING:

@@ -20,7 +20,7 @@ from mindroom.email_invites.policy import may_invite, refused_room_kind
 from mindroom.matrix.client_room_admin import get_room_name, room_encryption_enabled
 from mindroom.steward_duties import moderator_rights_message
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext

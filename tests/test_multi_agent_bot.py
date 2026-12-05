@@ -18,7 +18,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     ROUTER_AGENT_NAME,
 )
-from mindroom.event_journal import (
+from mindroom.event_journal.models import (
     DepartureSource,
     IngestionBatchAdmission,
     IngestionRecordAdmission,

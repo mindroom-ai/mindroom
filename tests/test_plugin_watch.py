@@ -1,10 +1,12 @@
 """Tests for plugin watcher snapshot collection."""
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from mindroom import file_watcher
 from mindroom.orchestration import plugin_watch
 
 
@@ -28,8 +30,8 @@ async def test_plugin_change_collection_offloads_tree_snapshots(
         to_thread_calls += 1
         return function(*args, **kwargs)
 
-    monkeypatch.setattr(plugin_watch.file_watcher, "_tree_snapshot", fake_tree_snapshot)
-    monkeypatch.setattr(plugin_watch.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(file_watcher, "_tree_snapshot", fake_tree_snapshot)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
 
     changed_paths = await plugin_watch._collect_plugin_root_changes((root,), last_snapshot_by_root)
 
@@ -60,8 +62,8 @@ async def test_plugin_change_collection_preserves_concurrently_replaced_snapshot
         last_snapshot_by_root[root] = replaced_snapshot
         return result
 
-    monkeypatch.setattr(plugin_watch.file_watcher, "_tree_snapshot", fake_tree_snapshot)
-    monkeypatch.setattr(plugin_watch.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(file_watcher, "_tree_snapshot", fake_tree_snapshot)
+    monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
 
     changed_paths = await plugin_watch._collect_plugin_root_changes((root,), last_snapshot_by_root)
 

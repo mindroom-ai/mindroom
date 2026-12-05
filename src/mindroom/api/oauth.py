@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import (
     allow_connections_session_for_oauth_flow,
     authenticate_user,
@@ -46,14 +47,6 @@ from mindroom.authorization import is_sender_allowed_for_agent_oauth_connection
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
-from mindroom.oauth import (
-    OAuthClaimValidationError,
-    OAuthClientConfigResolution,
-    OAuthProvider,
-    OAuthProviderError,
-    is_oauth_loopback_hostname,
-    is_valid_hosted_oauth_callback_for_request,
-)
 from mindroom.oauth.credential_binding import (
     OAuthCredentialBinding,
     OAuthCredentialBindingParseError,
@@ -78,7 +71,16 @@ from mindroom.oauth.credential_lifecycle import (
 )
 from mindroom.oauth.discovery import client_id_metadata_document
 from mindroom.oauth.google import with_google_account_picker
-from mindroom.oauth.providers import OAuthUserFacingError, oauth_consent_group_provider
+from mindroom.oauth.providers import (
+    OAuthClaimValidationError,
+    OAuthClientConfigResolution,
+    OAuthProvider,
+    OAuthProviderError,
+    OAuthUserFacingError,
+    is_oauth_loopback_hostname,
+    is_valid_hosted_oauth_callback_for_request,
+    oauth_consent_group_provider,
+)
 from mindroom.oauth.reset import (
     BrowserOAuthResetIntent,
     OAuthResetTargetError,
@@ -496,7 +498,7 @@ def _conversation_connect_context(
         agent_name,
         config,
         runtime_paths,
-        config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+        app_state(request.app).runtime.agent_reply_memberships,
         requester_owned=binding.requester_owned,
     ):
         raise HTTPException(status_code=403, detail="The link requester cannot manage this agent's credentials")
@@ -619,7 +621,7 @@ def _verify_browser_reset_intent(
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=identity,
-            membership_index=config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+            membership_index=app_state(request.app).runtime.agent_reply_memberships,
         )
     except OAuthResetTargetError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

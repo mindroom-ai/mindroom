@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom import helper_usage, routing, topic_generator
+from mindroom import helper_usage, routing, routing_judgment, topic_generator
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -88,7 +88,7 @@ async def test_internal_calls_retain_each_paid_run_even_when_output_is_rejected(
 
     valid = await invoke()
     if caller == "routing":
-        assert isinstance(valid, routing.ResponderSelection)
+        assert isinstance(valid, routing_judgment.ResponderSelection)
         assert valid.entity_name == "helper"
     elif caller == "topic":
         assert valid == "A room topic"

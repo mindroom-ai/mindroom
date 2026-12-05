@@ -22,11 +22,8 @@ from mindroom.failure_text import failure_text
 from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
 from mindroom.llm.messages import Message, system_text
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    get_detached_requester_context,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_access import ToolKey
 
 if TYPE_CHECKING:

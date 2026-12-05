@@ -14,6 +14,7 @@ from mindroom.history import mid_turn_compaction
 from mindroom.history.context_gauge import context_gauge
 from mindroom.history.conversation_text import own_thread_message
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
+from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.request_size import RequestSize, RequestSizer
 from mindroom.history.summary_message import is_compaction_summary
 from mindroom.hooks.enrichment import runtime_enrichment_message
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.summarizer import Summarizer, SummaryModel
+    from mindroom.history.types import HistoryPreparationInputs
     from mindroom.llm.provider import ModelProvider, StreamEvent
 
 _NATIVE = NativeCompactionReplay(route="test-route", threshold=2000)
@@ -461,7 +463,7 @@ async def test_mid_turn_compaction_propagates_explicit_context_window_and_resolv
         },
     )
     history_settings = config.resolve_scope("test_agent").history_settings
-    prepared_inputs = mid_turn_compaction.resolve_history_preparation_inputs(
+    prepared_inputs = resolve_history_preparation_inputs(
         config=config,
         history_settings=history_settings,
         active_model_name="default",
@@ -469,7 +471,7 @@ async def test_mid_turn_compaction_propagates_explicit_context_window_and_resolv
     )
     install_model_providers(monkeypatch, {"summary": summary_model("SUMMARY")})
     resolve_calls = 0
-    real_resolve = mid_turn_compaction.resolve_history_preparation_inputs
+    real_resolve = resolve_history_preparation_inputs
 
     def counted_resolve(*args: object, **kwargs: object) -> object:
         nonlocal resolve_calls
@@ -479,7 +481,7 @@ async def test_mid_turn_compaction_propagates_explicit_context_window_and_resolv
     monkeypatch.setattr(mid_turn_compaction, "resolve_history_preparation_inputs", counted_resolve)
 
     async def run_with_inputs(
-        inputs: mid_turn_compaction.HistoryPreparationInputs | None,
+        inputs: HistoryPreparationInputs | None,
     ) -> tuple[ScriptedModel, str | None]:
         model = ScriptedModel([calls(tool_call("probe", "call_1")), answer("done")])
         hook = mid_turn_compaction_hook(

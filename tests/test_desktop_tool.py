@@ -33,7 +33,7 @@ from mindroom.desktop.credentials import (
 )
 from mindroom.desktop.media import DesktopMediaError
 from mindroom.desktop.protocol import DesktopResponse, EncryptedDesktopMedia
-from mindroom.event_journal import ApprovalCall
+from mindroom.event_journal.approval_calls import ApprovalCall
 from mindroom.tool_jobs.authorization import locally_allowed
 from mindroom.tool_system import agent_tools as agent_tools_module
 from mindroom.tool_system.metadata import get_tool_by_name

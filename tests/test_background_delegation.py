@@ -36,9 +36,10 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation import recovery as delegation_recovery
 from mindroom.delegation.background import delegation_child
+from mindroom.delegation.hooks import after_delegation, before_delegation
 from mindroom.delegation.job_approvals import request_child_approvals
 from mindroom.delegation.lifecycle import prepare_child_turn
-from mindroom.delegation.recovery import read_child_run
+from mindroom.delegation.recovery import interrupt_child, read_child_run
 from mindroom.delegation.sessions import (
     SUBAGENT_BUSY,
     load_retained_subagent_turn,
@@ -46,9 +47,10 @@ from mindroom.delegation.sessions import (
     subagent_recovery_lock,
 )
 from mindroom.delegation.state import RESTART_INTERRUPTION_REASON, DelegationState, child_card_id
-from mindroom.event_journal import JOB_ENDED_REASON, BackgroundApprovalDecision, DeliveryStage, tool_job_run_id
+from mindroom.event_journal.approval_calls import JOB_ENDED_REASON, BackgroundApprovalDecision, tool_job_run_id
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.response_turn import pending_approval_requirements
 from mindroom.tool_jobs.control import (
     JobControl,
@@ -110,7 +112,7 @@ if TYPE_CHECKING:
     from mindroom.agent_modes import AgentMode
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationChild, DelegationHookState
-    from mindroom.event_journal import MatrixDelivery
+    from mindroom.event_journal.models import MatrixDelivery
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 
 
@@ -1006,7 +1008,7 @@ async def test_early_child_failure_retains_liveness_through_settlement(
     paths = _runtime_paths(tmp_path)
     config, owner, child = _prepared_child(paths)
     settling, release = asyncio.Event(), asyncio.Event()
-    original_interrupt = delegation_execution.interrupt_child
+    original_interrupt = interrupt_child
 
     async def interrupt(
         retained: DelegationChild,
@@ -1062,7 +1064,7 @@ async def test_inline_child_failure_retains_liveness_through_settlement(
     leader = DelegatingLeader(config, paths, owner, agents)
     children: list[DelegationChild] = []
     settling, release = asyncio.Event(), asyncio.Event()
-    original_interrupt = delegation_execution.interrupt_child
+    original_interrupt = interrupt_child
 
     async def interrupt(
         retained: DelegationChild,
@@ -1288,7 +1290,7 @@ async def test_waiting_parent_leaves_the_child_liveness_claim_to_its_job(
     parent_claims = 0
     parent_idle = asyncio.Event()
     parent_idle.set()
-    original_liveness = delegation_execution.subagent_liveness
+    original_liveness = subagent_liveness
 
     @asynccontextmanager
     async def liveness(child: DelegationChild, runtime_paths: RuntimePaths) -> AsyncIterator[None]:
@@ -1467,7 +1469,7 @@ async def test_a_cancelled_subagent_job_ends_its_calls_after_hook_with_the_cance
 ) -> None:
     """A job cancelled while its child runs still closes the call's after hook, with the cancellation as its error."""
     after_errors: list[BaseException | None] = []
-    original_after = delegation_execution.after_delegation
+    original_after = after_delegation
 
     async def after(*args: object, error: BaseException | None = None, **kwargs: Any) -> None:  # noqa: ANN401
         after_errors.append(error)
@@ -1498,8 +1500,8 @@ async def test_a_subagent_calls_plugin_hooks_run_in_its_job_around_its_child(
     A before hook that blocks the call fails its job without starting the child.
     """
     hooks: list[tuple[str, object]] = []
-    original_before = delegation_execution.before_delegation
-    original_after = delegation_execution.after_delegation
+    original_before = before_delegation
+    original_after = after_delegation
 
     async def before(**kwargs: Any) -> DelegationHookState:  # noqa: ANN401
         state = await original_before(**kwargs)
@@ -1703,7 +1705,7 @@ async def test_a_follow_up_waits_until_the_earlier_turns_job_has_ended(
     So the handle names the earlier turn until its job ended, and that job's recovery always finds the turn it ran.
     """
     finishing, release = asyncio.Event(), asyncio.Event()
-    original_after = delegation_execution.after_delegation
+    original_after = after_delegation
 
     async def slow_after(*args: object, **kwargs: Any) -> None:  # noqa: ANN401
         finishing.set()

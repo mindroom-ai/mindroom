@@ -113,7 +113,9 @@ def register_tool_with_metadata(
     return decorator
 
 
-register_builtin_tool_metadata = register_tool
+def register_builtin_tool_metadata(metadata: ToolMetadata) -> None:
+    """Register a built-in from metadata without exposing the registry to tool modules."""
+    register_tool(metadata)
 
 
 __all__ = ["register_builtin_tool_metadata", "register_tool_with_metadata"]

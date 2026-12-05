@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import quote
 
-from mindroom.constants import normalize_worker_dir_part
+from mindroom.constants import AGENT_NAME_PATTERN, normalize_worker_dir_part
 from mindroom.workers.models import SCRIPT_RESOURCE_PROFILE_NAMES, WorkerSandboxConfig
 from mindroom.workers.placements import DedicatedWorkerPlacement
 
@@ -134,9 +134,16 @@ def durable_conversation_scope(identity: ToolExecutionIdentity) -> str:
         and identity.thread_id is None
         and identity.resolved_thread_id is None
         and identity.session_id is not None
-        and is_headless_session_id(identity.session_id)
     ):
-        return identity.session_id
+        if is_headless_session_id(identity.session_id):
+            return identity.session_id
+        child = re.fullmatch(r"delegate:([^:]+):([^:]+):([0-9a-f]{32})", identity.session_id)
+        if (
+            child is not None
+            and child[2] == identity.agent_name
+            and all(AGENT_NAME_PATTERN.fullmatch(name) for name in child.group(1, 2))
+        ):
+            return f"headless:delegate:{child[3]}"
     msg = "Durable execution requires a conversation or a verified headless session."
     raise ValueError(msg)
 

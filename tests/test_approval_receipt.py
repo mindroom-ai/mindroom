@@ -18,11 +18,7 @@ from mindroom.approval.receipt_readers import add_approval_receipt_reader, appro
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
-from mindroom.event_journal import (
-    ApprovalCall,
-    ApprovalDecision,
-    approval_arguments_digest,
-)
+from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision, approval_arguments_digest
 from mindroom.history.request_messages import TurnMessages, build_request, build_resume_request
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord

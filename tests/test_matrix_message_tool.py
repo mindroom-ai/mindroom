@@ -91,7 +91,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from mindroom.config.models import FileAccess
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
     from mindroom.matrix.client_delivery import DeliveredMatrixEvent
     from mindroom.thread_summary.schedule import _ThreadSummaryBaselines
 

@@ -9,9 +9,10 @@ from mindroom.config.models import EffectiveToolConfig
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.timing import timed
-from mindroom.tool_system.catalog import get_tool_by_name, safe_tool_init_override_fields
 from mindroom.tool_system.construction import ToolConstruction, tool_config_signature
+from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, current_tool_workdir
+from mindroom.tool_system.settings import safe_tool_init_override_fields
 from mindroom.tool_system.skills import agent_workspace_skills_root
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS

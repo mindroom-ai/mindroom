@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from mindroom.delegation.parent_updates import latest_blocker_seq
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
-from mindroom.event_journal import EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.hooks.context import MessageEnvelope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.conversation_key import ConversationKey
@@ -19,7 +19,7 @@ from mindroom.turn_restrictions import UNATTENDED_TURN_RESTRICTIONS, TurnRestric
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from mindroom.event_journal import JournalEvent
+    from mindroom.event_journal.models import JournalEvent
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 
 __all__ = [

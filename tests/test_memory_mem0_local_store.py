@@ -23,7 +23,7 @@ from mindroom.config.memory import MemoryConfig, _MemoryEmbedderConfig, _MemoryL
 from mindroom.config.models import EmbedderConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.memory import MemoryTools
-from mindroom.memory import (
+from mindroom.memory.functions import (
     add_agent_memory,
     delete_agent_memory,
     list_all_agent_memories,

@@ -3400,7 +3400,7 @@ def test_a_plugin_publication_refreshes_oauth_providers(tmp_path: Path) -> None:
     display_path.write_text("before\n", encoding="utf-8")
     (plugin_root / "oauth_provider.py").write_text(
         "from pathlib import Path\n"
-        "from mindroom.oauth import OAuthProvider\n"
+        "from mindroom.oauth.providers import OAuthProvider\n"
         "\n"
         "def register_oauth_providers(settings, runtime_paths):\n"
         "    del settings, runtime_paths\n"

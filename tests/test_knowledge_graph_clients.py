@@ -16,7 +16,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.embeddings.embedder_health import capture_embedder_health_recorder
+from mindroom.embeddings.health_state import capture_embedder_health_recorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
 from mindroom.knowledge_graph import clients
 from mindroom.knowledge_graph.async_support import UnusableExtractionError

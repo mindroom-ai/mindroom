@@ -18,7 +18,7 @@ from mindroom.coalescing.batch import (
     build_prepared_turn,
     requester_coalescing_key,
 )
-from mindroom.coalescing.gate import ReadyPendingEvent
+from mindroom.coalescing.cleanup import ReadyPendingEvent
 from mindroom.config.agent import AgentConfig, AgentPrivateConfig, RoomConfig, TeamConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -44,7 +44,7 @@ from mindroom.dispatch_source import (
     TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
     VOICE_SOURCE_KIND,
 )
-from mindroom.event_journal import ConversationPage
+from mindroom.event_journal.models import ConversationPage
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.hooks import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayload, _VoiceNormalizationResult
@@ -3235,7 +3235,7 @@ async def test_mentions_mode_keeps_departed_local_agent_behavior_while_ignoring_
 @pytest.mark.asyncio
 async def test_cross_room_parent_agent_does_not_claim_auto_destination_opener(tmp_path: Path) -> None:
     """In an auto destination with two eligible agents, a parent-room reply defers to destination routing."""
-    from mindroom.config.agent import ParticipationConfig  # noqa: PLC0415
+    from mindroom.config.participation import ParticipationConfig  # noqa: PLC0415
 
     config = _runtime_bound_config(
         Config(

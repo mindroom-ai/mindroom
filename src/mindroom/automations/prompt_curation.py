@@ -22,7 +22,7 @@ from mindroom.automations.steps import Ask, AutomationContext, Done, workspace_c
 from mindroom.config.automations import MAX_FILE_SHRINK, PromptCurationAutomation
 from mindroom.config.resolution import entity_model_name
 from mindroom.logging_config import get_logger
-from mindroom.memory import read_scope_memory_files
+from mindroom.memory.file_backend import read_scope_memory_files
 from mindroom.path_confinement import read_regular_file_within_root
 from mindroom.preload_cap import cap_preload_text
 from mindroom.providers.registry import model_token_counter

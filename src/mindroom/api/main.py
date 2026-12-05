@@ -22,6 +22,7 @@ from mindroom.api.agent_cli import router as agent_cli_router
 from mindroom.api.agent_profiles import router as agent_profiles_router
 from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import EmbeddedRuntime, ExternalTriggerRuntime, ensure_app_state
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth import dashboard_cors_origins, verify_user
 from mindroom.api.auth import router as auth_router
 from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
@@ -34,6 +35,7 @@ from mindroom.api.config_reload import router as config_reload_router
 from mindroom.api.config_schema import router as config_schema_router
 from mindroom.api.connections import router as connections_router
 from mindroom.api.connections_contacts import router as connections_contacts_router
+from mindroom.api.connections_model_accounts import router as connections_model_accounts_router
 from mindroom.api.connections_native import router as connections_native_router
 from mindroom.api.connections_session import router as connections_session_router
 
@@ -81,7 +83,7 @@ from mindroom.api.workspace_files import router as workspace_files_router
 from mindroom.call_transcripts.routes import router as call_transcripts_router
 from mindroom.config.commit import ConfigCommit
 from mindroom.config.personal_agents import personal_agent_data
-from mindroom.embeddings.embedder_health import get_embedder_failure
+from mindroom.embeddings.health_state import get_embedder_failure
 from mindroom.http_validation import validation_error_response
 from mindroom.integrations import integration_routers
 from mindroom.knowledge_graph.store import knowledge_graph_failure
@@ -415,7 +417,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     The runtime has migrated storage, synced credentials, and published its config load before it serves this app,
     and it publishes every later load, so this app neither prepares storage nor loads or watches config itself.
     """
-    app_state = config_lifecycle.app_state(_app)
+    app_state = get_app_state(_app)
     runtime = app_state.runtime
     logger.info(
         "Published knowledge index refresh is scheduled by Git polling, filesystem watch, on access, or explicit API actions",
@@ -453,7 +455,7 @@ def bind_external_trigger_runtime(
     applies the save binds again.
     """
     snapshot = config_lifecycle.require_api_state(api_app).snapshot
-    app_state = config_lifecycle.app_state(api_app)
+    app_state = get_app_state(api_app)
     if (
         snapshot.runtime_config is None
         or snapshot.runtime_config.model_dump() != runtime_config.model_dump()
@@ -470,7 +472,7 @@ def bind_external_trigger_runtime(
 
 def unbind_external_trigger_runtime(api_app: FastAPI) -> None:
     """Clear Matrix delivery runtime from one API app."""
-    config_lifecycle.app_state(api_app).external_trigger_runtime = None
+    get_app_state(api_app).external_trigger_runtime = None
 
 
 def _api_docs_kwargs(runtime_paths: constants.RuntimePaths) -> dict[str, str | None]:
@@ -544,6 +546,7 @@ app.include_router(connections_session_router)
 app.include_router(connections_native_router)
 app.include_router(connections_router)
 app.include_router(connections_contacts_router)
+app.include_router(connections_model_accounts_router)
 app.include_router(egress_credentials_router)
 install_gateway_routes(app)
 app.include_router(credentials_router, dependencies=[Depends(verify_user)])

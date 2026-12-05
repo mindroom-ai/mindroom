@@ -32,7 +32,6 @@ from mindroom.desktop.accessibility import (
     _element_signature,
     _MacAccessibilityBackend,
     _ScreenshotOnlyAccessibilityBackend,
-    diff_accessibility_states,
     matches_wait_condition,
     state_fingerprint,
 )
@@ -2556,20 +2555,6 @@ def test_accessibility_diff_classification_duplicates_moves_and_identical() -> N
             _el(7, depth=2, parent_index=1, role="AXButton", name="Share", actions=("AXPress",)),
         ),
     )
-
-    diff = diff_accessibility_states(prev, curr)
-    assert diff.base_state_id == "s1"
-    assert [(el.role, el.name) for el in diff.added] == [("AXButton", "Save"), ("AXButton", "Share")]
-    assert [(el.role, el.name, el.value) for el in diff.changed] == [
-        ("AXTextField", "Search", "new"),
-        ("AXRow", None, "row-1-edited"),
-    ]
-    assert [(el.role, el.name) for el in diff.removed] == [
-        ("AXButton", "Save"),
-        ("AXRow", None),
-        ("AXButton", "Obsolete"),
-    ]
-    assert diff.unchanged_count == 4
 
     serialized = curr.to_result(previous=prev)
     assert serialized["state_id"] == "s2"

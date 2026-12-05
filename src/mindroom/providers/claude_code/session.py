@@ -45,7 +45,7 @@ if TYPE_CHECKING:
     from claude_agent_sdk import ClaudeSDKClient, RateLimitInfo
 
     from mindroom.llm.provider import ToolSpec
-    from mindroom.providers.claude_code.prompt import Answer
+    from mindroom.providers.session_prompt import Answer
 
 __all__ = ["NOT_SIGNED_IN", "SESSIONS", "LiveSession"]
 

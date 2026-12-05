@@ -19,7 +19,7 @@ from mindroom.config.egress_broker import EgressService
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker import secrets
 from mindroom.egress_broker.audit import AuditLog, AuditRecord
-from mindroom.egress_broker.oauth_source import resolve_oauth_token
+from mindroom.egress_broker.oauth_source import resolve_oauth_token, shared_worker_oauth
 from mindroom.egress_broker.tokens import WorkerClaims
 from mindroom.egress_broker.user_services import save_user_service
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, WorkerScope, resolve_worker_target
@@ -1080,7 +1080,7 @@ def test_an_unreadable_worker_backend_degrades_one_service_without_failing_the_p
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The shared-sandbox check can fail on its own, and that costs only the service that needs it."""
-    real = egress_status.shared_worker_oauth
+    real = shared_worker_oauth
 
     def broken(provider: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         if provider.requester_scoped_credentials:

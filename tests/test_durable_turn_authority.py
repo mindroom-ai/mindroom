@@ -70,7 +70,7 @@ from tests.tool_job_helpers import saved_jobs, start_job, tool_job_runtime
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 _ROOM = "!room:example.org"
 _REQUESTER = "@alice:example.org"

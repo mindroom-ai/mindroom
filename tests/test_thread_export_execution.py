@@ -19,7 +19,6 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.message_target import MessageTarget
-from mindroom.thread_export import ThreadExportSource, ThreadExportTarget, export_threads_to_sources
 from mindroom.thread_export import storage as thread_export_storage
 from mindroom.thread_export.execution import (
     export_threads_for_targets_for_client as _export_threads_for_targets_for_client,
@@ -27,7 +26,9 @@ from mindroom.thread_export.execution import (
 from mindroom.thread_export.models import (
     ThreadExportRoom as _ThreadExportRoom,
 )
+from mindroom.thread_export.models import ThreadExportSource, ThreadExportTarget
 from mindroom.thread_export.selection import export_rooms as _export_rooms
+from mindroom.thread_export.service import export_threads_to_sources
 from mindroom.thread_export.storage import exported_content, write_room_index, write_thread_payload
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import membership_config
@@ -56,8 +57,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.thread_export import ThreadExportStats
     from mindroom.thread_export.execution import ExportedThreads
+    from mindroom.thread_export.models import ThreadExportStats
 
 
 async def _export_threads_for_client(

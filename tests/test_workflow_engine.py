@@ -46,7 +46,6 @@ from mindroom.workers.runtime import idle_worker_cleanup_owner
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
-from mindroom.workflow_runs.engine import SupersededAttemptError
 from mindroom.workflow_runs.models import (
     DispatchHandle,
     NodeRequest,
@@ -55,7 +54,7 @@ from mindroom.workflow_runs.models import (
     WorkflowRunState,
 )
 from mindroom.workflow_runs.replay import node_digest
-from mindroom.workflow_runs.store import WorkflowRunStoreError
+from mindroom.workflow_runs.store import SupersededAttemptError, WorkflowRunStoreError
 from mindroom.workflow_runs.structured import SCHEMA_TURNS
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.fakes.scripted_model import answer, calls, tool_call

@@ -63,7 +63,6 @@ from mindroom.tool_system.worker_routing import (
     worker_root_path,
 )
 from mindroom.workers import progress as progress_module
-from mindroom.workers import worker_retirement as worker_retirement_module
 from mindroom.workers.backend import WorkerBackendError, WorkerStartTimeoutError
 from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
 from mindroom.workers.backends import docker as docker_backend_module
@@ -92,7 +91,7 @@ from mindroom.workers.compatibility import WorkerProtocolMismatch
 from mindroom.workers.models import WorkerLaunchConfig, WorkerReadyProgress, WorkerSpec, WorkerSshEndpoint
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from mindroom.workers.runtime import _build_worker_launch_config, configured_primary_worker_manager_identity
-from mindroom.workspaces import resolve_agent_workspace_from_state_path
+from mindroom.workspaces import resolve_agent_workspace_from_state_path, validate_local_copy_source_dir
 from tests.conftest import test_runtime_paths
 from tests.test_personal_agents_config import BASE as PERSONAL_AGENTS_BASE
 from tests.test_personal_agents_config import _entry as personal_agent_entry
@@ -2662,7 +2661,7 @@ def test_docker_projection_copy_refuses_an_entry_swapped_after_validation(
         runtime_paths=runtime_paths,
         storage_root=storage,
     )
-    validate = docker_projection_module.validate_local_copy_source_dir
+    validate = validate_local_copy_source_dir
 
     def validate_then_swap(source_dir: Path, **kwargs: object) -> Path:
         validated = validate(source_dir, **kwargs)
@@ -3899,7 +3898,7 @@ def test_docker_backend_refuses_worker_root_swapped_after_identity_validation(
     sentinel.write_text("keep", encoding="utf-8")
     retired_root = tmp_path / "retired-original"
     swapped = False
-    original_stat = worker_retirement_module.os.stat
+    original_stat = os.stat
 
     def stat_after_swap(
         path: str | bytes,
@@ -3920,7 +3919,7 @@ def test_docker_backend_refuses_worker_root_swapped_after_identity_validation(
             swapped = True
         return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(worker_retirement_module.os, "stat", stat_after_swap)
+    monkeypatch.setattr(os, "stat", stat_after_swap)
 
     with pytest.raises(WorkerBackendError, match="changed during retirement"):
         backend.retire_worker(run_key)
@@ -3948,7 +3947,7 @@ def test_docker_backend_refuses_projection_root_swapped_after_validation(
     (replacement_root / "keep.txt").write_text("keep", encoding="utf-8")
     retired_projection_root = tmp_path / "retired-projection"
     swapped = False
-    original_stat = worker_retirement_module.os.stat
+    original_stat = os.stat
 
     def stat_after_swap(
         path: str | bytes,
@@ -3968,7 +3967,7 @@ def test_docker_backend_refuses_projection_root_swapped_after_validation(
             swapped = True
         return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(worker_retirement_module.os, "stat", stat_after_swap)
+    monkeypatch.setattr(os, "stat", stat_after_swap)
 
     with pytest.raises(WorkerBackendError, match="changed during retirement"):
         backend.retire_worker(run_key)
@@ -7132,7 +7131,7 @@ def test_docker_backend_ready_cache_invalidates_on_lifecycle_transitions_and_cre
     assert len(fake_client.containers.get_calls) >= 1
 
     # Credential mirroring failure on cache hit invalidates cache, records failure, and forces restart next ensure.
-    original_sync = docker_backend_module.sync_shared_credentials_to_worker
+    original_sync = sync_shared_credentials_to_worker
     failing = True
 
     def _flaky_sync(*args: object, **kwargs: object) -> None:
@@ -7347,7 +7346,7 @@ def test_open_health_http_client_reuses_default_ssl_context_and_respects_monkeyp
         created_contexts.append(ctx)
         return ctx
 
-    monkeypatch.setattr(docker_backend_module.httpx, "create_ssl_context", _tracking_create_ssl_context)
+    monkeypatch.setattr(httpx, "create_ssl_context", _tracking_create_ssl_context)
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.delenv("SSL_CERT_DIR", raising=False)
 
@@ -7398,7 +7397,7 @@ def test_open_health_http_client_reuses_default_ssl_context_and_respects_monkeyp
         seen_kwargs.append(kwargs)
         return contextlib.nullcontext()
 
-    monkeypatch.setattr(docker_backend_module.httpx, "Client", _patched_client)
+    monkeypatch.setattr(httpx, "Client", _patched_client)
     with docker_backend_module._open_health_http_client(timeout=3.0):
         pass
     assert seen_kwargs == [{"timeout": 3.0}]

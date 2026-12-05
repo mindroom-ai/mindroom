@@ -12,8 +12,8 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.custom_tools.tool_payloads import custom_tool_payload
 from mindroom.llm.tool_search import arguments_object
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.context_scope import current_tool_call
 from mindroom.tool_system.dynamic_toolkits import search_definitions
-from mindroom.tool_system.invocation import current_tool_call
 from mindroom.tool_system.tool_access import (
     bm25_corpus_stats,
     bm25_query_groups,

@@ -9,11 +9,7 @@ from typing import TYPE_CHECKING, Protocol
 import nio
 
 from mindroom.background_tasks import create_background_task, retry_delay_seconds
-from mindroom.event_journal import (
-    EventKind,
-    IngestionRecordAdmission,
-    IngestionRecordDisposition,
-)
+from mindroom.event_journal.models import EventKind, IngestionRecordAdmission, IngestionRecordDisposition
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable

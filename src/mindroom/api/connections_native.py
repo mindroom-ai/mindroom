@@ -27,7 +27,8 @@ from mindroom.api.connections_session_cookie import (
     issue_connections_session,
 )
 from mindroom.matrix_openid import (
-    MatrixOpenIDToken,  # noqa: TC001 - Pydantic resolves postponed annotations at runtime.
+    MatrixOpenIDToken,
+    homeserver_binds_openid_audience,
 )
 from mindroom.oauth.providers import OAuthProviderError
 from mindroom.oauth.state import consume_opaque_oauth_state, issue_opaque_oauth_state
@@ -134,7 +135,7 @@ async def _require_native_sign_in(paths: RuntimePaths) -> None:
     """
     if not connections_sign_in_enabled(paths):
         raise HTTPException(403, connections_session.SIGN_IN_NOT_ALLOWED, headers=CONNECTIONS_HEADERS)
-    if not await connections_session.homeserver_binds_openid_audience(paths):
+    if not await homeserver_binds_openid_audience(paths):
         raise HTTPException(
             403,
             "Sign-in from the MindRoom app needs a homeserver that binds tokens",

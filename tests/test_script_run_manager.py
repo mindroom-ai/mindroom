@@ -26,6 +26,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig
 from mindroom.constants import RuntimePaths
 from mindroom.message_target import MessageTarget
+from mindroom.path_confinement import write_file_within_root
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.script_runs import launch_contract
 from mindroom.script_runs import manager as manager_module
@@ -2458,7 +2459,7 @@ def test_snapshot_cleanup_does_not_follow_parent_swap(
     outside_token = outside_run / "capability"
     outside_token.write_text("outside", encoding="utf-8")
     saved_run_dir = run_dir.with_name("run-race-saved")
-    original_stat = manager_module.os.stat
+    original_stat = os.stat
     swapped = False
 
     def swap_directory() -> None:
@@ -2477,7 +2478,7 @@ def test_snapshot_cleanup_does_not_follow_parent_swap(
             swap_directory()
         return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(manager_module.os, "stat", swap_before_descriptor_stat)
+    monkeypatch.setattr(os, "stat", swap_before_descriptor_stat)
 
     cleaned = manager_module._remove_snapshot(
         tmp_path,
@@ -2528,7 +2529,7 @@ async def test_partial_snapshot_cleanup_preserves_original_launch_error(
 ) -> None:
     """A token-write failure remains the launch error after partial snapshot cleanup."""
     manager, _backend, _client = _manager(tmp_path)
-    original_write = manager_module.write_file_within_root
+    original_write = write_file_within_root
     calls = 0
 
     def fail_token_write(root: Path, relative_path: Path, payload: bytes, **kwargs: object) -> None:

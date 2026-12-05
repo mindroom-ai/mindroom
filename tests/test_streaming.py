@@ -11,6 +11,7 @@ import asyncio
 import itertools
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -21,7 +22,7 @@ import pytest
 
 from mindroom import interactive
 from mindroom import streaming as streaming_mod
-from mindroom.cancellation import SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG, request_task_cancel
+from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, USER_STOP_CANCEL_MSG, request_task_cancel
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig
@@ -30,28 +31,36 @@ from mindroom.constants import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
 )
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolStarted
+from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, ToolExecution
 from mindroom.matrix import message_builder
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
+from mindroom.matrix.mentions import format_message_with_mentions
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
-from mindroom.reply_presentation import Presentation, Segment, after_restart, render_body
+from mindroom.reply_presentation import (
+    _RESTART_INTERRUPTED_RESPONSE_NOTE,
+    Presentation,
+    Segment,
+    after_restart,
+    render_body,
+)
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER as _PROGRESS_PLACEHOLDER
 from mindroom.streaming import (
-    _PROGRESS_PLACEHOLDER,
-    RESTART_INTERRUPTED_RESPONSE_NOTE,
     PausePresentationError,
     StreamCompletion,
     StreamingDeliveryError,
     StreamingLifecycleSuspensionError,
     StreamingPresentation,
     _StreamingResponse,
-    _tool_traces_match,
     send_streaming_response,
     stream_progress_edits,
 )
 from mindroom.timing import DispatchPipelineTiming
-from mindroom.tool_system.events import _TOOL_TRACE_KEY, StructuredStreamChunk, ToolTraceEntry
+from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry
+from mindroom.tool_system.events import tool_traces_match as _tool_traces_match
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.conftest import (
@@ -649,7 +658,7 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
 
     loop_thread_id = threading.get_ident()
     format_thread_ids: list[int] = []
-    original_format = streaming_mod.format_message_with_mentions
+    original_format = format_message_with_mentions
 
     def recording_format(
         config: Config,
@@ -1012,7 +1021,7 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
         if terminal == "error":
             message = "Provider failed"
             raise RuntimeError(message)
-        raise asyncio.CancelledError(SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG)
+        raise asyncio.CancelledError(_SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG)
         yield  # pragma: no cover
 
     with (
@@ -1035,7 +1044,7 @@ async def test_a_stream_cut_short_writes_no_ending_of_its_own(
         assert isinstance(raised.value, StreamingDeliveryError)
         assert str(raised.value.error) == "Provider failed"
     else:
-        assert raised.value.args == (SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG,)
+        assert raised.value.args == (_SYNC_RESTART_CANCEL_MSG if terminal == "restart" else USER_STOP_CANCEL_MSG,)
     assert gateway.ops == []
 
 
@@ -1132,7 +1141,7 @@ async def test_trace_only_progress_samples_the_clock_only_for_a_visible_body(con
         async with _progress_edits(config) as publish:
             await publish(StructuredStreamChunk(content=body))
             await gateway.wait_for_ops(1)
-            with patch("mindroom.streaming.time.time", wraps=streaming_mod.time.time) as clock:
+            with patch("mindroom.streaming.time.time", wraps=time.time) as clock:
                 await publish(StructuredStreamChunk(content=body, tool_trace=trace))
             assert clock.call_count == int(bool(body))
             if body:
@@ -1500,7 +1509,7 @@ _REPLAY_BASE = after_restart(
         ),
     ),
 )
-_RESUMED_PREFIX = f"🔧 `counter` [1]\n\nHalf of the report\n\n{RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n"
+_RESUMED_PREFIX = f"🔧 `counter` [1]\n\nHalf of the report\n\n{_RESTART_INTERRUPTED_RESPONSE_NOTE}\n\n"
 
 
 async def _run_resumed_stream(

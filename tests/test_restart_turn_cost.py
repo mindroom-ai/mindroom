@@ -43,7 +43,7 @@ from mindroom.delegation.cost import (
     subagent_cost_metadata,
 )
 from mindroom.delegation.state import CONTINUE_SUBAGENT, DelegationChild
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
 from mindroom.history.storage import new_scope_session
@@ -72,6 +72,7 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, register_background_runtime
+from mindroom.tool_system.tool_hooks import dispatch_external_tool_hooks
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.conftest import (
@@ -1678,7 +1679,7 @@ async def test_a_continuation_a_hook_refuses_still_reports_the_cut_short_turn_s_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A continuation that ends before its first run hands its caller what the turn the restart cut short cost."""
-    dispatch = delegation_hooks.dispatch_external_tool_hooks
+    dispatch = dispatch_external_tool_hooks
 
     async def refuse_continuations(**kwargs: Any) -> str | None:  # noqa: ANN401
         if kwargs["tool_name"] == CONTINUE_SUBAGENT and kwargs["before"]:

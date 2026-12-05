@@ -23,7 +23,6 @@ from mindroom.cli.doctor import (
     _check_providers,
     _classify_vertexai_claude_error,
     _endpoint_settings,
-    _endpoint_variables,
     _validate_provider_key,
     _validate_vertexai_claude_connection,
     doctor,
@@ -39,6 +38,7 @@ from mindroom.llm.errors import ProviderError, ProviderUnavailable
 from mindroom.providers import credentials as provider_credentials
 from mindroom.providers.anthropic import messages as claude_messages
 from mindroom.providers.key_checks import _RUNTIME_ENDPOINT_VARIABLES, PROVIDER_KEY_CHECKS, model_uses_probe_endpoint
+from mindroom.providers.key_checks import provider_endpoint_variables as _endpoint_variables
 from mindroom.providers.openai.build import ENDPOINT_VARIABLES
 from tests.providers.anthropic_family_support import ROUTE_CONFIGS, provider_for
 from tests.providers.golden_support import Wire

@@ -25,6 +25,7 @@ from structlog.testing import capture_logs
 
 from mindroom.api import config_lifecycle, connections, egress_credentials, egress_status, main, oauth
 from mindroom.api.connection_agents import build_connection_agent_target
+from mindroom.api.egress_credentials import egress_services_for_agent
 from mindroom.config.egress_broker import RESERVED_PLACEHOLDER_NAMES, RESERVED_PLACEHOLDER_PREFIXES, EgressService
 from mindroom.config.egress_presets import EGRESS_PRESETS
 from mindroom.config.main import Config
@@ -35,7 +36,7 @@ from mindroom.credentials.policy import RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY
 from mindroom.egress_broker import oauth_source, secrets
 from mindroom.egress_broker.agent_scope import egress_agent_scope
 from mindroom.egress_broker.audit import AuditLog, AuditRecord
-from mindroom.egress_broker.oauth_source import resolve_oauth_token
+from mindroom.egress_broker.oauth_source import resolve_oauth_token, shared_worker_oauth
 from mindroom.egress_broker.rules import EgressRules, route_request
 from mindroom.egress_broker.tokens import WorkerClaims
 from mindroom.egress_broker.user_services import (
@@ -906,7 +907,7 @@ def test_portal_state_reads_no_egress_state_while_the_broker_is_off(
     """Without a broker port the portal sends no egress rows and reads no egress store or scope directory."""
     _restart_with_env(egress_portal, MINDROOM_EGRESS_BROKER_PORT="off")
     services_read: list[object] = []
-    read_services = egress_status.effective_config
+    read_services = effective_config
     monkeypatch.setattr(
         egress_status,
         "effective_config",
@@ -1649,7 +1650,7 @@ def test_portal_routes_never_load_egress_oauth_status(
     portal = oauth_egress_portal
     client, headers = portal["client"], portal["headers"]["alice"]
     calls: list[str] = []
-    real = connections.egress_services_for_agent
+    real = egress_services_for_agent
 
     async def counted(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
         calls.append(args[1])
@@ -2615,7 +2616,7 @@ def test_an_unreadable_worker_backend_degrades_one_service_without_failing_the_p
     if failure == "unsupported backend":
         _restart_with_env(portal, MINDROOM_WORKER_BACKEND="no-such-backend")
     else:
-        real = egress_status.shared_worker_oauth
+        real = shared_worker_oauth
 
         def broken(provider: Any, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             if provider.requester_scoped_credentials:

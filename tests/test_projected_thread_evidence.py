@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     import nio
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 pytestmark = pytest.mark.asyncio
 

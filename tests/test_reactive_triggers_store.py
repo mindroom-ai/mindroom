@@ -33,16 +33,14 @@ from mindroom.dispatch_source import (
     source_kind_bypasses_coalescing,
     source_kind_from_content,
 )
-from mindroom.reactive_triggers import (
+from mindroom.reactive_triggers import store as trigger_store_module
+from mindroom.reactive_triggers.models import (
+    TRIGGER_ID_PATTERN,
     ExternalEventSourceSpec,
     FiringRecord,
     GitHubPRCheckpoint,
     GitHubPRSourceSpec,
-    ReactiveTriggerDuplicateError,
-    ReactiveTriggerLimitError,
     ReactiveTriggerRecord,
-    ReactiveTriggerStore,
-    ReactiveTriggerStoreError,
     RoomCursor,
     RoomMessageSourceSpec,
     ScriptCheckCheckpoint,
@@ -51,11 +49,16 @@ from mindroom.reactive_triggers import (
     ThreadTagSourceSpec,
     TriageSpec,
     TriggerEvent,
+    TriggerSourceSpec,
     TriggerTargetSpec,
     generate_trigger_id,
 )
-from mindroom.reactive_triggers import store as trigger_store_module
-from mindroom.reactive_triggers.models import TRIGGER_ID_PATTERN, TriggerSourceSpec
+from mindroom.reactive_triggers.store import (
+    ReactiveTriggerDuplicateError,
+    ReactiveTriggerLimitError,
+    ReactiveTriggerStore,
+    ReactiveTriggerStoreError,
+)
 from mindroom.sqlite_utils import ensure_delete_journal
 
 if TYPE_CHECKING:
@@ -839,7 +842,7 @@ def test_firing_state_transition_guards(tmp_path: Path) -> None:
     with pytest.raises(ReactiveTriggerStoreError, match="expected 'claimed'"):
         store.mark_delivery_retry(pending.id, "should fail", now=1000.0)
 
-    still_pending = store.get_firing(pending.id)
+    still_pending = store._get_firing(pending.id)
     assert still_pending is not None
     assert still_pending.status == "pending"
     assert still_pending.attempt_count == 0
@@ -853,7 +856,7 @@ def test_firing_state_transition_guards(tmp_path: Path) -> None:
     # Claimed firing: mark_triaged_no returns False and leaves row claimed
     assert store.claim_firing(pending.id, now=1000.0) == "claimed"
     assert store.mark_triaged_no(pending.id, reason="too late") is False
-    claimed = store.get_firing(pending.id)
+    claimed = store._get_firing(pending.id)
     assert claimed is not None
     assert claimed.status == "claimed"
     assert claimed.triage_reason is None
@@ -866,7 +869,7 @@ def test_firing_state_transition_guards(tmp_path: Path) -> None:
     with pytest.raises(ReactiveTriggerStoreError, match="expected 'claimed'"):
         store.mark_delivery_retry(pending.id, "after delivery", now=1004.0)
 
-    delivered = store.get_firing(pending.id)
+    delivered = store._get_firing(pending.id)
     assert delivered is not None
     assert delivered.status == "delivered"
     assert delivered.matrix_event_id == "$sent_ok"
@@ -887,14 +890,14 @@ def test_mark_skipped_transition_guards(tmp_path: Path) -> None:
 
     assert store.claim_firing(f_claimed.id, now=2000.0) == "claimed"
     assert store.mark_skipped(f_claimed.id, "owner left room") is True
-    skipped_claimed = store.get_firing(f_claimed.id)
+    skipped_claimed = store._get_firing(f_claimed.id)
     assert skipped_claimed is not None
     assert skipped_claimed.status == "skipped"
     assert skipped_claimed.error_message == "owner left room"
 
     assert store.mark_triaged_no(f_triaged.id, reason="noise") is True
     assert store.mark_skipped(f_triaged.id, "should not overwrite") is False
-    triaged = store.get_firing(f_triaged.id)
+    triaged = store._get_firing(f_triaged.id)
     assert triaged is not None
     assert triaged.status == "triaged_no"
 
@@ -1335,7 +1338,7 @@ def test_github_pr_checkpoint_terminal_claim_and_owner_quota(tmp_path: Path) -> 
     assert [r.trigger_id for r in store.list_triggers(source_type="github_pr", source_id="mindroom-ai/mindroom")] == [
         "gh_pr_42",
     ]
-    assert store.get_github_pr_checkpoint("gh_pr_42") == cp
+    assert store._get_github_pr_checkpoint("gh_pr_42") == cp
 
     second = rec.model_copy(update={"trigger_id": "gh_pr_43", "source": GitHubPRSourceSpec(repo="org/repo", number=43)})
     with pytest.raises(ReactiveTriggerLimitError, match="GitHub PR watch limit"):
@@ -1384,7 +1387,7 @@ def test_github_pr_checkpoint_terminal_claim_and_owner_quota(tmp_path: Path) -> 
         expected_rule_uid=wh_rec.rule_uid,
         poll_started_at=1500.0,
     )
-    preserved = store.get_github_pr_checkpoint("gh_pr_wh")
+    preserved = store._get_github_pr_checkpoint("gh_pr_wh")
     assert preserved is not None
     assert preserved.next_poll_at == 1505.0
 

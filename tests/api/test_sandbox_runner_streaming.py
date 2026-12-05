@@ -17,7 +17,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import mindroom.api.sandbox_runner as sandbox_runner_module
-from mindroom.api import sandbox_request_cancellation
+from mindroom import constants
+from mindroom.api import sandbox_protocol, sandbox_request_cancellation
 from mindroom.api.sandbox_runner_app import app as sandbox_runner_app
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.tool_jobs.control import job_owns_execution
@@ -329,13 +330,13 @@ def test_a_spawned_child_runs_a_job_request_as_part_of_that_job(monkeypatch: pyt
     monkeypatch.setattr(sandbox_runner_module, "_execute_prepared_request_inprocess", fake_execute)
     runtime_paths = resolve_primary_runtime_paths(process_env={})
     for run_as_job in (False, True):
-        envelope = sandbox_runner_module.sandbox_protocol.serialize_subprocess_envelope(
+        envelope = sandbox_protocol.serialize_subprocess_envelope(
             request=sandbox_runner_module.PreparedSandboxRunnerExecuteRequest(
                 tool_name="fake",
                 function_name="call",
                 run_as_job=run_as_job,
             ).model_dump(mode="json"),
-            runtime_paths=sandbox_runner_module.constants.serialize_runtime_paths(runtime_paths),
+            runtime_paths=constants.serialize_runtime_paths(runtime_paths),
             config_yaml="agents: {}\n",
         )
         sandbox_runner_module._run_subprocess_worker_payload(envelope, lambda _text: None)

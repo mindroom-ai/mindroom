@@ -14,10 +14,10 @@ from mindroom.prompt_templates import render_prompt_template
 from mindroom.timing import timed
 
 from ._backend import resolve_memory_backend
-from ._entrypoint_snapshots import stable_entrypoint_preamble
-from ._file_backend import append_agent_daily_file_memory
-from ._prompting import format_memories_as_context
-from ._shared import MemorySearchOutcome
+from .entrypoint_snapshots import stable_entrypoint_preamble
+from .file_backend import append_agent_daily_file_memory
+from .prompting import format_memories_as_context
+from .shared import MemorySearchOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -29,8 +29,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
     from ._backend import ResolvedMemoryBackend
-    from ._entrypoint_snapshots import ConversationRef
-    from ._shared import MemoryResult
+    from .entrypoint_snapshots import ConversationRef
+    from .shared import MemoryResult
 
 __all__ = [
     "MemoryPromptParts",

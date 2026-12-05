@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from mindroom.api.credentials_target import RequestCredentialsTarget
     from mindroom.config.egress_broker import EgressService
     from mindroom.egress_broker.secrets import OAuthAccess
-    from mindroom.oauth import OAuthProvider
+    from mindroom.oauth.providers import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = [

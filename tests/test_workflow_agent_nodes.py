@@ -24,11 +24,11 @@ import pytest_asyncio
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.approval import manager as approval_manager
 from mindroom.config.models import ModelPricing
-from mindroom.delegation import lifecycle as delegation_lifecycle
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
-from mindroom.event_journal import BackgroundApprovalDecision
+from mindroom.event_journal.approval_calls import BackgroundApprovalDecision
+from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.errors import ProviderError
 from mindroom.orchestration import workflow_runtime
 from mindroom.orchestration.workflow_runtime import WorkflowRuntimeLifecycle
@@ -40,11 +40,12 @@ from mindroom.tool_jobs import runtime as tool_job_runtime
 from mindroom.tool_jobs.client_cancel import conversation_jobs
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.publication import _jobs_state_content
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions, default_capability_denial_message
 from mindroom.workflow_runs import agent_nodes, peers
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module
+from mindroom.workflow_runs.agent_nodes import works as agent_nodes_works
 from mindroom.workflow_runs.graph import graph_rows
 from mindroom.workflow_runs.models import DispatchHandle, WorkflowNodeState, WorkflowRunState
 from mindroom.workflow_runs.store import SupersededAttemptError
@@ -123,7 +124,7 @@ async def test_inline_workflow_agent_inherits_silent_delivery(
     stack.context = replace(stack.context, source_kind=source_kind, silent=silent)
     stack.context.config.defaults.streaming.live_frames = True
     publish = MagicMock()
-    monkeypatch.setattr(delegation_lifecycle.subagent_frames, "publish", publish)
+    monkeypatch.setattr(subagent_frames, "publish", publish)
     stack.child_script(answer("done"))
 
     assert await stack.result("@0", "agent", _PROMPT) == "done"
@@ -176,7 +177,7 @@ async def test_workflow_agent_after_restart_restores_owning_jobs_silent_delivery
     assert stack.store.get_run(stack.run_id).attempt == 2
     stack.context.config.defaults.streaming.live_frames = True
     publish = MagicMock()
-    monkeypatch.setattr(delegation_lifecycle.subagent_frames, "publish", publish)
+    monkeypatch.setattr(subagent_frames, "publish", publish)
     stack.child_script(answer("done"))
 
     assert await stack.result("@0", "agent", _PROMPT) == "done"
@@ -855,7 +856,7 @@ async def test_a_stop_waits_for_all_its_agents_together_and_not_under_the_runs_l
     asked: dict[str, float] = {}
     polling = asyncio.Event()
     polled_states: list[tuple[set[str], bool]] = []
-    works = engine_module.works
+    works = agent_nodes_works
 
     async def ignored(job_id: str) -> None:
         asked.setdefault(job_id, clock())

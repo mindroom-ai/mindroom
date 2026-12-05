@@ -14,7 +14,6 @@ import yaml
 
 from mindroom import yaml_io
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
-from mindroom.thread_export import clear_thread_export_root
 from mindroom.thread_export import storage as thread_export_storage
 from mindroom.thread_export.models import ThreadExportRoom
 from mindroom.thread_export.storage import (
@@ -22,6 +21,7 @@ from mindroom.thread_export.storage import (
     _ROOT_MARKER_TEXT,
     _safe_path_segment,
     _UnsafeThreadExportPathError,
+    clear_thread_export_root,
     exported_content,
     prepare_export_root,
     reconcile_room_directories,
@@ -1151,7 +1151,7 @@ def test_written_thread_whose_file_cannot_be_checked_after_the_write_is_still_wr
             raise PermissionError(path)
         return real_stat(path, *args, **kwargs)
 
-    with patch.object(thread_export_storage.os, "stat", side_effect=stat_failing_for_the_thread):
+    with patch.object(os, "stat", side_effect=stat_failing_for_the_thread):
         written = write_thread_payload(
             output_dir,
             room,

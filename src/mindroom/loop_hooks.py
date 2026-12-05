@@ -44,7 +44,7 @@ from mindroom.history.types import HistoryScope
 from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBatchCall, ToolBeforeBatchContext, emit_tool_before_batch
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
-from mindroom.memory import stamp_entrypoint_snapshot
+from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
 from mindroom.participation_hook import participation_hook
 from mindroom.providers import registry as provider_registry
 from mindroom.skill_learning.capture import capture_final_request
@@ -55,7 +55,7 @@ from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -82,7 +82,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks import HookRegistry
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.skill_learning.capture import SkillReviewCapture
@@ -103,7 +103,7 @@ class HookTurn:
     ``checkpoints`` is off for a run that saves no checkpoint: a voice call's, and an approved run's resume, whose
     paused row is what settles it when it is cut short, unless a job runs it as its subagent.
     ``memory_copy`` is the file of the MEMORY.md copy this turn's system prompt holds
-    (``memory._entrypoint_snapshots``), None for a turn that sends none and for a resume, which may send a copy the
+    (``memory.entrypoint_snapshots``), None for a turn that sends none and for a resume, which may send a copy the
     file no longer holds.
     """
 
@@ -119,6 +119,7 @@ class HookTurn:
     memory_copy: Path | None = None
     history_inputs: HistoryPreparationInputs | None = None
     on_usage_updated: TurnProgressHook | None = None
+    on_login_fallback: Callable[[ModelSelected], None] | None = None
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
     execution_identity: ToolExecutionIdentity | None = None
@@ -202,10 +203,7 @@ def agent_loop_hooks(
     return replace(hooks, after_turn=(*hooks.after_turn, stamp_turn))
 
 
-def leader_loop_hooks(
-    built: BuiltTeam,
-    turn: HookTurn,
-) -> LoopHooks:
+def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     """Return the hooks of one team leader's turn or resume, from the built team's model, history settings, and jobs.
 
     The leader compacts in the team's scope. It has no participation gate, deferred tools, job definitions, or
@@ -362,6 +360,7 @@ def _loop_hooks(
             (ai_runtime.queued_notice_on_resume_entry(notice_text, steering=steering),) if queued_notices else ()
         ),
         on_usage_updated=turn.on_usage_updated,
+        on_login_fallback=turn.on_login_fallback,
         on_loop_end=(
             capture_final_request(skill_review_capture, model, model_name=turn.model_name, config=turn.config)
             if skill_review_capture is not None

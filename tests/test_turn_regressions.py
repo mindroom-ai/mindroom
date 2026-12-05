@@ -12,14 +12,16 @@ import pytest
 
 from mindroom import interactive
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner
-from mindroom.coalescing.gate import CoalescingGate, IngressAdmissionClosedError, LaneSlot, ReadyPendingEvent
-from mindroom.coalescing.ingress_lanes import ReceiptLaneKey
+from mindroom.coalescing.cleanup import ReadyPendingEvent
+from mindroom.coalescing.gate import CoalescingGate
+from mindroom.coalescing.ingress_lanes import LaneSlot, ReceiptLaneKey, _IngressAdmissionClosedError
 from mindroom.coalescing.ingress_ticket import IngressTicket
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
@@ -105,7 +107,7 @@ async def test_rejected_readiness_admission_releases_its_claim_once_readiness_en
     class RejectingGate:
         def submit_lane_slot(self, *_args: object, **_kwargs: object) -> None:
             msg = "closed"
-            raise IngressAdmissionClosedError(msg)
+            raise _IngressAdmissionClosedError(msg)
 
         def release_lane_slot(self, slot: LaneSlot) -> None:
             slot.released = True
@@ -117,7 +119,7 @@ async def test_rejected_readiness_admission_releases_its_claim_once_readiness_en
     ready_task = asyncio.create_task(ready())
     await asyncio.sleep(0)
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         ticket.admit_ready(
             CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost")),
             ready_task,
@@ -153,7 +155,7 @@ async def test_rejected_readiness_admission_cancelled_before_its_first_step_rele
     ticket = IngressTicket(gate=gate, slot=slot, turn_store=MagicMock(), claim=claim)
     ready_task = asyncio.create_task(ready())
 
-    with pytest.raises(IngressAdmissionClosedError):
+    with pytest.raises(_IngressAdmissionClosedError):
         ticket.admit_ready(
             CoalescingKey("!room:localhost", "$thread:localhost", RequesterCoalescingOwner("@user:localhost")),
             ready_task,
@@ -194,7 +196,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
 
     room = MagicMock()
     room.room_id = "!test:localhost"
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -292,7 +294,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
 
 async def _assert_interactive_turn_aliases(
     bot: AgentBot,
-    selection: interactive.InteractiveSelection,
+    selection: InteractiveSelection,
     selection_event_id: str,
 ) -> None:
     """Assert that question and selection IDs resolve to one canonical turn."""

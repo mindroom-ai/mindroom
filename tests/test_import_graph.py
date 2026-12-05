@@ -63,7 +63,6 @@ _CONFIG_RUNTIME_ROOTS = (
     "mindroom.delegation.personas",
     "mindroom.providers.registry",
     "mindroom.tool_system.agent_tools",
-    "mindroom.tool_system.catalog",
     "mindroom.tool_system.plugin_imports",
     "mindroom.tool_system.plugins",
     "mindroom.tool_system.registry",
@@ -154,7 +153,6 @@ _ALLOWED_THIRD_PARTY_ROOTS: dict[str, frozenset[str]] = {
     ),
     "mindroom.tool_system.settings": _CONFIG_LAYER_ROOTS,
     "mindroom.tool_system.metadata": _REGISTRY_ROOTS,
-    "mindroom.tool_system.catalog": _REGISTRY_ROOTS,
     "mindroom.tool_system.registration": _CONFIG_LAYER_ROOTS,
     # Plugins import their entry points without Agno: the registry footprint plus the OAuth helpers' clients
     # (authlib, requests, and the httpx transport tree), toolkit schema generation (docstring_parser),
@@ -427,11 +425,11 @@ print(json.dumps({"exports": module.__all__, "loaded": loaded}))
     }
 
 
-def test_builtin_tool_manifest_does_not_import_runtime_catalog() -> None:
-    """Built-in registration may write registry state without loading catalog behavior."""
+def test_builtin_tool_manifest_does_not_import_tool_metadata() -> None:
+    """Built-in registration may write registry state without loading runtime metadata."""
     _assert_probe_clean(
         "mindroom.tools",
-        ("mindroom.tool_system.catalog", "mindroom.tool_system.metadata"),
+        ("mindroom.tool_system.metadata",),
     )
 
 

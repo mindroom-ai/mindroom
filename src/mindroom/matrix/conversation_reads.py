@@ -33,14 +33,9 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.event_journal import (
-        ConversationCursor,
-        ConversationPage,
-        ConversationReadView,
-        RoomPage,
-        VisibleMessage,
-    )
+    from mindroom.event_journal.models import ConversationCursor, ConversationPage, RoomPage, VisibleMessage
     from mindroom.event_journal.reads import ThreadActivity
+    from mindroom.event_journal.views import ConversationReadView
     from mindroom.matrix.conversation_hydration import ConversationHydrator
 
 __all__ = [

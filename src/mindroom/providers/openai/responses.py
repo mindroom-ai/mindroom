@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ENCRYPTED_REPLAY_REJECTED, InvalidRequest, ProviderError, RateLimited
@@ -23,7 +24,16 @@ from mindroom.providers.openai.adapter_common import (
     with_large_fields_untyped,
 )
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
-from mindroom.providers.openai.codex_auth import codex_account_id, codex_session_headers
+from mindroom.providers.openai.codex_auth import (
+    CODEX_BASE_URL,
+    borrow_user_codex_key,
+    codex_account_id,
+    codex_login_owner,
+    codex_session_headers,
+    delete_codex_auth,
+    login_required_error,
+    without_codex_auth_headers,
+)
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
     responses_body_parts,
@@ -47,10 +57,11 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from openai import AsyncOpenAI
 
+    from mindroom.credentials.manager import CredentialsManager
     from mindroom.llm.provider import (
         Capabilities,
         ModelIdentity,
@@ -85,6 +96,41 @@ _NON_CONTEXT_FIELDS = frozenset(
 )
 
 
+class _RetryCodexLoginError(Exception):
+    """Codex refused the access token before streaming, but the user has a replacement to try."""
+
+
+async def _handle_codex_rejection(
+    error: Exception,
+    client: AsyncOpenAI,
+    codex_home: str,
+    *,
+    refresh_login: bool,
+    credentials_manager: CredentialsManager | None,
+) -> None:
+    from openai import AuthenticationError  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if not isinstance(error, AuthenticationError) or not str(error.request.url).startswith(f"{CODEX_BASE_URL}/"):
+        return
+    token = client.api_key
+    if refresh_login:
+        # An access token can be rejected before its local expiry; the refresh token may still work.
+        await asyncio.to_thread(
+            borrow_user_codex_key,
+            codex_home,
+            rejected_access_token=token,
+            credentials_manager=credentials_manager,
+        )
+        raise _RetryCodexLoginError from None
+    if await asyncio.to_thread(
+        delete_codex_auth,
+        Path(codex_home),
+        rejected_access_token=token,
+        credentials_manager=credentials_manager,
+    ):
+        raise login_required_error() from None
+
+
 def recover_sticky_replay(
     wire: ResponsesWire,
     settings: ResponsesSettings,
@@ -115,6 +161,20 @@ class ResponsesAdapter:
     wire: ResponsesWire
     settings: ResponsesSettings
     clients: SDKClients
+    codex_credentials_manager: CredentialsManager | None = None
+    client_owner: Callable[[AsyncOpenAI], str | None] | None = None
+
+    @property
+    def _personal_codex(self) -> bool:
+        return self.wire.route == "codex" and self.settings.auth_scope == "user"
+
+    def _planned_encrypted_owner(self) -> str | None:
+        if not self._personal_codex:
+            return None
+        return codex_login_owner(
+            codex_home=self.settings.codex_home,
+            credentials_manager=self.codex_credentials_manager,
+        )
 
     @property
     def native_history_route(self) -> NativeHistoryRoute:
@@ -134,16 +194,30 @@ class ResponsesAdapter:
     def _routing_headers(self, defaults: Mapping[str, Any] | None = None) -> dict[str, str]:
         settings = self.settings
         session = {}
+        account = None
         if self.wire.route == "codex":
             if settings.session_id:
                 session = codex_session_headers(settings.session_id)
             if (
                 defaults is None
-                and "default_headers" not in (settings.client_params or {})
-                and (account := codex_account_id(codex_home=settings.codex_home)) is not None
+                and settings.has_codex_home
+                and (self._personal_codex or "default_headers" not in (settings.client_params or {}))
             ):
-                session["ChatGPT-Account-ID"] = account
-        return settings.routing_headers(defaults=defaults, session=session)
+                account = codex_account_id(
+                    codex_home=settings.codex_home,
+                    credentials_manager=self.codex_credentials_manager,
+                )
+                if account is not None:
+                    session["ChatGPT-Account-ID"] = account
+        headers = settings.routing_headers(defaults=defaults, session=session)
+        if self._personal_codex:
+            # Authored request headers cannot route a personal request to a different account.
+            headers.pop("chatgpt-account-id", None)
+            if defaults is not None:
+                account = merge_headers(defaults).get("ChatGPT-Account-ID")
+            if account:
+                headers["chatgpt-account-id"] = account
+        return headers
 
     def _cache_route_key(self, headers: Mapping[str, str]) -> str:
         return v2_digest(
@@ -195,6 +269,7 @@ class ResponsesAdapter:
             model_id=self.identity.id,
             endpoint=self.identity.endpoint,
             history_generation=history_generation,
+            protocol=self._planned_encrypted_owner(),
         )
         return NativeCompactionReplay(route=route, threshold=threshold)
 
@@ -206,7 +281,20 @@ class ResponsesAdapter:
         that cannot be read is sent as the media fallback's note, so it counts the media allowance instead.
         """
         counter, scope = self.token_counter, self.wire.reset_scope
-        size = partial(route_request_tokens, counter, request, start, self._parts, reset_scope=scope)
+        encrypted_owner = self._planned_encrypted_owner()
+        media_messages = None
+        if self.wire.route == "codex" and request.native_compaction is not None:
+            suffix = replace(request, messages=request.messages[start:]) if start else request
+            media_messages = request_replay(self.wire, suffix, encrypted_owner=encrypted_owner).history
+        size = partial(
+            route_request_tokens,
+            counter,
+            request,
+            start,
+            partial(self._parts, encrypted_owner=encrypted_owner),
+            reset_scope=scope,
+            media_messages=media_messages,
+        )
         if not responses_replay_uses_visual_tokens(self.identity.id):
             return size()
         try:
@@ -222,12 +310,13 @@ class ResponsesAdapter:
             # The server prepends hidden conversation history even during portable replay.
             return None
         cache_route_key = self.cache_route_key
+        encrypted_owner = self._planned_encrypted_owner()
         if (
             not request.portable_replay
             and self.settings.has_body_overrides(("previous_response_id",))
             and (
                 self.settings.effective_body_field("previous_response_id")
-                or self._possible_replay(request).previous_response_id
+                or self._possible_replay(request, encrypted_owner=encrypted_owner).previous_response_id
             )
         ):
             # An authored continuation can point outside the typed history or detach a typed history suffix.
@@ -240,25 +329,26 @@ class ResponsesAdapter:
                 body["context_management"] = self.settings.effective_body_field("context_management")
             else:
                 body.pop("context_management", None)
+        flags = (
+            request.native_compaction.route if request.native_compaction is not None else None,
+            self.wire.explicit_breakpoint and self.settings.cache_system_prompt and request.overrides.prompt_cache,
+            request.strip_encrypted_replay,
+        )
         return wire_context_key(
             cache_route_key=cache_route_key,
             body={key: value for key, value in body.items() if key not in _NON_CONTEXT_FIELDS},
             request=request,
-            flags=(
-                request.native_compaction.route if request.native_compaction is not None else None,
-                self.wire.explicit_breakpoint and self.settings.cache_system_prompt and request.overrides.prompt_cache,
-                request.strip_encrypted_replay,
-            ),
+            flags=flags if encrypted_owner is None else (*flags, encrypted_owner),
         )
 
-    def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
+    def _parts(self, request: ModelRequest, start: int, parts: RequestParts, *, encrypted_owner: str | None) -> None:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
-        original = self._possible_replay(request)
+        original = self._possible_replay(request, encrypted_owner=encrypted_owner)
         rendered = replace(request, portable_replay=True, compact_on_demand=False)
         if start:
             rendered = replace(rendered, messages=request.messages[start:])
-        kwargs, replay = self._request_args(rendered)
+        kwargs, replay = self._request_args(rendered, encrypted_owner=encrypted_owner)
         responses_body_parts(
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             replay.history,
@@ -268,10 +358,10 @@ class ResponsesAdapter:
             static=not start,
         )
 
-    def _possible_replay(self, request: ModelRequest) -> ResponsesReplay:
+    def _possible_replay(self, request: ModelRequest, *, encrypted_owner: str | None) -> ResponsesReplay:
         # A bound route may still chain and carry server-side reasoning into the context. Only dispatch reads it.
         route = None if has_bound_request_headers() else self.cache_route_key
-        return request_replay(self.wire, request, cache_route_key=route)
+        return request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""
@@ -284,8 +374,14 @@ class ResponsesAdapter:
             failure.code = ENCRYPTED_REPLAY_REJECTED
         return failure
 
-    def _request_args(self, request: ModelRequest, route: str | None = None) -> tuple[dict[str, Any], ResponsesReplay]:
-        replay = request_replay(self.wire, request, cache_route_key=route)
+    def _request_args(
+        self,
+        request: ModelRequest,
+        route: str | None = None,
+        *,
+        encrypted_owner: str | None,
+    ) -> tuple[dict[str, Any], ResponsesReplay]:
+        replay = request_replay(self.wire, request, cache_route_key=route, encrypted_owner=encrypted_owner)
         return self._request_kwargs(request, replay), replay
 
     def _request_kwargs(self, request: ModelRequest, replay: ResponsesReplay | None = None) -> dict[str, Any]:
@@ -322,19 +418,39 @@ class ResponsesAdapter:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Responses request and yield its deltas, usage, and finished turn."""
+        codex = self.wire.route == "codex"
+        # Keep the original cache partition for the warm-cache guard, including across a forced refresh.
+        static = await asyncio.to_thread(self._routing_headers) if codex else self._routing_headers()
+        for refresh_login in (True, False):
+            try:
+                stream = self._stream_once(request, static, refresh_login=refresh_login)
+                async with closing_async_stream(stream):
+                    async for event in stream:
+                        yield event
+            except _RetryCodexLoginError:
+                continue
+            else:
+                return
+
+    async def _stream_once(  # noqa: C901 - keep SDK error normalization and recovery at the request boundary
+        self,
+        request: ModelRequest,
+        static: Mapping[str, str],
+        *,
+        refresh_login: bool,
+    ) -> AsyncIterator[StreamEvent]:
         if request.compact_on_demand and not self.capabilities.native_compaction_on_demand:
             msg = "This Responses route does not support on-demand compaction."
             raise ValueError(msg)
         timer = TurnTimer()
         _, injected = apply_request_headers({})
-        codex = self.wire.route == "codex"
-        # Read the on-disk account before borrowing: the borrow may refresh or pick up a new login.
-        static = await asyncio.to_thread(self._routing_headers) if codex else self._routing_headers()
-        replay, kwargs = None, {}
+        replay, kwargs, client = None, {}, None
         try:
             client = await self.clients.client()
             headers = self._routing_headers(client.default_headers)
-            headers |= non_secret_routing_headers(injected, dynamic=True, tracked=headers)
+            encrypted_owner = self.client_owner(client) if self.client_owner is not None else None
+            routing_injected = without_codex_auth_headers(injected) if self._personal_codex else injected
+            headers |= non_secret_routing_headers(routing_injected, dynamic=True, tracked=headers)
             dispatched = self._cache_route_key(headers)
             cache_routing = cache_route_stamp(
                 self._cache_route_key(static),
@@ -342,11 +458,18 @@ class ResponsesAdapter:
                 warm_only=request.overrides.warm_cache_only,
             )
             # The Codex login can change during a stream, so keep its actual route even if unchanged.
-            if codex:
+            if self.wire.route == "codex":
                 cache_routing = dispatched
-            kwargs, replay = await asyncio.to_thread(self._request_args, request, dispatched)
+            kwargs, replay = await asyncio.to_thread(
+                self._request_args,
+                request,
+                dispatched,
+                encrypted_owner=encrypted_owner,
+            )
             if injected:
                 kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
+            if self._personal_codex and (extra := without_codex_auth_headers(kwargs.pop("extra_headers", None))):
+                kwargs["extra_headers"] = extra
             accumulator = ResponsesStream(
                 provider=self.identity.provider,
                 store=request_store(self.wire, request),
@@ -355,6 +478,7 @@ class ResponsesAdapter:
                 compact_on_demand=request.compact_on_demand,
                 conversation_digest=await asyncio.to_thread(conversation_digest, request.messages),
                 encrypted_replay_reset=self.wire.reset_scope if request.strip_encrypted_replay else None,
+                encrypted_owner=encrypted_owner,
             )
             await request.on_send(sdk_request_body(kwargs, SDK_OPTION_KEYS))
             events = self._streamed(client, kwargs, accumulator, timer)
@@ -362,6 +486,15 @@ class ResponsesAdapter:
                 async for event in events:
                     yield event
         except sdk_failures() as error:
+            home = self.settings.codex_home
+            if client is not None and home is not None and self._personal_codex:
+                await _handle_codex_rejection(
+                    error,
+                    client,
+                    home,
+                    refresh_login=refresh_login,
+                    credentials_manager=self.codex_credentials_manager,
+                )
             failure = self._marked(
                 provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint),
             )
@@ -374,7 +507,7 @@ class ResponsesAdapter:
                     provider=self.identity.provider,
                     endpoint=self.identity.endpoint,
                 )
-            raise failure from error
+            raise failure from (None if self.settings.auth_scope == "user" else error)
         except ProviderError as failure:
             # A response that failed in its stream raises its own error (``ResponsesStream.add``).
             self._marked(failure)

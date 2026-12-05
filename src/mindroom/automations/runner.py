@@ -37,13 +37,17 @@ from mindroom.constants import (
     SKIP_MENTIONS_KEY,
     primary_records_dir,
 )
-from mindroom.entity_resolution import mindroom_user_id
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import get_room_members
 from mindroom.matrix.personal_room_store import personal_room_record_path, read_personal_room
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import resolve_room_id
-from mindroom.requester_identity import agent_instances, is_human_requester_id, resolve_human_requester_alias
+from mindroom.requester_identity import (
+    agent_instances,
+    is_human_requester_id,
+    mindroom_user_id,
+    resolve_human_requester_alias,
+)
 from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.thread_tags import RESOLVED_THREAD_TAG, set_thread_tag

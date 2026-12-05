@@ -162,7 +162,7 @@ class FrameAXContext:
     allowed_bids: set[int] | None
 
 
-def is_luhn_valid(digits: str) -> bool:
+def _is_luhn_valid(digits: str) -> bool:
     """Return whether a 13-19 digit string passes the Luhn checksum and is not all zeroes."""
     if not digits.isdigit() or not 13 <= len(digits) <= 19 or set(digits) == {"0"}:
         return False
@@ -180,7 +180,7 @@ def is_luhn_valid(digits: str) -> bool:
 def _redact_card_match(match: re.Match[str]) -> str:
     candidate = match.group(0)
     digits = "".join(ch for ch in candidate if ch.isdigit())
-    return REDACTED_VALUE if is_luhn_valid(digits) else candidate
+    return REDACTED_VALUE if _is_luhn_valid(digits) else candidate
 
 
 def redact_secrets(text: str) -> str:
@@ -548,7 +548,6 @@ __all__ = [
     "extract_ax_elements",
     "format_dialog_snapshot_text",
     "format_snapshot_element_line",
-    "is_luhn_valid",
     "is_sensitive_field",
     "redact_secrets",
 ]

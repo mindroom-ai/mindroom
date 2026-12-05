@@ -22,8 +22,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from mindroom.constants import RuntimePaths, resolve_primary_runtime_paths
-from mindroom.tool_system.catalog import ToolStatus, builtin_tool_registry, get_tool_by_name
+from mindroom.tool_system.declarations import ToolStatus
 from mindroom.tool_system.dependencies import _pip_name_to_import, check_deps_installed
+from mindroom.tool_system.metadata import get_tool_by_name
+from mindroom.tool_system.registry import builtin_tool_registry
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = Path(__file__).resolve()

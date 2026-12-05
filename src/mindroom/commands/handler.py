@@ -57,7 +57,7 @@ from mindroom.tool_jobs.client_cancel import (
     jobs_listing,
     person_may_cancel,
 )
-from mindroom.tool_jobs.runtime import get_background_runtime
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import build_requester_execution_identity

@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING
 import nio
 from aiohttp import ClientError
 
-from mindroom.matrix.device_identity import PinnedMatrixDevice
-
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from nio.crypto import OlmDevice
+
+    from mindroom.matrix.device_identity import PinnedMatrixDevice
 
 
 class OlmToDeviceError(RuntimeError):
@@ -114,7 +114,6 @@ def authenticated_sender_matches(
 
 __all__ = [
     "OlmToDeviceError",
-    "PinnedMatrixDevice",
     "authenticated_sender_is_current",
     "authenticated_sender_matches",
     "resolve_pinned_device",

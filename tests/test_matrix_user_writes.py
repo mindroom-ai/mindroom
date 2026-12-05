@@ -27,11 +27,8 @@ from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.user_masquerade import create_user_masquerade_client
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, ResponsePausedForApproval
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    register_tool_runtime_media_attachment,
-    tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from tests.approval_continuation_helpers import approval_continuation, decided_calls
 from tests.conftest import install_model_providers, make_turn_context
 from tests.delegation_helpers import approval_calls_for, approval_executor

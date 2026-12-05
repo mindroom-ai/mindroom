@@ -18,8 +18,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from uuid import UUID
 
-    from mindroom.event_journal import EventJournalStore, PrincipalStore
     from mindroom.event_journal.backend import Transaction
+    from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 
 USER = "@alice:localhost"
 

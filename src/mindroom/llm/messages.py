@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mindroom.llm.media import Audio, File, Image, Video
-from mindroom.llm.message_meta import EMPTY_META, UNSET, InvalidStamp, MessageMeta, ModelProvenance, Unset
+from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.usage import MessageMetrics
 from mindroom.logging_config import get_logger
 
@@ -414,16 +414,10 @@ def stored_tool_call(call_id: str, name: str | None, arguments: str) -> dict[str
 
 
 __all__ = [
-    "EMPTY_META",
     "MEDIA_FOLLOW_UP_TEXT",
     "PRUNED_MEDIA_FOLLOW_UP_TEXT",
-    "UNSET",
-    "InvalidStamp",
     "Message",
-    "MessageMeta",
-    "ModelProvenance",
     "ToolResultView",
-    "Unset",
     "included_in_summary_input",
     "is_consumable_runtime_event",
     "is_continuation_notice",

@@ -33,12 +33,12 @@ from mindroom.api.credentials_target import (
     save_credentials_for_target,
     target_reads_service_from,
 )
-from mindroom.credentials.manager import validate_service_name
 from mindroom.credentials.policy import (
     is_egress_broker_service,
     is_oauth_client_config_service,
     is_oauth_token_service,
 )
+from mindroom.credentials.service_names import validate_service_name
 from mindroom.credentials.sync import canonical_provider_service, resolve_provider_service_api_key
 from mindroom.embeddings.embedder_health import handle_embedder_credential_change
 from mindroom.embeddings.factory import embedder_client_signature

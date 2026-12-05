@@ -9,7 +9,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mindroom.event_journal import DeliveryStage, EventClass, EventKind, InboundEvent
+from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_store import TurnClaim
@@ -18,7 +19,7 @@ from tests.reply_turn_helpers import runner_for
 from tests.test_turn_store import _in_room, _store
 
 if TYPE_CHECKING:
-    from mindroom.event_journal import EventJournalStore
+    from mindroom.event_journal.store import EventJournalStore
 
 ROOM = "!departed:localhost"
 

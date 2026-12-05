@@ -9,6 +9,7 @@ import pytest
 
 from mindroom.api import config_lifecycle
 from mindroom.api import main as api_main
+from mindroom.api.app_state import app_state
 from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
 from mindroom.constants import SOURCE_KIND_KEY
@@ -115,7 +116,7 @@ async def test_trigger_posted_and_answered_by_target_without_owner(tmp_path: Pat
 
     try:
         coordinator.bind_if_ready(config, {"code": target_bot})
-        runtime = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+        runtime = app_state(api_main.app).external_trigger_runtime
         assert runtime is not None
         poster = runtime.target_bot("code")
         assert poster is target_bot
@@ -159,12 +160,12 @@ def test_runtime_coordinator_leaves_delivery_unavailable_until_the_bots_run_the_
     coordinator = ExternalTriggerRuntimeCoordinator()
     try:
         coordinator.bind_if_ready(running_config, bots)
-        assert config_lifecycle.app_state(api_main.app).external_trigger_runtime is None
+        assert app_state(api_main.app).external_trigger_runtime is None
 
         snapshot = config_lifecycle.require_api_state(api_main.app).snapshot
         assert snapshot.runtime_config is not None
         coordinator.bind_if_ready(snapshot.runtime_config, bots)
-        runtime = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+        runtime = app_state(api_main.app).external_trigger_runtime
         assert runtime is not None
         assert runtime.config_generation == snapshot.generation
     finally:

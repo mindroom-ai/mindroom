@@ -27,12 +27,12 @@ from mindroom.history.storage import (
     remove_runs_answering,
     set_force_compaction,
     set_pending_idle_compaction,
-    with_force_compaction,
 )
 from mindroom.history.types import (
     HistoryScope,
     PendingIdleCompaction,
     history_scope_state_from_metadata,
+    with_force_compaction,
     with_pending_idle_compaction,
 )
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord

@@ -118,7 +118,8 @@ from mindroom.requester_identity import (
 )
 from mindroom.thread_tags import ThreadTagsError, normalize_tag_name
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.invocation import DETACHED_SESSION_ID, current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.tool_system.runtime_context import require_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.tools.native_helpers import validate_action_params

@@ -12,9 +12,9 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.memory._backend import resolve_memory_backend
-from mindroom.memory._file_backend import FileMemoryBackend
 from mindroom.memory._mem0_backend import Mem0MemoryBackend
-from mindroom.memory._shared import MemoryNotFoundError
+from mindroom.memory.file_backend import FileMemoryBackend
+from mindroom.memory.shared import MemoryNotFoundError
 from tests.conftest import bind_runtime_paths, runtime_paths_for
 from tests.memory_test_support import FakeMem0ScopedMemory, MockTeamConfig, fake_mem0_stores
 

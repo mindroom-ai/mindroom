@@ -6,7 +6,7 @@ import errno
 import io
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
@@ -115,7 +115,7 @@ def test_safe_dump_forwards_pyyaml_options() -> None:
     data = {"outer": {"message": "a deliberately long value"}}
     expected = yaml.dump(
         data,
-        Dumper=yaml_io._SAFE_DUMPER,
+        Dumper=yaml.CSafeDumper if yaml.__with_libyaml__ else yaml.SafeDumper,
         explicit_start=True,
         indent=4,
         width=20,
@@ -217,7 +217,7 @@ def test_write_text_atomic_leaves_no_temp_file_when_writing_it_fails(
     def fail_fsync(_fd: int) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(yaml_io.os, "fsync", fail_fsync)
+    monkeypatch.setattr(os, "fsync", fail_fsync)
 
     with pytest.raises(OSError, match="No space left"):
         yaml_io.write_text_atomic(path, "new\n", copy_when_rename_fails=True)
@@ -236,9 +236,16 @@ def test_write_text_atomic_creates_a_missing_file_readable_only_by_its_owner(tmp
     assert path.stat().st_mode & 0o777 == 0o600
 
 
-def test_prefers_libyaml_classes_when_available() -> None:
+def test_prefers_libyaml_classes_when_available(monkeypatch: pytest.MonkeyPatch) -> None:
     """When PyYAML was built with libyaml, the C classes must be selected."""
     if not getattr(yaml, "__with_libyaml__", False):
         pytest.skip("PyYAML built without libyaml")
-    assert yaml_io.SafeLoader is yaml.CSafeLoader
-    assert yaml_io._SAFE_DUMPER is yaml.CSafeDumper
+    assert issubclass(yaml_io.SafeLoader, yaml.CSafeLoader)
+    dump = yaml.dump
+
+    def verify_dumper(*args: Any, **kwargs: Any) -> str:  # noqa: ANN401 - forwards PyYAML arguments
+        assert kwargs["Dumper"] is yaml.CSafeDumper
+        return dump(*args, **kwargs)
+
+    monkeypatch.setattr(yaml, "dump", verify_dumper)
+    assert yaml_io.safe_dump({"key": "value"}) == "key: value\n"

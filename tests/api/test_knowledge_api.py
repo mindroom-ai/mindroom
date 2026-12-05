@@ -18,8 +18,9 @@ from starlette.requests import Request
 
 import mindroom.knowledge.registry as knowledge_registry
 from mindroom import constants
-from mindroom.api import config_lifecycle, main
 from mindroom.api import knowledge as knowledge_api
+from mindroom.api import main
+from mindroom.api.app_state import app_state
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
 from mindroom.knowledge import refresh_runner
@@ -41,6 +42,7 @@ from mindroom.knowledge.registry import (
     resolve_published_index_key,
 )
 from mindroom.knowledge.status import get_knowledge_index_status
+from mindroom.runtime_resolution import shared_knowledge_path
 from tests.api.conftest import publish_api_config
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.knowledge_test_support import seed_collection
@@ -149,7 +151,7 @@ def _bound_scheduler(client: TestClient) -> _RecordingRefreshScheduler:
     """Return the recording scheduler the test client's runtime lends the knowledge API."""
     return cast(
         "_RecordingRefreshScheduler",
-        config_lifecycle.app_state(client.app).runtime.knowledge_refresh_scheduler,
+        app_state(client.app).runtime.knowledge_refresh_scheduler,
     )
 
 
@@ -624,7 +626,7 @@ def test_knowledge_files_use_the_checked_root_instead_of_resolving_it_again(
     docs.mkdir(parents=True)
     (docs / "own.md").write_text("own notes", encoding="utf-8")
     publish_api_config(client.app, _knowledge_config(docs))
-    checked = knowledge_api.shared_knowledge_path
+    checked = shared_knowledge_path
 
     def check_then_swap(raw_path: str, runtime_paths: RuntimePaths) -> Path:
         root = checked(raw_path, runtime_paths)

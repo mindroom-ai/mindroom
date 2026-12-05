@@ -24,14 +24,15 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import computers, config_lifecycle
 from mindroom.api import main as api_main
 from mindroom.api import workers as workers_api
-from mindroom.api.app_state import ensure_app_state
+from mindroom.api.app_state import app_state, ensure_app_state
 from mindroom.api.computers import router
 from mindroom.constants import resolve_runtime_paths
 from mindroom.orchestration.computer_runtime import ComputerRuntimeCoordinator
 from mindroom.origins import allowed_client_origins
 from mindroom.runtime_env_policy import COMPUTER_ALLOWED_ORIGINS_ENV
+from mindroom.worker_computer.client import computer_request
 from mindroom.worker_computer.protocol import BrowserSession, ComputerStatus
-from mindroom.worker_computer.sessions import ComputerError, ComputerSessionStore
+from mindroom.worker_computer.sessions import ComputerError, ComputerSession, ComputerSessionStore, ComputerTarget
 from mindroom.workers.backend import WorkerBackend
 from mindroom.workers.models import WorkerHandle, WorkerMaintenanceResult
 from tests.computer_helpers import ComputerPeer, authorized_target, computer_app
@@ -128,7 +129,7 @@ def test_authorization_transport_failure_is_sanitized_and_revokes_session(
     path = "/api/computers/sessions/" + session["session_id"]
     headers = {"Authorization": "Bearer " + session["session_token"]}
     ticket = client.post(path + "/stream-ticket", headers=headers).json()["ticket"]
-    state = config_lifecycle.app_state(app)
+    state = app_state(app)
     assert state.computer_runtime is not None
     state.computer_runtime = (
         None
@@ -180,7 +181,7 @@ def test_active_stream_authorization_transport_failure_revokes_control(
     ) as websocket:
         assert websocket.receive_bytes() == b"screen"
         assert client.post(path + "/control", headers=headers, json={"action": "take"}).json()["mode"] == "control"
-        state = config_lifecycle.app_state(app)
+        state = app_state(app)
         assert state.computer_runtime is not None
         state.computer_runtime = replace(
             state.computer_runtime,
@@ -316,7 +317,7 @@ def test_stream_fails_closed_before_upgrade(gateway: Gateway, failure: str) -> N
     elif failure == "expired":
         peer.now += 31
     elif failure == "generation":
-        state = config_lifecycle.app_state(app)
+        state = app_state(app)
         state.computer_sessions.get(session["session_id"]).generation = "stale"
     else:
         config_lifecycle.require_api_state(app).snapshot.generation += 1
@@ -501,7 +502,7 @@ def test_revoking_a_session_closes_its_stream_during_a_running_recheck(
     checked_status = computers._checked_status
     calls = 0
 
-    async def hang_periodic_check(connection: WebSocket, session: computers.ComputerSession) -> object:
+    async def hang_periodic_check(connection: WebSocket, session: ComputerSession) -> object:
         nonlocal calls
         calls += 1
         if calls <= 2:  # stream ticket and stream upgrade
@@ -599,7 +600,7 @@ def test_orchestrator_unbind_revokes_active_stream(gateway: Gateway, monkeypatch
         assert client.portal is not None
         client.portal.call(coordinator.unbind)
         # The sessions close at once, not only once the stream's maintenance notices the runtime is gone.
-        sessions = config_lifecycle.app_state(app).computer_sessions
+        sessions = app_state(app).computer_sessions
         assert sessions is not None
         with pytest.raises(ComputerError):
             sessions.get(session["session_id"])
@@ -857,7 +858,7 @@ async def test_background_maintenance_snapshots_computers_on_owning_loop(
     actions: list[str] = []
     stop = asyncio.Event()
     async with app.router.lifespan_context(app):
-        store = config_lifecycle.app_state(app).computer_sessions
+        store = app_state(app).computer_sessions
         assert store is not None
         session = store.create(authorized_target())
         session.stream = asyncio.Event()
@@ -906,7 +907,7 @@ async def test_delayed_take_revocation_drains_compensation(  # noqa: PLR0915 - d
     peer = ComputerPeer()
     app = computer_app(peer, tmp_path)
     async with app.router.lifespan_context(app):
-        store = config_lifecycle.app_state(app).computer_sessions
+        store = app_state(app).computer_sessions
         assert store is not None
         session = store.create(authorized_target())
         session.handle = peer.handle
@@ -917,7 +918,7 @@ async def test_delayed_take_revocation_drains_compensation(  # noqa: PLR0915 - d
             {"type": "http", "app": app, "headers": [(b"authorization", ("Bearer " + session.session_token).encode())]},
         )
         entered, proceed, releasing, finish = (asyncio.Event() for _ in range(4))
-        original = computers.computer_request
+        original = computer_request
 
         async def delayed(
             handle: WorkerHandle,
@@ -983,7 +984,7 @@ async def test_rejected_old_take_preserves_replacement_stream_control(  # noqa: 
     peer = ComputerPeer()
     app = computer_app(peer, tmp_path)
     async with app.router.lifespan_context(app):
-        store = config_lifecycle.app_state(app).computer_sessions
+        store = app_state(app).computer_sessions
         assert store is not None
         session = store.create(authorized_target())
         session.handle = peer.handle
@@ -1012,7 +1013,7 @@ async def test_rejected_old_take_preserves_replacement_stream_control(  # noqa: 
             assert session.generation is not None
             return await peer.runtime.attach_stream(session.session_id, session.generation)
 
-        original = computers.computer_request
+        original = computer_request
 
         async def hold_rejection(
             handle: WorkerHandle,
@@ -1111,11 +1112,11 @@ def test_public_stream_invalid_frames_close_and_unexpected_errors_are_sanitized(
 def test_requester_quota_rejects_before_allocating_worker(gateway: Gateway) -> None:
     """Verified requester admission protects other users without starting rejected resources."""
     client, peer, app = gateway
-    state = config_lifecycle.app_state(app)
+    state = app_state(app)
     state.computer_sessions = ComputerSessionStore(clock=lambda: peer.now)
     assert state.computer_runtime is not None
 
-    async def authorize(requester: str, _room: str, _agent: str) -> computers.ComputerTarget:
+    async def authorize(requester: str, _room: str, _agent: str) -> ComputerTarget:
         return replace(authorized_target(), requester_id=requester)
 
     state.computer_runtime = replace(state.computer_runtime, authorize=authorize)

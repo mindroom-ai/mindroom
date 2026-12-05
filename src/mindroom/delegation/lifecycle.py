@@ -54,8 +54,10 @@ from mindroom.delegation.storage import delegation_storage_config, freeze_delega
 from mindroom.delegation.workers import child_placement
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
-from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import Message, MessageMeta
+from mindroom.llm.events import RunFinished, ToolCompleted, ToolProgress, ToolStarted
+from mindroom.llm.message_meta import MessageMeta
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
@@ -63,13 +65,10 @@ from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.progress import cap_report, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    attachment_id_available_in_tool_runtime_context,
-    get_detached_requester_context,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement
@@ -89,7 +88,7 @@ if TYPE_CHECKING:
     from mindroom.delegation.activity import SubagentSink
     from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona
     from mindroom.delegation.steering import SteeringChannel
-    from mindroom.event_journal import ApprovalCall
+    from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.llm.events import RunEvent
     from mindroom.llm.provider import TurnCompleted
     from mindroom.llm.runs import AnyRunRecord
@@ -104,6 +103,7 @@ __all__ = [
     "DelegationPendingError",
     "active_delegation_edges",
     "authorize_delegation",
+    "bind_child_run",
     "bot_in_room",
     "caller_grants_child",
     "child_own_usage",
@@ -195,13 +195,20 @@ def running_child_run() -> ChildRunObservation | None:
 
 
 @contextmanager
-def detached_child_run_scope() -> Iterator[None]:
-    """Begin an independent library invocation without the caller's delegation ancestry."""
-    token = _CHILD_RUN.set(None)
+def bind_child_run(observation: ChildRunObservation | None) -> Iterator[None]:
+    """Carry a live delegation observation across a private dispatch boundary."""
+    token = _CHILD_RUN.set(observation)
     try:
         yield
     finally:
         _CHILD_RUN.reset(token)
+
+
+@contextmanager
+def detached_child_run_scope() -> Iterator[None]:
+    """Begin an independent library invocation without the caller's delegation ancestry."""
+    with bind_child_run(None):
+        yield
 
 
 def running_child_id() -> str | None:

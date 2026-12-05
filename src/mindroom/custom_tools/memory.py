@@ -23,8 +23,7 @@ from mindroom.config.resolution import memory_backend
 from mindroom.embeddings.errors import classified_embedder_error, is_embedder_auth_failure_detail
 from mindroom.failure_text import failure_text
 from mindroom.logging_config import get_logger
-from mindroom.memory import (
-    MemoryNotFoundError,
+from mindroom.memory.functions import (
     add_agent_memory,
     delete_agent_memory,
     get_agent_memory,
@@ -32,6 +31,7 @@ from mindroom.memory import (
     search_agent_memories,
     update_agent_memory,
 )
+from mindroom.memory.shared import MemoryNotFoundError
 from mindroom.redaction import redact_sensitive_text
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import live_runtime_config
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.memory import MemoryResult, MemorySearchOutcome
+    from mindroom.memory.shared import MemoryResult, MemorySearchOutcome
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["MemoryTools"]

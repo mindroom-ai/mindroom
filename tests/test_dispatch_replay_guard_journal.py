@@ -32,7 +32,7 @@ from mindroom.constants import SOURCE_KIND_KEY, VISIBLE_ROUTER_VOICE_ECHO_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread, has_newer_unresponded_journal_thread_event
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, source_kind_from_content
-from mindroom.event_journal import EventKind, JournalEvent
+from mindroom.event_journal.models import EventKind, JournalEvent
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from tests.conftest import make_ingress_facts
 

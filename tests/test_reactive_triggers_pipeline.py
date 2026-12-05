@@ -46,29 +46,31 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.matrix.state import MatrixState
-from mindroom.reactive_triggers import (
-    REACTIVE_TRIGGER_DEDUPE_KEY,
-    REACTIVE_TRIGGER_ID_KEY,
+from mindroom.reactive_triggers import store as trigger_store_module
+from mindroom.reactive_triggers.dispatch import (
     DispatchResult,
-    ExternalEventSourceSpec,
-    FiringRecord,
-    ReactiveTriggerRecord,
-    ReactiveTriggerStore,
-    ReactiveTriggerStoreError,
-    RoomMessageSourceSpec,
-    TriageOutcome,
-    TriageSpec,
-    TriggerEvent,
-    TriggerTargetSpec,
-    build_reactive_trigger_body,
+    _build_reactive_trigger_body,
     check_reactive_source_access,
     dispatch_reactive_trigger,
-    evaluate_triage,
+)
+from mindroom.reactive_triggers.matching import (
+    REACTIVE_TRIGGER_DEDUPE_KEY,
+    REACTIVE_TRIGGER_ID_KEY,
     is_reactive_trigger_event_content,
     matches_external_event,
     matches_room_message,
 )
-from mindroom.reactive_triggers import store as trigger_store_module
+from mindroom.reactive_triggers.models import (
+    ExternalEventSourceSpec,
+    FiringRecord,
+    ReactiveTriggerRecord,
+    RoomMessageSourceSpec,
+    TriageSpec,
+    TriggerEvent,
+    TriggerTargetSpec,
+)
+from mindroom.reactive_triggers.store import ReactiveTriggerStore, ReactiveTriggerStoreError
+from mindroom.reactive_triggers.triage import TriageOutcome, evaluate_triage
 from mindroom.thread_tags import ThreadTagsPermissionError
 from tests.conftest import bind_runtime_paths, loop_runs_while_blocked, runtime_paths_for, test_runtime_paths
 from tests.matrix_state_helpers import save_matrix_state
@@ -731,7 +733,7 @@ def test_build_reactive_trigger_body_layout_truncation_and_escaping() -> None:
         data={"repo": "org/repo", "pr": 7},
     )
 
-    body = build_reactive_trigger_body(
+    body = _build_reactive_trigger_body(
         target_text="@research",
         rule=rule,
         event=event,

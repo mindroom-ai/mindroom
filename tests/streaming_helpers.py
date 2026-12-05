@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
-from mindroom.streaming import ProgressPermission
+from mindroom.reply_presentation import ProgressPermission
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
