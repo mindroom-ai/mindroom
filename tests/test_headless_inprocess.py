@@ -14,11 +14,12 @@ import pytest
 from mindroom import logging_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
-from mindroom.hooks import hook
+from mindroom.hooks.decorators import hook
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system import plugins
 from mindroom.tool_system.agent_tools import resolve_agent_tools
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.runtime_context import current_execution_identity, live_plugins
 from mindroom.tool_system.toolkits import configure_toolkit_functions
 from mindroom.workflow_runs.models import WorkflowRunState
@@ -31,7 +32,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
-    from mindroom.hooks import ToolAfterCallContext, ToolBeforeCallContext, ToolResultTransformContext
+    from mindroom.hooks.context import (
+        ToolAfterCallContext,
+        ToolBeforeCallContext,
+        ToolResultTransformContext,
+    )
     from mindroom.llm.provider import ModelRequest, StreamEvent
 
 

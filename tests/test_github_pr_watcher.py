@@ -21,6 +21,7 @@ import pytest
 from mindroom import github_client as ghc
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.approval.tool_approval import evaluate_tool_approval, tool_may_require_approval, toolkit_approval_alias
+from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.triggers import (
@@ -30,14 +31,21 @@ from mindroom.config.triggers import (
 )
 from mindroom.constants import (
     HOOK_SOURCE_KEY,
+    ORIGINAL_SENDER_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
     SKIP_MENTIONS_KEY,
+    SOURCE_KIND_KEY,
     TURN_RESTRICTIONS_KEY,
     RuntimePaths,
     resolve_primary_runtime_paths,
 )
 from mindroom.credentials.manager import CredentialsUnreadableError
 from mindroom.custom_tools.triggers import TriggersTools
+from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.event_sources import EventSourceRegistry
+from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
+from mindroom.journal_dispatch import _scheduled_trigger_as_message
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import stamped
 from mindroom.matrix.state import MatrixState
@@ -71,7 +79,9 @@ from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import bind_runtime_paths, make_conversation_reader_mock, make_relation_lookup, thread_reply_client
 from tests.event_source_fakes import FakeEventSource
+from tests.identity_helpers import entity_ids
 from tests.matrix_state_helpers import save_matrix_state
+from tests.runtime_fakes import ready_runtime
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -1536,6 +1546,74 @@ async def test_github_event_source_turn_can_watch_ci_in_its_own_thread(
     assert watch.source.repo == "org/owned"
     assert not watch.target.new_thread
     assert not watch.once
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", [None, _THREAD], ids=["timeline", "fixed-thread"])
+async def test_silent_github_wake_only_grants_watch_pr_in_fixed_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    thread_id: str | None,
+) -> None:
+    """A hidden timeline wake cannot grant an exception rooted at its invisible event ID."""
+    fake = _FakeGitHub()
+    fake.seed_open("acme/demo", 42)
+    config, paths = _config(tmp_path, event_sources={"gh": _gh_source(["acme/demo"])})
+    context = _scoped_turn(config, paths)
+    scope = context.turn_restrictions.github_pr_scope
+    assert scope is not None
+    restrictions = replace(context.turn_restrictions, github_pr_scope=replace(scope, thread_id=None))
+    dev = entity_ids(config, paths)["dev"]
+    validator = IngressValidator(
+        IngressValidatorDeps(
+            runtime=BotRuntimeState(orchestrator=ready_runtime(config, paths)),
+            runtime_paths=paths,
+            agent_name="dev",
+            matrix_id=dev,
+            turn_store=MagicMock(),
+            turn_policy=MagicMock(),
+            settle_ignored_sources=AsyncMock(),
+        ),
+    )
+    content: dict[str, object] = {
+        "body": "Check CI",
+        ORIGINAL_SENDER_KEY: _OWNER,
+        SOURCE_KIND_KEY: REACTIVE_TRIGGER_SOURCE_KIND,
+        SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+        TURN_RESTRICTIONS_KEY: restrictions.to_dict(),
+    }
+    if thread_id is not None:
+        content["m.relates_to"] = {"rel_type": "m.reference", "event_id": thread_id}
+    wake = _scheduled_trigger_as_message(
+        nio.UnknownEvent.from_dict(
+            {
+                "type": SILENT_SCHEDULE_EVENT_TYPE,
+                "sender": dev.full_id,
+                "event_id": "$wake",
+                "origin_server_ts": 1_000,
+                "content": content,
+            },
+        ),
+    )
+    facts = validator.classify(wake, room_id=_ROOM)
+    assert facts.origin.silent
+    assert facts.restrictions.github_pr_scope == replace(scope, thread_id=thread_id)
+    context = replace(
+        context,
+        target=MessageTarget.resolve(_ROOM, thread_id, None),
+        turn_restrictions=facts.restrictions,
+    )
+    async with _patch_github(monkeypatch, fake):
+        call = await _policy_write(context, "watch_pr", repo="acme/demo", number=42, events=["ci"], silent=True)
+
+    if thread_id is None:
+        assert call.status == "denied"
+        assert json.loads(call.failure_text)["message"] == "Ask me in a new message to change your triggers."
+    else:
+        assert call.status == "ok", call.failure_text
+        result = json.loads(str(call.value))
+        assert result["status"] == "ok", result
+        assert result["trigger"]["target"]["thread_id"] == thread_id
 
 
 @pytest.mark.asyncio

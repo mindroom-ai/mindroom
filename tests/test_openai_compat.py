@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.agent_loop.spec import RunContext
+    from mindroom.hooks.context import JudgmentCompletedContext, ToolBeforeBatchContext, ToolBeforeCallContext
     from mindroom.judgment.client import JudgmentClient
     from mindroom.knowledge.registry import PublishedIndexResolution
     from mindroom.response_turn import ResponseTurnContext
@@ -85,15 +86,8 @@ from mindroom.history.session_context import (
     load_bound_scope_session,
 )
 from mindroom.history.types import HistoryScope, PreparedHistoryState, ResolvedReplayPlan
-from mindroom.hooks import (
-    EVENT_JUDGMENT_COMPLETED,
-    EVENT_TOOL_BEFORE_BATCH,
-    EVENT_TOOL_BEFORE_CALL,
-    JudgmentCompletedContext,
-    ToolBeforeBatchContext,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_JUDGMENT_COMPLETED, EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL
 from mindroom.judgment.typesafe import _PINNED_MODEL
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.search import AgentKnowledge
@@ -113,8 +107,8 @@ from mindroom.routing_judgment import ResponderSelection
 from mindroom.teams.envelope import PreparedTeamExecution
 from mindroom.teams.runtime import MemberEvent, run_team
 from mindroom.teams.spec import TeamMode, TeamSpec
-from mindroom.tool_system.authoring import Toolkit, current_call
-from mindroom.tool_system.context_scope import current_tool_call, get_detached_requester_context
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call, current_tool_call, get_detached_requester_context
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.runtime_context import current_execution_identity
 from mindroom.tool_system.tool_calls import ToolCallTiming, record_tool_success

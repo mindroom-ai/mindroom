@@ -22,9 +22,10 @@ from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG, current_task_is_proc
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.event_journal.models import EventClass, EventKind
-from mindroom.hooks import EVENT_AGENT_STARTED, HookRegistry, hook
 from mindroom.hooks.context import service_hook_bindings
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_AGENT_STARTED
 from mindroom.plugin_http import ClientUser, RoomMessenger
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, ORDERLY_SHUTDOWN, SYNC_RESTART_SHUTDOWN, ShutdownBudget

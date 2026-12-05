@@ -24,19 +24,21 @@ from mindroom.final_delivery import Suppressed, Suppression
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_BATCH,
-    EVENT_TOOL_BEFORE_CALL,
-    EVENT_TOOL_RESULT_TRANSFORM,
+from mindroom.hooks.context import (
     HookBindings,
     ToolAfterCallContext,
     ToolBeforeBatchContext,
     ToolBeforeCallContext,
     ToolResultTransformContext,
-    hook,
 )
+from mindroom.hooks.decorators import hook
 from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.types import (
+    EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
+    EVENT_TOOL_BEFORE_CALL,
+    EVENT_TOOL_RESULT_TRANSFORM,
+)
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
 from mindroom.llm.provider import DeferredTools, ModelRequest

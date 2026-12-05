@@ -43,7 +43,14 @@ If shell permissions or deployment settings change after minimal mode was select
 ### Prompt and `minimal_instructions`
 
 When CLI access is available, the minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
-When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which also gives the skill's directory.
+When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which gives its directory and lists its references and scripts.
+When `agent.skill` is available, the document shows how to call it to read a listed file:
+
+```bash
+mindroom-agent tools call agent.skill --json '{"action": "reference", "name": "<name>", "path": "<file>"}'
+```
+
+Use `"action": "script"` to read a listed script without running it.
 With file memory, it also names the workspace-relative `MEMORY.md` and `memory/` locations.
 When the agent may run [named workers](execution-and-coding.md#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
 File contents, the role, ordinary instructions, and tool guidance are not in the prompt; the agent reads them through `mindroom-agent context` when it needs them.
@@ -83,7 +90,7 @@ A [background script](background-scripts.md#calling-agent-tools-from-a-script) c
 
 ```bash
 mindroom-agent --help
-mindroom-agent tools list
+mindroom-agent tools list [TOOLKIT]
 mindroom-agent tools search calendar
 mindroom-agent tools describe TOOLKIT [FUNCTION]
 mindroom-agent tools call TOOLKIT [FUNCTION] --json '{"argument":"value"}'
@@ -95,7 +102,8 @@ mindroom-agent workers run NAME -- COMMAND
 ```
 
 Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOLKIT FUNCTION` does.
-Single-function toolkits can omit `FUNCTION` in `tools describe` and `tools call`; background scripts still require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
+`tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
+`tools call` can omit `FUNCTION` only for single-function toolkits; background scripts always require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
 A toolkit keeps its own tool name when a preset or another tool brings it in, so with `matrix_message` or `openclaw_compat` configured, attachments are listed with `attachments.attachment` (`{"action": "list"}`).
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.
@@ -112,7 +120,7 @@ Use `--call-id UUID` to fix the call ID before submission; reusing an ID with th
 
 | Command | Options |
 | --- | --- |
-| `tools list` | `--cursor`, `--limit` (default 100) |
+| `tools list [TOOLKIT]` | `--toolkit` (alternative to `TOOLKIT`), `--cursor`, `--limit` (default 100) |
 | `tools search QUERY` | `--toolkit`, `--limit` (default 20) |
 | `tools describe TOOLKIT [FUNCTION]` | None |
 | `tools call TOOLKIT [FUNCTION] [JSON]` | `--call-id`, `--json`, `--json-file`, `--json-stdin`, `--timeout` |

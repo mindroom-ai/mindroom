@@ -62,7 +62,7 @@ from mindroom.final_delivery import (
 )
 from mindroom.history.request_messages import TurnMessages, build_request, scope_history_messages
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.interactive import InteractiveMetadata
 from mindroom.interactive_models import InteractivePrompt
 from mindroom.llm.media import Image

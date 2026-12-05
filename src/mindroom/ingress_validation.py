@@ -31,6 +31,7 @@ from mindroom.dispatch_source import (
     automation_origin_from_content,
     content_owns_per_fire_thread_root,
     is_automation_source_kind,
+    is_silent_wake_content,
     per_fire_thread_root_event_id_from_content,
     source_kind_allows_self_authored_ingress,
     source_kind_allows_trusted_original_sender,
@@ -237,6 +238,7 @@ class IngressValidator:
             acting_requester_id=acting_requester_id,
             hook_source=_trusted_hook_source(trusted_content),
             automation_origin=automation_origin,
+            silent=resolved_source_kind == content_source_kind and is_silent_wake_content(trusted_content),
             message_received_depth=_trusted_message_received_depth(trusted_content),
             routed_event_ids=routed_event_ids,
             discovery_event_id=(routed_event_ids[-1] if routed_event_ids else None)
@@ -492,8 +494,8 @@ def _trusted_turn_restrictions(
     thread_id = info.thread_id
     if content_owns_per_fire_thread_root(trusted_content):
         thread_id = per_fire_thread_root_event_id_from_content(trusted_content) or thread_id
-    if thread_id is None:
-        # An unthreaded GitHub wake can become the implicit root for a thread-mode responder.
+    if thread_id is None and not is_silent_wake_content(trusted_content):
+        # A visible unthreaded GitHub wake can become the implicit root for a thread-mode responder.
         root = event_id or event_source.get("event_id")
         thread_id = root if isinstance(root, str) else None
     return restrictions.bind_thread_if_unbound(thread_id)

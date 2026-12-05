@@ -37,7 +37,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
 )
 from mindroom.event_journal.models import SemanticConsumer
-from mindroom.hooks import hook_ingress_policy
+from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.inbound_turn_normalizer import (
     InboundTurnNormalizer,
     TextNormalizationRequest,
@@ -85,7 +85,7 @@ if TYPE_CHECKING:
     from mindroom.conversation_resolver import ConversationResolver
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.event_journal.store import PrincipalStore
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.ingress_validation import IngressValidator
     from mindroom.matrix.identity import MatrixID
     from mindroom.response_runner import ResponseRunner

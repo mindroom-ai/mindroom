@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shlex
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -14,7 +16,7 @@ from mindroom.agent_cli.response_owner import tool_catalog
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.agent import AgentConfig
 from mindroom.error_handling import MinimalModeUnavailableError
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.search import KnowledgeSourceDescription
 from mindroom.llm.messages import system_text
 from mindroom.run_storage import RunStorage
@@ -22,7 +24,8 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.skills import Skill
+from mindroom.tool_system.skills import Skill, SkillsToolkit
+from mindroom.tool_system.toolkits import adapt_toolkit
 from tests.test_agent_cli_authority import _runtime_context
 from tests.turn_model_helpers import turn_model
 
@@ -131,7 +134,11 @@ def test_the_knowledge_document_lists_each_base_the_agent_s_search_reaches(tmp_p
     assert documents["knowledge"] == "handbook: The team handbook.\nrunbooks: Operations runbooks."
 
 
-def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_live(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reader_owner", ["agent", "other", None], ids=["available", "other-toolkit", "hidden"])
+def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_live(
+    tmp_path: Path,
+    reader_owner: str | None,
+) -> None:
     """A minimal agent learns its skills by name from the prompt and reads each as `skill:<name>`.
 
     A workspace skill's directory is relative to the workspace, where Bash starts, so a worker's mount finds it.
@@ -145,6 +152,8 @@ def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_li
             description="Review a diff.",
             instructions="Read the whole diff first.",
             source_path=review,
+            references=("rubric.md",),
+            scripts=("check.py",),
         ),
         Skill(
             name="tdd",
@@ -154,6 +163,10 @@ def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_li
         ),
     )
     build = replace(build, surface=replace(build.surface, skills=skills))
+    if reader_owner is not None:
+        toolkit = SkillsToolkit({skill.name: skill for skill in skills}, workspace_roots={})
+        adapted = adapt_toolkit(toolkit, key=None if reader_owner == "agent" else reader_owner)
+        build = replace(build, spec=replace(build.spec, toolkits=(*build.spec.toolkits, adapted)))
 
     turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
 
@@ -162,6 +175,17 @@ def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_li
     assert "Read the whole diff first." not in system
     review_document = turn.context_documents["skill:code-review"]
     assert review_document.startswith("code-review\nDirectory: skills/code-review\n")
+    assert "References: 'rubric.md'" in review_document
+    assert "Scripts: 'check.py'" in review_document
+    hints = [line for line in review_document.splitlines() if line.startswith("Read with `")]
+    if reader_owner == "agent":
+        assert len(hints) == 2
+        for hint, action in zip(hints, ("reference", "script"), strict=True):
+            argv = shlex.split(hint.removeprefix("Read with `").removesuffix("`."))
+            assert argv[:-1] == ["mindroom-agent", "tools", "call", "agent.skill", "--json"]
+            assert json.loads(argv[-1]) == {"action": action, "name": "code-review", "path": "<file>"}
+    else:
+        assert not hints
     assert review_document.endswith("Read the whole diff first.")
     assert turn.context_documents["skill:tdd"].startswith(f"tdd\nDirectory: {tdd.as_posix()}\n")
     assert turn.context_documents["skill:tdd"].endswith("Write the failing test.")

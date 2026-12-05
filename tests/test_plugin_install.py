@@ -29,7 +29,7 @@ runner = CliRunner()
 _VALID_PLUGIN_FILES = {
     "mindroom.plugin.json": json.dumps({"name": "compat-demo", "hooks_module": "hooks.py"}),
     "hooks.py": (
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "@hook(event='message:received', name='compat-demo-hook')\n"
         "async def compat_demo_hook(ctx):\n"
         "    del ctx\n"

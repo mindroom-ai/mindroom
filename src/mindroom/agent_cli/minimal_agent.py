@@ -6,6 +6,8 @@ can also project tools directly beside Bash; sandboxed Bash has no CLI.
 
 from __future__ import annotations
 
+import json
+import shlex
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NoReturn
 
@@ -19,7 +21,11 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import join_sections
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
-from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
+from mindroom.hooks.enrichment import (
+    render_enrichment_block,
+    render_system_enrichment_block,
+    render_transient_context,
+)
 from mindroom.llm.messages import Message, system_text
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
@@ -34,7 +40,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.delegation.state import ChildResponseRunner
-    from mindroom.hooks import EnrichmentItem
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext
@@ -54,6 +60,9 @@ __all__ = [
     "prepare_minimal_catalog",
     "presented_build",
 ]
+
+
+_SKILL_TOOL = ToolKey("agent", "skill")
 
 
 @dataclass(frozen=True)
@@ -80,8 +89,18 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     }
     for index, document in enumerate(surface.context_documents):
         documents[f"context-{index + 1}"] = document
+    reader = build.spec.functions.get(_SKILL_TOOL.function)
+    has_skill_reader = (
+        reader is not None
+        and not reader.direct_only
+        and ToolKey(reader.registered_toolkit or "agent", reader.name) == _SKILL_TOOL
+    )
     for skill in surface.skills:
-        documents[f"skill:{skill.name}"] = _skill_document(skill, surface.output_file_policy)
+        documents[f"skill:{skill.name}"] = _skill_document(
+            skill,
+            surface.output_file_policy,
+            has_skill_reader=has_skill_reader,
+        )
     for index, toolkit in enumerate(build.spec.toolkits):
         if toolkit.guidance:
             documents[f"toolkit-{index + 1}"] = toolkit.guidance
@@ -89,7 +108,7 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     return documents
 
 
-def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
+def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None, *, has_skill_reader: bool) -> str:
     """Name a skill and the directory its files live in, then give its instructions.
 
     A skill in the workspace is named relative to it, where Bash starts, because a worker mounts the workspace at
@@ -98,7 +117,16 @@ def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
     directory = skill.source_path
     if policy is not None and not policy.tools_use_workdir and directory.is_relative_to(policy.workspace_root):
         directory = directory.relative_to(policy.workspace_root)
-    return f"{skill.name}\nDirectory: {directory.as_posix()}\n\n{skill.instructions}"
+    lines = [skill.name, f"Directory: {directory.as_posix()}"]
+    for action, filenames in (("reference", skill.references), ("script", skill.scripts)):
+        if not filenames:
+            continue
+        listing = ", ".join(map(repr, filenames))
+        lines.append(f"{action.capitalize()}s: {listing}")
+        if has_skill_reader:
+            arguments = json.dumps({"action": action, "name": skill.name, "path": "<file>"})
+            lines.append(f"Read with `mindroom-agent tools call agent.skill --json {shlex.quote(arguments)}`.")
+    return "\n".join([*lines, "", skill.instructions])
 
 
 def _minimal_sandbox_note(build: AgentBuild) -> str:

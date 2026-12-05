@@ -36,7 +36,7 @@ from tests.test_turns_focused import (
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.journal_dispatch import JournalDispatcher
     from tests.test_turns_focused import _Harness
 

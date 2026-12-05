@@ -36,7 +36,9 @@ from mindroom.constants import (
 from mindroom.custom_tools import scheduler as scheduler_module
 from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND
 from mindroom.event_journal.models import ConversationCursor, EventKind, RefreshRequest
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, ToolBeforeCallContext, hook
+from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.listening import service as service_module
 from mindroom.listening import turn as turn_module

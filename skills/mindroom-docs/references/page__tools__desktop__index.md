@@ -319,7 +319,10 @@ A timeout in the desktop app does not confirm that detachment has completed.
 
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
-The first request of a popup in either mode can run before the popup's request checks are active.
+That includes HTTP redirect hops, except hops inside cross-site iframes in **Local CDP** mode, and service-worker and shared-worker registration is blocked in those tabs.
+If `open` or `navigate` still ends on a blocked destination, MindRoom blanks the tab and returns an error instead of its title or content.
+A popup's first load, including every redirect it follows, can run before the popup's request checks are active in either mode, and opening it with `noopener` does not change that.
+When MindRoom adopts an agent-owned popup that has landed on a blocked destination, it blanks the tab, though its requests have already been sent.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
 
@@ -344,6 +347,7 @@ A disabled menu item is not invoked; if the app exposes no matching menu item, a
 An app that has not been brought to the front may report rich paste, Save, or Undo as disabled; MindRoom will not activate it or replace rich paste with plain text automatically.
 If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 If a receipt reports `refusal_reason: blocking_sheet`, use `get_app_state` to re-observe the window and sheet before retrying an action marked `not_sent`.
+A native scroll into view can leave an action `partial` without Esc if the bridge cannot safely send the follow-up click or wheel input.
 Never automatically repeat an action marked `partial`: some of its input was already sent.
 
 `desktop_read(action=...)` provides read-only observation actions: `status` (screen, lease, enabled capabilities, pending shell request, auto-approval time, and the caller's shell handles), `list_apps`, `get_app_state`, `screenshot`, and `request_status` (see [Uncertain Outcomes](#uncertain-outcomes)).

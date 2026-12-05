@@ -37,7 +37,8 @@ from mindroom.custom_tools.triggers import (
 from mindroom.delegation.state import SubagentPersona
 from mindroom.dispatch_source import SCHEDULED_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import entity_identity_registry
-from mindroom.hooks import HookBindings, HookRegistry, MessageEnvelope
+from mindroom.hooks.context import HookBindings, MessageEnvelope
+from mindroom.hooks.registry import HookRegistry
 from mindroom.ingress_validation import IngressValidator
 from mindroom.journal_dispatch import _route_as_message
 from mindroom.matrix_rtc.call_tools import _TEXT_CHAT_REQUIRED_MESSAGE, _refuse_text_chat_functions

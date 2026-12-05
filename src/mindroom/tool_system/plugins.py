@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from mindroom.automations.registry import iter_module_automations
 from mindroom.config.plugin import PluginEntryConfig  # noqa: TC001
 from mindroom.egress_broker.env import egress_tool_unavailable
-from mindroom.hooks import HookRegistry, iter_module_hooks
+from mindroom.hooks.decorators import iter_module_hooks
+from mindroom.hooks.registry import HookRegistry
 from mindroom.logging_config import get_logger
 from mindroom.tool_system import plugin_imports
 from mindroom.tool_system.plugin_imports import PluginValidationError, SkippedPlugin
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
     from mindroom.automations.registry import CheckFn
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookCallback
+    from mindroom.hooks.types import HookCallback
     from mindroom.mcp.config import MCPServerConfig
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.plugin_lifecycle import PluginLifespan

@@ -19,7 +19,10 @@ from mindroom.config.participation import ParticipationConfig
 from mindroom.event_journal.approval_signals import EndedApproval
 from mindroom.event_journal.models import DepartureSource
 from mindroom.final_delivery import AwaitingApproval, Cancelled, Completed, FinalDeliveryOutcome, Owed, TurnEnd
-from mindroom.hooks import (
+from mindroom.hooks.context import HookContext, TurnLifecycleContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
@@ -27,11 +30,7 @@ from mindroom.hooks import (
     EVENT_TURN_PAUSED,
     EVENT_TURN_RESUMED,
     EVENT_TURN_STARTED,
-    HookContext,
-    HookRegistry,
-    TurnLifecycleContext,
     default_timeout_ms_for_event,
-    hook,
     validate_event_name,
 )
 from mindroom.llm.provider import TextDelta

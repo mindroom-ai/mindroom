@@ -26,7 +26,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.calls import CallsConfig, LiveCallProfile, RealtimeCallProfile
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.event_types import ROOM_SETTINGS_EVENT_TYPE
 from mindroom.matrix_rtc import call_tools

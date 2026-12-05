@@ -23,7 +23,8 @@ from mindroom.config.models import EffectiveToolConfig, ToolConfigEntry, lazy_lo
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.credentials.manager import get_runtime_credentials_manager, save_scoped_credentials
-from mindroom.hooks import HookRegistry, ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
 from mindroom.mcp.config import MCPServerConfig
 from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.oauth import mcp_oauth_provider
@@ -36,8 +37,8 @@ from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system import toolkits as toolkits_module
-from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.context_scope import current_call, get_tool_runtime_context
 from mindroom.tool_system.declarations import ConfigField
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.tool_system.plugins import config_plugins
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.api.connection_agents import AgentToolContext
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
     from mindroom.mcp_gateway.types import InvocationResult
     from mindroom.tool_system.agent_tools import AgentTools
 

@@ -46,7 +46,10 @@ from mindroom.desktop.client import DesktopRequestError
 from mindroom.desktop.protocol import DesktopResponse
 from mindroom.event_journal.approval_calls import ApprovalCall, approval_arguments_digest
 from mindroom.history.request_messages import build_resume_request
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANSFORM, HookBindings, HookRegistry, hook
+from mindroom.hooks.context import HookBindings
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.events import ToolProgress
 from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.messages import Message, system_text
@@ -114,7 +117,7 @@ if TYPE_CHECKING:
     import pydantic_monty
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.hooks import ToolBeforeCallContext, ToolResultTransformContext
+    from mindroom.hooks.context import ToolBeforeCallContext, ToolResultTransformContext
     from mindroom.llm.events import RunEvent
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.tool_function import AdaptedToolkit, ToolkitClose

@@ -264,6 +264,10 @@ class SkillsToolkit(Toolkit):
         if skill is None:
             return self._not_found(skill_name)
         listed = kind.listed(skill)
+        if filename and filename not in listed:
+            normalized = filename.removeprefix("./").removeprefix(f"{kind.dirname}/")
+            if normalized in listed:
+                filename = normalized
         if not filename or not filename.strip() or filename not in listed:
             return json.dumps(_unlisted_file_error(skill_name, kind, filename, listed))
         workspace_root = self._workspace_roots.get(skill_name)

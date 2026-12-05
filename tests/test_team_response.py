@@ -26,15 +26,9 @@ from mindroom.event_journal.approval_calls import ApprovalCall, approval_argumen
 from mindroom.execution_preparation import render_prepared_messages_text
 from mindroom.history.interrupted_replay import _render_interrupted_replay_content
 from mindroom.history.storage import read_scope_seen_event_ids, remove_runs_answering
-from mindroom.hooks import (
-    EVENT_TOOL_BEFORE_BATCH,
-    EVENT_TOOL_BEFORE_CALL,
-    EnrichmentItem,
-    HookBindings,
-    ToolBeforeBatchContext,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.context import HookBindings, ToolBeforeBatchContext, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH, EVENT_TOOL_BEFORE_CALL, EnrichmentItem
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.utils import (
     KnowledgeAvailabilityDetail,

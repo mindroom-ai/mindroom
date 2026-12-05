@@ -60,6 +60,7 @@ from mindroom.tool_system.agent_tool_calls import (
     AgentToolCallMedia,
     AgentToolCallStep,
     AgentToolCallWaiting,
+    AmbiguousToolkitError,
     execute_agent_shell_call,
     execute_agent_tool_call,
     structured_result_preview,
@@ -264,7 +265,7 @@ class LiveTurnTools(TurnToolBridge):
         self._admission = asyncio.Lock()
         self._calls: dict[str, _Call] = {}
         self._long_poll_waiters = 0
-        self._schema_documents: dict[ToolKey, str] = {}
+        self._schema_documents: dict[ToolKey | str, str] = {}
         # Each admitted task belongs to the Bash window whose command made the call.
         self._active: dict[asyncio.Task[None], str] = {}
         # Open Bash windows, which may overlap, and the context their admitted calls run in.
@@ -321,7 +322,7 @@ class LiveTurnTools(TurnToolBridge):
         if isinstance(operation, ToolListOperation | ToolSearchOperation | ContextListOperation | ContextReadOperation):
             self._require_bash_window(window)
         if isinstance(operation, ToolListOperation):
-            return _page(self.catalog.metadata(), operation.cursor, operation.limit)
+            return _page(self.catalog.metadata(operation.toolkit), operation.cursor, operation.limit)
         if isinstance(operation, ToolSearchOperation):
             return self._search(operation)
         if isinstance(operation, ContextListOperation):
@@ -350,9 +351,7 @@ class LiveTurnTools(TurnToolBridge):
         return await future
 
     def _search(self, operation: ToolSearchOperation) -> dict[str, object]:
-        metadata = self.catalog.metadata()
-        if operation.toolkit:
-            metadata = [item for item in metadata if item["toolkit"] == operation.toolkit]
+        metadata = self.catalog.metadata(operation.toolkit)
         page = project_tool_search(search_tool_metadata(metadata, operation.query, operation.limit))
         if page is None:
             msg = "Tool search exceeds 16 KiB; narrow the query"
@@ -1065,42 +1064,77 @@ class LiveTurnTools(TurnToolBridge):
             msg = "Call cancelled before dispatch: continuation requires a rebuilt tool catalog"
             raise _StaleAttemptError(msg)
 
-    async def _describe(self, queued: _Queued, key: ToolKey | str) -> None:
-        try:
-            self._check_dispatch()
+    async def _describe_function(self, key: ToolKey | str) -> dict[str, object]:
+        self._check_dispatch()
+        await self._authorize(self, key, {})
+        binding = await self.catalog.bind(key, check_current=self._check_dispatch)
+        self._check_dispatch()
+        function = binding.function
+        definition = tool_definition(function.definition())
+        result: dict[str, object] = {
+            "toolkit": binding.key.toolkit,
+            "function": binding.key.function,
+            "description": definition["description"],
+            "input_schema": definition["parameters"],
+            "instructions": list(binding.instructions),
+        }
+        if function.output_schema is not None:
+            result["output_schema"] = function.output_schema
+        if function.returns is not None:
+            result["returns"] = function.returns
+        return result
+
+    async def _describe_toolkit(self, toolkit: str, *, require_single: bool) -> dict[str, object]:
+        self._check_dispatch()
+        keys = self.catalog.prepared_keys(toolkit)
+        if not keys:
             try:
-                await self._authorize(self, key, {})
-                binding = await self.catalog.bind(key, check_current=self._check_dispatch)
+                # A deferred toolkit has no exact keys to authorize until it materializes.
+                return await self._describe_function(toolkit)
+            except AmbiguousToolkitError as exc:
+                keys = exc.keys
+        if len(keys) == 1:
+            return await self._describe_function(keys[0])
+        if require_single:
+            raise AmbiguousToolkitError(toolkit, keys)
+        functions = []
+        for key in sorted(keys, key=lambda key: key.function):
+            with suppress(PermissionError):
+                functions.append(await self._describe_function(key))
+        if not functions:
+            msg = "Tool is unavailable"
+            raise CliOperationError(msg)
+        return {"toolkit": toolkit, "functions": functions}
+
+    async def _describe_selector(self, operation: ToolDescribeOperation) -> dict[str, object]:
+        toolkit = operation.toolkit
+        result = (
+            await self._describe_toolkit(toolkit, require_single=operation.require_single)
+            if operation.function is None
+            else await self._describe_function(ToolKey(toolkit, operation.function))
+        )
+        document = schema_context_document(result)
+        if len(document.encode()) > 32 * 1024:
+            function = result.get("function")
+            schema_key = ToolKey(toolkit, function) if isinstance(function, str) else toolkit
+            result = {"toolkit": toolkit}
+            if isinstance(function, str):
+                result["function"] = function
+            name = self._schema_documents.setdefault(schema_key, f"tool-schema-{len(self._schema_documents)}")
+            self._context[name] = document
+            result["context"] = {"name": name, "length": len(document), "operation": "context.read"}
+        return result
+
+    async def _describe(self, queued: _Queued, operation: ToolDescribeOperation) -> None:
+        try:
+            try:
+                result = await self._describe_selector(operation)
             except PermissionError as exc:
                 msg = "Tool is unavailable"
                 raise CliOperationError(msg) from exc
             except UnknownToolError as exc:
                 # Production authorization binds the key, so an unknown name can surface from either call.
                 raise CliOperationError(str(exc)) from exc
-            self._check_dispatch()
-            resolved = binding.key
-            function = binding.function
-            definition = tool_definition(function.definition())
-            result: dict[str, object] = {
-                "toolkit": resolved.toolkit,
-                "function": resolved.function,
-                "description": definition["description"],
-                "input_schema": definition["parameters"],
-                "instructions": list(binding.instructions),
-            }
-            if function.output_schema is not None:
-                result["output_schema"] = function.output_schema
-            if function.returns is not None:
-                result["returns"] = function.returns
-            document = schema_context_document(result)
-            if len(document.encode()) > 32 * 1024:
-                name = self._schema_documents.setdefault(resolved, f"tool-schema-{len(self._schema_documents)}")
-                self._context[name] = document
-                result = {
-                    "toolkit": resolved.toolkit,
-                    "function": resolved.function,
-                    "context": {"name": name, "length": len(document), "operation": "context.read"},
-                }
             if queued.future is not None and not queued.future.done():
                 queued.future.set_result(result)
         except Exception as exc:
@@ -1110,10 +1144,7 @@ class LiveTurnTools(TurnToolBridge):
     async def _dispatch(self, queued: _Queued) -> None:  # noqa: C901, PLR0912, PLR0915
         operation = queued.operation
         if isinstance(operation, ToolDescribeOperation):
-            selector: ToolKey | str = (
-                operation.toolkit if operation.function is None else ToolKey(operation.toolkit, operation.function)
-            )
-            await self._describe(queued, selector)
+            await self._describe(queued, operation)
             return
         key = ToolKey(operation.toolkit, operation.function)
         call_id = str(operation.call_id)

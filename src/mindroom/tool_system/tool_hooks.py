@@ -29,21 +29,20 @@ from mindroom.ai_policy import (
 from mindroom.background_tasks import wait_for_future_until_complete
 from mindroom.config.resolution import authored_tool_entries
 from mindroom.egress_broker.env import egress_broker_enabled
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_BATCH,
-    EVENT_TOOL_BEFORE_CALL,
-    EVENT_TOOL_ENVIRONMENT,
-    EVENT_TOOL_RESULT_TRANSFORM,
+from mindroom.hooks.context import (
     HookBindings,
     ToolAfterCallContext,
     ToolBeforeCallContext,
     ToolEnvironmentContext,
     ToolResultTransformContext,
-    emit,
-    emit_collect_environment,
-    emit_gate,
-    emit_tool_result_transform,
+)
+from mindroom.hooks.execution import emit, emit_collect_environment, emit_gate, emit_tool_result_transform
+from mindroom.hooks.types import (
+    EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
+    EVENT_TOOL_BEFORE_CALL,
+    EVENT_TOOL_ENVIRONMENT,
+    EVENT_TOOL_RESULT_TRANSFORM,
 )
 from mindroom.llm.request_context import current_llm_request_log_context
 from mindroom.llm.runs import denial_note_for
@@ -86,7 +85,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookRegistry
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction

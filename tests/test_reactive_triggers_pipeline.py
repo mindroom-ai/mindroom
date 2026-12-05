@@ -28,7 +28,15 @@ from mindroom.config.judgment import (
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.config.triggers import TriggersConfig
-from mindroom.constants import ORIGINAL_SENDER_KEY, PER_FIRE_THREAD_ROOT_KEY, SOURCE_KIND_KEY
+from mindroom.constants import (
+    ORIGINAL_SENDER_KEY,
+    PER_FIRE_THREAD_ROOT_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
+    SILENT_SCHEDULE_RUN_CONTENT_KEY,
+    SOURCE_KIND_KEY,
+    SUPPRESS_PUSH_KEY,
+)
 from mindroom.dispatch_source import EXTERNAL_TRIGGER_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.hooks.sender import send_matrix_message
@@ -1449,7 +1457,9 @@ async def test_dispatch_passes_exact_same_deterministic_transaction_id_on_retry(
         *,
         provenance: OutboundProvenance,  # noqa: ARG001
         transaction_id: str | None = None,
+        message_type: str = "m.room.message",
     ) -> DeliveredMatrixEvent | None:
+        assert message_type == "m.room.message"
         seen_txns.append(transaction_id)
         if len(seen_txns) == 1:
             return None  # Simulate lost response / crash
@@ -1747,6 +1757,63 @@ async def test_include_bots_uses_persisted_account_not_synthetic_generated_id(tm
             memberships=memberships,
             known_room_states={_ROOM_A: room_state},
         ) == DispatchResult(status="skipped", reason="source_sender_is_target")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", ["$thread", None])
+async def test_silent_reactive_wake_never_owns_or_reopens_a_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    thread_id: str | None,
+) -> None:
+    """A wake references a fixed thread or runs on the room timeline without reopening a thread."""
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    bot = _bot()
+    send = AsyncMock(return_value=DeliveredMatrixEvent(event_id="$hidden", content_sent={}))
+    reopen = AsyncMock()
+    monkeypatch.setattr(
+        "mindroom.reactive_triggers.dispatch.read_room_state",
+        AsyncMock(return_value=_joined_room_state(_ROOM_B, _OWNER)),
+    )
+    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.send_matrix_message", send)
+    monkeypatch.setattr("mindroom.reactive_triggers.dispatch.reopen_thread_if_resolved", reopen)
+    rule = _rule(
+        trigger_id="tr_silent_demo",
+        target=TriggerTargetSpec(
+            agent="research",
+            room_id=_ROOM_B,
+            prompt="Check.",
+            thread_id=thread_id,
+            silent=True,
+            reopen_on_fire=True,
+        ),
+    )
+    result = await dispatch_reactive_trigger(
+        rule=rule,
+        firing=_firing(trigger_id=rule.trigger_id),
+        triage_reason=None,
+        store=ReactiveTriggerStore(paths),
+        target_bot=bot,
+        config=config,
+        runtime_paths=paths,
+        memberships=AgentReplyMembershipIndex(),
+    )
+    assert result.status == "delivered"
+    assert send.await_args.kwargs["message_type"] == SILENT_SCHEDULE_EVENT_TYPE
+    content = send.await_args.args[2]
+    assert content[SOURCE_KIND_KEY] == REACTIVE_TRIGGER_SOURCE_KIND
+    assert content[ORIGINAL_SENDER_KEY] == _OWNER
+    assert content[REACTIVE_TRIGGER_ID_KEY] == rule.trigger_id
+    assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {
+        "task_id": rule.trigger_id,
+        "description": "room message trigger",
+    }
+    assert content[SILENT_SCHEDULE_CLEARTEXT_KEY] is content[SUPPRESS_PUSH_KEY] is True
+    assert PER_FIRE_THREAD_ROOT_KEY not in content
+    assert content.get("m.relates_to") == ({"rel_type": "m.reference", "event_id": thread_id} if thread_id else None)
+    reopen.assert_not_awaited()
+    bot.conversation_reader.latest_thread_event_id.assert_not_awaited()
 
 
 @pytest.mark.asyncio

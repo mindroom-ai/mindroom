@@ -20,24 +20,25 @@ import pytest
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.hooks import (
-    EVENT_MESSAGE_AFTER_RESPONSE,
-    EVENT_MESSAGE_CANCELLED,
-    EVENT_MESSAGE_ENRICH,
-    EVENT_MESSAGE_RECEIVED,
-    EVENT_SCHEDULE_FIRED,
+from mindroom.hooks.context import (
     AfterResponseContext,
     CancelledResponseContext,
-    HookRegistry,
+    CancelledResponseInfo,
     MessageEnrichContext,
     MessageEnvelope,
     MessageReceivedContext,
     ResponseResult,
     ScheduleFiredContext,
 )
-from mindroom.hooks.context import CancelledResponseInfo
 from mindroom.hooks.execution import emit, emit_collect
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import (
+    EVENT_MESSAGE_AFTER_RESPONSE,
+    EVENT_MESSAGE_CANCELLED,
+    EVENT_MESSAGE_ENRICH,
+    EVENT_MESSAGE_RECEIVED,
+    EVENT_SCHEDULE_FIRED,
+)
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.room_steward import room_steward
@@ -118,15 +119,18 @@ def _copy_plugin_root(tmp_path: Path) -> Path:
     shared_types_path = copied_root / "runtime.py"
     if not shared_types_path.exists():
         shared_types_path = copied_root / "types.py"
-    shared_types_text = shared_types_path.read_text(encoding="utf-8")
+    hook_types_import = "    from mindroom.hooks.types import HookMessageSender, HookRoomStateQuerier\n"
+    shared_types_text = shared_types_path.read_text(encoding="utf-8").replace(
+        "    from mindroom.hooks import HookMessageSender, HookRoomStateQuerier\n",
+        hook_types_import,
+    )
     if "ROUTER_AGENT_NAME" not in shared_types_text:
         shared_types_text = shared_types_text.replace(
-            "    from mindroom.hooks import HookMessageSender, HookRoomStateQuerier\n",
-            "    from mindroom.constants import ROUTER_AGENT_NAME\n"
-            "    from mindroom.hooks import HookMessageSender, HookRoomStateQuerier\n",
+            hook_types_import,
+            "    from mindroom.constants import ROUTER_AGENT_NAME\n" + hook_types_import,
             1,
         )
-        shared_types_path.write_text(shared_types_text, encoding="utf-8")
+    shared_types_path.write_text(shared_types_text, encoding="utf-8")
     hooks_path = copied_root / "hooks.py"
     hooks_text = hooks_path.read_text(encoding="utf-8")
     if 'name="workloop-command"' not in hooks_text:

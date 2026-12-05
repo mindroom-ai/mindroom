@@ -34,7 +34,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.targets import minimal_mode_refusal
 from mindroom.headless import HeadlessConfigError, HeadlessSession, run_turn, validate_config
-from mindroom.hooks import hook
+from mindroom.hooks.decorators import hook
 from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.mcp.errors import MCPConnectionError
 from mindroom.mcp.manager import MCPServerManager
@@ -54,7 +54,7 @@ from tests.test_headless import _header_config, _model_server, _run_headers, _se
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.hooks import ToolBeforeCallContext
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.llm.provider import ModelRequest
 
 

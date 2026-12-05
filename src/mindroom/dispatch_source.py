@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, cast
 
 from mindroom.constants import (
     AUTOMATION_ORIGIN_KEY,
@@ -12,6 +12,7 @@ from mindroom.constants import (
     PER_FIRE_THREAD_ROOT_EVENT_ID_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
     SCHEDULED_HISTORY_LIMIT_KEY,
+    SILENT_SCHEDULE_CLEARTEXT_KEY,
     SOURCE_KIND_KEY,
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
@@ -36,8 +37,8 @@ __all__ = [
     "content_owns_per_fire_thread_root",
     "hook_source_from_content",
     "is_automation_source_kind",
+    "is_silent_wake_content",
     "is_visible_router_voice_echo_content",
-    "is_voice_event",
     "per_fire_thread_root_event_id_from_content",
     "scheduled_history_limit_from_content",
     "source_kind_allows_self_authored_ingress",
@@ -131,26 +132,6 @@ class ScheduledHistoryBudget:
     source_event_id: str
 
 
-@runtime_checkable
-class _HasContent(Protocol):
-    content: Mapping[str, object]
-
-
-@runtime_checkable
-class _HasSource(Protocol):
-    source: Mapping[str, object]
-
-
-@runtime_checkable
-class _HasSourceKind(Protocol):
-    source_kind: str
-
-
-@runtime_checkable
-class _HasSender(Protocol):
-    sender: str
-
-
 def is_automation_source_kind(source_kind: str | None) -> bool:
     """Return whether one source kind is synthetic automation."""
     return source_kind in _AUTOMATION_SOURCE_KINDS
@@ -180,6 +161,15 @@ def source_kind_from_content(content: Mapping[str, Any]) -> str | None:
     """Return canonical source-kind metadata from Matrix content."""
     source_kind = content.get(SOURCE_KIND_KEY)
     return _source_kind_from_value(source_kind)
+
+
+def is_silent_wake_content(content: Mapping[str, Any]) -> bool:
+    """Recognize silent wake metadata; callers must first authenticate its managed sender."""
+    source_kind = source_kind_from_content(content)
+    return source_kind == SILENT_SCHEDULE_SOURCE_KIND or (
+        source_kind in {REACTIVE_TRIGGER_SOURCE_KIND, EXTERNAL_TRIGGER_SOURCE_KIND}
+        and content.get(SILENT_SCHEDULE_CLEARTEXT_KEY) is True
+    )
 
 
 def automation_origin_from_content(content: Mapping[str, Any]) -> str | None:
@@ -232,39 +222,3 @@ def is_visible_router_voice_echo_content(content: object) -> bool:
     if not isinstance(content, Mapping):
         return False
     return cast("Mapping[str, object]", content).get(VISIBLE_ROUTER_VOICE_ECHO_KEY) is True
-
-
-def _trusted_source_kind_from_event_content(
-    event_or_envelope: object,
-    *,
-    sender_is_trusted: Callable[[str], bool] | None,
-) -> str | None:
-    if sender_is_trusted is None or not isinstance(event_or_envelope, _HasSender):
-        return None
-    if not sender_is_trusted(event_or_envelope.sender):
-        return None
-    if isinstance(event_or_envelope, _HasContent):
-        return source_kind_from_content(cast("Mapping[str, Any]", event_or_envelope.content))
-    if not isinstance(event_or_envelope, _HasSource):
-        return None
-    content = event_or_envelope.source.get("content")
-    if not isinstance(content, Mapping):
-        return None
-    return source_kind_from_content(cast("Mapping[str, Any]", content))
-
-
-def is_voice_event(
-    event_or_envelope: object,
-    *,
-    sender_is_trusted: Callable[[str], bool] | None = None,
-) -> bool:
-    """Return whether one event, history message, or envelope originated from voice."""
-    source_kind = (
-        event_or_envelope.source_kind
-        if isinstance(event_or_envelope, _HasSourceKind)
-        else _trusted_source_kind_from_event_content(
-            event_or_envelope,
-            sender_is_trusted=sender_is_trusted,
-        )
-    )
-    return source_kind == VOICE_SOURCE_KIND

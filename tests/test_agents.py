@@ -44,7 +44,8 @@ from mindroom.custom_tools.thread_model import ThreadModelTools
 from mindroom.delegation.state import SubagentPersona
 from mindroom.entity_resolution import current_entity_id, managed_entity_power_user_ids_for_room
 from mindroom.entity_rooms import get_rooms_for_entity
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, ToolBeforeCallContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.knowledge.utils import resolve_agent_knowledge_access
 from mindroom.llm.messages import system_text
@@ -113,6 +114,7 @@ from tests.turn_model_helpers import turn_model
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.knowledge.registry import PublishedIndexResolution
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import WorkerScope

@@ -14,7 +14,7 @@ import pytest
 from mindroom import headless, logging_config, plugin_worker_services
 from mindroom.constants import resolve_runtime_paths
 from mindroom.headless import HeadlessConfigError, run_turn, run_workflow, validate_config
-from mindroom.hooks import hook
+from mindroom.hooks.decorators import hook
 from mindroom.orchestration.entity_fleet import _FleetShutdown
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.shell.supervisor import background_script_supervision_supported
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import ToolEnvironmentContext, ToolResultTransformContext
+    from mindroom.hooks.context import ToolEnvironmentContext, ToolResultTransformContext
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.registry import ToolRegistry
 

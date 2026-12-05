@@ -21,14 +21,9 @@ import mindroom.tool_system.output_files as output_files_module
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES, resolve_runtime_paths
 from mindroom.custom_tools.filesystem import FilesystemTools
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image
 from mindroom.providers.openai.responses_wire import _tool_dicts
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
@@ -49,6 +44,8 @@ from tests.agent_tool_helpers import detached_policy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext
 
 
 def _policy(tmp_path: Path, *, max_bytes: int = 1024 * 1024) -> ToolOutputFilePolicy:

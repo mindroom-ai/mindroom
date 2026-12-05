@@ -154,7 +154,8 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
     ResolvedHistorySettings,
 )
-from mindroom.hooks import EnrichmentItem, MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.ingress_validation import IngressValidator
 from mindroom.interactive import InteractiveMetadata
 from mindroom.interactive_models import InteractivePrompt, interactive_prompt_content
@@ -4462,13 +4463,7 @@ def bypass_authorization(request: pytest.FixtureRequest) -> Generator[None]:
                 )
                 stack.enter_context(
                     patch(
-                        "mindroom.custom_tools.attachment_helpers.requester_joined_target_room",
-                        new=allow_target_room,
-                    ),
-                )
-                stack.enter_context(
-                    patch(
-                        "mindroom.custom_tools.matrix_message_idempotency.requester_joined_target_room",
+                        "mindroom.custom_tools.attachment_helpers._requester_joined_status",
                         new=allow_target_room,
                     ),
                 )

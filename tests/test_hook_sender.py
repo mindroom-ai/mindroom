@@ -26,28 +26,30 @@ from mindroom.conversation_resolver import MessageContext
 from mindroom.dispatch_callback_outcome import TurnDispatchOutcome
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
-from mindroom.hooks import (
-    EVENT_AGENT_STARTED,
-    EVENT_MESSAGE_ENRICH,
-    EVENT_MESSAGE_RECEIVED,
-    EVENT_SYSTEM_ENRICH,
+from mindroom.hooks.context import (
     AfterResponseContext,
     AgentLifecycleContext,
     BeforeResponseContext,
-    EnrichmentItem,
     HookContext,
-    HookMessageSender,
-    HookRegistry,
     MessageEnrichContext,
     MessageEnvelope,
     MessageReceivedContext,
     ResponseDraft,
     ResponseResult,
     SystemEnrichContext,
-    hook,
 )
+from mindroom.hooks.decorators import hook
 from mindroom.hooks.execution import emit
+from mindroom.hooks.registry import HookRegistry
 from mindroom.hooks.sender import build_hook_message_sender, send_hook_message
+from mindroom.hooks.types import (
+    EVENT_AGENT_STARTED,
+    EVENT_MESSAGE_ENRICH,
+    EVENT_MESSAGE_RECEIVED,
+    EVENT_SYSTEM_ENRICH,
+    EnrichmentItem,
+    HookMessageSender,
+)
 from mindroom.hooks.types import HookMessageSender as SenderAlias
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.logging_config import get_logger

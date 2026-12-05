@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING, Any
 from mindroom.agent_loop.model_loop import ContinueText, PassText
 from mindroom.constants import OWNER_RUN_METADATA_KEY
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS, GOAL_TOOL_OFFER
-from mindroom.hooks import EnrichmentItem
 from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.types import EnrichmentItem
 
 if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import ContinueAfterTextHook, LoopState, TextContinuation

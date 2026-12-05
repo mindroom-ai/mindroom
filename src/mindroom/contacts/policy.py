@@ -17,7 +17,9 @@ from uuid import uuid4
 from mindroom.ai_policy import agent_ai_policy_scope, with_ai_policy_scope
 from mindroom.config.judgment_resolution import contacts_judgment
 from mindroom.contacts.parties import party_name, party_reference
-from mindroom.hooks import EVENT_CONTACT_BEFORE_SEND, ContactBeforeSendContext, emit_policy
+from mindroom.hooks.context import ContactBeforeSendContext
+from mindroom.hooks.execution import emit_policy
+from mindroom.hooks.types import EVENT_CONTACT_BEFORE_SEND
 from mindroom.judgment.evaluator import create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, build_judgment_request
 from mindroom.matrix.conversation_reads import consecutive_agent_messages

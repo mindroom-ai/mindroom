@@ -29,15 +29,10 @@ from mindroom.event_journal.models import (
     IngestionRecordDisposition,
     RoomMembershipPosition,
 )
-from mindroom.hooks import (
-    EVENT_AGENT_STARTED,
-    EVENT_AGENT_STOPPED,
-    EVENT_BOT_READY,
-    AgentLifecycleContext,
-    HookRegistry,
-    hook,
-    service_bot_ready_emission,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import service_bot_ready_emission
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_AGENT_STARTED, EVENT_AGENT_STOPPED, EVENT_BOT_READY
 from mindroom.matrix.durable_ingestion import _validate_ingestion_batch
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.state import MatrixState
@@ -72,6 +67,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.hooks.context import AgentLifecycleContext
     from tests.runtime_fakes import ReadyRuntime
 
 

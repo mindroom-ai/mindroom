@@ -15,15 +15,10 @@ from mindroom.delegation.execution import _ChildOutcome
 from mindroom.delegation.hooks import before_delegation
 from mindroom.delegation.recovery import _cancel_delegations
 from mindroom.delegation.state import DELEGATION_STATE_KEY, RUN_SUBAGENT, DelegationHookState, DelegationState
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    HookBindings,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.context import HookBindings, ToolAfterCallContext, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.response_turn import CompletedApprovalRun, PausedAttempt
 from mindroom.session_storage.agent_storage import create_session_storage

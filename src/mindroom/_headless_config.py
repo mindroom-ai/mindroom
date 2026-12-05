@@ -15,7 +15,7 @@ from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend,
 from mindroom.config.runtime import validate_config_with_runtime_tools
 from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks import get_hook_metadata
+from mindroom.hooks.decorators import get_hook_metadata
 from mindroom.logging_config import use_library_logging
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookCallback
+    from mindroom.hooks.types import HookCallback
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.registry import ToolkitGrants, ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity

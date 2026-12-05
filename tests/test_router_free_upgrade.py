@@ -23,7 +23,8 @@ from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.event_journal.approval_cards import ApprovalCardView
-from mindroom.hooks import EVENT_MESSAGE_RECEIVED, MessageReceivedContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.orchestration.config_warnings import warn_about_config_risks
 from mindroom.prompt_message_tags import render_msg_tag
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.hooks.context import MessageReceivedContext
     from tests.test_legacy_approval_records import _Journal
 
 pytestmark = pytest.mark.asyncio

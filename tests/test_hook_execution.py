@@ -18,7 +18,26 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    AgentLifecycleContext,
+    BeforeResponseContext,
+    CustomEventContext,
+    FinalResponseDraft,
+    FinalResponseTransformContext,
+    HookBindings,
+    MessageEnrichContext,
+    MessageEnvelope,
+    MessageReceivedContext,
+    ReactionReceivedContext,
+    ResponseDraft,
+    SystemEnrichContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
+from mindroom.hooks.matrix_admin import build_hook_matrix_admin
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.state import build_hook_room_state_putter, build_hook_room_state_querier
+from mindroom.hooks.types import (
     EVENT_BOT_READY,
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_ENRICH,
@@ -26,27 +45,8 @@ from mindroom.hooks import (
     EVENT_MESSAGE_RECEIVED,
     EVENT_REACTION_RECEIVED,
     EVENT_SYSTEM_ENRICH,
-    AgentLifecycleContext,
-    BeforeResponseContext,
-    CustomEventContext,
     EnrichmentItem,
-    FinalResponseDraft,
-    FinalResponseTransformContext,
-    HookBindings,
-    HookRegistry,
-    HookRegistryState,
-    MessageEnrichContext,
-    MessageEnvelope,
-    MessageReceivedContext,
-    ReactionReceivedContext,
-    ResponseDraft,
-    SystemEnrichContext,
-    build_hook_matrix_admin,
-    build_hook_room_state_putter,
-    build_hook_room_state_querier,
-    hook,
 )
-from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.room_steward import room_steward

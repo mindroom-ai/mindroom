@@ -25,19 +25,21 @@ from mindroom.credentials.manager import CredentialsManager
 from mindroom.egress_broker import service as egress_service
 from mindroom.egress_broker.secrets import save_secret
 from mindroom.egress_broker.service import serve_egress_broker
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    ToolAfterCallContext,
+    ToolBeforeCallContext,
+    ToolEnvironmentContext,
+    ToolResultTransformContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
-    ToolResultTransformContext,
     default_timeout_ms_for_event,
-    hook,
 )
 from mindroom.redaction import REDACTED
 from mindroom.secret_requests import _TemporarySecrets, secret_holder

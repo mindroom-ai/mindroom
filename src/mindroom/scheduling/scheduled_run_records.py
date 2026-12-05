@@ -23,7 +23,7 @@ from mindroom.turn_origin import TurnIntent
 if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
 
 __all__ = ["record_silent_schedule_result_if_needed", "record_silent_schedule_started_if_needed"]
 

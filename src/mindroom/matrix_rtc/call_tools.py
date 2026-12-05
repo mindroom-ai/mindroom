@@ -55,7 +55,8 @@ from mindroom.history.interrupted_replay import (
 from mindroom.history.storage import new_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EnrichmentItem, render_system_enrichment_block
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.utils import knowledge_runtime_identity, resolve_agent_knowledge_access_async
 from mindroom.llm.message_meta import ModelProvenance
 from mindroom.llm.messages import system_text

@@ -21,7 +21,10 @@ from mindroom.conversation_state_writer import (
 )
 from mindroom.history.session_context import create_scope_session_storage, load_bound_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_SESSION_STARTED, HookBindings, HookRegistry, SessionHookContext, hook
+from mindroom.hooks.context import HookBindings, SessionHookContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_SESSION_STARTED
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord
 from mindroom.llm.usage import HelperUsage, RunMetrics

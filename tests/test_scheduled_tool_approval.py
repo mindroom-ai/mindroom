@@ -39,15 +39,10 @@ from mindroom.event_journal.approval_calls import ApprovalCall, CallKey, approva
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent, MatrixDelivery
 from mindroom.event_journal.scheduled_approvals import ScheduledCallClaim, scheduled_call_run_id
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    HookBindings,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    hook,
-)
+from mindroom.hooks.context import HookBindings, ToolAfterCallContext, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image  # noqa: TC001 - tool schema reads annotations at runtime
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mcp.config import MCPServerConfig

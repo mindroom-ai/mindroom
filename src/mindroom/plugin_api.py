@@ -17,9 +17,12 @@ from mindroom.approval.plugin_decisions import (
     ToolApprovalDecisionStatus,
     decide_tool_approval,
 )
-from mindroom.automations import Ask, AutomationContext, Done, automation, automation_threads
+from mindroom.automations.registry import automation
+from mindroom.automations.steps import Ask, AutomationContext, Done
+from mindroom.automations.threads import automation_threads
 from mindroom.config.main import Config
 from mindroom.constants import ROUTER_AGENT_NAME, VOICE_PREFIX, RuntimePaths, resolve_config_relative_path
+from mindroom.dispatch_source import ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND, TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_directory import ManagedEntity, entity_directory
 from mindroom.event_sources import (
     EventSource,
@@ -31,8 +34,48 @@ from mindroom.event_sources import (
     ValidatedSubscription,
 )
 from mindroom.file_access import resolve_agent_file, write_agent_file
-from mindroom.hooks import (
-    ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND,
+from mindroom.hooks.context import (
+    AfterResponseContext,
+    AgentLifecycleContext,
+    ApprovalDecidedContext,
+    ApprovalDecisionInfo,
+    ApprovalRequestedContext,
+    ApprovalRequestInfo,
+    BeforeResponseContext,
+    CancelledResponseContext,
+    CompactionHookContext,
+    ConfigReloadedContext,
+    ContactBeforeSendContext,
+    CustomEventContext,
+    FinalResponseDraft,
+    FinalResponseTransformContext,
+    HookBindings,
+    HookContext,
+    JudgmentCompletedContext,
+    MessageEnrichContext,
+    MessageEnvelope,
+    MessageReceivedContext,
+    ReactionReceivedContext,
+    ResponseDraft,
+    ResponseResult,
+    RoomMemberJoinedContext,
+    RoomMemberLeftContext,
+    ScheduleFiredContext,
+    SessionHookContext,
+    SystemEnrichContext,
+    ToolAfterCallContext,
+    ToolBatchCall,
+    ToolBeforeBatchContext,
+    ToolBeforeCallContext,
+    ToolEnvironmentContext,
+    ToolResultTransformContext,
+    TranscriptLine,
+    TurnLifecycleContext,
+    TurnPlanContext,
+    TurnPromptCacheEstimate,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
     EVENT_AGENT_STARTED,
     EVENT_AGENT_STOPPED,
     EVENT_APPROVAL_DECIDED,
@@ -65,69 +108,23 @@ from mindroom.hooks import (
     EVENT_TURN_RESOLVE_PLAN,
     EVENT_TURN_RESUMED,
     EVENT_TURN_STARTED,
-    TRUSTED_INTERNAL_RELAY_SOURCE_KIND,
-    AfterResponseContext,
-    AgentLifecycleContext,
-    ApprovalDecidedContext,
-    ApprovalDecisionInfo,
     ApprovalOutcome,
-    ApprovalRequestedContext,
-    ApprovalRequestInfo,
-    BeforeResponseContext,
     BoundTurnRerunner,
-    CancelledResponseContext,
-    CompactionHookContext,
-    ConfigReloadedContext,
-    ContactBeforeSendContext,
-    CustomEventContext,
     EnrichmentItem,
-    FinalResponseDraft,
-    FinalResponseTransformContext,
-    HookBindings,
-    HookContext,
     HookMatrixAdmin,
     HookMessageSender,
-    JudgmentCompletedContext,
-    JudgmentSummary,
-    MessageEnrichContext,
-    MessageEnvelope,
-    MessageReceivedContext,
     ModelSelectionSource,
-    ProviderCall,
-    ReactionReceivedContext,
-    ResponseDraft,
-    ResponseResult,
-    RoomMemberJoinedContext,
-    RoomMemberLeftContext,
-    RunTelemetry,
-    ScheduleFiredContext,
-    SenderKind,
-    SessionHookContext,
-    SystemEnrichContext,
-    TokenCounts,
-    ToolAfterCallContext,
-    ToolBatchCall,
-    ToolBeforeBatchContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
-    ToolResultTransformContext,
-    TranscriptLine,
     TurnAgentMode,
-    TurnIntent,
-    TurnLifecycleContext,
-    TurnOrigin,
     TurnOutcome,
     TurnPlan,
-    TurnPlanContext,
-    TurnPromptCacheEstimate,
     TurnRerunResult,
     TurnRerunStatus,
-    TurnTrust,
     WorkflowPlan,
-    hook,
 )
+from mindroom.judgment.observation import JudgmentSummary
 from mindroom.llm.media import Audio, File, Image, Video
 from mindroom.llm.provider import ModelProvider
+from mindroom.llm.usage import ProviderCall, TokenCounts
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.discovery import OAuthDiscoveryConfig, oauth_runtime_bootstrapper
@@ -149,13 +146,14 @@ from mindroom.public_fetch import PublicFetchError, PublicFetchResult, fetch_pub
 from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id as is_human_user
 from mindroom.requester_identity import is_platform_administrator
+from mindroom.run_telemetry import RunTelemetry
 from mindroom.tool_system.atlassian_connections import (
     AtlassianConnectionConfig,
     atlassian_connection_oauth_provider,
     register_atlassian_connection_tools,
 )
-from mindroom.tool_system.authoring import CurrentCall, Toolkit, current_call, tool
-from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.context_scope import CurrentCall, current_call, get_tool_runtime_context
 from mindroom.tool_system.declarations import (
     ApprovalAlias,
     ConfigField,
@@ -187,6 +185,7 @@ from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.toolkits import toolkit_functions
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, dump_worker_target, load_worker_target
 from mindroom.turn_model import ModelScope, resolve_turn_model
+from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 
 __all__ = [
     "ACTIVE_THREAD_FOLLOW_UP_SOURCE_KIND",

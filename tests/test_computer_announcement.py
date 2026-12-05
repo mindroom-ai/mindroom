@@ -20,7 +20,10 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools import computer_announcement
 from mindroom.custom_tools.browser import BrowserTools
 from mindroom.custom_tools.computer_announcement import computer_announcement_middleware
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
+from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call

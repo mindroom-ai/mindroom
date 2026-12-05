@@ -8,16 +8,16 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.constants import HOOK_MESSAGE_RECEIVED_DEPTH_KEY, ORIGINAL_SENDER_KEY
-from mindroom.hooks import (
+from mindroom.hooks.context import ContactBeforeSendContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import _EMIT_DEPTH, _MAX_EMIT_DEPTH, emit_policy
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_CONTACT_BEFORE_SEND,
-    ContactBeforeSendContext,
-    HookRegistry,
-    emit_policy,
-    hook,
+    default_timeout_ms_for_event,
+    validate_event_name,
 )
-from mindroom.hooks.execution import _EMIT_DEPTH, _MAX_EMIT_DEPTH
-from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from tests.conftest import runtime_paths_for
 from tests.test_tool_hooks import _config, _plugin
 

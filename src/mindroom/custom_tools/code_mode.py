@@ -637,7 +637,7 @@ class _ScriptCalls:
         offset: int = 0,
     ) -> list[dict[str, object]]:
         # Match text before doing live authorization, and stop as soon as enough visible results are found.
-        rows = [row for row in self.catalog.metadata() if toolkit is None or row["toolkit"] == toolkit]
+        rows = self.catalog.metadata(toolkit)
         if offset >= len(rows):
             return []
         visible = []

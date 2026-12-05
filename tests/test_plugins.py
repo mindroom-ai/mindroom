@@ -27,7 +27,7 @@ from mindroom.config import runtime as config_runtime
 from mindroom.config.main import Config, ConfigRuntimeValidationError
 from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import RuntimePaths, resolve_runtime_paths
-from mindroom.hooks import EVENT_MESSAGE_RECEIVED
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.oauth.registry import oauth_provider_registry
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.tool_system.agent_tools import resolve_agent_tools
@@ -874,7 +874,7 @@ def test_plugin_loading_warns_once_for_repeated_non_bundled_plugin_loads(
         encoding="utf-8",
     )
     (plugin_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook(event='message:received')\n"
         "async def demo_hook(context):\n"
@@ -3071,7 +3071,7 @@ def test_plugin_loading_skips_system_exit_during_plugin_module_execution(tmp_pat
         encoding="utf-8",
     )
     (good_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n\n@hook('message:received')\nasync def audit(ctx):\n    del ctx\n",
+        "from mindroom.plugin_api import hook\n\n@hook('message:received')\nasync def audit(ctx):\n    del ctx\n",
         encoding="utf-8",
     )
     (bad_root / "hooks.py").write_text("raise SystemExit('plugin exit')\n", encoding="utf-8")
@@ -3189,7 +3189,7 @@ def test_plugin_loading_discovers_hooks_from_tools_module_when_hooks_module_miss
         encoding="utf-8",
     )
     (plugin_root / "plugin.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -3221,7 +3221,7 @@ def test_plugin_loading_discovers_hooks_from_dedicated_hooks_module(tmp_path: Pa
     )
     (plugin_root / "tools.py").write_text("TOOLS_IMPORTED = True\n", encoding="utf-8")
     (plugin_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received', name='from-hooks-module')\n"
         "async def audit(ctx):\n"
@@ -3333,7 +3333,7 @@ def test_plugin_loading_reuses_same_module_when_tools_and_hooks_share_file(tmp_p
     counter_path = plugin_root / "imports.txt"
     (plugin_root / "plugin.py").write_text(
         "from pathlib import Path\n"
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "_COUNTER = Path(__file__).with_name('imports.txt')\n"
         "count = int(_COUNTER.read_text() or '0') if _COUNTER.exists() else 0\n"
@@ -3367,7 +3367,7 @@ async def test_reload_plugins_invalidates_helper_modules_under_plugin_root(tmp_p
     (plugin_root / "helper.py").write_text("VALUE = 'before'\n", encoding="utf-8")
     (plugin_root / "hooks.py").write_text(
         "from .helper import VALUE\n"
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received', name='helper-value')\n"
         "async def audit(ctx):\n"
@@ -3496,7 +3496,7 @@ async def test_reload_plugins_cancels_module_global_tasks_once(tmp_path: Path) -
     (plugin_root / "helper.py").write_text("MARKER = True\n", encoding="utf-8")
     (plugin_root / "hooks.py").write_text(
         "from . import helper\n"
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -3540,7 +3540,7 @@ async def test_reload_plugins_cancels_tasks_for_removed_plugins(tmp_path: Path) 
         encoding="utf-8",
     )
     (plugin_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -3583,7 +3583,7 @@ def _write_task_hooks_plugin(plugin_root: Path, *, plugin_name: str) -> Path:
     )
     hooks_path = (plugin_root / "hooks.py").resolve()
     hooks_path.write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "VERSION = 1\n"
         "\n"
@@ -3853,7 +3853,7 @@ def test_a_reload_skips_a_plugin_that_became_invalid(tmp_path: Path) -> None:
     )
     hooks_path = plugin_root / "hooks.py"
     hooks_path.write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"
@@ -3920,7 +3920,7 @@ def test_reload_plugins_skip_broken_plugins_keeps_healthy_plugin_when_explicit_p
         encoding="utf-8",
     )
     (plugin_root / "hooks.py").write_text(
-        "from mindroom.hooks import hook\n"
+        "from mindroom.plugin_api import hook\n"
         "\n"
         "@hook('message:received')\n"
         "async def audit(ctx):\n"

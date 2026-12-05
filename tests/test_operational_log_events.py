@@ -20,7 +20,7 @@ from mindroom.agent_loop.run import run_agent
 from mindroom.api import sandbox_forkserver, sandbox_runner
 from mindroom.error_handling import log_reply_error
 from mindroom.event_loop_stall import EventLoopStallDetector
-from mindroom.hooks import HookRegistry
+from mindroom.hooks.registry import HookRegistry
 from mindroom.llm.errors import QUOTA_EXHAUSTED, RateLimited
 from mindroom.llm.provider import ModelRequest
 from mindroom.matrix.decrypt_failure import handle_decrypt_failure

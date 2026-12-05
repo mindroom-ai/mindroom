@@ -33,7 +33,7 @@ from mindroom.history.interrupted_replay import (
     InterruptedReplaySnapshot,
     _render_interrupted_replay_content,
 )
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.live_frames.frames import LIVE_CHECKPOINT_KEY
 from mindroom.live_frames.publisher import LivePublisher
 from mindroom.llm.events import ReportedCall, ToolCompleted, ToolStarted

@@ -35,12 +35,9 @@ from mindroom.event_journal.models import (
 )
 from mindroom.event_journal.projection import ProjectedEvent
 from mindroom.final_delivery import AwaitingApproval
-from mindroom.hooks import (
-    EVENT_REACTION_RECEIVED,
-    HookRegistry,
-    ReactionReceivedContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.ingress_validation import IngressValidator
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.thread_history_result import thread_history_result
@@ -93,6 +90,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.hooks.context import ReactionReceivedContext
     from mindroom.matrix.users import AgentMatrixUser
     from mindroom.response_sources import SourceFate
 

@@ -78,6 +78,15 @@ def _cli_client(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return client
 
 
+def test_inline_discovery_omits_unused_wire_fields(cli_client: Mock) -> None:
+    """Only filtered lists and shorthand calls send the discovery opt-ins."""
+    cli_client.operation.side_effect = [{"items": []}, {"toolkit": "serper", "functions": []}]
+    assert workflow.list_tools() == []
+    cli_client.operation.assert_called_once_with({"operation": "tools.list", "limit": 100, "cursor": None})
+    assert workflow.describe_tool("serper") == []
+    cli_client.operation.assert_called_with({"operation": "tools.describe", "toolkit": "serper"})
+
+
 def _turn(runtime: ToolRuntimeContext, mode: AgentMode) -> ResponseTurnContext:
     return replace(
         _turn_context(),
@@ -327,12 +336,12 @@ def test_sdk_search_tools_clamps_large_limit(cli_client: Mock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
+async def test_sdk_describes_a_toolkit_or_a_dotted_name_but_cannot_call_an_ambiguous_toolkit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
 ) -> None:
-    """Follow the server's disambiguation hint with the inline SDK."""
+    """Describe each function of a multi-function toolkit without invoking one by shorthand."""
 
     async def list_items() -> list[str]:
         return ["example"]
@@ -348,12 +357,17 @@ async def test_sdk_describes_a_dotted_name_suggested_by_the_live_api(
         monkeypatch.setenv(AGENT_CLI_URL_ENV, str(client.base_url.copy_with(path="/")))
         monkeypatch.setenv(AGENT_CLI_TOKEN_ENV, client.headers["Authorization"].removeprefix("Bearer "))
 
+        descriptors = await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit")
+        assert isinstance(descriptors, list)
+        assert [entry["function"] for entry in descriptors] == ["list_items", "read_item"]
+
         with pytest.raises(workflow.ToolError, match=r"specify TOOLKIT\.FUNCTION") as ambiguous:
-            await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit")
+            await asyncio.to_thread(workflow.tool, "multi_fn_toolkit")
         assert ambiguous.value.kind == "failed"
         assert "list_items, read_item" in str(ambiguous.value)
 
         descriptor = await asyncio.to_thread(workflow.describe_tool, "multi_fn_toolkit.read_item")
+        assert descriptor == descriptors[1]
         assert descriptor["toolkit"] == "multi_fn_toolkit"
         assert descriptor["function"] == "read_item"
         assert descriptor["description"] == "Read an item by name."

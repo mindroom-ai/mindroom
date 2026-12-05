@@ -21,7 +21,7 @@ from structlog.testing import capture_logs
 
 from mindroom import plugin_lifecycle
 from mindroom.config.main import Config
-from mindroom.hooks import EVENT_MESSAGE_RECEIVED
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.orchestration.config_updates import ConfigUpdatePlan, plugin_change_paths
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_check import check_plugin
@@ -101,9 +101,7 @@ async def live(websocket: WebSocket) -> None:
 """
 
 TOOLS = """
-from mindroom.plugin_api import Toolkit
-
-from mindroom.hooks import hook
+from mindroom.plugin_api import Toolkit, hook
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.registration import register_tool_with_metadata
 

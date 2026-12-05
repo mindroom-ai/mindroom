@@ -16,7 +16,8 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.budgets import BudgetsConfig
 from mindroom.config.models import ModelConfig, ModelPricing
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
-from mindroom.hooks import (
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
     EVENT_TURN_ENDED,
@@ -24,11 +25,7 @@ from mindroom.hooks import (
     EVENT_TURN_RESOLVE_PLAN,
     EVENT_TURN_RESUMED,
     EVENT_TURN_STARTED,
-    AfterResponseContext,
-    CancelledResponseContext,
-    TurnLifecycleContext,
     TurnPlan,
-    hook,
 )
 from mindroom.llm.errors import AuthenticationFailed, ProviderUnavailable
 from mindroom.llm.provider import ModelIdentity, StreamProgress, UsageReported
@@ -60,7 +57,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
-    from mindroom.hooks import TurnPlanContext
+    from mindroom.hooks.context import (
+        AfterResponseContext,
+        CancelledResponseContext,
+        TurnLifecycleContext,
+        TurnPlanContext,
+    )
     from mindroom.run_telemetry import RunTelemetry
     from tests.test_reply_endings_characterization import _Turn
 

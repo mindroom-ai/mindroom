@@ -17,18 +17,18 @@ from mindroom.delivery_gateway import DeliveryGateway
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.goal_mode import GOAL_INSTRUCTIONS
-from mindroom.hooks import (
+from mindroom.hooks.context import MessageEnvelope, SystemEnrichContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.execution import emit_collect
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_SYSTEM_ENRICH,
     EnrichmentItem,
-    HookRegistry,
-    MessageEnvelope,
-    SystemEnrichContext,
-    emit_collect,
-    hook,
-    render_system_enrichment_block,
+    default_timeout_ms_for_event,
+    validate_event_name,
 )
-from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.messages import system_text
 from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser

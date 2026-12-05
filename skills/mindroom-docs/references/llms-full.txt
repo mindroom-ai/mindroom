@@ -5393,6 +5393,10 @@ Agents see the name and description of each available skill in the system prompt
 - `skill(action="reference", name=..., path=...)` reads a listed reference document, and lists the skill's references when called without `path`
 - `skill(action="script", name=..., path=...)` reads a listed script, and lists the skill's scripts when called without `path`
 
+For `path`, use the listed filename, optionally prefixed with `references/` for a reference or `scripts/` for a script.
+In minimal mode, `mindroom-agent context read skill:<name>` shows the loaded instructions and lists the support files.
+Use [`mindroom-agent tools call agent.skill`](https://docs.mindroom.chat/tools/agent-cli/#prompt-and-minimal_instructions) to read a listed file when the tool is available.
+
 `skill(action="script", ...)` never runs a script, whichever skill it comes from.
 Agents with a shell tool run scripts with it, where their shell commands run.
 
@@ -5508,7 +5512,7 @@ Move a directory back to `skills/<skill>/` to restore it.
 Archiving a skill forgets its ownership record, and a deleted skill's record is forgotten at the next review, so a skill restored or recreated after that starts a new inactivity period.
 A restored learned skill still carries `learned: true` and stays learner-owned; add `pinned: true` to keep the learner from editing or archiving it.
 Loading a workspace skill or one of its files through the skill tools counts as a use, also for agents without skill learning.
-Minimal-mode agents read skills through their command line, which records no use, so a learned skill used only in minimal mode is archived after `archive_after_days`.
+In minimal mode, only reads through the skill tool count as uses; reading the already-loaded `skill:<name>` context document does not.
 Archival is logged rather than announced, because other conversations may share the workspace.
 
 With `notify: true`, a review that changed skills posts an `m.notice` in the conversation naming those skills, such as ``💾 Skill review: created `deploy-checks` ``.
@@ -10102,7 +10106,8 @@ guides = parallel([
 PYTHON
 ```
 
-Use `list_tools()` or `search_tools("website")` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
+Use `list_tools()`, `list_tools("website")` to filter by toolkit, or `search_tools("website")` to find a function the current grant allows.
+`describe_tool("website.website_read_url")` reads one function's schema; passing only the toolkit returns a descriptor for a single-function toolkit or a list of descriptors for a multi-function toolkit.
 Search prefers exact names and uses BM25 scoring for text matches.
 `describe_tool()` returns `input_schema` and includes `output_schema` and `returns` when the tool declares them.
 
@@ -10201,7 +10206,7 @@ For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the 
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
 If an item fails, the other items finish before the helper raises `PartialFailure`, whose `.results` and `.errors` identify the results and exceptions by position.
-`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`; omit the function only for a single-function toolkit, including a deferred one.
+`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`.
 Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check():` instead of this SDK, and `python_sandbox` has no MindRoom tool bridge.
 
 ## Limits, Approvals, And Security
@@ -10218,7 +10223,7 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs snippets in a Monty sandbox without a shell grant.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-Use `describe_tool(toolkit, function=None)` to see compact schemas.
+Use `describe_tool(toolkit, function=None)` to see compact schemas; shell-free `code_mode` returns a list for a toolkit-only selector, even for a single-function toolkit.
 Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
 The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.
@@ -10279,7 +10284,14 @@ If shell permissions or deployment settings change after minimal mode was select
 ### Prompt and `minimal_instructions`
 
 When CLI access is available, the minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
-When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which also gives the skill's directory.
+When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which gives its directory and lists its references and scripts.
+When `agent.skill` is available, the document shows how to call it to read a listed file:
+
+```bash
+mindroom-agent tools call agent.skill --json '{"action": "reference", "name": "<name>", "path": "<file>"}'
+```
+
+Use `"action": "script"` to read a listed script without running it.
 With file memory, it also names the workspace-relative `MEMORY.md` and `memory/` locations.
 When the agent may run [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
 File contents, the role, ordinary instructions, and tool guidance are not in the prompt; the agent reads them through `mindroom-agent context` when it needs them.
@@ -10319,7 +10331,7 @@ A [background script](https://docs.mindroom.chat/tools/background-scripts/#calli
 
 ```bash
 mindroom-agent --help
-mindroom-agent tools list
+mindroom-agent tools list [TOOLKIT]
 mindroom-agent tools search calendar
 mindroom-agent tools describe TOOLKIT [FUNCTION]
 mindroom-agent tools call TOOLKIT [FUNCTION] --json '{"argument":"value"}'
@@ -10331,7 +10343,8 @@ mindroom-agent workers run NAME -- COMMAND
 ```
 
 Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOLKIT FUNCTION` does.
-Single-function toolkits can omit `FUNCTION` in `tools describe` and `tools call`; background scripts still require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
+`tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
+`tools call` can omit `FUNCTION` only for single-function toolkits; background scripts always require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
 A toolkit keeps its own tool name when a preset or another tool brings it in, so with `matrix_message` or `openclaw_compat` configured, attachments are listed with `attachments.attachment` (`{"action": "list"}`).
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.
@@ -10348,7 +10361,7 @@ Use `--call-id UUID` to fix the call ID before submission; reusing an ID with th
 
 | Command | Options |
 | --- | --- |
-| `tools list` | `--cursor`, `--limit` (default 100) |
+| `tools list [TOOLKIT]` | `--toolkit` (alternative to `TOOLKIT`), `--cursor`, `--limit` (default 100) |
 | `tools search QUERY` | `--toolkit`, `--limit` (default 20) |
 | `tools describe TOOLKIT [FUNCTION]` | None |
 | `tools call TOOLKIT [FUNCTION] [JSON]` | `--call-id`, `--json`, `--json-file`, `--json-stdin`, `--timeout` |
@@ -12046,7 +12059,10 @@ A timeout in the desktop app does not confirm that detachment has completed.
 
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
-The first request of a popup in either mode can run before the popup's request checks are active.
+That includes HTTP redirect hops, except hops inside cross-site iframes in **Local CDP** mode, and service-worker and shared-worker registration is blocked in those tabs.
+If `open` or `navigate` still ends on a blocked destination, MindRoom blanks the tab and returns an error instead of its title or content.
+A popup's first load, including every redirect it follows, can run before the popup's request checks are active in either mode, and opening it with `noopener` does not change that.
+When MindRoom adopts an agent-owned popup that has landed on a blocked destination, it blanks the tab, though its requests have already been sent.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
 
@@ -12071,6 +12087,7 @@ A disabled menu item is not invoked; if the app exposes no matching menu item, a
 An app that has not been brought to the front may report rich paste, Save, or Undo as disabled; MindRoom will not activate it or replace rich paste with plain text automatically.
 If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 If a receipt reports `refusal_reason: blocking_sheet`, use `get_app_state` to re-observe the window and sheet before retrying an action marked `not_sent`.
+A native scroll into view can leave an action `partial` without Esc if the bridge cannot safely send the follow-up click or wheel input.
 Never automatically repeat an action marked `partial`: some of its input was already sent.
 
 `desktop_read(action=...)` provides read-only observation actions: `status` (screen, lease, enabled capabilities, pending shell request, auto-approval time, and the caller's shell handles), `list_apps`, `get_app_state`, `screenshot`, and `request_status` (see [Uncertain Outcomes](#uncertain-outcomes)).
@@ -14816,6 +14833,10 @@ Unless the call passes explicit IDs, they act on the current room and thread, ex
 `matrix_message`, `matrix_voice_message`, `thread_tags`, `thread_resolution`, `thread_snooze`, `thread_move`, and `thread_summary` accept a reply event ID as `thread_id` and act on its thread root.
 `thread_tags`, `thread_resolution`, `thread_snooze`, `thread_move`, and `thread_summary` refuse a thread target with `Failed to resolve a canonical thread root for the target event.` when the agent cannot read the target message or its thread, for example because it cannot decrypt them, and a `matrix_api` send into such a thread is refused with `Failed to resolve threaded Matrix message send target.`; target a thread whose messages the agent can read.
 `room_id` takes a room ID, alias, or configured room name; `matrix_api` takes only a room ID.
+`matrix_room`, `matrix_message`, `matrix_voice_message`, `thread_tags`, `thread_move`, and `thread_summary` also accept the display name of a room the agent has joined.
+IDs, aliases, and configured names take precedence; among accessible display names, an exact-case match wins over a case-insensitive match.
+If a display name is ambiguous or cannot be verified, pass a room ID or alias instead.
+Display-name lookup is unavailable in contact turns.
 Except [`matrix_user`], tools that accept `room_id` can target another room only when the requester has access to the agent and is currently joined to that room.
 `matrix_api` is the exception: it defaults `room_id` to the current room but never infers event IDs, thread IDs, or state keys from the conversation.
 Attachment IDs (`att_*`) are limited to the current conversation and IDs registered earlier in the same tool run; see [Attachments](https://docs.mindroom.chat/attachments/#attachment-ids).
@@ -14952,7 +14973,7 @@ It is not in default tool sets, so other agents cannot snooze threads unless an 
 `thread_snooze(action="snooze", until=..., note=None, thread_id=None)` adds the `snoozed` state, and `thread_snooze(action="unsnooze", thread_id=None)` removes it.
 `until` is an ISO-8601 datetime with a time part, such as `2026-11-14T09:00:00+01:00`; a value without an offset is UTC, and a date alone, an unparsable value, or a time that is not in the future returns an error and changes nothing.
 `note` is a reminder the wake message quotes; it is stored unencrypted in room state, even in an encrypted room.
-`thread_snooze(action="unsnooze")` returns `Thread is not snoozed.` when the thread has no snooze.
+If the thread has no valid snooze to remove, `thread_snooze(action="unsnooze")` succeeds with `snoozed=False` and `already_unsnoozed=True` without writing room state.
 Without `thread_id`, both require an active thread; pass a thread root or reply event ID to target another thread in the current room.
 
 When the time comes, the `snoozed` state ends and a message in the thread quotes the note.
@@ -15345,7 +15366,7 @@ A new thread may not appear in `matrix_room(action="threads")` until it has a re
 | `action` | `"send" \| "read" \| "edit" \| "react"` | required | Message operation. |
 | `message` | `str \| None` | `None` | Text for send/edit; emoji for react, defaulting to 👍. |
 | `recipient` | `str \| None` | `None` | Available agent or team name to request a response from; send only. |
-| `room_id` | `str \| None` | `None` | Matrix room ID, alias, or configured room name; current room by default. |
+| `room_id` | `str \| None` | `None` | Matrix room ID, alias, configured room name, or joined-room display name; current room by default. |
 | `thread_id` | `str \| None` | `None` | Thread root ID, or `"room"` for the room timeline; current conversation by default. |
 | `new_thread` | `bool` | `False` | Start a separate thread; send only, cannot be combined with `thread_id`. |
 | `title` | `str \| None` | `None` | Optional plain-text thread title (max 300 chars) pinned immediately; `send` with `new_thread=True` only. |
@@ -21333,6 +21354,7 @@ Inside a tool call, `mindroom.plugin_api.current_call()` returns a `CurrentCall`
 It carries the provider's `call_id`, the agent's `tools:` entry that offered the function as `toolkit`, the `session_id`, the `session_state` dict the function may change in place and MindRoom stores after the run, the team's stored conversation as `history_scope` in a team run, and the same `ToolRuntimeContext` as `runtime`.
 
 To resolve a room reference and enforce requester access inside a tool call, call `await resolve_accessible_room_id(context, room_id=None, *, contact_room_ok=False)` from `mindroom.plugin_api`: it defaults to `context.room_id` and returns `(resolved_room_id, None)` on success or `(None, error_message)` when the target room is invalid, unknown, unauthorized, or cannot be verified because of a transport failure.
+`room_id` also accepts an accessible joined-room display name, following the [built-in tools' room lookup rules](https://docs.mindroom.chat/tools/matrix-and-attachments/#tool-runtime-context).
 To list every room the agent has joined where a human effective requester (`context.requester_id`) is proven joined right now and authorized to access (preserving room order), call `await shared_room_ids(context, *, contact_room_ok=False)`; a non-human effective requester receives `[]`, including for the current room, while a trusted relay acting for a human uses that human's membership.
 Passing `contact_room_ok=True` to either helper permits read-only inspection of contact rooms, not unrestricted posts to active or removed contact rooms.
 A plugin that uses `resolve_accessible_room_id` or `shared_room_ids` states `"mindroom_plugin_api": "1.35"` in its manifest.
@@ -23930,6 +23952,17 @@ Triggers are created and managed by tool calls in a live Matrix conversation, no
 Trigger records are stored in the primary runtime's [control state](https://docs.mindroom.chat/deployment/storage/#data-persistence) (`reactive_triggers.db` for reactive triggers, alongside direct trigger records and replay claims).
 Agent workers and sandbox runners do not receive the control state path.
 
+## Silent Wakes
+
+Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
+A silent wake posts no chat message and shows no typing or streaming progress.
+As with [silent scheduled delivery](https://docs.mindroom.chat/scheduling/#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
+The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
+Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
+Without `silent=True`, `NO_REPLY` does not suppress the reply.
+
+`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
+
 ## Configuration
 
 The `mindroom config init` starter and new hosted instances give Mind the `triggers` tool with `defer: true`.
@@ -24153,7 +24186,7 @@ def check():
 | `target_thread_id` | current thread in current room, else timeline | Fixed thread root ID, `"room"` for the current room timeline, or omitted (mutually exclusive with `new_thread`). |
 | `new_thread` | `false` | Open a fresh thread per firing (or per `thread_key`). |
 | `thread_key` | none | Optional grouping key (requires `new_thread=True`). |
-| `reopen_on_fire` | `false` | When `true`, removes the `resolved` thread tag before delivering the wake message. |
+| `reopen_on_fire` | `false` | When `true`, removes the `resolved` thread tag before delivering the wake message; ignored on silent wakes. |
 | `once` | `false` | Disable automatically after one firing. |
 | `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `triggers.max_fires_per_hour`. |
 | `cooldown_seconds` | `0` | Minimum seconds between consecutive firings. |
@@ -24455,7 +24488,7 @@ For a dedicated single-target watcher that posts directly to `/api/triggers/<tri
 | `target_room_id` | current room | Room to post in; only administrators can choose another. |
 | `target_thread_id` | current thread (in current room) | Post every delivery into this existing thread, or pass `"room"` to explicitly post to the room's main timeline. |
 | `new_thread` | `false` | Post each delivery as a new room-level message so the agent answers in a fresh thread with a fresh session. |
-| `reopen_on_fire` | `false` | Automatically clear the `resolved` tag on a fixed target thread before delivering a trigger firing. |
+| `reopen_on_fire` | `false` | Automatically clear the `resolved` tag on a fixed target thread before delivering a trigger firing; ignored on silent wakes. |
 | `allowed_kinds` | any | Accepted `kind` values; others are rejected. |
 | `replay_window_seconds` | policy default | Maximum signature age, capped by policy. |
 | `max_body_bytes` | policy default | Request body limit, capped by policy. |

@@ -23,15 +23,10 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.job import JobTools
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
-from mindroom.hooks import (
-    EVENT_TOOL_BEFORE_CALL,
-    EVENT_TOOL_RESULT_TRANSFORM,
-    HookBindings,
-    HookRegistry,
-    ToolBeforeCallContext,
-    ToolResultTransformContext,
-    hook,
-)
+from mindroom.hooks.context import HookBindings, ToolBeforeCallContext, ToolResultTransformContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_RESULT_TRANSFORM
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.runs import RunStatus
@@ -73,8 +68,9 @@ from mindroom.tool_jobs.runtime import (
     job_summary,
     register_background_runtime,
 )
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.invocation import ToolCallContext
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry

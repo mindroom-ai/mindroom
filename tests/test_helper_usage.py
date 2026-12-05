@@ -35,7 +35,7 @@ from mindroom.history.session_context import (
 )
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import HookRegistry
+from mindroom.hooks.registry import HookRegistry
 from mindroom.llm import usage as llm_usage
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance

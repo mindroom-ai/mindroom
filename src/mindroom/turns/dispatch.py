@@ -41,13 +41,12 @@ from mindroom.dispatch_replay_guard import (
     has_newer_unresponded_journal_thread_event,
 )
 from mindroom.dispatch_source import (
-    SILENT_SCHEDULE_SOURCE_KIND,
     ScheduledHistoryBudget,
     scheduled_history_limit_from_content,
 )
 from mindroom.entity_resolution import current_internal_sender_ids, entity_identity_registry
-from mindroom.hooks import MessageEnvelope, hook_ingress_policy
 from mindroom.hooks.execution import bot_judgment_observation
+from mindroom.hooks.ingress import hook_ingress_policy
 from mindroom.logging_config import bound_log_context
 from mindroom.matrix.event_info import EventInfo
 from mindroom.matrix.media import is_matrix_media_msgtype
@@ -101,6 +100,7 @@ if TYPE_CHECKING:
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.dispatch_handoff import DispatchEvent
     from mindroom.event_journal.views import PendingTurnView
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.hooks.ingress import IngressHookRunner
     from mindroom.inbound_turn_normalizer import InboundTurnNormalizer
     from mindroom.ingress_validation import IngressValidator
@@ -1382,9 +1382,9 @@ class TurnDispatcher:
 
             schedule = event.source.get("content", {}).get(SILENT_SCHEDULE_RUN_CONTENT_KEY)
             silent_schedule = None
-            if dispatch.envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND and isinstance(schedule, dict):
+            if dispatch.envelope.origin.silent and isinstance(schedule, dict):
                 task_id, description = schedule.get("task_id"), schedule.get("description")
-                if isinstance(task_id, str) and task_id:
+                if isinstance(task_id, str) and task_id.strip():
                     silent_schedule = {
                         "task_id": task_id,
                         "trigger_event_id": route_ids[-1] if route_ids else event.event_id,

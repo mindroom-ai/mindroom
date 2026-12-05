@@ -14,7 +14,6 @@ from mindroom.ai_runtime import bind_mid_turn_gate, queued_message_signal_contex
 from mindroom.background_tasks import create_background_task
 from mindroom.bot_runtime_view import RunPhase
 from mindroom.cancellation import current_task_is_process_shutdown
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.final_delivery import (
     AwaitingApproval,
     Cancelled,
@@ -27,15 +26,7 @@ from mindroom.final_delivery import (
     hook_failure_reason,
     outcome_label,
 )
-from mindroom.hooks import (
-    EVENT_MESSAGE_AFTER_RESPONSE,
-    EVENT_MESSAGE_BEFORE_RESPONSE,
-    EVENT_MESSAGE_CANCELLED,
-    EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
-    EVENT_TURN_ENDED,
-    EVENT_TURN_PAUSED,
-    EVENT_TURN_RESUMED,
-    EVENT_TURN_STARTED,
+from mindroom.hooks.context import (
     AfterResponseContext,
     BeforeResponseContext,
     CancelledResponseContext,
@@ -45,10 +36,18 @@ from mindroom.hooks import (
     ResponseDraft,
     ResponseResult,
     TurnLifecycleContext,
+)
+from mindroom.hooks.execution import emit, emit_final_response_transform, emit_transform
+from mindroom.hooks.types import (
+    EVENT_MESSAGE_AFTER_RESPONSE,
+    EVENT_MESSAGE_BEFORE_RESPONSE,
+    EVENT_MESSAGE_CANCELLED,
+    EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
+    EVENT_TURN_ENDED,
+    EVENT_TURN_PAUSED,
+    EVENT_TURN_RESUMED,
+    EVENT_TURN_STARTED,
     TurnOutcome,
-    emit,
-    emit_final_response_transform,
-    emit_transform,
 )
 from mindroom.logging_config import get_logger
 from mindroom.message_target import ResponseLifecycleKey
@@ -71,7 +70,7 @@ if TYPE_CHECKING:
     from mindroom.delivery_gateway import ResponseIdentity
     from mindroom.event_journal.approval_signals import ApprovalSignals, PausedReply
     from mindroom.final_delivery import FinalDeliveryOutcome, TurnEnding
-    from mindroom.hooks import HookContextSupport, MessageEnvelope
+    from mindroom.hooks.context import HookContextSupport, MessageEnvelope
     from mindroom.message_target import MessageTarget
     from mindroom.mid_turn import MidTurnGate
     from mindroom.post_response_effects import PostResponseEffectsDeps, ResponseOutcome
@@ -1127,10 +1126,10 @@ async def answer_suppression(
 ) -> Suppression | None:
     """Return why a whole answer the hooks left must not be shown, and record a silent schedule's result.
 
-    A hook can suppress it, and neither a silent schedule's no-report answer nor a contact turn's answer is ever shown.
+    A hook can suppress it, and neither a silent wake's no-report answer nor a contact turn's answer is ever shown.
     """
     suppression = Suppression.HOOK if draft.suppress else None
-    if suppression is None and draft.envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+    if suppression is None and draft.envelope.origin.silent:
         no_report_text = draft.response_text
         if draft.tool_trace:
             no_report_text = strip_matching_visible_tool_markers(no_report_text, draft.tool_trace)

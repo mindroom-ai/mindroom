@@ -48,13 +48,8 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EVENT_MESSAGE_BEFORE_RESPONSE,
-    EVENT_TURN_ENDED,
-    BeforeResponseContext,
-    TurnLifecycleContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_MESSAGE_BEFORE_RESPONSE, EVENT_TURN_ENDED
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -110,6 +105,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.bot import AgentBot
+    from mindroom.hooks.context import BeforeResponseContext, TurnLifecycleContext
     from mindroom.response_runner import ResponseRunner
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_jobs.runtime import ToolJobRuntime

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.mid_turn import MidTurnConfig
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.judgment.answers import JudgmentResult
     from mindroom.judgment.state import JudgmentRequest
 

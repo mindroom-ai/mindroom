@@ -46,7 +46,7 @@ from mindroom.dispatch_source import (
 )
 from mindroom.event_journal.models import ConversationPage
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayload, _VoiceNormalizationResult
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.conversation_hydration import HYDRATED_PROMPT_WINDOW_MESSAGES

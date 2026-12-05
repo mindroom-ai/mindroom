@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterable
+from types import EllipsisType
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -83,6 +84,7 @@ class ExternalTriggerTarget(BaseModel):
         default=False,
         description="Whether to clear the resolved tag on the targeted thread before delivery",
     )
+    silent: bool = False
 
     @field_validator("room_id", "agent")
     @classmethod
@@ -101,6 +103,9 @@ class ExternalTriggerTarget(BaseModel):
     @model_validator(mode="after")
     def validate_thread_placement(self) -> ExternalTriggerTarget:
         """Reject conflicting thread placement modes."""
+        if self.silent and self.new_thread:
+            msg = "Silent triggers cannot use new_thread=True; target a fixed thread or the room timeline instead."
+            raise ValueError(msg)
         if self.new_thread and self.thread_id is not None:
             msg = "thread_id and new_thread are mutually exclusive"
             raise ValueError(msg)
@@ -476,16 +481,17 @@ class ExternalTriggerStore:
             self._write_records(records)
         return record
 
-    def update_heartbeat(
+    def update_settings(
         self,
         trigger_id: str,
         *,
-        heartbeat_interval_seconds: int | None,
+        heartbeat_interval_seconds: int | None | EllipsisType = ...,
+        silent: bool | None = None,
         actor_user_id: str,
         config: Config,
         authorize: Callable[[ExternalTriggerRecord], None] | None = None,
     ) -> ExternalTriggerRecord:
-        """Set or clear a heartbeat interval as the trigger owner."""
+        """Patch delivery or heartbeat settings as the trigger owner."""
         with advisory_file_lock(self._lock_path):
             records = self._read_records()
             record = self._require_owned_record(
@@ -496,13 +502,19 @@ class ExternalTriggerStore:
                 allow_admin=False,
                 authorize=authorize,
             )
-            if record.delivery_mode != "reusable":
-                msg = "Heartbeat monitoring is only supported for reusable triggers."
-                raise ExternalTriggerStoreError(msg)
+            updates: dict[str, object] = {}
+            if not isinstance(heartbeat_interval_seconds, EllipsisType):
+                if record.delivery_mode != "reusable":
+                    msg = "Heartbeat monitoring is only supported for reusable triggers."
+                    raise ExternalTriggerStoreError(msg)
+                updates["heartbeat_interval_seconds"] = heartbeat_interval_seconds
+                if heartbeat_interval_seconds is None:
+                    updates["heartbeat_alerted_at"] = None
+            if silent is not None:
+                updates["target"] = record.target.model_dump() | {"silent": silent}
             updated = _validate_record_update(
                 record,
-                heartbeat_interval_seconds=heartbeat_interval_seconds,
-                heartbeat_alerted_at=None if heartbeat_interval_seconds is None else record.heartbeat_alerted_at,
+                **updates,
                 version=record.version + 1,
                 updated_at=int(time.time()),
             )

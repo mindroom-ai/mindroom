@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator
+    from pathlib import Path
 
 # These nodes introduce their own local bindings, even when nested in a conditional.
 _NESTED_SCOPES = (
@@ -20,6 +21,19 @@ _NESTED_SCOPES = (
     | ast.DictComp
     | ast.GeneratorExp
 )
+
+
+def mindroom_sources(source_root: Path) -> dict[str, Path]:
+    """Index source files by their fully qualified module names."""
+    return {
+        ".".join(path.relative_to(source_root.parent).with_suffix("").parts).removesuffix(".__init__"): path
+        for path in source_root.rglob("*.py")
+    }
+
+
+def source_package(source: Path, source_root: Path) -> str:
+    """Return the package that resolves a source file's relative imports."""
+    return ".".join(source.parent.relative_to(source_root.parent).parts)
 
 
 def module_scope(tree: ast.Module) -> list[ast.AST]:
@@ -154,3 +168,72 @@ def module_attribute_reads(
             yield from visit(inner, closure, names, class_body=isinstance(node, ast.ClassDef))
 
     yield from visit(list(tree.body), {}, set())
+
+
+def module_bindings(
+    nodes: list[ast.AST],
+    modules: Collection[str] = (),
+    package: str | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return locally defined names and names bound by imports or aliases of imports."""
+    imported = set()
+    defined = set()
+    assignments: list[tuple[str, str, bool]] = []
+    for node in nodes:
+        match node:
+            case ast.Import(names=names):
+                imported.update(alias.asname or alias.name.split(".", 1)[0] for alias in names)
+            case ast.ImportFrom(names=names):
+                imported.update(alias.asname or alias.name for alias in names)
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+                defined.add(name)
+            case ast.Name(id=name, ctx=ast.Store()):
+                defined.add(name)
+            case ast.Assign(value=value) | ast.AnnAssign(value=value):
+                if path := access_path(value):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    assignments.extend(
+                        (target.id, path[0], len(path) > 1) for target in targets if isinstance(target, ast.Name)
+                    )
+    mindroom_aliases = set(module_aliases(nodes, package, modules)[0])
+    aliases: set[str] = set()
+    while True:
+        bound = imported | aliases
+        new = {alias for alias, root, attribute in assignments if root in (mindroom_aliases if attribute else bound)}
+        if new <= aliases:
+            break
+        aliases.update(new)
+        mindroom_aliases.update(alias for alias, root, _ in assignments if root in mindroom_aliases)
+    return defined - aliases, imported | aliases
+
+
+def listed_reexports(
+    nodes: list[ast.AST],
+    source: str,
+    modules: Collection[str] = (),
+    package: str | None = None,
+) -> set[str]:
+    """Find imported names and their aliases in literal module-scope `__all__` lists."""
+    defined, imported = module_bindings(nodes, modules, package)
+    exports = set()
+    export_targets = set()
+    export_mentions = set()
+    for node in nodes:
+        match node:
+            case ast.Name(id="__all__"):
+                export_mentions.add(node)
+            case (
+                ast.Assign(targets=[ast.Name(id="__all__") as target], value=value)
+                | ast.AnnAssign(
+                    target=ast.Name(id="__all__") as target,
+                    value=value,
+                )
+            ):
+                assert isinstance(value, ast.List | ast.Tuple), f"{source}:{node.lineno}: keep __all__ literal"
+                assert all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts), (
+                    f"{source}:{node.lineno}: __all__ must contain literal names"
+                )
+                export_targets.add(target)
+                exports.update(item.value for item in value.elts if isinstance(item, ast.Constant))
+    assert export_mentions == export_targets, f"{source}: keep __all__ as an explicit list of exported names"
+    return (exports if "*" in imported else exports & imported) - defined

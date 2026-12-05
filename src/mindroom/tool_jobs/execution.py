@@ -533,6 +533,7 @@ async def _run_managed_call(
                     toolkit_name=job.toolkit_name,
                     source_event_id=context.membership_turn_id,
                     source_kind=context.source_kind,
+                    silent=context.silent,
                     adapter=job.adapter,
                     owner=owner,
                     operation=partial(_releasing, reference, job.operation, function.name),

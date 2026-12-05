@@ -13,7 +13,9 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.models import ModelConfig
 from mindroom.delegation.state import DelegationState
 from mindroom.delivery_gateway import ResponseIdentity
-from mindroom.hooks import (
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     EVENT_CONTACT_BEFORE_SEND,
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -25,11 +27,6 @@ from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
-    HookContext,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    hook,
 )
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
@@ -76,6 +73,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.hooks.context import HookContext, ToolAfterCallContext, ToolBeforeCallContext
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.teams.envelope import TeamTurnSpec
 

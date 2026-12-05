@@ -22,7 +22,8 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
 )
 from mindroom.event_journal.models import EventClass, EventKind
-from mindroom.hooks import EVENT_REACTION_RECEIVED, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
 from mindroom.owner_run_options import restore_owner_run
 from mindroom.reply_scope import current_span
@@ -47,7 +48,7 @@ from tests.test_turn_rerun import _emit
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.hooks import ReactionReceivedContext
+    from mindroom.hooks.context import ReactionReceivedContext
     from mindroom.reply_turn.request import ResponseRequest
 
 

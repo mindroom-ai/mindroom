@@ -35,7 +35,25 @@ from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import resolve_runtime_paths
 from mindroom.dispatch_source import MESSAGE_SOURCE_KIND
 from mindroom.entity_resolution import persist_offline_entity_accounts, prepared_entity_names_by_user_id
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    AfterResponseContext,
+    BeforeResponseContext,
+    CancelledResponseContext,
+    CancelledResponseInfo,
+    FinalResponseDraft,
+    FinalResponseTransformContext,
+    HookBindings,
+    MessageEnrichContext,
+    MessageEnvelope,
+    MessageReceivedContext,
+    ResponseDraft,
+    ResponseResult,
+    SystemEnrichContext,
+)
+from mindroom.hooks.execution import emit, emit_collect, emit_final_response_transform, emit_transform
+from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.state import build_hook_room_state_querier
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -44,25 +62,6 @@ from mindroom.hooks import (
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
     EVENT_MESSAGE_RECEIVED,
     EVENT_SYSTEM_ENRICH,
-    AfterResponseContext,
-    BeforeResponseContext,
-    CancelledResponseContext,
-    CancelledResponseInfo,
-    FinalResponseDraft,
-    FinalResponseTransformContext,
-    HookBindings,
-    HookRegistryState,
-    MessageEnrichContext,
-    MessageEnvelope,
-    MessageReceivedContext,
-    ResponseDraft,
-    ResponseResult,
-    SystemEnrichContext,
-    build_hook_room_state_querier,
-    emit,
-    emit_collect,
-    emit_final_response_transform,
-    emit_transform,
     validate_event_name,
 )
 from mindroom.matrix.rooms import is_dm_room
@@ -92,7 +91,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookContext
+    from mindroom.hooks.context import HookContext
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.tool_system.authoring import Toolkit

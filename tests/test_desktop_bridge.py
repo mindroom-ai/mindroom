@@ -7849,8 +7849,16 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
             element_index: int,
             value: str,
             allow_value_change: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
-            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            backend.set_value(
+                app_id,
+                state_id,
+                element_index,
+                value,
+                allow_value_change=allow_value_change,
+                is_interrupted=is_interrupted,
+            )
             super().set_value(
                 app_id=app_id,
                 state_id=state_id,
@@ -7869,6 +7877,7 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
             start: int | None = None,
             end: int | None = None,
             allow_value_change: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
             backend.select_text(
                 app_id,
@@ -7878,6 +7887,7 @@ async def test_batch_with_mac_backend_chains_text_edits_and_keypress_and_blocks_
                 start=start,
                 end=end,
                 allow_value_change=allow_value_change,
+                is_interrupted=is_interrupted,
             )
 
         def type_text(self, **kwargs: object) -> None:
@@ -8098,6 +8108,7 @@ class _DiffWindowBatchProvider(FakeProvider):
         element_index: int,
         value: str,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         if ("set_value", self._next_call("set_value")) in self.fail_on_call:
             raise self.fail_on_call[("set_value", self.call_counts["set_value"])]
@@ -8108,6 +8119,7 @@ class _DiffWindowBatchProvider(FakeProvider):
             element_index=element_index,
             value=value,
             allow_value_change=allow_value_change,
+            is_interrupted=is_interrupted,
         )
 
     def click_element(self, *, app_id: str, state_id: str, element_index: int, **_extra: object) -> None:
@@ -8242,8 +8254,16 @@ def _mac_multi_window_batch_harness(
             element_index: int,
             value: str,
             allow_value_change: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
-            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            backend.set_value(
+                app_id,
+                state_id,
+                element_index,
+                value,
+                allow_value_change=allow_value_change,
+                is_interrupted=is_interrupted,
+            )
             super().set_value(
                 app_id=app_id,
                 state_id=state_id,
@@ -8973,8 +8993,16 @@ def _mac_autowait_cross_pr_harness(
             element_index: int,
             value: str,
             allow_value_change: bool = False,
+            is_interrupted: Callable[[], bool] | None = None,
         ) -> None:
-            backend.set_value(app_id, state_id, element_index, value, allow_value_change=allow_value_change)
+            backend.set_value(
+                app_id,
+                state_id,
+                element_index,
+                value,
+                allow_value_change=allow_value_change,
+                is_interrupted=is_interrupted,
+            )
             super().set_value(
                 app_id=app_id,
                 state_id=state_id,

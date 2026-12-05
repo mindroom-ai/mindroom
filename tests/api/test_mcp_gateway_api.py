@@ -30,7 +30,9 @@ from mindroom.api.app_state import app_state
 from mindroom.api.connections_session_cookie import connections_session_cookie, issue_connections_session
 from mindroom.api.mcp_gateway import GatewayRuntime, gateway_cors_origins, gateway_lifespan, install_gateway_routes
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookRegistry, ToolBeforeCallContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.mcp_gateway import admission
 from mindroom.mcp_gateway import tools as gateway_tools
 from mindroom.tool_system import toolkit_builder
@@ -49,6 +51,7 @@ if TYPE_CHECKING:
     from starlette.responses import Response
 
     from mindroom.api.connection_agents import AgentToolContext
+    from mindroom.hooks.context import ToolBeforeCallContext
 
 ORIGIN = "https://assistant.example.org"
 RESOURCE = ORIGIN + "/mcp"

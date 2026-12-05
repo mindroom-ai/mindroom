@@ -13,17 +13,11 @@ from mindroom.agent_modes import resolve_agent_mode_override, set_agent_mode
 from mindroom.commands.mode_commands import handle_mode_command
 from mindroom.config.models import ModelConfig, ReasoningConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.hooks import (
-    EVENT_TURN_ENDED,
-    EVENT_TURN_RESOLVE_PLAN,
-    HookRegistry,
-    TurnPlan,
-    TurnPlanContext,
-    TurnPromptCacheEstimate,
-    WorkflowPlan,
-    emit_turn_plan,
-    hook,
-)
+from mindroom.hooks.context import TurnPlanContext, TurnPromptCacheEstimate
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import emit_turn_plan
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TURN_ENDED, EVENT_TURN_RESOLVE_PLAN, TurnPlan, WorkflowPlan
 from mindroom.llm.prompt_cache import PromptCacheStatus
 from mindroom.participation import ParticipationGate
 from mindroom.runtime_resolution import resolve_agent_storage
@@ -43,7 +37,7 @@ from tests.test_turn_lifecycle_events import _publish_hooks
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from mindroom.hooks import TurnLifecycleContext
+    from mindroom.hooks.context import TurnLifecycleContext
     from mindroom.response_turn import ResponseTurnContext
 
 

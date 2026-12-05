@@ -1327,7 +1327,7 @@ async def test_a_silent_scheduled_check_streams_no_sub_agent_frames(
     )
     context, _bot = _in_room(runtime, room)
 
-    with tool_runtime_context(replace(context, source_kind=SILENT_SCHEDULE_SOURCE_KIND)):
+    with tool_runtime_context(replace(context, source_kind=SILENT_SCHEDULE_SOURCE_KIND, silent=True)):
         result = await ai_response(turn, paths, config)
 
     assert result.text.endswith("Done")

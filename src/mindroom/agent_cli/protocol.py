@@ -53,6 +53,7 @@ class ToolListOperation(_Operation):
     """List lightweight metadata with explicit pagination."""
 
     operation: Literal["tools.list"]
+    toolkit: _TOOLKIT | None = None
     cursor: str | None = Field(default=None, max_length=1024)
     limit: int = Field(default=100, ge=1, le=1000)
 
@@ -67,11 +68,12 @@ class ToolSearchOperation(_Operation):
 
 
 class ToolDescribeOperation(_Operation):
-    """Load one exact toolkit/function descriptor."""
+    """Describe a toolkit or one function; shorthand calls require a singleton."""
 
     operation: Literal["tools.describe"]
     toolkit: _TOOLKIT
     function: _SELECTOR | None = None
+    require_single: bool = False
 
 
 class ToolCallOperation(_Operation):

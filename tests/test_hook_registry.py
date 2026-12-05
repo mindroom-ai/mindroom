@@ -8,23 +8,22 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from mindroom.automations import automation
 from mindroom.automations.builtins import resolve_automation_definition
+from mindroom.automations.registry import automation
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.plugin import HookOverrideConfig, PluginEntryConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.hooks import (
+from mindroom.hooks.context import MessageEnvelope, MessageReceivedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import _eligible_hooks
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     EVENT_BOT_READY,
     EVENT_CONFIG_RELOADED,
     EVENT_MESSAGE_ENRICH,
     EVENT_MESSAGE_RECEIVED,
-    HookRegistry,
-    MessageEnvelope,
-    MessageReceivedContext,
-    hook,
 )
-from mindroom.hooks.execution import _eligible_hooks
 from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from tests.conftest import bind_runtime_paths, message_origin, runtime_paths_for, test_runtime_paths

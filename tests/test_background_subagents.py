@@ -19,7 +19,7 @@ from mindroom.delegation.background import (
     reconcile_delegation,
 )
 from mindroom.delegation.sessions import subagent_liveness
-from mindroom.hooks import HookRegistry
+from mindroom.hooks.registry import HookRegistry
 from mindroom.tool_jobs import runtime as background
 from mindroom.tool_jobs.control import (
     JobControl,

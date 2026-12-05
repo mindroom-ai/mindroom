@@ -36,7 +36,9 @@ from mindroom.event_journal.replies import ReplyStore
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookRegistry, ToolBeforeCallContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
@@ -94,6 +96,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.event_journal.backend import Transaction
     from mindroom.event_journal.models import MatrixDelivery
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.message_target import MessageTarget
     from mindroom.reply_presentation import Presentation
     from mindroom.reply_turn.request import ResponseRequest

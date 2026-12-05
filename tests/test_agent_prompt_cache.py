@@ -16,7 +16,8 @@ from mindroom.config.main import Config
 from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.history.request_messages import TurnMessages, build_request
 from mindroom.history.types import ScopeSummary
-from mindroom.hooks import EnrichmentItem, render_system_enrichment_block
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.messages import Message, system_text
 from mindroom.llm.provider import ModelRequest
 from mindroom.media_inputs import MediaInputs

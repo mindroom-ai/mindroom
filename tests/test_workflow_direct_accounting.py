@@ -22,13 +22,13 @@ from mindroom.constants import DIRECT_CHILD_RUNS_KEY, RECEIVED_DELEGATIONS_KEY
 from mindroom.delegation.background import child_snapshot, delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import SPENT_RUNS_KEY, DelegationChild, DelegationState
-from mindroom.hooks import (
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
     EVENT_TURN_ENDED,
     EVENT_TURN_PAUSED,
     EVENT_TURN_RESOLVE_PLAN,
     TurnPlan,
     WorkflowPlan,
-    hook,
 )
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.provider import UsageReported
@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.cost import DirectChildRun
     from mindroom.delegation.recovery import ChildToolEvidence
-    from mindroom.hooks import TurnLifecycleContext, TurnPlanContext
+    from mindroom.hooks.context import TurnLifecycleContext, TurnPlanContext
     from mindroom.response_sources import SourceFate
     from mindroom.run_telemetry import RunTelemetry
     from mindroom.tool_jobs.runtime import BackgroundJob

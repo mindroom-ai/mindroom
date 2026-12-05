@@ -17,14 +17,10 @@ from mindroom.history.conversation_text import utterances
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.request_size import RequestSizer
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EVENT_COMPACTION_AFTER,
-    EVENT_COMPACTION_BEFORE,
-    CompactionHookContext,
-    HookRegistry,
-    TranscriptLine,
-    hook,
-)
+from mindroom.hooks.context import CompactionHookContext, TranscriptLine
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import Capabilities, ModelIdentity, ModelRequest, NativeCompactionReplay, TurnCompleted
