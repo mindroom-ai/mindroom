@@ -13,7 +13,6 @@ from uuid import uuid4
 
 from mindroom.authorization import is_sender_allowed_for_entity_replies_in_room
 from mindroom.constants import ATTACHMENT_IDS_KEY, MATRIX_SOURCE_EVENT_REVISIONS_METADATA_KEY
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.matrix.typing import typing_indicator
 from mindroom.mid_turn import MidTurnMode
 from mindroom.owner_run_options import OwnerRun, OwnerRunOption
@@ -228,8 +227,8 @@ class ResponseRequest:
 
     @property
     def quiet(self) -> bool:
-        """Return whether the turn shows no placeholder, stream, or typing: a silent schedule's or a contact turn's."""
-        return self.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND or self.contact is not None
+        """Return whether the turn shows no placeholder, stream, or typing: a silent wake or a contact turn."""
+        return self.response_envelope.origin.silent or self.contact is not None
 
 
 def correlation_id_for_request(request: ResponseRequest) -> str:
@@ -268,10 +267,9 @@ async def response_typing_indicator(
     """Expose typing only for a response whose progress may be visible, which a quiet one's never is.
 
     A contact turn, quiet as it is, sends ``contact_receipt`` instead, once its participation lets it become visible,
-    unless it runs a silent schedule, whose hidden trigger nobody waits on.
+    unless it runs from a silent wake, whose hidden trigger nobody waits on.
     """
-    silent_schedule = request.response_envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
-    if silent_schedule or (request.quiet and contact_receipt is None):
+    if request.response_envelope.origin.silent or (request.quiet and contact_receipt is None):
         yield
         return
 

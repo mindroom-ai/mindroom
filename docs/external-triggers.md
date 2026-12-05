@@ -20,6 +20,17 @@ Triggers are created and managed by tool calls in a live Matrix conversation, no
 Trigger records are stored in the primary runtime's [control state](deployment/storage.md#data-persistence) (`reactive_triggers.db` for reactive triggers, alongside direct trigger records and replay claims).
 Agent workers and sandbox runners do not receive the control state path.
 
+## Silent Wakes
+
+Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`.
+A silent wake posts no chat message and shows no typing or streaming progress.
+As with [silent scheduled delivery](scheduling.md#silent-delivery), a successful run suppresses its reply if the final response is empty or whitespace-only, or ends with `NO_REPLY` in any case alone on its last non-blank line.
+The run instead leaves a collapsed Matrix audit card readable by room members, except in contact rooms.
+Findings, approval prompts, and explicit tool output (for example, from `matrix_message`) still post normally.
+Without `silent=True`, `NO_REPLY` does not suppress the reply.
+
+`silent=True` cannot be combined with `new_thread=True`, even when that is the event source's default. Set `target_thread_id="room"` to run on the room timeline, or name a fixed thread. The wake itself does not reopen an existing thread; a visible report or approval can reopen it. A silent GitHub event subscription can use the scoped `watch_pr` exception only when it targets a fixed thread.
+
 ## Configuration
 
 The `mindroom config init` starter and new hosted instances give Mind the `triggers` tool with `defer: true`.
@@ -243,7 +254,7 @@ def check():
 | `target_thread_id` | current thread in current room, else timeline | Fixed thread root ID, `"room"` for the current room timeline, or omitted (mutually exclusive with `new_thread`). |
 | `new_thread` | `false` | Open a fresh thread per firing (or per `thread_key`). |
 | `thread_key` | none | Optional grouping key (requires `new_thread=True`). |
-| `reopen_on_fire` | `false` | When `true`, removes the `resolved` thread tag before delivering the wake message. |
+| `reopen_on_fire` | `false` | When `true`, removes the `resolved` thread tag before delivering the wake message; ignored on silent wakes. |
 | `once` | `false` | Disable automatically after one firing. |
 | `max_fires_per_hour` | `10` | Per-rule hourly cap, bounded by `triggers.max_fires_per_hour`. |
 | `cooldown_seconds` | `0` | Minimum seconds between consecutive firings. |
@@ -545,7 +556,7 @@ For a dedicated single-target watcher that posts directly to `/api/triggers/<tri
 | `target_room_id` | current room | Room to post in; only administrators can choose another. |
 | `target_thread_id` | current thread (in current room) | Post every delivery into this existing thread, or pass `"room"` to explicitly post to the room's main timeline. |
 | `new_thread` | `false` | Post each delivery as a new room-level message so the agent answers in a fresh thread with a fresh session. |
-| `reopen_on_fire` | `false` | Automatically clear the `resolved` tag on a fixed target thread before delivering a trigger firing. |
+| `reopen_on_fire` | `false` | Automatically clear the `resolved` tag on a fixed target thread before delivering a trigger firing; ignored on silent wakes. |
 | `allowed_kinds` | any | Accepted `kind` values; others are rejected. |
 | `replay_window_seconds` | policy default | Maximum signature age, capped by policy. |
 | `max_body_bytes` | policy default | Request body limit, capped by policy. |

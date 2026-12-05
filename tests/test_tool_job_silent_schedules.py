@@ -14,10 +14,10 @@ from mindroom.ai import stream_agent_response
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_source import REACTIVE_TRIGGER_SOURCE_KIND, SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.response_turn import TurnSinks, collect_streamed_response_content
-from mindroom.tool_jobs.conversation import current_conversation
+from mindroom.tool_jobs.conversation import current_conversation, restored_job_context
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
@@ -116,7 +116,7 @@ async def _run_silent_turn(
     )
     paths = _runtime_paths(tmp_path)
     entity_ids(config, paths)
-    context = replace(_delegate_runtime_context(config, paths), source_kind=SILENT_SCHEDULE_SOURCE_KIND)
+    context = replace(_delegate_runtime_context(config, paths), source_kind=SILENT_SCHEDULE_SOURCE_KIND, silent=True)
     owner = context.execution_identity
     runtime = await tool_job_runtime(paths.storage_root)
     pin_background_tool_jobs(context.config, paths)
@@ -239,13 +239,14 @@ async def test_quiet_and_visible_results_stay_with_their_own_replies(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_accepted_job_persists_silent_delivery_policy_across_restart(tmp_path: Path) -> None:
-    """A silent schedule's jobs stay with quiet replies after a restart, apart from visible ones."""
+@pytest.mark.parametrize("source_kind", [SILENT_SCHEDULE_SOURCE_KIND, REACTIVE_TRIGGER_SOURCE_KIND])
+async def test_accepted_job_persists_silent_delivery_policy_across_restart(tmp_path: Path, source_kind: str) -> None:
+    """A silent wake's jobs stay with quiet replies after a restart, apart from visible ones."""
     bot = _bot(tmp_path)
     bot.config.background_tool_jobs.enabled = True
     runner = unwrap_extracted_collaborator(bot._response_runner)
     envelope = _plain_request(_target(thread_id="$thread")).response_envelope
-    envelope = replace(envelope, origin=replace(envelope.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND))
+    envelope = replace(envelope, origin=replace(envelope.origin, source_kind=source_kind, silent=True))
     context = runner.deps.tool_runtime.build_context(
         envelope.target,
         user_id=envelope.requester_id,
@@ -277,7 +278,11 @@ async def test_accepted_job_persists_silent_delivery_policy_across_restart(tmp_p
         await runtime.recover()
         restored = pending_outcome(runtime, job_id)
         assert restored is not None
-        assert restored.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+        assert restored.source_kind == source_kind
+        assert restored.silent
+        restored_context = restored_job_context(replace(context, silent=False), restored)
+        assert restored_context.silent
+        assert restored_context.source_kind == source_kind
         assert owner.room_id is not None
         assert owner.requester_id is not None
         conversation = {

@@ -46,7 +46,9 @@ from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
+    ORIGINAL_SENDER_KEY,
     SILENT_SCHEDULE_CLEARTEXT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
     SILENT_SCHEDULE_RUN_CONTENT_KEY,
     SILENT_SCHEDULE_RUN_EVENT_TYPE,
     SOURCE_KIND_KEY,
@@ -58,7 +60,11 @@ from mindroom.constants import (
     TURN_RESTRICTIONS_KEY,
 )
 from mindroom.delivery_gateway import DeliveryGateway
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
+from mindroom.dispatch_source import (
+    EXTERNAL_TRIGGER_SOURCE_KIND,
+    REACTIVE_TRIGGER_SOURCE_KIND,
+    SILENT_SCHEDULE_SOURCE_KIND,
+)
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
@@ -112,6 +118,7 @@ from mindroom.tool_system.runtime_context import (
     get_worker_progress_pump,
     require_tool_runtime_context,
 )
+from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import ResponseAction
 from mindroom.turn_record import SourceDisposition, TurnRecord
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, TurnRestrictions
@@ -172,7 +179,7 @@ _BARE_PROMPT = f'<msg event_id="{_SOURCE}" from="{_REQUESTER}"><![CDATA[hello]]>
 _TEAM_HEADER = "🤝 **Team Response** (Writer, Checker):\n\n"
 _EDIT_INTERVAL = 0.0
 _TEAM_MEMBERS = "**Writer**: Writer fact.\n\n**Checker**: Checker fact."
-_QUIET_DELIVERY = "Return exactly NO_REPLY when this scheduled check completes routinely without findings."
+_QUIET_DELIVERY = "Return exactly NO_REPLY when this check completes routinely without findings."
 
 
 class _EchoTools(Toolkit):
@@ -550,13 +557,14 @@ async def _dispatch_room_message(
     *,
     sender: str = _REQUESTER,
     event_class: EventClass = EventClass.ACTIONABLE,
+    kind: EventKind = EventKind.MESSAGE,
 ) -> None:
-    """Admit a real Matrix message or edit and let the dispatcher hand it off to its turn owner."""
+    """Admit a real Matrix message, edit, or wake and let the dispatcher hand it off to its turn owner."""
     bot = turn.bot
     assert bot.client is not None
     event = nio.Event.parse_event(
         {
-            "type": "m.room.message",
+            "type": SILENT_SCHEDULE_EVENT_TYPE if kind is EventKind.SCHEDULE_TRIGGER else "m.room.message",
             "sender": sender,
             "room_id": _ROOM,
             "event_id": event_id,
@@ -565,7 +573,7 @@ async def _dispatch_room_message(
         },
     )
     dispatcher = bot._journal_dispatcher
-    await admit_dispatch_event(dispatcher, bot.client.rooms[_ROOM], event, EventKind.MESSAGE, event_class)
+    await admit_dispatch_event(dispatcher, bot.client.rooms[_ROOM], event, kind, event_class)
     await dispatcher.drain_once()
 
 
@@ -1304,6 +1312,67 @@ async def test_silent_schedule_audits_exactly_one_terminal_event(
     assert "42" in call["result_preview"]
 
 
+@pytest.mark.parametrize(
+    ("source_kind", "answer_text"),
+    [(REACTIVE_TRIGGER_SOURCE_KIND, "NO_REPLY"), (EXTERNAL_TRIGGER_SOURCE_KIND, "Disk full.")],
+)
+async def test_silent_trigger_wake_dispatches_and_settles_in_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+    answer_text: str,
+) -> None:
+    """Run a journaled hidden wake all the way through the model and Matrix outbox."""
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        seed_source=False,
+        show_tool_calls=False,
+        tools=["calculator"],
+        scripts={"default": [calls(tool_call("calculate", "check", action="multiply", a=6, b=7)), answer(answer_text)]},
+    )
+    sender = turn.bot.matrix_id.full_id
+    task = {"task_id": "tr_silent_demo", "description": "Check disk usage"}
+    await _dispatch_room_message(
+        turn,
+        _SOURCE,
+        2,
+        {
+            "body": "Check disk usage",
+            "m.mentions": {"user_ids": [sender]},
+            ORIGINAL_SENDER_KEY: _REQUESTER,
+            SOURCE_KIND_KEY: source_kind,
+            SILENT_SCHEDULE_CLEARTEXT_KEY: True,
+            SILENT_SCHEDULE_RUN_CONTENT_KEY: task,
+        },
+        sender=sender,
+        kind=EventKind.SCHEDULE_TRIGGER,
+    )
+    await drain_coalescing(turn.bot)
+    assert not await turn.pending()
+    assert not tuple(tmp_path.rglob(".mindroom/scheduled_runs/*.json"))
+    assert turn.bot.client.room_typing.await_args_list == []
+    expected = {"version": 1, **task, "trigger_event_id": _SOURCE}
+    if answer_text == "NO_REPLY":
+        assert not turn.homeserver.writes
+        [content] = turn.homeserver.audits.values()
+        assert content[SOURCE_KIND_KEY] == source_kind
+        assert content[SILENT_SCHEDULE_CLEARTEXT_KEY] is content[SUPPRESS_PUSH_KEY] is True
+        assert expected.items() <= content[SILENT_SCHEDULE_RUN_CONTENT_KEY].items()
+        assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY]["outcome"] == "no_report"
+        assert content[AI_RUN_METADATA_KEY]["status"] == "completed"
+        [call] = _trace_events(content)
+        assert call["tool_call_id"] == "check"
+    else:
+        assert not turn.homeserver.audits
+        [content] = turn.homeserver.writes
+        assert _body(content) == answer_text
+        assert content[SILENT_SCHEDULE_RUN_CONTENT_KEY] == expected
+        assert SILENT_SCHEDULE_CLEARTEXT_KEY not in content
+    assert "m.relates_to" not in content
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "lost-ack", "shutdown", "replaced-device"])
 async def test_silent_schedule_retry_only_resends_the_frozen_audit(
     tmp_path: Path,
@@ -1574,6 +1643,59 @@ async def _respond_auto_approved(turn: _Turn, request: ResponseRequest, *, team:
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=turn.bot._runtime_view)
     finally:
         await shutdown_approval_runtime()
+
+
+@pytest.mark.usefixtures("echo_tool")
+@pytest.mark.parametrize("team", [False, True], ids=["agent", "team"])
+async def test_silent_trigger_approval_resumes_quietly_and_edits_its_visible_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    team: bool,
+) -> None:
+    """The persisted trigger origin and attribution survive rehydration from the approval journal."""
+    wake = [calls(tool_call("echo", "approve", text="sample")), answer("NO_REPLY")]
+    scripts = {"default": wake}
+    if team:
+        scripts = {
+            "default": [calls(tool_call("delegate_task_to_members", "call-all", task="Check")), answer("NO_REPLY")],
+            "writer-model": wake,
+            "checker-model": [answer("NO_REPLY")],
+        }
+    turn = await _turn(
+        tmp_path,
+        monkeypatch,
+        streaming=True,
+        show_tool_calls=False,
+        tools=[_ECHO_TOOL],
+        scripts=scripts,
+    )
+    if team:
+        turn.bot.config.agents["writer"].tools = [_ECHO_TOOL]
+    request = _plain_request(MessageTarget.resolve(_ROOM, None, None))
+    envelope = request.response_envelope
+    origin = replace(
+        envelope.origin,
+        source_kind=REACTIVE_TRIGGER_SOURCE_KIND,
+        intent=TurnIntent.EXTERNAL_TRIGGER,
+        silent=True,
+    )
+    task = {"task_id": "tr_silent_demo", "trigger_event_id": _SOURCE}
+    await _respond_auto_approved(
+        turn,
+        replace(request, response_envelope=replace(envelope, origin=origin), silent_schedule=task),
+        team=team,
+    )
+    assert turn.homeserver.statuses == ["pending", "completed"]
+    [initial, final] = turn.homeserver.writes
+    assert final["m.relates_to"]["event_id"] == (await turn.reply()).event_id
+    assert "NO_REPLY" not in _body(final)
+    assert visible_content_from_content(final)[SILENT_SCHEDULE_RUN_CONTENT_KEY] == {"version": 1, **task}
+    assert initial["body"] != final["m.new_content"]["body"]
+    assert not turn.homeserver.audits
+    turn.bot.client.room_redact.assert_not_awaited()
+    turn.bot.client.room_typing.assert_not_awaited()
+    assert _QUIET_DELIVERY in system_text(turn.models["default"].requests[-1].messages)
 
 
 @pytest.mark.usefixtures("echo_tool")

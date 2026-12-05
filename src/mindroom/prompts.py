@@ -253,7 +253,7 @@ BACKGROUND_JOBS_FOLLOW_UP_PROMPT = (
     "user what happened, as a reply to the request that started them."
 )
 BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT = (
-    "[RUNTIME UPDATE, NOT A USER MESSAGE] Background jobs a silent scheduled run started earlier in this conversation "
+    "[RUNTIME UPDATE, NOT A USER MESSAGE] Background jobs a silent run started earlier in this conversation "
     'have ended; this turn\'s background jobs context lists them. Call job(action="collect") once to read their '
     "results; report findings or failures if any, otherwise follow the silent delivery instructions."
 )

@@ -155,10 +155,11 @@ class FakeMatrix:
         content: dict[str, Any],
         *,
         provenance: OutboundProvenance,
+        message_type: str = "m.room.message",
         transaction_id: str | None = None,
     ) -> DeliveredMatrixEvent | None:
         """Record one Matrix send, or fail it."""
-        del client, transaction_id
+        del client, transaction_id, message_type
         self.started.set()
         if self.gate is not None:
             await self.gate.wait()
