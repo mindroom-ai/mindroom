@@ -366,7 +366,7 @@ async def test_a_failure_after_a_hosted_tool_committed_the_attempt_is_final(fail
 )
 def test_only_a_hosted_tool_that_reads_keeps_the_attempt_retryable(name: str, *, commits: bool) -> None:
     """Tool search and compaction repeat no work; every other hosted tool acts or costs, on every route."""
-    assert hosted_tool_started(name) == StreamProgress(commits=commits)
+    assert hosted_tool_started(name) == StreamProgress(commits=commits, hosted_tool=True)
 
 
 @pytest.mark.asyncio

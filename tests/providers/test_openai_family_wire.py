@@ -16,6 +16,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -3948,6 +3949,36 @@ def _reasoning_reply(*, summary: bool) -> dict[str, Any]:
     output = [_PACK_REASONING, _PACK_MESSAGE] if summary else [_PACK_MESSAGE]
     created, text = _text_events(_PACK)
     return _responses_reply(created, *([_PACK_SUMMARY_DELTA] if summary else []), text, _completed(output))
+
+
+@pytest.mark.asyncio
+async def test_responses_decode_measures_visible_text_not_the_reasoning_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The summary is first output, but neither its arrival nor hidden tokens measure visible decode."""
+    summary_at = time.monotonic() + 1.0
+    clock = iter((summary_at, summary_at + 8.0, summary_at + 8.25, summary_at + 9.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    created, text = _text_events("Pack ")
+    usage = {**_RESPONSE_USAGE, "output_tokens": 1020, "output_tokens_details": {"reasoning_tokens": 1000}}
+    ended = {**_completed(), "response": _response(output=[_PACK_REASONING, _PACK_MESSAGE], usage=usage)}
+    reply = _responses_reply(
+        created,
+        _PACK_SUMMARY_DELTA,
+        {**text, "sequence_number": 2, "output_index": 1},
+        {**text, "sequence_number": 3, "output_index": 1, "delta": "light."},
+        ended,
+    )
+    built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+
+    turn = await complete(built.adapter, ModelRequest(messages=[_user()]))
+
+    assert turn.message.reasoning_content == "Think. "
+    metrics = turn.usage
+    assert metrics.duration is not None
+    assert metrics.time_to_first_token == pytest.approx(metrics.duration - 9.0)
+    assert (metrics.decode_output_tokens, metrics.decode_duration) == (20, 0.25)  # 80 tokens/s
 
 
 @pytest.mark.asyncio

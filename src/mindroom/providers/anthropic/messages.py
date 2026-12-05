@@ -357,7 +357,7 @@ class ClaudeProvider:
                     elif event.type in _PROVIDER_EVENT_TYPES:
                         # Block starts, tool-call argument pieces, and server-tool blocks carry no output but
                         # show the provider is still working; the SDK's own convenience events repeat them.
-                        yield _progress(event)
+                        yield timer.output(_progress(event))
         except Exception as error:
             failure = _provider_error(error, provider=self.identity.provider)
             failure.rejected_media = _rejected_media(error, request.messages)

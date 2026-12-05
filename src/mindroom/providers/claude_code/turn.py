@@ -94,6 +94,7 @@ class _Step:
     reusable: bool = False
     unoffered_rounds: int = 0
     unoffered_message: str | None = None
+    has_ledger_output: bool = False
 
     def _reported(self) -> list[ModelEvent]:
         partial = add_usage(self.usage, None if self.current is None else _metrics(self.current))
@@ -161,6 +162,7 @@ class _Step:
         before, counted = session.ledger, session.counted
         extra = {key: max(0, used - before.get(key, 0) - counted.get(key, 0)) for key, used in ledger.items()}
         session.ledger = ledger
+        self.has_ledger_output = extra["output_tokens"] > 0
         if any(extra.values()):
             self.usage = add_usage(replace(_metrics(extra), context=None), self.usage)
         self.raw_stop_reason = result.stop_reason
@@ -341,6 +343,7 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
         raise ProviderUnavailable(failure, provider=identity.provider)
     for call in step.calls:
         yield timer.output(ToolCallReady(call))
+    timer.decode_unreliable |= step.has_ledger_output
     content = "".join(step.text) or None
     session.answer = answer_of(content, step.calls) if step.reusable else None
     if step.stop_reason == "output_limit":

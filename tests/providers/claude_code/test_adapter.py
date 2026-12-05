@@ -11,7 +11,9 @@ import signal
 import stat
 import sys
 import threading
+import time
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -1752,7 +1754,15 @@ def _ledger(**counters: int) -> dict[str, int]:
     return {"inputTokens": 0, "cacheCreationInputTokens": 0, "cacheReadInputTokens": 0, "outputTokens": 0, **counters}
 
 
-async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("extra_output", [0, 3], ids=["input-only", "untimed-output"])
+async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_output: int,
+) -> None:
+    first = time.monotonic() + 1.0
+    clock = iter((first, first + 0.25, first + 0.5))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
     message = {"input_tokens": 3, "cache_creation_input_tokens": 40, "cache_read_input_tokens": 200, "output_tokens": 9}
     # Claude Code also asked another model something for itself, which no model message of the turn shows.
     ledger = {
@@ -1762,7 +1772,7 @@ async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(tmp_path
             cacheReadInputTokens=200,
             outputTokens=9,
         ),
-        "claude-invented-small": _ledger(inputTokens=7, outputTokens=3),
+        "claude-invented-small": _ledger(inputTokens=7, outputTokens=extra_output),
     }
     cli = fake_cli(tmp_path, {"turns": [[{"text": "Hello.", "usage": message}, {"result": {"modelUsage": ledger}}]]})
 
@@ -1773,10 +1783,13 @@ async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(tmp_path
         10,
         40,
         200,
-        12,
+        9 + extra_output,
     )
     # The context the answer held is still that of its model message.
     assert answer.usage.context.input_tokens == 3
+    assert (answer.usage.decode_duration, answer.usage.decode_output_tokens) == (
+        (None, 0) if extra_output else (0.25, 9)
+    )
 
 
 async def test_what_a_later_turn_used_is_what_the_ledger_of_its_process_grew_by(tmp_path: Path) -> None:

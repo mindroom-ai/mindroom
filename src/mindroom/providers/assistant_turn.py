@@ -62,25 +62,32 @@ class TurnTimer:
 
     Text, reasoning, and complete tool calls are output; usage reports and stream progress are not. An adapter passes
     every output event it yields through ``output`` or ``chunk``, including the tool calls it completes only after its
-    stream ends.
+    stream ends. ``text_decode_only`` measures visible text on routes that stream summaries instead of reasoning.
     """
 
     started: float = field(default_factory=time.monotonic)
     first_output_at: float | None = None
-    last_output_at: float | None = None
-    output_events: int = 0
+    first_decode_at: float | None = None
+    last_decode_at: float | None = None
+    decode_events: int = 0
     saw_reasoning: bool = False
+    text_decode_only: bool = False
+    decode_unreliable: bool = False
 
     def output(self, event: StreamEvent) -> StreamEvent:
         """Return ``event``, tracking when the turn's output arrives."""
+        if isinstance(event, StreamProgress) and event.hosted_tool and self.first_decode_at is not None:
+            self.decode_unreliable = True
         if isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
             now = time.monotonic()
             if self.first_output_at is None:
                 self.first_output_at = now
-            self.last_output_at = now
-            self.output_events += 1
-            if isinstance(event, ReasoningDelta):
-                self.saw_reasoning = True
+            if not self.text_decode_only or isinstance(event, TextDelta):
+                if self.first_decode_at is None:
+                    self.first_decode_at = now
+                self.last_decode_at = now
+                self.decode_events += 1
+                self.saw_reasoning |= isinstance(event, ReasoningDelta)
         return event
 
     def chunk(self, events: Sequence[StreamEvent]) -> Iterator[StreamEvent]:
@@ -101,9 +108,17 @@ def stamp_finished_turn(message: Message, identity: ModelIdentity, timer: TurnTi
     if timer.first_output_at is None:
         return
     metrics.time_to_first_token = timer.first_output_at - timer.started
-    if metrics.decode_duration is not None or timer.output_events < 2 or timer.last_output_at is None:
+    if (
+        metrics.decode_duration is not None
+        or timer.decode_unreliable
+        or timer.decode_events < 2
+        or timer.first_decode_at is None
+        or timer.last_decode_at is None
+        # A text-only window cannot account for the output tokens in a function call.
+        or (timer.text_decode_only and message.tool_calls)
+    ):
         return
-    decode_duration = timer.last_output_at - timer.first_output_at
+    decode_duration = timer.last_decode_at - timer.first_decode_at
     decode_tokens = metrics.tokens.output_tokens
     if not timer.saw_reasoning and metrics.tokens.reasoning_tokens > 0:
         decode_tokens = max(0, decode_tokens - metrics.tokens.reasoning_tokens)

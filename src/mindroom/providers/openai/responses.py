@@ -442,7 +442,7 @@ class ResponsesAdapter:
         if request.compact_on_demand and not self.capabilities.native_compaction_on_demand:
             msg = "This Responses route does not support on-demand compaction."
             raise ValueError(msg)
-        timer = TurnTimer()
+        timer = TurnTimer(text_decode_only=True)
         _, injected = apply_request_headers({})
         replay, kwargs, client = None, {}, None
         try:
