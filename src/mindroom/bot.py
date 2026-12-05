@@ -1772,6 +1772,15 @@ class AgentBot:
             admission_fence=self._runtime_view.admission_fence,
             is_accepting_work=lambda: self.accepting_work,
             policy_config_provider=self.orchestrator.effective_policy_config,
+            retitle_thread=lambda room_id, thread_id, event_id, body: (
+                self._post_response_effects_support.retitle_thread(
+                    room_id,
+                    thread_id,
+                    event_id=event_id,
+                    body=body,
+                    use_global_ai_policy=False,
+                )
+            ),
         )
 
         if call_manager is None:

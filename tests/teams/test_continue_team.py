@@ -116,6 +116,7 @@ async def test_an_approved_member_call_resumes_the_member_and_then_the_leader() 
             tools=[replace(delegation, result="42")],
             member_responses=[],
             metrics=run_metrics(("leader-model", leader_usage), start=paused.metrics),
+            model_calls=2,
         ),
     )
     # The member runs the approved call and answers; its record keeps the decision on the call.
@@ -128,6 +129,7 @@ async def test_an_approved_member_call_resumes_the_member_and_then_the_leader() 
             decided=approved_call(waiting, PRODUCT),
             added=[result(call, PRODUCT)],
             answered=("42", checker_usage),
+            model_calls=2,
         ),
     )
     assert paused.to_dict() == before

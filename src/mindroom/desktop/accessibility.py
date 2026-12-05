@@ -201,6 +201,10 @@ class AccessibilityActionOutcomeUnknownError(AccessibilityError):
     """An accessibility action failed after it may have changed local state."""
 
 
+class AccessibilityMenuShortcutDisabledError(AccessibilityError):
+    """A matching menu binding was disabled; no shortcut was sent."""
+
+
 @dataclass(frozen=True, slots=True)
 class DesktopRect:
     """One rectangle in logical desktop coordinates."""
@@ -1877,6 +1881,7 @@ class _MacAccessibilityBackend:
                     app_reference,
                     window,
                     target=target,
+                    shortcut=shortcut,
                     select_all=select_all,
                 )
         # Only a missing binding can fall back to guarded PID input.
@@ -1897,6 +1902,7 @@ class _MacAccessibilityBackend:
         window: object,
         *,
         target: KeyboardTarget | None,
+        shortcut: tuple[str, int],
         select_all: bool,
     ) -> bool:
         if target is not None:
@@ -1906,7 +1912,16 @@ class _MacAccessibilityBackend:
             if select_all and self._select_all_focused_text_via_ax(app_reference, target=target):
                 return True
             msg = "No enabled accessibility menu item matches the shortcut; no shortcut was invoked."
-            raise AccessibilityError(msg)
+            key, modifier_mask = shortcut
+            if key in {"S", "Z"}:
+                chord = f"Cmd+Shift+{key}" if modifier_mask else f"Cmd+{key}"
+                msg = (
+                    f"The app's {chord} menu item is disabled; no shortcut was sent. "
+                    "This can happen if the app hasn't been activated yet. "
+                    "Re-observe first. If the app is inactive and the shortcut is still needed, "
+                    "ask the user to bring it to the front, then re-observe before retrying."
+                )
+            raise AccessibilityMenuShortcutDisabledError(msg)
         if os_safety.is_macos_screen_locked():
             raise AccessibilityError(os_safety.SCREEN_LOCKED_ERROR)
         error = self._services.AXUIElementPerformAction(item, self._services.kAXPressAction)
@@ -2075,7 +2090,7 @@ class _MacAccessibilityBackend:
     def _focusable_keyboard_target(self, stored: _StoredMacState, index: int, *, typing: bool) -> object:
         if typing:
             reference = self._writable_value_target(stored, index)
-            if stored.public.elements[index].role not in {"AXTextField", "AXTextArea", "AXComboBox"}:
+            if stored.public.elements[index].role not in _TEXT_FIELD_ROLES:
                 msg = "Element-targeted typing requires an editable text field."
                 raise AccessibilityError(msg)
         else:
@@ -3991,6 +4006,7 @@ __all__ = [
     "AccessibilityCapture",
     "AccessibilityElement",
     "AccessibilityError",
+    "AccessibilityMenuShortcutDisabledError",
     "AccessibilityState",
     "AccessibilityStateDiff",
     "AccessibilityWindowChangedError",

@@ -156,6 +156,89 @@ pytestmark = pytest.mark.usefixtures("squad_probe")
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("member_limit", [1, 2])
+async def test_team_leader_and_member_have_separate_model_budgets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    member_limit: int,
+) -> None:
+    """The leader stops after delegating, and the member applies its independent limit."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegate", "writer", "Report")],
+        writer=[calls(tool_call("touch", "touch", label="a"), content="Starting."), answer("Member answer.")],
+    )
+    team.config.teams["squad"].max_model_calls_per_turn = 1
+    team.config.agents["writer"].max_model_calls_per_turn = member_limit
+
+    with capture_logs() as logs:
+        chunks = await team.stream(show_tool_calls=False)
+
+    assert "Starting." in rendered(chunks[-1])
+    assert ("Member answer." in rendered(chunks[-1])) == (member_limit == 2)
+    record, [member] = team.stored_runs()
+    assert record.status is member.status is RunStatus.completed
+    assert (record.model_calls, member.model_calls) == (1, member_limit)
+    assert ProbeToolkit.calls == ["a"]
+    warnings = {(entry["entity"], entry["calls"]) for entry in logs if entry["event"] == "model_call_limit_reached"}
+    assert warnings == ({("squad", 1), ("writer", 1)} if member_limit == 1 else {("squad", 1)})
+
+
+@pytest.mark.asyncio
+async def test_team_model_budget_prevents_an_empty_reply_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty leader reply at the model-call cap stores the prompt and ends cleanly."""
+    team = squad_turn(tmp_path, monkeypatch, leader=[answer("")])
+    team.config.teams["squad"].max_model_calls_per_turn = 1
+
+    assert await team.stream(show_tool_calls=False) == []
+
+    record, members = team.stored_runs()
+    assert record.status is RunStatus.completed
+    assert record.model_calls == 1
+    assert any(message.role == "user" for message in record.messages)
+    assert all(message.role != "assistant" for message in record.messages)
+    assert not members
+    assert team.recorder.outcome == "completed"
+
+
+@pytest.mark.asyncio
+async def test_approval_resume_counts_requests_the_team_and_member_started_before_pausing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restored approval runs its decided tool but does not reset either model budget."""
+    team = squad_turn(
+        tmp_path,
+        monkeypatch,
+        leader=[delegate("delegate", "checker", "Touch it")],
+        checker=[calls(tool_call("touch", "call-touch", label="dangerous"), content="I will touch it.")],
+        approval_rules=_TOUCH_NEEDS_APPROVAL,
+    )
+    team.config.teams["squad"].max_model_calls_per_turn = 1
+    team.config.agents["checker"].max_model_calls_per_turn = 1
+    with pytest.raises(ResponsePausedForApproval) as raised:
+        await team.stream(show_tool_calls=False)
+    assert ProbeToolkit.calls == []
+
+    result = await team.resume(
+        raised.value.paused,
+        approved=True,
+        approvals=(member_approval("call-touch", "dangerous"),),
+    )
+
+    assert isinstance(result, CompletedApprovalRun)
+    assert ProbeToolkit.calls == ["dangerous"]
+    record, [member] = team.stored_runs()
+    assert record.status is member.status is RunStatus.completed
+    assert (record.model_calls, member.model_calls) == (1, 1)
+    assert len(team.models["default"].requests) == len(team.models["checker-model"].requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_streamed_team_reply_renders_the_members_and_the_consensus_and_stores_their_rows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

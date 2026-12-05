@@ -20,7 +20,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
-from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, run_model_loop
+from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, ModelCallBudget, run_model_loop
 from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
@@ -220,6 +220,7 @@ def plan_resume(
     A team resumes several members from one approval, so it plans every member before any of them runs.
     """
     record = resumed_record(paused)
+    record.model_calls = paused.model_calls_before_resume
     decided = decide_requirements(record, approved=approved, denied=denied, external_results=external_results)
     check_approved_tools_offered(spec, approved)
     return ResumePlan(record=record, decided=tuple(decided))
@@ -267,6 +268,7 @@ def resumed_record[R: AnyRunRecord](paused: R) -> R:
     continues, which already shows the text written before the pause, adds only the rest (``new_handover_content``).
     The copy is deep, so no field it carries is shared with ``paused`` and a refused resume changes nothing; a team
     record keeps its own copy of the member runs that ended before the pause and of its paused member runs.
+    Copying preserves the stored count as-is; the caller that actually runs the resume seeds its request accounting.
     """
     if paused.status is not RunStatus.paused:
         msg = f"Only a paused run can be resumed; run {paused.run_id!r} is {paused.status.value}"
@@ -317,6 +319,18 @@ def decide_requirements(
     return list(requirements.values())
 
 
+def _with_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHooks) -> LoopHooks:
+    """Use a caller's shared budget or the spec's own limit; carry paused requests into either."""
+    budget = hooks.model_call_budget
+    if budget is None and spec.max_model_calls_per_turn is not None:
+        budget = ModelCallBudget(spec.max_model_calls_per_turn)
+        hooks = replace(hooks, model_call_budget=budget)
+    if budget is not None:
+        budget.started = max(budget.started, record.model_calls or 0)
+        record.model_calls = budget.started
+    return hooks
+
+
 async def drive_run[R: AnyRunRecord](
     spec: AgentSpec,
     record: R,
@@ -345,6 +359,7 @@ async def drive_run[R: AnyRunRecord](
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     functions, limit = spec.model_functions, spec.max_tool_calls_per_turn
+    hooks = _with_model_call_budget(spec, record, hooks)
     nested_host = None
     try:
         await connect_toolkits(spec.toolkits, closes)
@@ -366,12 +381,16 @@ async def drive_run[R: AnyRunRecord](
             resumed=resumed,
             nested_host=nested_host,
         )
-        async with closing_async_stream(loop):
-            async for event in loop:
-                if isinstance(event, LoopEnded):
-                    paused = event.paused
-                else:
-                    yield event
+        try:
+            async with closing_async_stream(loop):
+                async for event in loop:
+                    if isinstance(event, LoopEnded):
+                        paused = event.paused
+                    else:
+                        yield event
+        finally:
+            if hooks.turn_control is not None:
+                hooks.turn_control.discard_unsent()
         _end(record, messages, started, RunStatus.paused if paused else RunStatus.completed)
         if persist is not None:
             await persist(record)

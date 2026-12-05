@@ -118,6 +118,7 @@ class PostResponseEffectsSupport:
         delivered_response: DeliveredResponse,
         *,
         retitle: bool = False,
+        use_global_ai_policy: bool | None = None,
     ) -> None:
         """Queue background thread summarization with timing instrumentation; ``retitle`` summarizes whatever the count."""
         summary_coro = maybe_generate_thread_summary(
@@ -131,6 +132,7 @@ class PostResponseEffectsSupport:
             entity_name=entity_name or self.agent_name,
             membership_index=self.runtime.agent_reply_memberships,
             retitle=retitle,
+            use_global_ai_policy=use_global_ai_policy,
         )
         create_background_task(
             self._timed_thread_summary(
@@ -138,11 +140,19 @@ class PostResponseEffectsSupport:
             ),
             name=f"thread_summary_{room_id}_{thread_id}",
             owner=self.runtime,
-            # Call-transcript notes are instance work, never a continuation of an agent turn.
+            # Call writebacks are never a continuation of the caller's ambient AI policy scope.
             context=Context() if retitle else None,
         )
 
-    def retitle_thread(self, room_id: str, thread_id: str, *, event_id: str, body: str) -> None:
+    def retitle_thread(
+        self,
+        room_id: str,
+        thread_id: str,
+        *,
+        event_id: str,
+        body: str,
+        use_global_ai_policy: bool = True,
+    ) -> None:
         """Queue a summary of the thread now, whatever its count, counting the message this bot just posted there."""
         self._queue_thread_summary(
             room_id,
@@ -150,6 +160,7 @@ class PostResponseEffectsSupport:
             None,
             DeliveredResponse(event_id=event_id, body=body),
             retitle=True,
+            use_global_ai_policy=use_global_ai_policy,
         )
 
     def build_deps(

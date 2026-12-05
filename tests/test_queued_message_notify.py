@@ -19,6 +19,7 @@ from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
 from mindroom.ai_policy import _narrow_ai_policy_scope, current_ai_policy_scope
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
+from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
 from mindroom.coalescing.batch import (
     CoalescingKey,
@@ -29,6 +30,7 @@ from mindroom.coalescing.batch import (
 )
 from mindroom.coalescing.gate import CoalescingGate, ReadyPendingEvent
 from mindroom.config.agent import AgentConfig
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
 from mindroom.config.mid_turn import MidTurnConfig
@@ -978,6 +980,66 @@ async def test_retitling_a_thread_summarizes_it_now_counting_the_message_just_po
     assert sent["body"] == "Launch plan call"
     assert sent["m.relates_to"]["event_id"] == "$thread"
     assert sent[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("thread_summary_baselines")
+@pytest.mark.parametrize(
+    ("agent_tag", "use_global_ai_policy", "blocked"),
+    [
+        pytest.param("remote", False, False, id="agent-allows-model"),
+        pytest.param("local", False, True, id="agent-blocks-model"),
+        pytest.param("local", True, False, id="global-allows-model"),
+    ],
+)
+async def test_retitle_new_call_transcript_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_tag: str,
+    use_global_ai_policy: bool,
+    blocked: bool,
+) -> None:
+    """Title an unechoed transcript under the selected policy, without inheriting an ambient agent scope."""
+    model = ScriptedModel([answer('{"title": "Launch plan call"}')])
+    monkeypatch.setattr("mindroom.providers.registry._build_adapter", lambda *_, **__: model)
+    config = _config(tmp_path)
+    config.ai_policy = AIPolicyConfig(default=["remote"])
+    config.models["default"].tags = ["remote"]
+    config.agents["general"].allow_ai_tags = [agent_tag]
+    runtime_paths = runtime_paths_for(config)
+    client = make_matrix_client_mock()
+    room_id, root_id, body = "!room:localhost", "$transcript", "We planned the launch."
+    client.room_send.return_value = nio.RoomSendResponse(event_id="$summary", room_id=room_id)
+    runtime = BotRuntimeState(orchestrator=ready_runtime(config, runtime_paths), client=client)
+    support = PostResponseEffectsSupport(
+        runtime=runtime,
+        logger=MagicMock(),
+        runtime_paths=runtime_paths,
+        conversation_reader=make_conversation_reader_mock(),
+        membership=make_membership_stub(),
+        agent_name="general",
+    )
+
+    with _narrow_ai_policy_scope([], label="another execution"), capture_logs() as logs:
+        support.retitle_thread(room_id, root_id, event_id=root_id, body=body, use_global_ai_policy=use_global_ai_policy)
+        assert await wait_for_background_tasks(owner=runtime)
+
+    if blocked:
+        assert not model.requests
+        client.room_send.assert_not_awaited()
+        (denial,) = [log for log in logs if log["event"] == "ai_policy_blocked"]
+        assert (denial["purpose"], denial["destination"], denial["scope"]) == (
+            "summary",
+            "models.default",
+            "agents.general",
+        )
+    else:
+        (request,) = model.requests
+        assert summarized_lines(request) == [f"{client.user_id}: {body}"]
+        (sent,) = [call.kwargs["content"] for call in client.room_send.await_args_list]
+        assert sent["body"] == "Launch plan call"
+        assert sent["m.relates_to"]["event_id"] == root_id
+        assert sent[THREAD_SUMMARY_CONTENT_KEY]["message_count"] == 1
 
 
 @pytest.mark.asyncio

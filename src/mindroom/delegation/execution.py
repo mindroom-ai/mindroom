@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict, Unpac
 from uuid import uuid4
 
 from mindroom.agent_loop.build import tool_owners_by_agent
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agents import create_agent
 from mindroom.ai_run_metadata import prior_usage_by_run
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_call_ids
@@ -483,6 +484,10 @@ async def _execute_child(
             continuation_count=0,
         )
         if decision.continuation is not None:
+            model_calls = response.model_calls_before_resume
+            budget = ModelCallBudget(build.spec.max_model_calls_per_turn, started=model_calls)
+            if budget.stop_if_exhausted(entity=child.child_agent_name):
+                return _ChildOutcome(response, toolkit_owners)
             note_child_run_id(child, uuid4().hex, runtime_paths, model_name=decision.continuation.model_name)
             spent = {} if response.metrics is None else {response.run_id: response.metrics}
             return await _start_child_envelope(
@@ -495,6 +500,7 @@ async def _execute_child(
                 refresh_scheduler=refresh_scheduler,
                 # The continuation's runs follow the resumed run and the attempts its turn spent before it.
                 prior_usage=prior_usage_by_run(response.metadata) | spent,
+                model_calls=model_calls,
                 include_folded_tool_outputs=False,
             )
     return _ChildOutcome(response, toolkit_owners)
@@ -510,6 +516,7 @@ async def _start_child_envelope(
     prompt: str,
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     prior_usage: Mapping[str, RunMetrics] | None = None,
+    model_calls: int = 0,
     include_folded_tool_outputs: bool = True,
 ) -> _ChildOutcome:
     """Run the normal response loop in the child's retained conversation scope.
@@ -528,6 +535,7 @@ async def _start_child_envelope(
             runtime_paths=runtime_paths,
             refresh_scheduler=refresh_scheduler,
             prior_usage=prior_usage,
+            model_calls=model_calls,
             include_folded_tool_outputs=include_folded_tool_outputs,
         )
     except ResponsePausedForApproval as suspension:

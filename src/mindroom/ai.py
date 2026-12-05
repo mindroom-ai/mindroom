@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from mindroom.agent_cli.cli_shell_agent import bind_standard_cli
@@ -15,6 +15,7 @@ from mindroom.agent_cli.lifetime import cli_control_calls, current_cli_lifetime
 from mindroom.agent_cli.minimal_agent import minimal_attempt, minimal_turn, presented_build
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL
 from mindroom.agent_loop.build import prompt_for_turn, tool_owners_by_agent
+from mindroom.agent_loop.model_loop import ModelCallBudget
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext
 from mindroom.agent_run_context import append_knowledge_availability_enrichment
@@ -67,7 +68,7 @@ from mindroom.hooks import (
 )
 from mindroom.knowledge.utils import resolve_agent_knowledge_access_async
 from mindroom.llm.events import ReasoningDelta, RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
-from mindroom.llm.messages import EMPTY_META, Message, wake_prompt_event
+from mindroom.llm.messages import EMPTY_META, Message, is_parent_steering_message, wake_prompt_event
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.llm.request_context import RequestAttribution, bind_llm_request_log_context
 from mindroom.llm.runs import RunRecord, RunStatus
@@ -102,6 +103,8 @@ from mindroom.response_turn import (
     build_llm_request_log_context,
     build_matrix_run_metadata,
     collect_streamed_response_content,
+    completed_attempt_followup,
+    discard_empty_reply_messages,
     is_empty_reply,
     pause_without_approval_error,
     paused_attempt_from_response,
@@ -138,11 +141,11 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import LoopHooks, LoopState, TurnProgressHook
+    from mindroom.agent_loop.model_loop import LoopHooks, LoopState, LoopStopReason, TurnLoopControl, TurnProgressHook
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.approval.resume import ResumeDecisions
     from mindroom.config.main import Config
@@ -153,7 +156,7 @@ if TYPE_CHECKING:
     from mindroom.history.turn_recorder import TurnRecorder
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
-    from mindroom.llm.events import RunEvent
+    from mindroom.llm.events import ReportedCall, RunEvent
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
@@ -363,6 +366,8 @@ class _AgentRunContext:
     runtime_paths: RuntimePaths
     # The turn's record, where the run's mid-turn compaction notes the calls a fold summarized.
     turn_recorder: TurnRecorder
+    model_call_budget: ModelCallBudget | None = None
+    loop_control: TurnLoopControl | None = None
 
     @property
     def agent_name(self) -> str:
@@ -519,6 +524,53 @@ def _attempt_request_log_context(run_context: _AgentRunContext) -> dict[str, obj
     )
 
 
+def _reload_stop_text(controls: Sequence[ReportedCall]) -> str | None:
+    """Return the visible explanation when a config reload ended this attempt."""
+    return next((call.result for call in controls if call.tool_name == CONFIG_RELOAD_CALL), None)
+
+
+def _before_persist_attempt(
+    run: TurnRunState,
+    run_context: _AgentRunContext,
+    continuation: TurnContinuationRunState,
+    state: _StreamingAttemptState,
+    record: AnyRunRecord,
+) -> None:
+    """Decide whether this terminal record is a stopped turn before taking its persistence snapshot."""
+    control = run_context.loop_control
+    budget = run.model_call_budget
+    if record.status is not RunStatus.completed or record.parent_run_id is not None:
+        if record.status is RunStatus.error and record.parent_run_id is None and control is not None:
+            control.settle()
+        return
+    if budget is None and control is None:
+        return
+
+    controls = cli_control_calls(record.run_id)
+    stopped = _reload_stop_text(controls)
+    is_empty = not stopped and _is_empty_reply(state, record)
+    followup = completed_attempt_followup(
+        run_context.turn,
+        run,
+        continuation,
+        is_empty=is_empty,
+        tool_executions=record.tools or (),
+        control_calls=() if stopped else controls,
+    )
+    if control is not None:
+        if followup.retry_empty:
+            # The retry will not replay this run. Keep the delivered steering as ordinary request input.
+            run.retry_messages = tuple(
+                message
+                for message in record.messages
+                if not message.from_history and is_parent_steering_message(message)
+            )
+        elif not followup.will_continue:
+            control.settle()
+    if is_empty and budget is not None and budget.stops_response:
+        discard_empty_reply_messages(record)
+
+
 def _begin_attempt(
     run: TurnRunState,
     run_context: _AgentRunContext,
@@ -536,10 +588,17 @@ def _begin_attempt(
         replays=lambda record: replays_as_turn(
             run_context.turn,
             record,
-            is_empty=_is_empty_reply(stream_state, record),
+            is_empty=_is_empty_reply(stream_state, record)
+            and (run.model_call_budget is None or not run.model_call_budget.stops_response),
         ),
         usage_kind=run_context.turn.usage_kind,
     )
+    budget = run.model_call_budget
+    if run_context.loop_control is not None or (budget is not None and budget.limit is not None):
+        storage = replace(
+            storage,
+            before_persist=partial(_before_persist_attempt, run, run_context, continuation, stream_state),
+        )
     metadata = with_prior_usage(run_context.metadata, run.prior_usage)
     if (workflow_run_id := run_context.turn.workflow_run_id) is not None:
         metadata = {**(metadata or {}), "workflow_run_id": workflow_run_id}
@@ -615,6 +674,8 @@ def _agent_loop_hooks(
             on_usage_updated=on_usage_updated,
             execution_identity=ctx.execution_identity,
             continue_after_text=run_context.owner_effects.continue_after_text,
+            model_call_budget=run_context.model_call_budget,
+            loop_control=run_context.loop_control,
         ),
         participation=ctx.participation,
         skill_review_capture=ctx.skill_review_capture,
@@ -765,16 +826,26 @@ def _assert_agent_target(agent_name: str, config: Config) -> None:
 
 
 def _turn_session_id(ctx: ResponseTurnContext) -> str:
-    """Return the turn's session id, which agent response turns always run with, and bind the turn's timing scope.
-
-    The timing scope is one short identifier for correlating AI timing logs; asyncio task contexts isolate it, and
-    the next turn in a reused task overwrites it.
-    """
+    """Return the session id required by an agent response turn."""
     if not ctx.session_id:
         msg = "agent response turns require ResponseTurnContext.session_id"
         raise ValueError(msg)
-    timing_scope.set((ctx.reply_to_event_id or ctx.run_id or ctx.session_id)[:20])
     return ctx.session_id
+
+
+@contextmanager
+def _agent_response_scope(ctx: ResponseTurnContext, config: Config) -> Iterator[None]:
+    """Bind the agent policy and timing scope only during stream pulls and close."""
+    with agent_ai_policy_scope(config, ctx.entity_label):
+        scope = ctx.reply_to_event_id or ctx.run_id or ctx.session_id
+        if scope is None:
+            yield
+            return
+        token = timing_scope.set(scope[:20])
+        try:
+            yield
+        finally:
+            timing_scope.reset(token)
 
 
 def _mark_pipeline_timing(pipeline_timing: DispatchPipelineTiming | None, label: str) -> None:
@@ -1170,6 +1241,9 @@ async def _prepare_agent_run_context(
     scope_context: ScopeSessionContext | None,
     turn_recorder: TurnRecorder,
     on_model_resolved: Callable[[str], None] | None = None,
+    model_call_budget: ModelCallBudget | None = None,
+    loop_control: TurnLoopControl | None = None,
+    retry_messages: tuple[Message, ...] = (),
 ) -> _AgentRunContext:
     """Prepare one attempt of an agent response, as its ``continuation`` state asks, through metadata assembly."""
     model_name = continuation.active_model_name or ctx.active_model_name
@@ -1178,6 +1252,7 @@ async def _prepare_agent_run_context(
     ctx = replace(
         ctx,
         prompt=continuation.active_prompt,
+        runtime_context_messages=(*ctx.runtime_context_messages, *retry_messages),
         prompt_meta=EMPTY_META if turn_recorder.prompt_folded else ctx.prompt_meta,
         model_prompt=continuation.active_model_prompt,
         current_timestamp_ms=continuation.active_current_timestamp_ms,
@@ -1237,6 +1312,8 @@ async def _prepare_agent_run_context(
         config=config,
         runtime_paths=runtime_paths,
         turn_recorder=turn_recorder,
+        model_call_budget=model_call_budget,
+        loop_control=loop_control,
     )
 
 
@@ -1250,6 +1327,7 @@ async def run_delegated_child_response(
     supports_native_tool_approval: bool = True,
     approval_config: Config | None = None,
     prior_usage: Mapping[str, RunMetrics] | None = None,
+    model_calls: int = 0,
     include_folded_tool_outputs: bool = True,
 ) -> str:
     """Execute the normal response envelope for a prepared child owned by either adapter.
@@ -1348,6 +1426,7 @@ async def run_delegated_child_response(
             sinks=sinks,
             resume=TurnResume(
                 prior_usage=prior_usage or {},
+                model_calls=model_calls,
                 include_folded_tool_outputs=include_folded_tool_outputs,
             ),
         )
@@ -1389,6 +1468,8 @@ class TurnResult:
     failed: HandledAttempt | None = None
     # What the subagent turns whose results the turn received cost.
     subagent_cost: SubagentCost = field(default_factory=SubagentCost)
+    stop_reason: LoopStopReason | Literal["completed", "error"] = "completed"
+    model_calls: int = 0
 
     @cached_property
     def run_metadata(self) -> dict[str, Any]:
@@ -1401,6 +1482,11 @@ class TurnResult:
         build = ending.build_run_metadata if ending is not None else None
         with receiving_subagent_cost(self.subagent_cost):
             return build() if build is not None else {}
+
+
+def _default_agent_model_call_budget(config: Config, name: str) -> ModelCallBudget:
+    limit = config.resolve_scope(name).max_model_calls_per_turn if name in config.agents else None
+    return ModelCallBudget(limit)
 
 
 async def ai_response(
@@ -1421,8 +1507,10 @@ async def ai_response(
     failed: list[HandledAttempt] = []
     sinks = sinks or TurnSinks()
     subagent_cost = SubagentCost() if sinks.subagent_cost is None else sinks.subagent_cost
+    budget = sinks.model_call_budget or _default_agent_model_call_budget(config, ctx.entity_label)
     reporting = replace(
         sinks,
+        model_call_budget=budget,
         run_metadata_collector=None,
         on_completed=completed.append,
         on_failed=failed.append,
@@ -1437,11 +1525,16 @@ async def ai_response(
             preview_limits=config.defaults.tool_trace_preview.to_limits(),
         ),
     )
+    completion = completed[-1] if completed else None
+    failure = failed[-1] if failed else None
+    is_error = failure is not None or (completion is not None and completion.status is RunStatus.error)
     return TurnResult(
         text=body,
-        completed=completed[-1] if completed else None,
-        failed=failed[-1] if failed else None,
+        completed=completion,
+        failed=failure,
         subagent_cost=subagent_cost,
+        stop_reason="error" if is_error else budget.stop_reason or "completed",
+        model_calls=budget.started,
     )
 
 
@@ -1588,7 +1681,7 @@ def stream_agent_response(
     first fresh request.
     """
     return context_bound_async_stream(
-        context_factory=lambda: agent_ai_policy_scope(config, ctx.entity_label),
+        context_factory=lambda: _agent_response_scope(ctx, config),
         stream_factory=lambda: _stream_agent_response(ctx, runtime_paths, config, sinks=sinks, resume=resume),
     )
 
@@ -1604,6 +1697,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
     ctx = _with_background_tool_jobs(ctx, config, runtime_paths)
     sinks = sinks or TurnSinks()
     agent_name = ctx.entity_label
+    if sinks.model_call_budget is None:
+        sinks = replace(sinks, model_call_budget=_default_agent_model_call_budget(config, agent_name))
 
     def reply_error(
         error: Exception,
@@ -1673,6 +1768,9 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 scope_context=run.scope_context,
                 turn_recorder=run.record,
                 on_model_resolved=sinks.on_model_resolved,
+                model_call_budget=run.model_call_budget,
+                loop_control=sinks.loop_control,
+                retry_messages=run.take_retry_messages(),
             )
         except Exception as e:
             if skipped := skip_unapproved_attempt(ctx.participation, reason="preparation_failed"):
@@ -1769,15 +1867,18 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
             return
 
         control_calls = cli_control_calls(attempt.run_id)
-        stopped = next((call.result for call in control_calls if call.tool_name == CONFIG_RELOAD_CALL), None)
-        if stopped:
+        if stopped := _reload_stop_text(control_calls):
             # The run stopped after the refused call, before the model could answer: the reply ends with why.
             shown = state.assistant_text
             state.assistant_text = append_stream_text(shown, stopped, separate=True)
             yield TextDelta(state.assistant_text[len(shown) :])
-        completed_without_output = not reply_ended_for_follow_up() and _stream_completed_without_visible_output(
-            state,
-            record,
+        is_empty = _is_empty_reply(state, record)
+        budget = run.model_call_budget
+        explicit_stop = budget is not None and budget.stops_response
+        completed_without_output = (
+            not explicit_stop
+            and not reply_ended_for_follow_up()
+            and _stream_completed_without_visible_output(state, record)
         )
         final_status = RunStatus.error if completed_without_output else RunStatus.completed
         empty_error_info = (
@@ -1791,7 +1892,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
                 status=final_status,
                 replayable_text=state.assistant_text or final_text,
                 has_visible_content=bool(state.assistant_text or final_text),
-                is_empty=_is_empty_reply(state, record),
+                is_empty=is_empty,
                 run_id=record.run_id,
                 attempt_run_id=attempt.run_id,
                 usage=record.metrics,

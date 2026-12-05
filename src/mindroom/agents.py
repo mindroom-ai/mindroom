@@ -2175,6 +2175,7 @@ def _create_sandbox_agent(
         system_messages=(),
         toolkits=tool_assembly.toolkits,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
+        max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
     subagent_context = _subagent_context(config, agent_name, delegation_depth, ())
     prompt = PromptSpec(
@@ -2592,6 +2593,7 @@ def create_agent(
         system_messages=(),
         toolkits=tool_assembly.toolkits,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
+        max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
     unreachable_toolkits = _append_tool_access_instructions(
         instructions,

@@ -27,6 +27,7 @@ class AgentSpec:
     an agent without one. ``toolkits`` offer each function name once, as the agent's build resolved them
     (``offered_toolkits``). ``functions`` indexes all of them by name in offer order; ``model_functions`` excludes
     nested-only functions. ``max_tool_calls_per_turn`` bounds the tool calls of one run, and with it the model requests.
+    ``max_model_calls_per_turn`` caps started model requests directly when the caller does not supply a shared budget.
     """
 
     id: str
@@ -35,6 +36,7 @@ class AgentSpec:
     system_messages: tuple[Message, ...]
     toolkits: tuple[AdaptedToolkit, ...]
     max_tool_calls_per_turn: int | None = None
+    max_model_calls_per_turn: int | None = None
     functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
     model_functions: Mapping[str, ToolFunction] = field(init=False, repr=False, compare=False)
 

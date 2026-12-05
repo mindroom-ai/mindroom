@@ -99,6 +99,7 @@ from mindroom.desktop.protocol import (
     validate_batch_steps,
 )
 from mindroom.desktop.provider import (
+    BackgroundClickEffectUnverifiedError,
     DesktopProvider,
     DesktopProviderError,
     missing_macos_desktop_permissions,
@@ -153,6 +154,7 @@ _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
 }
 _OBSERVATION_ACCESS_ENDED = "Access to this application ended before the observation could be returned."
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
+_BATCH_FOLLOW_UP_ADVICE = "inspect the fresh app state before deciding the next step."
 _CHROMIUM_BROWSER_HINT = (
     "Stable-targeted desktop browser control is enabled on this bridge; prefer "
     "browser_read/browser_control(target='desktop') for web pages, forms, and navigation, "
@@ -1431,10 +1433,7 @@ class DesktopBridge:
             )
             warning = _follow_up_warning(
                 execution.result,
-                partial=(
-                    "Fresh app state could not be read after the failure; "
-                    "request get_app_state before deciding the next step."
-                ),
+                partial="Fresh app state could not be read; request get_app_state before deciding the next step.",
                 completed=(
                     "The desktop action completed, but fresh app state could not be read; do not repeat the action "
                     "automatically. Request get_app_state before deciding the next step."
@@ -1448,14 +1447,12 @@ class DesktopBridge:
         blocked = self._follow_up_guard(command, execution, app_id, controller_key, mode=mode)
         if blocked is not None:
             return blocked
-        follow_up_result = (
-            {
-                **execution.result,
-                "warning": _follow_up_warning(execution.result, partial=obs.warning, completed=obs.warning),
+        follow_up_result = execution.result
+        if obs.warning is not None:
+            follow_up_result = {
+                **follow_up_result,
+                "warning": _follow_up_warning(follow_up_result, partial=obs.warning),
             }
-            if obs.warning is not None
-            else execution.result
-        )
         return _Execution(
             result=follow_up_result,
             observed_state=obs.state,
@@ -2049,6 +2046,11 @@ class DesktopBridge:
                     )
             except UserInterruptedError as exc:
                 return self._interrupted_execution_response(command, exc, app_id=app_id)
+            except BackgroundClickEffectUnverifiedError as exc:
+                self._observations.invalidate_diff_bases(app_id)
+                result = self._unknown_control_result(command, exc)
+            else:
+                result = {"action": command.action, "action_completed": True}
             finally:
                 self._observations.invalidate_fingerprints(app_id)
         if self._is_controller_interrupted(controller_key):
@@ -2058,7 +2060,7 @@ class DesktopBridge:
                 extra={"action": command.action, "action_outcome": "unknown"},
             )
         return _Execution(
-            self._with_chromium_browser_hint({"action": command.action, "action_completed": True}, app_id),
+            self._with_chromium_browser_hint(result, app_id),
             follow_up_app=app_id,
             pinned_window_id=prepared.pinned_window_id,
             previous_fingerprint=prepared.previous_fingerprint,
@@ -2259,20 +2261,25 @@ class DesktopBridge:
                 pinned_window_id=pinned_window_id,
                 check_wait=lambda: self._wait_for_blocked_warning(app_id, command, controller_key),
             )
-        except UserInterruptedError as exc:
-            action_outcome = "unknown" if exc.input_sent else ("partial" if had_side_effect else "not_sent")
-            return self._batch_interrupted_response(
-                command,
-                app_id=app_id,
-                completed_steps=completed_steps,
-                total_steps=total_steps,
-                action_outcome=action_outcome,
-            )
-        except AccessibilityActionOutcomeUnknownError as exc:
+        except (UserInterruptedError, AccessibilityActionOutcomeUnknownError) as exc:
+            if isinstance(exc, UserInterruptedError) or (
+                isinstance(exc, BackgroundClickEffectUnverifiedError)
+                and self._is_controller_interrupted(controller_key)
+            ):
+                outcome = "unknown"
+                if isinstance(exc, UserInterruptedError) and not exc.input_sent:
+                    outcome = "partial" if had_side_effect else "not_sent"
+                return self._batch_interrupted_response(
+                    command,
+                    app_id=app_id,
+                    completed_steps=completed_steps,
+                    total_steps=total_steps,
+                    action_outcome=outcome,
+                )
             self._observations.invalidate_diff_bases(app_id)
             return self._unknown_control_response(
                 command,
-                reason=str(exc),
+                reason=exc,
                 completed_steps=completed_steps,
                 total_steps=total_steps,
                 failed_step={"index": index, "action": step.action},
@@ -2448,7 +2455,7 @@ class DesktopBridge:
         warning = (
             f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
             f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
-            "inspect the fresh app state before deciding the next step."
+            f"{_BATCH_FOLLOW_UP_ADVICE}"
         )
         return _Execution(
             {
@@ -3009,7 +3016,15 @@ class DesktopBridge:
             )
             if key in result
         }
-        return success_response(command, result={**preserved, "warning": _OMITTED_STATE_WARNING})
+        warning = _follow_up_warning(result, partial=_OMITTED_STATE_WARNING)
+        if command.action == "batch" and result.get("action_outcome") == "partial":
+            before, advice, after = warning.rpartition(_BATCH_FOLLOW_UP_ADVICE)
+            if advice:
+                warning = f"{before}request get_app_state before deciding the next step.{after}"
+        preserved["warning"] = warning
+        if not fits_inline(command, preserved):
+            preserved["warning"] = _OMITTED_STATE_WARNING
+        return success_response(command, result=preserved)
 
     def _observation_refused(
         self,
@@ -3086,12 +3101,27 @@ class DesktopBridge:
         self,
         command: DesktopCommand,
         *,
-        reason: str | None = None,
+        reason: str | AccessibilityActionOutcomeUnknownError | None = None,
         completed_steps: int | None = None,
         total_steps: int | None = None,
         failed_step: dict[str, object] | None = None,
     ) -> DesktopResponse:
-        if command.action in DESKTOP_SHELL_ACTIONS:
+        result = self._unknown_control_result(command, reason)
+        step_details = {"completed_steps": completed_steps, "total_steps": total_steps, "failed_step": failed_step}
+        result.update({key: value for key, value in step_details.items() if value is not None})
+        if fits_inline(command, result):
+            return success_response(command, result=result)
+        return self._bounded_fallback_response(command, result)
+
+    @staticmethod
+    def _unknown_control_result(
+        command: DesktopCommand,
+        reason: str | AccessibilityActionOutcomeUnknownError | None,
+    ) -> dict[str, object]:
+        unverified_click = isinstance(reason, BackgroundClickEffectUnverifiedError)
+        if unverified_click:
+            warning = "Inspect any follow-up observation or request get_app_state. Do not repeat automatically."
+        elif command.action in DESKTOP_SHELL_ACTIONS:
             warning = (
                 "The shell command outcome is unknown and it may have completed; do not repeat it automatically. "
                 "Inspect its effects before deciding the next step."
@@ -3100,30 +3130,21 @@ class DesktopBridge:
             warning = BROWSER_OUTCOME_UNKNOWN_WARNING
         else:
             warning = (
-                "The desktop action outcome is unknown and it may have completed; "
-                "do not repeat the action automatically. "
+                "The desktop action outcome is unknown and it may have completed; do not repeat the action automatically. "
                 "Request get_app_state before deciding the next step."
             )
         if reason is not None:
             warning = f"{reason} {warning}"
-        logger.warning(
+        log = logger.info if unverified_click else logger.warning
+        log(
             "desktop_control_outcome_unknown",
             request_id=command.request_id,
             action=command.action,
             requester_id=command.requester_id,
             agent_name=command.agent_name,
-            error=reason,
+            error=None if reason is None else str(reason),
         )
-        result: dict[str, object] = {"action": command.action, "action_outcome": "unknown", "warning": warning}
-        if completed_steps is not None:
-            result["completed_steps"] = completed_steps
-        if total_steps is not None:
-            result["total_steps"] = total_steps
-        if failed_step is not None:
-            result["failed_step"] = failed_step
-        if fits_inline(command, result):
-            return success_response(command, result=result)
-        return self._bounded_fallback_response(command, result)
+        return {"action": command.action, "action_outcome": "unknown", "warning": warning}
 
     def _interrupted_response(self, command: DesktopCommand) -> DesktopResponse:
         if command.action in DESKTOP_CONTROL_ACTIONS | _EFFECTFUL_SHELL_ACTIONS:
@@ -3217,11 +3238,11 @@ def _without_app_observation(result: dict[str, object]) -> dict[str, object]:
     return receipt
 
 
-def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str) -> str:
-    if result.get("action_outcome") == "partial":
+def _follow_up_warning(result: dict[str, object], *, partial: str, completed: str | None = None) -> str:
+    if result.get("action_outcome") in {"partial", "unknown"}:
         existing = result.get("warning")
         return f"{existing} {partial}" if isinstance(existing, str) and existing else partial
-    return completed
+    return partial if completed is None else completed
 
 
 def _command_fingerprint(command: DesktopCommand) -> str:

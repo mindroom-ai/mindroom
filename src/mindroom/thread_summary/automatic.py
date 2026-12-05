@@ -562,11 +562,13 @@ def _summary_ai_policy_scope(
     entity_name: str,
     *,
     retitle: bool = False,
+    use_global_ai_policy: bool | None = None,
     **_: object,
 ) -> AbstractContextManager[object]:
-    # Call transcripts use global policy. Use the exact participants of a running team, not its transport bot.
-    if retitle:
+    # Human call notes default to global policy; agent call transcripts opt into their agent's policy.
+    if retitle if use_global_ai_policy is None else use_global_ai_policy:
         return nullcontext()
+    # Use the exact participants of a running team, not its transport bot.
     scope = current_ai_policy_scope()
     members = scope.principals if scope else ()
     if len(members) == 1 and entity_name not in config.teams:
@@ -723,12 +725,13 @@ async def maybe_generate_thread_summary(  # noqa: C901, PLR0911
     entity_name: str,
     membership_index: AgentReplyMembershipIndex,
     retitle: bool = False,
+    use_global_ai_policy: bool | None = None,  # noqa: ARG001 - consumed by @with_ai_policy_scope
 ) -> None:
     """Generate an early summary, then one final title check with one-shot initial tags, then stop.
 
     A passive pass counts only projected messages and needs at least two. With a delivered response, ``retitle``
     summarizes regardless of count for a message that changes the subject, such as a call's notes. A pinned or
-    resolved thread keeps its title all the same.
+    resolved thread keeps its title all the same. Retitles use global AI policy unless explicitly overridden.
     """
     refreshed_tag_vocabulary = await _refresh_tag_vocabulary(client, room_id, config, runtime_paths)
     baselines = schedule.THREAD_SUMMARY_BASELINES

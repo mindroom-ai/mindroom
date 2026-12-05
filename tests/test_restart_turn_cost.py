@@ -48,7 +48,13 @@ from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_turn
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TURN_ENDED, TurnLifecycleContext, hook
+from mindroom.hooks import (
+    EVENT_MESSAGE_BEFORE_RESPONSE,
+    EVENT_TURN_ENDED,
+    BeforeResponseContext,
+    TurnLifecycleContext,
+    hook,
+)
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.llm.usage import RunMetrics, TokenCounts
@@ -364,6 +370,167 @@ async def test_restart_recovered_turn_includes_prior_attempt_own_and_subagent_co
 
 
 @pytest.mark.asyncio
+async def test_restart_during_final_hook_regenerates_with_a_fresh_model_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that finished before delivery does not charge the replacement attempt against its old budget."""
+    bot = _priced_bot(tmp_path)
+    bot.config.agents["general"].max_model_calls_per_turn = 1
+    await bot._take_over_replies()
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    source = "$delivery-hook-restart"
+    await _admit_user_message(bot, source_event_id=source)
+    request = _user_request(source_event_id=source)
+    session_id = request.response_envelope.target.session_id
+    bodies = []
+
+    @hook(EVENT_MESSAGE_BEFORE_RESPONSE)
+    async def before_response(ctx: BeforeResponseContext) -> None:
+        bodies.append(ctx.draft.response_text)
+        if len(bodies) == 1:
+            # The first executor is interrupted after generation but before a final outbox row exists.
+            CostProbeTools.stalled.set()
+            await asyncio.Event().wait()
+        ctx.draft.response_text += " Delivered."
+
+    _publish_hooks(bot, [before_response])
+    first = await _run_turn(
+        monkeypatch,
+        bot,
+        runner.generate_response(request),
+        answer("The original answer.", metrics=_REQ_USAGE),
+        streamed=False,
+        cut_short=True,
+    )
+    assert len(first.requests) == 1
+    [record] = _stored_runs(runner, session_id)
+    assert record.status is RunStatus.completed
+    assert record.model_calls == 1
+    assert not is_recovered_run(record)
+    assert MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (record.metadata or {})
+    await _simulate_restart(bot, "gen-2")
+    replay = await _run_turn(
+        monkeypatch,
+        bot,
+        runner.generate_response(request),
+        answer("The regenerated answer.", metrics=_REQ_USAGE),
+        streamed=False,
+    )
+
+    assert len(replay.requests) == 1
+    assert bodies == ["The original answer.", "The regenerated answer."]
+    final_content = bot.client.room_send.await_args.kwargs["content"]["m.new_content"]
+    assert final_content["body"] == "The regenerated answer. Delivered."
+    reply = await bot._reply_runtime.store.replies.for_sources((source,))
+    assert reply is not None
+    assert reply.state is rl.ReplyState.COMPLETED
+    original, delivered = _stored_runs(runner, session_id)
+    assert original.run_id == record.run_id
+    assert not is_recovered_run(original)
+    assert delivered.run_id != original.run_id
+    assert delivered.status is RunStatus.completed
+    assert delivered.model_calls == 1
+    assert (delivered.metadata or {}).get(MATRIX_RESPONSE_EVENT_ID_METADATA_KEY) == reply.event_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_output", [True, False], ids=["before-output", "in-tool-batch"])
+async def test_restart_replay_does_not_start_a_request_after_spending_its_model_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before_output: bool,
+) -> None:
+    """A request counts once started, even if shutdown leaves no output to restore into history."""
+    bot = _priced_bot(tmp_path)
+    bot.config.agents["general"].max_model_calls_per_turn = 1
+    await bot._take_over_replies()
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    source = "$budget-restart"
+    await _admit_user_message(bot, source_event_id=source)
+    request = _user_request(source_event_id=source)
+    session_id = request.response_envelope.target.session_id
+
+    async def stall_before_output() -> None:
+        CostProbeTools.stalled.set()
+        await asyncio.Event().wait()
+
+    first_turn = [Await(stall_before_output)] if before_output else _stall("s1")
+    first = await _run_turn(monkeypatch, bot, runner.generate_response(request), first_turn, cut_short=True)
+    assert len(first.requests) == 1
+    [checkpoint] = _stored_runs(runner, session_id)
+    assert checkpoint.status is RunStatus.cancelled
+    assert checkpoint.model_calls == 1
+    if before_output:
+        assert not checkpoint.content
+        assert not checkpoint.tools
+    await _simulate_restart(bot, "gen-2")
+    replay = await _run_turn(monkeypatch, bot, runner.generate_response(request), answer("Must not run"))
+
+    assert replay.requests == []
+    interrupted, stopped = _stored_runs(runner, session_id)
+    assert is_recovered_run(interrupted) is not before_output
+    assert interrupted.status is (RunStatus.cancelled if before_output else RunStatus.completed)
+    assert stopped.status is RunStatus.completed
+    assert stopped.model_calls == 1
+    assert (stopped.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY) == [interrupted.run_id]
+    reply = await bot._reply_runtime.store.replies.for_sources((source,))
+    assert reply is not None
+    assert reply.state is rl.ReplyState.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("streamed", "placeholder"),
+    [
+        pytest.param(False, False, id="new-message"),
+        pytest.param(False, True, id="collected-edit"),
+        pytest.param(True, True, id="streamed-edit"),
+    ],
+)
+async def test_empty_model_budget_stop_completes_delivery_with_a_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streamed: bool,
+    placeholder: bool,
+) -> None:
+    """Hidden tools without prose do not make a capped turn a failed reply."""
+    bot = _priced_bot(tmp_path)
+    bot.config.agents["general"].max_model_calls_per_turn = 1
+    bot.config.agents["general"].show_tool_calls = False
+    await bot._take_over_replies()
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    if not placeholder:
+        monkeypatch.setattr(runner, "_send_placeholder", AsyncMock(return_value=None))
+    source = "$hidden-tool-budget"
+    await _admit_user_message(bot, source_event_id=source)
+    request = _user_request(source_event_id=source)
+
+    await _run_turn(monkeypatch, bot, runner.generate_response(request), _charge("charge", 0.25), streamed=streamed)
+
+    reply = await bot._reply_runtime.store.replies.for_sources((source,))
+    assert reply is not None
+    assert reply.state is rl.ReplyState.COMPLETED
+    [record] = _stored_runs(runner, request.response_envelope.target.session_id)
+    assert (record.status, record.model_calls) == (RunStatus.completed, 1)
+    assert [tool.tool_call_id for tool in record.tools or ()] == ["charge"]
+    messages = [
+        call.kwargs["content"]
+        for call in bot.client.room_send.await_args_list
+        if call.kwargs["message_type"] == "m.room.message"
+    ]
+    assert len([content for content in messages if "m.new_content" not in content]) == 1
+    assert bool(messages[:-1]) is placeholder
+    assert all(content.get("m.new_content", content)["body"] == "Thinking..." for content in messages[:-1])
+    final = messages[-1]
+    assert final.get("m.new_content", final)["body"] == "Stopped after reaching the model-call limit."
+    if placeholder:
+        assert final["m.relates_to"]["event_id"] == reply.event_id
+    else:
+        assert "m.new_content" not in final
+
+
+@pytest.mark.asyncio
 async def test_two_restarts_in_one_turn_sum_every_attempt_once_without_double_counting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -372,6 +539,7 @@ async def test_two_restarts_in_one_turn_sum_every_attempt_once_without_double_co
     bot = _priced_bot(tmp_path)
     await bot._take_over_replies()
     runner = unwrap_extracted_collaborator(bot._response_runner)
+    bot.config.agents["general"].max_model_calls_per_turn = 6
     source = "$user-turn-2"
     await _admit_user_message(bot, source_event_id=source)
     request = _user_request(source_event_id=source)
@@ -403,7 +571,7 @@ async def test_two_restarts_in_one_turn_sum_every_attempt_once_without_double_co
     assert ai_run["cost"] == {"usd": "7.2", "subagents_usd": "0.8"}
 
     runs = _stored_runs(runner, session_id)
-    assert len(runs) == 3
+    assert [run.model_calls for run in runs] == [2, 4, 6]
     assert _stored_sums(runs) == [pytest.approx(0.4), pytest.approx(0.7), pytest.approx(0.8)]
     # C's row names A and B by run id, so a third restart would count each attempt once more.
     assert list((runs[2].metadata or {})[PRIOR_USAGE_BY_RUN_METADATA_KEY]) == [runs[0].run_id, runs[1].run_id]

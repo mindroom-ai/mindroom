@@ -1965,6 +1965,7 @@ def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:
     [
         pytest.param(_update_helper(instructions=["Be brief."]), "helper", id="instructions"),
         pytest.param(_update_helper(model="fast"), "helper", id="model"),
+        pytest.param(_update_helper(max_model_calls_per_turn=3), "helper", id="agent-model-call-limit"),
         pytest.param(_update_helper(tools=["shell", "calculator"]), "helper", id="tools"),
         pytest.param(
             _update_helper(tools=[{"shell": {"enable_run_shell_command": True}}]),
@@ -1980,6 +1981,11 @@ def _update_helper(**fields: object) -> Callable[[dict[str, Any]], object]:
         pytest.param(_update_helper(access={"users": ["@alice:localhost"]}), "helper", id="access"),
         pytest.param(_update_helper(listen={"rooms": ["!lobby:localhost"], "tools": ["shell"]}), "helper", id="listen"),
         pytest.param(lambda data: data["teams"]["crew"].update(mode="collaborate"), "crew", id="team-mode"),
+        pytest.param(
+            lambda data: data["teams"]["crew"].update(max_model_calls_per_turn=4),
+            "crew",
+            id="team-model-call-limit",
+        ),
         pytest.param(lambda data: data["teams"]["crew"].update(agents=["helper", "other"]), "crew", id="team-members"),
     ],
 )

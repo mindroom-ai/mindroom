@@ -19,6 +19,7 @@ from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.cancellation import request_task_cancel
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
+from mindroom.config.models import ModelConfig
 from mindroom.constants import (
     COMPACTIONS_CONTENT_KEY,
     STREAM_STATUS_APPROVAL_PENDING,
@@ -255,6 +256,44 @@ async def test_an_approved_resume_completes_the_reply_it_paused(tmp_path: Path) 
         assert await bot.journal_principal().approvals.approval_continuation_for_source("$event") is None
         assert not await bot._reply_runtime.store.is_pending("$event")
         assert _sent_bodies(bot) == ["Thinking...", "Reading document", "Approved answer."]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_an_empty_model_budget_stop_completes_the_approved_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+) -> None:
+    """A resumed turn with hidden tool calls and no prose ends the paused reply with the budget notice."""
+    async with _approval_bot(tmp_path, requires_human=False) as bot:
+        agent = bot.config.agents[bot.agent_name]
+        agent.tools = ["calculator", "thread_model", "sleep"]
+        agent.max_model_calls_per_turn = 3
+        bot.config.models["alternate"] = ModelConfig(provider="openai", id="alternate-model")
+        bot.config.background_tool_jobs.enabled = False
+        bot.config.tool_approval = ToolApprovalConfig(
+            rules=[ApprovalRuleConfig(match="calculate", action="require_approval")],
+        )
+        model = ScriptedModel(
+            [
+                calls(tool_call("calculate", "add", action="add", a=2, b=3)),
+                calls(
+                    tool_call("thread_model", "switch", action="switch", model_name="alternate", when="after-toolcall"),
+                ),
+                calls(tool_call("sleep", "wait", seconds=0)),
+            ],
+        )
+        install_model_providers(monkeypatch, {"default": model, "alternate": model})
+        with patch_response_runner_module(should_use_streaming=AsyncMock(return_value=streaming)):
+            await bot._response_runner.generate_response(_plain_request(_target(thread_id="$thread")))
+
+        assert len(model.requests) == 3
+        assert (await _reply(bot)).state is rl.ReplyState.COMPLETED
+        assert await _span_kinds(bot) == [
+            (rl.SpanKind.TURN, rl.SpanOutcome.PAUSED),
+            (rl.SpanKind.APPROVAL_RESUME, rl.SpanOutcome.COMPLETED),
+        ]
+        assert _sent_bodies(bot)[-1] == "Stopped after reaching the model-call limit."
 
 
 @pytest.mark.parametrize("ending", ["approved", "failed"])

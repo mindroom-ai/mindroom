@@ -136,6 +136,7 @@ def continue_team(
     # A resume that fails or is cancelled stores this record over the paused team row on purpose, as an agent's does
     # (``_store_interrupted`` in ``agent_loop/run.py``): the resume ends its approval anyway.
     record = resumed_record(paused)
+    record.model_calls = paused.model_calls_before_resume
     # The members resume first, each from its own record, so the leader's record waits only on its own calls.
     record.member_responses = []
     plans = _plan_member_resumes(spec, paused, decisions)

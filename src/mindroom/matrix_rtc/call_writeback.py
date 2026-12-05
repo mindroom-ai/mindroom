@@ -85,15 +85,15 @@ async def post_call_writeback(
     origin: CallOrigin,
     writeback: _CallWriteback,
     recheck: Callable[[], Awaitable[bool]] | None = None,
-) -> None:
-    """Send one transcript message into the origin thread or room."""
+) -> str | None:
+    """Send one transcript into the origin thread or room and return its delivered event ID."""
     latest_thread_event_id = await context.conversation_reader.latest_thread_event_id(
         room_id=origin.room_id,
         thread_id=origin.thread_id,
     )
     if recheck is not None and not await recheck():
         logger.info("call_writeback_skipped_access_revoked", room_id=origin.room_id)
-        return
+        return None
     content = build_message_content(
         writeback.body,
         formatted_body=writeback.formatted_body,
@@ -110,5 +110,6 @@ async def post_call_writeback(
     )
     if delivered is None:
         logger.warning("call_writeback_send_failed", room_id=origin.room_id, thread_id=origin.thread_id)
-        return
+        return None
     logger.info("call_writeback_sent", room_id=origin.room_id, thread_id=origin.thread_id)
+    return delivered.event_id

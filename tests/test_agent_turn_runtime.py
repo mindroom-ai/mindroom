@@ -443,6 +443,42 @@ async def test_a_collected_reply_returns_the_streamed_text_with_its_tool_trace(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("prose", [None, "Working on it."])
+async def test_matrix_reply_stops_cleanly_at_the_configured_model_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[_ProbeToolkit],
+    streaming: bool,
+    prose: str | None,
+) -> None:
+    """The turn keeps its text and settled tool batch without retrying an empty final reply."""
+    reply = _reply(tmp_path, monkeypatch, [calls(tool_call("touch", "c1", label="a"), content=prose)])
+    expected_text = prose or ""
+    reply.config.agents["assistant"].max_model_calls_per_turn = 1
+    with capture_logs() as logs:
+        if streaming:
+            chunks = await _stream(reply, show_tool_calls=False)
+            assert "".join(streamed_text(chunks)) == expected_text
+        else:
+            with tool_runtime_context(reply.runtime):
+                result = await ai_response(_ctx(reply, show_tool_calls=False), reply.runtime_paths, reply.config)
+            assert (result.text, result.model_calls, result.stop_reason) == (expected_text, 1, "max_model_calls")
+            assert result.failed is None
+    assert probe.calls == ["a"]
+    assert len(reply.model.requests) == 1
+    assert _stored(reply).status is RunStatus.completed
+    [warning] = [entry for entry in logs if entry["event"] == "model_call_limit_reached"]
+    assert (warning["entity"], warning["budget"], warning["calls"], warning["log_level"]) == (
+        "assistant",
+        1,
+        1,
+        "warning",
+    )
+    assert not any(entry["event"] == "model_returned_empty_response" for entry in logs)
+
+
+@pytest.mark.asyncio
 async def test_an_approval_gated_call_pauses_the_run_before_it_executes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

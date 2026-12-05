@@ -744,6 +744,12 @@ class DefaultsConfig(BaseModel):
             "and the turn ends with its text so far after this many plus two model requests"
         ),
     )
+    max_model_calls_per_turn: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description="Maximum logical model requests started by one agent or team leader per turn (None = unlimited)",
+    )
     show_tool_calls: bool = Field(
         default=True,
         description="Whether to show tool call details inline in responses",

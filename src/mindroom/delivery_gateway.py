@@ -534,6 +534,8 @@ class FinalDeliveryRequest:  # noqa: D101
     hidden_tool_trace: tuple[ToolTraceEntry, ...] = ()
     stream_completion: StreamCompletion | None = None
     allow_new_terminal_message: Callable[[], bool] | None = None
+    # Optional acknowledgement for a successful run that has no visible answer of its own.
+    empty_reply_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2159,7 +2161,7 @@ class DeliveryGateway:
         streamed_answer = stream if stream is not None and (stream.span.text.strip() or handle.base.segments) else None
         if streamed_answer is not None:
             answer = await self._prepare_streamed_answer(request, handle, streamed_answer)
-        elif stream is None or stream.canonical_final_body_candidate is not None:
+        elif stream is None or stream.canonical_final_body_candidate is not None or request.empty_reply_text:
             prepared = await self._prepare_whole_answer(request, handle, edited_event_id=edited_event_id)
             if isinstance(prepared, FinalDeliveryOutcome):
                 return prepared
@@ -2304,6 +2306,8 @@ class DeliveryGateway:
             if handle.base.show_tool_calls
             else None
         )
+        if request.empty_reply_text and not text.strip() and not trace:
+            text = request.empty_reply_text
         snapshot = _capture_silent_run(request)
         try:
             draft = await self.deps.response_hooks.apply_before_response(

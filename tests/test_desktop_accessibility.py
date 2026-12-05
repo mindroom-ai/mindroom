@@ -3030,6 +3030,18 @@ def test_mac_attached_sheet_filters_and_multi_window_root_ref_isolation(
         )
 
 
+def test_prepare_typing_accepts_pure_search_field_role() -> None:
+    """A writable AXSearchField works even without the common AXTextField wrapping role."""
+    backend, services, workspace = _fake_mac_backend()
+    services.attributes["button"].update(role="AXSearchField", settable=True, value="")
+    state = backend.get_app_state("com.example.Editor")
+
+    target = backend.prepare_typing(state.app_id, state.state_id, 1)
+    assert services.focused_element == "button"
+    assert workspace.applications[0].activation_options == []
+    target()
+
+
 def test_prepare_element_keypress_tolerates_value_update_and_pins_exact_element_identity() -> None:
     """Element-targeted keypress works after set_value updates AXValue while pinning reference, focus, and metadata."""
     backend, services, workspace = _fake_mac_backend()
@@ -3578,7 +3590,7 @@ def test_mac_menu_rechecks_enabled_responder_and_screen_lock_before_press(monkey
     services.attributes["save"] = {"role": "AXMenuItem", "AXMenuItemCmdChar": "S", "enabled": True}
     state = backend.get_app_state("com.example.Editor")
     target = KeyboardTarget(guard=lambda: services.attributes["save"].update(enabled=False))
-    with pytest.raises(AccessibilityError, match="No enabled accessibility menu item"):
+    with pytest.raises(AccessibilityError, match=r"Cmd\+S menu item is disabled.*hasn't been activated"):
         backend.perform_menu_shortcut(state.app_id, state.state_id, ("command", "s"), target=target)
     services.attributes["save"]["enabled"] = True
     target = KeyboardTarget(guard=lambda: setattr(services, "window", "window-2"))
