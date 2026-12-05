@@ -17,6 +17,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from mindroom.ai_policy import require_embedder_allowed, require_tags_allowed, retained_destination
+from mindroom.background_tasks import retry_delay_seconds, run_coroutine_until_complete
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.entity_resolution import prepared_entity_names_by_user_id
 from mindroom.knowledge_graph.async_support import run_on_loop
@@ -311,7 +312,7 @@ async def _cancel_other_tasks() -> None:
     current = asyncio.current_task()
     tasks = [task for task in asyncio.all_tasks() if task is not current]
     for task in tasks:
-        # A cancelled caller may already have started reaping its subprocess.
+        # Let a caller that already received cancellation finish cleaning up.
         if not task.cancelling():
             task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -391,8 +392,11 @@ class GraphitiStore:
                 self._graphiti = await self._build(config)
             except Exception as exc:
                 self._startup_failures += 1
-                delay = _FIRST_STARTUP_RETRY_SECONDS * 2 ** min(self._startup_failures - 1, 6)
-                self._startup_backoff_until = monotonic() + min(_MAX_STARTUP_RETRY_SECONDS, delay)
+                self._startup_backoff_until = monotonic() + retry_delay_seconds(
+                    self._startup_failures,
+                    initial_delay_seconds=_FIRST_STARTUP_RETRY_SECONDS,
+                    max_delay_seconds=_MAX_STARTUP_RETRY_SECONDS,
+                )
                 self._last_startup_error = str(exc) or type(exc).__name__
                 raise
             self._reset_startup_backoff()
@@ -629,13 +633,8 @@ class GraphitiStore:
         if graph_loop is None or self._closing:
             return
         self._closing = True
-        shutdown = asyncio.create_task(graph_loop.stop(self._close_on_graph_loop))
         try:
-            await asyncio.shield(shutdown)
-        except asyncio.CancelledError:
-            # Don't stop the loop while it is still reaping the subprocess.
-            await shutdown
-            raise
+            await run_coroutine_until_complete(graph_loop.stop(self._close_on_graph_loop))
         finally:
             self._graph_loop = None
             self._closing = False
@@ -648,11 +647,11 @@ class GraphitiStore:
             await self._close_unlocked()
 
     async def _close_unlocked(self) -> None:
-        graphiti, server = self._graphiti, self._embedded_server
-        self._graphiti, self._embedded_server = None, None
+        graphiti, self._graphiti = self._graphiti, None
         try:
             if graphiti is not None:
                 await graphiti.close()
         finally:
-            if server is not None:
-                await server.stop()
+            if self._embedded_server is not None:
+                await self._embedded_server.stop()
+                self._embedded_server = None

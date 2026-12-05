@@ -16115,6 +16115,7 @@ depends_on = [
 path = "mindroom.knowledge_graph.store"
 depends_on = [
     "mindroom.ai_policy",
+    "mindroom.background_tasks",
     "mindroom.embeddings.factory",
     "mindroom.entity_resolution",
     "mindroom.knowledge_graph.async_support",

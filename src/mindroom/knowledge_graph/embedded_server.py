@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import dataclass
 from os import SEEK_END
 from pathlib import Path
+from stat import S_ISREG
 from time import monotonic
 
 from mindroom.logging_config import get_logger
@@ -42,19 +43,37 @@ class EmbeddedServer:
 
     async def stop(self) -> None:
         """Stop the server, waiting for its final write, and remove its socket directory."""
+        cancellation: asyncio.CancelledError | None = None
         if self.process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 self.process.terminate()
+        deadline: float | None = asyncio.get_running_loop().time() + _STOP_TIMEOUT_SECONDS
+        # Finish in this task: the graph loop's shutdown also cancels shielded child tasks.
+        while self.process.returncode is None:
             try:
-                async with asyncio.timeout(_STOP_TIMEOUT_SECONDS):
+                async with asyncio.timeout_at(deadline):
                     await self.process.wait()
+            except asyncio.CancelledError as exc:
+                cancellation = exc
             except TimeoutError:
                 # Redis refuses to exit when its final save fails; the append-only file already holds every write.
                 logger.warning("Embedded knowledge graph database did not stop; killing it", pid=self.process.pid)
                 with contextlib.suppress(ProcessLookupError):
                     self.process.kill()
-                await self.process.wait()
+                deadline = None
         shutil.rmtree(Path(self.socket_path).parent, ignore_errors=True)
+        if cancellation is not None:
+            raise cancellation
+
+
+def _has_persisted_data(db_dir: Path) -> bool:
+    appendonly_dir = db_dir / "appendonlydir"
+    for path in (db_dir / "dump.rdb", *appendonly_dir.glob("*.rdb"), *appendonly_dir.glob("*.aof")):
+        with contextlib.suppress(FileNotFoundError):
+            stat = path.stat()
+            if S_ISREG(stat.st_mode) and stat.st_size > 0:
+                return True
+    return False
 
 
 async def start_embedded_server(db_dir: Path) -> EmbeddedServer:
@@ -65,8 +84,10 @@ async def start_embedded_server(db_dir: Path) -> EmbeddedServer:
     db_dir.mkdir(parents=True, exist_ok=True)
     await asyncio.to_thread(_stop_orphaned_server, db_dir, __redis_executable__)
     # Check before spawning: a fresh server can create appendonlydir during startup.
-    has_persisted_data = (db_dir / "appendonlydir").is_dir() or (db_dir / "dump.rdb").is_file()
+    has_persisted_data = _has_persisted_data(db_dir)
     log_path = db_dir / "server.log"
+    previous_log = _log_progress(log_path)
+    log_offset = previous_log[0] if previous_log is not None else 0
     socket_dir = Path(tempfile.mkdtemp(prefix="mindroom-kg-"))
     socket_path = socket_dir / "falkordb.sock"
     server = None
@@ -88,7 +109,7 @@ async def start_embedded_server(db_dir: Path) -> EmbeddedServer:
             stderr=asyncio.subprocess.DEVNULL,
         )
         server = EmbeddedServer(process=process, socket_path=str(socket_path))
-        await _wait_until_ready(server, log_path, has_persisted_data=has_persisted_data)
+        await _wait_until_ready(server, log_path, has_persisted_data=has_persisted_data, log_offset=log_offset)
     except BaseException:
         if server is None:
             shutil.rmtree(socket_dir, ignore_errors=True)
@@ -106,11 +127,11 @@ def _log_progress(log_path: Path) -> tuple[int, int] | None:
     return stat.st_size, stat.st_mtime_ns
 
 
-def _last_log_warning(log_path: Path) -> str:
-    """Find the last Redis warning (marked #), or fall back to the last nonempty line."""
+def _last_log_warning(log_path: Path, offset: int) -> str:
+    """Find the last Redis warning (marked #) or nonempty line from this launch."""
     try:
         with log_path.open("rb") as log:
-            log.seek(max(0, log.seek(0, SEEK_END) - _LOG_TAIL_BYTES))
+            log.seek(max(offset, log.seek(0, SEEK_END) - _LOG_TAIL_BYTES))
             lines = [line.strip() for line in log.read(_LOG_TAIL_BYTES).splitlines() if line.strip()]
     except OSError:
         return ""
@@ -118,7 +139,13 @@ def _last_log_warning(log_path: Path) -> str:
     return warning.decode("utf-8", errors="replace")[:200]
 
 
-async def _wait_until_ready(server: EmbeddedServer, log_path: Path, *, has_persisted_data: bool) -> None:
+async def _wait_until_ready(
+    server: EmbeddedServer,
+    log_path: Path,
+    *,
+    has_persisted_data: bool,
+    log_offset: int,
+) -> None:
     from redis.asyncio import Redis  # noqa: PLC0415
     from redis.exceptions import BusyLoadingError, RedisError  # noqa: PLC0415
     from redis.exceptions import TimeoutError as RedisTimeoutError  # noqa: PLC0415
@@ -130,7 +157,7 @@ async def _wait_until_ready(server: EmbeddedServer, log_path: Path, *, has_persi
     last_log = _log_progress(log_path)
     while True:
         if server.process.returncode is not None:
-            warning = _last_log_warning(log_path)
+            warning = _last_log_warning(log_path, log_offset)
             detail = f": {warning}" if warning else ""
             msg = f"The embedded knowledge graph database exited at startup{detail}; see {log_path}"
             raise RuntimeError(msg)
@@ -148,8 +175,10 @@ async def _wait_until_ready(server: EmbeddedServer, log_path: Path, *, has_persi
                 async with asyncio.timeout(min(_PING_TIMEOUT_SECONDS, deadline - now)):
                     if await client.ping():
                         return
-            except (BusyLoadingError, RedisTimeoutError):
-                deadline = min(cap, max(deadline, monotonic() + _READY_TIMEOUT_SECONDS))
+            except (BusyLoadingError, RedisTimeoutError, TimeoutError) as exc:
+                # A silent socket can mean an unresponsive cold start or quiet replay of existing data.
+                if has_persisted_data or isinstance(exc, BusyLoadingError):
+                    deadline = min(cap, max(deadline, monotonic() + _READY_TIMEOUT_SECONDS))
             except (OSError, RedisError):
                 pass
             finally:

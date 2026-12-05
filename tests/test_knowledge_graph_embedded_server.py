@@ -6,6 +6,7 @@ import asyncio
 import shutil
 from itertools import count
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, patch
 
 import psutil
@@ -133,24 +134,120 @@ async def test_startup_waits_for_the_socket_but_is_bounded(
         patch.object(Redis, "ping", AsyncMock(return_value=True)) as ping,
     ):
         if expected_seconds is None:
-            await embedded_server._wait_until_ready(server, log_path, has_persisted_data=persisted)
+            await embedded_server._wait_until_ready(server, log_path, has_persisted_data=persisted, log_offset=0)
             ping.assert_awaited_once()
         else:
             with pytest.raises(RuntimeError, match=f"did not start within {expected_seconds} seconds"):
-                await embedded_server._wait_until_ready(server, log_path, has_persisted_data=persisted)
+                await embedded_server._wait_until_ready(server, log_path, has_persisted_data=persisted, log_offset=0)
             ping.assert_not_awaited()
             assert next(ticks) == expected_seconds + 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("warning", ["redis # Bad file format reading the append only file", ""])
-async def test_early_exit_includes_the_log_path_and_reason(tmp_path: Path, warning: str) -> None:
-    """Read only the recent log, preferring a warning to a trailing status line."""
+@pytest.mark.parametrize(
+    ("persisted", "ready_at", "expected_seconds"),
+    [(True, 125, None), (True, None, 300), (False, None, 15)],
+)
+async def test_a_silent_socket_only_extends_the_timeout_for_persisted_data(
+    tmp_path: Path,
+    persisted: bool,
+    ready_at: float | None,
+    expected_seconds: int | None,
+) -> None:
+    """A probe really times out on a silent Unix socket; advance the startup clock without waiting minutes."""
+    now = 0.0
+    connections: list[asyncio.StreamWriter] = []
+
+    def respond(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connections.append(writer)
+        if ready_at is not None and now >= ready_at:
+            writer.write(b"+PONG\r\n")
+
+    with TemporaryDirectory(prefix="kg-probe-") as socket_dir:
+        socket = str(Path(socket_dir) / "redis.sock")
+
+        async def ping() -> bool:
+            nonlocal now
+            reader, writer = await asyncio.open_unix_connection(socket)
+            try:
+                return await reader.readline() == b"+PONG\r\n"
+            finally:
+                writer.close()
+                now += 5
+
+        server = EmbeddedServer(Mock(spec=asyncio.subprocess.Process, returncode=None), socket)
+        log_path = tmp_path / "server.log"
+        async with await asyncio.start_unix_server(respond, socket):
+            try:
+                with (
+                    patch.object(embedded_server, "monotonic", side_effect=lambda: now),
+                    patch.object(embedded_server, "_PING_TIMEOUT_SECONDS", 0.02),
+                    patch.object(embedded_server, "_POLL_SECONDS", 0),
+                    patch.object(Redis, "ping", side_effect=ping),
+                ):
+                    startup = embedded_server._wait_until_ready(
+                        server,
+                        log_path,
+                        has_persisted_data=persisted,
+                        log_offset=0,
+                    )
+                    if expected_seconds is None:
+                        await startup
+                    else:
+                        with pytest.raises(RuntimeError, match=f"did not start within {expected_seconds} seconds"):
+                            await startup
+                        assert now == expected_seconds
+            finally:
+                for writer in connections:
+                    writer.close()
+
+
+@pytest.mark.parametrize(
+    ("files", "persisted"),
+    [
+        ([], False),
+        ([("appendonlydir/appendonly.aof.manifest", b"base file"), ("dump.rdb", b"")], False),
+        ([("appendonlydir/empty.aof", b"")], False),
+        ([("appendonlydir/appendonly.aof.1.base.rdb", b"data")], True),
+        ([("appendonlydir/appendonly.aof.1.incr.aof", b"data")], True),
+        ([("dump.rdb", b"data")], True),
+    ],
+)
+def test_only_nonempty_persistence_files_extend_startup(
+    tmp_path: Path,
+    files: list[tuple[str, bytes]],
+    persisted: bool,
+) -> None:
+    """An empty append-only directory or manifest does not turn a cold start into a warm start."""
+    (tmp_path / "appendonlydir").mkdir()
+    for path, data in files:
+        (tmp_path / path).write_bytes(data)
+    assert embedded_server._has_persisted_data(tmp_path) is persisted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("new_log", "detail"),
+    [
+        (b"redis # Bad AOF: \xff\nredis * Exiting\n", ": redis # Bad AOF: \ufffd"),
+        (b"redis # Outside tail\n" + b" " * 4096 + b"\nredis * Exiting\n\n", ": redis * Exiting"),
+        (b"redis * Exiting\n\n", ": redis * Exiting"),
+        (b"", ""),
+    ],
+)
+async def test_early_exit_includes_only_this_launchs_log_reason(tmp_path: Path, new_log: bytes, detail: str) -> None:
+    """Only current-launch log bytes count; warn even if Redis logged invalid UTF-8."""
     log_path = tmp_path / "server.log"
-    log_path.write_text(f"redis # Old warning\n{' ' * 4096}\n{warning}\nredis * Exiting\n\n", encoding="utf-8")
-    process = Mock(spec=asyncio.subprocess.Process, returncode=1)
-    server = EmbeddedServer(process=process, socket_path=str(tmp_path / "missing.sock"))
-    with pytest.raises(RuntimeError, match="exited at startup") as failure:
-        await embedded_server._wait_until_ready(server, log_path, has_persisted_data=True)
-    assert (warning or "redis * Exiting") in str(failure.value)
-    assert str(log_path) in str(failure.value)
+    log_path.write_bytes(b"redis # Previous run\n")
+
+    async def spawn(*_args: object, **_kwargs: object) -> asyncio.subprocess.Process:
+        with log_path.open("ab") as log:
+            log.write(new_log)
+        return Mock(spec=asyncio.subprocess.Process, returncode=1)
+
+    with (
+        patch.object(asyncio, "create_subprocess_exec", side_effect=spawn),
+        pytest.raises(RuntimeError, match="exited at startup") as failure,
+    ):
+        await start_embedded_server(tmp_path)
+    assert str(failure.value) == f"The embedded knowledge graph database exited at startup{detail}; see {log_path}"

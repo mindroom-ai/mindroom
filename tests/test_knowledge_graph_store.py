@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -901,8 +904,8 @@ async def test_close_cancels_startup_and_stops_the_loading_database(store: Graph
     started = threading.Event()
     servers: list[EmbeddedServer] = []
 
-    async def wait(server: EmbeddedServer, _log_path: Path, *, has_persisted_data: bool) -> None:
-        del has_persisted_data
+    async def wait(server: EmbeddedServer, _log_path: Path, *, has_persisted_data: bool, log_offset: int) -> None:
+        del has_persisted_data, log_offset
         servers.append(server)
         started.set()
         await asyncio.Future()
@@ -917,6 +920,52 @@ async def test_close_cancels_startup_and_stops_the_loading_database(store: Graph
     (server,) = servers
     assert server.process.returncode is not None
     assert not Path(server.socket_path).parent.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rebuild", [False, True], ids=["readiness-failure", "config-rebuild"])
+async def test_close_during_server_stop_still_kills_and_reaps_it(store: GraphitiStore, rebuild: bool) -> None:
+    """Cancellation during the graceful stop cannot skip the SIGKILL fallback or lose the child."""
+    stopping = threading.Event()
+    servers: list[EmbeddedServer] = []
+
+    if rebuild:
+        await store.delete_fact(ALPHA, "missing")
+        assert store._embedded_server is not None
+        servers.append(store._embedded_server)
+        store._config_provider().memory.embedder.config.dimensions = 256
+
+    async def fail_ready(server: EmbeddedServer, _log_path: Path, **_kwargs: object) -> None:
+        servers.append(server)
+        msg = "readiness failed"
+        raise RuntimeError(msg)
+
+    def ignore_terminate(_process: asyncio.subprocess.Process) -> None:
+        stopping.set()
+
+    try:
+        with (
+            patch.object(embedded_server, "_wait_until_ready", fail_ready),
+            patch.object(embedded_server, "_STOP_TIMEOUT_SECONDS", 1.0),
+            patch.object(asyncio.subprocess.Process, "terminate", ignore_terminate),
+        ):
+            lookup = asyncio.create_task(store.delete_fact(ALPHA, "missing"))
+            assert await asyncio.to_thread(stopping.wait, 10)
+            if rebuild:
+                assert store._embedded_server is servers[0]
+            await asyncio.wait_for(store.close(), timeout=15)
+            with pytest.raises(RuntimeError, match="cancelled on the other event loop"):
+                await lookup
+
+        (server,) = servers
+        assert server.process.returncode == -signal.SIGKILL
+        assert not Path(server.socket_path).parent.exists()
+    finally:
+        for server in servers:
+            if server.process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    server.process.kill()
+                shutil.rmtree(Path(server.socket_path).parent, ignore_errors=True)
 
 
 @pytest.mark.asyncio
