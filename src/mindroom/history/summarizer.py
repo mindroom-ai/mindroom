@@ -39,7 +39,7 @@ from mindroom.timing import timed
 from mindroom.token_counting.counts import count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -86,6 +86,7 @@ class Summarizer:
     on_usage: SummaryUsageRecorder | None
     before_request: Callable[[], None] | None = None
     clock: Callable[[], float] = time.time
+    focus_tokens: int = 0
 
     def check_request_allowed(self) -> None:
         """Let the caller stop compaction before paying for a summary attempt."""
@@ -189,7 +190,17 @@ def load_summarizer(
                 exc_info=True,
             )
     prompt, timeout = config.get_prompt("COMPACTION_SUMMARY_PROMPT"), plan.compaction_timeout_seconds
-    return Summarizer(primary, fallback, prompt + steer, timeout, history_settings, session_id, scope, on_usage)
+    return Summarizer(
+        primary,
+        fallback,
+        prompt + steer,
+        timeout,
+        history_settings,
+        session_id,
+        scope,
+        on_usage,
+        focus_tokens=plan.summary_input_budget_tokens - input_budget,
+    )
 
 
 async def _check_summary_budget(summary: str, max_summary_tokens: int | None, model: ModelProvider | None) -> None:
@@ -385,6 +396,20 @@ async def summarize_chunk(
     return chunk
 
 
+async def _raise_if_focus_exhausted_xml_budget(
+    summarizer: Summarizer,
+    summary_model: SummaryModel,
+    build: Callable[[int, Callable[[str], int]], Awaitable[tuple[str, list[AnyRunRecord], _SummarySource]]],
+    estimator: Callable[[str], int],
+) -> None:
+    if summarizer.focus_tokens <= 0:
+        return
+    unfocused_input, _, _ = await build(summary_model.input_budget_tokens + summarizer.focus_tokens, estimator)
+    if unfocused_input:
+        msg = "Not enough summary input budget; shorten focus and try again."
+        raise SummaryBudgetExceededError(msg)
+
+
 async def _summarize_xml_chunk(  # noqa: PLR0915
     summarizer: Summarizer,
     previous_summary: str | None,
@@ -410,6 +435,7 @@ async def _summarize_xml_chunk(  # noqa: PLR0915
         budget = min(budget, max(st.shrunk_budget_tokens, first_tokens))
     summary_input, included_runs, source = await build(budget, estimator)
     if not summary_input:
+        await _raise_if_focus_exhausted_xml_budget(summarizer, summary_model, build, estimator)
         return None
     retry = replace(
         DEFAULT_SUMMARY_RETRY_POLICY,
