@@ -2044,6 +2044,7 @@ visibility = [
     "mindroom.desktop.credentials",
     "mindroom.desktop.pairing_receiver",
     "mindroom.egress_broker",
+    "mindroom.egress_broker.secrets",
     "mindroom.github_client",
     "mindroom.knowledge.git_source",
     "mindroom.knowledge.refresh_policy",
@@ -2783,6 +2784,8 @@ depends_on = [
     "mindroom.api.oauth",
     "mindroom.egress_broker",
     "mindroom.egress_broker.env",
+    "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
 ]
 
 [[modules]]
@@ -2796,6 +2799,8 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.egress_broker",
     "mindroom.egress_broker.env",
+    "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
     "mindroom.oauth.service",
     "mindroom.workers.backend",
     "mindroom.logging_config",
@@ -3122,6 +3127,8 @@ depends_on = [
     "mindroom.config.egress_presets",
     "mindroom.config.main",
     "mindroom.egress_broker",
+    "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.tool_system.plugins",
     "mindroom.credentials.manager",
@@ -3376,7 +3383,8 @@ path = "mindroom.api.secret_requests"
 depends_on = [
     "mindroom.api.config_lifecycle",
     "mindroom.api.egress_status",
-    "mindroom.egress_broker",
+    "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
     "mindroom.plugin_http",
     "mindroom.logging_config",
     "mindroom.secret_requests",
@@ -9370,11 +9378,12 @@ path = "mindroom.egress_broker"
 depends_on = [
     "mindroom.atomic_file",
     "mindroom.config.egress_broker",
-    "mindroom.config.egress_presets",
     "mindroom.constants",
-    "mindroom.credentials.policy",
     "mindroom.egress_broker.ca",
     "mindroom.egress_broker.env",
+    "mindroom.egress_broker.rules",
+    "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
     "mindroom.github_app_auth",
     "mindroom.oauth.credential_lifecycle",
     "mindroom.tool_system.placement",
@@ -9403,11 +9412,76 @@ visibility = [
     "mindroom.api.egress_broker",
     "mindroom.api.egress_credentials",
     "mindroom.api.egress_status",
-    "mindroom.api.secret_requests",
     "mindroom.custom_tools.egress_credentials",
     "mindroom.orchestrator",
     "mindroom.tool_system.sandbox_proxy",
     "mindroom.tool_system.tool_hooks",
+]
+
+[[modules]]
+path = "mindroom.egress_broker.rules"
+depends_on = ["mindroom.config.egress_broker", "mindroom.egress_broker.secrets"]
+visibility = ["mindroom.egress_broker", "mindroom.egress_broker.user_services"]
+
+[[modules]]
+path = "mindroom.egress_broker.secrets"
+depends_on = ["mindroom.credentials.manager", "mindroom.credentials.policy"]
+visibility = [
+    "mindroom.api.egress_broker",
+    "mindroom.api.egress_credentials",
+    "mindroom.api.egress_status",
+    "mindroom.api.secret_requests",
+    "mindroom.custom_tools.egress_credentials",
+    "mindroom.egress_broker",
+    "mindroom.egress_broker.rules",
+    "mindroom.egress_broker.user_services",
+]
+
+[[modules]]
+path = "mindroom.egress_broker.user_services"
+depends_on = [
+    "mindroom.config.egress_broker",
+    "mindroom.config.egress_presets",
+    "mindroom.egress_broker.rules",
+    "mindroom.egress_broker.secrets",
+    "mindroom.logging_config",
+]
+visibility = [
+    "mindroom.api.egress_broker",
+    "mindroom.api.egress_credentials",
+    "mindroom.api.egress_status",
+    "mindroom.api.secret_requests",
+    "mindroom.custom_tools.egress_credentials",
+    "mindroom.egress_broker",
+]
+
+# Keep the OpenAPI component name used by InactiveUserService.reason stable.
+[[interfaces]]
+from = ["mindroom.egress_broker.user_services"]
+expose = [
+    "MAX_RULES_PER_SERVICE",
+    "MAX_SERVICE_BYTES",
+    "PLACEHOLDER_NAME",
+    "PLACEHOLDER_NAME_WORDS",
+    "PLACEHOLDER_REFUSED_PREFIX",
+    "PLACEHOLDER_REFUSED_WORDS",
+    "PLACEHOLDER_VALUE",
+    "PLACEHOLDER_VALUE_MAX_LENGTH",
+    "InactiveReason",
+    "InactiveUserService",
+    "ServiceSource",
+    "UserServiceConflictError",
+    "add_user_service",
+    "consistent_read",
+    "delete_user_service",
+    "effective_config",
+    "inactive_user_services",
+    "load_user_services",
+    "save_user_service",
+    "service_source",
+    "services_for_agent",
+    "stored_user_service_names",
+    "user_service_hosts_error",
 ]
 
 [[modules]]
@@ -9463,6 +9537,8 @@ depends_on = [
     "mindroom.credentials.manager",
     "mindroom.egress_broker",
     "mindroom.egress_broker.env",
+    "mindroom.egress_broker.secrets",
+    "mindroom.egress_broker.user_services",
     "mindroom.runtime_resolution",
     "mindroom.secret_request_cards",
     "mindroom.tool_system.authoring",

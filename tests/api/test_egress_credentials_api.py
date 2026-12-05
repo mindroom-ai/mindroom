@@ -3354,6 +3354,14 @@ def test_an_add_of_any_stored_name_is_a_412_before_anything_changes(
 # --- Inactive entries ---
 
 
+def test_inactive_reason_keeps_its_openapi_component_name() -> None:
+    """Preserve the public schema name of the reason an entry is inactive."""
+    schemas = main.app.openapi()["components"]["schemas"]
+    assert "InactiveReason" in schemas
+    assert "_InactiveReason" not in schemas
+    assert schemas["InactiveUserService"]["properties"]["reason"]["$ref"] == "#/components/schemas/InactiveReason"
+
+
 def test_active_services_are_not_listed_as_inactive(egress_portal: dict[str, Any]) -> None:
     """Every agent object carries inactive_services, empty while all of the scope's entries are in use."""
     portal = egress_portal

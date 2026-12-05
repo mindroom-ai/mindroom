@@ -55,6 +55,7 @@ __all__ = [
     "PLACEHOLDER_REFUSED_WORDS",
     "PLACEHOLDER_VALUE",
     "PLACEHOLDER_VALUE_MAX_LENGTH",
+    "InactiveReason",
     "InactiveUserService",
     "ServiceSource",
     "UserServiceConflictError",
@@ -95,7 +96,7 @@ PLACEHOLDER_VALUE = re.compile(rf"[A-Za-z0-9._:-]{{1,{PLACEHOLDER_VALUE_MAX_LENG
 
 type _ScopeKey = tuple[object, ...]
 type ServiceSource = Literal["config", "user"]
-type _InactiveReason = Literal["shadowed", "invalid"]
+type InactiveReason = Literal["shadowed", "invalid"]
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,7 @@ class InactiveUserService:
     """A stored entry of a scope that the broker ignores: `shadowed` by a config service or `invalid` on load."""
 
     name: str
-    reason: _InactiveReason
+    reason: InactiveReason
     oauth_provider: str | None = None  # The login it names, its own or its preset's, read without validating it.
 
 
@@ -165,7 +166,7 @@ def inactive_user_services(
     """
     inactive = []
     for name, authored in sorted(_stored_services(manager, target).items()):
-        reason: _InactiveReason
+        reason: InactiveReason
         if name in config.services:
             reason = "shadowed"
         else:
