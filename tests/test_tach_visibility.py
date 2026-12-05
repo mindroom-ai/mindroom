@@ -6,7 +6,7 @@ A grant to a declared module whose `depends_on` lacks the granting module pre-ap
 because `exact = true` keeps every `depends_on` list equal to the module's runtime imports.
 This test fails on both, so a module's `visibility` list names exactly the declared modules that import it.
 Tach likewise ignores an `[[interfaces]]` block whose `from` names an undeclared module, so the tests also require a declared one.
-Stale literal `expose` entries are checked by `privata --no-reexports`.
+Stale literal `expose` entries are checked by `privata`.
 """
 
 from __future__ import annotations

@@ -533,7 +533,7 @@ dev = [
   "markdown-gfm-admonition",
   "pre-commit>=4.2",
   "pre-commit-uv>=4.1.4",
-  "privata>=0.10.0",
+  "privata>=0.10",
   "pytest>=8.4.1",
   "pytest-asyncio>=1.1",
   "pytest-cov>=6.2.1",
@@ -677,9 +677,6 @@ paths = [ "src/mindroom", "vulture_whitelist.py" ]
 ignore_decorators = [ "@register_tool_with_metadata" ]
 min_confidence = 60
 sort_by_size = true
-
-[tool.pyproject-fmt]
-keep_full_version = true
 
 [tool.ty.environment]
 python-version = "3.13"
