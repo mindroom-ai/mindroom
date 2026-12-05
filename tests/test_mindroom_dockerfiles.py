@@ -69,6 +69,29 @@ def test_mindroom_runtime_images_link_sqlite_that_ignores_planted_journal_pointe
         assert "sqlite3.sqlite_version_info >= (3, 53, 3)" in final
 
 
+def test_full_mindroom_runtime_image_bundles_pinned_codex_cli() -> None:
+    """Only the full image ships an architecture-specific, verified Codex CLI for device-code sign-in."""
+    full, minimal = _MINDROOM_DOCKERFILES
+    stages, final = full.read_text(encoding="utf-8").split(" AS final", maxsplit=1)
+    codex_stage = stages.partition(" AS codex-cli\n")[2].partition("\nFROM ")[0]
+    assert "ARG TARGETARCH" in codex_stage.splitlines()
+    assert "COPY local/instances/deploy/install-codex.sh /tmp/install-codex.sh" in codex_stage
+    assert 'RUN TARGETARCH="${TARGETARCH}" sh /tmp/install-codex.sh' in codex_stage
+    root_setup = final[: final.index("USER 1000:1000")]
+    assert root_setup.index("COPY --from=codex-cli /codex/ /") < root_setup.index("RUN codex --version")
+    assert "codex-cli" not in minimal.read_text(encoding="utf-8")
+
+    installer = full.with_name("install-codex.sh").read_text(encoding="utf-8")
+    assert "version=0.174.0\n" in installer
+    for arch, cpu, digest in (
+        ("amd64", "x86_64", "f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1"),
+        ("arm64", "aarch64", "0e9d1672dababe7ff0acdb78126d44faefaba7481805e7f1adad6f96e371275f"),
+    ):
+        assert re.search(rf"{arch}\)\s+triple={cpu}-unknown-linux-musl\s+sha256={digest}\b", installer)
+    checksum = r"""printf '%s  %s\n' "${sha256}" "codex.tar.gz" | sha256sum -c -"""
+    assert installer.index(checksum) < installer.index("tar -xzf")
+
+
 def test_mindroom_runtime_images_opt_into_dashboard_asset_build() -> None:
     """The runtime image should ship dashboard assets without runtime Bun."""
     for dockerfile in _MINDROOM_DOCKERFILES:

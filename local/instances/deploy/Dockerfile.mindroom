@@ -19,6 +19,11 @@ FROM mirror.gcr.io/library/python:3.13-slim AS sqlite
 COPY local/instances/deploy/build-sqlite.sh /tmp/build-sqlite.sh
 RUN sh /tmp/build-sqlite.sh
 
+FROM mirror.gcr.io/library/python:3.13-slim AS codex-cli
+ARG TARGETARCH
+COPY local/instances/deploy/install-codex.sh /tmp/install-codex.sh
+RUN TARGETARCH="${TARGETARCH}" sh /tmp/install-codex.sh
+
 # Builder stage with uv for dependencies
 FROM mirror.gcr.io/library/python:3.13-slim AS builder
 # Copy uv from the uv image
@@ -93,6 +98,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends bash bubblewrap
 # Debian's SQLite deletes files that journals planted beside a database name; 3.53.3 and later do not.
 COPY --from=sqlite /sqlite/ /
 RUN ldconfig && python3 -c "import sqlite3; assert sqlite3.sqlite_version_info >= (3, 53, 3), sqlite3.sqlite_version"
+
+COPY --from=codex-cli /codex/ /
+RUN codex --version
 
 # Root-owned MCP package and init hook stay outside agent-writable workspaces.
 COPY --from=browser-mcp /opt/mindroom-browser-mcp /opt/mindroom-browser-mcp
