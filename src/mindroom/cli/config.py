@@ -1496,7 +1496,13 @@ agents:
         defer: true
       - name: browser
         defer: true
+      - name: desktop
+        defer: true
       - name: matrix_room
+        defer: true
+      - name: matrix_voice_message
+        defer: true
+      - name: matrix_api
         defer: true
       - name: thread_model
         defer: true
@@ -1521,6 +1527,8 @@ agents:
       - name: usage_stats
         defer: true
       - name: script
+        defer: true
+      - name: code_mode
         defer: true
       - name: workflow
         defer: true
