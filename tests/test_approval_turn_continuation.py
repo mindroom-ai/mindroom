@@ -387,6 +387,7 @@ async def test_deferred_call_through_call_tool_pauses_under_its_real_name(
         "pause_limit",
         "immediate_pause",
         "limit",
+        "model_budget",
         "error",
         "preparation_error",
         "switch_after",
@@ -440,6 +441,8 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         ),
         paths,
     )
+    if outcome == "model_budget":
+        config.agents["general"].max_model_calls_per_turn = 2
     identity = _identity("approval-session")
     turns: list[list[ScriptStep]] = [
         _call("calculate", "approved", action="add", a=2, b=3),
@@ -576,6 +579,14 @@ async def test_approved_run_continues_after_a_same_turn_continuation(  # noqa: C
         assert len(model.turns) == (2 if outcome == "preparation_error" else 0)
         return
     result = await resume()
+    if outcome == "model_budget":
+        # One request before pausing and one after resuming leave no room for a fresh continuation attempt.
+        assert isinstance(result, CompletedApprovalRun)
+        assert result.metadata_content[AI_RUN_METADATA_KEY]["status"] == "completed"
+        assert len(model.requests) == 2
+        assert run_ids == []
+        assert executed == ["calculate"]
+        return
     if outcome == "immediate_pause":
         assert isinstance(result, PausedAttempt)
         assert result.continuation_count == 2

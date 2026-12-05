@@ -348,7 +348,12 @@ async def _continue_persisted_agent(
         ctx,
         presentation,
         prompt=prompt,
-        resume=TurnResume(attempt, continuation_count=continuation.continuation_count, prior_usage=spent),
+        resume=TurnResume(
+            attempt,
+            continuation_count=continuation.continuation_count,
+            prior_usage=spent,
+            model_calls=response.model_calls or 0,
+        ),
         config=config,
         runtime_paths=runtime_paths,
         knowledge=knowledge,
@@ -669,6 +674,7 @@ class AgentApprovalExecution:
                             reusable_build=recovered.reusable_build,
                             resume=TurnResume(
                                 continuation_count=recovered.initial_continuation_count,
+                                model_calls=persisted.model_calls_before_resume,
                                 prior_usage={
                                     **prior_usage_by_run(persisted.metadata),
                                     **(

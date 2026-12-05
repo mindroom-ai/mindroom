@@ -423,6 +423,7 @@ def build_team_spec(
         system_messages=(),
         toolkits=offered_toolkits(toolkits, agent=label),
         max_tool_calls_per_turn=team_scope.max_tool_calls_per_turn,
+        max_model_calls_per_turn=team_scope.max_model_calls_per_turn,
     )
     turn_context = appended_context(
         appended_context(render_session_context(config, timezone), system_enrichment),

@@ -153,6 +153,7 @@ async def test_a_coordinate_run_with_a_member_tool_call_stores_the_team_and_memb
             ],
             tools=[execution(delegation, is_error=False, result="5")],
             metrics=run_metrics(*(("leader-model", step) for step in leader_usage)),
+            model_calls=2,
             metadata=_METADATA,
         ),
     )
@@ -177,6 +178,7 @@ async def test_a_coordinate_run_with_a_member_tool_call_stores_the_team_and_memb
             ],
             tools=[execution(addition, is_error=False, result=sum_result)],
             metrics=run_metrics(*(("writer-model", step) for step in writer_usage)),
+            model_calls=2,
         ),
     )
     # The team's metadata stays on the team's record; the member's record stores none of it.
@@ -268,6 +270,7 @@ async def test_a_failing_member_reaches_the_leader_as_its_error_text_and_stores_
             ],
             tools=[execution(delegation, is_error=False, result="Checker overloaded")],
             metrics=run_metrics(*(("leader-model", step) for step in leader_usage)),
+            model_calls=2,
             metadata=_METADATA,
         ),
     )
@@ -289,6 +292,7 @@ async def test_a_failing_member_reaches_the_leader_as_its_error_text_and_stores_
                 Message(role="user", content="Check that 2 + 3 = 5"),
             ],
             metrics=RunMetrics(),
+            model_calls=1,
         ),
     )
     assert store.statuses == [("checker", "ERROR"), ("squad", "COMPLETED")]
@@ -328,6 +332,7 @@ async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() 
         ],
         tools=[waiting],
         metrics=run_metrics(("checker-model", usage(85, 5))),
+        model_calls=1,
     )
     paused_notice = MEMBER_PAUSED_RESULT.format(name="Checker")
     assert settled(member) == settled(paused_member)
@@ -349,6 +354,7 @@ async def test_a_member_approval_pauses_the_team_with_the_member_run_embedded() 
             # The delegation names the member run it waits on.
             tools=[execution(delegation, is_error=False, result=paused_notice, child_run_id=member.run_id)],
             metrics=run_metrics(("leader-model", usage(430, 12))),
+            model_calls=1,
             metadata=_METADATA,
             member_responses=[paused_member],
         ),
@@ -410,6 +416,7 @@ async def test_a_collaborate_run_stores_labeled_member_results_in_member_order()
             ],
             tools=[execution(delegation, is_error=False, result=labeled)],
             metrics=run_metrics(*(("leader-model", step) for step in leader_usage)),
+            model_calls=2,
             metadata=metadata,
         ),
     )
@@ -434,6 +441,7 @@ async def test_a_collaborate_run_stores_labeled_member_results_in_member_order()
                     reply(text, model=f"{agent_id}-model", metrics=metrics),
                 ],
                 metrics=run_metrics((f"{agent_id}-model", metrics)),
+                model_calls=1,
             ),
         )
         for member, (agent_id, (text, metrics)) in zip(members, answers.items(), strict=True)
