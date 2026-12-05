@@ -906,6 +906,7 @@ depends_on = ["mindroom.path_confinement", "mindroom.durable_write"]
 [[modules]]
 path = "mindroom.ai"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
     "mindroom.constants",
@@ -1647,6 +1648,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
     "mindroom.turn_origin",
@@ -2080,6 +2082,7 @@ visibility = [
     "mindroom.oauth.service",
     "mindroom.plugin_http",
     "mindroom.providers.credentials",
+    "mindroom.providers.openai",
     "mindroom.reactive_triggers.github_pr",
     "mindroom.slack.event_source",
     "mindroom.slack.integration",
@@ -3115,6 +3118,16 @@ depends_on = [
 ]
 
 [[modules]]
+path = "mindroom.api.connections_model_accounts"
+depends_on = [
+    "mindroom.api.auth",
+    "mindroom.api.config_lifecycle",
+    "mindroom.api.connection_agents",
+    "mindroom.providers.openai",
+    "mindroom.requester_identity",
+]
+
+[[modules]]
 path = "mindroom.api.connections_native"
 depends_on = [
     "mindroom.api.config_lifecycle",
@@ -3291,6 +3304,7 @@ depends_on = [
     "mindroom.api.mcp_gateway",
     "mindroom.api.connections",
     "mindroom.api.connections_contacts",
+    "mindroom.api.connections_model_accounts",
     "mindroom.api.connections_native",
     "mindroom.api.connections_session",
     "mindroom.api.thread_exports",
@@ -5954,6 +5968,10 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
+    "mindroom.ai_run_metadata",
+    "mindroom.matrix.provenance",
+    "mindroom.providers.login_notices",
+    "mindroom.requester_identity",
     "mindroom.conversation_resolver",
     "mindroom.ai_runtime",
     "mindroom.automations.steps",
@@ -6200,6 +6218,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.teams"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.tool_system.owner_tools",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
@@ -10747,6 +10766,9 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.providers.login_notices",
+    "mindroom.providers.pipeline",
+    "mindroom.runtime_shutdown",
     "mindroom.providers.prompt_cache_policy",
     "mindroom.constants",
     "mindroom.llm",
@@ -10764,6 +10786,7 @@ depends_on = [
     "mindroom.failure_text",
     "mindroom.usage.limit_store",
     "mindroom.credentials.environment",
+    "mindroom.credentials.manager",
     "mindroom.token_counting.counts",
     "mindroom.token_counting.families",
     "mindroom.token_counting.requests",
@@ -10777,6 +10800,10 @@ depends_on = [
     "mindroom.providers.openai.settings",
     "mindroom.providers.wire_options",
 ]
+
+[[modules]]
+path = "mindroom.providers.login_notices"
+depends_on = ["mindroom.origins"]
 
 [[modules]]
 path = "mindroom.providers.pipeline"
@@ -13422,6 +13449,7 @@ visibility = ["mindroom.providers.claude_code", "mindroom.providers.gemini", "mi
 [[modules]]
 path = "mindroom.providers.registry"
 depends_on = [
+    "mindroom.requester_identity",
     "mindroom.providers.identity",
     "mindroom.token_counting.families",
     "mindroom.ai_policy",
@@ -15434,6 +15462,7 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_accounts"
 depends_on = [
+    "mindroom.providers.openai",
     "mindroom.config.schema_hints",
     "mindroom.credentials.environment",
     "mindroom.credentials.sync",
@@ -15448,6 +15477,8 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_analytics"
 depends_on = [
+    "mindroom.providers.identity",
+    "mindroom.providers.openai",
     "mindroom.model_usage",
     "mindroom.usage.legacy_usage_storage",
     "mindroom.budgets.pricing",
@@ -19739,6 +19770,7 @@ depends_on = ["mindroom.constants"]
 [[modules]]
 path = "mindroom.error_handling"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.ai_policy",
     "mindroom.failure_text",
     "mindroom.llm",

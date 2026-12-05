@@ -83,6 +83,7 @@ from mindroom.metadata_merge import deep_merge_metadata
 from mindroom.owner_run_options import NO_OWNER_EFFECTS, resolve_owner_run, restore_owner_run
 from mindroom.pre_model_preparation import build_agent_off_loop, prepare_prompt_branches
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.providers.names import ROUTE_PROVIDERS
 from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.redaction import redact_sensitive_text
@@ -150,7 +151,7 @@ if TYPE_CHECKING:
     from mindroom.history.types import PreparedHistoryState, ScopeSummary
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import ReportedCall, RunEvent
-    from mindroom.llm.provider import ModelProvider, ModelRequest
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.llm.usage import RunMetrics
     from mindroom.media_inputs import MediaInputs
@@ -297,6 +298,7 @@ class _StreamingAttemptState:
     finished: bool = False
     first_token_logged: bool = False
     error: Exception | None = None
+    login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture)
 
     @property
     def pending_tools(self) -> list[Any]:
@@ -639,6 +641,7 @@ def _agent_loop_hooks(
     storage: RunStorage,
     *,
     on_usage_updated: TurnProgressHook | None = None,
+    on_login_fallback: Callable[[ModelSelected], None] | None = None,
 ) -> LoopHooks:
     """Return the hooks of one agent run: the turn's gate, lifecycle, recorder, and skill capture around the shared set.
 
@@ -665,6 +668,7 @@ def _agent_loop_hooks(
             allow_tool_output_pruning=prepared.prepared_history.allow_tool_output_pruning,
             pruned_tool_output_version=prepared.prepared_history.pruned_tool_output_version,
             on_usage_updated=on_usage_updated,
+            on_login_fallback=on_login_fallback if ctx.delegation_depth == 0 else None,
             execution_identity=ctx.execution_identity,
             continue_after_text=run_context.owner_effects.continue_after_text,
             model_call_budget=run_context.model_call_budget,
@@ -685,6 +689,7 @@ async def _start_agent_run(
     terminal: TerminalRecord[RunRecord],
     include_folded_tool_outputs: bool,
     on_usage_updated: TurnProgressHook | None = None,
+    on_login_fallback: Callable[[ModelSelected], None] | None = None,
 ) -> AsyncIterator[RunEvent]:
     """Run one attempt on the agent loop, storing its terminal record where the turn's scope stores.
 
@@ -711,7 +716,12 @@ async def _start_agent_run(
         ),
     )
     spec = prepared.spec
-    hooks = _agent_loop_hooks(run_context, storage, on_usage_updated=on_usage_updated)
+    hooks = _agent_loop_hooks(
+        run_context,
+        storage,
+        on_usage_updated=on_usage_updated,
+        on_login_fallback=on_login_fallback,
+    )
     if build.surface.mode == "minimal":
         spec, hooks = await minimal_attempt(
             build,
@@ -1638,6 +1648,7 @@ async def _stream_agent_attempt_chunks(
                 terminal=state.terminal,
                 include_folded_tool_outputs=include_folded_tool_outputs,
                 on_usage_updated=on_usage_updated,
+                on_login_fallback=state.login_fallback.note,
             )
         events = stream_with_llm_request_log_context(run_events, request_context=request_context)
         chunks = _process_stream_events(
@@ -1883,6 +1894,7 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
         yield AttemptResolved(
             CompletedAttempt(
                 status=final_status,
+                login_fallback=state.login_fallback.notice,
                 replayable_text=state.assistant_text or final_text,
                 has_visible_content=bool(state.assistant_text or final_text),
                 is_empty=is_empty,

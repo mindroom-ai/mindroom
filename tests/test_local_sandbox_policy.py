@@ -56,6 +56,12 @@ def _policy(root: Path) -> LocalSandboxPolicy:
     )
 
 
+def test_personal_model_credentials_are_sensitive(tmp_path: Path) -> None:
+    """Keep the primary-only credential tree protected even before a user connects a model account."""
+    policy = _policy(tmp_path)
+    assert policy.storage_root / "primary_runtime_scoped_credentials" in local_sandbox._sensitive_paths(policy)
+
+
 @pytest.mark.parametrize(
     ("authored", "error"),
     [

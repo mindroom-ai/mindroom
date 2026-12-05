@@ -1,0 +1,83 @@
+"""One foreground notice per disconnected provider account, reset when its credentials change."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from mindroom.origins import configured_public_url
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelSelected
+
+__all__ = [
+    "FallbackLoginCapture",
+    "FallbackLoginNotice",
+    "connections_model_accounts_url",
+    "disconnected_notice_sent",
+    "format_fallback_login_notice",
+    "mark_disconnected_notice_sent",
+    "reset_disconnected_notice",
+]
+
+_notified: set[tuple[Path, str, str]] = set()
+
+
+@dataclass(frozen=True, slots=True)
+class FallbackLoginNotice:
+    """A successful fallback from a route requiring the requester's sign-in."""
+
+    provider: str
+    fallback_model: str
+
+
+@dataclass(slots=True)
+class FallbackLoginCapture:
+    """Remember the last completed login fallback within one reply attempt."""
+
+    notice: FallbackLoginNotice | None = None
+
+    def note(self, selected: ModelSelected) -> None:
+        """Capture the provider that needed login and the model that answered instead."""
+        provider = selected.login_required_provider
+        self.notice = FallbackLoginNotice(provider, selected.model_name) if provider is not None else None
+
+
+def disconnected_notice_sent(storage_root: Path, user_id: str, provider: str) -> bool:
+    """Check whether this account has been notified in the current disconnected episode."""
+    return (storage_root.resolve(), user_id, provider) in _notified
+
+
+def mark_disconnected_notice_sent(storage_root: Path, user_id: str, provider: str) -> None:
+    """Suppress more notices for this account after a successful send."""
+    _notified.add((storage_root.resolve(), user_id, provider))
+
+
+def reset_disconnected_notice(storage_root: Path, user_id: str, provider: str) -> None:
+    """Let a new disconnected episode notify the user after their credentials change."""
+    _notified.discard((storage_root.resolve(), user_id, provider))
+
+
+def connections_model_accounts_url(runtime_paths: RuntimePaths | None) -> str | None:
+    """Return the configured public link to model accounts, when available."""
+    public_url = configured_public_url(runtime_paths) if runtime_paths is not None else None
+    return f"{public_url}/connections/#model-accounts" if public_url else None
+
+
+def format_fallback_login_notice(
+    notice: FallbackLoginNotice,
+    *,
+    fallback_label: str,
+    connections_url: str | None,
+) -> str:
+    """Explain which model answered and how to connect the original provider."""
+    provider = notice.provider.title()
+    connect = (
+        f"[Connect {provider}]({connections_url}) for future replies."
+        if connections_url
+        else f"Open your MindRoom Connections page to connect {provider} for future replies."
+    )
+    return f"{provider} isn't connected for your account, so I used {fallback_label} for this reply. {connect}"

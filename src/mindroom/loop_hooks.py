@@ -55,7 +55,7 @@ from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -82,7 +82,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks import HookRegistry
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.skill_learning.capture import SkillReviewCapture
@@ -119,6 +119,7 @@ class HookTurn:
     memory_copy: Path | None = None
     history_inputs: HistoryPreparationInputs | None = None
     on_usage_updated: TurnProgressHook | None = None
+    on_login_fallback: Callable[[ModelSelected], None] | None = None
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
     execution_identity: ToolExecutionIdentity | None = None
@@ -202,10 +203,7 @@ def agent_loop_hooks(
     return replace(hooks, after_turn=(*hooks.after_turn, stamp_turn))
 
 
-def leader_loop_hooks(
-    built: BuiltTeam,
-    turn: HookTurn,
-) -> LoopHooks:
+def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     """Return the hooks of one team leader's turn or resume, from the built team's model, history settings, and jobs.
 
     The leader compacts in the team's scope. It has no participation gate, deferred tools, job definitions, or
@@ -362,6 +360,7 @@ def _loop_hooks(
             (ai_runtime.queued_notice_on_resume_entry(notice_text, steering=steering),) if queued_notices else ()
         ),
         on_usage_updated=turn.on_usage_updated,
+        on_login_fallback=turn.on_login_fallback,
         on_loop_end=(
             capture_final_request(skill_review_capture, model, model_name=turn.model_name, config=turn.config)
             if skill_review_capture is not None

@@ -623,7 +623,6 @@ async def test_failed_pause_handoff_keeps_the_regenerated_answer(
         ):
             await runner.locked.run_and_settle_locked_response(
                 request,
-                target=request.response_envelope.target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=AsyncMock(),

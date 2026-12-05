@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from mindroom import reply_lifecycle as rl
+from mindroom.ai_run_metadata import model_payload
 from mindroom.ai_runtime import bind_mid_turn_conversation_context
 from mindroom.automations.steps import is_automation_hook_source
 from mindroom.background_tasks import create_background_task
@@ -23,7 +25,7 @@ from mindroom.constants import CONTINUED_RUNS_METADATA_KEY
 from mindroom.contacts.turns import contact_room
 from mindroom.conversation_resolver import read_fresh_thread_history
 from mindroom.conversation_state_writer import session_started_on_creation
-from mindroom.delivery_gateway import ResponseIdentity
+from mindroom.delivery_gateway import ResponseIdentity, SendTextRequest
 from mindroom.entity_resolution import current_internal_sender_ids
 from mindroom.error_handling import StructuredReplyError, log_reply_error, model_error_labels
 from mindroom.failure_text import failure_text
@@ -40,13 +42,21 @@ from mindroom.final_delivery import (
     TurnProgress,
 )
 from mindroom.judgment.conversation import conversation_context_before_sources
+from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.memory.functions import store_conversation_memory
+from mindroom.providers.login_notices import (
+    connections_model_accounts_url,
+    disconnected_notice_sent,
+    format_fallback_login_notice,
+    mark_disconnected_notice_sent,
+)
 from mindroom.reply_scope import current_span, release_decision, suppress_decision
 from mindroom.reply_turn.request import (
     correlation_id_for_request,
     reply_authorization_entity_names,
     requester_remains_authorized,
 )
+from mindroom.requester_identity import canonical_human_requester_id
 from mindroom.response_attempt import (
     ResponseAttemptDeps,
     ResponseAttemptRequest,
@@ -512,7 +522,6 @@ class LockedTurns:
         self,
         request: ResponseRequest,
         *,
-        target: MessageTarget,
         lifecycle: ResponseLifecycle,
         progress: TurnProgress,
         response_function: Callable[[str | None], Coroutine[Any, Any, FinalDeliveryOutcome]],
@@ -522,13 +531,14 @@ class LockedTurns:
         | None = None,
         participation: ParticipationGate | None = None,
         reply_session: ReplySession | None = None,
-    ) -> None:
+    ) -> FinalDeliveryOutcome:
         """Run generation and settle its terminal lifecycle exactly once: the one place a locked turn's ending is decided.
 
         The turn's start and its pause or end bracket this run; a turn an approval owns ends when that approval ends.
         ``reply_session`` names the stored session the reply writes; when one of its writes creates that session's
         row, ``session:started`` fires once the attempt settles, before the lifecycle's finalization.
         """
+        target = request.response_envelope.target
         cancelled: asyncio.CancelledError | None = None
         resumed = (claimed := current_span()) is not None and claimed.span.kind is rl.SpanKind.APPROVAL_RESUME
         async with (
@@ -573,6 +583,54 @@ class LockedTurns:
             )
             if cancelled is not None:
                 raise cancelled
+        return outcome
+
+    def queue_fallback_login_notice(self, request: ResponseRequest, outcome: FinalDeliveryOutcome) -> None:
+        """After settlement, send a best-effort notice if this foreground user hasn't been notified."""
+        notice = outcome.login_fallback
+        origin = request.response_envelope.origin
+        if (
+            notice is None
+            or not outcome.delivered_substantive_content
+            or request.quiet
+            or request.participation is not None
+            or not origin.may_answer_interactive_prompt
+            or origin.effective_automation_origin is not None
+        ):
+            return
+
+        async def send() -> None:
+            config, paths = self.deps.runtime.config, self.deps.runtime_paths
+            requester = canonical_human_requester_id(request.user_id, config, paths)
+            if requester is None or disconnected_notice_sent(paths.storage_root, requester, notice.provider):
+                return
+            label, _ = model_error_labels(model_payload(config, notice.fallback_model))
+            async with asyncio.timeout(5):
+                event_id = await self.deps.delivery_gateway.send_text(
+                    SendTextRequest(
+                        request.response_envelope.target,
+                        format_fallback_login_notice(
+                            notice,
+                            fallback_label=label or notice.fallback_model,
+                            connections_url=connections_model_accounts_url(paths),
+                        ),
+                        provenance=UNRESTRICTED_OUTPUT,
+                        skip_mentions=True,
+                        extra_content={"msgtype": "m.notice"},
+                    ),
+                )
+            # Concurrent first replies can race, but a failed or cancelled send must not suppress the next notice.
+            if event_id is not None:
+                mark_disconnected_notice_sent(paths.storage_root, requester, notice.provider)
+
+        # Detached from the reply, but the bot still drains this send before closing its Matrix client.
+        create_background_task(
+            send(),
+            name="fallback_login_notice",
+            owner=self.deps.runtime,
+            context=Context(),
+            log_exceptions=False,
+        )
 
     @asynccontextmanager
     async def _live_turn(self, turn_id: str) -> AsyncIterator[None]:

@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     from mindroom.media_inputs import MediaInputs
     from mindroom.owner_run_options import OwnerRun
     from mindroom.participation import ParticipationGate
+    from mindroom.providers.login_notices import FallbackLoginNotice
     from mindroom.reply_ai_run_progress import ReplyAiRunProgress
     from mindroom.skill_learning.capture import SkillReviewCapture
     from mindroom.timing import DispatchPipelineTiming
@@ -148,6 +149,7 @@ class CompletedApprovalRun:
 
     response_text: str
     metadata_content: dict[str, Any]
+    login_fallback: FallbackLoginNotice | None = None
 
 
 def apply_exact_approval_decisions(
@@ -589,6 +591,7 @@ class TurnRunState:
     # Input already seen by a request whose empty attempt is discarded. It belongs to the retry, not the mailbox.
     retry_messages: tuple[Message, ...] = ()
     attempt: _LiveAttempt | None = None
+    prior_login_fallback: FallbackLoginNotice | None = None
 
     @property
     def _can_retry_empty_reply(self) -> bool:
@@ -638,6 +641,7 @@ class CompletedAttempt:
     # attempts' (``TurnRunState.prior_usage``). Building prices the usage, so only a reader of it calls this.
     build_run_metadata: Callable[[], dict[str, Any]] | None = None
     status: RunStatus = RunStatus.completed
+    login_fallback: FallbackLoginNotice | None = None
 
 
 @dataclass(frozen=True)
@@ -1039,12 +1043,14 @@ def _settle_empty_run(
 
 
 def _drop_spent_attempt(ctx: ResponseTurnContext, run: TurnRunState, resolution: CompletedAttempt) -> None:
-    """Drop the attempt a retry or a continuation follows, keeping its finished calls and its usage for the turn.
+    """Drop the attempt a retry or continuation follows, keeping its finished calls, usage, and login fallback.
 
     A continuation's spent run is stored as a turn with the input it read, so the turn no longer holds it for an
     interrupted record, except for the provenance of an unfolded wake. An empty run is no turn, so its retry still does.
     """
     run.prior_completed_tools = (*run.prior_completed_tools, *resolution.completed_tools)
+    if resolution.login_fallback is not None:
+        run.prior_login_fallback = resolution.login_fallback
     if not resolution.is_empty:
         event = None if run.record.prompt_folded else wake_prompt_event(ctx.prompt_meta)
         run.turn_input = TurnInput(prompt_runtime_event=event)
@@ -1134,6 +1140,8 @@ def _record_completed_turn(
         and run.model_call_budget.stop_reason == "max_model_calls",
     )
     if sinks.on_completed is not None:
+        if resolution.login_fallback is None and run.prior_login_fallback is not None:
+            resolution = replace(resolution, login_fallback=run.prior_login_fallback)
         sinks.on_completed(resolution)
 
 

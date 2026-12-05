@@ -41,7 +41,13 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.usage import limit_store, provider_limits, provider_probes
 from mindroom.usage.limit_store import PassiveWindow, build_window, normalize_codex_scope_key
 from mindroom.usage.provider_accounts import discover_accounts
-from mindroom.usage.provider_analytics import AgentUsage7d, DailyAccountUsage, ModelUsage7d, TokenMix
+from mindroom.usage.provider_analytics import (
+    AgentUsage7d,
+    DailyAccountUsage,
+    ModelUsage7d,
+    TokenMix,
+    attribute_7d_usage,
+)
 from mindroom.usage.provider_limits import (
     ProviderLimitAccount,
     ProviderUsageSnapshot,
@@ -911,6 +917,37 @@ time.sleep(60)
         hung_pid = int(pid_file.read_text(encoding="utf-8"))
         with pytest.raises(ProcessLookupError):
             os.kill(hung_pid, 0)
+
+
+def test_codex_usage_shared_with_personal_models_stays_unattributed(tmp_path: Path) -> None:
+    """Mixed-scope model rows cannot be charged to the shared account that admin discovery probes."""
+    config = Config(
+        models={
+            "default": ModelConfig(provider="codex", id="gpt-5.4"),
+            "personal": ModelConfig(provider="codex", id="openai-codex/gpt-5.4", extra_kwargs={"auth_scope": "user"}),
+            "shared_only": ModelConfig(provider="codex", id="gpt-5.3-codex"),
+        },
+    )
+    accounts = discover_accounts(config, test_runtime_paths(tmp_path))
+    [account] = accounts
+    assert (account.id, account.model_keys) == ("codex:default", ("default", "shared_only"))
+    row = UsageDailyBreakdownRow(
+        date=FIXED_NOW.date().isoformat(),
+        totals=TokenCounts(input_tokens=120, total_tokens=120),
+        run_count=2,
+        model_breakdown=tuple(
+            UsageModelBreakdownRow(
+                model_provider="OpenAI Codex",
+                model=model,
+                totals=TokenCounts(input_tokens=tokens, total_tokens=tokens),
+                run_count=1,
+            )
+            for model, tokens in (("gpt-5.4", 100), ("gpt-5.3-codex", 20))
+        ),
+    )
+    usage = attribute_7d_usage(accounts, _empty_daily_usage((row,)), config, FIXED_NOW)
+    assert usage.tokens_by_account == {"codex:default": 20}
+    assert usage.unattributed_tokens_7d == 100
 
 
 @pytest.mark.asyncio

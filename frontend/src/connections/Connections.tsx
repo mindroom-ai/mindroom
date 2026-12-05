@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { ConnectedClients } from "./ConnectedClients";
 import { ConnectionsHeader } from "./ConnectionsHeader";
 import { AgentTable } from "./AgentTable";
+import { ModelAccounts } from "./ModelAccounts";
 import { errorText, requestConnection } from "./request";
 import { useMcpSelection } from "./useMcpSelection";
 import type { AgentState, ConnectionList, ConnectionStatus } from "./types";
@@ -185,6 +186,7 @@ export function Connections() {
             onAccountStatus={onAccountStatus}
           />
         )}
+        <ModelAccounts />
         <ConnectedClients />
         {mcp.selection?.enabled && (
           <footer className="space-y-3 border-t pt-5 text-xs text-muted-foreground">

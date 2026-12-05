@@ -21,7 +21,7 @@ from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.store import EventJournalStore
-from mindroom.final_delivery import Completed, TurnProgress
+from mindroom.final_delivery import Completed, FinalDeliveryOutcome, TurnProgress
 from mindroom.interactive_models import InteractiveSelection
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import _MANAGED_ROOM_EVENT_POWER_LEVELS
@@ -1349,7 +1349,7 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
         assert publisher.active_thread_ids_for_room(target.room_id) == {"$root"}
         refresh_lease.append(_CURRENT_LEASE.get())
 
-    async def fake_settle(request: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> None:
+    async def fake_settle(request: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> FinalDeliveryOutcome:
         async with response_typing_indicator(
             cast("nio.AsyncClient", client),
             request,
@@ -1361,6 +1361,7 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
         await asyncio.sleep(0.01)
         assert _threads_of(client.puts[-1]) == ["$root"]
         progress.ending = Completed()
+        return FinalDeliveryOutcome(ending=progress.ending)
 
     with (
         patch.object(approvals.locked, "refresh_mid_turn_context_for_approval", new=fake_refresh),
@@ -1380,8 +1381,9 @@ async def test_approval_continuation_tracks_active_run_from_refresh_through_sett
     before_silent = len(client.puts)
     silent_claimed = replace(claimed, origin=replace(claimed.origin, source_kind=SILENT_SCHEDULE_SOURCE_KIND))
 
-    async def silent_settle(_req: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> None:
+    async def silent_settle(_req: ResponseRequest, *, progress: TurnProgress, **_kw: object) -> FinalDeliveryOutcome:
         progress.ending = Completed()
+        return FinalDeliveryOutcome(ending=progress.ending)
 
     with (
         patch.object(approvals.locked, "refresh_mid_turn_context_for_approval", new=AsyncMock()),
