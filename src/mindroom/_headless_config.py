@@ -174,9 +174,10 @@ def _check_mode(
     ):
         raise HeadlessConfigError([f"agent {agent!r}: {problem}" for problem in problems])
     if workflow:
+        problems = workflow_problems(config, paths)
         if "workflow" not in resolve_agent_tools(config, agent, tools).tool_names:
-            raise HeadlessConfigError([f"agent {agent!r} needs the workflow tool grant"])
-        if problems := workflow_problems(config, paths):
+            problems.insert(0, f"agent {agent!r} needs the workflow tool grant")
+        if problems:
             raise HeadlessConfigError(problems)
 
 

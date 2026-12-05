@@ -582,6 +582,20 @@ def test_static_workflow_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         validate_config(_config("workflow"), agent="coder", storage=tmp_path, workflow=True)
 
 
+def test_workflow_validation_reports_missing_grant_and_local_placement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report both workflow prerequisites instead of stopping at the missing grant."""
+    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "selective")
+    with pytest.raises(HeadlessConfigError) as error:
+        validate_config(_config(), agent="coder", storage=tmp_path, workflow=True)
+    assert error.value.problems == [
+        "agent 'coder' needs the workflow tool grant",
+        "Headless workflows require local placement (got worker)",
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("unavailable", "reason"),
