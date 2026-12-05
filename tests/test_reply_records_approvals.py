@@ -41,27 +41,21 @@ from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.runs import RunRequirement, ToolExecution
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
 from mindroom.matrix.journal_ingress import _inbound_event, _projected_event
-from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
-from mindroom.reply_presentation import (
-    NoteKind,
-    Segment,
-    decode_presentation,
-    encode_presentation,
-    note_segment,
-    render_body,
-)
+from mindroom.reply_presentation import Segment, decode_presentation, encode_presentation, note_segment, render_body
 from mindroom.reply_scope import current_span
 from mindroom.response_sources import Unclaimed, UnclaimedReason
 from mindroom.response_turn import CompletedApprovalRun, PausedAnswer, PausedAttempt, ResponsePausedForApproval
 from mindroom.streaming import _StreamingResponse
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StructuredStreamChunk,
     ToolTraceEntry,
     message_tool_trace,
 )
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY
 from tests.agent_tool_helpers import tool_policy

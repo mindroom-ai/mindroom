@@ -12,6 +12,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth import require_operator_key
 from mindroom.logging_config import get_logger
 from mindroom.matrix.room_reconciliation import read_room_state
@@ -59,7 +60,7 @@ async def matrix_room_policies(
     if key and any(_ROOM_KEY.fullmatch(value) is None for value in key):
         raise HTTPException(400, detail="Invalid room key", headers=_NO_STORE)
 
-    app_state = config_lifecycle.app_state(request.app)
+    app_state = get_app_state(request.app)
     if get_runtime_state().phase != "ready" or app_state.embedded is None:
         raise _policies_unavailable()
     owner_client = app_state.runtime.owner_client

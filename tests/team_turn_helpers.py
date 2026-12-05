@@ -30,12 +30,9 @@ from mindroom.teams.envelope import TeamTurnSpec, team_response_stream
 from mindroom.teams.resume import continue_paused_team_run
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.authoring import Toolkit
-from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply, StructuredStreamChunk
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.access_schema_support import with_current_room_member_access, with_responder_access
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import decided_calls

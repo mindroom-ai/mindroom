@@ -17,6 +17,7 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.constants import resolve_config_relative_path
 from mindroom.knowledge.availability import KnowledgeAvailability
 from mindroom.knowledge.file_listing import (
@@ -200,7 +201,7 @@ async def _list_managed_file_paths(
 
 
 def _request_refresh_scheduler(request: Request) -> KnowledgeRefreshScheduler:
-    return config_lifecycle.app_state(request.app).runtime.knowledge_refresh_scheduler
+    return app_state(request.app).runtime.knowledge_refresh_scheduler
 
 
 def _schedule_refreshes(

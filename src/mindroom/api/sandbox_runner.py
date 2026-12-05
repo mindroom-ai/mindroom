@@ -85,9 +85,7 @@ from mindroom.tool_system.dedicated_threads import JOB_CALL_EXECUTOR
 from mindroom.tool_system.media_transport import encode_media_result
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.output_files import (
-    OUTPUT_PATH_ARGUMENT,
     ToolOutputFilePolicy,
-    normalize_output_path_argument,
     validate_output_path,
     validate_output_path_syntax,
     write_bytes_to_output_path,
@@ -113,7 +111,12 @@ from mindroom.tool_system.settings import (
     validate_authored_tool_entry_overrides,
 )
 from mindroom.tool_system.tool_environment import ToolEnvironment, collected_tool_environment
-from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
+from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
+    ToolOutcome,
+    ToolValue,
+    normalize_output_path_argument,
+)
 from mindroom.tool_system.toolkits import requires_connect, toolkit_function
 from mindroom.tool_system.worker_media import serialize_worker_tool_result
 from mindroom.tool_system.worker_proxy_client import EXECUTE_KEEPALIVE_SECONDS, to_json_compatible

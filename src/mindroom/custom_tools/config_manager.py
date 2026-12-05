@@ -36,9 +36,9 @@ from mindroom.redaction import REDACTED, redact_sensitive_text
 from mindroom.requester_identity import is_platform_administrator
 from mindroom.runtime_resolution import resolve_agent_execution
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import ToolCategory, ToolStatus
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.yaml_io import safe_dump
 
 if TYPE_CHECKING:

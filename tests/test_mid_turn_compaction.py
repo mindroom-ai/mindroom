@@ -46,7 +46,6 @@ from mindroom.history.storage import (
     new_scope_session,
     read_scope_state,
     update_pruned_tool_outputs,
-    with_force_compaction,
 )
 from mindroom.history.summary_message import is_compaction_summary, is_scope_summary, summary_follows
 from mindroom.history.tool_output_lookup import ToolOutputReader, bind_tool_output_reader
@@ -56,6 +55,7 @@ from mindroom.history.types import (
     CompactionLifecycleStart,
     CompactionOutcome,
     HistoryScope,
+    with_force_compaction,
 )
 from mindroom.hooks import (
     EVENT_COMPACTION_AFTER,
@@ -103,13 +103,10 @@ from mindroom.teams.leader import LeaderRun
 from mindroom.token_counting.counts import count, utf8_byte_bound
 from mindroom.tool_jobs.notices import JobNotices, job_notice_context
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.owner_tools import tool_output_offer
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_origin import TurnIntent

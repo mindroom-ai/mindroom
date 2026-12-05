@@ -66,13 +66,10 @@ from mindroom.requester_identity import is_access_checked_requester_id
 from mindroom.run_telemetry import prior_provider_calls
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.progress import cap_report, report_tool_progress, structured_tool_result
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    attachment_id_available_in_tool_runtime_context,
-    get_detached_requester_context,
-    get_tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import attachment_id_available_in_tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workers.placements import dedicated_worker_placement

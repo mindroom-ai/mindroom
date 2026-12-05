@@ -50,7 +50,7 @@ from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
 from mindroom.config.main import Config
 from mindroom.config.matrix import MindRoomUserConfig
 from mindroom.config.models import ModelConfig
-from mindroom.entity_resolution import entity_identity_registry, mindroom_user_id
+from mindroom.entity_resolution import entity_identity_registry
 from mindroom.event_journal.approval_calls import ApprovalCall
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON, ApprovalCardReservation, terminal_content
 from mindroom.event_journal.approval_continuations import ApprovalContinuation, ApprovalFailure
@@ -74,6 +74,7 @@ from mindroom.matrix.large_messages import (
 from mindroom.matrix.message_builder import build_matrix_edit_content, build_message_content
 from mindroom.reply_lifecycle import ApprovalFailureKind
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.response_sources import ResponseSources
 from mindroom.tools import approved_egress as _approved_egress  # noqa: F401 - registers the approval exemption
 from mindroom.tools import config_manager as _config_manager  # noqa: F401 - registers the approval exemptions

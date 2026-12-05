@@ -22,7 +22,7 @@ from mindroom.custom_tools.attachment_helpers import resolve_context_thread_id
 from mindroom.delegation.state import SubagentPersona
 from mindroom.script_runs.broker import ScriptRuntimeUnavailableError, ScriptToolBroker
 from mindroom.script_runs.models import ScriptCallState, ScriptRunState
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs import nodes as nodes_module

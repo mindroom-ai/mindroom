@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.api import auth, connections_session, frontend, main
+from mindroom.api import auth, connections_native, connections_session, frontend, main
 from mindroom.api.connections_session_cookie import (
     ConnectionsSession,
     connections_session_cookie,
@@ -76,6 +76,7 @@ def signin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enforce_turn_authori
     monkeypatch.setattr(connections_session, "verify_matrix_openid", verifier)
     binds = AsyncMock(return_value=False)
     monkeypatch.setattr(connections_session, "homeserver_binds_openid_audience", binds)
+    monkeypatch.setattr(connections_native, "homeserver_binds_openid_audience", binds)
     monkeypatch.setattr(
         "mindroom.server_fetch_url.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(0, 0, 0, "", ("93.184.216.34", 0))],

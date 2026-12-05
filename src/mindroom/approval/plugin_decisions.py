@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.logging_config import get_logger
 from mindroom.tool_approval_grants import AUTO_APPROVE_OPTIONS
-from mindroom.tool_system.context_scope import current_tool_call
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 
 if TYPE_CHECKING:
     from mindroom.event_journal.approval_cards import ApprovalCardView

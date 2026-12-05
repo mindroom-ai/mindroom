@@ -30,12 +30,9 @@ from mindroom.script_runs.worker_client import ScriptWorkerClient
 from mindroom.session_storage.types import ConversationSession
 from mindroom.shell.supervisor import background_script_supervision_supported
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority, PreparedAgentToolCatalog
+from mindroom.tool_system.context_scope import get_detached_requester_context
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import (
-    DetachedToolRuntime,
-    get_detached_requester_context,
-    tool_execution_scope,
-)
+from mindroom.tool_system.runtime_context import DetachedToolRuntime, tool_execution_scope
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs.engine import WorkflowEngine

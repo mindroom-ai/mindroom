@@ -19,7 +19,6 @@ from pydantic import ValidationError
 from structlog.contextvars import get_contextvars, merge_contextvars
 from structlog.testing import capture_logs
 
-from mindroom import interactive
 from mindroom.active_runs import ActiveRunPublisher
 from mindroom.ai_policy import AIPolicyError
 from mindroom.bot import AgentBot
@@ -56,6 +55,7 @@ from mindroom.hooks import (
     HookRegistry,
     hook,
 )
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.errors import QUOTA_EXHAUSTED, AuthenticationFailed, ProviderError
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import ELASTIC_PROMPT_CACHE, FIXED_5M_PROMPT_CACHE
@@ -1451,7 +1451,7 @@ async def test_interactive_selection_waiting_on_idle_compaction_publishes_workin
     monkeypatch.setattr(selections, "_handle_interactive_selection", handle_selection)
     room = nio.MatrixRoom(_ROOM, "@mindroom_agent:example.org")
     dispatch = InteractiveSelectionDispatch(
-        selection=interactive.InteractiveSelection("$q1", "Choose", "1", "A", "a", _THREAD),
+        selection=InteractiveSelection("$q1", "Choose", "1", "A", "a", _THREAD),
         response_target=_TARGET,
     )
     facts = IngressFacts(

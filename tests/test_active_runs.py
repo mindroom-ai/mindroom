@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, patch
 import nio
 import pytest
 
-from mindroom import interactive
 from mindroom.active_runs import _CURRENT_LEASE, ActiveRunPublisher, pause_current_active_run
 from mindroom.agent_cli.cli_approval_waits import CliApprovalWaits, CliWaiters
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
@@ -23,6 +22,7 @@ from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.final_delivery import Completed, TurnProgress
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import _MANAGED_ROOM_EVENT_POWER_LEVELS
 from mindroom.matrix.event_types import ACTIVE_RUNS_EVENT_TYPE
@@ -1188,7 +1188,7 @@ async def test_interactive_selection_active_run_coverage_skip_and_bot_wiring(
     publisher = ActiveRunPublisher(get_client=lambda: client, user_id="@bot:localhost")
     room = nio.MatrixRoom("!room:localhost", "@bot:localhost")
     target = _target(thread_id="$root", reply_to_event_id="$q1")
-    selection = interactive.InteractiveSelection("$q1", "Choose", "1", "A", "a", "$root")
+    selection = InteractiveSelection("$q1", "Choose", "1", "A", "a", "$root")
     facts = IngressFacts(physical_sender="@user:localhost", source_kind="message", lane_requester_id="@user:localhost")
     ack_lease: list[object] = []
 

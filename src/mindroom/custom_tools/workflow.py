@@ -16,6 +16,7 @@ from mindroom.delegation.lifecycle import running_child_id, running_child_run
 from mindroom.matrix.event_types import WORKFLOW_ANSWER_EVENT_TYPE
 from mindroom.matrix.state import resolve_room_aliases
 from mindroom.tool_jobs.control import job_stopped_by_shutdown
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.results import ToolResultPayload, encode_result_payload
 from mindroom.tool_jobs.runtime import (
     JOB_TURN_RESTRICTIONS_KEY,
@@ -23,14 +24,12 @@ from mindroom.tool_jobs.runtime import (
     JobSpec,
     ManagedJobToolkit,
     call_job_id,
-    get_background_runtime,
     workflow_job_standing,
 )
 from mindroom.tool_system.authoring import Toolkit, tool
-from mindroom.tool_system.context_scope import current_tool_call
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
-    get_tool_runtime_context,
     tool_runtime_context,
     with_derived_turn_restrictions,
 )

@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.thread_export.models import ThreadExportStats
 
 __all__ = ["ThreadExportRequest", "export_threads", "router"]
@@ -33,7 +34,7 @@ async def export_threads(body: ThreadExportRequest, request: Request) -> ThreadE
             status_code=409,
             detail="The running MindRoom instance uses a different config or storage path",
         )
-    runner = config_lifecycle.app_state(request.app).runtime.thread_export_runner
+    runner = app_state(request.app).runtime.thread_export_runner
     try:
         return await runner.export_once(
             output_dir=body.output_dir,

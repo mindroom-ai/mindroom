@@ -49,10 +49,10 @@ from mindroom.previews import listeners
 from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.plugins import PLUGIN_NAME_SCOPE_KEY
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target, subagent_worker_key
-from mindroom.workers.compatibility import WORKER_PROTOCOL_VERSION
 from mindroom.workers.in_flight import touch_workers_in_flight
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from mindroom.workers.placements import DedicatedWorkerPlacement, dedicated_worker_placement
+from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     bind_runtime_paths,

@@ -31,14 +31,9 @@ from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.tool_jobs.authorization import authority_snapshot
 from mindroom.tool_jobs.control import JobControl, job_control_context
 from mindroom.tool_jobs.execution_authority import JobCall, authorized_tool_call, check_current_execution_authority
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.provenance import function_provenance
-from mindroom.tool_jobs.runtime import (
-    BackgroundJob,
-    BackgroundOutcome,
-    JobAccessError,
-    get_background_runtime,
-    register_background_runtime,
-)
+from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobAccessError, register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.construction import ToolConstruction, tool_config_signature
 from mindroom.tool_system.invocation import ToolCallContext

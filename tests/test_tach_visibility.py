@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import ast
 import tomllib
+from importlib.util import resolve_name
 from pathlib import Path
 
 TACH_CONFIG = Path(__file__).resolve().parents[1] / "tach.toml"
-MINDROOM_SOURCE = TACH_CONFIG.parent / "src" / "mindroom"
+REPO_ROOT = TACH_CONFIG.parent
+MINDROOM_SOURCE = REPO_ROOT / "src" / "mindroom"
 
 INTENTIONALLY_BUNDLED_PACKAGES = frozenset(
     {
@@ -81,15 +83,12 @@ def _module_scope(tree: ast.Module) -> list[ast.AST]:
     return nodes
 
 
-def _listed_reexports(tree: ast.Module, source: str) -> set[str]:
-    """Find imported names and their aliases in literal module-scope `__all__` lists."""
+def _module_bindings(nodes: list[ast.AST]) -> tuple[set[str], set[str]]:
+    """Return locally defined names and names bound by imports or aliases of imports."""
     imported = set()
     defined = set()
     assignments: list[tuple[str, str]] = []
-    exports = set()
-    export_targets = set()
-    export_mentions = set()
-    for node in _module_scope(tree):
+    for node in nodes:
         match node:
             case ast.Import(names=names):
                 imported.update(alias.asname or alias.name.split(".", 1)[0] for alias in names)
@@ -97,10 +96,27 @@ def _listed_reexports(tree: ast.Module, source: str) -> set[str]:
                 imported.update(alias.asname or alias.name for alias in names)
             case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
                 defined.add(name)
-            case ast.Name(id="__all__"):
-                export_mentions.add(node)
             case ast.Name(id=name, ctx=ast.Store()):
                 defined.add(name)
+            case ast.Assign(value=ast.Name(id=original)) | ast.AnnAssign(value=ast.Name(id=original)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                assignments.extend((target.id, original) for target in targets if isinstance(target, ast.Name))
+    aliases: set[str] = set()
+    while new := {alias for alias, name in assignments if name in imported or name in aliases} - aliases:
+        aliases.update(new)
+    return defined - aliases, imported | aliases
+
+
+def _listed_reexports(nodes: list[ast.AST], source: str) -> set[str]:
+    """Find imported names and their aliases in literal module-scope `__all__` lists."""
+    defined, imported = _module_bindings(nodes)
+    exports = set()
+    export_targets = set()
+    export_mentions = set()
+    for node in nodes:
+        match node:
+            case ast.Name(id="__all__"):
+                export_mentions.add(node)
             case (
                 ast.Assign(targets=[ast.Name(id="__all__") as target], value=value)
                 | ast.AnnAssign(
@@ -114,14 +130,8 @@ def _listed_reexports(tree: ast.Module, source: str) -> set[str]:
                 )
                 export_targets.add(target)
                 exports.update(item.value for item in value.elts if isinstance(item, ast.Constant))
-            case ast.Assign(value=ast.Name(id=original)) | ast.AnnAssign(value=ast.Name(id=original)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                assignments.extend((target.id, original) for target in targets if isinstance(target, ast.Name))
     assert export_mentions == export_targets, f"{source}: keep __all__ as an explicit list of exported names"
-    aliases: set[str] = set()
-    while new := {alias for alias, name in assignments if name in imported or name in aliases} - aliases:
-        aliases.update(new)
-    return exports & (aliases | ((exports if "*" in imported else imported) - defined))
+    return (exports if "*" in imported else exports & imported) - defined
 
 
 def test_listed_reexports_follow_aliases_and_ignore_bare_annotations() -> None:
@@ -135,7 +145,28 @@ def test_listed_reexports_follow_aliases_and_ignore_bare_annotations() -> None:
         "Local: int = 42\n"
         '__all__ = ["Imported", "Alias", "AnnotatedAlias", "ChainedAlias", "Local"]\n',
     )
-    assert _listed_reexports(tree, "<example>") == {"Imported", "Alias", "AnnotatedAlias", "ChainedAlias"}
+    assert _listed_reexports(_module_scope(tree), "<example>") == {
+        "Imported",
+        "Alias",
+        "AnnotatedAlias",
+        "ChainedAlias",
+    }
+
+
+def test_module_bindings_distinguish_local_definitions_from_type_only_imports() -> None:
+    """A fallback class and a type alias are local; a type-only import is not."""
+    tree = ast.parse(
+        "try:\n"
+        "    from optional_dependency import Client\n"
+        "except ImportError:\n"
+        "    class Client: ...\n"
+        "if TYPE_CHECKING:\n"
+        "    from typing import Iterable\n"
+        "type ClientList = list[Client]\n",
+    )
+    defined, imported = _module_bindings(_module_scope(tree))
+    assert defined == {"Client", "ClientList"}
+    assert imported == {"Client", "Iterable"}
 
 
 def test_only_sdk_facades_reexport_imported_names() -> None:
@@ -146,11 +177,12 @@ def test_only_sdk_facades_reexport_imported_names() -> None:
     for source in sorted(MINDROOM_SOURCE.rglob("*.py")):
         name = source.relative_to(MINDROOM_SOURCE).as_posix()
         tree = ast.parse(source.read_bytes(), filename=name)
-        listed = _listed_reexports(tree, name)
+        nodes = _module_scope(tree)
+        listed = _listed_reexports(nodes, name)
         if name in SDK_FACADES:
             if listed or any(
                 alias.name == alias.asname
-                for node in _module_scope(tree)
+                for node in nodes
                 if isinstance(node, ast.Import | ast.ImportFrom)
                 for alias in node.names
             ):
@@ -174,6 +206,51 @@ def test_only_sdk_facades_reexport_imported_names() -> None:
         f"Remove missing or stale SDK exceptions: {sorted(SDK_FACADES - active_facades)}"
     )
     assert documented_reexports == DOCUMENTED_PLUGIN_REEXPORTS, "Keep exactly the documented plugin re-exports"
+
+
+def _import_source(node: ast.ImportFrom, package: str | None) -> str:
+    if not node.level:
+        return node.module or ""
+    return resolve_name("." * node.level + (node.module or ""), package) if package else ""
+
+
+def test_mindroom_symbol_imports_use_defining_modules() -> None:
+    """Disallow reaching through another module's incidental imports, including type-only ones."""
+    sources = {
+        ".".join(path.relative_to(MINDROOM_SOURCE.parent).with_suffix("").parts).removesuffix(".__init__"): path
+        for path in MINDROOM_SOURCE.rglob("*.py")
+    }
+    trees = {path: ast.parse(path.read_bytes(), filename=str(path)) for path in sources.values()}
+    definitions = {module: _module_bindings(_module_scope(trees[path]))[0] for module, path in sources.items()}
+    facades = {
+        module for module, path in sources.items() if path.relative_to(MINDROOM_SOURCE).as_posix() in SDK_FACADES
+    }
+    documented = {
+        module: DOCUMENTED_PLUGIN_REEXPORTS.get(path.relative_to(MINDROOM_SOURCE).as_posix(), frozenset())
+        for module, path in sources.items()
+    }
+    # The root exposes a lazy __version__ via __getattr__, not a module-scope assignment.
+    definitions["mindroom"].add("__version__")
+
+    violations = []
+    for tree_root in ("src", "tests", "scripts", "evals", "cluster"):
+        for source in sorted((REPO_ROOT / tree_root).rglob("*.py")):
+            tree = trees.get(source) or ast.parse(source.read_bytes(), filename=str(source))
+            package = ".".join(source.parent.relative_to(MINDROOM_SOURCE.parent).parts) if source in trees else None
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ImportFrom):
+                    continue
+                module = _import_source(node, package)
+                if module not in definitions or module in facades:
+                    continue
+                for alias in node.names:
+                    if alias.name in definitions[module] or alias.name in documented[module]:
+                        continue
+                    if f"{module}.{alias.name}" in sources:
+                        continue
+                    location = source.relative_to(REPO_ROOT)
+                    violations.append(f"{location}:{alias.lineno}: {alias.name} is not defined in {module}")
+    assert not violations, "Import symbols from their defining modules:\n" + "\n".join(violations)
 
 
 def _is_trivial_init(source: Path) -> bool:

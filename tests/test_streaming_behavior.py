@@ -18,7 +18,6 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom import interactive
-from mindroom.ai import collect_streamed_response_content
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, RouterConfig, StreamingConfig
@@ -58,14 +57,14 @@ from mindroom.reply_presentation import (
     is_interrupted_partial_reply,
     render_body,
 )
+from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER as _PROGRESS_PLACEHOLDER
 from mindroom.reply_turn.inbox import InboxResponses
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import Owned, ResponseSources
-from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval
+from mindroom.response_turn import PausedAttempt, ResponsePausedForApproval, collect_streamed_response_content
 from mindroom.runtime_shutdown import ORDERLY_SHUTDOWN
 from mindroom.streaming import (
-    _INTERRUPTED_RESPONSE_NOTE,
-    _PROGRESS_PLACEHOLDER,
     PausePresentationError,
     StreamCompletion,
     StreamingDeliveryError,

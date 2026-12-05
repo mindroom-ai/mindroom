@@ -29,6 +29,7 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import config_lifecycle
 from mindroom.api import external_triggers as external_triggers_api
 from mindroom.api import main as api_main
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.config.main import Config
 from mindroom.delivery_replay import DeliveryEventClaim, DeliveryReplayStore
 from mindroom.external_triggers import executor as trigger_executor
@@ -251,7 +252,7 @@ def _bind_runtime(
     keep_target_bot: bool = False,
 ) -> object:
     client = object()
-    bound = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+    bound = get_app_state(api_main.app).external_trigger_runtime
     admission_gate = response_admission_gate or ResponseAdmissionGate()
     runtime_config = config_lifecycle.require_api_state(api_main.app).snapshot.runtime_config
     assert runtime_config is not None
@@ -1344,7 +1345,7 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
         api_enabled=True,
         config_provider=lambda: config,
         bots=lambda: {"research": heartbeat_target},
-        memberships=config_lifecycle.app_state(api_main.app).runtime.agent_reply_memberships,
+        memberships=get_app_state(api_main.app).runtime.agent_reply_memberships,
     )
 
     def check(timestamp: int) -> int:
@@ -1445,7 +1446,7 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
             api_enabled=api_enabled,
             config_provider=lambda: config,
             bots=lambda: {"research": heartbeat_target},
-            memberships=config_lifecycle.app_state(api_main.app).runtime.agent_reply_memberships,
+            memberships=get_app_state(api_main.app).runtime.agent_reply_memberships,
         )
         await monitor.sync(config)
         try:
@@ -1488,7 +1489,7 @@ async def test_heartbeat_monitor_prunes_callbacks_only_after_expiry(trigger_api:
 @pytest.fixture
 def heartbeat_target(trigger_api: TriggerApiContext, monkeypatch: pytest.MonkeyPatch) -> AgentBot:
     """Give the bound fake bot a thread and live Matrix membership for the trigger owner."""
-    runtime = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+    runtime = get_app_state(api_main.app).external_trigger_runtime
     assert runtime is not None
     bot = runtime.target_bot("research")
     assert bot is not None
@@ -1858,7 +1859,7 @@ def test_trigger_endpoint_requires_live_human_equivalent_membership(
         usernames={"router": "persisted_router", "research": "persisted_research"},
     )
     _bind_runtime()
-    app_state = config_lifecycle.app_state(api_main.app)
+    app_state = get_app_state(api_main.app)
     runtime = app_state.external_trigger_runtime
     assert runtime is not None
     matrix_client = AsyncMock(spec=nio.AsyncClient)

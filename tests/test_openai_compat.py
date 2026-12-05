@@ -56,6 +56,7 @@ from mindroom.agents import create_agent
 from mindroom.ai import TurnResult
 from mindroom.ai_run_metadata import build_ai_run_metadata_content, build_prepared_history_metadata_content
 from mindroom.api import config_lifecycle, openai_compat
+from mindroom.api.app_state import app_state
 from mindroom.api.main import initialize_api_app
 from mindroom.api.openai_request_parsing import ChatMessage, _extract_content_text, convert_messages, derive_session_id
 from mindroom.approval.tool_approval import shutdown_approval_runtime
@@ -3157,7 +3158,7 @@ class TestAutoRouting:
         observed: list[tuple[str | None, str | None]] = []
 
         async def respond(*_args: object, **_kwargs: object) -> str:
-            (identity,) = config_lifecycle.app_state(app_client.app).openai_responses
+            (identity,) = app_state(app_client.app).openai_responses
             observed.append((identity.responder, identity.requester_id))
             return "Here is your code"
 
@@ -5400,7 +5401,7 @@ def test_response_activity_tracks_full_openai_request(
     stream: bool,
 ) -> None:
     """OpenAI work remains visible through generation and streaming finalization."""
-    state = config_lifecycle.app_state(app_client.app)
+    state = app_state(app_client.app)
     observed: list[int] = []
 
     async def complete(*_args: object, **_kwargs: object) -> JSONResponse | StreamingResponse:
@@ -5432,7 +5433,7 @@ def test_response_activity_releases_failed_openai_request(
     stream: bool,
 ) -> None:
     """Generation and stream failures cannot leak an activity slot."""
-    state = config_lifecycle.app_state(app_client.app)
+    state = app_state(app_client.app)
     observed: list[int] = []
 
     async def complete(*_args: object, **_kwargs: object) -> JSONResponse | StreamingResponse:
@@ -5468,7 +5469,7 @@ def test_response_activity_releases_cancelled_openai_request(
     """A cancelled HTTP request releases activity only after its stream unwinds."""
     import httpx  # noqa: PLC0415
 
-    state = config_lifecycle.app_state(app_client.app)
+    state = app_state(app_client.app)
 
     async def check() -> None:
         started = asyncio.Event()

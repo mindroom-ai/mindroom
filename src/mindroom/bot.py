@@ -69,6 +69,7 @@ from mindroom.runtime_shutdown import (
     restart_reason_category_for,
 )
 from mindroom.timestamp_formatting import format_timestamp_ms
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import ToolRuntimeSupport
 from mindroom.usage.limits_receiver import register_provider_usage_receiver
@@ -125,7 +126,6 @@ from .steward_duties import (
 from .thread_tags import THREAD_TAGS_EVENT_TYPE
 from .tool_jobs.client_cancel import cancel_room_jobs, cancel_stopped_reply_jobs, handle_job_cancel_event
 from .tool_jobs.follow_ups import follow_up_event, has_working_jobs_for_reply
-from .tool_jobs.runtime import get_background_runtime
 from .turn_policy import TurnPolicy, TurnPolicyDeps
 from .turn_rerun import bind_turn_rerunner, prepare_rerun_replay
 from .turn_store import TurnStore, TurnStoreDeps

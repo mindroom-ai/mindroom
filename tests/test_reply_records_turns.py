@@ -17,8 +17,8 @@ from structlog.testing import capture_logs
 
 import mindroom.live_frames.publisher as live_publisher_module
 import mindroom.streaming as streaming_module
-from mindroom import interactive, reply_scope
 from mindroom import reply_lifecycle as rl
+from mindroom import reply_scope
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.participation import ParticipationConfig
 from mindroom.constants import (
@@ -44,6 +44,7 @@ from mindroom.history.types import (
     ResolvedHistoryExecutionPlan,
 )
 from mindroom.hooks import FinalResponseDraft, HookRegistry, ResponseDraft
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.live_frames.transport import LiveSendOutcome
 from mindroom.llm.events import ReportedCall, ToolStarted
 from mindroom.llm.media import Image
@@ -1598,7 +1599,7 @@ async def test_a_selection_no_reply_took_does_not_leave_its_acknowledgement_proc
     bot = await _streaming_bot(tmp_path)
     runner = unwrap_extracted_collaborator(bot._response_runner)
     selections = bot._interactive_selections
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question",
         question_text="Proceed?",
         selection_key="1",

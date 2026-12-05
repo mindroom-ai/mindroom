@@ -69,13 +69,10 @@ from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.authoring import passthrough_tool
 from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import ToolTraceEntry
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, run_tool_call
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import (
-    ToolRuntimeContext,
-    get_tool_runtime_context,
-)
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction, ToolGate, ToolValue
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
@@ -107,7 +104,7 @@ if TYPE_CHECKING:
     from mindroom.response_turn import ResponseTurnContext, TurnSinks
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.invocation import ToolMiddleware, ToolNext
-    from mindroom.tool_system.runtime_context import ToolRuntimeSupport
+    from mindroom.tool_system.runtime_context import ToolRuntimeContext, ToolRuntimeSupport
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 AGENT = "helper"

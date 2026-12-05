@@ -39,13 +39,13 @@ from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.media_delivery import image_result, media_error, view_agent_image
 from mindroom.path_confinement import open_regular_file_within_root
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.media_attachments import finalize_tool_media
 from mindroom.tool_system.output_files import (
     ToolOutputFilePolicy,
     ToolOutputFileRequest,
     current_tool_workdir,
     finalize_tool_output_file,
-    normalize_output_path_argument,
     prepare_tool_output_file,
     saved_tool_output_receipt,
     validate_output_path,
@@ -55,7 +55,6 @@ from mindroom.tool_system.output_files import (
 from mindroom.tool_system.runtime_context import (
     append_tool_runtime_attachment_id,
     attachment_id_available_in_tool_runtime_context,
-    get_tool_runtime_context,
     get_tool_runtime_media_attachment,
     list_tool_runtime_attachment_ids,
 )
@@ -64,7 +63,7 @@ from mindroom.tool_system.sandbox_proxy import (
     save_attachment_to_worker,
     view_file_from_worker,
 )
-from mindroom.tool_system.tool_function import ToolValue
+from mindroom.tool_system.tool_function import ToolValue, normalize_output_path_argument
 
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess

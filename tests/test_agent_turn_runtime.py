@@ -69,7 +69,7 @@ from mindroom.participation import ParticipationGate
 from mindroom.providers.identity import model_identity
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
-from mindroom.response_turn import ResponsePausedForApproval, TurnSinks
+from mindroom.response_turn import ResponsePausedForApproval, ResponseTurnContext, TurnSinks
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning.capture import SkillReviewCapture
@@ -267,7 +267,7 @@ def _reply(
     return _Reply(config, runtime_paths, model, TurnRecorder(user_message="Hello"), storage, identity, runtime)
 
 
-def _ctx(reply: _Reply, *, run_id: str = "run-1", **overrides: Any) -> ai.ResponseTurnContext:  # noqa: ANN401
+def _ctx(reply: _Reply, *, run_id: str = "run-1", **overrides: Any) -> ResponseTurnContext:  # noqa: ANN401
     """Return the reply's turn as the response runner builds it, its other inputs set by ``overrides``."""
     return replace(
         make_turn_context(

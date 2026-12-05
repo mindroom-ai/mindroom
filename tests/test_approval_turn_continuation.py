@@ -75,7 +75,7 @@ from mindroom.response_turn import (
 from mindroom.run_telemetry import TurnTelemetry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.summary_rows import Fold, StoredPrefixProof, append_summary
-from mindroom.tool_jobs.conversation import ConversationKey
+from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     StructuredStreamChunk,

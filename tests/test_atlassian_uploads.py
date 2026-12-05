@@ -29,11 +29,8 @@ from mindroom.final_delivery import Completed
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.oauth.atlassian import atlassian_oauth_provider
 from mindroom.oauth.credential_lifecycle import oauth_credentials_usable
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    register_tool_runtime_media_attachment,
-    tool_runtime_context,
-)
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import register_tool_runtime_media_attachment, tool_runtime_context
 from tests.approval_continuation_helpers import resumed_approval
 from tests.atlassian_test_support import (
     CLOUD_ID,

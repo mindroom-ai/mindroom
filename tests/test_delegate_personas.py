@@ -13,9 +13,10 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.knowledge import KnowledgeBaseConfig
 from mindroom.config.models import ModelConfig
+from mindroom.constants import MAX_DELEGATION_DEPTH
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.delegation import execution as delegation_execution
-from mindroom.delegation.lifecycle import MAX_DELEGATION_DEPTH, prepare_child_turn
+from mindroom.delegation.lifecycle import prepare_child_turn
 from mindroom.delegation.personas import _inline_persona, follow_up_refusal
 from mindroom.delegation.sessions import reserve_subagent_turn, update_subagent_turn
 from mindroom.delegation.state import DelegationState, SubagentPersona

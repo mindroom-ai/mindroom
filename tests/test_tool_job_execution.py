@@ -22,6 +22,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig, DefaultsConfig
 from mindroom.custom_tools.job import JobTools
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.hooks import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -64,7 +65,6 @@ from mindroom.tool_jobs.results import (
     read_result_payload,
 )
 from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
     BackgroundJob,
     BackgroundOutcome,
     JobAccessError,

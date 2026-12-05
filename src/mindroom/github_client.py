@@ -17,6 +17,7 @@ import httpx
 from mindroom.credentials.manager import CredentialsUnreadableError, credential_layers, get_runtime_credentials_manager
 from mindroom.logging_config import get_logger
 from mindroom.oauth import credential_lifecycle as oauth_lc
+from mindroom.oauth.credential_store import OAuthCredentialUnreadableError
 from mindroom.oauth.github import github_oauth_provider
 from mindroom.oauth.providers import OAuthRefreshRejectedError
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -158,7 +159,7 @@ async def refresh_github_oauth_access_token(
     assert context is not None
     try:
         creds = await oauth_lc.refresh_oauth_credentials(context)
-    except oauth_lc.OAuthCredentialUnreadableError as exc:
+    except OAuthCredentialUnreadableError as exc:
         if fail_on_unreadable:
             msg = "Stored GitHub OAuth credentials could not be read"
             raise CredentialsUnreadableError(msg) from exc

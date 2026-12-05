@@ -21,6 +21,7 @@ from mindroom.config.main import Config
 from mindroom.constants import MATRIX_SOURCE_EVENT_IDS_METADATA_KEY, MATRIX_TURN_DISCOVERY_EVENT_IDS_METADATA_KEY
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.matrix.users import AgentMatrixUser
@@ -195,7 +196,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
 
     room = MagicMock()
     room.room_id = "!test:localhost"
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question:localhost",
         question_text="Which option should I use?",
         selection_key="1",
@@ -293,7 +294,7 @@ async def test_handle_interactive_selection_threaded_streaming_keeps_reply_targe
 
 async def _assert_interactive_turn_aliases(
     bot: AgentBot,
-    selection: interactive.InteractiveSelection,
+    selection: InteractiveSelection,
     selection_event_id: str,
 ) -> None:
     """Assert that question and selection IDs resolve to one canonical turn."""

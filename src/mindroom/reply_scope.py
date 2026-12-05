@@ -37,9 +37,9 @@ from mindroom.history.reply_compactions import ReplyCompactions
 from mindroom.logging_config import get_logger
 from mindroom.redaction import redact_sensitive_text
 from mindroom.reply_ai_run_progress import ReplyAiRunProgress
+from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
-    NoteKind,
     Presentation,
     ProgressPermission,
     Segment,

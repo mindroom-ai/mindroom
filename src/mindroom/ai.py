@@ -123,18 +123,14 @@ from mindroom.tool_jobs.notices import turn_start_job_context_messages
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled
 from mindroom.tool_system.agent_tool_calls import cli_dispatch_scope
 from mindroom.tool_system.context_bound_streams import closing_async_stream, context_bound_async_stream
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import (
     CollectedStreamPresentation,
     FailedReply,
     StreamingToolTracker,
     append_stream_text,
 )
-from mindroom.tool_system.runtime_context import (
-    current_plugins,
-    detached_tool_scope,
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_plugins, detached_tool_scope, tool_runtime_context
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
 
 if TYPE_CHECKING:

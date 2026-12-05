@@ -42,7 +42,6 @@ from mindroom.history.types import (
     history_scope_state_from_metadata,
     owner_scope,
     replayed_summary_text,
-    with_force_compaction,  # noqa: F401 - re-export the metadata helper
     with_force_compaction_flag,
     with_pending_idle_compaction,
     with_pruned_tool_outputs,

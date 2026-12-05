@@ -61,8 +61,8 @@ from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.instances import get_background_runtime, tool_job_instance
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import cap_progress, tool_progress_reporter
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, parse_tool_execution_identity_payload
 from mindroom.turn_restrictions import TurnRestrictions, from_legacy_hook_source, parse_turn_restrictions
 

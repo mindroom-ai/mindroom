@@ -46,11 +46,8 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning.capture import SkillReviewCapture
 from mindroom.teams.members import BuiltTeam
 from mindroom.tool_jobs.execution import JobActor
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    detached_tool_scope,
-)
+from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_tool_scope
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit

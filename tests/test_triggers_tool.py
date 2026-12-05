@@ -60,7 +60,7 @@ from mindroom.tool_system.plugins import candidate_tool_registry
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_toolkit
-from mindroom.tools import triggers_tools
+from mindroom.tools.triggers import triggers_tools
 from mindroom.tools.triggers import triggers_tools as module_triggers_tools
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (

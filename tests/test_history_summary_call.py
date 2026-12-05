@@ -24,10 +24,7 @@ from mindroom.constants import (
     PRIOR_USAGE_RUN_METADATA_KEY,
 )
 from mindroom.history.conversation_text import own_thread_message
-from mindroom.history.storage import (
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import read_scope_state
 from mindroom.history.summarizer import load_summarizer
 from mindroom.history.summary_call import (
     SummaryRetryPolicy,
@@ -36,7 +33,7 @@ from mindroom.history.summary_call import (
     is_summary_timeout,
 )
 from mindroom.history.summary_input import _compaction_replay_messages, build_summary_input
-from mindroom.history.types import HistoryScope, ResolvedHistoryExecutionPlan
+from mindroom.history.types import HistoryScope, ResolvedHistoryExecutionPlan, with_force_compaction
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message

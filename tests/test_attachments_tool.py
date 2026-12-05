@@ -31,12 +31,12 @@ from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.message_target import MessageTarget
 from mindroom.session_ids import create_session_id
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
-    get_tool_runtime_context,
     list_tool_runtime_attachment_ids,
     register_tool_runtime_media_attachment,
     tool_runtime_context,

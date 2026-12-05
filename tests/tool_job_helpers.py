@@ -41,6 +41,7 @@ from mindroom.event_journal.approval_cards import ApprovalCardReservation
 from mindroom.event_journal.offloading import ThreadOffload
 from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.event_journal.store import EventJournalStore, ToolJobStore
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.history.request_messages import build_resume_request
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import RunFinished
@@ -59,7 +60,6 @@ from mindroom.tool_jobs.execution import JobActor, assembled_job_tools, job_defi
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
 from mindroom.tool_jobs.notices import job_notice_hook
 from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
     BackgroundJob,
     BackgroundOutcome,
     JobClaim,

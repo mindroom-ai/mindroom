@@ -25,8 +25,6 @@ from mindroom.logging_config import get_logger
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
 from mindroom.tool_system.context_scope import (
-    current_budget_monitor,  # noqa: F401
-    current_requester_id,  # noqa: F401
     detached_requester_context,
     get_detached_requester_context,
     get_tool_runtime_context,

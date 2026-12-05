@@ -50,21 +50,15 @@ from mindroom.mcp.manager import MCPServerManager
 from mindroom.mcp.toolkit import bind_mcp_server_manager
 from mindroom.memory.functions import search_agent_memories
 from mindroom.reply_scope import SpanHandle, SpanSlot, _current_slot
-from mindroom.response_turn import (
-    CollectedStreamPresentation,
-    apply_exact_approval_decisions,
-    collect_streamed_response_content,
-)
+from mindroom.response_turn import apply_exact_approval_decisions, collect_streamed_response_content
 from mindroom.secret_requests import SECRET_REQUEST_CONTENT_KEY, secret_request_registry
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.events import CollectedStreamPresentation
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import with_responder_access

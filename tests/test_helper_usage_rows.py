@@ -40,8 +40,8 @@ from mindroom.helper_usage import HelperUsageOwner
 from mindroom.history.policy import resolve_history_preparation_inputs
 from mindroom.history.runtime import _compact_stored_scope
 from mindroom.history.session_context import ScopeSessionContext
-from mindroom.history.storage import read_scope_state, with_force_compaction
-from mindroom.history.types import HistoryScope
+from mindroom.history.storage import read_scope_state
+from mindroom.history.types import HistoryScope, with_force_compaction
 from mindroom.knowledge.chunk_context import chunk_contexts
 from mindroom.knowledge_graph.store import _import_graphiti
 from mindroom.knowledge_graph.usage import UsageTarget, usage_target

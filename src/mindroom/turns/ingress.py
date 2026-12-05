@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
 from mindroom.approval.tool_approval import is_process_active_approval_card
-from mindroom.authorization import ensure_room_membership_synced
 from mindroom.coalescing.batch import (
     CoalescingKey,
     PendingEvent,
@@ -54,6 +53,7 @@ from mindroom.matrix.media import (
     is_matrix_media_dispatch_event,
 )
 from mindroom.matrix.message_content import is_v2_sidecar_text_preview
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.matrix.transport_progress import is_unfinished_reply
 from mindroom.mid_turn import mid_turn_mode

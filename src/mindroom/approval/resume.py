@@ -26,7 +26,7 @@ from mindroom.providers.pipeline.prompt_hold import prompt_hold_path
 from mindroom.response_turn import stream_with_llm_request_log_context
 from mindroom.run_storage import TerminalRecord, persist_into
 from mindroom.tool_system.context_bound_streams import closing_async_stream
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence

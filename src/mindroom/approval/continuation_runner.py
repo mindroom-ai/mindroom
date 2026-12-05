@@ -108,11 +108,10 @@ from mindroom.matrix.presence import should_use_streaming
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.thread_forks import fork_parent_scopes
 from mindroom.post_response_effects import ResponseOutcome
-from mindroom.reply_lifecycle import ApprovalFailureKind
+from mindroom.reply_lifecycle import ApprovalFailureKind, NoteKind
 from mindroom.reply_presentation import (
     AGENT_PLACEHOLDER,
     TEAM_PLACEHOLDER,
-    NoteKind,
     Presentation,
     current_answer,
     decode_presentation,

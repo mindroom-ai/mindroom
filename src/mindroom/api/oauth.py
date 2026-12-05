@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import (
     allow_connections_session_for_oauth_flow,
     authenticate_user,
@@ -497,7 +498,7 @@ def _conversation_connect_context(
         agent_name,
         config,
         runtime_paths,
-        config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+        app_state(request.app).runtime.agent_reply_memberships,
         requester_owned=binding.requester_owned,
     ):
         raise HTTPException(status_code=403, detail="The link requester cannot manage this agent's credentials")
@@ -620,7 +621,7 @@ def _verify_browser_reset_intent(
             config=config,
             runtime_paths=runtime_paths,
             execution_identity=identity,
-            membership_index=config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+            membership_index=app_state(request.app).runtime.agent_reply_memberships,
         )
     except OAuthResetTargetError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 
-from mindroom import inbound_turn_normalizer, interactive
+from mindroom import inbound_turn_normalizer
 from mindroom.cancellation import _SYNC_RESTART_CANCEL_MSG
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, active_follow_up_coalescing_key
 from mindroom.coalescing.cleanup import ReadyPendingEvent
@@ -25,6 +25,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
 )
 from mindroom.event_journal.models import EventClass, EventKind
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.journal_dispatch import JournalCallbacks, JournalDispatcher
 from mindroom.matrix.thread_membership import RelatedEventUnavailableError, ThreadMembershipLookupError
 from mindroom.message_target import MessageTarget
@@ -1124,7 +1125,7 @@ async def test_interactive_answer_during_active_turn_never_holds_sender_lane(tmp
 
     interactive_questions = MagicMock()
     interactive_questions.claim_interactive_text = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question",
             question_text="Pick one",
             selection_key="1",
@@ -1223,7 +1224,7 @@ async def test_edit_and_reaction_slots_settle_before_their_execution_finishes(tm
     reaction_event.source = {"content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$question"}}}
 
     claim_interactive = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question",
             question_text="Proceed?",
             selection_key="👍",

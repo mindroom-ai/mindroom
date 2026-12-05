@@ -26,8 +26,7 @@ from mindroom.tool_jobs.control import current_job_id, job_checkpoint, job_stopp
 from mindroom.tool_jobs.execution_authority import check_current_execution_authority, current_job_call
 from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_jobs.runtime import PRE_EXECUTION_APPROVAL_KEY, BackgroundOutcome, call_job_id
-from mindroom.tool_system.context_scope import current_tool_call
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import current_tool_call, get_tool_runtime_context
 from mindroom.tool_system.tool_function import (
     EXPLICIT_CONFIRMATION_APPROVAL_TYPE,
     POLICY_CONFIRMATION_APPROVAL_TYPE,

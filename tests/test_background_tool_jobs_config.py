@@ -19,11 +19,8 @@ from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator
 from mindroom.tool_jobs.execution_scope import owned_tool_execution
-from mindroom.tool_jobs.instances import pin_background_tool_jobs, release_background_tool_jobs
+from mindroom.tool_jobs.instances import get_background_runtime, pin_background_tool_jobs, release_background_tool_jobs
 from mindroom.tool_jobs.resources import current_execution_resources
-from mindroom.tool_jobs.runtime import (
-    get_background_runtime,
-)
 from mindroom.tool_jobs.settings import background_tool_jobs_enabled, pending_background_tool_jobs_restart
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import agent_workspace_root_path

@@ -47,8 +47,9 @@ from mindroom.tool_jobs.follow_ups import (
 )
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.runtime import BackgroundOutcome, JobSpec, register_background_runtime
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import FailedReply
-from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.workflow_runs.agent_nodes import AgentRuntime, launch_child
 from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun, new_workflow_run_id

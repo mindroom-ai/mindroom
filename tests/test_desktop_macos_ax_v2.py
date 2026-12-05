@@ -31,7 +31,8 @@ from mindroom.desktop.accessibility import (
     _MacAccessibilityBackend,
     matches_wait_condition,
 )
-from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
+from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy
+from mindroom.desktop.command_journal import controller_journal_key
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
 from mindroom.desktop.input import normalize_click_modifiers, normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker

@@ -87,12 +87,11 @@ from mindroom.matrix.room_history_reads import (
 from mindroom.matrix.segmented_messages import first_segment_target_bytes, segment_matrix_content
 from mindroom.matrix.state_failures import is_transient_homeserver_status
 from mindroom.message_target import MessageTarget
+from mindroom.reply_lifecycle import NoteKind, ReplyState
 from mindroom.reply_lifecycle import Outcome as ReplyOutcome
 from mindroom.reply_lifecycle import ProgressConfirmation as ReplyProgressConfirmation
-from mindroom.reply_lifecycle import ReplyState
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 from mindroom.reply_presentation import (
-    NoteKind,
     Presentation,
     ProgressPermission,
     RenderedReply,

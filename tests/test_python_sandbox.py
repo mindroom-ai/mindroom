@@ -20,9 +20,8 @@ from mindroom.custom_tools.python_sandbox import PythonSandboxTools
 from mindroom.tool_approval_grants import grant_operation
 from mindroom.tool_system.declarations import SetupType, ToolCategory, ToolExecutionTarget, ToolFileAccess, ToolStatus
 from mindroom.tool_system.metadata import get_tool_by_name
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_function import ToolOutcome
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolOutcome
 from mindroom.tool_system.toolkits import adapt_toolkit, toolkit_functions
 
 

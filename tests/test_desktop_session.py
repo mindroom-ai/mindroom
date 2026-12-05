@@ -23,8 +23,8 @@ import pytest
 from mindroom.constants import encryption_keys_dir
 from mindroom.desktop import session as session_module
 from mindroom.desktop.account_key import desktop_account_key
+from mindroom.desktop.login_method import DesktopLoginMethod
 from mindroom.desktop.session import (
-    DesktopLoginMethod,
     DesktopMatrixSession,
     DesktopSessionError,
     _desktop_transport_binding_path,

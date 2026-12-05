@@ -42,7 +42,7 @@ from mindroom.post_response_effects import ResponseOutcome
 from mindroom.reply_lifecycle import ReplyState
 from mindroom.response_turn import CompletedApprovalRun
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
 from tests.bot_helpers import _hook_plugin
 from tests.conftest import (

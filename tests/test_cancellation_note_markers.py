@@ -11,8 +11,8 @@ from mindroom.reply_presentation import (
     _CANCELLED_RESPONSE_NOTE,
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
     INTERRUPTED_RESPONSE_NOTE,
+    STREAM_ERROR_RESPONSE_NOTE,
 )
-from mindroom.streaming import _STREAM_ERROR_RESPONSE_NOTE as STREAM_ERROR_RESPONSE_NOTE
 
 
 def test_marker_constants_keep_their_wire_text() -> None:

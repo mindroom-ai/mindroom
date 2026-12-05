@@ -28,6 +28,7 @@ from mindroom.desktop.protocol import (
 )
 from mindroom.desktop.shell import DesktopShell
 from mindroom.desktop.shell_actions import execute_shell
+from mindroom.llm.provider import ToolSpec
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.shell.background_scope import shell_background_scope
 from mindroom.shell.policy import shell_call_timeout, shell_job_wait_seconds
@@ -36,7 +37,6 @@ from mindroom.tool_jobs.execution import _default_wait, _project_definitions
 from mindroom.tool_system.output_files import ToolOutputFilePolicy, with_output_files
 from mindroom.tool_system.progress import structured_tool_result, tool_progress_reporter
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.tool_function import ToolSpec
 from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 from mindroom.tools.desktop import desktop_tools

@@ -34,7 +34,6 @@ from mindroom.history.storage import (
     new_scope_session,
     read_chunk_basis,
     set_pending_idle_compaction,
-    with_force_compaction,
 )
 from mindroom.history.summarizer import Summarizer, SummaryModel
 from mindroom.history.summary_input import build_summary_input
@@ -48,6 +47,7 @@ from mindroom.history.types import (
     PendingIdleCompaction,
     ResolvedHistorySettings,
     owner_scope,
+    with_force_compaction,
 )
 from mindroom.hooks import (
     HookBindings,

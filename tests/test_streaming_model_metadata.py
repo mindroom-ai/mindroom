@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom import interactive
 from mindroom import reply_lifecycle as rl
 from mindroom.ai_run_metadata import (
     build_ai_run_metadata_content,
@@ -45,6 +44,7 @@ from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, SILENT_S
 from mindroom.event_journal.approval_calls import CallKey
 from mindroom.event_journal.approval_cards import ApprovalDecisionMetadata
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.errors import STREAM_STALLED, ProviderUnavailable
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunStatus
@@ -52,13 +52,8 @@ from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.providers.identity import model_identity
-from mindroom.reply_presentation import (
-    AGENT_PLACEHOLDER,
-    TEAM_PLACEHOLDER,
-    NoteKind,
-    Presentation,
-    decode_presentation,
-)
+from mindroom.reply_lifecycle import NoteKind
+from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, decode_presentation
 from mindroom.reply_scope import SpanHandle
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.streaming import StreamCompletion, send_streaming_response
@@ -580,7 +575,7 @@ async def test_interactive_selection_acknowledgement_names_the_model_from_its_fi
         budget_monitor_with_spend(turn.bot.runtime_paths, {_REQUESTER: 15.0 if over_budget else 0.0}),
     )
     selections = turn.bot._interactive_selections
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question",
         question_text="Proceed?",
         selection_key="1",

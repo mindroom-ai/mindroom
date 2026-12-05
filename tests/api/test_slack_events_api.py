@@ -19,6 +19,7 @@ from mindroom import background_tasks, constants
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.api import config_lifecycle, slack_events
 from mindroom.api import main as api_main
+from mindroom.api.app_state import app_state
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.config.main import Config
 from mindroom.credentials.manager import get_runtime_credentials_manager
@@ -110,7 +111,7 @@ def events_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Even
     monkeypatch.setattr(turns, "send_matrix_message", matrix.send)
     monkeypatch.setattr(slack_events, "_ACK_BUDGET_SECONDS", _TEST_BUDGET_SECONDS)
     runtime = runtime_for({"launch": FakeBot(AsyncMock())}, AgentReplyMembershipIndex(), slack)
-    config_lifecycle.app_state(api_main.app).integration_runtimes["slack"] = runtime
+    app_state(api_main.app).integration_runtimes["slack"] = runtime
     try:
         yield EventsApi(paths, slack, matrix, runtime)
     finally:
@@ -248,7 +249,7 @@ async def test_shutdown_drains_pending_delivery(events_api: EventsApi) -> None:
     assert len(events_api.matrix.sent) == 1
 
     events_api.matrix.gate = asyncio.Event()
-    config_lifecycle.app_state(api_main.app).integration_runtimes["slack"] = runtime
+    app_state(api_main.app).integration_runtimes["slack"] = runtime
     assert (await events_api.post(event_payload(ts="1700000002.000100"))).status_code == 200
     unbind_integrations(api_main.app)
     with capture_logs() as logs:

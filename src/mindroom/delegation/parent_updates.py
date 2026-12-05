@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.attachments.storage import load_attachment
 from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence

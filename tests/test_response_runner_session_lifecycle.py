@@ -55,10 +55,8 @@ from mindroom.response_sources import Owned, Unclaimed, UnclaimedReason
 from mindroom.session_storage.agent_storage import create_session_storage, create_state_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.streaming import StreamCompletion, StreamingDeliveryError
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import strip_visible_tool_markers
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-)
 from mindroom.tool_system.worker_routing import (
     private_instance_scope_root_path,
     resolve_worker_key,

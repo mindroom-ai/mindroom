@@ -144,7 +144,8 @@ from mindroom.logging_config import subprocess_logging_env
 from mindroom.memory_scope_ids import agent_scope_user_id
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.runtime_resolution import resolve_agent_runtime
-from mindroom.tool_system.runtime_context import DetachedRequesterContext, detached_requester_context
+from mindroom.tool_system.context_scope import detached_requester_context
+from mindroom.tool_system.runtime_context import DetachedRequesterContext
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests.agent_tool_helpers import call_entrypoint
 from tests.api.conftest import publish_api_config

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 from . import interactive_questions, journal, matrix_delivery_rows, membership_hooks, outbox, projection, reads
 from .approval_store import ApprovalStore
 from .matrix_delivery_rows import ReplyRowRefusedError
-from .membership_state import current_active_membership_epoch, projection_generation
+from .membership_state import current_active_membership_epoch, current_membership_epoch, projection_generation
 from .principal_rows import PrincipalRows
 from .replies import ReplyStore
 
@@ -33,10 +33,10 @@ if TYPE_CHECKING:
         HistoryRecoveryOutcome,
         RoomHistoryRecovery,
     )
+    from mindroom.interactive_models import InteractiveSelection
     from mindroom.reply_lifecycle import WriteStage as DeliveryStage
 
     from .approval_signals import ApprovalSignals
-    from .interactive_questions import InteractiveSelection
     from .models import (
         AdmissionFacts,
         ConversationCursor,
@@ -234,7 +234,7 @@ class _MembershipEpochView(PrincipalRows):
 
     async def membership_epoch(self, room_id: str) -> int:
         """Return the current membership epoch for one room."""
-        return await self._read(journal.current_membership_epoch, room_id)
+        return await self._read(current_membership_epoch, room_id)
 
     async def active_membership_epoch(self, room_id: str) -> int | None:
         """Return the room's epoch only while it is not departure-fenced."""

@@ -24,6 +24,7 @@ from mindroom.delegation.cost import receipts_metadata
 from mindroom.event_journal import tool_jobs as event_journal_tool_jobs
 from mindroom.event_journal.schema import SQLITE_DIALECT, schema_statements
 from mindroom.event_journal.store import ToolJobStore
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.response_lifecycle import _Conversation
@@ -1641,7 +1642,7 @@ async def test_a_stopped_caller_does_not_wait_for_work_that_ignores_cancellation
         release.set()
         drain = runtime._entries["stubborn"].drain
         assert drain is not None
-        assert (await asyncio.wait_for(drain, JOB_TEST_TIMEOUT)).status in runtime_module.TERMINAL_STATUSES
+        assert (await asyncio.wait_for(drain, JOB_TEST_TIMEOUT)).status in TERMINAL_STATUSES
     finally:
         release.set()
         await runtime.shutdown()

@@ -148,7 +148,8 @@ from mindroom.tool_jobs.follow_ups import (
     follow_up_key,
     follow_up_turn_restrictions,
 )
-from mindroom.tool_jobs.runtime import get_background_runtime, saved_jobs
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.runtime import saved_jobs
 from mindroom.tool_system.agent_tools import room_turn_offers
 from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.tool_system.events import CollectedStreamPresentation

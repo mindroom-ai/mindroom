@@ -22,6 +22,7 @@ from mindroom.api.agent_cli import router as agent_cli_router
 from mindroom.api.agent_profiles import router as agent_profiles_router
 from mindroom.api.agent_terminals import router as agent_terminals_router
 from mindroom.api.app_state import EmbeddedRuntime, ExternalTriggerRuntime, ensure_app_state
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth import dashboard_cors_origins, verify_user
 from mindroom.api.auth import router as auth_router
 from mindroom.api.auth_user import AuthUser  # noqa: TC001 - FastAPI resolves route annotations.
@@ -415,7 +416,7 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     The runtime has migrated storage, synced credentials, and published its config load before it serves this app,
     and it publishes every later load, so this app neither prepares storage nor loads or watches config itself.
     """
-    app_state = config_lifecycle.app_state(_app)
+    app_state = get_app_state(_app)
     runtime = app_state.runtime
     logger.info(
         "Published knowledge index refresh is scheduled by Git polling, filesystem watch, on access, or explicit API actions",
@@ -453,7 +454,7 @@ def bind_external_trigger_runtime(
     applies the save binds again.
     """
     snapshot = config_lifecycle.require_api_state(api_app).snapshot
-    app_state = config_lifecycle.app_state(api_app)
+    app_state = get_app_state(api_app)
     if (
         snapshot.runtime_config is None
         or snapshot.runtime_config.model_dump() != runtime_config.model_dump()
@@ -470,7 +471,7 @@ def bind_external_trigger_runtime(
 
 def unbind_external_trigger_runtime(api_app: FastAPI) -> None:
     """Clear Matrix delivery runtime from one API app."""
-    config_lifecycle.app_state(api_app).external_trigger_runtime = None
+    get_app_state(api_app).external_trigger_runtime = None
 
 
 def _api_docs_kwargs(runtime_paths: constants.RuntimePaths) -> dict[str, str | None]:

@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 
-from mindroom import interactive
 from mindroom.approval import manager as approval_manager
 from mindroom.approval.inbound import maybe_handle_tool_approval_reply
 from mindroom.approval.manager import ApprovalActionResult
@@ -43,6 +42,7 @@ from mindroom.hooks import (
     hook,
 )
 from mindroom.ingress_validation import IngressValidator
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.matrix.thread_history_result import thread_history_result
 from mindroom.message_target import MessageTarget
 from mindroom.reply_lifecycle import WriteStage as DeliveryStage
@@ -193,9 +193,9 @@ def _claimed_test_selection(
     bot: AgentBot,
     *,
     room_id: str = "!test:localhost",
-) -> tuple[interactive.InteractiveSelection, MessageTarget]:
+) -> tuple[InteractiveSelection, MessageTarget]:
     """Create one interactive selection and its canonical target."""
-    selection = interactive.InteractiveSelection(
+    selection = InteractiveSelection(
         question_event_id="$question",
         question_text="Choose one",
         selection_key="👍",
@@ -239,7 +239,7 @@ async def _start_selection_response(
 
 def _mock_interactive_claim(
     bot: AgentBot,
-    selection: interactive.InteractiveSelection | None,
+    selection: InteractiveSelection | None,
 ) -> AbstractContextManager[AsyncMock]:
     """Replace one bot's journal-owned interactive claim boundary."""
     return patch.object(
@@ -574,7 +574,7 @@ class TestAgentBot(AgentBotTestBase):
         room.canonical_alias = None
         event = self._make_handler_event("reaction", sender="@user:localhost", event_id="$reaction")
         replace_interactive_selection_handlers(bot, handle=AsyncMock(return_value=False))
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="1",
@@ -840,7 +840,7 @@ class TestAgentBot(AgentBotTestBase):
         room.room_id = "!test:localhost"
         room.canonical_alias = None
         event = self._make_handler_event("reaction", sender="@user:localhost", event_id="$reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="1",
@@ -875,7 +875,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         room = MagicMock(room_id="!test:localhost", canonical_alias=None)
         event = self._make_handler_event("reaction", sender="@user:localhost", event_id="$reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -920,7 +920,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths_for(config))
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -984,7 +984,7 @@ class TestAgentBot(AgentBotTestBase):
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         reaction = _reaction_event("👍", "$interactive-reaction")
         message = _message_event("$other-thread-root")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -1051,7 +1051,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         reaction = _reaction_event("👍", "$interactive-reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -1825,7 +1825,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         reaction = _reaction_event("👍", "$interactive-reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -1930,7 +1930,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         reaction = _reaction_event("👍", "$interactive-reaction")
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -1991,7 +1991,7 @@ class TestAgentBot(AgentBotTestBase):
         bot = make_test_agent_bot(mock_agent_user, config=config, runtime_paths=runtime_paths)
         bot.client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
         reaction = _reaction_event("👍", "$alias-interactive-reaction", sender=bridge_id)
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Choose one",
             selection_key="👍",
@@ -2048,7 +2048,7 @@ class TestAgentBot(AgentBotTestBase):
         room.canonical_alias = None
         event = self._make_handler_event("reaction", sender="@user:localhost", event_id="$reaction")
         event.key = "✅"
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$question",
             question_text="Approve?",
             selection_key="✅",
@@ -2485,7 +2485,7 @@ class TestAgentBot(AgentBotTestBase):
         bot.client = make_matrix_client_mock()
         room = nio.MatrixRoom("!test:localhost", bot.matrix_id.full_id)
         event = _reaction_event("👍", "$interactive-reaction", timestamp=2_000)
-        selection = interactive.InteractiveSelection(
+        selection = InteractiveSelection(
             question_event_id="$response",
             question_text="Choose",
             selection_key="👍",

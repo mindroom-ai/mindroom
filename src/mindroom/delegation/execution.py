@@ -81,21 +81,23 @@ from mindroom.tool_jobs.control import job_owns_execution
 from mindroom.tool_jobs.runtime import parent_channel
 from mindroom.tool_jobs.settings import toolkit_is_background_excluded
 from mindroom.tool_system.context_bound_streams import callback_event_stream, closing_async_stream
-from mindroom.tool_system.output_files import (
-    OUTPUT_PATH_ARGUMENT,
-    ToolOutputFilePolicy,
-    ToolOutputFileRequest,
-    finalize_tool_output_file,
-    normalize_output_path_argument,
-    prepare_tool_output_file,
-)
-from mindroom.tool_system.runtime_context import (
+from mindroom.tool_system.context_scope import (
     current_budget_monitor,
     get_detached_requester_context,
     get_tool_runtime_context,
-    tool_runtime_context,
 )
-from mindroom.tool_system.tool_function import POLICY_CONFIRMATION_APPROVAL_TYPE
+from mindroom.tool_system.output_files import (
+    ToolOutputFilePolicy,
+    ToolOutputFileRequest,
+    finalize_tool_output_file,
+    prepare_tool_output_file,
+)
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import (
+    OUTPUT_PATH_ARGUMENT,
+    POLICY_CONFIRMATION_APPROVAL_TYPE,
+    normalize_output_path_argument,
+)
 from mindroom.turn_continuation import continuation_decision_from_tools, stopped_calls
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workers.placements import placement_for_session

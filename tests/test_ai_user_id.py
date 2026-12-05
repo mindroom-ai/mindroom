@@ -89,13 +89,13 @@ from mindroom.response_turn import (
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.context_bound_streams import context_bound_async_stream
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
     current_execution_identity,
     detached_tool_scope,
-    get_tool_runtime_context,
     tool_runtime_context,
 )
 from mindroom.tool_system.worker_routing import (

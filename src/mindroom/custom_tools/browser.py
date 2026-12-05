@@ -66,8 +66,8 @@ from mindroom.path_confinement import (
 from mindroom.runtime_env_policy import SANDBOX_RUNTIME_ENV_BY_KEY
 from mindroom.server_fetch_url import is_loopback_url_target, validate_server_fetch_url
 from mindroom.tool_system.authoring import Toolkit, tool
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.media_attachments import finalize_tool_media
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolOutcome, ToolValue
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection
 from mindroom.worker_computer.browser_bundle import COMPUTER_BROWSER_EXECUTABLE

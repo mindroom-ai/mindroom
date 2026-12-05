@@ -20,13 +20,14 @@ from mindroom.config.models import CompactionConfig, CompactionOverrideConfig, D
 from mindroom.custom_tools.compact_context import CompactContextTools
 from mindroom.history.manual import schedule_compaction_before_next_reply
 from mindroom.history.session_context import load_scope_session
-from mindroom.history.storage import (
-    has_queued_force_compaction,
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import has_queued_force_compaction, read_scope_state
 from mindroom.history.summary_message import compaction_summary_message, is_scope_summary
-from mindroom.history.types import CompactionLifecycleFailure, HistoryScope, with_force_compaction_flag
+from mindroom.history.types import (
+    CompactionLifecycleFailure,
+    HistoryScope,
+    with_force_compaction,
+    with_force_compaction_flag,
+)
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest

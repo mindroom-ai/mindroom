@@ -11,7 +11,8 @@ import jwt
 import pytest
 from fastapi.testclient import TestClient
 
-from mindroom.api import config_lifecycle, main
+from mindroom.api import main
+from mindroom.api.app_state import app_state
 from mindroom.config.main import Config
 from mindroom.config.personal_agents import PersonalAgentRoster, personal_agent_roster_path
 from mindroom.contacts import flow
@@ -322,7 +323,7 @@ def test_another_owners_contact_is_not_found(portal: dict[str, Any]) -> None:
 def test_changes_that_move_agents_are_refused_while_agents_restart(portal: dict[str, Any], action: str) -> None:
     """While a reload swaps the agents, accepting, declining, and removing are refused and nothing changes."""
     _seed(portal["paths"], _contact("ab", _agent("mind_alice", ALICE), _agent("mind_bob", BOB)))
-    gate = config_lifecycle.app_state(main.app).runtime.response_admission_gate
+    gate = app_state(main.app).runtime.response_admission_gate
     gate.close()
     try:
         response = _post(portal, "bob", f"ab/{action}")
@@ -336,7 +337,7 @@ def test_changes_that_move_agents_are_refused_while_agents_restart(portal: dict[
 def test_updating_needs_no_agents_so_it_works_while_they_restart(portal: dict[str, Any]) -> None:
     """Changing rules only writes the store, so a reload in progress does not refuse it."""
     _seed(portal["paths"], _contact("ab", _agent("mind_alice", ALICE), _agent("mind_bob", BOB), status="active"))
-    gate = config_lifecycle.app_state(main.app).runtime.response_admission_gate
+    gate = app_state(main.app).runtime.response_admission_gate
     gate.close()
     try:
         response = _post(portal, "bob", "ab/update", {"rules": "Only dinner."})
@@ -352,7 +353,7 @@ def test_changes_give_back_their_response_slot_whether_they_succeed_or_are_refus
         _contact("ab", _agent("mind_alice", ALICE), _agent("mind_bob", BOB)),
         _contact("bc", _agent("mind_bob", BOB), _agent("mind_carol", CAROL)),
     )
-    gate = config_lifecycle.app_state(main.app).runtime.response_admission_gate
+    gate = app_state(main.app).runtime.response_admission_gate
     with patch("mindroom.contacts.flow.send_message_result", new=AsyncMock(return_value=None)):
         assert _post(portal, "bob", "ab/decline").status_code == 200
     assert gate.in_flight_response_count == 0

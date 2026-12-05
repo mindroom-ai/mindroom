@@ -22,15 +22,17 @@ from mindroom.custom_tools.job import JobTools
 from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.event_journal.approval_calls import BackgroundApprovalDecision, tool_job_run_id
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.orchestration.tool_job_runtime import _is_subagent_job
 from mindroom.session_storage import lanes
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
-from mindroom.tool_jobs.runtime import TERMINAL_STATUSES, register_background_runtime
+from mindroom.tool_jobs.runtime import register_background_runtime
 from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess
 from mindroom.tool_system.registration import register_tool_with_metadata
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.conftest import FakeApprovalTransport, restore_builtin_tools, snapshot_builtin_tools
 from tests.delegation_helpers import ScriptedAgents, _delegate_runtime_context, _runtime_paths

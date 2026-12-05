@@ -62,8 +62,8 @@ from mindroom.final_delivery import (
     TurnProgress,
     outcome_label,
 )
-from mindroom.history.storage import read_scope_state, with_force_compaction
-from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope
+from mindroom.history.storage import read_scope_state
+from mindroom.history.types import CompactionLifecycleStart, CompactionOutcome, HistoryScope, with_force_compaction
 from mindroom.hooks import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
@@ -622,7 +622,7 @@ class TestAgentBot(AgentBotTestBase):
         )
         await seed_thread_history(bot, room_id="!test:localhost", thread_id="$fork", messages=[root])
 
-        from mindroom.tool_system.runtime_context import get_tool_runtime_context  # noqa: PLC0415
+        from mindroom.tool_system.context_scope import get_tool_runtime_context  # noqa: PLC0415
 
         captured_fork_parent_scopes: list[frozenset[tuple[str, str]]] = []
 

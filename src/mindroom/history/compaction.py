@@ -16,14 +16,7 @@ from mindroom.history.replay import (
     estimate_prompt_visible_history_tokens,
     scope_visible_runs,
 )
-from mindroom.history.storage import (
-    FoldBasis,
-    StoredPrefixProof,
-    append_compaction_chunk,
-    append_fold,
-    read_chunk_basis,
-    record_summary_usage,
-)
+from mindroom.history.storage import append_compaction_chunk, append_fold, read_chunk_basis, record_summary_usage
 from mindroom.history.summarizer import (
     ChunkState,
     Summarizer,
@@ -45,19 +38,14 @@ from mindroom.llm.runs import RunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.timing import timed
-from mindroom.tool_system.runtime_context import (
-    current_requester_id,
-    get_tool_runtime_context,
-    scope_hook_context_kwargs,
-    scope_workspace_root,
-)
+from mindroom.tool_system.context_scope import current_requester_id, get_tool_runtime_context
+from mindroom.tool_system.runtime_context import scope_hook_context_kwargs, scope_workspace_root
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Sequence
     from pathlib import Path
 
     from mindroom.history.conversation_text import Utterance
-    from mindroom.history.storage import Fold
     from mindroom.history.summary_call import SummaryUsageRecorder
     from mindroom.history.summary_fork import SummaryFork
     from mindroom.history.types import CompactionMode
@@ -65,6 +53,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore
+    from mindroom.session_storage.summary_rows import Fold, FoldBasis, StoredPrefixProof
     from mindroom.session_storage.types import ConversationSession
 
 logger = get_logger(__name__)

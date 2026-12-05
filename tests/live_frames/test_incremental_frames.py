@@ -28,6 +28,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.mentions import visible_markdown
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER
 from mindroom.streaming import _StreamingResponse
 from mindroom.tool_system.events import StreamingToolTracker, ToolTraceEntry
 from mindroom.tool_system.runtime_context import WorkerProgressEvent
@@ -206,11 +207,7 @@ def _oracle_docs(streaming: _StreamingResponse) -> tuple[str, LiveDocs]:
         streaming.accumulated_text,
         check_cutoff_mention=True,
     )
-    md = (
-        ""
-        if display == streaming_module._PROGRESS_PLACEHOLDER
-        else visible_markdown(streaming.config, streaming.runtime_paths, display)
-    )
+    md = "" if display == PROGRESS_PLACEHOLDER else visible_markdown(streaming.config, streaming.runtime_paths, display)
     tools = events_module.serialize_tool_trace(streaming.tool_trace) if streaming.show_tool_calls else ()
     if tools:
         progress = streaming.tool_progress

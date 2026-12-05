@@ -18,6 +18,7 @@ from mindroom.config.main import Config
 from mindroom.config.models import BackgroundToolJobsConfig
 from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.event_journal import tool_jobs as journal_tool_jobs
+from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
 from mindroom.matrix.identity import MatrixID
 from mindroom.orchestration import tool_job_runtime as coord_module
 from mindroom.orchestration.tool_job_runtime import ToolJobRuntimeCoordinator, _key_order
@@ -35,7 +36,6 @@ from mindroom.tool_jobs.follow_ups import (
 )
 from mindroom.tool_jobs.publication import _EMPTY, _jobs_state_content
 from mindroom.tool_jobs.runtime import (
-    TERMINAL_STATUSES,
     AcknowledgeWait,
     BackgroundJob,
     BackgroundOutcome,

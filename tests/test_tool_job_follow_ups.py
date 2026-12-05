@@ -69,7 +69,8 @@ from mindroom.tool_jobs.runtime import (
     parent_channel,
     register_background_runtime,
 )
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_policy import DispatchPlan, ResponseAction, TurnPolicy
 from mindroom.turn_record import TurnRecord

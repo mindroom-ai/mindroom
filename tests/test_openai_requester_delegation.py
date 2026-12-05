@@ -15,6 +15,7 @@ from starlette.requests import Request
 
 from mindroom.ai import TurnResult
 from mindroom.api import config_lifecycle, openai_compat
+from mindroom.api.app_state import app_state
 from mindroom.config.access import ResponderAccessConfig
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.budgets import BudgetsConfig
@@ -24,7 +25,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.llm.provider import TextDelta
 from mindroom.routing_judgment import ResponderSelection
-from mindroom.tool_system.runtime_context import get_detached_requester_context, get_tool_runtime_context
+from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
 from tests.access_schema_support import membership_index
 from tests.api.conftest import publish_api_config
@@ -140,7 +141,7 @@ def test_mapped_request_delegates_with_canonical_identity(api: _ApiHarness, stre
         assert execution_identity is not None
         assert ctx.requester_id == "@alice:example.org"
         assert execution_identity.requester_id == ctx.requester_id
-        (identity,) = config_lifecycle.app_state(api.client.app).openai_responses
+        (identity,) = app_state(api.client.app).openai_responses
         assert (identity.responder, identity.requester_id) == ("leader", "@alice:example.org")
         tool = _delegate_tools(api, execution_identity)
         return _reply_text(await tool.run_subagent(agent_name="specialist", task="help"))
@@ -168,7 +169,7 @@ def test_mapped_request_delegates_with_canonical_identity(api: _ApiHarness, stre
     assert "specialist result" in response.text
     assert len(child_calls) == 1
     assert get_detached_requester_context() is None
-    assert not config_lifecycle.app_state(api.client.app).openai_responses
+    assert not app_state(api.client.app).openai_responses
 
 
 def test_mapped_request_delegates_on_the_fallback_once_over_budget(api: _ApiHarness) -> None:
@@ -280,7 +281,7 @@ def test_room_membership_access_reads_the_runtime_membership_index(api: _ApiHarn
             membership_index(bind_runtime_paths(api.config, api.runtime_paths), {"lobby": {"@alice:example.org"}}),
         ),
     )
-    assert config_lifecycle.app_state(api.client.app).external_trigger_runtime is None
+    assert app_state(api.client.app).external_trigger_runtime is None
     headers = {"Authorization": "Bearer alice-key"}
     response = api.client.get("/v1/models", headers=headers)
     assert "specialist" in {model["id"] for model in response.json()["data"]}

@@ -32,11 +32,10 @@ from mindroom.history.storage import new_scope_session
 from mindroom.history.summary_message import compaction_summary_message, mark_summary_follows
 from mindroom.history.types import HistoryScope, ScopeSummary
 from mindroom.hooks.enrichment import continuation_notice_message
-from mindroom.llm.media import Audio, File, Image, Video
+from mindroom.llm.media import VIEWED_IMAGE_ID_PREFIX, Audio, File, Image, Video
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, included_in_summary_input, is_continuation_notice
 from mindroom.llm.runs import AnyRunRecord, RunRecord, RunStatus, TeamRunRecord
-from mindroom.media_delivery import VIEWED_IMAGE_ID_PREFIX
 from mindroom.media_inputs import MediaInputs
 from mindroom.session_storage.types import ConversationSession
 from tests.conftest import seed_session

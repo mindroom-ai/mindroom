@@ -26,15 +26,12 @@ from mindroom.desktop.protocol import DesktopResponse
 from mindroom.message_target import MessageTarget
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system import sandbox_proxy
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import structured_tool_result
-from mindroom.tool_system.runtime_context import (
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
-from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.runtime_context import tool_runtime_context
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.voice.openai_realtime_speech import pcm_to_wav
 from mindroom.workers.protocol import LeaseRequest
 from tests.agent_tool_helpers import offered_function, run_offered, source_toolkit

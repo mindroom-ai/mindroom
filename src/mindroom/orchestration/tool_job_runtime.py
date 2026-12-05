@@ -64,8 +64,9 @@ from mindroom.tool_jobs.runtime import (
     parent_channel,
     register_background_runtime,
 )
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.plugins import config_plugins
-from mindroom.tool_system.runtime_context import get_tool_runtime_context, tool_runtime_context
+from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.settings import ToolConfigOverrideError
 
 if TYPE_CHECKING:

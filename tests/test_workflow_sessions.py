@@ -14,9 +14,9 @@ import pytest
 import pytest_asyncio
 
 import mindroom.workflow as workflow_sdk
+from mindroom.constants import subagent_sessions_dir
 from mindroom.delegation import execution as delegation_execution
 from mindroom.delegation.background import delegation_child
-from mindroom.delegation.sessions import subagent_sessions_dir
 from mindroom.delegation.state import SubagentPersona
 from mindroom.workflow_runs import agent_nodes
 from mindroom.workflow_runs import engine as engine_module

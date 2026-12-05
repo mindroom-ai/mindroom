@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 import nio
 import pytest
 
-from mindroom import interactive
 from mindroom.coalescing.batch import tagged_coalesced_prompt
 from mindroom.commands import config_confirmation
 from mindroom.config.main import Config
@@ -26,6 +25,7 @@ from mindroom.dispatch_source import EDIT_SOURCE_KIND
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome, Owed
 from mindroom.history.types import HistoryScope
+from mindroom.interactive_models import InteractiveSelection
 from mindroom.llm.media import Audio
 from mindroom.llm.runs import RunRecord
 from mindroom.matrix.client_delivery import MatrixDeliveryFailure, MatrixDeliveryFailureKind
@@ -2418,7 +2418,7 @@ async def test_on_reaction_tracks_response_event_id(tmp_path: Path) -> None:
     )
 
     claim_interactive = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question:example.com",
             question_text="Choose one",
             selection_key="1️⃣",
@@ -2513,7 +2513,7 @@ async def test_on_reaction_leaves_question_retryable_when_ack_response_is_suppre
     )
 
     claim_interactive = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question:example.com",
             question_text="Choose one",
             selection_key="1️⃣",
@@ -2595,7 +2595,7 @@ async def test_on_message_routes_interactive_text_selection_through_turn_ingress
     )
     interactive_questions = MagicMock()
     interactive_questions.claim_interactive_text = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question:example.com",
             question_text="Choose one",
             selection_key="1",
@@ -2686,7 +2686,7 @@ async def test_on_reaction_respects_responder_access(tmp_path: Path) -> None:
 
     room = nio.MatrixRoom(room_id="!test:example.com", own_user_id="@mindroom_test_agent:example.com")
     claim_interactive = AsyncMock(
-        return_value=interactive.InteractiveSelection(
+        return_value=InteractiveSelection(
             question_event_id="$question:example.com",
             question_text="Choose one",
             selection_key="1️⃣",

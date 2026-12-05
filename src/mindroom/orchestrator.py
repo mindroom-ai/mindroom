@@ -1789,6 +1789,7 @@ async def _run_api_server(  # noqa: PLR0915
 ) -> None:
     """Serve the bundled dashboard/API, lending it the runtime's shared state for exactly as long as it serves."""
     from mindroom.api import main as api_main  # noqa: PLC0415
+    from mindroom.api.config_lifecycle import read_app_committed_runtime_config  # noqa: PLC0415
     from mindroom.api.plugin_origins import serve_plugin_origins  # noqa: PLC0415
     from mindroom.api.script_gateway import serve_script_gateway_listener  # noqa: PLC0415
     from mindroom.api.tailnet_ssh_gateway import serve_tailnet_ssh_gateway_listener  # noqa: PLC0415
@@ -1840,9 +1841,7 @@ async def _run_api_server(  # noqa: PLR0915
                 # The broker reads the API's committed config, so service edits apply without a restart.
                 serve_egress_broker(
                     runtime_paths,
-                    config_provider=lambda: api_main.config_lifecycle.read_app_committed_runtime_config(
-                        api_main.app,
-                    )[0],
+                    config_provider=lambda: read_app_committed_runtime_config(api_main.app)[0],
                 ),
                 serve_script_gateway_listener(
                     runtime_paths,

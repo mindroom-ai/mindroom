@@ -57,13 +57,10 @@ from mindroom.response_sources import ResponseSources
 from mindroom.token_counting import families
 from mindroom.tool_system import metadata, tool_hooks
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.context_scope import detached_requester_context
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    DetachedRequesterContext,
-    detached_requester_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import DetachedRequesterContext, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction
 from mindroom.voice import handler as voice_handler
 from tests.agent_tool_helpers import call_entrypoint, toolkit_offers

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from mindroom import constants
 from mindroom.api import config_lifecycle, main
+from mindroom.api.app_state import app_state
 from tests.api.conftest import trusted_upstream_jwks, trusted_upstream_jwt, trusted_upstream_jwt_key
 from tests.api.test_usage_service_auth import _install_manual_export_runner, _publish_failed_config_load
 
@@ -95,7 +96,7 @@ def test_usage_dashboard_uses_standard_api_key_auth_and_polling(
         ready = client.get("/api/usage", headers=valid_headers)
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert ready.status_code == 200
     assert ready.headers["cache-control"] == "no-store"
@@ -121,7 +122,7 @@ def test_usage_dashboard_sanitizes_failed_committed_configuration(
         )
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert response.status_code == 503
     assert response.content == b""
@@ -147,7 +148,7 @@ def test_usage_dashboard_accepts_real_signed_administrator(
         ready = client.get("/api/usage", headers=signed_headers())
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert ready.status_code == 200
     assert ready.json()["scope"] == "admin"
@@ -195,7 +196,7 @@ def test_usage_dashboard_rejects_invalid_or_unauthorized_identity(
         response = client.get("/api/usage", headers=headers_by_case[case])
     finally:
         runner.close()
-        config_lifecycle.app_state(client.app).usage_export_runner = None
+        app_state(client.app).usage_export_runner = None
 
     assert response.status_code == status
     assert set(response.json()) == {"detail"}

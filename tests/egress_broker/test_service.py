@@ -32,12 +32,7 @@ from mindroom.credentials.manager import CredentialsManager
 from mindroom.egress_broker import oauth_source, service, user_services
 from mindroom.egress_broker.audit import AuditLog
 from mindroom.egress_broker.dial import DialPolicy
-from mindroom.egress_broker.env import (
-    BROKER_CA_PEM_ENV,
-    EGRESS_BROKER_ENV_BY_KEY,
-    apply_runner_ca_bundle,
-    egress_broker_enabled,
-)
+from mindroom.egress_broker.env import BROKER_CA_PEM_ENV, apply_runner_ca_bundle, egress_broker_enabled
 from mindroom.egress_broker.github_app import _GITHUB_APP_PERMISSIONS
 from mindroom.egress_broker.secrets import (
     Secret,
@@ -63,7 +58,7 @@ from mindroom.egress_broker.user_services import (
 )
 from mindroom.github_app_auth import GitHubAppTokenProvider
 from mindroom.oauth.google import google_oauth_provider
-from mindroom.runtime_env_policy import RUNNER_CA_BUNDLE_ENV
+from mindroom.runtime_env_policy import EGRESS_BROKER_ENV_BY_KEY, RUNNER_CA_BUNDLE_ENV
 from mindroom.tool_system.plugins import ConfigPlugins
 from mindroom.tool_system.tool_environment import ToolEnvironment
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, resolve_worker_target

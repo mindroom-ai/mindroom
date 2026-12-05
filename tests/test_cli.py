@@ -21,9 +21,9 @@ from mindroom.cli import main as main_module
 from mindroom.cli.config import activate_cli_runtime
 from mindroom.cli.main import app
 from mindroom.config.main import Config
-from mindroom.entity_resolution import mindroom_user_id
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import _register_user
+from mindroom.requester_identity import mindroom_user_id
 from mindroom.startup_errors import PermanentStartupError
 from tests.conftest import TEST_ACCESS_TOKEN, TEST_PASSWORD
 from tests.matrix_state_helpers import save_matrix_state

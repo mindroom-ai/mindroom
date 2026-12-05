@@ -18,12 +18,12 @@ import pytest
 
 from mindroom.agent_cli.main import main
 from mindroom.agent_cli.protocol import ToolCallOperation
-from mindroom.agent_cli.turn import ToolKey
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.shell.output_capture import ShellOutputDestination
 from mindroom.shell.runner import ShellRunResult, _launch_failure, run_foreground
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.sandbox_proxy import WorkerStandIns
+from mindroom.tool_system.tool_access import ToolKey
 from mindroom.tool_system.worker_proxy_client import WorkerCallCancellation
 from mindroom.workers.models import WorkerHandle
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest

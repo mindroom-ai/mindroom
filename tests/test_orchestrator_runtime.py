@@ -38,6 +38,7 @@ from mindroom import runtime_shutdown as runtime_shutdown_module
 from mindroom.agent_cli.session import CliAuthenticationError, CliOperationOwner
 from mindroom.api import config_lifecycle as api_config_lifecycle
 from mindroom.api import main as api_main
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.approval.manager import (
     _ApprovalStartupSweep,
     get_approval_store,
@@ -102,7 +103,7 @@ from mindroom.runtime_state import (
 )
 from mindroom.startup_errors import EventJournalLostError, MatrixSessionPoisonedError, PermanentStartupError
 from mindroom.tailnet_ssh.links import GatewayStatus
-from mindroom.tool_jobs.runtime import ToolJobRuntime, get_background_runtime
+from mindroom.tool_jobs.instances import get_background_runtime
 from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system.plugins import PluginGeneration, config_plugins
 from mindroom.workers.backend import WorkerBackendError
@@ -217,6 +218,7 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.store import EventJournalStore
     from mindroom.orchestration.script_runtime import ScriptRuntimeLifecycle
+    from mindroom.tool_jobs.runtime import ToolJobRuntime
 
 
 @pytest.fixture(autouse=True)
@@ -1106,7 +1108,7 @@ class TestAgentBot(AgentBotTestBase):
     async def test_run_api_server_lends_the_runtime_and_withdraws_it_on_shutdown(self, tmp_path: Path) -> None:
         """The served API reads the runtime's own live state, and none of it once the server stops."""
         runtime = _serving_runtime(self._runtime_paths(tmp_path))
-        app_state = api_config_lifecycle.app_state(api_main.app)
+        app_state = get_app_state(api_main.app)
 
         class ReturningServer:
             should_exit = True
@@ -1300,7 +1302,7 @@ class TestAgentBot(AgentBotTestBase):
                 del on_started
 
             async def serve(self) -> None:
-                assert api_config_lifecycle.app_state(api_main.app).tailnet_ssh_status == GatewayStatus()
+                assert get_app_state(api_main.app).tailnet_ssh_status == GatewayStatus()
                 async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
                     for headers in ({}, {"Authorization": "Bearer tok"}):
                         answer = await client.get("/links", headers=headers)
@@ -1313,7 +1315,7 @@ class TestAgentBot(AgentBotTestBase):
             await _run_api_server("127.0.0.1", 8765, "INFO", _serving_runtime(runtime_paths), shutdown_requested)
 
         assert answers == [(401, {"detail": "Unauthorized"}), (200, [])]
-        assert api_config_lifecycle.app_state(api_main.app).tailnet_ssh_status is None
+        assert get_app_state(api_main.app).tailnet_ssh_status is None
         socket.create_server(("127.0.0.1", port)).close()
 
     @pytest.mark.asyncio
@@ -1336,7 +1338,7 @@ class TestAgentBot(AgentBotTestBase):
 
             async def serve(self) -> None:
                 set_api_server_address("127.0.0.1", 8765)
-                app_state = api_config_lifecycle.app_state(api_main.app)
+                app_state = get_app_state(api_main.app)
                 assert api_main.app.state.script_tool_broker is script_runtime.broker
                 assert api_main.app.state.workflow_engine is runtime._workflow_runtime.engine
                 assert app_state.runtime.script_worker_keepalive is script_runtime.touch_live_workers
@@ -1367,7 +1369,7 @@ class TestAgentBot(AgentBotTestBase):
         script_runtime.unbind_api.assert_awaited_once_with()
         assert api_main.app.state.script_tool_broker is None
         assert api_main.app.state.workflow_engine is None
-        assert api_config_lifecycle.app_state(api_main.app).embedded is None
+        assert get_app_state(api_main.app).embedded is None
         listener.assert_called_once_with(
             runtime_paths,
             host="127.0.0.1",

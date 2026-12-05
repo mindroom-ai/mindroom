@@ -24,18 +24,14 @@ from mindroom.history.compaction import (
     emit_compaction_hook,
 )
 from mindroom.history.replay import estimate_prompt_visible_history_tokens, estimate_summary_text_tokens
-from mindroom.history.storage import (
-    append_compaction_chunk,
-    read_scope_seen_event_ids,
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import append_compaction_chunk, read_scope_seen_event_ids, read_scope_state
 from mindroom.history.summarizer import SummaryModel, summarize_chunk, summarize_runs
 from mindroom.history.summary_call import DEFAULT_SUMMARY_RETRY_POLICY, CompactionSummaryOutputLimitError
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.types import (
     CompactionLifecycleProgress,
     HistoryScope,
+    with_force_compaction,
 )
 from mindroom.hooks import (
     BUILTIN_EVENT_NAMES,

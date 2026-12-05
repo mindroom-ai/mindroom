@@ -18,8 +18,9 @@ from starlette.requests import Request
 
 import mindroom.knowledge.registry as knowledge_registry
 from mindroom import constants
-from mindroom.api import config_lifecycle, main
 from mindroom.api import knowledge as knowledge_api
+from mindroom.api import main
+from mindroom.api.app_state import app_state
 from mindroom.config.knowledge import KnowledgeBaseConfig, KnowledgeGitConfig
 from mindroom.config.main import Config
 from mindroom.knowledge import refresh_runner
@@ -149,7 +150,7 @@ def _bound_scheduler(client: TestClient) -> _RecordingRefreshScheduler:
     """Return the recording scheduler the test client's runtime lends the knowledge API."""
     return cast(
         "_RecordingRefreshScheduler",
-        config_lifecycle.app_state(client.app).runtime.knowledge_refresh_scheduler,
+        app_state(client.app).runtime.knowledge_refresh_scheduler,
     )
 
 

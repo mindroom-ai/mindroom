@@ -17,7 +17,6 @@ from mindroom.config.main import Config
 from mindroom.config.personal_rooms import PersonalRoomsConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ROUTER_AGENT_NAME
-from mindroom.entity_resolution import mindroom_user_id
 from mindroom.event_journal import membership_hooks
 from mindroom.event_journal.models import EventClass, EventKind
 from mindroom.hooks import (
@@ -30,6 +29,7 @@ from mindroom.hooks import (
 )
 from mindroom.matrix.personal_rooms import PersonalRoomService
 from mindroom.matrix.users import AgentMatrixUser
+from mindroom.requester_identity import mindroom_user_id
 from tests.bot_helpers import make_test_agent_bot
 from tests.conftest import (
     TEST_PASSWORD,

@@ -36,14 +36,10 @@ from mindroom.execution_preparation import (
 from mindroom.history.conversation_text import utterances
 from mindroom.history.request_messages import TurnMessages
 from mindroom.history.session_context import ScopeSessionContext, load_scope_session
-from mindroom.history.storage import (
-    read_scope_seen_event_ids,
-    read_scope_state,
-    with_force_compaction,
-)
+from mindroom.history.storage import read_scope_seen_event_ids, read_scope_state
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.summary_message import is_compaction_summary
-from mindroom.history.types import HistoryPolicy, HistoryScope, PreparedHistoryState
+from mindroom.history.types import HistoryPolicy, HistoryScope, PreparedHistoryState, with_force_compaction
 from mindroom.hooks import render_transient_context
 from mindroom.llm.events import RunFinished
 from mindroom.llm.media import Audio, File, Image, Video

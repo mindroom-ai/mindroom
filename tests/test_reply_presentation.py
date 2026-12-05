@@ -12,13 +12,13 @@ from mindroom.constants import (
     STREAM_STATUS_ERROR,
 )
 from mindroom.delivery_gateway import _with_note
+from mindroom.reply_lifecycle import NoteKind
 from mindroom.reply_presentation import (
     _CANCELLED_RESPONSE_NOTE,
     _RESTART_INTERRUPTED_RESPONSE_NOTE,
     AGENT_PLACEHOLDER,
     INTERRUPTED_RESPONSE_NOTE,
     TEAM_PLACEHOLDER,
-    NoteKind,
     Presentation,
     Segment,
     _format_stream_error_note,

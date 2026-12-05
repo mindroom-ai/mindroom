@@ -54,12 +54,9 @@ from mindroom.session_storage.agent_storage import create_session_storage, creat
 from mindroom.session_storage.lanes import run_session_storage_operation
 from mindroom.session_storage.schema import TableNames, quote_identifier
 from mindroom.session_storage.store import ConversationStore, persist_to
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.progress import tool_progress_reporter
-from mindroom.tool_system.runtime_context import (
-    append_tool_runtime_attachment_id,
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_id, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolGate
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from tests import delegation_helpers

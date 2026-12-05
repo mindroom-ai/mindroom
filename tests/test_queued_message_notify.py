@@ -141,12 +141,12 @@ if TYPE_CHECKING:
     from contextvars import Context
     from pathlib import Path
 
-    from mindroom.ai import ResponseTurnContext
     from mindroom.bot import AgentBot
     from mindroom.delivery_gateway import FinalDeliveryRequest
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.response_lifecycle import QueuedHumanNoticeReservation
+    from mindroom.response_turn import ResponseTurnContext
     from mindroom.turn_origin import TurnOrigin
 
 

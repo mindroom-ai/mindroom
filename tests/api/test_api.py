@@ -31,6 +31,7 @@ from mindroom.api import auth, config_lifecycle, frontend, homeassistant_integra
 from mindroom.api import sandbox_runner as sandbox_runner_api
 from mindroom.api import tools as tools_api
 from mindroom.api import workers as workers_api
+from mindroom.api.app_state import app_state as get_app_state
 from mindroom.api.auth_user import AuthSource, AuthUser
 from mindroom.api.credentials_target import RequestCredentialsTarget
 from mindroom.commands.config_commands import apply_config_change
@@ -394,7 +395,7 @@ async def test_supabase_bearer_check_skips_malformed_tokens_and_leaves_event_loo
     )
     api_app = FastAPI()
     main.initialize_api_app(api_app, runtime_paths)
-    config_lifecycle.app_state(api_app).api_auth_state = auth_state
+    get_app_state(api_app).api_auth_state = auth_state
     request = Request({"type": "http", "method": "GET", "path": "/api/config/load", "headers": [], "app": api_app})
 
     for malformed in ("x", "header.payload", "a.b.c.d", "a.b." + "c" * 16 * 1024):
@@ -579,7 +580,7 @@ def test_unbinding_embedded_runtime_withdraws_script_capabilities(tmp_path: Path
         script_worker_keepalive=keepalive,
         agent_cli_registry=registry,
     )
-    state = config_lifecycle.app_state(fresh_app)
+    state = get_app_state(fresh_app)
     assert fresh_app.state.script_tool_broker is broker
     assert state.runtime.script_worker_keepalive is keepalive
     assert state.agent_cli_registry is registry
@@ -3623,7 +3624,7 @@ def test_frontend_login_page_hint_matches_api_key_source(
     response = TestClient(main.app, base_url="http://localhost").get("/login?next=/agents")
 
     assert response.status_code == 200
-    auth_state = config_lifecycle.app_state(main.app).api_auth_state
+    auth_state = get_app_state(main.app).api_auth_state
     assert auth_state is not None
     assert (auth_state.settings.mindroom_api_key, auth_state.settings.mindroom_api_key_source) == (
         expected_key,
@@ -3648,7 +3649,7 @@ def test_frontend_login_page_falls_back_when_api_key_source_is_unavailable(api_k
     """When key source metadata is unavailable, the login hint should cover both locations without leaking paths."""
     assert isinstance(api_key_client.app, FastAPI)
     runtime_paths = main._app_runtime_paths(api_key_client.app)
-    config_lifecycle.app_state(api_key_client.app).api_auth_state = auth.ApiAuthState(
+    get_app_state(api_key_client.app).api_auth_state = auth.ApiAuthState(
         runtime_paths=runtime_paths,
         settings=auth._ApiAuthSettings(
             supabase_url=None,
@@ -3738,7 +3739,7 @@ def test_frontend_login_propagates_trusted_upstream_auth_misconfiguration(
 ) -> None:
     """Trusted-upstream setup errors should stay visible on frontend auth checks."""
     runtime_paths = main._app_runtime_paths(api_key_client.app)
-    config_lifecycle.app_state(api_key_client.app).api_auth_state = auth.ApiAuthState(
+    get_app_state(api_key_client.app).api_auth_state = auth.ApiAuthState(
         runtime_paths=runtime_paths,
         settings=auth._ApiAuthSettings(
             supabase_url=None,
@@ -3795,7 +3796,7 @@ def test_cookie_mutations_use_configured_public_origin(
     expected: int,
 ) -> None:
     """A configured origin overrides the request host and must fail closed when invalid."""
-    app_state = config_lifecycle.app_state(api_key_client.app)
+    app_state = get_app_state(api_key_client.app)
     auth_state = auth._app_auth_state(api_key_client.app, main._app_runtime_paths(api_key_client.app))
     app_state.api_auth_state = replace(auth_state, settings=replace(auth_state.settings, public_url=public_url))
     session = api_key_client.post("/api/auth/session", json={"api_key": "test-key"})
@@ -3867,7 +3868,7 @@ def test_standalone_session_rejects_a_rotated_key(
     login_with_api_key(api_key_client)
     assert api_key_client.post("/api/config/load").status_code == 200
     if rotate == "api_key":
-        app_state = config_lifecycle.app_state(api_key_client.app)
+        app_state = get_app_state(api_key_client.app)
         auth_state = auth._app_auth_state(api_key_client.app, main._app_runtime_paths(api_key_client.app))
         app_state.api_auth_state = replace(
             auth_state,
@@ -3880,7 +3881,7 @@ def test_standalone_session_rejects_a_rotated_key(
 
 def test_api_key_cookie_follows_https_public_url_behind_proxy(api_key_client: TestClient) -> None:
     """Behind a TLS-terminating proxy the HTTPS `MINDROOM_PUBLIC_URL`, not the proxied scheme, picks the prefixed name."""
-    app_state = config_lifecycle.app_state(api_key_client.app)
+    app_state = get_app_state(api_key_client.app)
     auth_state = auth._app_auth_state(api_key_client.app, main._app_runtime_paths(api_key_client.app))
     public_url = "https://public.example.org"
     app_state.api_auth_state = replace(auth_state, settings=replace(auth_state.settings, public_url=public_url))

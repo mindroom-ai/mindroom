@@ -37,9 +37,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
+    from mcp.client._transport import TransportStreams as _TransportStreams
+
     from mindroom.constants import RuntimePaths
     from mindroom.mcp.config import MCPTransport
-    from mindroom.mcp.transports import _TransportStreams
 
 _REMOTE_TRANSPORT_URLS: dict[MCPTransport, str] = {
     "sse": "https://mcp.example/sse",

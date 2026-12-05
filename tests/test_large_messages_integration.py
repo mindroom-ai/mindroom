@@ -19,6 +19,7 @@ from mindroom.constants import (
     RuntimePaths,
     resolve_runtime_paths,
 )
+from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import edit_message_result, send_message_result
@@ -37,13 +38,7 @@ from mindroom.streaming import (
     _StreamingResponse,
     send_streaming_response,
 )
-from mindroom.tool_system.events import (
-    _TOOL_TRACE_KEY,
-    StreamInputChunk,
-    StructuredStreamChunk,
-    ToolTraceEntry,
-    tool_markers_in_text,
-)
+from mindroom.tool_system.events import StreamInputChunk, StructuredStreamChunk, ToolTraceEntry, tool_markers_in_text
 from tests.conftest import push_stream_chunk
 from tests.streaming_helpers import reply_hooks
 

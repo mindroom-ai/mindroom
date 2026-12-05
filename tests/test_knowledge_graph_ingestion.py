@@ -21,14 +21,11 @@ from mindroom.constants import MATRIX_EVENT_ID_METADATA_KEY, resolve_runtime_pat
 from mindroom.contacts.store import update_contacts
 from mindroom.history import session_runs
 from mindroom.knowledge_graph import ingestion, legacy_ingestion
+from mindroom.knowledge_graph.async_support import UnusableExtractionError
 from mindroom.knowledge_graph.episodes import RUN_DONE
 from mindroom.knowledge_graph.ingestion import KnowledgeGraphIngestionWorker, wake_knowledge_graph_ingestion
 from mindroom.knowledge_graph.scope import graph_scope
-from mindroom.knowledge_graph.store import (
-    UnusableExtractionError,
-    knowledge_graph_failure,
-    record_knowledge_graph_failure,
-)
+from mindroom.knowledge_graph.store import knowledge_graph_failure, record_knowledge_graph_failure
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.prompt_message_tags import render_msg_tag

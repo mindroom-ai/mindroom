@@ -23,7 +23,7 @@ from mindroom.contacts.turns import contact_room
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND, source_kind_from_content
 from mindroom.entity_resolution import entity_identity_registry, persisted_owner_matrix_id
 from mindroom.matrix.mentions import resolve_mentioned_user_ids_from_text
-from mindroom.matrix.room_membership import room_membership_is_complete
+from mindroom.matrix.room_membership import cached_joined_member_ids, room_membership_is_complete
 from mindroom.matrix.visible_body import skips_mentions, visible_content_from_content
 from mindroom.requester_identity import is_human_requester_id, resolve_human_requester_alias
 
@@ -182,7 +182,7 @@ def _split_room_mentioned_agents(
     """Partition mentions in message order, treating unknown membership as joined."""
     if not raw_mentioned_agents or not room_membership_is_complete(room):
         return list(raw_mentioned_agents), []
-    joined = authorization.cached_joined_member_ids(room)
+    joined = cached_joined_member_ids(room)
     live: list[MatrixID] = []
     unjoined: list[MatrixID] = []
     for agent in raw_mentioned_agents:
@@ -215,10 +215,7 @@ def analyze_message_mentions(
     ]
     has_non_agent_mentions = persisted_owner_matrix_id(runtime_paths) in all_mentioned_ids or (
         bool(non_agent_mentions)
-        and (
-            not room_membership_is_complete(room)
-            or not authorization.cached_joined_member_ids(room).isdisjoint(non_agent_mentions)
-        )
+        and (not room_membership_is_complete(room) or not cached_joined_member_ids(room).isdisjoint(non_agent_mentions))
     )
 
     return RoomMentionAnalysis(live, unjoined, raw, agent_id in raw, has_non_agent_mentions)

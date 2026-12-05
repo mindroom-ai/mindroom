@@ -37,15 +37,12 @@ from mindroom.tool_system import plugins as plugins_module
 from mindroom.tool_system import toolkit_builder
 from mindroom.tool_system import toolkits as toolkits_module
 from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.declarations import ConfigField
 from mindroom.tool_system.invocation import DETACHED_SESSION_ID
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
-from mindroom.tool_system.runtime_context import (
-    current_execution_identity,
-    get_tool_runtime_context,
-    tool_runtime_context,
-)
+from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolGate
 from mindroom.tool_system.toolkit_connections import RetainedToolkitCleanups
 from tests.conftest import (

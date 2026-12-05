@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from mindroom.delivery_gateway import DeliveryGateway
     from mindroom.inbound_turn_normalizer import InboundTurnNormalizer
     from mindroom.ingress_validation import IngressValidator
+    from mindroom.interactive_models import InteractiveSelection
     from mindroom.message_target import MessageTarget
     from mindroom.response_runner import ResponseRunner
     from mindroom.turn_store import TurnStore
@@ -62,7 +63,7 @@ class InteractiveSelectionDispatch:
     Its barrier event is the answering event, whose turn carries that event's facts with the selection source kind.
     """
 
-    selection: interactive.InteractiveSelection
+    selection: InteractiveSelection
     response_target: MessageTarget
 
 
@@ -119,7 +120,7 @@ class InteractiveSelections:
 
     def _selection_turn_record(
         self,
-        selection: interactive.InteractiveSelection,
+        selection: InteractiveSelection,
         *,
         facts: IngressFacts,
         source_event_id: str,
@@ -218,7 +219,7 @@ class InteractiveSelections:
     def _interactive_selection_target(
         self,
         room_id: str,
-        selection: interactive.InteractiveSelection,
+        selection: InteractiveSelection,
     ) -> MessageTarget:
         """Return the canonical response target for one interactive selection."""
         return self.deps.resolver.build_message_target(
@@ -232,7 +233,7 @@ class InteractiveSelections:
         ticket: IngressTicket,
         room: nio.MatrixRoom,
         *,
-        selection: interactive.InteractiveSelection,
+        selection: InteractiveSelection,
         facts: IngressFacts,
         source_event_id: str,
     ) -> None:
@@ -282,7 +283,7 @@ class InteractiveSelections:
         self,
         room: nio.MatrixRoom,
         *,
-        selection: interactive.InteractiveSelection,
+        selection: InteractiveSelection,
         facts: IngressFacts,
         source_event_id: str,
         response_target: MessageTarget,
@@ -314,7 +315,7 @@ class InteractiveSelections:
         self,
         room: nio.MatrixRoom,
         *,
-        selection: interactive.InteractiveSelection,
+        selection: InteractiveSelection,
         facts: IngressFacts,
         source_event_id: str,
         response_target: MessageTarget,

@@ -65,9 +65,6 @@ from mindroom.runtime_resolution import (
     resolve_agent_execution,
     resolve_agent_runtime,
 )
-from mindroom.runtime_resolution import (
-    resolve_agent_workspace_from_state_path as resolve_workspace,
-)
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.shared_directories.store import (
     PendingInvitation,
@@ -82,12 +79,12 @@ from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
-from mindroom.tool_system.output_files import OUTPUT_PATH_ARGUMENT, tool_workdir
+from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import detached_tool_scope
-from mindroom.tool_system.tool_function import ToolGate
+from mindroom.tool_system.tool_function import OUTPUT_PATH_ARGUMENT, ToolGate
 from mindroom.tool_system.toolkit_builder import build_agent_toolkit
 from mindroom.tool_system.worker_routing import (
     ToolExecutionIdentity,
@@ -104,6 +101,7 @@ from mindroom.tool_system.worker_routing import (
     worker_root_path,
 )
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, _copy_workspace_template, validate_workspace_template_dir
+from mindroom.workspaces import resolve_agent_workspace_from_state_path as resolve_workspace
 from tests.agent_tool_helpers import toolkit_offers
 from tests.conftest import publish_hook_plugin, register_test_tool, runtime_paths_for
 from tests.fakes.knowledge import published_index_lookup

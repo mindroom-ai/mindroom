@@ -17,6 +17,7 @@ from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Requ
 from pydantic import BaseModel, ValidationError
 
 from mindroom.api import config_lifecycle, oauth
+from mindroom.api.app_state import app_state
 from mindroom.api.auth import require_connections_user
 from mindroom.api.config_lifecycle import snapshot_oauth_providers
 from mindroom.api.connection_agents import (
@@ -173,7 +174,7 @@ def _check_agent_eligibility(
         agent_name,
         config,
         runtime_paths,
-        config_lifecycle.app_state(request.app).runtime.agent_reply_memberships,
+        app_state(request.app).runtime.agent_reply_memberships,
     )
 
 
@@ -181,7 +182,7 @@ def _resolve_agent(request: Request, requester_id: str, agent_name: str) -> Agen
     """Resolve one agent for the requester, or 404 when it is unknown or the requester may not use it."""
     snapshot = config_lifecycle.bind_current_request_snapshot(request)
     config = snapshot.runtime_config
-    memberships = config_lifecycle.app_state(request.app).runtime.agent_reply_memberships
+    memberships = app_state(request.app).runtime.agent_reply_memberships
     agent = (
         None
         if config is None

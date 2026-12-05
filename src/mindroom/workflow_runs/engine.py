@@ -59,9 +59,10 @@ if TYPE_CHECKING:
     import nio
 
     from mindroom.script_runs.broker import ScriptToolBroker
-    from mindroom.script_runs.manager import ScriptResourceProfileName, ScriptRunManager
+    from mindroom.script_runs.manager import ScriptRunManager
     from mindroom.script_runs.models import ScriptRunRecord, ScriptToolGrant
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
+    from mindroom.workers.models import ScriptResourceProfileName
     from mindroom.workflow_runs.store import WorkflowRunStore
 
 __all__ = ["ResumeAccess", "WorkflowEngine"]

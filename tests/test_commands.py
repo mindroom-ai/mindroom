@@ -12,10 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import nio
 import pytest
 
-from mindroom.authorization import (
-    ReplyMembershipPendingError,
-    ensure_room_membership_synced,
-)
+from mindroom.authorization import ReplyMembershipPendingError
 from mindroom.commands.handler import generate_welcome_message_for_room, handle_command
 from mindroom.commands.parsing import (
     _COMMAND_DOCS,
@@ -34,6 +31,7 @@ from mindroom.config.runtime import load_config, validate_config_with_runtime
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths, resolve_runtime_paths
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.mentions import format_message_with_mentions
+from mindroom.matrix.room_membership import ensure_room_membership_synced
 from mindroom.message_target import MessageTarget
 from mindroom.room_settings import observe_room_settings_event
 from tests.authorization_helpers import (

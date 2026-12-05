@@ -11,12 +11,8 @@ from typing import TYPE_CHECKING
 from mindroom.constants import runtime_matrix_homeserver
 from mindroom.logging_config import get_logger
 from mindroom.script_runs.models import utc_timestamp
-from mindroom.tool_jobs.runtime import (
-    get_background_runtime,
-    undelivered_workflow_jobs,
-    workflow_job_admission,
-    workflow_job_standing,
-)
+from mindroom.tool_jobs.instances import get_background_runtime
+from mindroom.tool_jobs.runtime import undelivered_workflow_jobs, workflow_job_admission, workflow_job_standing
 from mindroom.workflow_runs.agent_nodes import AgentRuntime
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.recovery import recover_runs

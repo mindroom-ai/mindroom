@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from mindroom.api import config_lifecycle
 from mindroom.api import main as api_main
+from mindroom.api.app_state import app_state
 from mindroom.config.main import Config
 from mindroom.config.triggers import (
     Ed25519EventSourceConfig,
@@ -1279,7 +1280,7 @@ def test_bind_and_unbind_external_trigger_runtime_with_reactive_callback(tmp_pat
             runtime_config=config,
             target_bot=lambda _name: cast("AgentBot | None", None),
         )
-        bound = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+        bound = app_state(api_main.app).external_trigger_runtime
         assert bound is not None
         assert bound.on_reactive_event is None
 
@@ -1289,12 +1290,12 @@ def test_bind_and_unbind_external_trigger_runtime_with_reactive_callback(tmp_pat
             target_bot=lambda _name: cast("AgentBot | None", None),
             on_reactive_event=cb,
         )
-        bound_with_cb = config_lifecycle.app_state(api_main.app).external_trigger_runtime
+        bound_with_cb = app_state(api_main.app).external_trigger_runtime
         assert bound_with_cb is not None
         assert bound_with_cb.on_reactive_event is cb
 
         api_main.unbind_external_trigger_runtime(api_main.app)
-        assert config_lifecycle.app_state(api_main.app).external_trigger_runtime is None
+        assert app_state(api_main.app).external_trigger_runtime is None
     finally:
         api_main.unbind_external_trigger_runtime(api_main.app)
 
@@ -1336,13 +1337,13 @@ def test_bind_external_trigger_runtime_distinguishes_bool_from_int_in_approval_a
             runtime_config=int_cfg,
             target_bot=lambda _name: cast("AgentBot | None", None),
         )
-        assert config_lifecycle.app_state(api_main.app).external_trigger_runtime is None
+        assert app_state(api_main.app).external_trigger_runtime is None
         api_main.bind_external_trigger_runtime(
             api_main.app,
             runtime_config=bool_cfg,
             target_bot=lambda _name: cast("AgentBot | None", None),
         )
-        assert config_lifecycle.app_state(api_main.app).external_trigger_runtime is not None
+        assert app_state(api_main.app).external_trigger_runtime is not None
     finally:
         api_main.unbind_external_trigger_runtime(api_main.app)
 

@@ -62,8 +62,8 @@ from mindroom.desktop.protocol import (
 from mindroom.llm.media import Image
 from mindroom.matrix.olm_to_device import OlmToDeviceError
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.output_files import ToolOutputFileHandled  # noqa: TC001 - runtime tool annotation
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
 from mindroom.tool_system.tool_function import ToolValue
 from mindroom.tool_system.tool_schema import closed_parameters
 from mindroom.tool_system.worker_routing import ResolvedWorkerTarget  # noqa: TC001 - runtime constructor reflection

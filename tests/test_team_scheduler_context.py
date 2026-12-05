@@ -19,11 +19,12 @@ from mindroom.hooks import MessageEnvelope
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
 from mindroom.reply_presentation import _RESTART_INTERRUPTED_RESPONSE_NOTE, Segment
+from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
 from mindroom.reply_turn.locked_turn import LockedTurns
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_sources import ResponseSources
-from mindroom.streaming import _INTERRUPTED_RESPONSE_NOTE, StreamCompletion
-from mindroom.tool_system.runtime_context import get_tool_runtime_context
+from mindroom.streaming import StreamCompletion
+from mindroom.tool_system.context_scope import get_tool_runtime_context
 from tests.access_schema_support import with_current_room_member_access
 from tests.bot_helpers import make_test_agent_bot, unique_room_send_responses
 from tests.conftest import (

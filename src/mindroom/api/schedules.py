@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from mindroom.api import config_lifecycle
+from mindroom.api.app_state import app_state
 from mindroom.api.config_lifecycle import api_runtime_paths
 from mindroom.matrix.client_room_admin import resolve_room_reference
 from mindroom.matrix.state import get_room_alias_from_id, resolve_room_id
@@ -129,7 +130,7 @@ def _room_client(request: Request, room_id: str) -> Iterator[nio.AsyncClient]:
 
     Raises that the room cannot be read right now where no bot that joined it runs, or its only ones are stopping.
     """
-    with config_lifecycle.app_state(request.app).runtime.scheduled_tasks.lend_client(room_id) as client:
+    with app_state(request.app).runtime.scheduled_tasks.lend_client(room_id) as client:
         if client is None:
             msg = f"Unable to retrieve scheduled tasks: no agent that joined room `{room_id}` is running right now"
             raise ScheduledTaskStateReadError(msg)
@@ -148,7 +149,7 @@ async def _room_ids(
     """
     room_ids: list[str] = []
     unresolved_rooms: list[UnreadableScheduleRoom] = []
-    with config_lifecycle.app_state(request.app).runtime.scheduled_tasks.lend_client() as client:
+    with app_state(request.app).runtime.scheduled_tasks.lend_client() as client:
         if client is None:
             # With no bot running nothing looks an alias up; the rooms MindRoom recorded are reported by their reader.
             recorded = [(room_ref, resolve_room_id(room_ref, runtime_paths)) for room_ref in room_refs]
@@ -299,7 +300,7 @@ async def update_schedule(
                 existing_task=existing_task,
                 runtime_paths=runtime_paths,
                 config=runtime_config,
-                writers=config_lifecycle.app_state(api_request.app).runtime.scheduled_tasks,
+                writers=app_state(api_request.app).runtime.scheduled_tasks,
             )
     except SchedulingError as e:
         raise _http_error(e) from e
@@ -328,7 +329,7 @@ async def cancel_schedule(
                 room_id=resolved_room_id,
                 task_id=task_id,
                 runtime_paths=runtime_paths,
-                task_runtime=config_lifecycle.app_state(request.app).runtime.scheduled_tasks,
+                task_runtime=app_state(request.app).runtime.scheduled_tasks,
             )
     except SchedulingError as e:
         raise _http_error(e) from e

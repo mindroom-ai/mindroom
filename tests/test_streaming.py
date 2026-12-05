@@ -30,6 +30,7 @@ from mindroom.constants import (
     STREAM_STATUS_PENDING,
     STREAM_STATUS_STREAMING,
 )
+from mindroom.constants import TOOL_TRACE_CONTENT_KEY as _TOOL_TRACE_KEY
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, ToolExecution
@@ -44,20 +45,20 @@ from mindroom.reply_presentation import (
     after_restart,
     render_body,
 )
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER as _PROGRESS_PLACEHOLDER
 from mindroom.streaming import (
-    _PROGRESS_PLACEHOLDER,
     PausePresentationError,
     StreamCompletion,
     StreamingDeliveryError,
     StreamingLifecycleSuspensionError,
     StreamingPresentation,
     _StreamingResponse,
-    _tool_traces_match,
     send_streaming_response,
     stream_progress_edits,
 )
 from mindroom.timing import DispatchPipelineTiming
-from mindroom.tool_system.events import _TOOL_TRACE_KEY, StructuredStreamChunk, ToolTraceEntry
+from mindroom.tool_system.events import StructuredStreamChunk, ToolTraceEntry
+from mindroom.tool_system.events import tool_traces_match as _tool_traces_match
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.conftest import (

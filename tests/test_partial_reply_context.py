@@ -43,7 +43,8 @@ from mindroom.reply_presentation import (
     TEAM_PROGRESS_PLACEHOLDER,
     clean_partial_reply_text,
 )
-from mindroom.streaming import _INTERRUPTED_RESPONSE_NOTE, _PROGRESS_PLACEHOLDER
+from mindroom.reply_presentation import INTERRUPTED_RESPONSE_NOTE as _INTERRUPTED_RESPONSE_NOTE
+from mindroom.reply_presentation import PROGRESS_PLACEHOLDER as _PROGRESS_PLACEHOLDER
 from tests.conftest import (
     bind_runtime_paths,
     build_unseen_context_messages_for_test,
