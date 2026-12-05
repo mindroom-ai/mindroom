@@ -7,12 +7,14 @@ import fcntl
 import json
 import multiprocessing
 import os
+import pwd
 import re
 import shutil
 import subprocess
 import threading
 import time
 import tracemalloc
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -2416,6 +2418,71 @@ class TestPathSafetyHelpers:
         assert parent_root == outside_dir.resolve()
         assert parent_pattern == "*.txt"
 
+    def test_resolve_base_dir_path_expands_tilde_only_when_unrestricted(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Tilde expansion applies only when unrestricted; restricted mode stays confined to base_dir."""
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        alice_home = tmp_path / "alice"
+        base_dir.mkdir()
+        tmp_home.mkdir()
+        alice_home.mkdir()
+        (tmp_home / "secret.txt").write_text("secret\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+        real_getpwnam = pwd.getpwnam
+        monkeypatch.setattr(
+            pwd,
+            "getpwnam",
+            lambda name: SimpleNamespace(pw_dir=str(alice_home)) if name == "alice" else real_getpwnam(name),
+        )
+
+        assert resolve_base_dir_path(base_dir, "~", restrict_to_base_dir=False) == tmp_home.resolve()
+        assert (
+            resolve_base_dir_path(base_dir, "~/secret.txt", restrict_to_base_dir=False)
+            == (tmp_home / "secret.txt").resolve()
+        )
+        assert (
+            resolve_base_dir_path(base_dir, "~alice/notes.txt", restrict_to_base_dir=False)
+            == (alice_home / "notes.txt").resolve()
+        )
+        assert (
+            resolve_base_dir_path(base_dir, "~mindroom-no-such-user.md", restrict_to_base_dir=False)
+            == (base_dir / "~mindroom-no-such-user.md").resolve()
+        )
+        assert (
+            resolve_base_dir_path(base_dir, "./~/literal.txt", restrict_to_base_dir=False)
+            == (base_dir / "~" / "literal.txt").resolve()
+        )
+
+        assert (
+            resolve_base_dir_path(base_dir, "~/secret.txt", restrict_to_base_dir=True)
+            == (base_dir / "~" / "secret.txt").resolve()
+        )
+        assert (
+            resolve_base_dir_path(base_dir, "~alice/notes.txt", restrict_to_base_dir=True)
+            == (base_dir / "~alice" / "notes.txt").resolve()
+        )
+
+    def test_split_search_pattern_expands_tilde_patterns(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Glob-root splitting expands leading ~ without misparsing glob characters in HOME."""
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home[1]"
+        (tmp_home / "sub").mkdir(parents=True)
+        base_dir.mkdir()
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        assert split_search_pattern(base_dir, "~/sub/*.txt") == ((tmp_home / "sub").resolve(), "*.txt")
+        assert split_search_pattern(base_dir, "~/*.txt") == (tmp_home.resolve(), "*.txt")
+        assert split_search_pattern(base_dir, "./~/sub/*.txt") == ((base_dir / "~" / "sub").resolve(), "*.txt")
+        assert split_search_pattern(base_dir, "~*.txt") == (base_dir.resolve(), "~*.txt")
+
 
 class TestFilesystemToolsFileAccess:
     """Tests for the coding tool's agent file_access mode."""
@@ -2556,6 +2623,103 @@ class TestFilesystemToolsFileAccess:
 
         assert str(outside_file) in find_result
         assert f"{outside_file}:1:needle" in grep_result
+
+    @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
+    def test_unrestricted_expands_tilde_across_file_operations(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ripgrep: bool,
+    ) -> None:
+        """Unrestricted file tools expand ~/... consistently across read, write, edit, delete, ls, find, and grep."""
+        _use_ripgrep(monkeypatch, ripgrep)
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        base_dir.mkdir()
+        (tmp_home / "sub").mkdir(parents=True)
+        notes = tmp_home / "notes.txt"
+        notes.write_text("hello home\n")
+        match_file = tmp_home / "sub" / "match.py"
+        match_file.write_text("needle = 1\n")
+        obsolete = tmp_home / "obsolete.txt"
+        obsolete.write_text("bye\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access="unrestricted", enable_delete_file=True)
+
+        assert "hello home" in tools.read_file("~/notes.txt")
+        assert "Wrote" in tools.write_file("~/created/out.txt", "created\n")
+        assert (tmp_home / "created" / "out.txt").read_text() == "created\n"
+        assert tools.edit_file("~/notes.txt", _one("hello home", "updated home")).startswith("Applied 1 edit")
+        assert notes.read_text() == "updated home\n"
+        assert tools.delete_file("~/obsolete.txt") == "Deleted ~/obsolete.txt"
+        assert not obsolete.exists()
+        assert "notes.txt" in tools.ls("~")
+        assert "match.py" in tools.ls("~/sub")
+        assert str(match_file) in tools.find_files("*.py", path="~/sub")
+        assert str(match_file) in tools.find_files("~/sub/*.py")
+        assert str(match_file) in tools.find_files("~/sub/**/*.py")
+        assert f"{match_file}:1:needle = 1" in tools.grep("needle", path="~/sub")
+        assert f"{match_file}:1:needle = 1" in tools.grep("needle", path="~/sub/match.py")
+        assert f"{match_file}:1:needle = 1" in tools.grep("needle", glob="~/sub/*.py")
+
+    @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
+    def test_workspace_mode_does_not_escape_via_tilde(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ripgrep: bool,
+    ) -> None:
+        """Workspace mode never expands ~/... to host HOME even when files exist there."""
+        _use_ripgrep(monkeypatch, ripgrep)
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        base_dir.mkdir()
+        (tmp_home / "sub").mkdir(parents=True)
+        secret = tmp_home / "secret.txt"
+        secret.write_text("top-secret\n")
+        nested_secret = tmp_home / "sub" / "secret.py"
+        nested_secret.write_text("top-secret\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access="workspace", enable_delete_file=True)
+
+        read_result = tools.read_file("~/secret.txt")
+        assert read_result.startswith("Error:")
+        assert "top-secret" not in read_result
+
+        assert tools.edit_file("~/secret.txt", _one("top-secret", "hacked")).startswith("Error:")
+        assert secret.read_text() == "top-secret\n"
+
+        assert tools.delete_file("~/secret.txt").startswith("Error")
+        assert secret.exists()
+
+        assert tools.ls("~").startswith("Error:")
+        assert tools.ls("~/sub").startswith("Error:")
+        assert str(nested_secret) not in tools.find_files("*.py", path="~/sub")
+        assert str(nested_secret) not in tools.find_files("~/sub/*.py")
+        assert "top-secret" not in tools.grep("top-secret", path="~/sub")
+        assert "top-secret" not in tools.grep("top-secret", path="~/secret.txt")
+        assert "top-secret" not in tools.grep("top-secret", glob="~/sub/*.py")
+
+        tools.write_file("~/secret.txt", "confined\n")
+        assert secret.read_text() == "top-secret\n"
+        assert (base_dir / "~" / "secret.txt").read_text() == "confined\n"
+
+    @pytest.mark.parametrize("file_access", ["workspace", "unrestricted"])
+    def test_literal_tilde_filename_in_workspace_is_readable(
+        self,
+        tmp_path: Path,
+        file_access: FileAccess,
+    ) -> None:
+        """A workspace filename like ~draft.md (not an OS user) does not fail with RuntimeError."""
+        base_dir = tmp_path / "base"
+        base_dir.mkdir()
+        (base_dir / "~draft.md").write_text("draft body\n")
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access=file_access)
+
+        assert "draft body" in tools.read_file("~draft.md")
 
 
 class TestDeleteFile:

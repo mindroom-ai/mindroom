@@ -122,6 +122,27 @@ def test_unrestricted_mode_expands_home(tmp_path: Path, monkeypatch: pytest.Monk
     assert authorized.display_path == str((tmp_path / "notes.txt").resolve())
 
 
+def test_workspace_mode_rejects_tilde_path_outside_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workspace mode refuses ~/... paths pointing outside the workspace."""
+    workspace = tmp_path / "ws"
+    tmp_home = tmp_path / "home"
+    workspace.mkdir()
+    tmp_home.mkdir()
+    (tmp_home / "secret.txt").write_text("secret")
+    monkeypatch.setenv("HOME", str(tmp_home))
+
+    with pytest.raises(ValueError, match="attachment"):
+        resolve_agent_file(
+            "~/secret.txt",
+            workspace_root=workspace,
+            file_access="workspace",
+            field_name="attachment",
+        )
+
+
 def test_both_modes_reject_missing_files_and_directories(tmp_path: Path) -> None:
     """Both modes reject missing paths and directories."""
     workspace = tmp_path / "ws"

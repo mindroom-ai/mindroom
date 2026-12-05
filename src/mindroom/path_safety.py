@@ -113,13 +113,24 @@ def is_within_base_dir(path: Path, base_dir: Path) -> bool:
     return True
 
 
+def expand_user_path(path: str) -> Path:
+    """Expand a leading ``~`` or ``~user``, leaving unknown ``~name`` literals as written."""
+    return Path(os.path.expanduser(path))  # noqa: PTH111 - Path.expanduser raises for an unknown user.
+
+
 def resolve_base_dir_path(base_dir: Path, path: str, restrict_to_base_dir: bool = True) -> Path:
-    """Resolve a path relative to base_dir, optionally preventing traversal."""
-    requested = Path(path)
-    candidate = requested if requested.is_absolute() else base_dir / requested
+    """Resolve a path relative to base_dir, optionally preventing traversal.
+
+    Leading ``~`` / ``~user`` is expanded only when ``restrict_to_base_dir`` is False;
+    workspace-confined callers keep ``~`` literal so it can never escape ``base_dir``.
+    """
     if not restrict_to_base_dir:
+        requested = expand_user_path(path)
+        candidate = requested if requested.is_absolute() else base_dir / requested
         return candidate.resolve()
 
+    requested = Path(path)
+    candidate = requested if requested.is_absolute() else base_dir / requested
     try:
         resolved = resolve_path_within_root(base_dir, requested, symlinks="internal")
     except ValueError:
@@ -138,6 +149,13 @@ def split_search_pattern(base_dir: Path, pattern: str) -> tuple[Path, str]:
     if pattern_path.is_absolute():
         search_root = Path(pattern_path.anchor)
         parts = list(pattern_path.relative_to(search_root).parts)
+    elif (
+        pattern.startswith("~")
+        and pattern_path.parts
+        and (expanded_home := expand_user_path(pattern_path.parts[0])).is_absolute()
+    ):
+        search_root = expanded_home
+        parts = list(pattern_path.parts[1:])
     else:
         search_root = base_dir
         parts = list(pattern_path.parts)

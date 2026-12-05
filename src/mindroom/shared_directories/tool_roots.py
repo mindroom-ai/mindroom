@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from mindroom.path_safety import resolve_tool_base_dir, spell_output_paths
+from mindroom.path_safety import expand_user_path, resolve_tool_base_dir, spell_output_paths
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -62,7 +62,7 @@ def _matching_root(raw_path: object, toolkit: _SharedDirectoryAwareToolkit) -> t
     """Return the shared directory a path names and the path below it."""
     if not isinstance(raw_path, str) or not raw_path:
         return None
-    requested = Path(raw_path).expanduser()
+    requested = expand_user_path(raw_path)
     # Lexical only: the rooted toolkit resolves links itself and refuses any that leave the root.
     candidate = Path(os.path.normpath(requested if requested.is_absolute() else toolkit.base_dir / requested))
     # Paths inside a workspace stay the workspace's; without one, base_dir is only the process working directory,

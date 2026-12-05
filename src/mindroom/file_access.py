@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, BinaryIO
 
 from mindroom.config.resolution import file_access as resolved_file_access
 from mindroom.path_confinement import open_regular_file_within_root, resolve_path_within_root
-from mindroom.path_safety import resolve_base_dir_path, resolve_tool_base_dir, write_resolved_file
+from mindroom.path_safety import expand_user_path, resolve_base_dir_path, resolve_tool_base_dir, write_resolved_file
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -60,14 +60,6 @@ def agent_file_access(config: Config | None, agent_name: str | None) -> FileAcce
     return resolved_file_access(config, agent_name)
 
 
-def _requested_path(raw_path: str) -> Path:
-    """Return one model-supplied path with ``~`` expanded, so reads and writes name the same file.
-
-    A name such as ``~draft.md`` that names no user stays as written.
-    """
-    return Path(os.path.expanduser(raw_path))  # noqa: PTH111 - Path.expanduser raises for an unknown user.
-
-
 def resolve_agent_file(
     raw_path: str,
     *,
@@ -76,7 +68,7 @@ def resolve_agent_file(
     field_name: str,
 ) -> AuthorizedFile:
     """Return the authorized file for one model-supplied path, or raise ``ValueError``."""
-    requested = _requested_path(raw_path)
+    requested = expand_user_path(raw_path)
     if file_access == "unrestricted":
         base = workspace_root if workspace_root is not None else Path.cwd()
         candidate = requested if requested.is_absolute() else base / requested
@@ -117,7 +109,7 @@ def write_agent_file(
     Paths resolve as for reads; any setting but ``unrestricted`` refuses paths outside the workspace and agents
     without one.
     """
-    requested = _requested_path(raw_path)
+    requested = expand_user_path(raw_path)
     restrict = file_access != "unrestricted"
     if restrict and workspace_root is None:
         msg = f"Path '{raw_path}' requires an agent workspace; file_access is 'workspace'."
