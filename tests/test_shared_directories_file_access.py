@@ -95,6 +95,27 @@ def test_file_tool_resolves_relative_paths_that_lead_into_a_share(tmp_path: Path
     assert tool.read_file("../shared_directories/alice/report/summary.md") == _SUMMARY
 
 
+def test_workspace_mode_does_not_expand_tilde_into_shared_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workspace-mode tools keep ~ literal instead of routing ~/... into a shared directory under HOME."""
+    workspace, share, _other = _layout(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tool = _file_tool(workspace, _root(share, writable=True))
+
+    assert tool.read_file(str(share / "summary.md")) == _SUMMARY
+    assert tool.write_file(str(share / "abs.md"), "abs").startswith("Wrote")
+    assert (share / "abs.md").read_text(encoding="utf-8") == "abs"
+
+    assert tool.read_file("~/shared_directories/alice/report/summary.md").startswith("Error:")
+    tool.write_file("~/shared_directories/alice/report/from_tilde.md", "confined")
+    assert not (share / "from_tilde.md").exists()
+    assert (workspace / "~" / "shared_directories" / "alice" / "report" / "from_tilde.md").read_text(
+        encoding="utf-8",
+    ) == "confined"
+
+
 def test_file_tool_refuses_links_out_of_a_share(tmp_path: Path) -> None:
     """A link planted inside a share cannot lead the tool outside it."""
     workspace, share, _other = _layout(tmp_path)

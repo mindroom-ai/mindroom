@@ -106,7 +106,7 @@ async def test_plugin_tool_reads_back_a_home_path_it_wrote(
     file_access: FileAccess,
     outside_written: bool,
 ) -> None:
-    """Writing and reading resolve `~` alike, so a note saved under the home directory reads back from there."""
+    """Writing and reading resolve `~` alike: unrestricted expands HOME, workspace keeps `~` literal."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -116,13 +116,12 @@ async def test_plugin_tool_reads_back_a_home_path_it_wrote(
         await call_entrypoint(save_note, path="~/note.md", text="From home")
         assert (home / "note.md").read_text() == "From home"
         assert await call_entrypoint(read_note, path="~/note.md") == "From home"
+        assert not (workspace / "~").exists()
     else:
-        with pytest.raises(ValueError, match="outside base_dir"):
-            await call_entrypoint(save_note, path="~/note.md", text="From home")
-        with pytest.raises(ValueError, match="inside the agent workspace"):
-            await call_entrypoint(read_note, path="~/note.md")
+        await call_entrypoint(save_note, path="~/note.md", text="From workspace")
+        assert (workspace / "~" / "note.md").read_text() == "From workspace"
+        assert await call_entrypoint(read_note, path="~/note.md") == "From workspace"
         assert not (home / "note.md").exists()
-    assert not (workspace / "~").exists()
 
 
 @pytest.mark.asyncio
