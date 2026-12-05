@@ -191,7 +191,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: assistant, researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nOn a self-copy, system_prompt replaces your role/instructions. Narrow tools (toolkit or toolkit.function), skills, and knowledge as needed; if you list tools, only listed skills and knowledge carry over. Or pass profile for subagents/<name>.md (YAML options, body = system_prompt). Explicit model overrides profile. Follow-ups keep the initial prompt.\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.\nSaved profiles:\n- critic: Finds the biggest risk in a plan.",
+          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: assistant, researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nOn a self-copy, system_prompt replaces your role/instructions. Narrow tools (toolkit or toolkit.function), skills, and knowledge as needed; if you list tools, only listed skills and knowledge carry over. Or pass profile for subagents/<name>.md (YAML options, body = system_prompt). Explicit model overrides profile. Follow-ups keep the initial prompt.\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -234,7 +234,7 @@
               },
               "profile": {
                 "type": "string",
-                "description": "Saved workspace subagents/<name>.md profile (mutually exclusive with system_prompt/tools/skills/knowledge)."
+                "description": "Saved workspace subagents/<name>.md profile (mutually exclusive with system_prompt/tools/skills/knowledge).\nSaved profiles:\n- critic: Finds the biggest risk in a plan."
               },
               "title": {
                 "type": "string",
@@ -412,7 +412,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: assistant, researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nOn a self-copy, system_prompt replaces your role/instructions. Narrow tools (toolkit or toolkit.function), skills, and knowledge as needed; if you list tools, only listed skills and knowledge carry over. Or pass profile for subagents/<name>.md (YAML options, body = system_prompt). Explicit model overrides profile. Follow-ups keep the initial prompt.\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.\nSaved profiles:\n- critic: Finds the biggest risk in a plan.",
+          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: assistant, researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nOn a self-copy, system_prompt replaces your role/instructions. Narrow tools (toolkit or toolkit.function), skills, and knowledge as needed; if you list tools, only listed skills and knowledge carry over. Or pass profile for subagents/<name>.md (YAML options, body = system_prompt). Explicit model overrides profile. Follow-ups keep the initial prompt.\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -455,7 +455,7 @@
               },
               "profile": {
                 "type": "string",
-                "description": "Saved workspace subagents/<name>.md profile (mutually exclusive with system_prompt/tools/skills/knowledge)."
+                "description": "Saved workspace subagents/<name>.md profile (mutually exclusive with system_prompt/tools/skills/knowledge).\nSaved profiles:\n- critic: Finds the biggest risk in a plan."
               },
               "title": {
                 "type": "string",
@@ -663,7 +663,7 @@
         },
         {
           "name": "run_subagent",
-          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: assistant, researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nOn a self-copy, system_prompt replaces your role/instructions. Narrow tools (toolkit or toolkit.function), skills, and knowledge as needed; if you list tools, only listed skills and knowledge carry over. Or pass profile for subagents/<name>.md (YAML options, body = system_prompt). Explicit model overrides profile. Follow-ups keep the initial prompt.\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.\nSaved profiles:\n- critic: Finds the biggest risk in a plan.",
+          "description": "Run one allowed configured agent as a fresh subagent and wait for its result.\nAllowed subagents for this caller: assistant, researcher.\nUse only these agent names. Include full context, constraints, and expected output in task; the child does not inherit this conversation, but keeps its configured tools, workspace, and memory. Selecting your own name starts a fresh copy of yourself (omit/null agent_name also selects you if allowed).\nThe caller waits; this does not create a Matrix thread. Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\nOn a self-copy, system_prompt replaces your role/instructions. Narrow tools (toolkit or toolkit.function), skills, and knowledge as needed; if you list tools, only listed skills and knowledge carry over. Or pass profile for subagents/<name>.md (YAML options, body = system_prompt). Explicit model overrides profile. Follow-ups keep the initial prompt.\nIn Matrix, approval-required child tools pause for the user's approval before continuing. Returns the child's answer, stable subagent ID, and child-scoped audit reference.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -706,7 +706,7 @@
               },
               "profile": {
                 "type": "string",
-                "description": "Saved workspace subagents/<name>.md profile (mutually exclusive with system_prompt/tools/skills/knowledge)."
+                "description": "Saved workspace subagents/<name>.md profile (mutually exclusive with system_prompt/tools/skills/knowledge).\nSaved profiles:\n- critic: Finds the biggest risk in a plan."
               },
               "title": {
                 "type": "string",

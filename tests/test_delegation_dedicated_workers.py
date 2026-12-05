@@ -168,7 +168,7 @@ def test_dedicated_options_are_offered_only_where_they_work(
         & {"dedicated_worker", "resource_profile", "sandbox", "mount_dir", "mount_read_only"}
         == offered
     )
-    assert ("dedicated_worker" in (function.description or "")) == bool(offered)
+    assert "dedicated_worker" not in (function.description or "")
 
 
 @pytest.mark.usefixtures("no_idle_cleanup")

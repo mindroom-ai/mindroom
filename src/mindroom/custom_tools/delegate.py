@@ -147,6 +147,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
         properties = {name: value for name, value in function.parameters["properties"].items() if name not in hidden}
         model = properties["model"]
         properties["model"] = {**model, "description": f"{model['description']} {self._model_catalog()}"}
+        if self._authoring and (listing := render_profile_listing(list_profiles(self._workspace_root))):
+            profile = properties["profile"]
+            properties["profile"] = {**profile, "description": f"{profile['description']}\nSaved profiles:\n{listing}"}
         # Models always name the run with a string; only a call without one, such as one stored before it, runs untitled.
         properties["title"] = {"type": "string", "description": properties["title"]["description"]}
         parameters = closed_parameters(self.run_subagent, {**function.parameters, "properties": properties})
@@ -218,30 +221,9 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             f"{'This' if background else 'The caller waits; this'} does not create a Matrix thread. "
             "Use continue_subagent(subagent_id) for follow-ups (keeps model and mode).\n"
             f"{minimal_guidance}"
-            f"{self._dedicated_worker_guidance()}"
             f"{self._authoring_guidance()}"
             "In Matrix, approval-required child tools pause for the user's approval before continuing. "
             "Returns the child's answer, stable subagent ID, and child-scoped audit reference."
-            f"{self._profile_listing() if self._authoring else ''}"
-        )
-
-    def _dedicated_worker_guidance(self) -> str:
-        if not self._dedicated_workers:
-            return ""
-        profiles = " Set resource_profile (small/standard/large) to size it." if self._resource_profiles else ""
-        minimal_sandbox = " (or Bash-only with minimal=true)" if self._offers_minimal() else ""
-        sandbox = (
-            " Set sandbox=true (or mount_dir with optional mount_read_only=true on a self-copy) to isolate the child "
-            f"with only shell/filesystem{minimal_sandbox}, no credentials, memory, skills, knowledge, "
-            "or workspace outside mount_dir."
-            if self._sandbox_workers
-            else ""
-        )
-        return (
-            "Dedicated worker: set dedicated_worker=true to run shell/file/python/worker tools in an isolated worker "
-            "(avoids sharing with you or sibling subagents; same workspace; first call waits for startup; excludes "
-            f"packages installed in the shared worker).{profiles}{sandbox} Follow-ups reuse it until idle-timeout "
-            "expiry, then start a clean one.\n"
         )
 
     def _authoring_guidance(self) -> str:
@@ -254,10 +236,6 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             "knowledge carry over. Or pass profile for subagents/<name>.md (YAML options, body = system_prompt). "
             f"Explicit model{minimal} overrides profile. Follow-ups keep the initial prompt.\n"
         )
-
-    def _profile_listing(self) -> str:
-        listing = render_profile_listing(list_profiles(self._workspace_root))
-        return f"\nSaved profiles:\n{listing}" if listing else ""
 
     async def run_subagent(
         self,
@@ -295,9 +273,12 @@ class DelegateTools(Toolkit, ManagedJobToolkit):
             skills: Subset of your skills (omit keeps all only if tools is also omitted).
             knowledge: Subset of your knowledge base IDs (omit keeps all only if tools is also omitted).
             profile: Saved workspace subagents/<name>.md profile (mutually exclusive with system_prompt/tools/skills/knowledge).
-            dedicated_worker: Run worker tools in an isolated worker for parallel/heavy work (implied by sandbox).
-            resource_profile: Worker size: small, standard, or large (omit for default).
-            sandbox: Run in an isolated Kubernetes sandbox pod with only shell/filesystem and no credentials, memory, skills, or knowledge.
+            dedicated_worker: For parallel or heavy work, run shell, file, Python, and other worker tools in a worker
+                not shared with the parent or siblings. Uses the same workspace but not packages installed in the
+                shared worker. First call waits for startup. Follow-ups reuse it until idle timeout, then start clean.
+            resource_profile: Dedicated worker size: small, standard, or large (omit for default).
+            sandbox: Run in an isolated Kubernetes pod with only shell/filesystem and no credentials, memory, skills,
+                knowledge, or workspace outside mount_dir. Implies dedicated_worker=true.
             mount_dir: Workspace-relative subdirectory to mount into the sandbox (self-copy only; implies sandbox=true).
             mount_read_only: Mount mount_dir read-only (requires mount_dir).
             title: 3-6 word task title shown to observers.

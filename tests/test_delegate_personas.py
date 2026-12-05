@@ -252,17 +252,18 @@ def test_persona_parameters_hidden_without_self_delegation(tmp_path: Path, monke
     assert "system_prompt" in toolkit_offers(self_allowed, "run_subagent").description
 
 
-def test_run_subagent_description_lists_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The caller's run_subagent tool, which every model request carries, lists each saved profile and each one to fix."""
+def test_run_subagent_profile_parameter_lists_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The profile parameter lists each saved profile and each one to fix."""
     _write_profile(tmp_path, "critic", _CRITIC)
     _write_profile(tmp_path, "broken", "---\ndescription: D\n---\n\n")
     harness = _Harness(tmp_path, monkeypatch, _config())
 
-    description = toolkit_offers(harness.tools(["leader"]), "run_subagent").description or ""
+    function = toolkit_offers(harness.tools(["leader"]), "run_subagent")
+    description = function.parameters["properties"]["profile"]["description"]
 
     assert "critic: Finds the biggest risk." in description
     assert "broken (invalid: " in description
-    assert "critic" not in (toolkit_offers(harness.tools(["child"]), "run_subagent").description or "")
+    assert "critic" not in (function.description or "")
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,8 +15,10 @@ from mindroom.custom_tools.delegate import DelegateTools
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.thread_models import set_thread_model_override
+from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import agent_workspace_root_path
+from mindroom.workers.runtime import idle_worker_cleanup_owner
 from tests.agent_tool_helpers import toolkit_offers
 from tests.delegation_helpers import (
     _delegate_runtime_context,
@@ -28,6 +31,7 @@ from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - agent_cli_api is a pytest fixture
 from tests.test_delegation_direct_audit import _identity
+from tests.tool_job_helpers import tool_job_runtime
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -152,49 +156,80 @@ async def test_subagent_model_selection(
 
 
 @pytest.mark.usefixtures("agent_cli_api")
-@pytest.mark.parametrize("catalog_size", [1, 48], ids=["small", "large"])
-def test_the_subagent_model_catalog_lives_in_the_model_parameter(
-    tmp_path: Path,
-    catalog_size: int,
-) -> None:
-    """Even a large catalog leaves the delegation guidance intact at Claude Code's description limit."""
+@pytest.mark.asyncio
+async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_path: Path) -> None:
+    """Full Matrix delegation guidance fits Claude Code's limit with all options and large catalogs."""
     reasoning_models = {
         f"reasoning-model-{index:02d}": ModelConfig(
             provider="codex",
             id="gpt-6.2-sol",
             reasoning=ReasoningConfig(levels=["low", "high"], default="low"),
         )
-        for index in range(catalog_size)
+        for index in range(48)
     }
     config = Config(
-        agents={"leader": AgentConfig(display_name="Leader", delegate_to=["leader"], tools=["shell"])},
+        agents={
+            "leader": AgentConfig(
+                display_name="Leader",
+                delegate_to=["leader"],
+                tools=["shell"],
+                dedicated_subagent_workers=True,
+            ),
+        },
         models={
             "default": ModelConfig(provider="openai", id="gpt-6-astra"),
             **reasoning_models,
         },
         defaults=DefaultsConfig(tools=[]),
     )
-    paths = _runtime_paths(tmp_path)
-    tools = DelegateTools(
-        "leader",
-        paths,
-        config,
-        agent_workspace_root_path(paths.storage_root, "leader"),
-        delegation_executor=default_delegation_executor(),
+    paths = replace(
+        _runtime_paths(tmp_path),
+        process_env={
+            "MINDROOM_WORKER_BACKEND": "kubernetes",
+            "MINDROOM_WORKER_CLEANUP_INTERVAL_SECONDS": "30",
+            "MINDROOM_API_KEY": "fake-test-key",
+            "MINDROOM_AGENT_CLI_PRIMARY_URL": "http://primary.test",
+        },
     )
+    workspace = agent_workspace_root_path(paths.storage_root, "leader")
+    profiles = workspace / "subagents"
+    profiles.mkdir(parents=True)
+    for name in ("critic", "verifier"):
+        details = "Checks correctness and clarity. " * 10
+        (profiles / f"{name}.md").write_text(f"---\ndescription: {details}\n---\nReview the work.\n")
 
-    function = toolkit_offers(tools, "run_subagent")
+    runtime = await tool_job_runtime(tmp_path)
+    try:
+        with background_runtime_scope(paths, runtime), idle_worker_cleanup_owner():
+            function = toolkit_offers(
+                DelegateTools("leader", paths, config, workspace, execution_identity=_identity(), calls_as_jobs=True),
+                "run_subagent",
+            )
+    finally:
+        await runtime.shutdown()
     description = function.description
 
     assert description is not None
     assert len(description) <= 2048
-    assert "minimal=true" in description
+    assert "Subagents that support minimal mode: leader." in description
+    assert "background_after" in description
     assert "profile" in description
     assert "system_prompt" in description
     assert "pause for the user's approval" in description
+    assert "stable subagent ID, and child-scoped audit reference" in description
     assert "Available models" not in description
+    assert "Saved profiles" not in description
+    assert "dedicated_worker" not in description
 
-    model_description = function.parameters["properties"]["model"]["description"]
+    properties = function.parameters["properties"]
+    assert {"minimal", "system_prompt", "mount_dir", "mount_read_only"} <= properties.keys()
+    assert "Follow-ups reuse it until idle timeout" in properties["dedicated_worker"]["description"]
+    assert "small, standard, or large" in properties["resource_profile"]["description"]
+    assert "no credentials" in properties["sandbox"]["description"]
+    assert "workspace outside mount_dir" in properties["sandbox"]["description"]
+    assert "critic: Checks correctness" in properties["profile"]["description"]
+    assert "verifier: Checks correctness" in properties["profile"]["description"]
+    model_description = properties["model"]["description"]
     assert "Available models (append @<level> for reasoning effort; * = default): default, " in model_description
     for name in reasoning_models:
         assert f"{name}[*low|high]" in model_description

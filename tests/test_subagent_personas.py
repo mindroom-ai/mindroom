@@ -176,7 +176,7 @@ def test_list_profiles_skips_unsafe_entries(tmp_path: Path) -> None:
 
 
 def test_listing_escapes_planted_filenames(tmp_path: Path) -> None:
-    """A planted filename never puts undecodable bytes or a line break into the run_subagent description."""
+    """A planted filename never puts undecodable bytes or a line break into the profile listing."""
     _profile_file(tmp_path, "critic.md", _CRITIC)
     _profile_file(tmp_path, os.fsdecode(b"\xffnotes.md"), _CRITIC)
     _profile_file(tmp_path, "two\nlines.md", _CRITIC)
@@ -190,7 +190,7 @@ def test_listing_escapes_planted_filenames(tmp_path: Path) -> None:
 
 
 def test_listing_keeps_each_profile_on_one_line(tmp_path: Path) -> None:
-    """A multi-line description cannot add a fake entry to the run_subagent description."""
+    """A multi-line description cannot add a fake entry to the profile listing."""
     _profile_file(tmp_path, "critic.md", '---\ndescription: "Finds risk.\\n- injected: fake profile"\n---\nBody\n')
 
     listing = render_profile_listing(list_profiles(tmp_path))
