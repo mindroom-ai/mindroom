@@ -66,7 +66,9 @@ _CALLER_ABSENT_TIMEOUT_S = 60.0
 _VACATED_ROSTER_ABSENT_TIMEOUT_S = 2.0
 _AUDIO_SAMPLE_RATE = 24_000
 _AUDIO_CHANNELS = 1
-_AUDIO_FRAME_SIZE_MS = 50
+_AUDIO_FRAME_SIZE_MS = 20
+#: Keep at most 500 ms of recent microphone audio if Live stalls.
+_LIVE_INPUT_MAX_BUFFERED_MS = 500
 _CALL_TURN_CORRELATION_KEY = "mindroom_call_turn_id"
 #: GPT-Live streams speech in real time, on average slightly slower, so the
 #: output would hold almost nothing when the next 100 ms delta arrives. Each
@@ -233,8 +235,7 @@ class _AuthorizedParticipantAudioInput:
                 sample_rate=_AUDIO_SAMPLE_RATE,
                 num_channels=_AUDIO_CHANNELS,
                 frame_size_ms=_AUDIO_FRAME_SIZE_MS,
-                # Keep at most 500 ms of recent microphone audio if Live stalls.
-                capacity=10 if self._continuous_audio else 0,
+                capacity=_LIVE_INPUT_MAX_BUFFERED_MS // _AUDIO_FRAME_SIZE_MS if self._continuous_audio else 0,
             ),
             participant_identity,
         )
