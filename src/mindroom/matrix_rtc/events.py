@@ -92,7 +92,6 @@ def build_membership_content(
     livekit_service_url: str,
     expires_ms: int,
     created_ts: int | None = None,
-    intent: str = "audio",
 ) -> dict[str, Any]:
     """Build ``org.matrix.msc3401.call.member`` content for a room-scoped call."""
     content: dict[str, Any] = {
@@ -102,7 +101,7 @@ def build_membership_content(
         "device_id": device_id,
         "membershipID": f"{user_id}:{device_id}",
         "expires": expires_ms,
-        "m.call.intent": intent,
+        "m.call.intent": "audio",
         "focus_active": {"type": "livekit", "focus_selection": "oldest_membership"},
         "foci_preferred": [{"type": "livekit", "livekit_service_url": livekit_service_url}],
     }

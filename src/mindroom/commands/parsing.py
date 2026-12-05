@@ -102,38 +102,24 @@ _COMPACT_COMMAND_DOC_OVERRIDES = {
 }
 
 
-def _format_command_entry(syntax: str, description: str, *, format_code: bool = False, bullet: str = "-") -> str:
-    command = f"`{syntax}`" if format_code else syntax
-    return f"{bullet} {command} - {description}"
+def _format_command_entry(syntax: str, description: str, *, bullet: str) -> str:
+    return f"{bullet} `{syntax}` - {description}"
 
 
-def _get_command_entries(format_code: bool = False) -> list[str]:
-    """Get command entries as a list of formatted strings.
-
-    Args:
-        format_code: If True, wrap commands in backticks for markdown
-
-    Returns:
-        List of formatted command strings
-
-    """
+def _get_command_entries() -> list[str]:
+    """Get command entries as a list of formatted strings."""
     return [
-        _format_command_entry(*_COMMAND_DOCS[cmd_type], format_code=format_code)
+        _format_command_entry(*_COMMAND_DOCS[cmd_type], bullet="-")
         for cmd_type in CommandType
         if cmd_type in _COMMAND_DOCS and cmd_type != CommandType.UNKNOWN
     ]
 
 
-def get_compact_command_entries(
-    command_types: tuple[CommandType, ...] | None = None,
-    *,
-    format_code: bool = False,
-) -> list[str]:
+def get_compact_command_entries(command_types: tuple[CommandType, ...] | None = None) -> list[str]:
     """Get compact command entries for welcome and other short command lists."""
     return [
         _format_command_entry(
             *_COMPACT_COMMAND_DOC_OVERRIDES.get(cmd_type, _COMMAND_DOCS[cmd_type]),
-            format_code=format_code,
             bullet="\u2022",
         )
         for cmd_type in (command_types or _WELCOME_COMMAND_TYPES)
@@ -546,7 +532,7 @@ you interrupt it, or a normal run limit stops it. Normal tool approvals still ap
 Use a mention as you would for any other message. Only messages you write can start a goal.
 Send `/goal` alone for usage guidance, then edit it to add your task."""
 
-    commands_text = "\n".join(_get_command_entries(format_code=True))
+    commands_text = "\n".join(_get_command_entries())
 
     return f"""**Available Commands**
 

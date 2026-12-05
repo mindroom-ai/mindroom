@@ -243,7 +243,6 @@ async def compact_scope_history(
     complete: Callable[[CompactionOutcome], Awaitable[CompactionOutcome]] | None = None,
     model: ModelProvider,
     fork: SummaryFork | None = None,
-    fork_only: bool = False,
     kind: CompactionKind = "pre_reply",
     require_unmodified_tail: bool = False,
 ) -> CompactionOutcome | None:
@@ -257,7 +256,7 @@ async def compact_scope_history(
     scope = owner_scope(session)
     history_settings = summarizer.history_settings
     visible_runs = scope_visible_runs(session)
-    fork_only = fork_only or kind == "idle"
+    fork_only = kind == "idle"
     if not visible_runs or (fork_only and fork is None):
         return None
     if kind == "idle":

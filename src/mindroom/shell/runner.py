@@ -274,8 +274,11 @@ class ActiveCommand:
             self.spill.close()
             self.spill = None
 
-    async def _drain_readers(self, *, grace_seconds: float = POST_EXIT_READER_GRACE_SECONDS) -> None:
-        done, pending = await asyncio.wait((self.stdout_reader, self.stderr_reader), timeout=grace_seconds)
+    async def _drain_readers(self) -> None:
+        done, pending = await asyncio.wait(
+            (self.stdout_reader, self.stderr_reader),
+            timeout=POST_EXIT_READER_GRACE_SECONDS,
+        )
         try:
             for task in done:
                 await task

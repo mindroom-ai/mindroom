@@ -227,9 +227,6 @@ class _CommandEvent(Protocol):
     def event_id(self) -> str: ...
 
     @property
-    def body(self) -> str: ...
-
-    @property
     def source(self) -> dict[str, Any]: ...
 
 
@@ -332,7 +329,7 @@ def _format_welcome_message(
         welcome_msg += "\n".join(entity_list)
         welcome_msg += "\n\n"
 
-    quick_commands = "\n".join(get_compact_command_entries(format_code=True))
+    quick_commands = "\n".join(get_compact_command_entries())
     welcome_msg += (
         "💬 **How to interact:**\n"
         "• Mention an agent or team with @ to get their attention using its configured alias\n"

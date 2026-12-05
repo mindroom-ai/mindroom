@@ -2887,10 +2887,7 @@ def _synthetic_config(**extra_kwargs: object) -> ModelConfig:
 
 
 @pytest.mark.asyncio
-async def test_synthetic_waits_for_each_chunk_at_the_configured_rate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_synthetic_waits_for_each_chunk_at_the_configured_rate(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each chunk waits for its character count at the configured fixed rate."""
     sleeps: list[float] = []
 
@@ -2899,7 +2896,7 @@ async def test_synthetic_waits_for_each_chunk_at_the_configured_rate(
 
     monkeypatch.setattr(asyncio, "sleep", record_sleep)
     config = _synthetic_config(min_response_chars=10, max_response_chars=10, chunk_chars=4, chars_per_second=2)
-    provider = build_synthetic_provider(config, runtime_paths_for(tmp_path))
+    provider = build_synthetic_provider(config)
 
     _completed([event async for event in provider.stream(_request())])
 
@@ -2907,9 +2904,9 @@ async def test_synthetic_waits_for_each_chunk_at_the_configured_rate(
 
 
 @pytest.mark.asyncio
-async def test_synthetic_times_its_turn_from_its_first_text(tmp_path: Path) -> None:
+async def test_synthetic_times_its_turn_from_its_first_text() -> None:
     """The synthetic model's time to first token runs from the request to its first text, within its duration."""
-    provider = build_synthetic_provider(_synthetic_config(chars_per_second=0), runtime_paths_for(tmp_path))
+    provider = build_synthetic_provider(_synthetic_config(chars_per_second=0))
 
     metrics = _completed([event async for event in provider.stream(_request())]).message.metrics
 
@@ -2931,16 +2928,15 @@ async def test_synthetic_times_its_turn_from_its_first_text(tmp_path: Path) -> N
 def test_synthetic_rejects_invalid_settings_at_build(
     extra_kwargs: dict[str, object],
     message: str,
-    tmp_path: Path,
 ) -> None:
     """Invalid or unknown generation settings fail before serving any request."""
     with pytest.raises(ValueError, match=message):
-        build_synthetic_provider(_synthetic_config(**extra_kwargs), runtime_paths_for(tmp_path))
+        build_synthetic_provider(_synthetic_config(**extra_kwargs))
 
 
-def test_synthetic_ignores_an_api_key(tmp_path: Path) -> None:
+def test_synthetic_ignores_an_api_key() -> None:
     """A key the shared credential flow adds to every model does not break the synthetic model."""
-    provider = build_synthetic_provider(_synthetic_config(api_key="unused", seed=4), runtime_paths_for(tmp_path))
+    provider = build_synthetic_provider(_synthetic_config(api_key="unused", seed=4))
 
     assert provider.settings.seed == 4
     assert provider.identity.provider == "Synthetic"

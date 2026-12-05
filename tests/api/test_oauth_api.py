@@ -4710,7 +4710,6 @@ async def test_callback_saves_exchanged_credentials_before_propagating_cancellat
         execution_identity=None,
     )
     pending = _PendingOAuthState(
-        browser_user_required=True,
         agent_name=None,
         execution_scope_override_provided=False,
         execution_scope_override=None,
@@ -4790,7 +4789,6 @@ async def test_callback_finishes_target_verification_after_state_consumption_bef
         execution_identity=None,
     )
     pending = _PendingOAuthState(
-        browser_user_required=True,
         agent_name=None,
         execution_scope_override_provided=False,
         execution_scope_override=None,

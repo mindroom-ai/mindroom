@@ -789,13 +789,12 @@ async def add_room_to_space(
     room_id: str,
     via_server_name: str,
     *,
-    suggested: bool = True,
     snapshot: RoomStateSnapshot | None = None,
 ) -> bool:
     """Ensure a room is linked as a child of a root Space."""
     desired_content = {
         "via": [via_server_name],
-        "suggested": suggested,
+        "suggested": True,
     }
 
     current_response = await read_state_event(client, space_id, "m.space.child", room_id, snapshot=snapshot)

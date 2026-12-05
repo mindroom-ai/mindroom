@@ -118,16 +118,9 @@ def configured_bot_user_ids_for_room(
     config: Config,
     room_id: str,
     runtime_paths: RuntimePaths,
-    *,
-    room_aliases: Iterable[str] = (),
 ) -> set[str]:
     """Return bot Matrix user IDs configured for one Matrix room."""
-    configured_names = configured_routable_entity_names_for_room(
-        config,
-        room_id,
-        runtime_paths,
-        room_aliases=room_aliases,
-    )
+    configured_names = configured_routable_entity_names_for_room(config, room_id, runtime_paths)
     if not configured_names:
         return set()
     config_ids = entity_identity_registry(config, runtime_paths).current_ids
@@ -138,11 +131,9 @@ def is_configured_room(
     config: Config,
     room_id: str,
     runtime_paths: RuntimePaths,
-    *,
-    room_aliases: Iterable[str] = (),
 ) -> bool:
     """Return whether one Matrix room is present in the configured room set."""
-    return bool(_configured_refs_naming_room(config, room_id, runtime_paths, room_aliases=room_aliases))
+    return bool(_configured_refs_naming_room(config, room_id, runtime_paths))
 
 
 def configured_routable_entity_names_for_room(

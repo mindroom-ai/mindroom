@@ -437,9 +437,9 @@ class _NativeDesktopHost:
                         config = replace(config, files=previous.files, shell=previous.shell)
                     else:
                         config = config.with_canonical_new_roots(previous.files.roots if previous else ())
-                for entry in config.controllers:
+                if config.controllers:
                     try:
-                        check_controller_binding(slot.runtime_paths.storage_root, entry.controller)
+                        check_controller_binding(slot.runtime_paths.storage_root)
                     except DesktopCommandJournalError as exc:
                         raise NativeProtocolError("invalid_request", str(exc)) from exc
                 expected_revision = _required_int(parameters, "expected_revision", minimum=0)
@@ -488,7 +488,7 @@ class _NativeDesktopHost:
                     },
                 )
                 try:
-                    check_controller_binding(slot.runtime_paths.storage_root, entry.controller)
+                    check_controller_binding(slot.runtime_paths.storage_root)
                 except DesktopCommandJournalError as exc:
                     raise NativeProtocolError("invalid_request", str(exc)) from exc
                 current = slot.config

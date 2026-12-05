@@ -3587,7 +3587,7 @@ def install_send_response_mock(bot: RuntimeBot, send_response: AsyncMock) -> Non
         event_id = await send_response(
             target=request.target,
             response_text=request.response_text,
-            skip_mentions=request.skip_mentions,
+            skip_mentions=False,
             tool_trace=request.tool_trace,
             extra_content=request.extra_content,
         )

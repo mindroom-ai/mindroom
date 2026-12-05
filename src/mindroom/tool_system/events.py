@@ -11,9 +11,6 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mindroom.constants import (
-    DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS,
-    DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS,
-    DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS,
     DEFAULT_TOOL_TRACE_PREVIEW_LIMITS,
     DURABLE_DELIVERY_ID_KEY,
     MAX_TOOL_TRACE_PREVIEW_CHARS,
@@ -81,9 +78,6 @@ _MARKED_TEXT_VERSION = 2
 # The text of a streaming reply of calls alone, whose version-3 trace says so with ``placeholder_body``.
 _PLACEHOLDER_BODY = "Thinking..."
 
-_MAX_TOOL_ARGS_PREVIEW_CHARS = DEFAULT_MAX_TOOL_ARGS_PREVIEW_CHARS
-_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS = DEFAULT_MAX_TOOL_ARG_VALUE_PREVIEW_CHARS
-_MAX_TOOL_RESULT_DISPLAY_CHARS = DEFAULT_MAX_TOOL_RESULT_DISPLAY_CHARS
 _TRUNCATABLE_RESULT_ITEM_FIELDS = frozenset({"body_preview"})
 # The bounded redactor uses its logging suffix; trace previews use a single ellipsis instead.
 _REDACTION_TRUNCATION_SUFFIX = "... [truncated]"

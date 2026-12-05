@@ -316,7 +316,6 @@ async def _call_cdp_function(
     arguments: list[dict[str, Any]] | None = None,
     await_promise: bool = False,
     user_gesture: bool = False,
-    timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
 ) -> Any:  # noqa: ANN401 - JS return value
     payload: dict[str, Any] = {
         "objectId": object_id,
@@ -328,7 +327,7 @@ async def _call_cdp_function(
         payload["userGesture"] = True
     if arguments is not None:
         payload["arguments"] = arguments
-    response = await _cdp_send(cdp, "Runtime.callFunctionOn", payload, timeout_s=timeout_s)
+    response = await _cdp_send(cdp, "Runtime.callFunctionOn", payload)
     if "exceptionDetails" in response:
         details = response["exceptionDetails"]
         exc_obj = details.get("exception") if isinstance(details, dict) else None
@@ -375,15 +374,13 @@ async def _scroll_node_into_view(
     cdp: CDPSession,
     backend_node_id: int,
     oopif_frame: Frame | None,
-    *,
-    timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS,
 ) -> None:
     if oopif_frame is not None:
         for ancestor in reversed(_oopif_frame_chain(oopif_frame)):
             with suppress_pointer_preparation_errors():
-                fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
+                fe = await asyncio.wait_for(ancestor.frame_element(), timeout=CDP_ACTION_TIMEOUT_SECONDS)
                 try:
-                    await scroll_into_view_safe(fe, timeout_s=timeout_s)
+                    await scroll_into_view_safe(fe, timeout_s=CDP_ACTION_TIMEOUT_SECONDS)
                 finally:
                     with suppress(Exception):
                         await fe.dispose()
@@ -398,21 +395,24 @@ async def _sync_oopif_paint(page: Page) -> None:
             await asyncio.wait_for(page.evaluate(_SYNC_PAINT_FRAME_JS), timeout=_OOPIF_PAINT_SYNC_TIMEOUT_SECONDS)
 
 
-async def _oopif_offset(frame: Frame, *, timeout_s: float = CDP_ACTION_TIMEOUT_SECONDS) -> tuple[float, float]:
+async def _oopif_offset(frame: Frame) -> tuple[float, float]:
     """Return ``frame``'s live main-viewport content-box origin (accounting for borders, padding, and nesting)."""
     total_x = total_y = 0.0
     for ancestor in _oopif_frame_chain(frame):
         with suppress(Exception):
-            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=timeout_s)
+            fe = await asyncio.wait_for(ancestor.frame_element(), timeout=CDP_ACTION_TIMEOUT_SECONDS)
             try:
                 origin: Any = None
                 with suppress(Exception):
-                    origin = await asyncio.wait_for(fe.evaluate(_IFRAME_CONTENT_BOX_ORIGIN_JS), timeout=timeout_s)
+                    origin = await asyncio.wait_for(
+                        fe.evaluate(_IFRAME_CONTENT_BOX_ORIGIN_JS),
+                        timeout=CDP_ACTION_TIMEOUT_SECONDS,
+                    )
                 if isinstance(origin, list | tuple) and len(origin) >= 2:
                     total_x += float(origin[0])
                     total_y += float(origin[1])
                     continue
-                box = await asyncio.wait_for(fe.bounding_box(), timeout=timeout_s)
+                box = await asyncio.wait_for(fe.bounding_box(), timeout=CDP_ACTION_TIMEOUT_SECONDS)
                 if isinstance(box, dict):
                     return total_x + float(box.get("x", 0.0)), total_y + float(box.get("y", 0.0))
             finally:

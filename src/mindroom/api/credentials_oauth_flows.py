@@ -40,7 +40,6 @@ class _PendingOAuthState:
     `group_members` holds one credential target per member of a consent group sign-in, empty for any other flow.
     """
 
-    browser_user_required: bool
     agent_name: str | None
     execution_scope_override_provided: bool
     execution_scope_override: WorkerScope | None
@@ -177,7 +176,6 @@ def consume_pending_oauth_request(request: Request, service: str, state: str) ->
     token_url = data.get("token_url")
     credential_service = data.get("credential_service")
     return _PendingOAuthState(
-        browser_user_required=browser_user_required,
         agent_name=agent_name if isinstance(agent_name, str) and agent_name else None,
         execution_scope_override_provided=data.get("execution_scope_override_provided") is True,
         execution_scope_override=cast("WorkerScope | None", execution_scope_override),

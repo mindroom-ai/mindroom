@@ -518,7 +518,6 @@ class FinalDeliveryRequest:  # noqa: D101
     response_text: str = ""
     tool_trace: list[ToolTraceEntry] | None = None
     extra_content: dict[str, Any] | None = None
-    skip_mentions: bool = False
     live_checkpoint: Mapping[str, Any] | None = None
     hidden_tool_trace: tuple[ToolTraceEntry, ...] = ()
     stream_completion: StreamCompletion | None = None
@@ -2208,7 +2207,6 @@ class DeliveryGateway:
                 tool_trace=list(answer.trace) or None,
                 extra_content={**extra_content, **prompt_content},
                 event_id=edited_event_id,
-                skip_mentions=request.skip_mentions,
                 delivery_result=result,
             )
         except ReplyWriteRefusedError as refused:

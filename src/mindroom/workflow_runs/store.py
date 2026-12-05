@@ -104,8 +104,6 @@ class UsageSummary:
 class WorkflowRunWorker:
     """Immutable persisted spec of one named shell worker admitted for a workflow run."""
 
-    run_id: str
-    worker_name: str
     owner_scope: str
     workspace_root: str
     resource_profile: str | None
@@ -663,8 +661,6 @@ class WorkflowRunStore:
             if existing is not None:
                 return existing
             created = WorkflowRunWorker(
-                run_id,
-                worker_name,
                 owner_scope,
                 workspace_root,
                 resource_profile,
@@ -1134,7 +1130,7 @@ _SCHEMA_STATEMENTS = (
 
 def _select_run_worker(connection: sqlite3.Connection, run_id: str, worker_name: str) -> WorkflowRunWorker | None:
     row = connection.execute(
-        "SELECT run_id, worker_name, owner_scope, workspace_root, resource_profile, sandbox_json, created_at "
+        "SELECT owner_scope, workspace_root, resource_profile, sandbox_json, created_at "
         "FROM workflow_run_workers WHERE run_id = ? AND worker_name = ?",
         (run_id, worker_name),
     ).fetchone()

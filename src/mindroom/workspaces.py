@@ -203,11 +203,6 @@ def validate_workspace_template_dir(template_dir: Path) -> Path:
     )
 
 
-def _iter_workspace_template_entries(template_dir: Path) -> list[tuple[Path, Path]]:
-    """Return template entries in deterministic order without following symlinks."""
-    return iter_local_copy_source_entries(template_dir)
-
-
 def _copy_workspace_template(
     workspace_path: Path,
     *,
@@ -223,7 +218,7 @@ def _copy_workspace_template(
         open_directory_within_root(workspace_path) as workspace_fd,
         open_directory_within_root(resolved_template_dir) as template_fd,
     ):
-        for source_path, relative_path in _iter_workspace_template_entries(resolved_template_dir):
+        for source_path, relative_path in iter_local_copy_source_entries(resolved_template_dir):
             resolve_relative_path_within_root(
                 workspace_path,
                 relative_path,

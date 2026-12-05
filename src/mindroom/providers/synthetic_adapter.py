@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
     from mindroom.config.models import ModelConfig
-    from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelRequest, StreamEvent, TokenCounter
 
 _LOREM = (
@@ -180,9 +179,8 @@ class SyntheticProvider:
             yield event
 
 
-def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> SyntheticProvider:
+def build_provider(model_config: ModelConfig) -> SyntheticProvider:
     """Build the adapter for a ``synthetic`` model config; a configured API key is ignored."""
-    del runtime_paths
     return SyntheticProvider(
         identity=model_identity(model_config),
         capabilities=Capabilities(prompt_cache=configured_prompt_cache_policy(model_config)),

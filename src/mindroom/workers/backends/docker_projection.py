@@ -71,8 +71,8 @@ def _projection_display_name(host_path: Path, *, fallback: str) -> str:
     return _safe_projection_name(host_path.name or fallback)
 
 
-def _projection_hash(raw_value: str, *, length: int = 8) -> str:
-    return hashlib.sha256(raw_value.encode("utf-8")).hexdigest()[:length]
+def _projection_hash(raw_value: str) -> str:
+    return hashlib.sha256(raw_value.encode("utf-8")).hexdigest()[:8]
 
 
 def _projection_path_with_suffix(relative_path: PurePosixPath, *, suffix: str) -> PurePosixPath:

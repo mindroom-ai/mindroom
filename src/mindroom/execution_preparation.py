@@ -49,7 +49,6 @@ from mindroom.history.types import NO_STORED_HISTORY
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest
-from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.prompting import strip_user_turn_time_prefix
@@ -97,8 +96,6 @@ __all__ = [
     "render_prepared_messages_text",
     "transient_turn_messages",
 ]
-
-logger = get_logger(__name__)
 
 _NO_MEMBER_DISPLAY_NAMES: Mapping[str, str] = MappingProxyType({})
 
