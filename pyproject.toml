@@ -533,7 +533,7 @@ dev = [
   "markdown-gfm-admonition",
   "pre-commit>=4.2",
   "pre-commit-uv>=4.1.4",
-  "privata>=0.9.2",
+  "privata>=0.10.0",
   "pytest>=8.4.1",
   "pytest-asyncio>=1.1",
   "pytest-cov>=6.2.1",
@@ -678,6 +678,9 @@ ignore_decorators = [ "@register_tool_with_metadata" ]
 min_confidence = 60
 sort_by_size = true
 
+[tool.pyproject-fmt]
+keep_full_version = true
+
 [tool.ty.environment]
 python-version = "3.13"
 # Mock patterns cause many false positives in tests (e.g., mock.call_args
@@ -737,3 +740,42 @@ exclude_lines = [
   "if __name__ == .__main__.:",
 ]
 exclude_also = [ '^\s*\.\.\.$' ]
+
+[tool.privata.allow-reexports]
+"mindroom.headless" = [
+  "HeadlessConfigError",
+  "validate_config",
+]
+"mindroom.hooks" = [
+  "AfterResponseContext",
+  "CancelledResponseContext",
+  "CancelledResponseInfo",
+  "EnrichmentItem",
+  "HookBindings",
+  "HookRegistry",
+  "HookRegistryState",
+  "MessageEnrichContext",
+  "MessageEnvelope",
+  "ResponseResult",
+  "SenderKind",
+  "SystemEnrichContext",
+  "ToolAfterCallContext",
+  "ToolResultTransformContext",
+  "TurnIntent",
+  "TurnOrigin",
+  "TurnTrust",
+  "emit",
+  "hook",
+]
+"mindroom.memory" = [
+  "refresh_agent_memory_search",
+  "write_scope_markdown_file",
+]
+"mindroom.plugin_api" = "*"
+"mindroom.plugin_http" = [
+  "AgentWorkspace",
+  "RoomHistory",
+  "TerminalError",
+  "WorkerRelay",
+  "WorkerTerminals",
+]

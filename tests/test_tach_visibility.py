@@ -6,6 +6,7 @@ A grant to a declared module whose `depends_on` lacks the granting module pre-ap
 because `exact = true` keeps every `depends_on` list equal to the module's runtime imports.
 This test fails on both, so a module's `visibility` list names exactly the declared modules that import it.
 Tach likewise ignores an `[[interfaces]]` block whose `from` names an undeclared module, so the tests also require a declared one.
+Stale literal `expose` entries are checked by `privata --no-reexports`.
 """
 
 from __future__ import annotations
@@ -13,14 +14,6 @@ from __future__ import annotations
 import ast
 import tomllib
 from pathlib import Path
-
-from tests.reexport_ratchet_helpers import (
-    listed_reexports,
-    mindroom_sources,
-    module_bindings,
-    module_scope,
-    source_package,
-)
 
 TACH_CONFIG = Path(__file__).resolve().parents[1] / "tach.toml"
 REPO_ROOT = TACH_CONFIG.parent
@@ -123,26 +116,6 @@ def test_interfaces_name_only_declared_modules() -> None:
     declared = {module["path"] for module in config["modules"]}
     undeclared = sorted({path for interface in config["interfaces"] for path in interface["from"]} - declared)
     assert undeclared == [], "Each interface must name a declared module; delete or redeclare these blocks"
-
-
-def test_literal_interfaces_name_definitions_or_exports() -> None:
-    """Tach permits stale expose entries when no importer names them; check bare symbol names here."""
-    config = tomllib.loads(TACH_CONFIG.read_text(encoding="utf-8"))
-    sources = mindroom_sources(MINDROOM_SOURCE)
-    stale = []
-    for interface in config["interfaces"]:
-        for module in interface["from"]:
-            source = sources[module]
-            package = source_package(source, MINDROOM_SOURCE)
-            nodes = module_scope(ast.parse(source.read_bytes(), filename=str(source)))
-            defined, _ = module_bindings(nodes, sources, package)
-            exports = listed_reexports(nodes, str(source), sources, package)
-            stale.extend(
-                f"{module}.{name}"
-                for name in interface["expose"]
-                if name.isidentifier() and name not in defined | exports and f"{module}.{name}" not in sources
-            )
-    assert not stale, f"Remove stale literal Tach interface entries: {sorted(stale)}"
 
 
 def _strongly_connected_components(graph: dict[str, list[str]]) -> list[list[str]]:

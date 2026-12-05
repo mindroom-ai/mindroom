@@ -106,9 +106,9 @@ repos:
 
       - id: privata
         name: Enforce module privacy
-        entry: privata --methods --require-all .
+        entry: privata --methods --require-all --no-reexports .
         language: python
-        additional_dependencies: ["privata==0.9.2"]
+        additional_dependencies: ["privata==0.10.0"]
         pass_filenames: false
 
       - id: check-commit-attribution

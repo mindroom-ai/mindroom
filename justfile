@@ -269,7 +269,7 @@ test-minimal-agent-worker-smoke image evidence_dir:
 
 # Check for public symbols that should be private
 check-module-privacy:
-    uv run privata --methods --require-all .
+    uv run privata --methods --require-all --no-reexports .
 
 #############################
 # Developer-friendly aliases
