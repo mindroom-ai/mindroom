@@ -22,6 +22,7 @@ from mindroom.desktop.accessibility import (
     CHROMIUM_APP_IDS,
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
+    AccessibilityBlockingSheetError,
     AccessibilityError,
     AccessibilityWindowChangedError,
     BoundedBackoff,
@@ -1328,7 +1329,11 @@ class DesktopBridge:
         ) as exc:
             if isinstance(exc, AccessibilityError):
                 self._invalidate_app_diff_bases_for_command(command)
-            return self._error_response(command, self._with_shell_hint(str(exc)))
+            return (
+                self._blocking_sheet_response(command, exc)
+                if isinstance(exc, AccessibilityBlockingSheetError)
+                else self._error_response(command, self._with_shell_hint(str(exc)))
+            )
         except Exception:
             logger.exception(
                 "desktop_command_execution_failed",
@@ -2034,7 +2039,13 @@ class DesktopBridge:
         with self._active_control_scope(controller_key):
             try:
                 if command.action in DESKTOP_SEMANTIC_CONTROL_ACTIONS:
-                    await execute_semantic_control(provider, command, app_id=app_id, state_id=state_id)
+                    await execute_semantic_control(
+                        provider,
+                        command,
+                        app_id=app_id,
+                        state_id=state_id,
+                        is_interrupted=self._user_interrupted_event.is_set,
+                    )
                 else:
                     await execute_fallback_control(
                         provider,
@@ -2267,8 +2278,8 @@ class DesktopBridge:
                 and self._is_controller_interrupted(controller_key)
             ):
                 outcome = "unknown"
-                if isinstance(exc, UserInterruptedError) and not exc.input_sent:
-                    outcome = "partial" if had_side_effect else "not_sent"
+                if isinstance(exc, UserInterruptedError):
+                    outcome = "partial" if had_side_effect and not exc.input_sent else exc.action_outcome
                 return self._batch_interrupted_response(
                     command,
                     app_id=app_id,
@@ -2297,6 +2308,7 @@ class DesktopBridge:
                 failed_action=step.action,
                 error=str(exc),
                 pinned_window_id=pinned_window_id,
+                blocking_sheet=exc if isinstance(exc, AccessibilityBlockingSheetError) else None,
             )
         except Exception:
             self._observations.invalidate_diff_bases(app_id)
@@ -2325,15 +2337,14 @@ class DesktopBridge:
         *,
         app_id: str | None = None,
     ) -> DesktopResponse:
-        if not exc.input_sent:
-            return self._user_interrupted_response(command)
-        if app_id is not None:
-            self._observations.invalidate_diff_bases(app_id)
-        else:
-            self._invalidate_app_diff_bases_for_command(command)
+        if exc.input_sent:
+            if app_id is not None:
+                self._observations.invalidate_diff_bases(app_id)
+            else:
+                self._invalidate_app_diff_bases_for_command(command)
         return self._user_interrupted_response(
             command,
-            extra={"action": command.action, "action_outcome": "unknown"},
+            extra={"action": command.action, "action_outcome": exc.action_outcome},
         )
 
     def _batch_step_precheck_error(
@@ -2408,6 +2419,7 @@ class DesktopBridge:
         failed_action: str,
         error: str,
         pinned_window_id: int | None = None,
+        blocking_sheet: AccessibilityBlockingSheetError | None = None,
     ) -> _Execution | DesktopResponse:
         if error == USER_INTERRUPTED_ERROR:
             return self._batch_interrupted_response(
@@ -2418,11 +2430,22 @@ class DesktopBridge:
                 action_outcome="partial" if had_side_effect else "not_sent",
             )
         error_text = self._with_shell_hint(error)
-        if not had_side_effect:
-            return self._error_response(command, error_text)
+        result: dict[str, object] = {"refusal_reason": "blocking_sheet"} if blocking_sheet is not None else {}
+        if not had_side_effect and not (blocking_sheet is not None and blocking_sheet.input_sent):
+            if blocking_sheet is not None:
+                result["action_outcome"] = "not_sent"
+            return self._error_response(command, error_text, result=result)
         self._observations.invalidate_diff_bases(app_id)
         if len(error_text) > _MAX_ERROR_CHARS:
             error_text = f"{error_text[: _MAX_ERROR_CHARS - 3]}..."
+        result.update(
+            action=command.action,
+            action_completed=False,
+            action_outcome="partial",
+            completed_steps=completed_steps,
+            total_steps=total_steps,
+            failed_step={"index": failed_index, "action": failed_action, "error": error_text},
+        )
         skip_follow_up = (
             _is_security_block_error(error)
             or is_protected_app(app_id)
@@ -2437,20 +2460,7 @@ class DesktopBridge:
             )
             return success_response(
                 command,
-                result={
-                    "action": command.action,
-                    "action_completed": False,
-                    "action_outcome": "partial",
-                    "completed_steps": completed_steps,
-                    "total_steps": total_steps,
-                    "failed_step": {
-                        "index": failed_index,
-                        "action": failed_action,
-                        "error": error_text,
-                    },
-                    "follow_up_state": "skipped",
-                    "warning": warning,
-                },
+                result={**result, "follow_up_state": "skipped", "warning": warning},
             )
         warning = (
             f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
@@ -2458,19 +2468,7 @@ class DesktopBridge:
             f"{_BATCH_FOLLOW_UP_ADVICE}"
         )
         return _Execution(
-            {
-                "action": command.action,
-                "action_completed": False,
-                "action_outcome": "partial",
-                "completed_steps": completed_steps,
-                "total_steps": total_steps,
-                "failed_step": {
-                    "index": failed_index,
-                    "action": failed_action,
-                    "error": error_text,
-                },
-                "warning": warning,
-            },
+            {**result, "warning": warning},
             follow_up_app=app_id,
             pinned_window_id=pinned_window_id,
             allow_diff=False,
@@ -3006,6 +3004,7 @@ class DesktopBridge:
                 "action",
                 "action_completed",
                 "action_outcome",
+                "refusal_reason",
                 "elapsed_ms",
                 "completed_steps",
                 "total_steps",
@@ -3097,6 +3096,18 @@ class DesktopBridge:
             allow_diff=allow_diff,
         )
 
+    def _blocking_sheet_response(
+        self,
+        command: DesktopCommand,
+        exc: AccessibilityBlockingSheetError,
+    ) -> DesktopResponse:
+        result: dict[str, object] = {"refusal_reason": "blocking_sheet"}
+        if not exc.input_sent:
+            result["action_outcome"] = "not_sent"
+            return self._error_response(command, str(exc), result=result)
+        result.update(action=command.action, action_completed=False, action_outcome="partial", warning=str(exc))
+        return success_response(command, result=result)
+
     def _unknown_control_response(
         self,
         command: DesktopCommand,
@@ -3182,7 +3193,12 @@ class DesktopBridge:
         )
 
     @staticmethod
-    def _error_response(command: DesktopCommand, error: str) -> DesktopResponse:
+    def _error_response(
+        command: DesktopCommand,
+        error: str,
+        *,
+        result: dict[str, object] | None = None,
+    ) -> DesktopResponse:
         if error == USER_INTERRUPTED_ERROR:
             return DesktopBridge._user_interrupted_response(command)
         if len(error) > _MAX_ERROR_CHARS:
@@ -3192,6 +3208,7 @@ class DesktopBridge:
             session_id=command.session_id,
             ok=False,
             error=error,
+            result=result or {},
         )
 
 

@@ -25,7 +25,8 @@ from mindroom.desktop.accessibility import (
     KeyboardTarget,
 )
 from mindroom.desktop.displays import DisplayGeometry, DisplayMappingError
-from mindroom.desktop.gui_actions import execute_batch_step
+from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control
+from mindroom.desktop.os_safety import UserInterruptedError
 from mindroom.desktop.protocol import DesktopCommand
 from mindroom.desktop.provider import (
     BackgroundClickEffectUnverifiedError,
@@ -38,6 +39,7 @@ from mindroom.desktop.provider import (
     _type_macos_unicode,
     request_macos_desktop_permissions,
 )
+from tests.desktop_helpers import APP_ID, _command
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -100,7 +102,7 @@ class FakePyAutoGui:
         """Return a two-times-density capture."""
         return FakeImage((3024, 1964))
 
-    def click(self, *, x: int, y: int, button: str) -> None:
+    def click(self, *, x: int, y: int, button: str, _pause: bool = True) -> None:
         """Record a logical click."""
         self.calls.append(("click", (x, y, button)))
 
@@ -115,10 +117,6 @@ class FakePyAutoGui:
     def mouseUp(self, *, button: str) -> None:  # noqa: N802
         """Record the corresponding external pointer operation."""
         self.calls.append(("up", button))
-
-    def doubleClick(self, *, x: int, y: int, button: str, interval: float) -> None:  # noqa: N802
-        """Record the corresponding external pointer operation."""
-        self.calls.append(("double_click", (x, y, button, interval)))
 
     def hscroll(self, clicks: int, *, x: int, y: int) -> None:
         """Record the corresponding external pointer operation."""
@@ -154,6 +152,7 @@ class FakeAccessibilityBackend:
     menu_shortcut_result: bool = False
     menu_shortcut_xpc_flags: list[bool] = field(default_factory=list)
     element_bounds: DesktopRect | None = None
+    click_fallback: ElementActionTarget | None = None
     calls: list[tuple[str, object]] = field(default_factory=list)
     keyboard_focus_checks_left: int | None = None
     editor_values: dict[int | None, str] = field(default_factory=dict)
@@ -268,10 +267,33 @@ class FakeAccessibilityBackend:
             allow_xpc_panel=self.allow_xpc_panel,
         )
 
-    def click_element(self, app_id: str, state_id: str, element_index: int) -> ElementActionTarget | None:
-        """Record semantic click and return ``None`` unless overridden."""
+    def click_element(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        *,
+        require_fallback: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> ElementActionTarget | None:
+        """Record semantic click and return the configured fallback, if any."""
+        del require_fallback, is_interrupted
         self.calls.append(("click_element", (app_id, state_id, element_index)))
-        return None
+        return self.click_fallback
+
+    def scroll_element(
+        self,
+        app_id: str,
+        state_id: str,
+        element_index: int,
+        direction: str,
+        pages: int,
+        *,
+        is_interrupted: Callable[[], bool] | None = None,
+    ) -> ElementActionTarget:
+        """Use the wheel fallback in provider tests."""
+        del direction, pages, is_interrupted
+        return self.element_for_action(app_id, state_id, element_index)
 
     def prepare_keyboard(
         self,
@@ -696,15 +718,15 @@ def test_macos_window_capture_binds_process_and_exact_bounds(monkeypatch: pytest
 @pytest.mark.parametrize(
     ("action", "expected"),
     [
-        ("hover", ("move", (100, 649, 0))),
-        ("double_click", ("double_click", (100, 649, "left", 0.1))),
+        ("hover", [("move", (100, 649, 0))]),
+        ("double_click", [("click", (100, 649, "left"))] * 2),
     ],
 )
-def test_extended_pointer_primitives_stay_in_validated_app(action: str, expected: object) -> None:
+def test_extended_pointer_primitives_stay_in_validated_app(action: str, expected: list[object]) -> None:
     """Hover and double click preserve the app-normalized state boundary."""
     provider, pointer, accessibility = _provider()
     getattr(provider, action)(app_id="com.example.Editor", state_id="state-1", x=0, y=1000)
-    assert pointer.calls == [expected]
+    assert pointer.calls == expected
     assert accessibility.calls == [("prepare_fallback", ("com.example.Editor", "state-1"))]
 
 
@@ -849,6 +871,59 @@ def _install_occluded_background_quartz(
     return quartz
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "stop_after", "expected_kinds"),
+    [
+        ("double_click", 2, [8, 4, 5]),  # Esc after the first right-button down still allows its up.
+        ("scroll", 1, [8]),  # A move may have posted, but no wheel event should follow Esc.
+        ("hover", 0, []),
+    ],
+)
+async def test_escape_stops_background_pointer_input_at_safe_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    stop_after: int,
+    expected_kinds: list[int],
+) -> None:
+    """Stop between pointer operations without leaving a button down or touching global HID."""
+    provider, _, accessibility = _provider()
+    quartz = _install_occluded_background_quartz(monkeypatch, accessibility.window)
+    options = {"double_click": {"button": "right"}, "scroll": {"direction": "down"}, "hover": {}}[action]
+    command = _command(action, parameters={"x": 500, "y": 500, **options})
+    with pytest.raises(UserInterruptedError) as exc:
+        await execute_fallback_control(
+            provider,
+            command,
+            app_id=APP_ID,
+            state_id="state-1",
+            is_interrupted=lambda: len(quartz.state.pid_posted) >= stop_after,
+        )
+    assert exc.value.input_sent == bool(expected_kinds)
+    assert [event["kind"] for _, event in quartz.state.pid_posted] == expected_kinds
+    assert not quartz.state.hid_posted
+
+
+@pytest.mark.asyncio
+async def test_escape_releases_fallback_click_modifier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The next click is skipped but a synthetic modifier cannot stay held."""
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
+    provider, mouse, _ = _provider()
+    monkeypatch.setattr(mouse, "keyDown", lambda key: mouse.calls.append(("held", key)), raising=False)
+    monkeypatch.setattr(mouse, "keyUp", lambda key: mouse.calls.append(("released", key)), raising=False)
+    command = _command("click", parameters={"x": 0, "y": 0, "click_count": 2, "modifiers": ["shift"]})
+    with pytest.raises(UserInterruptedError) as exc:
+        await execute_fallback_control(
+            provider,
+            command,
+            app_id=APP_ID,
+            state_id="state-1",
+            is_interrupted=lambda: any(action == "click" for action, _ in mouse.calls),
+        )
+    assert exc.value.input_sent
+    assert [action for action, _ in mouse.calls] == ["held", "click", "released"]
+
+
 @pytest.mark.parametrize(
     "action",
     ["click", "shift_click", "multi_click", "double_click", "hover", "scroll", "scroll_element", "drag"],
@@ -913,10 +988,14 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
     # Disappearing mid-drag raises AccessibilityActionOutcomeUnknownError and releases LeftMouseUp.
     if action == "drag":
         state.pid_posted.clear()
-        state.checks, state.drop_after = 0, 5
+        state.checks, state.drop_after = 0, 6
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome may be partial"):
             act()
-        assert state.pid_posted[-1][1]["kind"] == quartz.kCGEventLeftMouseUp
+        assert [event["kind"] for _, event in state.pid_posted[-2:]] == [
+            quartz.kCGEventLeftMouseDown,
+            quartz.kCGEventLeftMouseUp,
+        ]
+        assert state.pid_posted[-1][1]["point"] == _normalized_point(accessibility.window, x=0, y=0)
 
     if action == "double_click":
         # The warning is specific to background input, not the same chord on the global HID route.
@@ -1250,8 +1329,9 @@ def test_macos_drag_does_not_call_duplicate_prepare_fallback(monkeypatch: pytest
         window_rect: DesktopRect | None,
         check: object,
         before_press: object,
+        on_post: object,
     ) -> None:
-        del duration, window_rect, check
+        del duration, window_rect, check, on_post
         assert callable(before_press)
         before_press()
         drag_calls.append((pid, window_id, start, end))
@@ -1456,8 +1536,8 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
         bounds=DesktopRect(150, 120, 80, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx, **_kwargs: fallback_target)
+    fallback = ElementActionTarget(button, 42, window=accessibility.window, window_id=3)
+    accessibility.click_fallback = fallback
 
     bg_calls: list[tuple[int, int, int, str, int, int, tuple[str, ...]]] = []
     real_click_bg = macos_input.click_background
@@ -1493,28 +1573,19 @@ def test_click_element_center_click_fallback_uses_background_pid_pipeline(
     # When AXPress succeeds (backend returns None), zero pointer clicks are posted.
     bg_calls.clear()
     state.pid_posted.clear()
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: None)
+    accessibility.click_fallback = None
     provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
     assert bg_calls == []
     assert state.pid_posted == []
 
     # Bounds outside the validated window are rejected safely before posting input.
-    outside = replace(button, bounds=DesktopRect(850, 120, 80, 40))
-    monkeypatch.setattr(
-        accessibility,
-        "click_element",
-        lambda _app, _sid, _idx: ElementActionTarget(outside, 42, window=accessibility.window, window_id=3),
-    )
+    accessibility.click_fallback = replace(fallback, element=replace(button, bounds=DesktopRect(850, 120, 80, 40)))
     with pytest.raises(DesktopProviderError, match="no clickable bounds"):
         provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
     assert bg_calls == []
 
     # Missing process_id is rejected explicitly so fallback never reaches a foreground screen click.
-    monkeypatch.setattr(
-        accessibility,
-        "click_element",
-        lambda _app, _sid, _idx: ElementActionTarget(button, None, window=accessibility.window, window_id=3),
-    )
+    accessibility.click_fallback = replace(fallback, process_id=None)
     with pytest.raises(DesktopProviderError, match="without an application process"):
         provider.click_element(app_id="com.example.Editor", state_id="state-1", element_index=1)
     assert bg_calls == []
@@ -1749,6 +1820,9 @@ def _install_recording_macos_background_inputs(
             check = kwargs.get("check")
             assert callable(check)
             check((0, 0))
+            on_post = kwargs.get("on_post")
+            if callable(on_post):
+                on_post()
             checks.append(check)
 
         return _handler
@@ -1869,7 +1943,7 @@ def test_macos_embedded_xpc_sheet_uses_sheet_bounds_and_catches_bounds_drift(
         bounds=DesktopRect(260, 180, 120, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(
+    accessibility.click_fallback = ElementActionTarget(
         button,
         42,
         window=parent_rect,
@@ -1877,7 +1951,6 @@ def test_macos_embedded_xpc_sheet_uses_sheet_bounds_and_catches_bounds_drift(
         input_window_id=81441,
         allow_xpc_panel=True,
     )
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: fallback_target)
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="report.pdf", element_index=1)
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["return"], element_index=1)
@@ -2019,7 +2092,7 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
         bounds=DesktopRect(260, 180, 120, 40),
         actions=(),
     )
-    fallback_target = ElementActionTarget(
+    accessibility.click_fallback = ElementActionTarget(
         button,
         42,
         window=parent_rect,
@@ -2027,7 +2100,6 @@ def test_macos_in_process_host_sheet_including_overhang_routes_to_host(
         input_window_id=200,
         allow_xpc_panel=False,
     )
-    monkeypatch.setattr(accessibility, "click_element", lambda _app, _sid, _idx: fallback_target)
 
     provider.type_text(app_id="com.example.Editor", state_id="state-1", text="hi")
     provider.keypress(app_id="com.example.Editor", state_id="state-1", keys=["command", "a"])

@@ -12062,6 +12062,8 @@ App-targeted Command shortcuts and paste stay in the background.
 A disabled menu item is not invoked; if the app exposes no matching menu item, a shortcut can use guarded input sent directly to the app. In a separately owned Open or Save panel, Command+A uses guarded keyboard input rather than native Accessibility selection.
 An app that has not been brought to the front may report rich paste, Save, or Undo as disabled; MindRoom will not activate it or replace rich paste with plain text automatically.
 If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
+If a receipt reports `refusal_reason: blocking_sheet`, use `get_app_state` to re-observe the window and sheet before retrying an action marked `not_sent`.
+Never automatically repeat an action marked `partial`: some of its input was already sent.
 
 `desktop_read(action=...)` provides read-only observation actions: `status` (screen, lease, enabled capabilities, pending shell request, auto-approval time, and the caller's shell handles), `list_apps`, `get_app_state`, `screenshot`, and `request_status` (see [Uncertain Outcomes](#uncertain-outcomes)).
 With `return_attachment=true`, `screenshot` also returns an `att_*` handle that `matrix_message` can send in the same turn.
@@ -12168,7 +12170,9 @@ A timeout returns the original `request_id` and an unknown outcome; the action m
 Call `desktop_read(action="request_status", request_id="...")` to read `queued`, `running`, `completed`, `unknown`, or `not_found`, including after the bridge restarts.
 Only the requester and agent that sent the action can read its outcome; other callers get `not_found`, and `not_found` does not prove that the action never ran.
 Do not repeat an uncertain action automatically; observe current state first, because some apps change their UI and still report an error.
-Interrupted work is never run again and reports an unknown outcome.
+Work interrupted by a bridge restart is never replayed and can report `unknown`.
+For live app input, pressing Esc can report `not_sent`, `partial`, or `unknown` depending on how far delivery got.
+A browser action interrupted before dispatch can omit `action_outcome`.
 Never resubmit or rephrase a rejected or expired shell command.
 
 ## Require Matrix Approval for App Control

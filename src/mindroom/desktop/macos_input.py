@@ -182,11 +182,21 @@ def _post_pid_move(target: _PidTarget, point: tuple[int, int]) -> None:
     _post_pid_mouse(target, api.kCGEventMouseMoved, point, api.kCGMouseButtonLeft, phase=2, click_state=0)
 
 
+def _settle_pointer(target: _PidTarget, point: tuple[int, int], on_post: Callable[[], None] | None) -> None:
+    _post_pid_move(target, point)
+    if on_post is not None:
+        on_post()
+    time.sleep(0.015)
+
+
 def _post_left_primer(target: _PidTarget) -> None:
     api = _quartz()
-    for kind, phase, delay in ((api.kCGEventLeftMouseDown, 1, 0.001), (api.kCGEventLeftMouseUp, 2, 0.1)):
-        _post_pid_mouse(target, kind, (-1, -1), api.kCGMouseButtonLeft, phase=phase, preserve_raw=True)
-        time.sleep(delay)
+    try:
+        _post_pid_mouse(target, api.kCGEventLeftMouseDown, (-1, -1), api.kCGMouseButtonLeft, phase=1, preserve_raw=True)
+        time.sleep(0.001)
+    finally:
+        _post_pid_mouse(target, api.kCGEventLeftMouseUp, (-1, -1), api.kCGMouseButtonLeft, phase=2, preserve_raw=True)
+    time.sleep(0.1)
 
 
 def _post_pid_key(
@@ -367,6 +377,7 @@ def click_background(
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
+    on_post: Callable[[], None] | None = None,
     modifiers: Sequence[str] = (),
 ) -> None:
     """Deliver background click events with optional count/modifiers without raising the app or moving the cursor."""
@@ -376,9 +387,10 @@ def click_background(
     target = _PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS))
     check((x, y))
     _activate_window(pid, window_id)
-    _post_pid_move(target, (x, y))
-    time.sleep(0.015)
+    check((x, y))
+    _settle_pointer(target, (x, y), on_post)
     if button == "left":
+        check((x, y))
         _post_left_primer(target)
     for click_count in range(1, count + 1):
         check((x, y))
@@ -419,6 +431,7 @@ def drag_background(
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
+    on_post: Callable[[], None] | None = None,
     before_press: Callable[[], object] | None = None,
 ) -> None:
     """Deliver a background left-button drag directly to one app and always release on failure."""
@@ -426,12 +439,13 @@ def drag_background(
     target = _PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS))
     check(start)
     _activate_window(pid, window_id)
-    _post_pid_move(target, start)
-    time.sleep(0.015)
+    check(start)
+    _settle_pointer(target, start, on_post)
     if before_press is not None:
         before_press()
     check(start)
     _post_left_primer(target)
+    check(start)
     point, pressed = start, False
     try:
         _post_pid_mouse(target, api.kCGEventLeftMouseDown, start, api.kCGMouseButtonLeft, subtype=0)
@@ -461,12 +475,12 @@ def scroll_background(
     window_id: int | None,
     window_rect: DesktopRect | None,
     check: Callable[[tuple[int, int]], None],
+    on_post: Callable[[], None] | None = None,
 ) -> None:
     """Deliver a line-based wheel event directly to one app without moving the physical cursor."""
     api = _quartz()
     check((x, y))
-    _post_pid_move(_PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS)), (x, y))
-    time.sleep(0.015)
+    _settle_pointer(_PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS)), (x, y), on_post)
     check((x, y))
     event = api.CGEventCreateScrollWheelEvent(
         None,

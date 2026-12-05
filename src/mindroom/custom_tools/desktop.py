@@ -1066,6 +1066,13 @@ def _failed_response_error(
                 },
             ),
         )
+    if response.result.get("refusal_reason") == "blocking_sheet":
+        return _error_result(
+            action,
+            error or "A blocking sheet prevented input. Request get_app_state before acting.",
+            refusal_reason="blocking_sheet",
+            action_outcome="not_sent",
+        )
     return _error_result(action, error or "Desktop device rejected the request.")
 
 
@@ -1561,13 +1568,14 @@ def _required_argument(value: str | None, *, name: str) -> str:
     return value
 
 
-def _error_result(action: str, message: str) -> ToolValue:
+def _error_result(action: str, message: str, **fields: object) -> ToolValue:
     return ToolValue(
         content=custom_tool_payload(
             "desktop",
             "error",
             action=action,
             message=message,
+            **fields,
         ),
     )
 

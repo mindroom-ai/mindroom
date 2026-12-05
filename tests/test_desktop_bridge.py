@@ -8513,6 +8513,28 @@ async def test_batch_preserves_pinned_window_retry_and_closed_window_fallback_wa
 
 
 @pytest.mark.asyncio
+async def test_native_press_refuses_new_blocking_sheet_without_sending_input(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unchanged semantic element does not bypass sheet drift between observation and AXPress."""
+    bridge, provider, services, effects, *_ = _mac_multi_window_batch_harness(monkeypatch)
+    await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+    state = _response(transport).result["state"]
+    trigger = next(el["ref"] for el in state["elements"] if el["name"] == "Trigger")
+    services.attributes["window-1"]["sheets"] = ["modal-sheet"]  # type: ignore[attr-defined]
+    effects.append(lambda: pytest.fail("AXPress was sent behind the blocking sheet"))
+
+    await _send(bridge, "click_element", 2, app=APP_ID, state_id=state["state_id"], element_ref=trigger)
+    response = _response(transport)
+    assert not response.ok
+    assert (response.result["refusal_reason"], response.result["action_outcome"]) == ("blocking_sheet", "not_sent")
+    assert "No input for this action was sent" in (response.error or "")
+    assert not any(action == "click_element" for action, _ in provider.calls)
+    bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_batch_stops_safely_on_title_and_sheet_drift_across_click_fallback_and_keypress(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
@@ -8580,9 +8602,11 @@ async def test_batch_stops_safely_on_title_and_sheet_drift_across_click_fallback
         1,
     )
     assert (
-        "window sheet changed" in str(sheet_partial.result["failed_step"]["error"]).lower(),
+        sheet_partial.result["refusal_reason"],
+        "No input for this action was sent" in sheet_partial.result["failed_step"]["error"],
         "diff" not in sheet_partial.result["state"],
     ) == (
+        "blocking_sheet",
         True,
         True,
     )
