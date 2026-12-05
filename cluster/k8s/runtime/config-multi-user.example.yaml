@@ -10,8 +10,8 @@ models:
     provider: openrouter
     id: anthropic/claude-haiku-5.5
     context_window: 1000000
-  # Optional: install a Codex CLI with device-code sign-in on the MindRoom server,
-  # then select codex_personal as the personal agent's model. Users sign in under Connections → Model accounts.
+  # Optional: select codex_personal as the personal agent's model.
+  # Users sign in under Connections → Model accounts.
   # codex_personal:
   #   provider: codex
   #   id: gpt-6.2-sol

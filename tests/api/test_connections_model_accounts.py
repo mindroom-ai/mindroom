@@ -26,7 +26,8 @@ from tests.api.conftest import publish_api_payload, trusted_upstream_env, truste
 from tests.api.test_oauth_api import _runtime_paths
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.runtime_fakes import bind_test_embedded_runtime
-from tests.test_codex_login import fake_cli as fake_cli  # noqa: PLC0414 - expose the shared pytest fixture
+from tests.test_codex_login import device_auth as device_auth  # noqa: PLC0414
+from tests.test_codex_login import mock_auth as mock_auth  # noqa: PLC0414
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -77,9 +78,9 @@ async def test_auth_and_no_configured_model_accounts(portal: tuple[RuntimePaths,
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("device_auth")
 async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonical_owner(
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
-    fake_cli: tuple[Path, Path],  # noqa: ARG001
 ) -> None:
     paths, headers = portal
     root = paths.storage_root
@@ -123,7 +124,6 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
                 "connected": True,
                 "has_credentials": True,
                 "plan_type": "pro",
-                "cli_available": True,
                 "challenge": None,
             }
             for action in ("connect", "cancel", "disconnect"):
@@ -133,6 +133,8 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
             assert "no-store" in started.headers["cache-control"]
             challenge = started.json()
             assert challenge["user_code"] == "TEST-CODE"
+            assert "device_auth_id" not in challenge
+            assert "test-device" not in started.text
             assert challenge["verification_url"] == "https://auth.openai.com/codex/device"
             assert (await read("alice"))["challenge"] == challenge
             bob = await read("bob")
@@ -153,10 +155,10 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("device_auth")
 @pytest.mark.parametrize("pending", [False, True], ids=["stored-credentials", "pending-challenge"])
 async def test_removing_last_user_model_keeps_account_cleanup_available(
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
-    fake_cli: tuple[Path, Path],  # noqa: ARG001
     *,
     pending: bool,
 ) -> None:
@@ -234,7 +236,7 @@ async def test_disconnect_removes_an_unreadable_login(
 @pytest.mark.asyncio
 async def test_connect_replaces_unreadable_plaintext_with_encrypted_login(
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
-    fake_cli: tuple[Path, Path],
+    device_auth: tuple[asyncio.Event, list[httpx.AsyncClient]],
 ) -> None:
     paths, headers = portal
     root = paths.storage_root
@@ -249,7 +251,7 @@ async def test_connect_replaces_unreadable_plaintext_with_encrypted_login(
             assert not status.json()["accounts"][0]["connected"]
             started = await client.post(f"{_PATH}/codex/connect", headers=headers["alice"], json={})
             assert started.status_code == 200
-            fake_cli[1].write_text("ok", encoding="utf-8")
+            device_auth[0].set()
             async with asyncio.timeout(5):
                 while True:
                     status = await client.get(_PATH, headers=headers["alice"])

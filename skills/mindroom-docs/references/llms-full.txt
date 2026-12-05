@@ -2270,7 +2270,7 @@ The same model can have different IDs on different providers; check the [OpenAI]
 - `bedrock_claude` - Anthropic Claude models on Amazon Bedrock
 - `azure` - OpenAI models through Azure OpenAI deployments
 - `openai` - GPT models and OpenAI-compatible endpoints
-- `codex` or `openai_codex` - OpenAI models available through a local Codex CLI ChatGPT login
+- `codex` or `openai_codex` - OpenAI models available through a ChatGPT sign-in for Codex
 - `kimi` or `kimi_code` - Kimi models available through a local Kimi Code CLI login
 - `claude_code` - Claude models on your own Claude subscription, through a local Claude Code sign-in
 - `github_copilot` or `copilot` - models available to a GitHub Copilot account
@@ -2569,8 +2569,9 @@ To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in thi
 
 ## Codex Models with ChatGPT Login
 
-Use `provider: codex` to call models through an authenticated local Codex CLI session instead of the billed OpenAI API.
-Run `codex login` first so `~/.codex/auth.json` contains ChatGPT OAuth tokens; MindRoom refreshes the access token as needed.
+Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
+For [personal sign-ins in Connections](https://docs.mindroom.chat/connections-portal/#model-accounts), set `extra_kwargs.auth_scope: user`; no Codex CLI is required.
+For the default shared sign-in, provide a `~/.codex/auth.json` from `codex login`; MindRoom refreshes the access token as needed.
 Model access and usage limits depend on the logged-in ChatGPT account, so check the [current Codex model catalog](https://developers.openai.com/codex/models).
 
 | Model | Model ID | Best fit |
@@ -19656,7 +19657,7 @@ Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUST
 
 **Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.
 The default `auth_scope: shared` uses the server's Codex login instead; `user` never uses that login and cannot be combined with `extra_kwargs.codex_home`.
-Install a Codex CLI that supports device-code sign-in on the MindRoom server's `PATH`, and give the model a [fallback](https://docs.mindroom.chat/configuration/models/#fallback-models) so it can still answer when the user needs to sign in.
+Give the model a [fallback](https://docs.mindroom.chat/configuration/models/#fallback-models) so it can still answer when the user needs to sign in.
 
 In **Connections → Model accounts**, select **Connect Codex**, copy the one-time code, and enter it after opening **Open OpenAI sign-in**.
 If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.
@@ -20033,8 +20034,7 @@ Knowledge indexes, including private agents' indexes and their publication and r
 The Slack app's credentials (`slack_app`: bot token, signing secret, and app-level token) and each person's Slack user token (`slack_oauth`) stay in the primary runtime: `slack` always runs there, and `slack_app` can never be granted to a worker through `worker_grantable_credentials`.
 
 Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
-Even when encryption is enabled, the CLI writes its login in plaintext in a private `mindroom-codex-login-*` scratch directory that MindRoom removes on normal completion or graceful shutdown.
-An abrupt exit, such as `SIGKILL` or power loss, can leave plaintext login data there until the OS cleans it up if the temp directory persists.
+MindRoom exchanges the device code directly with OpenAI over HTTPS and keeps the exchange in memory until publication, when it writes the validated credentials encrypted if runtime credential encryption is enabled.
 
 Egress broker secrets (credential services named `egress_*`) are stored in primary-only credential stores and never reach worker-writable locations, matching the placement of primary-built tool settings.
 When the broker is enabled, the `shell` calls of agents with the `egress_credentials` tool receive a signed proxy token in their environment, and the broker injects the configured secret when such a request matches a service rule; other agents' calls get no token and no secret.

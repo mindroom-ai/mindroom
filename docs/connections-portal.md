@@ -99,7 +99,7 @@ Without that mapping, when trusted upstream auth is enabled with `MINDROOM_TRUST
 
 **Model accounts** appears when an operator sets `extra_kwargs.auth_scope: user` on a `provider: codex` model, so each person uses their own ChatGPT account and Codex plan limits for the listed models.
 The default `auth_scope: shared` uses the server's Codex login instead; `user` never uses that login and cannot be combined with `extra_kwargs.codex_home`.
-Install a Codex CLI that supports device-code sign-in on the MindRoom server's `PATH`, and give the model a [fallback](configuration/models.md#fallback-models) so it can still answer when the user needs to sign in.
+Give the model a [fallback](configuration/models.md#fallback-models) so it can still answer when the user needs to sign in.
 
 In **Connections → Model accounts**, select **Connect Codex**, copy the one-time code, and enter it after opening **Open OpenAI sign-in**.
 If OpenAI asks you to enable device-code authorization in your ChatGPT security settings, enable it and try again.

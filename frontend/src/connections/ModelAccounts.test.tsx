@@ -24,7 +24,6 @@ const disconnected: ModelAccount = {
   connected: false,
   has_credentials: false,
   plan_type: null,
-  cli_available: true,
   challenge: null,
 };
 const connected: ModelAccount = {
@@ -260,19 +259,15 @@ it("allows Disconnect but not a new sign-in after models are removed", async () 
   ).not.toBeInTheDocument();
 });
 
-it("allows Cancel with no models or Codex CLI", async () => {
+it("allows Cancel with no configured models", async () => {
   account = {
     ...disconnected,
     models: [],
-    cli_available: false,
     challenge: pending(),
   };
   await show();
   expect(screen.getByText("No models currently configured")).toBeVisible();
   expect(screen.getByText(code)).toBeVisible();
-  expect(
-    screen.queryByText(/Codex CLI is not installed/),
-  ).not.toBeInTheDocument();
   await click("Cancel");
   expect(fetch).toHaveBeenCalledWith(
     `${path}/codex/cancel`,
@@ -284,7 +279,7 @@ it("allows Cancel with no models or Codex CLI", async () => {
 });
 
 it.each([
-  "The Codex CLI is not installed on this server.",
+  "Device code sign-in is not enabled on the OpenAI auth server.",
   "Too many Codex sign-ins are in progress. Try again shortly.",
 ])("shows the connect action's 503 detail: %s", async (detail) => {
   await show();
@@ -294,17 +289,6 @@ it.each([
   await click("Connect Codex");
   expect(screen.getByRole("alert")).toHaveTextContent(detail);
   expect(button("Connect Codex")).toBeEnabled();
-});
-
-it("explains why sign-in is unavailable when the server lacks Codex", async () => {
-  account = { ...disconnected, cli_available: false };
-  await show();
-  expect(
-    screen.getByText(/Codex CLI is not installed on this server/),
-  ).toBeVisible();
-  expect(
-    screen.queryByRole("button", { name: "Connect Codex" }),
-  ).not.toBeInTheDocument();
 });
 
 it.each([
