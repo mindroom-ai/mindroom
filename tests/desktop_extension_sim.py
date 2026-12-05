@@ -24,7 +24,7 @@ from mindroom.desktop.native_messaging_framing import (
     ChunkReassembler,
     encode_chunked_frames,
 )
-from tests.test_desktop_local_browser import _stop_cdp_chromium, _wait_for_cdp_port
+from tests.test_desktop_local_browser import _chromium_keychain_args, _stop_cdp_chromium, _wait_for_cdp_port
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -82,6 +82,7 @@ async def launch_headless_chromium(
             "--disable-extensions",
             "--disable-sync",
             "--disable-dev-shm-usage",
+            *_chromium_keychain_args(),
             *extra_args,
             f"--user-data-dir={profile}",
             initial_url,
