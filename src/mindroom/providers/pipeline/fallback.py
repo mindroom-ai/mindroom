@@ -238,7 +238,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
     # A success clears only the cooldown this request saw, not one a concurrent request set since.
     seen = {member.cooldown_key: _COOLDOWN_UNTIL.get(member.cooldown_key) for member in members}
     failure: tuple[str, ProviderError] | None = None
-    login_failure: tuple[str, str | None] | None = None
+    login_required_provider = None
     for member in members:
         is_fallback = member is not primary
         target = (
@@ -253,14 +253,11 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
         committed = False
         usage = ReportedUsage()
         try:
-            from_model, from_provider = login_failure if is_fallback and login_failure is not None else (None, None)
             yield ModelSelected(
                 identity=provider.identity,
                 model_name=member.name,
                 capabilities=provider.capabilities,
-                fallback_from_model=from_model,
-                fallback_reason=PROVIDER_LOGIN_REQUIRED if from_model is not None else None,
-                fallback_provider=from_provider,
+                login_required_provider=login_required_provider if is_fallback else None,
             )
             events = provider.stream(sent)
             async with closing_async_stream(events):
@@ -283,7 +280,7 @@ async def fallback_stream(  # noqa: C901 - one linear loop over attempts and the
                 raise
             failure = (member.name, error)
             if isinstance(error, AuthenticationFailed) and error.code == PROVIDER_LOGIN_REQUIRED:
-                login_failure = login_failure or (member.name, error.provider)
+                login_required_provider = login_required_provider or error.provider
         else:
             _clear_cooldown(member.cooldown_key, seen[member.cooldown_key])
             return

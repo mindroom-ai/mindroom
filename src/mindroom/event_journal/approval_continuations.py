@@ -285,6 +285,7 @@ class ApprovalContinuation:
     history_scope: HistoryScope | None = None
     scheduled_history_budget: ScheduledHistoryBudget | None = None
     silent_schedule: dict[str, str] | None = None
+    participation_turn: bool = False
     # Who sent and who requested the paused turn, restored for the resumed hooks.
     origin: TurnOrigin = field(kw_only=True)
     memory_prompt: str | None = None
@@ -354,6 +355,7 @@ def _context(continuation: ApprovalContinuation) -> dict[str, object]:
             asdict(continuation.scheduled_history_budget) if continuation.scheduled_history_budget is not None else None
         ),
         "silent_schedule": continuation.silent_schedule,
+        **({"participation_turn": True} if continuation.participation_turn else {}),
         "origin": _origin_to_dict(continuation.origin),
         "memory_prompt": continuation.memory_prompt,
         "memory_thread_history": [
@@ -521,6 +523,7 @@ def _from_rows(
         history_scope=HistoryScope.from_metadata(stored["history_scope"]),
         scheduled_history_budget=budget,
         silent_schedule=cast("dict[str, str] | None", stored.get("silent_schedule")),
+        participation_turn=stored.get("participation_turn") is True,
         origin=origin,
         memory_prompt=cast("str | None", stored["memory_prompt"]),
         memory_thread_history=tuple(

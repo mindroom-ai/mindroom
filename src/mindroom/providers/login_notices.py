@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.llm.provider import ModelSelected
 
 __all__ = [
     "FallbackLoginNotice",
@@ -28,8 +29,13 @@ class FallbackLoginNotice:
     """A successful fallback from a route requiring the requester's sign-in."""
 
     provider: str
-    primary_model: str
     fallback_model: str
+
+    @classmethod
+    def from_selection(cls, selected: ModelSelected) -> FallbackLoginNotice | None:
+        """Capture the provider that needed login and the model that answered instead."""
+        provider = selected.login_required_provider
+        return cls(provider, selected.model_name) if provider is not None else None
 
 
 def claim_disconnected_notice(storage_root: Path, user_id: str, provider: str) -> bool:

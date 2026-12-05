@@ -1622,6 +1622,7 @@ visibility = ["mindroom.orchestrator"]
 [[modules]]
 path = "mindroom.approval.execution"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
     "mindroom.turn_origin",
@@ -3071,7 +3072,6 @@ depends_on = [
     "mindroom.api.auth",
     "mindroom.api.config_lifecycle",
     "mindroom.api.connection_agents",
-    "mindroom.providers.login_notices",
     "mindroom.providers.openai",
     "mindroom.requester_identity",
 ]
@@ -5852,6 +5852,10 @@ visibility = [
 [[modules]]
 path = "mindroom.reply_turn.locked_turn"
 depends_on = [
+    "mindroom.ai_run_metadata",
+    "mindroom.matrix.provenance",
+    "mindroom.providers.login_notices",
+    "mindroom.requester_identity",
     "mindroom.conversation_resolver",
     "mindroom.ai_runtime",
     "mindroom.automations.steps",
@@ -5904,8 +5908,6 @@ expose = ["InboxResponses"]
 [[modules]]
 path = "mindroom.response_runner"
 depends_on = [
-    "mindroom.providers.login_notices",
-    "mindroom.requester_identity",
     "mindroom.matrix.provenance",
     "mindroom.teams.formation",
     "mindroom.ai_policy",
@@ -6097,6 +6099,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.teams"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.tool_system.owner_tools",
     "mindroom.owner_run_options",
     "mindroom.ai_policy",
@@ -10385,6 +10388,7 @@ depends_on = ["mindroom.logging_config", "mindroom.redaction"]
 [[modules]]
 path = "mindroom.providers.openai"
 depends_on = [
+    "mindroom.providers.login_notices",
     "mindroom.providers.pipeline",
     "mindroom.runtime_shutdown",
     "mindroom.providers.prompt_cache_policy",
@@ -15156,6 +15160,8 @@ visibility = ["mindroom.usage.provider_limits"]
 [[modules]]
 path = "mindroom.usage.provider_analytics"
 depends_on = [
+    "mindroom.providers.identity",
+    "mindroom.providers.openai",
     "mindroom.model_usage",
     "mindroom.usage.legacy_usage_storage",
     "mindroom.budgets.pricing",

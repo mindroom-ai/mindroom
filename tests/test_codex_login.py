@@ -9,19 +9,20 @@ import os
 import stat
 import sys
 from pathlib import Path
+from threading import Event
 from typing import Literal
 
 import pytest
 
 from mindroom.providers.openai import codex_login
-from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
+from mindroom.providers.openai.codex_auth import CodexLoginStatus, codex_login_status, user_codex_home, write_codex_auth
 from mindroom.providers.openai.codex_login import CodexLoginManager, CodexLoginUnavailableError
 from mindroom.providers.pipeline import fallback
 
 _USER = "@alice:example.org"
 _OTHER = "@bob:example.org"
-_ORIGINAL = {"auth_mode": "chatgpt", "tokens": {"access_token": "old-access"}}
-_NEW = {"auth_mode": "chatgpt", "tokens": {"access_token": "new-access"}}
+_ORIGINAL = {"auth_mode": "chatgpt", "tokens": {"access_token": "old-access", "refresh_token": "old-refresh"}}
+_NEW = {"auth_mode": "chatgpt", "tokens": {"access_token": "new-access", "refresh_token": "new-refresh"}}
 
 
 @pytest.fixture
@@ -89,22 +90,19 @@ async def test_login_lifecycle(
     alice_key, bob_key = (f"model:codex:user:{user_codex_home(tmp_path, owner).name}" for owner in (_USER, _OTHER))
     monkeypatch.setitem(fallback._COOLDOWN_UNTIL, alice_key, 3.0)
     monkeypatch.setitem(fallback._COOLDOWN_UNTIL, bob_key, 4.0)
-    changes: list[tuple[Path, str]] = []
-
-    def changed(root: Path, owner: str) -> None:
-        changes.append((root, owner))
-
     if outcome == "expired":
         monkeypatch.setattr(codex_login, "_LOGIN_TTL", 0.2)
     start = manager.start_login
     try:
         first, second = await asyncio.gather(
-            start(tmp_path, _USER, on_credential_change=changed),
+            start(tmp_path, _USER),
             start(tmp_path, _USER),
         )
         assert first is second
         assert (first.login_id, first.user_code) == ("login-1", "TEST-CODE")
-        assert manager.get_challenge(tmp_path, _OTHER) is None
+        other_status, other_challenge = await manager.snapshot(tmp_path, _OTHER)
+        assert not other_status.signed_in
+        assert other_challenge is None
         if outcome in {"completed", "failed"}:
             finish.write_text("ok" if outcome == "completed" else "fail", encoding="utf-8")
         elif outcome == "canceled":
@@ -112,8 +110,12 @@ async def test_login_lifecycle(
         elif outcome == "shutdown":
             await manager.close_all()
         async with asyncio.timeout(5):
-            while (current := manager.get_challenge(tmp_path, _USER)) is not None and current.status == "pending":  # noqa: ASYNC110 - poll the same public status as Connections
+            while True:
+                status, current = await manager.snapshot(tmp_path, _USER)
+                if current is None or current.status != "pending":
+                    break
                 await asyncio.sleep(0.01)
+        assert status.signed_in
         _reaped(ready)
         auth_file = home / "auth.json"
         assert json.loads(auth_file.read_text(encoding="utf-8")) == (_NEW if outcome == "completed" else _ORIGINAL)
@@ -126,11 +128,9 @@ async def test_login_lifecycle(
             assert "TEST-CODE" not in (current.error or "")
         assert (alice_key in fallback._COOLDOWN_UNTIL) == (outcome != "completed")
         assert bob_key in fallback._COOLDOWN_UNTIL
-        assert changes == ([(tmp_path, _USER)] if outcome == "completed" else [])
-        assert await manager.disconnect(tmp_path, _USER, on_credential_change=changed)
+        assert await manager.disconnect(tmp_path, _USER)
         assert not auth_file.exists()
         assert alice_key not in fallback._COOLDOWN_UNTIL
-        assert changes[-1] == (tmp_path, _USER)
     finally:
         await manager.close_all()
 
@@ -145,13 +145,53 @@ async def test_login_capacity_missing_cli_and_disconnect_pending(
     monkeypatch.setattr(codex_login, "_MAX_ACTIVE_LOGINS", 1)
     try:
         await manager.start_login(tmp_path, _USER)
-        with pytest.raises(CodexLoginUnavailableError):
+        with pytest.raises(CodexLoginUnavailableError, match="Too many Codex sign-ins"):
             await manager.start_login(tmp_path, _OTHER)
         assert not await manager.disconnect(tmp_path, _USER)
         _reaped(fake_cli[0])
         monkeypatch.setenv("PATH", str(tmp_path / "not-installed"))
         assert not manager.cli_available()
-        with pytest.raises(CodexLoginUnavailableError):
+        with pytest.raises(CodexLoginUnavailableError, match="Codex CLI is not installed"):
             await manager.start_login(tmp_path, _OTHER)
+    finally:
+        await manager.close_all()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_never_pairs_completion_with_a_prepublication_credential_read(
+    tmp_path: Path,
+    fake_cli: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = CodexLoginManager()
+    started, release = Event(), Event()
+
+    def read(*, codex_home: Path) -> CodexLoginStatus:
+        status = codex_login_status(codex_home=codex_home)
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return status
+
+    monkeypatch.setattr(codex_login, "codex_login_status", read)
+    await manager.start_login(tmp_path, _USER)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            stale = tasks.create_task(manager.snapshot(tmp_path, _USER))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                fake_cli[1].write_text("ok", encoding="utf-8")
+                async with asyncio.timeout(5):
+                    while True:
+                        _, challenge = await manager.snapshot(tmp_path, _USER)
+                        if challenge is not None and challenge.status == "completed":
+                            break
+                        await asyncio.sleep(0.01)
+            finally:
+                release.set()
+        status, challenge = stale.result()
+        assert status.signed_in
+        assert challenge is not None
+        assert challenge.status == "completed"
     finally:
         await manager.close_all()

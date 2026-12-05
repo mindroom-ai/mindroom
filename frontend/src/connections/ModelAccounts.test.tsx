@@ -223,31 +223,17 @@ it("disconnects a connected account only after confirmation", async () => {
   expect(screen.getByText("Not connected")).toBeVisible();
 });
 
-it("refreshes once if the credential status was read just before sign-in completed", async () => {
-  account = { ...disconnected, challenge: pending() };
+it.each([
+  "The Codex CLI is not installed on this server.",
+  "Too many Codex sign-ins are in progress. Try again shortly.",
+])("shows the connect action's 503 detail: %s", async (detail) => {
   await show();
-  const originalRead = read;
-  read = () => {
-    read = originalRead;
-    account = connected;
-    return json({
-      accounts: [
-        {
-          ...disconnected,
-          challenge: {
-            ...pending(),
-            user_code: "",
-            verification_url: "",
-            status: "completed",
-          },
-        },
-      ],
-    });
-  };
-  await advance(2500);
-  expect(screen.getByText("Connected · pro")).toBeVisible();
-  await advance(5000);
-  expect(requests()).toHaveLength(3);
+  vi.mocked(fetch).mockResolvedValueOnce(
+    new Response(JSON.stringify({ detail }), { status: 503 }),
+  );
+  await click("Connect Codex");
+  expect(screen.getByRole("alert")).toHaveTextContent(detail);
+  expect(button("Connect Codex")).toBeEnabled();
 });
 
 it("explains why sign-in is unavailable when the server lacks Codex", async () => {

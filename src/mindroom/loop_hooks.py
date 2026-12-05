@@ -55,7 +55,7 @@ from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from mindroom.agent_loop.build import AgentBuild
@@ -80,7 +80,7 @@ if TYPE_CHECKING:
     )
     from mindroom.hooks import HookRegistry
     from mindroom.llm.messages import Message
-    from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason
+    from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
     from mindroom.participation import ParticipationGate
     from mindroom.run_storage import RunStorage
     from mindroom.skill_learning.capture import SkillReviewCapture
@@ -201,6 +201,8 @@ def agent_loop_hooks(
 def leader_loop_hooks(
     built: BuiltTeam,
     turn: HookTurn,
+    *,
+    on_login_fallback: Callable[[ModelSelected], None] | None = None,
 ) -> LoopHooks:
     """Return the hooks of one team leader's turn or resume, from the built team's model, history settings, and jobs.
 
@@ -213,7 +215,7 @@ def leader_loop_hooks(
     version = min(turn.pruned_tool_output_version, offered_tool_output_version(built.spec.leader))
     if version != turn.pruned_tool_output_version:
         turn = replace(turn, pruned_tool_output_version=version)
-    return _loop_hooks(
+    hooks = _loop_hooks(
         turn,
         model=built.spec.leader.model,
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
@@ -231,6 +233,7 @@ def leader_loop_hooks(
         steering=True,
         skill_review_capture=None,
     )
+    return replace(hooks, on_login_fallback=on_login_fallback)
 
 
 def _loop_hooks(

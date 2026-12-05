@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mindroom.llm.errors import ENCRYPTED_REPLAY_REJECTED, InvalidRequest, ProviderError, RateLimited
@@ -25,8 +26,10 @@ from mindroom.providers.openai.adapter_common import (
 from mindroom.providers.openai.chat_wire import SDK_OPTION_KEYS
 from mindroom.providers.openai.codex_auth import (
     CODEX_BASE_URL,
+    borrow_user_codex_key,
     codex_account_id,
     codex_session_headers,
+    delete_codex_auth,
     login_required_error,
 )
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
@@ -88,6 +91,37 @@ _NON_CONTEXT_FIELDS = frozenset(
         "truncation",
     },
 )
+
+
+class _RetryCodexLoginError(Exception):
+    """Codex refused the access token before streaming, but the user has a replacement to try."""
+
+
+async def _handle_codex_rejection(
+    error: Exception,
+    client: AsyncOpenAI,
+    codex_home: str,
+    request_headers: Mapping[str, Any] | None,
+    *,
+    refresh_login: bool,
+) -> None:
+    from openai import AuthenticationError  # noqa: PLC0415 - keep the SDK out of module import time
+
+    if not isinstance(error, AuthenticationError) or not str(error.request.url).startswith(f"{CODEX_BASE_URL}/"):
+        return
+    token = client.api_key
+    # The SDK removes Authorization from error.request; check the authored overrides instead.
+    if any(
+        name.casefold() == "authorization" and value != f"Bearer {token}"
+        for name, value in merge_headers(client.default_headers, request_headers).items()
+    ):
+        return
+    if refresh_login:
+        # An access token can be rejected before its local expiry; the refresh token may still work.
+        await asyncio.to_thread(borrow_user_codex_key, codex_home, rejected_access_token=token)
+        raise _RetryCodexLoginError from None
+    if await asyncio.to_thread(delete_codex_auth, Path(codex_home), rejected_access_token=token):
+        raise login_required_error() from None
 
 
 def recover_sticky_replay(
@@ -297,12 +331,6 @@ class ResponsesAdapter:
         replay: ResponsesReplay | None,
     ) -> ProviderError:
         failure = self._marked(provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint))
-        if (
-            failure.status_code == 401
-            and self.settings.auth_scope == "user"
-            and self.identity.endpoint == CODEX_BASE_URL
-        ):
-            return login_required_error()
         if replay is not None:
             failure.rejected_media = rejected_media(
                 error,
@@ -352,15 +380,33 @@ class ResponsesAdapter:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Responses request and yield its deltas, usage, and finished turn."""
+        codex = self.wire.route == "codex"
+        # Keep the original cache partition for the warm-cache guard, including across a forced refresh.
+        static = await asyncio.to_thread(self._routing_headers) if codex else self._routing_headers()
+        for refresh_login in (True, False):
+            try:
+                stream = self._stream_once(request, static, refresh_login=refresh_login)
+                async with closing_async_stream(stream):
+                    async for event in stream:
+                        yield event
+            except _RetryCodexLoginError:
+                continue
+            else:
+                return
+
+    async def _stream_once(
+        self,
+        request: ModelRequest,
+        static: Mapping[str, str],
+        *,
+        refresh_login: bool,
+    ) -> AsyncIterator[StreamEvent]:
         if request.compact_on_demand and not self.capabilities.native_compaction_on_demand:
             msg = "This Responses route does not support on-demand compaction."
             raise ValueError(msg)
         timer = TurnTimer()
         _, injected = apply_request_headers({})
-        codex = self.wire.route == "codex"
-        # Read the on-disk account before borrowing: the borrow may refresh or pick up a new login.
-        static = await asyncio.to_thread(self._routing_headers) if codex else self._routing_headers()
-        replay, kwargs = None, {}
+        replay, kwargs, client = None, {}, None
         try:
             client = await self.clients.client()
             headers = self._routing_headers(client.default_headers)
@@ -372,7 +418,7 @@ class ResponsesAdapter:
                 warm_only=request.overrides.warm_cache_only,
             )
             # The Codex login can change during a stream, so keep its actual route even if unchanged.
-            if codex:
+            if self.wire.route == "codex":
                 cache_routing = dispatched
             kwargs, replay = await asyncio.to_thread(self._request_args, request, dispatched)
             if injected:
@@ -392,6 +438,15 @@ class ResponsesAdapter:
                 async for event in events:
                     yield event
         except sdk_failures() as error:
+            home = self.settings.codex_home
+            if client is not None and home is not None and self.settings.auth_scope == "user":
+                await _handle_codex_rejection(
+                    error,
+                    client,
+                    home,
+                    kwargs.get("extra_headers"),
+                    refresh_login=refresh_login,
+                )
             failure = self._sdk_failure(error, kwargs, replay)
             raise failure from (None if self.settings.auth_scope == "user" else error)
         except ProviderError as failure:

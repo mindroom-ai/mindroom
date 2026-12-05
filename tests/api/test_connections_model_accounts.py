@@ -10,9 +10,14 @@ import jwt
 import pytest
 
 from mindroom.api import main
+from mindroom.config.main import Config
+from mindroom.llm.messages import Message
+from mindroom.llm.provider import ModelRequest, RequestOverrides, complete
 from mindroom.providers.login_notices import claim_disconnected_notice
 from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
+from mindroom.providers.registry import build_model_provider
+from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import (
     publish_api_payload,
     trusted_upstream_env,
@@ -100,6 +105,8 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
         "id_token": unsigned_jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}}),
     }
     write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens})
+    auth_file = home / "auth.json"
+    original = auth_file.read_bytes()
     assert claim_disconnected_notice(root, _ALICE, "codex")
     assert claim_disconnected_notice(root, _BOB, "codex")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
@@ -138,10 +145,74 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
             assert (await read("alice"))["challenge"] == challenge
             assert not claim_disconnected_notice(root, _ALICE, "codex")
             assert (await mutate("cancel", "alice")).status_code == 204
-            assert (await read("alice"))["challenge"] is None
-            assert (home / "auth.json").exists()
+            preserved = await read("alice")
+            assert (preserved["connected"], preserved["challenge"]) == (True, None)
+            assert auth_file.read_bytes() == original
             assert (await mutate("disconnect", "alicealias")).status_code == 204
             assert not (home / "auth.json").exists()
             assert claim_disconnected_notice(root, _ALICE, "codex")
         finally:
             await CODEX_LOGINS.close_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [400, 401, 503, httpx.ReadTimeout, httpx.ConnectError])
+async def test_portal_distinguishes_rejected_login_from_refresh_outage(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: int | type[httpx.HTTPError],
+) -> None:
+    paths, headers = portal
+    config = Config.model_validate(
+        {
+            "models": {
+                "default": {
+                    "provider": "codex",
+                    "id": "gpt-6.2-sol",
+                    "extra_kwargs": {"auth_scope": "user"},
+                    "fallbacks": ["backup"],
+                },
+                "backup": {"provider": "synthetic", "id": "backup", "extra_kwargs": {"chars_per_second": 0}},
+            },
+        },
+    )
+    publish_api_payload(main.app, config.model_dump(mode="json"))
+    home = user_codex_home(paths.storage_root, _ALICE)
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 1}), "refresh_token": "saved"}},
+    )
+    auth_file = home / "auth.json"
+    original = auth_file.read_bytes()
+
+    def refresh(*_args: object, **_kwargs: object) -> httpx.Response:
+        if isinstance(failure, int):
+            return httpx.Response(failure, json={"error": "refresh failure"})
+        msg = "refresh transport error"
+        raise failure(msg)
+
+    monkeypatch.setattr(httpx, "post", refresh)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+
+        async def connected() -> bool:
+            response = await client.get(_PATH, headers=headers["alice"])
+            assert response.status_code == 200
+            return response.json()["accounts"][0]["connected"]
+
+        assert await connected()
+        identity = build_requester_execution_identity(agent_name="agent", runtime_paths=paths, requester_id=_ALICE)
+        provider = build_model_provider(config, paths, execution_identity=identity)
+        turn = await complete(
+            provider,
+            ModelRequest(
+                messages=(Message(role="user", content="Hello"),),
+                overrides=RequestOverrides(transient_retries="fallback"),
+            ),
+        )
+        assert turn.message.meta.fallback_model == "backup"
+        if failure in (400, 401):
+            assert not await connected()
+            assert not auth_file.exists()
+        else:
+            assert await connected()
+            assert auth_file.read_bytes() == original

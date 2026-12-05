@@ -41,6 +41,7 @@ from mindroom.llm.events import TextDelta, ToolCompleted, ToolProgress, ToolStar
 from mindroom.llm.messages import EMPTY_META, MessageMeta
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
+from mindroom.providers.login_notices import FallbackLoginNotice
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
 from mindroom.response_turn import (
     CompletedApprovalRun,
@@ -85,6 +86,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.utils import KnowledgeAccessSupport
     from mindroom.llm.events import RunEvent
     from mindroom.llm.messages import Message
+    from mindroom.llm.provider import ModelSelected
     from mindroom.llm.runs import AnyRunRecord, ToolExecution
     from mindroom.media_inputs import MediaInputs
     from mindroom.owner_run_options import OwnerRun
@@ -240,6 +242,12 @@ async def _continue_persisted_agent(
             )
 
         on_usage_updated = _note_resumed_usage
+    login_fallback = None
+
+    def note_login_fallback(selected: ModelSelected) -> None:
+        nonlocal login_fallback
+        login_fallback = FallbackLoginNotice.from_selection(selected)
+
     runner = ResumeRunner(
         build=build,
         config=config,
@@ -252,6 +260,7 @@ async def _continue_persisted_agent(
         continue_after_text=continue_after_text,
         turn_recorder=turn_recorder,
         on_usage_updated=on_usage_updated,
+        on_login_fallback=note_login_fallback,
     )
     native_events, driver_calls = resume_from_approval(persisted, continuation.calls, runner)
     events = drive_delegation_stream(
@@ -307,6 +316,7 @@ async def _continue_persisted_agent(
         tool_executions=collected.tool_executions,
         owner_run=restore_owner_run(response),
         completed_tools=tuple(presentation.tool_trace),
+        login_fallback=login_fallback,
         build_run_metadata=partial(
             agent_run_metadata_content,
             config,
@@ -489,7 +499,11 @@ async def _stream_continuation_turn(
         raise RuntimeError(message)
     if presentation.show_tool_calls:
         tool_trace_collector.extend(tool_trace)
-    return CompletedApprovalRun(response_text=response_text, metadata_content=run_metadata)
+    return CompletedApprovalRun(
+        response_text=response_text,
+        metadata_content=run_metadata,
+        login_fallback=completed[-1].login_fallback or (resume.attempt.login_fallback if resume.attempt else None),
+    )
 
 
 @dataclass(frozen=True)

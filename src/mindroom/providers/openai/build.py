@@ -47,6 +47,7 @@ from mindroom.providers.openai.codex_auth import (
     CODEX_BASE_URL,
     CodexAuthError,
     borrow_codex_key,
+    borrow_user_codex_key,
     login_required_error,
     user_codex_home,
 )
@@ -601,16 +602,15 @@ def _codex_clients(
     provider: str,
 ) -> SDKClients:
     def codex_client() -> AsyncOpenAI:
-        if not settings.has_codex_home:
-            raise login_required_error()
-        try:
-            token, account_id = borrow_codex_key(codex_home=settings.codex_home)
-        except (CodexAuthError, OSError) as error:
-            if settings.auth_scope == "user":
-                raise login_required_error() from None
-            if isinstance(error, CodexAuthError):
+        if settings.auth_scope == "user":
+            if settings.codex_home is None:
+                raise login_required_error()
+            token, account_id = borrow_user_codex_key(settings.codex_home)
+        else:
+            try:
+                token, account_id = borrow_codex_key(codex_home=settings.codex_home)
+            except CodexAuthError as error:
                 raise _cli_login_error(error, provider=provider) from error
-            raise
         headers = merge_headers(settings.default_headers, {"ChatGPT-Account-ID": account_id} if account_id else {})
         return _openai_client(token, {**options, "default_headers": headers or None}, settings, http_client)
 

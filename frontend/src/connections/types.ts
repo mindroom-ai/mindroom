@@ -97,7 +97,7 @@ export interface ModelAccountChallenge {
   user_code: string;
   /** Unix timestamp in seconds. */
   expires_at: number;
-  status: "pending" | "completed" | "failed" | "expired" | "canceled";
+  status: "pending" | "completed" | "failed" | "expired";
   error: string | null;
 }
 

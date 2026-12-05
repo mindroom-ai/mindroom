@@ -306,12 +306,7 @@ class _StreamingAttemptState:
 
     def note_login_fallback(self, selected: ModelSelected) -> None:
         """Remember a completed model turn that used fallback after a sign-in failure."""
-        if selected.fallback_provider is not None and selected.fallback_from_model is not None:
-            self.login_fallback = FallbackLoginNotice(
-                selected.fallback_provider,
-                selected.fallback_from_model,
-                selected.model_name,
-            )
+        self.login_fallback = FallbackLoginNotice.from_selection(selected)
 
     @property
     def pending_tools(self) -> list[Any]:

@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, incomplete_stream_error
+from mindroom.llm.errors import incomplete_stream_error
 from mindroom.llm.prompt_cache import FIXED_5M_PROMPT_CACHE, PromptCachePolicy
 from mindroom.llm.usage import add_usage
 
@@ -329,9 +329,8 @@ class ModelSelected:
     identity: ModelIdentity
     model_name: str
     capabilities: Capabilities
-    fallback_from_model: str | None = None
-    fallback_reason: str | None = None
-    fallback_provider: str | None = None
+    # The provider that required sign-in, when this attempt is its fallback.
+    login_required_provider: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -427,7 +426,7 @@ class StreamTracker:
             self.model_name = event.model_name
             self.capabilities = event.capabilities
             self.answered = False
-            self.login_fallback = event if event.fallback_reason == PROVIDER_LOGIN_REQUIRED else None
+            self.login_fallback = event if event.login_required_provider is not None else None
         elif isinstance(event, UsageReported):
             self.reported.observe(event)
         elif isinstance(event, TextDelta | ReasoningDelta | ToolCallReady | TurnCompleted):

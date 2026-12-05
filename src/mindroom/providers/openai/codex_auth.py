@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mindroom.file_locks import advisory_file_lock
-from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed
+from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
 from mindroom.providers.errors import CliLoginError
 from mindroom.providers.names import provider_route
 from mindroom.providers.openai.cli_login import borrow_under_lock, post_token_refresh, write_private_json
@@ -27,6 +27,7 @@ __all__ = [
     "CodexAuthError",
     "CodexLoginStatus",
     "borrow_codex_key",
+    "borrow_user_codex_key",
     "codex_account_id",
     "codex_installation_metadata",
     "codex_login_status",
@@ -96,7 +97,7 @@ def write_codex_auth(codex_home: Path, auth_payload: Mapping[str, Any]) -> None:
         write_private_json(codex_home / "auth.json", dict(auth_payload))
 
 
-def delete_codex_auth(codex_home: Path) -> bool:
+def delete_codex_auth(codex_home: Path, *, rejected_access_token: str | None = None) -> bool:
     """Delete the user's login without racing a refresh or replacing the lock's inode."""
     auth_path = codex_home / "auth.json"
     if not codex_home.is_dir():
@@ -104,6 +105,10 @@ def delete_codex_auth(codex_home: Path) -> bool:
     with advisory_file_lock(codex_home / "auth.json.lock"):
         if not auth_path.exists():
             return False
+        if rejected_access_token is not None:
+            tokens = _chatgpt_tokens(codex_home=codex_home)
+            if tokens is None or tokens["access_token"] != rejected_access_token:
+                return False  # A concurrent reconnect or refresh already replaced the rejected token.
         auth_path.unlink()
     return True
 
@@ -144,24 +149,55 @@ def _chatgpt_tokens(*, codex_home: str | Path | None) -> dict[str, Any] | None:
 
 
 def borrow_codex_key(*, codex_home: str | Path | None) -> tuple[str, str | None]:
-    """Return a valid Codex CLI ChatGPT access token and optional account id."""
+    """Return a valid shared Codex CLI access token and optional account id."""
+    return _borrow_codex_key(codex_home)
+
+
+def borrow_user_codex_key(codex_home: str, *, rejected_access_token: str | None = None) -> tuple[str, str | None]:
+    """Borrow a personal login, refreshing even an unexpired access token if Codex rejected it."""
+    try:
+        return _borrow_codex_key(codex_home, user_scoped=True, rejected_access_token=rejected_access_token)
+    except (CodexAuthError, OSError):
+        raise login_required_error() from None
+
+
+def _borrow_codex_key(
+    codex_home: str | Path | None,
+    *,
+    user_scoped: bool = False,
+    rejected_access_token: str | None = None,
+) -> tuple[str, str | None]:
     auth_path = _codex_auth_path(codex_home=codex_home)
-    return borrow_under_lock(
-        auth_path,
-        usable=lambda: _usable_access_token(read_codex_auth(auth_path)[1]),
-        refresh=lambda: _refresh_codex_auth(auth_path),
-    )
+
+    def usable() -> tuple[str, str | None] | None:
+        token = _usable_access_token(read_codex_auth(auth_path)[1])
+        return token if token is not None and token[0] != rejected_access_token else None
+
+    return borrow_under_lock(auth_path, usable=usable, refresh=lambda: _refresh_codex_auth(auth_path, user_scoped))
 
 
-def _refresh_codex_auth(auth_path: Path) -> tuple[str, str | None]:
+def _refresh_codex_auth(auth_path: Path, user_scoped: bool) -> tuple[str, str | None]:
     auth, tokens = read_codex_auth(auth_path)
     refresh_token = tokens.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token.strip():
+        if user_scoped:
+            auth_path.unlink()  # No way to repair this unusable access token.
         msg = "No Codex refresh token found. Run `codex login` to re-authenticate."
         raise CodexAuthError(msg)
 
-    refreshed = _refresh_codex_tokens(refresh_token)
-    if not refreshed.get("access_token"):
+    try:
+        refreshed = _refresh_codex_tokens(refresh_token)
+    except CodexAuthError as error:
+        if not user_scoped:
+            raise
+        # The refresh lock still owns this exact login. An outage must never delete it.
+        if error.status_code in {400, 401}:
+            auth_path.unlink()
+            raise login_required_error() from None
+        raise _user_refresh_unavailable() from None
+    if not isinstance(refreshed.get("access_token"), str) or not refreshed["access_token"].strip():
+        if user_scoped:
+            raise _user_refresh_unavailable()
         msg = "Codex token refresh response did not include an access token."
         raise CodexAuthError(msg)
 
@@ -169,6 +205,10 @@ def _refresh_codex_auth(auth_path: Path) -> tuple[str, str | None]:
     auth["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
     write_private_json(auth_path, auth)
     return str(tokens["access_token"]), _account_id(tokens)
+
+
+def _user_refresh_unavailable() -> ProviderUnavailable:
+    return ProviderUnavailable("Codex sign-in could not be refreshed. Try again later.", provider="codex")
 
 
 def _codex_auth_path(*, codex_home: str | Path | None) -> Path:

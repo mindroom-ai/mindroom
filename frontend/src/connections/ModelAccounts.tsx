@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy, ExternalLink } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -16,7 +16,7 @@ import type {
 const path = "/api/connections/model-accounts";
 const sectionId = "model-accounts";
 const expired = "Codex sign-in expired. Try again.";
-type Action = "connect" | "cancel" | "disconnect" | "status";
+type Action = "connect" | "cancel" | "disconnect";
 
 async function readAccount(signal: AbortSignal) {
   const { accounts } = await requestConnection<ModelAccountsResponse>(
@@ -64,23 +64,24 @@ function DeviceCode({ challenge }: { challenge: ModelAccountChallenge }) {
 export function ModelAccounts() {
   const [account, setAccount] = useState<ModelAccount | null>();
   const [busy, setBusy] = useState<Action | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(true);
+  const [error, setError] = useState<{
+    action: Action | "status";
+    message: string;
+  } | null>(null);
   const [confirm, setConfirm] = useState(false);
   const request = useRef<AbortController | null>(null);
   const challenge = account?.challenge;
   const pending = challenge?.status === "pending" ? challenge : null;
   const visible = !!account;
 
-  const run = useCallback(async (action: Action, poll?: AbortController) => {
-    const controller = poll ?? new AbortController();
+  async function run(action: Action) {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     const { signal } = controller;
-    if (signal.aborted) return;
-    if (!poll) {
-      request.current?.abort();
-      request.current = controller;
-      setError(null);
-      setBusy(action);
-    }
+    setError(null);
+    setBusy(action);
     try {
       const endpoint = `${path}/codex/${action}`;
       if (action === "connect") {
@@ -88,15 +89,15 @@ export function ModelAccounts() {
           endpoint,
           signal,
           "POST",
+          {},
+          { unavailableDetail: true },
         );
         if (!signal.aborted)
           setAccount((current) => current && { ...current, challenge: next });
-        return;
-      }
-      if (action !== "status") {
+      } else {
         await requestConnection<void>(endpoint, signal, "POST");
         if (signal.aborted) return;
-        // The mutation succeeded even if the following status read fails.
+        // The mutation succeeded even if its status read fails.
         setAccount(
           (current) =>
             current && {
@@ -108,54 +109,64 @@ export function ModelAccounts() {
               }),
             },
         );
+        setRefresh(true);
       }
-      let next = await readAccount(signal);
-      // The credential read can finish just before the server reports completion.
-      if (
-        !signal.aborted &&
-        next?.challenge?.status === "completed" &&
-        !next.connected
-      )
-        next = await readAccount(signal);
-      if (!signal.aborted) setAccount(next);
     } catch (cause) {
       if (!signal.aborted)
-        setError(
-          errorText(cause, "Could not check or update the model account."),
-        );
+        setError({
+          action,
+          message: errorText(cause, `Could not ${action} the model account.`),
+        });
     } finally {
-      if (!poll && !signal.aborted) setBusy(null);
+      if (!signal.aborted) setBusy(null);
     }
-  }, []);
+  }
 
-  useEffect(() => {
-    void run("status");
-    return () => request.current?.abort();
-  }, [run]);
+  useEffect(() => () => request.current?.abort(), []);
 
+  const statusFailed = error?.action === "status";
   useEffect(() => {
-    if (!pending || busy) return;
+    if (busy || (!refresh && !pending)) return;
     const controller = new AbortController();
     request.current = controller;
-    // Each pending response schedules the next read, without overlapping requests.
-    const poll = error
-      ? undefined
-      : window.setTimeout(() => void run("status", controller), 2500);
-    const expiry = window.setTimeout(
-      () => {
-        if (controller.signal.aborted) return;
-        controller.abort();
-        setAccount((current) => current && { ...current, challenge: null });
-        setError(expired);
-      },
-      pending.expires_at * 1000 - Date.now(),
-    );
+    const { signal } = controller;
+    async function readStatus() {
+      try {
+        const next = await readAccount(signal);
+        if (!signal.aborted) setAccount(next);
+      } catch (cause) {
+        if (!signal.aborted)
+          setError({
+            action: "status",
+            message: errorText(cause, "Could not check the model account."),
+          });
+      } finally {
+        if (!signal.aborted) setRefresh(false);
+      }
+    }
+    // One owner for every status read. A pending snapshot schedules the next poll.
+    let poll: number | undefined;
+    if (refresh) void readStatus();
+    else if (!statusFailed)
+      poll = window.setTimeout(() => void readStatus(), 2500);
+    const expiry =
+      pending &&
+      window.setTimeout(
+        () => {
+          if (signal.aborted) return;
+          controller.abort();
+          setAccount((current) => current && { ...current, challenge: null });
+          setError({ action: "connect", message: expired });
+          setRefresh(false);
+        },
+        pending.expires_at * 1000 - Date.now(),
+      );
     return () => {
       window.clearTimeout(poll);
-      window.clearTimeout(expiry);
+      window.clearTimeout(expiry ?? undefined);
       controller.abort();
     };
-  }, [busy, error, pending, run]);
+  }, [busy, pending, refresh, statusFailed]);
 
   // A notice can link here before the account list (and its anchor) exists.
   useEffect(() => {
@@ -164,7 +175,7 @@ export function ModelAccounts() {
   }, [visible]);
 
   const message =
-    error ??
+    error?.message ??
     (challenge?.status === "expired"
       ? expired
       : challenge?.status === "failed"
@@ -173,16 +184,19 @@ export function ModelAccounts() {
   const buttonProps = {
     variant: "outline" as const,
     size: "sm" as const,
-    disabled: busy !== null,
+    disabled: busy !== null || refresh,
   };
   const alert = message && (
     <Alert variant="destructive">
       <AlertDescription>{message}</AlertDescription>
-      {error && (
+      {statusFailed && (
         <Button
           {...buttonProps}
           className="mt-3"
-          onClick={() => void run("status")}
+          onClick={() => {
+            setError(null);
+            setRefresh(true);
+          }}
         >
           Retry status
         </Button>

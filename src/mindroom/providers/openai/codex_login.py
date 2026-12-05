@@ -16,8 +16,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from mindroom import __version__
+from mindroom.providers.login_notices import reset_disconnected_notice
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
+    codex_login_status,
     delete_codex_auth,
     read_codex_auth,
     user_codex_home,
@@ -29,7 +31,9 @@ from mindroom.runtime_shutdown import close_at_process_shutdown
 
 if TYPE_CHECKING:
     from asyncio.subprocess import Process
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator
+
+    from mindroom.providers.openai.codex_auth import CodexLoginStatus
 
 __all__ = ["CODEX_LOGINS", "CodexLoginChallenge", "CodexLoginManager", "CodexLoginUnavailableError"]
 
@@ -39,9 +43,8 @@ _MAX_ACTIVE_LOGINS = 16
 _START_ERROR = "Could not start Codex sign-in. Check that the server has a Codex CLI with device login support."
 _LOGIN_ERROR = "Codex sign-in did not complete. Try again."
 _CA_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE")
-type _Status = Literal["pending", "completed", "failed", "expired", "canceled"]
+type _Status = Literal["pending", "completed", "failed", "expired"]
 type _Owner = tuple[Path, str]
-type _OnChange = Callable[[Path, str], None]
 
 
 class CodexLoginUnavailableError(RuntimeError):
@@ -67,10 +70,9 @@ class _Login:
     saving: bool = False
 
 
-def _credentials_changed(owner: _Owner, on_change: _OnChange | None) -> None:
+def _credentials_changed(owner: _Owner) -> None:
     clear_cooldowns_for_scope(f":user:{user_codex_scope_key(owner[1])}")
-    if on_change is not None:
-        on_change(*owner)
+    reset_disconnected_notice(*owner, "codex")
 
 
 def _write_rpc(process: Process, method: str, request_id: int | None = None, **params: object) -> None:
@@ -177,7 +179,7 @@ async def _app_server(cli: str) -> AsyncIterator[tuple[Process, Path]]:
                 await process.communicate()
 
 
-async def _run_login(cli: str, owner: _Owner, login: _Login, on_change: _OnChange | None) -> CodexLoginChallenge | None:
+async def _run_login(cli: str, owner: _Owner, login: _Login) -> CodexLoginChallenge | None:
     challenge = None
     try:
         async with _app_server(cli) as (process, scratch):
@@ -190,7 +192,7 @@ async def _run_login(cli: str, owner: _Owner, login: _Login, on_change: _OnChang
             auth, _tokens = await asyncio.to_thread(read_codex_auth, scratch / "auth.json")
         # Reap the process and wipe scratch before waiting on any refresh of the permanent login.
         await asyncio.to_thread(write_codex_auth, user_codex_home(*owner), auth)
-        _credentials_changed(owner, on_change)
+        _credentials_changed(owner)
     except TimeoutError:
         status, error = "expired", None
     except (CodexAuthError, OSError, TypeError, ValueError, RecursionError):
@@ -212,9 +214,7 @@ class CodexLoginManager:
         """Check whether the server can launch Codex."""
         return shutil.which("codex") is not None
 
-    def get_challenge(self, storage_root: Path, user_id: str) -> CodexLoginChallenge | None:
-        """Read this user's pending challenge or a short-lived terminal result."""
-        owner = (storage_root, user_id)
+    def _challenge(self, owner: _Owner) -> CodexLoginChallenge | None:
         if (login := self._active.get(owner)) is not None:
             return login.ready.result() if login.ready.done() else None
         recent = self._recent.get(owner)
@@ -223,25 +223,35 @@ class CodexLoginManager:
         self._recent.pop(owner, None)
         return None
 
-    async def start_login(
-        self,
-        storage_root: Path,
-        user_id: str,
-        *,
-        on_credential_change: _OnChange | None = None,
-    ) -> CodexLoginChallenge:
+    async def snapshot(self, storage_root: Path, user_id: str) -> tuple[CodexLoginStatus, CodexLoginChallenge | None]:
+        """Read credentials and challenge from the same side of a device-login publication."""
+        owner = (storage_root, user_id)
+        home = user_codex_home(*owner)
+        while True:
+            challenge = self._challenge(owner)
+            status = await asyncio.to_thread(codex_login_status, codex_home=home)
+            if (login := self._active.get(owner)) is not None and login.saving:
+                await asyncio.shield(login.task)
+            elif challenge is self._challenge(owner):
+                return status, challenge
+
+    async def start_login(self, storage_root: Path, user_id: str) -> CodexLoginChallenge:
         """Return the pending challenge, starting a new helper if necessary."""
         owner = (storage_root, user_id)
         login = self._active.get(owner)
         if login is None:
-            if len(self._active) >= _MAX_ACTIVE_LOGINS or (cli := shutil.which("codex")) is None:
-                raise CodexLoginUnavailableError(_START_ERROR)
+            if (cli := shutil.which("codex")) is None:
+                msg = "The Codex CLI is not installed on this server."
+                raise CodexLoginUnavailableError(msg)
+            if len(self._active) >= _MAX_ACTIVE_LOGINS:
+                msg = "Too many Codex sign-ins are in progress. Try again shortly."
+                raise CodexLoginUnavailableError(msg)
             now = time.time()
             self._recent = {key: item for key, item in self._recent.items() if item.expires_at + _RESULT_TTL > now}
             self._recent.pop(owner, None)
             login = _Login(asyncio.get_running_loop().create_future())
             self._active[owner] = login
-            login.task = asyncio.create_task(_run_login(str(Path(cli).resolve()), owner, login, on_credential_change))
+            login.task = asyncio.create_task(_run_login(str(Path(cli).resolve()), owner, login))
             login.task.add_done_callback(lambda task: self._settled(owner, task))
         if (challenge := await asyncio.shield(login.ready)) is None:
             raise CodexLoginUnavailableError(_START_ERROR)
@@ -263,17 +273,11 @@ class CodexLoginManager:
             await asyncio.shield(asyncio.gather(login.task, return_exceptions=True))
         self._recent.pop(owner, None)
 
-    async def disconnect(
-        self,
-        storage_root: Path,
-        user_id: str,
-        *,
-        on_credential_change: _OnChange | None = None,
-    ) -> bool:
+    async def disconnect(self, storage_root: Path, user_id: str) -> bool:
         """Cancel device login and forget the stored login, if present."""
         await self.cancel_login(storage_root, user_id)
         deleted = await asyncio.to_thread(delete_codex_auth, user_codex_home(storage_root, user_id))
-        _credentials_changed((storage_root, user_id), on_credential_change)
+        _credentials_changed((storage_root, user_id))
         return deleted
 
     async def close_all(self) -> None:

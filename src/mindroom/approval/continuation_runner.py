@@ -449,6 +449,7 @@ class ApprovalContinuationRunner:
                 scheduled_history_budget=request.scheduled_history_budget,
                 silent_schedule=request.silent_schedule,
                 origin=request.response_envelope.origin,
+                participation_turn=request.participation is not None,
                 memory_prompt=request.prompt,
                 memory_thread_history=tuple(
                     ApprovalMemoryTurn(
@@ -958,23 +959,21 @@ class ApprovalContinuationRunner:
             )
         current = await self.deps.approval_store.approval_continuation(claimed.approval_id) or claimed
         if isinstance(result, CompletedApprovalRun):
-            return (
-                await self.deps.delivery_gateway.deliver_final(
-                    FinalDeliveryRequest(
-                        target=target,
-                        existing_event_id=claimed.response_event_id,
-                        response_text=result.response_text,
-                        identity=identity,
-                        tool_trace=tool_trace if claimed.show_tool_calls else None,
-                        hidden_tool_trace=(
-                            tuple(tool_trace) if request.silent_schedule and not claimed.show_tool_calls else ()
-                        ),
-                        extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
-                        live_checkpoint=progress.live_checkpoint if progress is not None else None,
+            outcome = await self.deps.delivery_gateway.deliver_final(
+                FinalDeliveryRequest(
+                    target=target,
+                    existing_event_id=claimed.response_event_id,
+                    response_text=result.response_text,
+                    identity=identity,
+                    tool_trace=tool_trace if claimed.show_tool_calls else None,
+                    hidden_tool_trace=(
+                        tuple(tool_trace) if request.silent_schedule and not claimed.show_tool_calls else ()
                     ),
+                    extra_content=merge_response_extra_content(result.metadata_content, claimed.attachment_ids),
+                    live_checkpoint=progress.live_checkpoint if progress is not None else None,
                 ),
-                current,
             )
+            return replace(outcome, login_fallback=result.login_fallback), current
         if current.state in {"waiting", "ready"}:
             return (
                 FinalDeliveryOutcome(
@@ -1083,7 +1082,7 @@ class ApprovalContinuationRunner:
                     return owed
                 return outcome
 
-            await self.locked.run_and_settle_locked_response(
+            outcome = await self.locked.run_and_settle_locked_response(
                 request,
                 target=target,
                 lifecycle=lifecycle,
@@ -1096,9 +1095,14 @@ class ApprovalContinuationRunner:
                 ),
                 post_response_deps=lambda: self._approval_post_response_deps(claimed),
             )
-            ending = progress.ending
-            assert ending is not None, "a settled resume has its ending"
+            ending = outcome.ending
             await self._settle_claimed_resume_ending(post_effect_continuation, ending, target=target)
+        if not claimed.participation_turn:
+            self.locked.queue_fallback_login_notice(
+                request,
+                target,
+                outcome,
+            )
         return ending
 
     async def _settle_claimed_resume_ending(
