@@ -646,7 +646,7 @@ class PyAutoGuiDesktopProvider:
             msg = f"Accessibility element {element_index} has no clickable bounds inside the allowed app window."
             raise DesktopProviderError(msg)
         x, y = _rect_center(bounds)
-        self._mapped_display(DesktopRect(x, y, 1, 1))
+        self._mapped_display(DesktopRect(x, y, 1, 1), ax_scroll_sent=fallback_target.ax_scroll_sent)
         self._click_point(
             x,
             y,
@@ -712,7 +712,7 @@ class PyAutoGuiDesktopProvider:
             error = AccessibilityScrollPartialError if target.ax_scroll_sent else DesktopProviderError
             raise error(msg)
         x, y = _rect_center(target.element.bounds)
-        self._mapped_display(DesktopRect(x, y, 1, 1))
+        self._mapped_display(DesktopRect(x, y, 1, 1), ax_scroll_sent=target.ax_scroll_sent)
         self._scroll_input(
             direction,
             clicks,
@@ -1557,11 +1557,12 @@ class PyAutoGuiDesktopProvider:
         width, height = self._screen_size()
         return (DisplayGeometry("primary", DesktopRect(0, 0, width, height), width, height),)
 
-    def _mapped_display(self, region: DesktopRect) -> DisplayGeometry:
+    def _mapped_display(self, region: DesktopRect, *, ax_scroll_sent: bool = False) -> DisplayGeometry:
         try:
             return display_for_region(self._display_geometry(), region)
         except DisplayMappingError as exc:
-            raise DesktopProviderError(str(exc)) from exc
+            error = AccessibilityScrollPartialError if ax_scroll_sent else DesktopProviderError
+            raise error(str(exc)) from exc
 
     def _screen_size(self) -> tuple[int, int]:
         size = self._pyautogui.size()

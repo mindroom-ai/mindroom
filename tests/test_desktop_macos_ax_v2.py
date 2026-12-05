@@ -33,6 +33,7 @@ from mindroom.desktop.accessibility import (
     matches_wait_condition,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
+from mindroom.desktop.displays import DisplayGeometry
 from mindroom.desktop.gui_actions import execute_batch_step, execute_fallback_control, execute_semantic_control
 from mindroom.desktop.input import normalize_click_modifiers, normalize_key_chord
 from mindroom.desktop.macos_ax_activation import AXEnablementTracker
@@ -873,22 +874,31 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["click_element", "scroll_element", "batch"])
+@pytest.mark.parametrize("off_display", [False, True], ids=["invalid-bounds", "off-display"])
 async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
     ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
     monkeypatch: pytest.MonkeyPatch,
     action: str,
+    off_display: bool,
 ) -> None:
     """Re-observe after a native scroll, without using stale bounds or completing the pointer step."""
     bridge, backend, services = ax_receipt_bridge
     bridge.grant_local_control(60)
+    if off_display:
+        services.attributes["window-1"]["position"] = SimpleNamespace(x=600, y=20)
+        display = DisplayGeometry("primary", DesktopRect(0, 0, 1280, 800), 1280, 800)
+        monkeypatch.setattr(bridge.provider, "_display_geometry", lambda: (display,))
     row = services.attributes["button"]
-    y = 100 if action == "click_element" else 900
-    row.update(role="AXRow", position=SimpleNamespace(x=100, y=y), size=SimpleNamespace(width=200, height=30))
+    x = 1190 if off_display else 100
+    y = 100 if action == "click_element" and not off_display else 900
+    row.update(role="AXRow", position=SimpleNamespace(x=x, y=y), size=SimpleNamespace(width=200, height=30))
     services.actions["button"] = UserList(["AXScrollToVisible"])
     state = backend.get_app_state(APP_ID)
 
     def scroll_to_visible() -> None:
-        if action == "scroll_element":
+        if off_display:
+            row["position"] = SimpleNamespace(x=x, y=500)
+        elif action == "scroll_element":
             row["position"] = SimpleNamespace(x=100, y=950)
         else:
             row.pop("size")
@@ -913,7 +923,10 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
     assert receipt.ok, receipt
     assert receipt.result["action_outcome"] == "partial"
     assert receipt.result["action_completed"] is False
-    assert "AX scrolling succeeded" in str(receipt.result["warning"])
+    warning = str(receipt.result["warning"])
+    assert "AX scrolling succeeded" in warning
+    if off_display:
+        assert "inside one display" in warning
     assert receipt.result["state"]["state_id"] != state.state_id
     if action == "batch":
         assert receipt.result["completed_steps"] == 0
