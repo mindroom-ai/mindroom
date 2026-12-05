@@ -17,7 +17,7 @@ from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import nio
 import pytest
@@ -76,7 +76,7 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     EncryptedDesktopMedia,
 )
-from mindroom.desktop.provider import DesktopProviderError, ScreenCapture
+from mindroom.desktop.provider import BackgroundClickEffectUnverifiedError, DesktopProviderError, ScreenCapture
 from mindroom.desktop.reply_fitting import _WIDEST_METRICS
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.matrix.olm_to_device import OlmToDeviceError, PinnedMatrixDevice
@@ -7452,6 +7452,142 @@ async def test_batch_fails_closed_before_step_zero_on_validation_resolution_or_t
 
     assert provider.calls[calls_before:] == []
     bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["single", "capture-failed", "single-escape", "batch", "batch-escape"])
+async def test_dispatched_click_with_unverified_effect_is_not_reported_as_completed(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Unknown single clicks observe where possible, batches stop, and physical Esc wins over either receipt."""
+    provider = FakeProvider()
+    double_click = provider.double_click
+
+    bridge = DesktopBridge(
+        object(),
+        provider,
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=_ArmedEscapeMonitor,
+    )
+    in_batch = scenario.startswith("batch")
+    escape = scenario.endswith("escape")
+
+    def post_double_click(**parameters: object) -> None:
+        double_click(**parameters)
+        if escape:
+            bridge._on_physical_escape()
+        msg = "Background click events were posted to the app, but their effect is unverified."
+        raise BackgroundClickEffectUnverifiedError(msg)
+
+    monkeypatch.setattr(provider, "double_click", post_double_click)
+    provider.screenshot_error = scenario == "capture-failed"
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state_id = _response(transport).result["state"]["state_id"]
+        click = {"x": 100, "y": 200, "button": "left"}
+        if in_batch:
+            await _send(
+                bridge,
+                "batch",
+                2,
+                app=APP_ID,
+                state_id=state_id,
+                steps=[
+                    {"action": "wait", "ms": 1},
+                    {"action": "double_click", **click},
+                    {"action": "type_text", "text": "not sent"},
+                ],
+            )
+        else:
+            await _send(bridge, "double_click", 2, app=APP_ID, state_id=state_id, **click)
+
+        response = _response(transport)
+        assert response.ok is not escape
+        assert response.result["action_outcome"] == "unknown"
+        assert response.result.get("action_completed") is not True
+        assert ("state" in response.result) == (not escape and not in_batch)
+        if escape:
+            assert (response.result["interrupted_by_user"], response.result["requires_requery"]) == (True, True)
+            assert response.screenshot is None
+        else:
+            warning = str(response.result["warning"])
+            assert "effect is unverified" in warning
+            assert "do not repeat" in warning.lower()
+            assert "get_app_state" in warning
+        assert [action for action, _ in provider.calls if action in {"double_click", "type_text"}] == ["double_click"]
+        if in_batch:
+            assert (response.result["completed_steps"], response.result["total_steps"]) == (1, 3)
+            if not escape:
+                assert response.result["failed_step"] == {"index": 1, "action": "double_click"}
+        elif not escape:
+            assert response.result["state"]["state_id"] != state_id
+            if scenario == "capture-failed":
+                assert response.result["follow_up_screenshot"] == "failed"
+                assert "The desktop action completed" not in warning
+            else:
+                assert response.screenshot is not None
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["double_click", "batch"])
+async def test_oversized_follow_up_preserves_recovery_warning(
+    transport: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Keep receipt guidance when window metadata alone exceeds the observation limit."""
+    provider = FakeProvider()
+    collect = provider.get_app_state
+    windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
+    monkeypatch.setattr(
+        provider,
+        "double_click",
+        Mock(side_effect=BackgroundClickEffectUnverifiedError("Do not retry.")),
+    )
+    monkeypatch.setattr(provider, "keypress", Mock(side_effect=AccessibilityError("Second step failed.")))
+    bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state_id = _response(transport).result["state"]["state_id"]
+        monkeypatch.setattr(
+            provider,
+            "get_app_state",
+            lambda app, **kw: replace(collect(app, **kw), windows=windows),
+        )
+        if action == "batch":
+            await _send(
+                bridge,
+                action,
+                2,
+                app=APP_ID,
+                state_id=state_id,
+                steps=[{"action": "click", "x": 100, "y": 200}, {"action": "keypress", "keys": ["return"]}],
+            )
+        else:
+            await _send(bridge, action, 2, app=APP_ID, state_id=state_id, x=100, y=200)
+
+        response = _response(transport)
+        assert response.ok
+        assert response.result["action_outcome"] == ("partial" if action == "batch" else "unknown")
+        assert "state" not in response.result
+        assert response.screenshot is None
+        warning = str(response.result["warning"])
+        assert "inline reply size limit" in warning
+        assert "get_app_state" in warning
+        if action == "batch":
+            assert response.result["failed_step"] == {"index": 1, "action": "keypress", "error": "Second step failed."}
+            assert "1 of 2 steps" in warning
+            assert "Do not repeat the completed steps automatically" in warning
+            assert "inspect the fresh app state" not in warning
+        else:
+            assert "Do not retry." in warning
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio

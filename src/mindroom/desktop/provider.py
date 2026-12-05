@@ -15,6 +15,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityBackend,
     AccessibilityCapture,
     AccessibilityError,
+    AccessibilityMenuShortcutDisabledError,
     AccessibilityState,
     AttachedSheetCapture,
     DesktopApp,
@@ -38,8 +39,11 @@ if TYPE_CHECKING:
 
     from PIL.Image import Image as PillowImage
 
-_MACOS_UNICODE_CHUNK_LENGTH = 20
 _WINDOW_BINDING_ERROR = "macOS could not bind the accessibility target to one exact application window."
+
+
+class BackgroundClickEffectUnverifiedError(AccessibilityActionOutcomeUnknownError):
+    """Background click events were posted, but their effect could not be verified."""
 
 
 class DesktopProviderError(RuntimeError):
@@ -171,7 +175,7 @@ class DesktopProvider(Protocol):
         click_count: int = 1,
         modifiers: Sequence[str] = (),
     ) -> None:
-        """Press one state-scoped semantic element, with optional click count and modifier keys."""
+        """Press a semantic element; raise if its effect is unverified."""
         ...
 
     def set_value(
@@ -221,7 +225,7 @@ class DesktopProvider(Protocol):
         modifiers: Sequence[str] = (),
         allow_window_fallback: bool = False,
     ) -> None:
-        """Click normalized app coordinates after revalidating state."""
+        """Click normalized app coordinates; raise if the effect is unverified."""
         ...
 
     def hover(self, *, app_id: str, state_id: str, x: int, y: int, allow_window_fallback: bool = False) -> None:
@@ -238,7 +242,7 @@ class DesktopProvider(Protocol):
         button: str,
         allow_window_fallback: bool = False,
     ) -> None:
-        """Perform a bounded double click at one validated app coordinate."""
+        """Perform a bounded double click; raise if the effect is unverified."""
         ...
 
     def drag(
@@ -1033,6 +1037,18 @@ class PyAutoGuiDesktopProvider:
             except macos_paste.ClipboardChangedError as exc:
                 error = AccessibilityActionOutcomeUnknownError if exc.input_sent else AccessibilityError
                 raise error(str(exc)) from exc
+            except AccessibilityMenuShortcutDisabledError as exc:
+                plain_text_hint = (
+                    " Try format='text' only if formatting is optional and the target supports native text insertion."
+                )
+                rich_formats = {"md": ("Markdown", plain_text_hint), "html": ("HTML", plain_text_hint)}
+                format_name, hint = rich_formats.get(fmt, ("plain-text", ""))
+                msg = (
+                    f"The app's Paste menu item is disabled; no {format_name} paste was sent. "
+                    "This can happen if the app hasn't been activated yet. "
+                    f"If menu paste is needed, ask the user to bring the app to the front and re-observe.{hint}"
+                )
+                raise AccessibilityError(msg) from exc
         after = read_value() if before is not None and read_value is not None else None
         if before is None or after is None or after[0] != before[0] or after[1] == before[1]:
             msg = "Could not verify a change in the target editor after paste; the outcome is unknown."
@@ -1365,7 +1381,6 @@ class PyAutoGuiDesktopProvider:
         allow_xpc_panel: bool = False,
     ) -> None:
         if sys.platform == "darwin":
-            modifier_kwargs: dict[str, object] = {"modifiers": modifiers} if modifiers else {}
             if process_id is not None:
                 bg = self._background_pointer_target(
                     process_id,
@@ -1383,10 +1398,13 @@ class PyAutoGuiDesktopProvider:
                     window_id=bg.window_id,
                     window_rect=bg.window_rect,
                     check=bg.check,
-                    **modifier_kwargs,  # ty: ignore[invalid-argument-type]
+                    modifiers=modifiers,
                 )
+                if count > 1 or modifiers:
+                    msg = "Background click events were posted to the app, but their effect is unverified."
+                    raise BackgroundClickEffectUnverifiedError(msg)
             else:
-                macos_input.click(x, y, button=button, count=count, **modifier_kwargs)  # ty: ignore[invalid-argument-type]
+                macos_input.click(x, y, button=button, count=count, modifiers=modifiers)
             return
         held: list[str] = []
         pyautogui_modifiers = {"cmd": "command", "ctrl": "ctrl", "alt": "alt", "shift": "shift"}
@@ -1850,8 +1868,7 @@ def _type_macos_unicode(text: str, *, before_chunk: Callable[[], None]) -> None:
     """Post layout-independent Unicode keyboard events to the active macOS app after each focus check."""
     import Quartz  # noqa: PLC0415
 
-    for offset in range(0, len(text), _MACOS_UNICODE_CHUNK_LENGTH):
-        chunk = text[offset : offset + _MACOS_UNICODE_CHUNK_LENGTH]
+    for chunk in macos_input.chunk_utf16(text):
         utf16_length = len(chunk.encode("utf-16-le")) // 2
         key_down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)  # ty: ignore[missing-attribute]
         key_up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)  # ty: ignore[missing-attribute]
@@ -1921,6 +1938,7 @@ def _rect_center(rect: DesktopRect) -> tuple[int, int]:
 
 
 __all__ = [
+    "BackgroundClickEffectUnverifiedError",
     "DesktopProvider",
     "DesktopProviderError",
     "PyAutoGuiDesktopProvider",
