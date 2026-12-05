@@ -4686,7 +4686,7 @@ dev = [
     { name = "markdown-gfm-admonition" },
     { name = "pre-commit", specifier = ">=4.2" },
     { name = "pre-commit-uv", specifier = ">=4.1.4" },
-    { name = "privata", specifier = ">=0.9.2" },
+    { name = "privata", specifier = ">=0.10" },
     { name = "pytest", specifier = ">=8.4.1" },
     { name = "pytest-asyncio", specifier = ">=1.1" },
     { name = "pytest-cov", specifier = ">=6.2.1" },
@@ -6471,11 +6471,11 @@ wheels = [
 
 [[package]]
 name = "privata"
-version = "0.9.2"
+version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0a/8f/b7e0fc971e3ba6b53c7524d668f32b6d693b68a32e61901c913dca80c692/privata-0.9.2.tar.gz", hash = "sha256:dbd82e055e136bb06650bd3fbdf350d75876ec0073f24020c417bca180272c8c", size = 114598, upload-time = "2026-12-05T05:42:47.336Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/dc/2d/30d2d4750e8fd6d02da939a3a3fa489a40114a18930c6dc8cfd1e4e5760a/privata-0.10.0.tar.gz", hash = "sha256:d2d4a4dba564837c6baf2fb3a9e933a7da8dabc85faaf93502976f6430e3b1d1", size = 131192, upload-time = "2026-12-05T20:03:44.033Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dc/a2/6cbae2a4d9e11bf8f4b34d426378aca662eafd6f4497e3317432ccc58691/privata-0.9.2-py3-none-any.whl", hash = "sha256:c3efe9ec0ec2507c43f00aff4fb7c8723ac2054a23e1e5ef6b670359ec66ca72", size = 37222, upload-time = "2026-12-05T05:42:46.176Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/00/bdd8e15721fd2466b9637e2e7eea8d7a4d4c006da95afce5f9a0ebcc8a6c/privata-0.10.0-py3-none-any.whl", hash = "sha256:7b8bd270bf558f19f8e966d770ad19d5e8a3c98ddb485b06cde51892fc882947", size = 48933, upload-time = "2026-12-05T20:03:42.839Z" },
 ]
 
 [[package]]

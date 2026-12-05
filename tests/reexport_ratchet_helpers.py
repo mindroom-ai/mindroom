@@ -1,4 +1,4 @@
-"""AST helpers for resolving module imports and lexical bindings in the re-export ratchet."""
+"""AST helpers for checking defining-module imports, exports, and Tach interfaces."""
 
 from __future__ import annotations
 
@@ -170,12 +170,12 @@ def module_attribute_reads(
     yield from visit(list(tree.body), {}, set())
 
 
-def module_bindings(
+def module_definitions(
     nodes: list[ast.AST],
     modules: Collection[str] = (),
     package: str | None = None,
-) -> tuple[set[str], set[str]]:
-    """Return locally defined names and names bound by imports or aliases of imports."""
+) -> set[str]:
+    """Return locally defined names, excluding imports and aliases of imports."""
     imported = set()
     defined = set()
     assignments: list[tuple[str, str, bool]] = []
@@ -204,36 +204,20 @@ def module_bindings(
             break
         aliases.update(new)
         mindroom_aliases.update(alias for alias, root, _ in assignments if root in mindroom_aliases)
-    return defined - aliases, imported | aliases
+    return defined - aliases
 
 
-def listed_reexports(
-    nodes: list[ast.AST],
-    source: str,
-    modules: Collection[str] = (),
-    package: str | None = None,
-) -> set[str]:
-    """Find imported names and their aliases in literal module-scope `__all__` lists."""
-    defined, imported = module_bindings(nodes, modules, package)
-    exports = set()
-    export_targets = set()
-    export_mentions = set()
-    for node in nodes:
-        match node:
-            case ast.Name(id="__all__"):
-                export_mentions.add(node)
+def literal_exports(tree: ast.Module, *, required: bool = True) -> set[str]:
+    """Read a literal `__all__`, treating an absent optional list as empty."""
+    for statement in tree.body:
+        match statement:
             case (
-                ast.Assign(targets=[ast.Name(id="__all__") as target], value=value)
-                | ast.AnnAssign(
-                    target=ast.Name(id="__all__") as target,
-                    value=value,
-                )
+                ast.Assign(targets=[ast.Name(id="__all__")], value=value)
+                | ast.AnnAssign(target=ast.Name(id="__all__"), value=ast.expr() as value)
             ):
-                assert isinstance(value, ast.List | ast.Tuple), f"{source}:{node.lineno}: keep __all__ literal"
-                assert all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in value.elts), (
-                    f"{source}:{node.lineno}: __all__ must contain literal names"
-                )
-                export_targets.add(target)
-                exports.update(item.value for item in value.elts if isinstance(item, ast.Constant))
-    assert export_mentions == export_targets, f"{source}: keep __all__ as an explicit list of exported names"
-    return (exports if "*" in imported else exports & imported) - defined
+                assert isinstance(value, ast.List | ast.Tuple), "__all__ must be a literal list or tuple"
+                names = ast.literal_eval(value)
+                assert all(isinstance(name, str) for name in names), "__all__ must contain only names"
+                return set(names)
+    assert not required, "Module must declare a literal __all__"
+    return set()
