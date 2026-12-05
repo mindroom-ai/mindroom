@@ -42,7 +42,7 @@ from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import ToolRuntimeContext, tool_runtime_context
-from tests.access_schema_support import membership_config
+from tests.access_schema_support import membership_config, refresh_memberships, with_responder_access
 from tests.agent_tool_helpers import toolkit_offers
 from tests.authorization_helpers import (
     make_test_tool_runtime_context,
@@ -354,6 +354,31 @@ async def test_unreadable_exact_room_membership_prevents_name_fallback(
         "Unknown room 'Ops'; pass a room ID, alias, or configured room name.",
     )
     ctx.client.joined_members.assert_awaited_once_with("!ops:localhost")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("enforce_turn_authorization")
+async def test_pending_reply_membership_prevents_room_name_fallback() -> None:
+    """An exact match pending a responder membership refresh cannot redirect a call to another room."""
+    ctx = _all_rooms_context(ops=_joined("@user:localhost", _AGENT_ID))
+    ops, shared = "!ops:localhost", "!shared:localhost"
+    ctx.client.rooms[ops].name = "Ops"
+    ctx.client.rooms[shared].name = "OPS"
+    config = with_responder_access(ctx.current_config, ctx.agent_name, current_room_members=True)
+    observer = AsyncMock()
+    observer.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[ops, shared])
+    observer.joined_members.side_effect = lambda room_id: (
+        nio.JoinedMembersError(message="unavailable") if room_id == ops else _joined(ctx.requester_id)
+    )
+    await refresh_memberships(ctx.require_agent_reply_memberships(), config, ctx.runtime_paths, observer)
+
+    assert not await room_access_allowed(ctx, ops)
+    assert await resolve_requested_room_id(ctx, "OPS") == (shared, None)
+    assert await resolve_requested_room_id(ctx, "Ops") == (
+        None,
+        "Unknown room 'Ops'; pass a room ID, alias, or configured room name.",
+    )
+    ctx.client.joined_members.assert_awaited_once_with(shared)
 
 
 @pytest.mark.asyncio

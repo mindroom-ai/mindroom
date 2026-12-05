@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from aiohttp import ClientError
 
-from mindroom.authorization import is_sender_allowed_for_responder
+from mindroom.authorization import ReplyMembershipPendingError, is_sender_allowed_for_responder
 from mindroom.contacts.turns import contact_room
 from mindroom.matrix.client_room_admin import get_room_members, resolve_room_reference
 from mindroom.matrix.projected_thread_membership import resolve_thread_root_event_id
@@ -96,7 +96,7 @@ async def _room_access_status(
     contact_room_ok: bool = False,
     require_membership: bool = False,
 ) -> bool | None:
-    """Check room access, distinguishing a denial from unreadable membership."""
+    """Check room access, distinguishing a denial from unverified membership."""
     if not room_id:
         return False
     config = context.current_config
@@ -105,15 +105,20 @@ async def _room_access_status(
         return False
     if room_id == context.room_id:
         return await _requester_joined_status(context, room_id, strict=True) if require_membership else True
-    if not is_sender_allowed_for_responder(
-        context.requester_id,
-        context.agent_name,
-        room_id,
-        config,
-        context.runtime_paths,
-        context.require_agent_reply_memberships(),
-    ):
-        return False
+    try:
+        allowed = is_sender_allowed_for_responder(
+            context.requester_id,
+            context.agent_name,
+            room_id,
+            config,
+            context.runtime_paths,
+            context.require_agent_reply_memberships(),
+            require_resolved_membership=True,
+        )
+    except ReplyMembershipPendingError:
+        allowed = None
+    if allowed is not True:
+        return allowed
     if contact is not None:
         record, side = contact
         owner = record.party(side).owner
