@@ -315,6 +315,8 @@ class MatrixRoomTools(Toolkit):
     ) -> str:
         """Inspect Matrix room metadata, available agents, members, threads, and state (`room_id` defaults to current room).
 
+        Target another room by ID, alias, configured room key, or joined-room display name.
+
         Actions:
         - room_info: Room metadata + current thread_id, reply_to_event_id, requester_id, agent_name.
         - members: Joined members with display names and power levels.
@@ -338,7 +340,7 @@ class MatrixRoomTools(Toolkit):
                 include_summaries=include_summaries,
                 workflow=workflow,
             )
-        resolved_room_id, room_error = await resolve_requested_room_id(context, room_id)
+        resolved_room_id, room_error = await resolve_requested_room_id(context, room_id, contact_room_ok=True)
         if room_error is not None or resolved_room_id is None:
             return self._payload("error", action=action, message=room_error)
         try:

@@ -11,6 +11,7 @@ from mindroom.thread_tags import (
     SNOOZED_THREAD_TAG,
     ThreadTagsError,
     get_thread_tag_content,
+    parse_thread_tag_record,
     remove_thread_tag,
     set_thread_tag,
 )
@@ -137,14 +138,26 @@ class ThreadSnoozeTools(Toolkit):
 
     async def _unsnooze(self, context: ToolRuntimeContext, thread_id: str) -> str:
         try:
-            if await get_thread_tag_content(context.client, context.room_id, thread_id, SNOOZED_THREAD_TAG) is None:
-                return self._payload("error", action="unsnooze", thread_id=thread_id, message="Thread is not snoozed.")
+            content = await get_thread_tag_content(context.client, context.room_id, thread_id, SNOOZED_THREAD_TAG)
+            record = parse_thread_tag_record(SNOOZED_THREAD_TAG, content) if content is not None else None
+            if record is None:
+                if context.orchestrator is not None:
+                    context.orchestrator.thread_snooze.unsnoozed(context.room_id, thread_id)
+                return self._payload(
+                    "ok",
+                    action="unsnooze",
+                    room_id=context.room_id,
+                    thread_id=thread_id,
+                    snoozed=False,
+                    already_unsnoozed=True,
+                )
             state = await remove_thread_tag(
                 context.client,
                 context.room_id,
                 thread_id,
                 SNOOZED_THREAD_TAG,
                 requester_user_id=context.requester_id,
+                expected_record=record,
             )
         except ThreadTagsError as exc:
             return self._payload("error", action="unsnooze", thread_id=thread_id, message=str(exc))

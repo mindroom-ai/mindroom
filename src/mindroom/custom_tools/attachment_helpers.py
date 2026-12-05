@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+from aiohttp import ClientError
 
 from mindroom.authorization import is_sender_allowed_for_responder
 from mindroom.contacts.turns import contact_room
@@ -100,13 +103,48 @@ async def room_access_allowed(
     )
 
 
+async def _joined_room_name_matches(context: ToolRuntimeContext, name: str, *, contact_room_ok: bool) -> list[str]:
+    """Return accessible exact matches, falling back to case-insensitive matches."""
+    rooms = getattr(context.client, "rooms", None)
+    if not isinstance(rooms, Mapping):
+        return []
+    exact: list[str] = []
+    folded: list[str] = []
+    folded_name = name.casefold()
+    for candidate_id, room in rooms.items():
+        if not isinstance(candidate_id, str) or not candidate_id.startswith("!"):
+            continue
+        names = {
+            stripped
+            for attr in ("display_name", "name")
+            if isinstance(value := getattr(room, attr, None), str) and (stripped := value.strip())
+        }
+        if any(candidate.casefold() == folded_name for candidate in names):
+            (exact if name in names else folded).append(candidate_id)
+
+    for candidates in (exact, folded):
+        matches = []
+        for candidate_id in candidates:
+            try:
+                if await room_access_allowed(context, candidate_id, contact_room_ok=contact_room_ok):
+                    matches.append(candidate_id)
+            except (OSError, ValueError, ClientError, TimeoutError):
+                continue  # Unverifiable rooms must not be disclosed.
+        if matches:
+            return matches
+    return []
+
+
 async def resolve_requested_room_id(
     context: ToolRuntimeContext,
     room_id: str | None,
+    *,
+    contact_room_ok: bool = False,
 ) -> tuple[str | None, str | None]:
     """Resolve the requested room target or return a validation error.
 
-    A configured room name or an alias resolves to its room ID; anything that names no room is unknown.
+    Room IDs, aliases, and configured room keys take precedence. Otherwise match joined-room names the requester
+    may access, preferring exact case. Callers must still authorize access to the resolved room before acting.
     """
     if room_id is None:
         return context.room_id, None
@@ -114,9 +152,19 @@ async def resolve_requested_room_id(
     if not normalized_room_id:
         return None, "room_id must be a non-empty string."
     resolved_room_id = await resolve_room_reference(context.client, normalized_room_id, context.runtime_paths)
-    if not isinstance(resolved_room_id, str):
-        return None, f"Unknown room {normalized_room_id!r}; pass a room ID, alias, or configured room name."
-    return resolved_room_id, None
+    if isinstance(resolved_room_id, str):
+        return resolved_room_id, None
+    if resolved_room_id is None:
+        matches = await _joined_room_name_matches(context, normalized_room_id, contact_room_ok=contact_room_ok)
+        if len(matches) == 1:
+            return matches[0], None
+        if matches:
+            preview = ", ".join(sorted(matches)[:5]) + (", ..." if len(matches) > 5 else "")
+            return None, (
+                f"Ambiguous room name {normalized_room_id!r}; matches multiple rooms ({preview}). "
+                "Pass a room ID or alias instead."
+            )
+    return None, f"Unknown room {normalized_room_id!r}; pass a room ID, alias, or configured room name."
 
 
 def resolve_context_thread_id(

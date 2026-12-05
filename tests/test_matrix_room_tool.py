@@ -25,7 +25,8 @@ from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
-from mindroom.custom_tools.attachment_helpers import room_access_allowed
+from mindroom.custom_tools.attachment_helpers import resolve_requested_room_id, room_access_allowed
+from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
 from mindroom.custom_tools.matrix_room_threads import _check_questions, _extra_page_budgets, _RoomWorkflow
 from mindroom.event_journal import approval_signals
@@ -35,6 +36,7 @@ from mindroom.interactive_models import InteractivePrompt, interactive_prompt_co
 from mindroom.matrix import room_thread_reads
 from mindroom.matrix.client_visible_messages import RawRoomEventResponse, ResolvedVisibleMessage, latest_visible_sources
 from mindroom.matrix.room_history_reads import RoomThreadsPageError
+from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
 from mindroom.reactive_triggers.store import ReactiveTriggerStore
 from mindroom.tool_system.metadata import get_tool_by_name
@@ -56,6 +58,7 @@ from tests.conftest import (
     test_runtime_paths,
 )
 from tests.event_source_fakes import FakeEventSource
+from tests.matrix_state_helpers import save_matrix_state
 from tests.response_runner_helpers import _bot
 from tests.scheduling_helpers import persist_schedule_writer
 from tests.trigger_store_helpers import (
@@ -239,6 +242,127 @@ async def test_matrix_room_explicit_cross_room_members_allowed() -> None:
     assert payload["status"] == "ok"
     assert payload["room_id"] == "!other:localhost"
     ctx.client.joined_members.assert_awaited_once_with("!other:localhost")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
+@pytest.mark.parametrize("name", [" Neon-Dev ", "neon-dev"])
+async def test_matrix_room_resolves_a_joined_room_by_display_name(name: str) -> None:
+    """Both the helper and the tool accept exact and case-insensitive names."""
+    ctx = _all_rooms_context()
+    shared = "!shared:localhost"
+    ctx.client.rooms[shared] = _make_cached_room(shared)
+    ctx.client.rooms[shared].display_name = " Neon-Dev "
+
+    assert await resolve_requested_room_id(ctx, name) == (shared, None)
+    with tool_runtime_context(ctx):
+        payload = json.loads(await MatrixRoomTools().matrix_room(action="room_info", room_id=name))
+    assert (payload["status"], payload["room_id"]) == ("ok", shared)
+
+
+@pytest.mark.asyncio
+async def test_current_room_name_does_not_need_a_membership_lookup() -> None:
+    """A cached name for the conversation room works without a roster fetch."""
+    ctx = _make_context()
+    ctx.client.rooms[ctx.room_id] = _make_cached_room(ctx.room_id)
+
+    assert await resolve_requested_room_id(ctx, "Test Room") == (ctx.room_id, None)
+    ctx.client.joined_members.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
+@pytest.mark.parametrize(
+    ("shared_name", "current_name", "expected"),
+    [
+        ("Other", "Here", "unknown"),
+        ("Neon-Dev", "Here", "shared"),
+        ("NEON-DEV", "Here", "shared"),
+        ("Neon-Dev", "neon-dev", "shared"),
+        ("Neon-Dev", "Neon-Dev", "ambiguous"),
+        ("NEON-DEV", "neon-dev", "ambiguous"),
+    ],
+)
+async def test_joined_room_name_filters_access_before_disambiguating(
+    shared_name: str,
+    current_name: str,
+    expected: str,
+) -> None:
+    """Ignore denied or unverifiable rooms, then prefer exact case among the rooms left."""
+    ctx = _all_rooms_context(failed=ClientError("lookup failed"))
+    ctx.client.rooms["!private:localhost"].display_name = "Neon-Dev"
+    ctx.client.rooms["!failed:localhost"].display_name = "Neon-Dev"
+    ctx.client.rooms["!shared:localhost"].name = shared_name
+    current_room = ctx.client.rooms.pop(ctx.room_id)
+    current_room.name = current_name
+    ctx.client.rooms[ctx.room_id] = current_room  # Put it last so the ambiguity preview must sort.
+
+    outcomes = {
+        "shared": ("!shared:localhost", None),
+        "unknown": (None, "Unknown room 'Neon-Dev'; pass a room ID, alias, or configured room name."),
+        "ambiguous": (
+            None,
+            "Ambiguous room name 'Neon-Dev'; matches multiple rooms (!room:localhost, !shared:localhost). "
+            "Pass a room ID or alias instead.",
+        ),
+    }
+    assert await resolve_requested_room_id(ctx, "Neon-Dev") == outcomes[expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["ops", "#ops:localhost", "#directory:localhost", "#gone:localhost"])
+async def test_room_references_take_precedence_over_display_names(reference: str) -> None:
+    """A configured key or alias wins; an alias error never falls back to display names."""
+    ctx = _make_context()
+    ctx.client.rooms[ctx.room_id] = _make_cached_room(ctx.room_id)
+    ctx.client.rooms[ctx.room_id].display_name = reference
+    state = MatrixState()
+    state.add_room("ops", room_id="!ops:localhost", alias="#ops:localhost", name="Ops")
+    save_matrix_state(state, ctx.runtime_paths)
+    ctx.client.room_resolve_alias.return_value = (
+        nio.RoomResolveAliasError(message="Room alias not found", status_code="M_NOT_FOUND")
+        if reference == "#gone:localhost"
+        else nio.RoomResolveAliasResponse(room_alias=reference, room_id="!directory:localhost", servers=[])
+    )
+
+    resolved = await resolve_requested_room_id(ctx, reference)
+    if reference == "#gone:localhost":
+        assert resolved == (None, "Unknown room '#gone:localhost'; pass a room ID, alias, or configured room name.")
+    elif reference == "#directory:localhost":
+        assert resolved == ("!directory:localhost", None)
+    else:
+        assert resolved == ("!ops:localhost", None)
+        ctx.client.room_resolve_alias.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
+async def test_contact_display_name_is_scoped_to_tools_that_allow_it() -> None:
+    """Do not reveal contact names to other tools, even when the requester owns the contact."""
+    ctx = _all_rooms_context()
+    contact_id = "!contact:localhost"
+    ctx.client.rooms[contact_id] = _make_cached_room(contact_id)
+    ctx.client.rooms[contact_id].display_name = "Contact Room"
+    ctx.client.room_messages.return_value = nio.RoomMessagesResponse.from_dict({"chunk": [], "start": "s"}, contact_id)
+    record = MagicMock()
+    record.party.return_value.owner = ctx.requester_id
+
+    with (
+        patch(
+            "mindroom.custom_tools.attachment_helpers.contact_room",
+            side_effect=lambda _config, _paths, room_id, _agent: (record, "a") if room_id == contact_id else None,
+        ),
+        tool_runtime_context(ctx),
+    ):
+        assert await resolve_requested_room_id(ctx, "Contact Room") == (
+            None,
+            "Unknown room 'Contact Room'; pass a room ID, alias, or configured room name.",
+        )
+        room = json.loads(await MatrixRoomTools().matrix_room(action="room_info", room_id="Contact Room"))
+        messages = json.loads(await MatrixMessageTools().matrix_message(action="read", room_id="Contact Room"))
+
+    assert (room["status"], room["room_id"]) == ("ok", contact_id)
+    assert (messages["status"], messages["room_id"]) == ("ok", contact_id)
 
 
 # --- Rate limiting ---

@@ -34,6 +34,11 @@ if TYPE_CHECKING:
 ROOM_ID = "!room:localhost"
 THREAD_ID = "$thread:localhost"
 _MODULE = "mindroom.custom_tools.thread_snooze"
+_SNOOZE_RECORD = ThreadTagRecord(
+    set_by="@user:localhost",
+    set_at=datetime(2026, 11, 12, tzinfo=UTC),
+    data={"until": "2099-11-14T08:00:00+00:00"},
+)
 
 
 def _context(tmp_path: Path, *, orchestrator: object | None = None) -> ToolRuntimeContext:
@@ -203,8 +208,11 @@ async def test_unsnooze_thread_removes_the_tag_and_tells_the_runtime(tmp_path: P
     context = _context(tmp_path, orchestrator=orchestrator)
 
     with (
-        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value={"until": "x"})),
-        patch(f"{_MODULE}.remove_thread_tag", new=AsyncMock()) as mock_remove,
+        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value=_SNOOZE_RECORD.model_dump(mode="json"))),
+        patch(
+            f"{_MODULE}.remove_thread_tag",
+            new=AsyncMock(return_value=ThreadTagsState(room_id=ROOM_ID, thread_root_id=THREAD_ID)),
+        ) as mock_remove,
         tool_runtime_context(context),
     ):
         payload = json.loads(await ThreadSnoozeTools().thread_snooze("unsnooze"))
@@ -223,6 +231,7 @@ async def test_unsnooze_thread_removes_the_tag_and_tells_the_runtime(tmp_path: P
         THREAD_ID,
         SNOOZED_THREAD_TAG,
         requester_user_id="@user:localhost",
+        expected_record=_SNOOZE_RECORD,
     )
     orchestrator.thread_snooze.unsnoozed.assert_called_once_with(ROOM_ID, THREAD_ID)
 
@@ -245,7 +254,7 @@ async def test_unsnooze_thread_keeps_a_snooze_set_again_meanwhile(tmp_path: Path
     )
 
     with (
-        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value={"until": "x"})),
+        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value=_SNOOZE_RECORD.model_dump(mode="json"))),
         patch(f"{_MODULE}.remove_thread_tag", new=AsyncMock(return_value=resnoozed)),
         tool_runtime_context(context),
     ):
@@ -257,20 +266,24 @@ async def test_unsnooze_thread_keeps_a_snooze_set_again_meanwhile(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_unsnooze_thread_on_a_thread_that_is_not_snoozed(tmp_path: Path) -> None:
-    """An absent snooze is an error and changes nothing."""
-    context = _context(tmp_path, orchestrator=MagicMock())
+@pytest.mark.parametrize("content", [None, {"until": "malformed"}])
+async def test_unsnooze_thread_on_a_thread_that_is_not_snoozed(tmp_path: Path, content: dict[str, str] | None) -> None:
+    """An absent or malformed snooze needs no state write, but a stale wake entry is dropped."""
+    orchestrator = MagicMock()
+    context = _context(tmp_path, orchestrator=orchestrator)
 
     with (
-        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value=None)),
+        patch(f"{_MODULE}.get_thread_tag_content", new=AsyncMock(return_value=content)),
         patch(f"{_MODULE}.remove_thread_tag", new=AsyncMock()) as mock_remove,
         tool_runtime_context(context),
     ):
         payload = json.loads(await ThreadSnoozeTools().thread_snooze("unsnooze"))
 
-    assert payload["status"] == "error"
-    assert payload["message"] == "Thread is not snoozed."
+    assert payload["status"] == "ok"
+    assert payload["snoozed"] is False
+    assert payload["already_unsnoozed"] is True
     mock_remove.assert_not_awaited()
+    orchestrator.thread_snooze.unsnoozed.assert_called_once_with(ROOM_ID, THREAD_ID)
 
 
 @pytest.mark.asyncio
