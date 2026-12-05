@@ -97,7 +97,6 @@ if TYPE_CHECKING:
         PreparedAgentToolCatalog,
     )
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
-    from mindroom.tool_system.skills import SkillsToolkit
 
 __all__ = ["LiveTurnTools"]
 
@@ -238,7 +237,7 @@ class LiveTurnTools(TurnToolBridge):
         delegation_depth: int,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         sandbox_only: bool = False,
-        skills: SkillsToolkit | None = None,
+        read_skill_file: Callable[[LiveTurnTools, str, str], str | None] | None = None,
         run_child: ChildResponseRunner | None = None,
     ) -> None:
         if owner.execution_identity != catalog.effective_execution_identity:
@@ -254,7 +253,7 @@ class LiveTurnTools(TurnToolBridge):
         # the turn's whole tool catalog until the cyclic garbage collector runs.
         self._authorize = authorize
         self._context = dict(context)
-        self._skills = skills
+        self._read_skill_file = read_skill_file
         self._output_file_policy = output_file_policy
         # Media from admitted calls, kept per owning Bash window until that window's result is built.
         self._media: dict[str, list[ToolValue]] = {}
@@ -432,16 +431,13 @@ class LiveTurnTools(TurnToolBridge):
         value = self._context.get(operation.name)
         if (
             value is None
-            and self._skills is not None
+            and self._read_skill_file is not None
             and not self._sandbox_only
             and operation.name.startswith("skill:")
         ):
             skill, separator, path = operation.name.removeprefix("skill:").partition("/")
             if separator:
-                try:
-                    value = self._skills.read_context_file(skill, path)
-                except ValueError as exc:
-                    raise CliOperationError(str(exc)) from exc
+                value = self._read_skill_file(self, skill, path)
         if value is None:
             msg = "Context document is unavailable"
             raise CliOperationError(msg)
@@ -1338,7 +1334,7 @@ class LiveTurnTools(TurnToolBridge):
         catalog: PreparedAgentToolCatalog,
         *,
         context: Mapping[str, str] | None = None,
-        skills: SkillsToolkit | None = None,
+        read_skill_file: Callable[[LiveTurnTools, str, str], str | None] | None = None,
     ) -> None:
         """Install the next attempt only after retiring the previous catalog."""
         if not self._binding_retired:
@@ -1350,7 +1346,7 @@ class LiveTurnTools(TurnToolBridge):
         self.catalog = catalog
         if context is not None:
             self._context = dict(context)
-            self._skills = skills
+            self._read_skill_file = read_skill_file
         self.checkpoint = BatchCheckpoint(catalog)
         self.control_calls = []
         self._binding_retired = False

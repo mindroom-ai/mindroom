@@ -19,7 +19,7 @@ from mindroom.agent_cli.minimal_agent import (
 )
 from mindroom.agent_cli.protocol import ContextReadOperation
 from mindroom.agent_cli.response_owner import tool_catalog
-from mindroom.agent_cli.session import CliOperationError, TurnToolRegistry
+from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, CliCatalogReloadedError, CliOperationError, TurnToolRegistry
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.agent import AgentConfig
 from mindroom.delegation.state import SubagentPersona
@@ -49,12 +49,14 @@ def _minimal_build(
     *,
     tools: tuple[str, ...] = ("shell",),
     persona: SubagentPersona | None = None,
+    skills: tuple[str, ...] = (),
 ) -> AgentBuild:
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="Keep the build machine healthy.",
         instructions=["Check the disk before cleaning."],
         tools=list(tools),
+        skills=list(skills),
         memory_backend="file",
     )
     return agents.create_agent(
@@ -259,6 +261,54 @@ async def test_context_reads_only_the_authored_builds_listed_skill_files_on_dema
             reference.symlink_to(roots / "hidden" / "references" / "notes.md")
             with pytest.raises(CliOperationError, match="Error reading workspace skill file"):
                 await read(f"kept/{long_name}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_reload_blocks_fresh_reads_of_removed_configured_skills(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An existing Bash window can read its snapshot, but a reload fences new skill-file reads."""
+    root = tmp_path / "configured"
+    skill = root / "runbook"
+    (skill / "references").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: runbook\ndescription: Runbook\n---\nInstructions.")
+    reference = skill / "references" / "notes.md"
+    reference.write_text("Original notes.")
+    monkeypatch.setattr("mindroom.tool_system.skills.default_skill_roots", lambda _plugins: [root])
+
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    current = runtime.config
+    runtime = replace(runtime, config_provider=lambda: current)
+    build = _minimal_build(runtime, skills=("runbook",))
+    documents = minimal_context_documents(build)
+    async with response_cli_lifetime():
+        owner = bind_minimal_owner(
+            build,
+            _catalog(runtime),
+            response_context=_turn_context(),
+            context_documents=documents,
+            delegation_depth=0,
+            refresh_scheduler=None,
+        )
+        async with owner._window("bash") as window:
+            doc = ContextReadOperation(operation="context.read", name="skill:runbook")
+            support_file = ContextReadOperation(operation="context.read", name="skill:runbook/references/notes.md")
+            assert (await owner.operation(support_file, window=window))["text"] == "Original notes."
+
+            current = runtime.config.model_copy(deep=True)
+            current.agents["helper"].role = "An unrelated live edit."
+            reference.write_text("Updated notes.")
+            assert (await owner.operation(support_file, window=window))["text"] == "Updated notes."
+
+            current = current.model_copy(deep=True)
+            current.agents["helper"].skills = []
+            reference.write_text("Notes added after removal.")
+            assert (await owner.operation(doc, window=window))["text"] == documents["skill:runbook"]
+            with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):
+                await owner.operation(support_file, window=window)
+            assert [call.tool_name for call in owner.control_calls] == [CONFIG_RELOAD_CALL]
 
 
 def test_a_catalog_runs_under_its_own_agent_s_runtime_context(tmp_path: Path) -> None:

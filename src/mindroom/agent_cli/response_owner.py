@@ -5,11 +5,13 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from difflib import get_close_matches
+from functools import partial
 from typing import TYPE_CHECKING, TypedDict
 
 from mindroom.agent_cli.session import (
     MAX_CLI_GRANT_LIFETIME_NS,
     CliCatalogReloadedError,
+    CliOperationError,
     cli_turn_owner,
     headless_agent_cli_endpoint,
 )
@@ -18,6 +20,7 @@ from mindroom.agent_cli.turn import LiveTurnTools
 from mindroom.approval.tool_owners import authorize_prepared_tool_call, check_prepared_catalog_authority
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog, UnknownToolkitError
+from mindroom.tool_system.tool_access import ToolKey
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -34,7 +37,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.skills import SkillsToolkit
-    from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
 __all__ = ["bind_response_owner", "tool_catalog"]
@@ -97,6 +99,40 @@ async def _toolkit_suggestion(
     return next(iter(get_close_matches(name, sorted(authorized), n=1)), None)
 
 
+def _check_catalog_authority(
+    catalog: PreparedAgentToolCatalog,
+    key: ToolKey | str,
+    *,
+    on_reload: Callable[[], None] | None,
+) -> None:
+    try:
+        check_prepared_catalog_authority(catalog, key=key)
+    except PermissionError as exc:
+        if on_reload is not None:
+            on_reload()
+        raise CliCatalogReloadedError(_RELOADED) from exc
+
+
+def _read_skill_file(
+    owner: LiveTurnTools,
+    name: str,
+    path: str,
+    *,
+    skills: SkillsToolkit,
+    reload_ends_run: bool,
+) -> str | None:
+    # Unlike materialized context documents, this does fresh I/O under the skill reader's authority.
+    _check_catalog_authority(
+        owner.catalog,
+        ToolKey("agent", "skill"),
+        on_reload=owner.end_run_for_reload if reload_ends_run else None,
+    )
+    try:
+        return skills.read_context_file(name, path)
+    except ValueError as exc:
+        raise CliOperationError(str(exc)) from exc
+
+
 def _build_cli_authorizer(
     expected_target: ResolvedWorkerTarget,
     *,
@@ -106,14 +142,11 @@ def _build_cli_authorizer(
 
     async def authorize(owner: LiveTurnTools, key: ToolKey | str, _arguments: dict[str, object]) -> None:
         current = owner.catalog
-
-        def check_authority(target: ToolKey | str) -> None:
-            try:
-                check_prepared_catalog_authority(current, key=target)
-            except PermissionError as exc:
-                if reload_ends_run:
-                    owner.end_run_for_reload()
-                raise CliCatalogReloadedError(_RELOADED) from exc
+        check_authority = partial(
+            _check_catalog_authority,
+            current,
+            on_reload=owner.end_run_for_reload if reload_ends_run else None,
+        )
 
         if isinstance(key, str) and (prepared := current.prepared_single_key(key)) is not None:
             key = prepared
@@ -166,8 +199,11 @@ def bind_response_owner(
     if not sandbox_only and registry is None:
         msg = "Minimal Bash requires an active managed response owner"
         raise RuntimeError(msg)
+    read_skill_file = (
+        None if skills is None else partial(_read_skill_file, skills=skills, reload_ends_run=reload_ends_run)
+    )
     if (existing := lifetime.owner) is not None:
-        existing.bind_catalog(catalog, context=context_documents, skills=skills)
+        existing.bind_catalog(catalog, context=context_documents, read_skill_file=read_skill_file)
         return existing
     expected_target = catalog.worker_target()
     if not sandbox_only and (
@@ -202,7 +238,7 @@ def bind_response_owner(
         delegation_depth=delegation_depth,
         refresh_scheduler=refresh_scheduler,
         sandbox_only=sandbox_only,
-        skills=skills,
+        read_skill_file=read_skill_file,
         run_child=run_child,
     )
     if sandbox_only:
