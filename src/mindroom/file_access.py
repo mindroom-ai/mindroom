@@ -68,8 +68,8 @@ def resolve_agent_file(
     field_name: str,
 ) -> AuthorizedFile:
     """Return the authorized file for one model-supplied path, or raise ``ValueError``."""
-    requested = expand_user_path(raw_path)
     if file_access == "unrestricted":
+        requested = expand_user_path(raw_path)
         base = workspace_root if workspace_root is not None else Path.cwd()
         candidate = requested if requested.is_absolute() else base / requested
         try:
@@ -87,7 +87,7 @@ def resolve_agent_file(
         root = workspace_root
         try:
             canonical_root = workspace_root.resolve()
-            resolved = resolve_path_within_root(canonical_root, requested, symlinks="internal", strict=True)
+            resolved = resolve_path_within_root(canonical_root, Path(raw_path), symlinks="internal", strict=True)
         except (ValueError, OSError) as exc:
             msg = f"{field_name} '{raw_path}' must be an existing file inside the agent workspace (file_access is 'workspace'): {exc}"
             raise ValueError(msg) from exc
@@ -114,9 +114,7 @@ def write_agent_file(
         msg = f"Path '{raw_path}' requires an agent workspace; file_access is 'workspace'."
         raise ValueError(msg)
     base_dir = resolve_tool_base_dir(workspace_root)
-    # Unrestricted resolution expands leading ``~`` inside resolve_base_dir_path; avoid a second pass on ``./~``.
-    target = str(expand_user_path(raw_path)) if restrict else raw_path
-    resolved = resolve_base_dir_path(base_dir, target, restrict)
+    resolved = resolve_base_dir_path(base_dir, raw_path, restrict)
     write_resolved_file(base_dir, resolved, payload)
     return resolved
 

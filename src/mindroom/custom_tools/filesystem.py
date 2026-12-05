@@ -711,9 +711,19 @@ def _list_directory(target: Path, limit: int) -> str:
     return result
 
 
-def _format_find_results(matched: Iterable[Path], base_dir: Path, pattern: str, limit: int) -> str:
+def _format_find_results(
+    matched: Iterable[Path],
+    base_dir: Path,
+    pattern: str,
+    limit: int,
+    *,
+    escape_leading_tilde: bool = False,
+) -> str:
     """Format matched file paths with limit enforcement and truncation notice."""
-    matches = [format_path_for_output(candidate, base_dir) for candidate in itertools.islice(matched, limit + 1)]
+    matches = [
+        format_path_for_output(candidate, base_dir, escape_leading_tilde=escape_leading_tilde)
+        for candidate in itertools.islice(matched, limit + 1)
+    ]
     if not matches:
         return f"No files matching '{pattern}' found."
     if len(matches) > limit:
@@ -786,6 +796,8 @@ def _find_files_ripgrep(
     filter_root: Path,
     pattern: str,
     limit: int,
+    *,
+    escape_leading_tilde: bool = False,
 ) -> str | None:
     """Walk ``literal/**/<rest>`` matches with ripgrep, or return ``None`` to fall back to Python.
 
@@ -812,7 +824,13 @@ def _find_files_ripgrep(
         return raw
     if not is_within_base_dir(effective_root, filter_root):
         return no_matches
-    return _format_find_results(_match_ripgrep_files(raw, effective_root, rest), base_dir, pattern, limit)
+    return _format_find_results(
+        _match_ripgrep_files(raw, effective_root, rest),
+        base_dir,
+        pattern,
+        limit,
+        escape_leading_tilde=escape_leading_tilde,
+    )
 
 
 def _find_files_python(
@@ -821,6 +839,8 @@ def _find_files_python(
     filter_root: Path,
     pattern: str,
     limit: int,
+    *,
+    escape_leading_tilde: bool = False,
 ) -> str:
     """Glob for files in Python, filter hidden and gitignored entries, and format results."""
     try:
@@ -831,7 +851,13 @@ def _find_files_python(
     parts = Path(pattern).parts
     named = parts[: next((index for index, part in enumerate(parts) if has_magic(part)), len(parts))]
     filtered = _filter_hidden_and_ignored(candidates, filter_root, search_path.joinpath(*named))
-    return _format_find_results(filtered, base_dir, pattern, limit)
+    return _format_find_results(
+        filtered,
+        base_dir,
+        pattern,
+        limit,
+        escape_leading_tilde=escape_leading_tilde,
+    )
 
 
 def _find_files_in(
@@ -845,9 +871,26 @@ def _find_files_in(
     if glob_error := _validate_glob_pattern(pattern):
         return glob_error
     filter_root = base_dir if restrict_to_base_dir else search_path
-    if (rg_result := _find_files_ripgrep(search_path, base_dir, filter_root, pattern, limit)) is not None:
+    escape_leading_tilde = not restrict_to_base_dir
+    if (
+        rg_result := _find_files_ripgrep(
+            search_path,
+            base_dir,
+            filter_root,
+            pattern,
+            limit,
+            escape_leading_tilde=escape_leading_tilde,
+        )
+    ) is not None:
         return rg_result
-    return _find_files_python(search_path, base_dir, filter_root, pattern, limit)
+    return _find_files_python(
+        search_path,
+        base_dir,
+        filter_root,
+        pattern,
+        limit,
+        escape_leading_tilde=escape_leading_tilde,
+    )
 
 
 def _read_resolved(base_dir: Path, resolved: Path, path: str) -> bytes | str:
@@ -1319,13 +1362,19 @@ def _run_ripgrep(
         stderr = result.stderr.strip()
         return f"Error running grep: {stderr}" if stderr else "Error running grep."
 
-    return _format_rg_output(filter(None, map(_parse_rg_event, result.stdout.splitlines())), limit, context, base_dir)
+    return _format_rg_output(
+        filter(None, map(_parse_rg_event, result.stdout.splitlines())),
+        limit,
+        context,
+        base_dir,
+        escape_leading_tilde=True,
+    )
 
 
-def _format_rg_line(event: _RgEvent, base_dir: Path) -> str:
+def _format_rg_line(event: _RgEvent, base_dir: Path, *, escape_leading_tilde: bool = False) -> str:
     """Format a ripgrep event as one output line."""
     marker = ":" if event.event_type == "match" else "-"
-    rel_path = format_path_for_output(event.path_text, base_dir)
+    rel_path = format_path_for_output(event.path_text, base_dir, escape_leading_tilde=escape_leading_tilde)
     return f"{rel_path}{marker}{event.line_number}{marker}{_truncate_line(event.line_text.rstrip())}"
 
 
@@ -1335,6 +1384,8 @@ def _append_trailing_context(
     last_match: _RgEvent | None,
     context: int,
     base_dir: Path,
+    *,
+    escape_leading_tilde: bool = False,
 ) -> None:
     """Append only after-context for the last accepted match."""
     if context <= 0 or last_match is None:
@@ -1345,11 +1396,18 @@ def _append_trailing_context(
         if event.path_text != last_match.path_text:
             continue
         if last_match.line_number < event.line_number <= last_match.line_number + context:
-            output_lines.append(_format_rg_line(event, base_dir))
+            output_lines.append(_format_rg_line(event, base_dir, escape_leading_tilde=escape_leading_tilde))
     pending_context.clear()
 
 
-def _format_rg_output(events: Iterable[_RgEvent], limit: int, context: int, base_dir: Path) -> str:
+def _format_rg_output(
+    events: Iterable[_RgEvent],
+    limit: int,
+    context: int,
+    base_dir: Path,
+    *,
+    escape_leading_tilde: bool = False,
+) -> str:
     """Format ripgrep's match and context events as text lines, taking no more of them than ``limit`` needs."""
     output_lines: list[str] = []
     pending_context: list[_RgEvent] = []
@@ -1364,19 +1422,36 @@ def _format_rg_output(events: Iterable[_RgEvent], limit: int, context: int, base
 
         if match_count >= limit:
             was_limited = True
-            _append_trailing_context(output_lines, pending_context, last_match, context, base_dir)
+            _append_trailing_context(
+                output_lines,
+                pending_context,
+                last_match,
+                context,
+                base_dir,
+                escape_leading_tilde=escape_leading_tilde,
+            )
             break
 
         if pending_context:
-            output_lines.extend(_format_rg_line(context_event, base_dir) for context_event in pending_context)
+            output_lines.extend(
+                _format_rg_line(context_event, base_dir, escape_leading_tilde=escape_leading_tilde)
+                for context_event in pending_context
+            )
             pending_context.clear()
 
         match_count += 1
         last_match = event
-        output_lines.append(_format_rg_line(event, base_dir))
+        output_lines.append(_format_rg_line(event, base_dir, escape_leading_tilde=escape_leading_tilde))
 
     if not was_limited:
-        _append_trailing_context(output_lines, pending_context, last_match, context, base_dir)
+        _append_trailing_context(
+            output_lines,
+            pending_context,
+            last_match,
+            context,
+            base_dir,
+            escape_leading_tilde=escape_leading_tilde,
+        )
 
     if not output_lines:
         return "No matches found."
@@ -1434,7 +1509,7 @@ def _grep_file(
     except (OSError, ValueError):
         return match_count
 
-    rel = format_path_for_output(filepath, base_dir)
+    rel = format_path_for_output(filepath, base_dir, escape_leading_tilde=not restrict_to_base_dir)
 
     lines = text.splitlines()
     emitted_through = context_through = -1

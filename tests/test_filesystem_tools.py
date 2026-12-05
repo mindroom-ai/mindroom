@@ -2400,8 +2400,15 @@ class TestPathSafetyHelpers:
         base_file.parent.mkdir(parents=True)
         outside_dir.mkdir()
 
+        tilde_file = base_dir / "~" / "notes.txt"
+        tilde_draft = base_dir / "~draft.md"
+
         assert format_path_for_output(base_file, base_dir) == "src/app.py"
+        assert format_path_for_output(base_file, base_dir, escape_leading_tilde=True) == "src/app.py"
         assert format_path_for_output(outside_file, base_dir) == str(outside_file)
+        assert format_path_for_output(tilde_file, base_dir) == "~/notes.txt"
+        assert format_path_for_output(tilde_file, base_dir, escape_leading_tilde=True) == "./~/notes.txt"
+        assert format_path_for_output(tilde_draft, base_dir, escape_leading_tilde=True) == "./~draft.md"
 
     def test_split_search_pattern_preserves_absolute_and_parent_traversal_patterns(self, tmp_path: Path) -> None:
         """Glob-root splitting should preserve existing absolute and ../ behavior."""
@@ -2683,6 +2690,41 @@ class TestFilesystemToolsFileAccess:
 
         assert tools.find_files("~/nonexistent/*.txt") == "No files matching '~/nonexistent/*.txt' found."
         assert tools.grep("needle", glob="~/nonexistent/*.txt") == "No matches found."
+
+    @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
+    def test_unrestricted_search_results_round_trip_literal_tilde_paths(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ripgrep: bool,
+    ) -> None:
+        """Unrestricted find_files and grep prefix ./ on workspace ~/... paths so edits hit the workspace file."""
+        _use_ripgrep(monkeypatch, ripgrep)
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        (base_dir / "~").mkdir(parents=True)
+        tmp_home.mkdir()
+        workspace_file = base_dir / "~" / "notes.txt"
+        workspace_file.write_text("workspace needle\n")
+        home_file = tmp_home / "notes.txt"
+        home_file.write_text("home content\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access="unrestricted", enable_delete_file=True)
+
+        found_path = tools.find_files("**/*.txt")
+        assert found_path == "./~/notes.txt"
+        grep_result = tools.grep("workspace needle")
+        assert grep_result == "./~/notes.txt:1:workspace needle"
+
+        assert "workspace needle" in tools.read_file(found_path)
+        assert tools.edit_file(found_path, _one("workspace needle", "edited literal")).startswith("Applied 1 edit")
+        assert workspace_file.read_text() == "edited literal\n"
+        assert home_file.read_text() == "home content\n"
+
+        assert tools.delete_file(found_path) == "Deleted ./~/notes.txt"
+        assert not workspace_file.exists()
+        assert home_file.read_text() == "home content\n"
 
     @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
     def test_workspace_mode_does_not_escape_via_tilde(

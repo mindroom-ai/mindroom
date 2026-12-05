@@ -64,14 +64,27 @@ def spelled_output_path(path: str | Path) -> str | None:
         return None
 
 
-def format_path_for_output(path: str | Path, base_dir: Path) -> str:
-    """Prefer base-dir-relative output, falling back to absolute paths outside the base dir."""
+def format_path_for_output(
+    path: str | Path,
+    base_dir: Path,
+    *,
+    escape_leading_tilde: bool = False,
+) -> str:
+    """Prefer base-dir-relative output, falling back to absolute paths outside the base dir.
+
+    When ``escape_leading_tilde`` is True, prefix ``./`` onto a base-dir-relative path that
+    starts with ``~`` so passing the result back to an unrestricted file tool stays inside
+    ``base_dir`` instead of expanding to a home directory.
+    """
     if (spelled := spelled_output_path(path)) is not None:
         return spelled
     try:
-        return str(Path(path).relative_to(base_dir))
+        relative = str(Path(path).relative_to(base_dir))
     except ValueError:
         return str(path)
+    if escape_leading_tilde and relative.startswith("~"):
+        return f"./{relative}"
+    return relative
 
 
 def resolve_tool_base_dir(base_dir: str | Path | None) -> Path:

@@ -182,6 +182,60 @@ def test_write_agent_file_does_not_double_expand_dot_tilde_in_unrestricted_mode(
     assert home_written.read_bytes() == b"home"
 
 
+def test_tilde_resolution_with_home_equal_to_workspace_matches_file_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When HOME == workspace, workspace mode keeps ~ literal while unrestricted expands to HOME."""
+    workspace = tmp_path / "ws"
+    (workspace / "~").mkdir(parents=True)
+    home_file = workspace / "notes.txt"
+    literal_file = workspace / "~" / "notes.txt"
+    home_file.write_bytes(b"home file")
+    literal_file.write_bytes(b"literal tilde file")
+    monkeypatch.setenv("HOME", str(workspace))
+
+    ws_resolved = resolve_agent_file(
+        "~/notes.txt",
+        workspace_root=workspace,
+        file_access="workspace",
+        field_name="attachment",
+    )
+    assert ws_resolved.display_path == str(literal_file.resolve())
+    with ws_resolved.open() as handle:
+        assert handle.read() == b"literal tilde file"
+
+    ws_written = write_agent_file(
+        "~/notes.txt",
+        b"updated literal",
+        workspace_root=workspace,
+        file_access="workspace",
+    )
+    assert ws_written == literal_file.resolve()
+    assert literal_file.read_bytes() == b"updated literal"
+    assert home_file.read_bytes() == b"home file"
+
+    unrestricted_resolved = resolve_agent_file(
+        "~/notes.txt",
+        workspace_root=workspace,
+        file_access="unrestricted",
+        field_name="attachment",
+    )
+    assert unrestricted_resolved.display_path == str(home_file.resolve())
+    with unrestricted_resolved.open() as handle:
+        assert handle.read() == b"home file"
+
+    unrestricted_written = write_agent_file(
+        "~/notes.txt",
+        b"updated home",
+        workspace_root=workspace,
+        file_access="unrestricted",
+    )
+    assert unrestricted_written == home_file.resolve()
+    assert home_file.read_bytes() == b"updated home"
+    assert literal_file.read_bytes() == b"updated literal"
+
+
 def test_both_modes_reject_missing_files_and_directories(tmp_path: Path) -> None:
     """Both modes reject missing paths and directories."""
     workspace = tmp_path / "ws"
