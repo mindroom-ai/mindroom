@@ -300,6 +300,40 @@ def test_monty_workspace_skill_authoring_without_output_redirect(
 
 
 @pytest.mark.parametrize(
+    ("tools", "mode"),
+    [
+        pytest.param(["code_mode", {"filesystem": {"defer": "code_mode"}}], "standard", id="monty"),
+        pytest.param(["filesystem"], "standard", id="eager"),
+        pytest.param([{"filesystem": {"defer": True}}], "minimal", id="cli-deferred"),
+    ],
+)
+@pytest.mark.parametrize("mounts_storage", [False, True], ids=["scratch-only", "workspace-mounted"])
+def test_workspace_skill_authoring_requires_worker_workspace_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: list[Any],
+    mode: AgentMode,
+    mounts_storage: bool,
+) -> None:
+    """Workspace skills won't load from a worker that only writes into scratch storage."""
+    if "code_mode" in tools:
+        pytest.importorskip("pydantic_monty")
+    process_env = {"MINDROOM_WORKER_BACKEND": "static_runner", "MINDROOM_SANDBOX_PROXY_URL": "http://runner.invalid"}
+    if mounts_storage:
+        process_env["MINDROOM_STATIC_RUNNER_AGENT_STORAGE"] = "true"
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": tools, "worker_tools": ["filesystem"]},
+        process_env=process_env,
+        agent_mode=mode,
+    )
+    if mode == "minimal":
+        assert any(entry.name == "filesystem" for entry in build.surface.deferred)
+    assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is mounts_storage
+
+
+@pytest.mark.parametrize(
     ("tools", "blocked_fn", "approval", "mode", "expected"),
     [
         (["filesystem"], {"write_file", "edit_file"}, (), "standard", False),

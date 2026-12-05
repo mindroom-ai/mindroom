@@ -112,7 +112,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_agent_owned_path,
 )
 from mindroom.tools.filesystem import with_view_file_hint
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind, worker_mounts_agent_workspace
 from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
 from mindroom.workers.named import named_workers_refusal
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, ensure_workspace_template
@@ -1161,6 +1161,11 @@ def _prompt_tool_capabilities(
 ) -> _PromptToolCapabilities:
     """Return the optional prompt capabilities of the final offered surface."""
 
+    def writes_agent_workspace(toolkit_name: str | None) -> bool:
+        return toolkit_name is not None and (
+            not agent_tools.runs_in_worker(toolkit_name, placement) or worker_mounts_agent_workspace(runtime_paths)
+        )
+
     def deferred_entry_offers(entry: EffectiveToolConfig, *, function_name: str | None = None) -> bool:
         """Return whether a CLI-deferred entry offers ``function_name``, or any workspace writer when omitted."""
         metadata = agent_tools.tools.get(entry.name)
@@ -1214,8 +1219,9 @@ def _prompt_tool_capabilities(
         and deferred_entry_offers(skill_manage_entry, function_name="skill_manage")
     )
     has_workspace_skill_writer = any(
-        _is_workspace_writer(function, agent_tools.tools) for function in skill_functions
-    ) or any(deferred_entry_offers(entry) for entry in deferred_configs.values())
+        _is_workspace_writer(function, agent_tools.tools) and writes_agent_workspace(function.registered_toolkit)
+        for function in skill_functions
+    ) or any(writes_agent_workspace(entry.name) and deferred_entry_offers(entry) for entry in deferred_configs.values())
     supports_output_redirect = any(_function_accepts_output_path(function) for function in discoverable) or any(
         name not in _NO_OUTPUT_REDIRECT_TOOLKITS for name in deferred_configs
     )
