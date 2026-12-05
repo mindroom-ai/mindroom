@@ -98,6 +98,28 @@ def test_user_auth_is_private_and_status_does_not_refresh(tmp_path: Path, monkey
     assert not codex_login_status(codex_home=home).signed_in
 
 
+@pytest.mark.parametrize("refresh_fields", [{}, {"refresh_token": " "}], ids=["missing", "blank"])
+def test_expired_user_login_without_refresh_token_is_preserved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refresh_fields: dict[str, str],
+) -> None:
+    home = user_codex_home(tmp_path, _ALICE)
+    tokens = {"access_token": unsigned_jwt({"exp": 1}), **refresh_fields}
+    write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens})
+    auth_path = home / "auth.json"
+    original = auth_path.read_bytes()
+    refresh = Mock()
+    monkeypatch.setattr(httpx, "post", refresh)
+
+    assert not codex_login_status(codex_home=home).signed_in
+    with pytest.raises(AuthenticationFailed) as error:
+        borrow_user_codex_key(str(home))
+    assert error.value.code == PROVIDER_LOGIN_REQUIRED
+    assert auth_path.read_bytes() == original
+    refresh.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("response", "rejected"),
     [

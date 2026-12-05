@@ -282,7 +282,7 @@ class ResumeRunner:
             if on_usage is not None:
                 on_usage(state.record, state.messages)
 
-        hooks = agent_loop_hooks(
+        return agent_loop_hooks(
             self.build,
             HookTurn(
                 config=self.config,
@@ -295,11 +295,11 @@ class ResumeRunner:
                 checkpoints=self.checkpoints,
                 continue_after_text=self.continue_after_text,
                 on_usage_updated=_note_usage if on_usage is not None else None,
+                on_login_fallback=self.on_login_fallback,
                 pruned_tool_output_version=offered_tool_output_version(self.build.spec),
             ),
             steering=self.steering,
         )
-        return replace(hooks, on_login_fallback=self.on_login_fallback)
 
     def events(self, paused: RunRecord, decisions: ResumeDecisions) -> AsyncIterator[RunEvent]:
         """Resume ``paused`` with ``decisions``; the stream ends with ``RunFinished`` as ``resume_agent``'s does."""

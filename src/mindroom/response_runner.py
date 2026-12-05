@@ -2140,7 +2140,6 @@ class ResponseRunner:
 
         await self.locked.run_and_settle_locked_response(
             request,
-            target=target,
             lifecycle=lifecycle,
             progress=progress,
             response_function=deliver_fixed,
@@ -2378,7 +2377,6 @@ class ResponseRunner:
 
             outcome = await self.locked.run_and_settle_locked_response(
                 request,
-                target=dispatched.runtime.tool_context.target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=generate,
@@ -2400,11 +2398,7 @@ class ResponseRunner:
                 participation=dispatched.runtime.participation,
                 reply_session=ReplySession(dispatched.history_scope, dispatched.runtime.tool_context),
             )
-        self.locked.queue_fallback_login_notice(
-            request,
-            dispatched.runtime.tool_context.target,
-            outcome,
-        )
+        self.locked.queue_fallback_login_notice(request, outcome)
 
     @asynccontextmanager
     async def _turn_dispatch_scope(
@@ -2455,14 +2449,9 @@ class ResponseRunner:
                 recorder.telemetry.model_name = model_name
             handle.set_reply_model(model_payload(self.deps.runtime.config, model_name))
 
-        completed_attempt: CompletedAttempt | None = None
-
-        def capture_completion(attempt: CompletedAttempt) -> None:
-            nonlocal completed_attempt
-            completed_attempt = attempt
-
+        completed: list[CompletedAttempt] = []
         sinks = TurnSinks(
-            on_completed=capture_completion,
+            on_completed=completed.append,
             turn_recorder=recorder,
             run_metadata_collector=run_metadata_content,
             on_model_resolved=note_resolved_model,
@@ -2528,8 +2517,8 @@ class ResponseRunner:
                 tool_trace=outcome.tool_trace,
                 extra_content=outcome.extra_content,
             )
-        if completed_attempt is not None and completed_attempt.login_fallback is not None:
-            return replace(outcome, login_fallback=completed_attempt.login_fallback)
+        if completed and (login_fallback := completed[-1].login_fallback) is not None:
+            return replace(outcome, login_fallback=login_fallback)
         return outcome
 
     async def _deliver_streamed(

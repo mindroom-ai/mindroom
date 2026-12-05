@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelSelected
 
 __all__ = [
+    "FallbackLoginCapture",
     "FallbackLoginNotice",
     "connections_model_accounts_url",
     "disconnected_notice_sent",
@@ -32,11 +33,17 @@ class FallbackLoginNotice:
     provider: str
     fallback_model: str
 
-    @classmethod
-    def from_selection(cls, selected: ModelSelected) -> FallbackLoginNotice | None:
+
+@dataclass(slots=True)
+class FallbackLoginCapture:
+    """Remember the last completed login fallback within one reply attempt."""
+
+    notice: FallbackLoginNotice | None = None
+
+    def note(self, selected: ModelSelected) -> None:
         """Capture the provider that needed login and the model that answered instead."""
         provider = selected.login_required_provider
-        return cls(provider, selected.model_name) if provider is not None else None
+        self.notice = FallbackLoginNotice(provider, selected.model_name) if provider is not None else None
 
 
 def disconnected_notice_sent(storage_root: Path, user_id: str, provider: str) -> bool:

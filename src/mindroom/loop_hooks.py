@@ -117,6 +117,7 @@ class HookTurn:
     memory_copy: Path | None = None
     history_inputs: HistoryPreparationInputs | None = None
     on_usage_updated: TurnProgressHook | None = None
+    on_login_fallback: Callable[[ModelSelected], None] | None = None
     allow_tool_output_pruning: bool = True
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
     execution_identity: ToolExecutionIdentity | None = None
@@ -198,12 +199,7 @@ def agent_loop_hooks(
     return replace(hooks, after_turn=(*hooks.after_turn, stamp_turn))
 
 
-def leader_loop_hooks(
-    built: BuiltTeam,
-    turn: HookTurn,
-    *,
-    on_login_fallback: Callable[[ModelSelected], None] | None = None,
-) -> LoopHooks:
+def leader_loop_hooks(built: BuiltTeam, turn: HookTurn) -> LoopHooks:
     """Return the hooks of one team leader's turn or resume, from the built team's model, history settings, and jobs.
 
     The leader compacts in the team's scope. It has no participation gate, deferred tools, job definitions, or
@@ -215,7 +211,7 @@ def leader_loop_hooks(
     version = min(turn.pruned_tool_output_version, offered_tool_output_version(built.spec.leader))
     if version != turn.pruned_tool_output_version:
         turn = replace(turn, pruned_tool_output_version=version)
-    hooks = _loop_hooks(
+    return _loop_hooks(
         turn,
         model=built.spec.leader.model,
         scope=HistoryScope(kind="team", scope_id=built.spec.leader.id),
@@ -233,7 +229,6 @@ def leader_loop_hooks(
         steering=True,
         skill_review_capture=None,
     )
-    return replace(hooks, on_login_fallback=on_login_fallback)
 
 
 def _loop_hooks(
@@ -356,6 +351,7 @@ def _loop_hooks(
             (ai_runtime.queued_notice_on_resume_entry(notice_text, steering=steering),) if queued_notices else ()
         ),
         on_usage_updated=turn.on_usage_updated,
+        on_login_fallback=turn.on_login_fallback,
         on_loop_end=(
             capture_final_request(skill_review_capture, model, model_name=turn.model_name, config=turn.config)
             if skill_review_capture is not None

@@ -16,7 +16,7 @@ from mindroom.constants import TEAM_MEMBERS_CONTENT_KEY
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.llm.events import TextDelta, ToolCompleted, ToolStarted
 from mindroom.llm.runs import RunStatus, TeamRunRecord, run_tool_executions
-from mindroom.providers.login_notices import FallbackLoginNotice
+from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.response_turn import TurnPartialSnapshot
 from mindroom.run_storage import TerminalRecord
 from mindroom.teams.presentation import apply_team_event
@@ -29,7 +29,6 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.history.types import PreparedHistoryState
-    from mindroom.llm.provider import ModelSelected
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import RunMetrics
     from mindroom.teams.members import ResolvedExactTeamMembers
@@ -73,11 +72,7 @@ class TeamAttempt:
     leader_streamed: bool = field(default=False, init=False)
     streamed_member_runs: set[str] = field(default_factory=set, init=False)
 
-    login_fallback: FallbackLoginNotice | None = field(default=None, init=False)
-
-    def note_login_fallback(self, selected: ModelSelected) -> None:
-        """Capture login failover from the team's leader, not from member events."""
-        self.login_fallback = FallbackLoginNotice.from_selection(selected)
+    login_fallback: FallbackLoginCapture = field(default_factory=FallbackLoginCapture, init=False)
 
     def terminal_record(self) -> TeamRunRecord:
         """Return the team run's terminal record, which the run hands over before its events end."""

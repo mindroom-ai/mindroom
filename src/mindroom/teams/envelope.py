@@ -280,8 +280,8 @@ def _leader_run(
                 allow_tool_output_pruning=history.allow_tool_output_pruning,
                 pruned_tool_output_version=history.pruned_tool_output_version,
                 continue_after_text=continue_after_text,
+                on_login_fallback=on_login_fallback,
             ),
-            on_login_fallback=on_login_fallback,
         ),
         request_template=with_native_history(
             ModelRequest(messages=(), overrides=RequestOverrides(wait_for_connectivity=wait_for_connectivity)),
@@ -563,7 +563,7 @@ class _TeamTurn:
             and (self.ctx.execution_identity is None or self.ctx.execution_identity.channel == "matrix"),
             on_usage_updated=on_usage_updated,
             continue_after_text=owner_effects.continue_after_text,
-            on_login_fallback=attempt.note_login_fallback,
+            on_login_fallback=attempt.login_fallback.note,
         )
         request_context = self.request_log_context(
             prompt=continuation_state.active_prompt,
@@ -767,7 +767,7 @@ class _TeamTurn:
             owner_run=restore_owner_run(record),
             completed_tools=tuple(attempt.presentation.tool_tracker.completed_tools),
             build_run_metadata=self.run_metadata_builder(attempt, record.status, prior_usage),
-            login_fallback=attempt.login_fallback,
+            login_fallback=attempt.login_fallback.notice,
         )
 
     def replays(self, record: AnyRunRecord) -> bool:

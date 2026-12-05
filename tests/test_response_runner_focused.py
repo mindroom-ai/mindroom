@@ -6808,7 +6808,6 @@ def _settle(
     """
     return coordinator.locked.run_and_settle_locked_response(
         request,
-        target=request.response_envelope.target,
         lifecycle=coordinator.locked.build_lifecycle(request, response_kind="ai") if lifecycle is None else lifecycle,
         progress=progress,
         response_function=response_function or AsyncMock(),

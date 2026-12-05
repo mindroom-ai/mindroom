@@ -121,11 +121,7 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
     runner = unwrap_extracted_collaborator(bot._response_runner)
     paths = runner.deps.runtime_paths
     assert bot.client is not None
-    event_ids = count()
-    bot.client.room_send.side_effect = lambda **kwargs: nio.RoomSendResponse(
-        event_id=f"$response-{next(event_ids)}",
-        room_id=kwargs["room_id"],
-    )
+    unique_room_send_responses(bot.client)
     install_model_providers(monkeypatch, {"default": _model(login_required_error(), turns=6)})
     with patch_response_runner_module(
         typing_indicator=_noop_typing_indicator,

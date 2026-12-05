@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import httpx
-import jwt
 import pytest
 
 from mindroom.api import main
@@ -20,13 +19,7 @@ from mindroom.providers.openai.codex_login import CODEX_LOGINS
 from mindroom.providers.pipeline import fallback
 from mindroom.providers.registry import build_model_provider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
-from tests.api.conftest import (
-    publish_api_payload,
-    trusted_upstream_env,
-    trusted_upstream_jwks,
-    trusted_upstream_jwt,
-    trusted_upstream_jwt_key,
-)
+from tests.api.conftest import publish_api_payload, trusted_upstream_env, trusted_upstream_headers
 from tests.api.test_oauth_api import _runtime_paths
 from tests.providers.openai_family_support import unsigned_jwt
 from tests.runtime_fakes import bind_test_embedded_runtime
@@ -41,26 +34,18 @@ _ORIGIN = "https://portal.example.org"
 _PATH = "/api/connections/model-accounts"
 _ALICE = "@alice:example.org"
 _BOB = "@bob:example.org"
+_CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}
 
 
 @pytest.fixture
-def portal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[RuntimePaths, dict[str, dict[str, str]]]:
+def portal(tmp_path: Path) -> tuple[RuntimePaths, dict[str, dict[str, str]]]:
     """Publish a committed config for the mounted routes and mint signed upstream identities."""
-    key = trusted_upstream_jwt_key()
-    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", lambda _client: trusted_upstream_jwks(key))
     paths = _runtime_paths(tmp_path, {**trusted_upstream_env(), "MINDROOM_PUBLIC_URL": _ORIGIN})
     main.initialize_api_app(main.app, paths)
     bind_test_embedded_runtime(main.app)
     headers = {
-        name: {
-            "X-Trusted-Jwt": trusted_upstream_jwt(
-                key,
-                user_id=name,
-                email=f"{name}@example.org",
-                matrix_user_id=f"@{name}:example.org",
-            ),
-            "Origin": _ORIGIN,
-        }
+        name: trusted_upstream_headers(user_id=name, email=f"{name}@example.org", matrix_user_id=f"@{name}:example.org")
+        | {"Origin": _ORIGIN}
         for name in ("alice", "alicealias", "bob")
     }
     return paths, headers
@@ -90,14 +75,7 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
     publish_api_payload(
         main.app,
         {
-            "models": {
-                "default": {
-                    "provider": "codex",
-                    "id": "gpt-6.2-sol",
-                    "extra_kwargs": {"auth_scope": "user"},
-                    "display_name": "My Codex",
-                },
-            },
+            "models": {"default": {**_CODEX, "display_name": "My Codex"}},
             "authorization": {"aliases": {_ALICE: ["@alicealias:example.org"]}},
         },
     )
@@ -179,12 +157,7 @@ async def test_portal_distinguishes_rejected_login_from_refresh_outage(
     config = Config.model_validate(
         {
             "models": {
-                "default": {
-                    "provider": "codex",
-                    "id": "gpt-6.2-sol",
-                    "extra_kwargs": {"auth_scope": "user"},
-                    "fallbacks": ["backup"],
-                },
+                "default": {**_CODEX, "fallbacks": ["backup"]},
                 "backup": {"provider": "synthetic", "id": "backup", "extra_kwargs": {"chars_per_second": 0}},
             },
         },

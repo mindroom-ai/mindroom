@@ -1084,7 +1084,6 @@ class ApprovalContinuationRunner:
 
             outcome = await self.locked.run_and_settle_locked_response(
                 request,
-                target=target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=continue_response,
@@ -1098,11 +1097,7 @@ class ApprovalContinuationRunner:
             ending = outcome.ending
             await self._settle_claimed_resume_ending(post_effect_continuation, ending, target=target)
         if not claimed.participation_turn:
-            self.locked.queue_fallback_login_notice(
-                request,
-                target,
-                outcome,
-            )
+            self.locked.queue_fallback_login_notice(request, outcome)
         return ending
 
     async def _settle_claimed_resume_ending(

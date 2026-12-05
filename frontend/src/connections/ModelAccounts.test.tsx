@@ -274,21 +274,36 @@ it.each([
   },
 );
 
-it.each(["expiry", "unmount"])("aborts a stalled poll on %s", async (end) => {
+it("accepts a connected snapshot when a poll crosses expires_at", async () => {
   account = { ...disconnected, challenge: pending(3) };
+  await show();
+  let reply!: (response: Response) => void;
+  read = () =>
+    new Promise((resolve) => {
+      reply = resolve;
+    });
+  await advance(2500);
+  const signal = requests()[1][1]?.signal;
+  await advance(500);
+  expect(signal?.aborted).toBe(false);
+  expect(screen.getByText(code)).toBeVisible();
+
+  await act(async () => reply(json({ accounts: [connected] })));
+  expect(screen.getByText("Connected · pro")).toBeVisible();
+  expect(screen.queryByText(code)).not.toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  await advance(5000);
+  expect(requests()).toHaveLength(2);
+});
+
+it("aborts a stalled poll on unmount", async () => {
+  account = { ...disconnected, challenge: pending() };
   await show();
   read = () => new Promise(() => {});
   await advance(2500);
   const signal = requests()[1][1]?.signal;
   expect(signal?.aborted).toBe(false);
-  if (end === "unmount") cleanup();
-  else {
-    await advance(500);
-    expect(screen.queryByText(code)).not.toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Codex sign-in expired.",
-    );
-  }
+  cleanup();
   expect(signal?.aborted).toBe(true);
   await advance(5000);
   expect(requests()).toHaveLength(2);

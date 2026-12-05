@@ -3427,7 +3427,6 @@ class TestAgentBot(AgentBotTestBase):
             assert isinstance(claimed, ResponseRequest)
             await runner.locked.run_and_settle_locked_response(
                 claimed,
-                target=claimed.response_envelope.target,
                 lifecycle=lifecycle,
                 progress=progress,
                 response_function=generate,

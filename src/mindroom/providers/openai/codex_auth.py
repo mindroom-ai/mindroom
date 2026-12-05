@@ -181,21 +181,33 @@ def _borrow_codex_key(
     user_scoped: bool = False,
     rejected_access_token: str | None = None,
 ) -> tuple[str, str | None]:
-    auth_path = _codex_auth_path(codex_home=codex_home)
+    auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
+    if not auth_path.exists():
+        msg = f"Codex auth file not found at {auth_path}. Run `codex login` first."
+        raise CodexAuthError(msg)
 
     def usable() -> tuple[str, str | None] | None:
         token = _usable_access_token(read_codex_auth(auth_path)[1])
         return token if token is not None and token[0] != rejected_access_token else None
 
-    return borrow_under_lock(auth_path, usable=usable, refresh=lambda: _refresh_codex_auth(auth_path, user_scoped))
+    return borrow_under_lock(
+        auth_path,
+        usable=usable,
+        refresh=lambda: _refresh_codex_auth(auth_path, user_scoped, rejected_access_token),
+    )
 
 
-def _refresh_codex_auth(auth_path: Path, user_scoped: bool) -> tuple[str, str | None]:
+def _refresh_codex_auth(
+    auth_path: Path,
+    user_scoped: bool,
+    rejected_access_token: str | None,
+) -> tuple[str, str | None]:
     auth, tokens = read_codex_auth(auth_path)
     refresh_token = tokens.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token.strip():
-        if user_scoped:
-            auth_path.unlink()  # No way to repair this unusable access token.
+        # Local expiry alone isn't a rejection. Delete only the exact login Codex actually refused.
+        if rejected_access_token == tokens["access_token"]:
+            auth_path.unlink()
         msg = "No Codex refresh token found. Run `codex login` to re-authenticate."
         raise CodexAuthError(msg)
 
@@ -223,15 +235,6 @@ def _refresh_codex_auth(auth_path: Path, user_scoped: bool) -> tuple[str, str | 
 
 def _user_refresh_unavailable() -> ProviderUnavailable:
     return ProviderUnavailable("Codex sign-in could not be refreshed. Try again later.", provider="codex")
-
-
-def _codex_auth_path(*, codex_home: str | Path | None) -> Path:
-    home = _codex_home_path(codex_home=codex_home)
-    auth_path = home / "auth.json"
-    if not auth_path.exists():
-        msg = f"Codex auth file not found at {auth_path}. Run `codex login` first."
-        raise CodexAuthError(msg)
-    return auth_path
 
 
 def _codex_home_path(*, codex_home: str | Path | None) -> Path:

@@ -18,14 +18,6 @@ const sectionId = "model-accounts";
 const expired = "Codex sign-in expired. Try again.";
 type Action = "connect" | "cancel" | "disconnect";
 
-async function readAccount(signal: AbortSignal) {
-  const { accounts } = await requestConnection<ModelAccountsResponse>(
-    path,
-    signal,
-  );
-  return accounts[0] ?? null; // Codex is the only supported model account.
-}
-
 function DeviceCode({ challenge }: { challenge: ModelAccountChallenge }) {
   const [feedback, setFeedback] = useState("");
   const copy = async () => {
@@ -66,7 +58,7 @@ export function ModelAccounts() {
   const [busy, setBusy] = useState<Action | null>(null);
   const [refresh, setRefresh] = useState(true);
   const [error, setError] = useState<{
-    action: Action | "status";
+    retryStatus: boolean;
     message: string;
   } | null>(null);
   const [confirm, setConfirm] = useState(false);
@@ -114,7 +106,7 @@ export function ModelAccounts() {
     } catch (cause) {
       if (!signal.aborted)
         setError({
-          action,
+          retryStatus: false,
           message: errorText(cause, `Could not ${action} the model account.`),
         });
     } finally {
@@ -124,7 +116,7 @@ export function ModelAccounts() {
 
   useEffect(() => () => request.current?.abort(), []);
 
-  const statusFailed = error?.action === "status";
+  const retryStatus = error?.retryStatus ?? false;
   useEffect(() => {
     if (busy || (!refresh && !pending)) return;
     const controller = new AbortController();
@@ -132,41 +124,31 @@ export function ModelAccounts() {
     const { signal } = controller;
     async function readStatus() {
       try {
-        const next = await readAccount(signal);
-        if (!signal.aborted) setAccount(next);
+        const { accounts } = await requestConnection<ModelAccountsResponse>(
+          path,
+          signal,
+        );
+        if (!signal.aborted) setAccount(accounts[0] ?? null);
       } catch (cause) {
         if (!signal.aborted)
           setError({
-            action: "status",
+            retryStatus: true,
             message: errorText(cause, "Could not check the model account."),
           });
       } finally {
         if (!signal.aborted) setRefresh(false);
       }
     }
-    // One owner for every status read. A pending snapshot schedules the next poll.
+    // The server snapshot decides whether sign-in completed or expired.
     let poll: number | undefined;
     if (refresh) void readStatus();
-    else if (!statusFailed)
+    else if (!retryStatus)
       poll = window.setTimeout(() => void readStatus(), 2500);
-    const expiry =
-      pending &&
-      window.setTimeout(
-        () => {
-          if (signal.aborted) return;
-          controller.abort();
-          setAccount((current) => current && { ...current, challenge: null });
-          setError({ action: "connect", message: expired });
-          setRefresh(false);
-        },
-        pending.expires_at * 1000 - Date.now(),
-      );
     return () => {
       window.clearTimeout(poll);
-      window.clearTimeout(expiry ?? undefined);
       controller.abort();
     };
-  }, [busy, pending, refresh, statusFailed]);
+  }, [busy, pending, refresh, retryStatus]);
 
   // A notice can link here before the account list (and its anchor) exists.
   useEffect(() => {
@@ -189,7 +171,7 @@ export function ModelAccounts() {
   const alert = message && (
     <Alert variant="destructive">
       <AlertDescription>{message}</AlertDescription>
-      {statusFailed && (
+      {retryStatus && (
         <Button
           {...buttonProps}
           className="mt-3"

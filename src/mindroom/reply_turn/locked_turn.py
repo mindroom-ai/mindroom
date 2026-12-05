@@ -520,7 +520,6 @@ class LockedTurns:
         self,
         request: ResponseRequest,
         *,
-        target: MessageTarget,
         lifecycle: ResponseLifecycle,
         progress: TurnProgress,
         response_function: Callable[[str | None], Coroutine[Any, Any, FinalDeliveryOutcome]],
@@ -537,6 +536,7 @@ class LockedTurns:
         ``reply_session`` names the stored session the reply writes; when one of its writes creates that session's
         row, ``session:started`` fires once the attempt settles, before the lifecycle's finalization.
         """
+        target = request.response_envelope.target
         cancelled: asyncio.CancelledError | None = None
         resumed = (claimed := current_span()) is not None and claimed.span.kind is rl.SpanKind.APPROVAL_RESUME
         async with (
@@ -583,12 +583,7 @@ class LockedTurns:
                 raise cancelled
         return outcome
 
-    def queue_fallback_login_notice(
-        self,
-        request: ResponseRequest,
-        target: MessageTarget,
-        outcome: FinalDeliveryOutcome,
-    ) -> None:
+    def queue_fallback_login_notice(self, request: ResponseRequest, outcome: FinalDeliveryOutcome) -> None:
         """After settlement, send a best-effort notice if this foreground user hasn't been notified."""
         notice = outcome.login_fallback
         if (
@@ -609,7 +604,7 @@ class LockedTurns:
             async with asyncio.timeout(5):
                 event_id = await self.deps.delivery_gateway.send_text(
                     SendTextRequest(
-                        target,
+                        request.response_envelope.target,
                         format_fallback_login_notice(
                             notice,
                             fallback_label=label or notice.fallback_model,

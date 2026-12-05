@@ -324,24 +324,6 @@ class ResponsesAdapter:
             failure.code = ENCRYPTED_REPLAY_REJECTED
         return failure
 
-    def _sdk_failure(
-        self,
-        error: Exception,
-        kwargs: dict[str, Any],
-        replay: ResponsesReplay | None,
-    ) -> ProviderError:
-        failure = self._marked(provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint))
-        if replay is not None:
-            failure.rejected_media = rejected_media(
-                error,
-                kwargs,
-                replay.history[replay.sent_from :],
-                chat=False,
-                provider=self.identity.provider,
-                endpoint=self.identity.endpoint,
-            )
-        return failure
-
     def _request_args(self, request: ModelRequest, route: str | None = None) -> tuple[dict[str, Any], ResponsesReplay]:
         replay = request_replay(self.wire, request, cache_route_key=route)
         return self._request_kwargs(request, replay), replay
@@ -394,7 +376,7 @@ class ResponsesAdapter:
             else:
                 return
 
-    async def _stream_once(
+    async def _stream_once(  # noqa: C901 - keep SDK error normalization and recovery at the request boundary
         self,
         request: ModelRequest,
         static: Mapping[str, str],
@@ -447,7 +429,18 @@ class ResponsesAdapter:
                     kwargs.get("extra_headers"),
                     refresh_login=refresh_login,
                 )
-            failure = self._sdk_failure(error, kwargs, replay)
+            failure = self._marked(
+                provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint),
+            )
+            if replay is not None:
+                failure.rejected_media = rejected_media(
+                    error,
+                    kwargs,
+                    replay.history[replay.sent_from :],
+                    chat=False,
+                    provider=self.identity.provider,
+                    endpoint=self.identity.endpoint,
+                )
             raise failure from (None if self.settings.auth_scope == "user" else error)
         except ProviderError as failure:
             # A response that failed in its stream raises its own error (``ResponsesStream.add``).
