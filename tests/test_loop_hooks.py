@@ -13,11 +13,13 @@ from mindroom.agent_loop.build import AgentBuild, AgentSurface
 from mindroom.agent_loop.model_loop import ContinueText, LoopEnded, LoopHooks, PassText, StopText
 from mindroom.agent_loop.prompt import PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
+from mindroom.ai_policy import agent_ai_policy_scope
 from mindroom.ai_runtime import (
     queued_message_signal_context,
     queued_notice_on_text_continuation,
     reply_ended_for_follow_up,
 )
+from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
 from mindroom.final_delivery import Suppressed, Suppression
@@ -39,6 +41,7 @@ from mindroom.hooks.types import (
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_RESULT_TRANSFORM,
 )
+from mindroom.llm.errors import AuthenticationFailed
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
 from mindroom.llm.provider import DeferredTools, ModelRequest
@@ -47,6 +50,7 @@ from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationDecision, ParticipationGate
+from mindroom.providers import registry as provider_registry
 from mindroom.reply_turn.locked_turn import participation_silence
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
@@ -64,8 +68,9 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
 from tests.authorization_helpers import isolated_membership_index
 from tests.conftest import bind_runtime_paths, publish_hook_plugin, request_envelope, test_runtime_paths
-from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
+from tests.identity_helpers import persist_entity_accounts
 from tests.teams.squad import team_spec
 
 if TYPE_CHECKING:
@@ -73,6 +78,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
@@ -397,6 +403,123 @@ async def test_reloading_disabled_participation_ends_an_admitted_turn(
     assert participation_silence(gate).ending == Suppressed(Suppression.PARTICIPATION_FAILED)
     judge.assert_not_awaited()
     assert not model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", ["instance", "principal"])
+async def test_reloading_judgment_denial_blocks_both_participation_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restriction: str,
+) -> None:
+    """An admitted reply cannot use its chat permission when a live policy denies its dedicated judge."""
+    config = Config.model_validate(
+        {
+            "agents": {"general": {"display_name": "General", "participation": {}}},
+            "models": {
+                "default": {"provider": "synthetic", "id": "cloud-reply", "tags": ["cloud"]},
+                "judge": {"provider": "synthetic", "id": "local-judge", "tags": ["local"]},
+            },
+            "judgments": {"default": {"provider": "llm", "model": "judge"}},
+        },
+    )
+    paths = test_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    prompt = "Need a hand"
+    envelope = request_envelope(agent_name="general", prompt=prompt)
+    request = ResponseRequest(
+        thread_history=(),
+        prompt=prompt,
+        response_envelope=envelope,
+        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+        participation=config.agents["general"].participation,
+    )
+    judge = ScriptedModel([answer('{"decision": true}')])
+    reply = ScriptedModel([answer('{"action":"respond","reason":"Can help"}'), answer("Unsolicited reply")])
+    adapters = {"cloud-reply": reply, "local-judge": judge}
+    monkeypatch.setattr(provider_registry, "_build_adapter", lambda model, *_args, **_kwargs: adapters[model.id])
+    build = _agent_build(reply)
+    current = config
+    with agent_ai_policy_scope(config, "general"), live_config_context(lambda: current):
+        gate = _participation_for_request(request, config, paths, config_provider=lambda: current)
+        assert gate is not None
+        assert gate.decider is not None
+        hooks = agent_loop_hooks(build, _hook_turn(config, paths), participation=gate)
+        current = config.model_copy(deep=True)
+        if restriction == "instance":
+            current.ai_policy = AIPolicyConfig(default="any", purposes={"judgment": []})
+        else:
+            current.agents["general"].allow_ai_tags = []
+        events, _ = await run_loop(build.spec, [Message(role="user", content=prompt)], hooks=hooks)
+
+    assert not judge.requests
+    assert not reply.requests
+    assert events == [LoopEnded(paused=False)]
+    assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["matching", "repointed", "removed"])
+async def test_participation_checks_live_tags_on_pinned_judgment_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A live tag attests only to the same destination; allowed routes keep the turn's fallback order."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "default": {
+                    "provider": "synthetic",
+                    "id": "primary",
+                    "tags": ["local"],
+                    "fallbacks": ["cloud", "backup"],
+                },
+                "cloud": {"provider": "synthetic", "id": "cloud", "tags": ["local"]},
+                "backup": {"provider": "synthetic", "id": "backup", "tags": ["local"]},
+            },
+        },
+    )
+    live = config.model_copy(deep=True)
+    live.ai_policy = AIPolicyConfig(default="any", purposes={"judgment": ["local"]})
+    live.models["default"].fallbacks.clear()
+    live.models["cloud"].tags.clear()
+    if change == "repointed":
+        live.models["default"].id = "new-primary"
+    elif change == "removed":
+        del live.models["default"]
+
+    async def primary_rejected() -> None:
+        msg = "Test primary credentials expired"
+        raise AuthenticationFailed(msg, provider="synthetic")
+
+    primary = ScriptedModel([[Await(primary_rejected)], answer("Pinned reply")])
+    backup = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
+    adapters = {"primary": primary, "backup": backup}
+    built: list[str] = []
+
+    def adapter(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        built.append(model.id)
+        return adapters[model.id]
+
+    monkeypatch.setattr(provider_registry, "_build_adapter", adapter)
+    gate = ParticipationGate()
+    build = _agent_build(primary)
+    hooks = agent_loop_hooks(build, _hook_turn(config, test_runtime_paths(tmp_path)), participation=gate)
+    with live_config_context(lambda: live):
+        _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
+
+    if change == "matching":
+        assert gate.approved
+        assert record.content == "Pinned reply"
+        assert built == ["primary", "backup"]
+        assert len(primary.requests) == 2
+        assert primary.requests[0].tool_choice == "none"
+        assert len(backup.requests) == 1
+    else:
+        assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
+        assert not built
+        assert not primary.requests
 
 
 def _batch(call_id: str, *, answered: bool) -> list[Message]:
