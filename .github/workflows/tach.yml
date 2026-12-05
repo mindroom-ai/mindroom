@@ -9,10 +9,10 @@ on:
       - ".github/workflows/tach.yml"
       - "pyproject.toml"
       - "tach.toml"
-      - "tests/test_tach_visibility.py"
-      - "tests/test_tach_split_matrix_client_boundaries.py"
-      - "tests/test_matrix_content_read_boundary.py"
-      - "tests/test_matrix_write_boundary.py"
+      - "tests/**/*.py"
+      - "scripts/**/*.py"
+      - "evals/**/*.py"
+      - "cluster/**/*.py"
       - "uv.lock"
       - "src/**"
 
@@ -51,8 +51,8 @@ jobs:
       - name: Check full Tach boundaries and acyclicity
         run: uv run tach check --dependencies --interfaces --exact
 
-      - name: Ratchet Tach module coverage and configuration
+      - name: Check Tach configuration and Python import boundaries
         run: >-
-          uv run pytest --noconftest -p no:tach -o addopts="" tests/test_tach_visibility.py
+          uv run pytest --noconftest -p no:tach -o addopts="" tests/test_tach_visibility.py tests/test_reexport_ratchet.py
           tests/test_tach_split_matrix_client_boundaries.py
           tests/test_matrix_content_read_boundary.py tests/test_matrix_write_boundary.py

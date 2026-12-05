@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal.models import JournalEvent
 
-__all__ = ["JournalCorruptionError", "ingestion_timeline_views", "parse_journal_event"]
+__all__ = ["TEXTUAL_MESSAGE_EVENT_TYPE", "JournalCorruptionError", "ingestion_timeline_views", "parse_journal_event"]
 
 logger = get_logger(__name__)
 
@@ -73,6 +73,16 @@ _AGENT_AUTHORED_MARKER_KINDS = frozenset(
     },
 )
 
+# What an `m.room.message` must have parsed to before MindRoom can treat it as
+# work: nio's base class for every msgtype that carries a textual body, which
+# is `m.text`, `m.emote`, and `m.notice`. Everything else an `m.room.message`
+# can become is either media (claimed by an earlier kind rule) or a
+# `RoomMessageUnknown`, which has no body at all and is demoted to context by
+# `_event_class_for`. `journal_dispatch` binds `EventKind.MESSAGE` to this same
+# class, so what admission can hand the message callback and what that callback
+# accepts are one statement instead of two that drifted apart.
+TEXTUAL_MESSAGE_EVENT_TYPE = nio.RoomMessageFormatted
+
 type _MatrixEvent = nio.Event | nio.InviteEvent
 
 
@@ -103,7 +113,7 @@ _KIND_RULES: tuple[tuple[Callable[[nio.Event], bool], EventKind], ...] = (
     # `RoomMessage`, so no list of them is self-maintaining. What a message
     # becomes -- work or context -- is `_event_class_for`'s question, not this
     # one's, and which payloads the message callback accepts is
-    # `RoomMessageFormatted`'s. Generalizing here while `journal_dispatch`
+    # `TEXTUAL_MESSAGE_EVENT_TYPE`'s. Generalizing here while `journal_dispatch`
     # still enumerated dropped emotes a second time, one layer further in.
     (lambda event: isinstance(event, nio.RoomMessage), EventKind.MESSAGE),
     (lambda event: isinstance(event, nio.MegolmEvent), EventKind.OPAQUE_HISTORY),
@@ -187,7 +197,7 @@ def _event_class_for(
     if isinstance(event, nio.RoomMessageNotice | nio.RoomMessageUnknown):
         return EventClass.CONTEXT_ONLY
     content = event.source.get("content")
-    if isinstance(event, nio.RoomMessageFormatted) and is_unfinished_reply(content or {}):
+    if isinstance(event, TEXTUAL_MESSAGE_EVENT_TYPE) and is_unfinished_reply(content or {}):
         return EventClass.CONTEXT_ONLY
     if (
         kind in _AGENT_AUTHORED_MARKER_KINDS
