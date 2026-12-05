@@ -3,25 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from sys import float_info
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from uuid import uuid4
 
 from mindroom._headless_config import HeadlessConfigError, load_and_check_plugins, validate_config, validated_config
 from mindroom._headless_gateway import agent_cli_scope
 from mindroom._headless_workflow import (
-    HeadlessWorkflowNode,
-    HeadlessWorkflowResult,
-    HeadlessWorkflowUsage,
+    execute_tool_workflow,
     execute_workflow,
-    workflow_arguments,
+    recover_tool_workflows,
+    workflow_problems,
 )
 from mindroom.agent_loop.model_loop import (
     ContinueText,
@@ -53,11 +54,15 @@ from mindroom.tool_system.agent_tools import resolve_agent_tools
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
+    DetachedToolRuntime,
+    HeadlessWorkflowHost,
     detached_authority_scope,
 )
 from mindroom.tool_system.worker_routing import is_headless_session_id
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.storage import carry_request_usage
+from mindroom.workflow_runs.limits import run_usage, validate_max_cost_usd
+from mindroom.workflow_runs.start import validate_max_concurrent
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
@@ -77,7 +82,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-    from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
+    from mindroom.workflow_runs.models import WorkflowNode, WorkflowNodeState, WorkflowRun, WorkflowRunState
+    from mindroom.workflow_runs.store import WorkflowRunStore
 
 
 __all__ = [
@@ -98,6 +104,44 @@ __all__ = [
 
 
 type HeadlessStopReason = Literal["completed", "max_model_calls", "max_tool_calls", "interrupted", "error"]
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessWorkflowNode:
+    """One current node in the root workflow, in durable sequence order."""
+
+    id: str
+    key: str
+    kind: str
+    label: str
+    name: str | None
+    state: WorkflowNodeState
+    generation: int
+    cached: bool
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessWorkflowUsage:
+    """Recorded usage; cost is a lower bound when ``cost_unknown`` is true."""
+
+    input_tokens: int
+    output_tokens: int
+    tool_calls: int
+    cost_usd: float
+    cost_unknown: bool
+    attempt_cost_usd: float
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessWorkflowResult:
+    """The terminal root state, its script report, and a summary of its durable nodes and usage."""
+
+    run_id: str
+    state: WorkflowRunState
+    result: JsonValue
+    error: str | None
+    nodes: tuple[HeadlessWorkflowNode, ...]
+    usage: HeadlessWorkflowUsage
 
 
 @dataclass(frozen=True)
@@ -476,6 +520,17 @@ class HeadlessSession:
         agent, config, paths = identity.agent_name, authority.config, authority.runtime_paths
         limit = self._max_model_calls if max_model_calls is None else max_model_calls
         budget = ModelCallBudget(limit) if limit is not None else None
+        effective_headers = self._request_headers if request_headers is None else request_headers
+        headers = partial(_headers_scope, agent, effective_headers)
+        if not workflow_problems(config, paths):
+            authority = replace(
+                authority,
+                workflow_host=HeadlessWorkflowHost(
+                    lead=identity,
+                    execute=partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
+                    recover=recover_tool_workflows,
+                ),
+            )
         task = asyncio.current_task()
         assert task is not None
         control = _TurnControl(task)
@@ -496,7 +551,7 @@ class HeadlessSession:
                     detached_child_run_scope(),
                     tool_workdir(opened.workdir),
                     background_runtime_scope(paths, None),
-                    _headers_scope(agent, self._request_headers if request_headers is None else request_headers),
+                    headers(),
                 ):
                     result = await ai_response(
                         replace(turn, show_tool_calls=False, agent_mode="minimal" if self._minimal else "standard"),
@@ -591,6 +646,56 @@ async def run_turn(
         return await session.send(prompt)
 
 
+def _workflow_arguments(
+    source: str | None,
+    name: str | None,
+    args: Mapping[str, JsonValue] | None,
+    max_concurrent: int,
+    max_cost_usd: float | None,
+    wall_seconds: float | None,
+) -> dict[str, Any]:
+    """Normalize a headless start and refuse invalid arguments before opening a listener or discovering MCP tools."""
+    if (source is None) == (name is None):
+        msg = "Give exactly one of source or name."
+        raise WorkflowRunStoreError(msg)
+    concurrency = validate_max_concurrent(max_concurrent)
+    if wall_seconds is not None and (
+        isinstance(wall_seconds, bool)
+        or not isinstance(wall_seconds, (int, float))
+        or not 0 < wall_seconds <= float_info.max
+    ):
+        msg = "max_wall_seconds must be positive and finite."
+        raise WorkflowRunStoreError(msg)
+    cost = validate_max_cost_usd(max_cost_usd)
+    try:
+        script_args = json.loads(json.dumps(dict(args) if args is not None else {}, allow_nan=False))
+    except (TypeError, ValueError, RecursionError) as exc:
+        msg = "args must be a JSON-serializable object with finite numbers."
+        raise WorkflowRunStoreError(msg) from exc
+    return {
+        "source": source,
+        "name": name,
+        "args": script_args,
+        "max_concurrent": concurrency,
+        "max_cost_usd": cost,
+    }
+
+
+def _workflow_result(run: WorkflowRun, store: WorkflowRunStore) -> HeadlessWorkflowResult:
+    nodes = store.nodes(run.run_id, light=True)
+    return HeadlessWorkflowResult(
+        run.run_id,
+        run.state,
+        cast("JsonValue", run.result),
+        run.error,
+        tuple(
+            HeadlessWorkflowNode(f"n{n.seq}", n.key, n.kind, n.label, n.name, n.state, n.generation, n.cached)
+            for n in nodes
+        ),
+        HeadlessWorkflowUsage(**run_usage(store, run.run_id)),
+    )
+
+
 async def run_workflow(
     config: Mapping[str, Any],
     *,
@@ -617,7 +722,7 @@ async def run_workflow(
     """
     started = monotonic()
     try:
-        arguments = workflow_arguments(source, name, args, max_concurrent, max_cost_usd, max_wall_seconds)
+        arguments = _workflow_arguments(source, name, args, max_concurrent, max_cost_usd, max_wall_seconds)
         wall_deadline = None if max_wall_seconds is None else started + max_wall_seconds
         validated, paths, workdir, identity, local = validated_config(
             config,
@@ -640,14 +745,15 @@ async def run_workflow(
                 _headless_mcp_scope(validated, paths, agent, plugins.tools) as mcp,
             ):
                 with mcp_server_manager_scope(mcp):
-                    return await execute_workflow(
-                        authority,
-                        identity,
+                    async with execute_workflow(
+                        DetachedToolRuntime(authority, identity),
                         arguments,
                         workdir=workdir,
                         mcp=mcp,
                         headers=partial(_headers_scope, agent, request_headers),
                         wall_deadline=wall_deadline,
-                    )
+                        recover_storage=True,
+                    ) as (run, store):
+                        return _workflow_result(run, store)
     except (ScriptRunManagerError, WorkflowRunStoreError) as exc:
         raise HeadlessConfigError([str(exc)]) from exc
