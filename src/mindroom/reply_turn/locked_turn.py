@@ -47,6 +47,7 @@ from mindroom.memory.functions import store_conversation_memory
 from mindroom.providers.login_notices import (
     connections_model_accounts_url,
     disconnected_notice_sent,
+    fallback_provider_for_model,
     format_fallback_login_notice,
     mark_disconnected_notice_sent,
 )
@@ -604,7 +605,7 @@ class LockedTurns:
             requester = canonical_human_requester_id(request.user_id, config, paths)
             if requester is None or disconnected_notice_sent(paths.storage_root, requester, notice.provider):
                 return
-            label, provider = model_error_labels(model_payload(config, notice.fallback_model))
+            label, _ = model_error_labels(model_payload(config, notice.fallback_model))
             async with asyncio.timeout(5):
                 event_id = await self.deps.delivery_gateway.send_text(
                     SendTextRequest(
@@ -613,7 +614,10 @@ class LockedTurns:
                             notice,
                             fallback_label=label or notice.fallback_model,
                             connections_url=connections_model_accounts_url(paths),
-                            fallback_provider=provider,
+                            fallback_provider=fallback_provider_for_model(
+                                config.models.get(notice.fallback_model),
+                                runtime_paths=paths,
+                            ),
                         ),
                         provenance=UNRESTRICTED_OUTPUT,
                         skip_mentions=True,

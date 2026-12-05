@@ -6,11 +6,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.origins import configured_public_url
-from mindroom.providers.names import display_provider_name
+from mindroom.providers.key_checks import PROVIDER_KEY_CHECKS, model_uses_probe_origin
+from mindroom.providers.names import display_provider_name, provider_route
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.llm.provider import ModelSelected
 
@@ -19,6 +21,7 @@ __all__ = [
     "FallbackLoginNotice",
     "connections_model_accounts_url",
     "disconnected_notice_sent",
+    "fallback_provider_for_model",
     "format_fallback_login_notice",
     "mark_disconnected_notice_sent",
     "reset_disconnected_notice",
@@ -66,6 +69,16 @@ def connections_model_accounts_url(runtime_paths: RuntimePaths | None) -> str | 
     """Return the configured public link to model accounts, when available."""
     public_url = configured_public_url(runtime_paths) if runtime_paths is not None else None
     return f"{public_url}/connections/#model-accounts" if public_url else None
+
+
+def fallback_provider_for_model(model: ModelConfig | None, *, runtime_paths: RuntimePaths | None = None) -> str | None:
+    """Return the fallback provider without attributing a custom endpoint to the adapter's vendor."""
+    if model is None:
+        return None
+    route = provider_route(model.provider)
+    if route in PROVIDER_KEY_CHECKS and not model_uses_probe_origin(model, route, runtime_paths=runtime_paths):
+        return None
+    return model.provider
 
 
 def format_fallback_login_notice(

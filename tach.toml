@@ -1568,7 +1568,7 @@ depends_on = ["mindroom.llm", "mindroom.providers.names", "mindroom.model_defaul
 [[modules]]
 path = "mindroom.providers.key_checks"
 depends_on = ["mindroom.model_defaults", "mindroom.origins", "mindroom.providers.names"]
-visibility = ["mindroom.ai_policy_audit", "mindroom.api.provider_setup", "mindroom.cli.doctor", "mindroom.cli.setup_detection", "mindroom.providers.credentials", "mindroom.usage.provider_accounts", "mindroom.usage.provider_limits"]
+visibility = ["mindroom.ai_policy_audit", "mindroom.api.provider_setup", "mindroom.cli.doctor", "mindroom.cli.setup_detection", "mindroom.providers.credentials", "mindroom.providers.login_notices", "mindroom.usage.provider_accounts", "mindroom.usage.provider_limits"]
 
 [[modules]]
 path = "mindroom.metadata_merge"
@@ -10844,7 +10844,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.providers.login_notices"
-depends_on = ["mindroom.origins", "mindroom.providers.names"]
+depends_on = ["mindroom.origins", "mindroom.providers.key_checks", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.providers.pipeline"

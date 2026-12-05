@@ -232,6 +232,56 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
         assert f"I used {fallback_label} for this reply." in notice
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "openai_base_url", "expected_label"),
+    [
+        pytest.param(
+            ModelConfig(
+                provider="openai",
+                id="orcarouter/auto",
+                extra_kwargs={"base_url": "https://api.orcarouter.ai/v1"},
+            ),
+            None,
+            "orcarouter/auto",
+            id="authored-base-url",
+        ),
+        pytest.param(
+            ModelConfig(provider="openai", id="gpt-6.2-astra", display_name="Astra"),
+            "http://localhost:8080/v1",
+            "Astra",
+            id="env-base-url",
+        ),
+        pytest.param(
+            ModelConfig(provider="ollama", id="qwen3.8:27b", host="http://localhost:11434", display_name="Qwen"),
+            None,
+            "Qwen (Ollama)",
+            id="ollama-host",
+        ),
+    ],
+)
+async def test_notice_attributes_fallback_provider_by_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: ModelConfig,
+    openai_base_url: str | None,
+    expected_label: str,
+) -> None:
+    if openai_base_url is not None:
+        (tmp_path / ".env").write_text(f"OPENAI_BASE_URL={openai_base_url}\n", encoding="utf-8")
+    bot = _bot(tmp_path)
+    bot.config.models["backup"] = model
+    runner = unwrap_extracted_collaborator(bot._response_runner)
+    assert bot.client is not None
+    unique_room_send_responses(bot.client)
+    install_model_providers(monkeypatch, {"default": _model(login_required_error())})
+    with patch_response_runner_module(typing_indicator=_noop_typing_indicator):
+        await runner.generate_response(_plain_request(_target()))
+        assert await wait_for_background_tasks(2)
+    [notice] = _notices(bot.client)
+    assert f"I used {expected_label} for this reply." in notice
+
+
 def _notices(client: MagicMock) -> list[str]:
     return [
         call.kwargs["content"]["body"]
