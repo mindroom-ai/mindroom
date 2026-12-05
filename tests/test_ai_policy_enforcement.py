@@ -1057,8 +1057,8 @@ async def test_retained_file_memory_search_applies_live_destination_tags(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["policy", "snapshot-policy", "tags", "endpoint", "removed", "scoped-tags"])
-async def test_retained_reranker_keeps_search_order_after_live_denial(
+@pytest.mark.parametrize("change", ["policy", "source-policy", "tags", "endpoint", "removed", "scoped-tags"])
+async def test_retained_reranker_keeps_search_order_on_policy_denial(
     runtime_paths: RuntimePaths,
     forbid_outbound_network: list[str],
     change: str,
@@ -1070,12 +1070,10 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
             "reranker": {"provider": "cohere", "model": "test", "api_key": "test-cohere-key", "tags": ["trusted"]},
         },
     )
-    reranker = configured_reranker(config, runtime_paths)
-    assert reranker is not None
     live = config.model_copy(deep=True)
     assert live.reranker is not None
     match change:
-        case "policy" | "snapshot-policy":
+        case "policy" | "source-policy":
             assert live.ai_policy is not None
             live.ai_policy.purposes["rerank"] = []
         case "tags" | "scoped-tags":
@@ -1084,11 +1082,11 @@ async def test_retained_reranker_keeps_search_order_after_live_denial(
             live.reranker = live.reranker.model_copy(update={"url": "https://new-reranker.example.test"})
         case "removed":
             live.reranker = None
-    context = (
-        _retained_tool_context(live, runtime_paths)
-        if change == "snapshot-policy"
-        else _retained_tool_context(config, runtime_paths, lambda: live)
-    )
+    # A detached tool snapshot cannot override the reranker's own source config.
+    source_policy = change == "source-policy"
+    context = _retained_tool_context(config, runtime_paths, None if source_policy else lambda: live)
+    reranker = configured_reranker(live if source_policy else config, runtime_paths)
+    assert reranker is not None
     candidates = [Candidate("first", "first document", 0.8), Candidate("second", "second document", 0.7)]
 
     scope = _narrow_ai_policy_scope(["trusted"], label="agents.helper") if change == "scoped-tags" else nullcontext()

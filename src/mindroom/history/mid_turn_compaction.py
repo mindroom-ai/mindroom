@@ -66,7 +66,6 @@ from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.summary_rows import Fold, summarized_tool_call_ids
 from mindroom.token_counting.counts import count, fit_text, utf8_byte_bound
-from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY, carry_request_usage
 
@@ -159,7 +158,7 @@ class _MidTurnCompaction:
 
     def resolve_live_policy(self) -> _Policy | None:
         """Keep the helper's model and policy together for one request, resolving again only on reload."""
-        config = live_runtime_config() or (context.config if (context := get_tool_runtime_context()) else self.config)
+        config = live_runtime_config() or self.config
         cached_config, cached_policy = self._live
         if config is cached_config:
             return cached_policy

@@ -37,7 +37,6 @@ from mindroom.knowledge.rerank import build_reranker
 from mindroom.knowledge.search import AgentKnowledge, KnowledgeSource, KnowledgeSourceDescription
 from mindroom.logging_config import get_logger
 from mindroom.runtime_protocols import SupportsConfigOrchestrator  # noqa: TC001
-from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.tool_system.runtime_context import live_runtime_config
 
 if TYPE_CHECKING:
@@ -431,13 +430,12 @@ class _DeferredReranker:
     source_config: Config
 
     async def ascore(self, query: str, documents: Sequence[str]) -> list[float]:
-        active = live_runtime_config() or (
-            context.config if (context := get_tool_runtime_context()) else self.source_config
-        )
+        live = live_runtime_config()
+        active = live if live is not None else self.source_config
         with refresh_active_ai_policy_scope(active):
             config, policy = self.config, active.ai_policy
-            if policy is not None or restricted_ai_policy_scope() is not None:
-                config = retained_destination(config, active.reranker)
+            if live is not None and (policy is not None or restricted_ai_policy_scope() is not None):
+                config = retained_destination(config, live.reranker)
             reranker = await build_reranker(config, self.runtime_paths, ai_policy=policy)
             return await reranker.ascore(query, documents)
 
