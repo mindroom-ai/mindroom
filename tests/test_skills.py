@@ -1290,6 +1290,26 @@ async def test_workspace_skill_loads_on_the_event_loop_record_usage_in_a_thread(
     assert "last_used_at" in json.loads((workspace_skills / ".usage.json").read_text(encoding="utf-8"))["local"]
 
 
+@pytest.mark.parametrize(
+    ("action", "directory", "wrong"),
+    [("reference", "references", "scripts"), ("script", "scripts", "references")],
+)
+def test_skill_tool_normalizes_only_a_matching_prefix(tmp_path: Path, action: str, directory: str, wrong: str) -> None:
+    """Accept redundant notation, but not the other file kind or a traversal."""
+    storage, workspace_skills = _workspace_skills(tmp_path)
+    skill_dir = _write_skill(workspace_skills, "local", "Workspace skill").parent
+    (skill_dir / directory).mkdir()
+    (skill_dir / directory / "example.txt").write_text("Example.")
+    skills = _load_workspace_only(tmp_path, storage)
+    assert skills is not None
+    for prefix in ("", "./", f"{directory}/", f"./{directory}/"):
+        result = _call(skills, "skill", action, "local", f"{prefix}example.txt")
+        assert result[f"{action}_path"] == "example.txt"
+        assert result["content"] == "Example."
+    for prefix in (f"{wrong}/", f"./{wrong}/", f"{directory}/../{directory}/"):
+        assert "error" in _call(skills, "skill", action, "local", f"{prefix}example.txt")
+
+
 def test_skill_tool_treats_blank_path_as_unset_on_instructions_and_rejects_on_files(tmp_path: Path) -> None:
     """Empty/whitespace path is ignored for instructions, while blank path is rejected for reference and script."""
     storage, workspace_skills = _workspace_skills(tmp_path)

@@ -66,7 +66,8 @@ guides = parallel([
 PYTHON
 ```
 
-Use `list_tools()` or `search_tools("website")` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
+Use `list_tools()`, `list_tools("website")` to filter by toolkit, or `search_tools("website")` to find a function the current grant allows.
+`describe_tool("website.website_read_url")` reads one function's schema; passing only the toolkit returns a descriptor for a single-function toolkit or a list of descriptors for a multi-function toolkit.
 Search prefers exact names and uses BM25 scoring for text matches.
 `describe_tool()` returns `input_schema` and includes `output_schema` and `returns` when the tool declares them.
 

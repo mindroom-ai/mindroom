@@ -9,10 +9,20 @@ import pytest
 
 from mindroom import agents
 from mindroom.agent_cli.context import PYTHON_CLI_NOTE
-from mindroom.agent_cli.minimal_agent import minimal_context_documents, minimal_turn, prepare_minimal_catalog
+from mindroom.agent_cli.json_io import canonical_json
+from mindroom.agent_cli.lifetime import response_cli_lifetime
+from mindroom.agent_cli.minimal_agent import (
+    bind_minimal_owner,
+    minimal_context_documents,
+    minimal_turn,
+    prepare_minimal_catalog,
+)
+from mindroom.agent_cli.protocol import ContextReadOperation
 from mindroom.agent_cli.response_owner import tool_catalog
+from mindroom.agent_cli.session import CliOperationError, TurnToolRegistry
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.agent import AgentConfig
+from mindroom.delegation.state import SubagentPersona
 from mindroom.error_handling import MinimalModeUnavailableError
 from mindroom.hooks import EnrichmentItem
 from mindroom.knowledge.search import KnowledgeSourceDescription
@@ -22,8 +32,9 @@ from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
-from mindroom.tool_system.skills import Skill
-from tests.test_agent_cli_authority import _runtime_context
+from mindroom.tool_system.skills import MAX_WORKSPACE_SKILL_FILE_BYTES, Skill, SkillsToolkit
+from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture
+from tests.test_agent_cli_authority import _catalog, _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
@@ -33,7 +44,12 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
 
-def _minimal_build(runtime: ToolRuntimeContext, *, tools: tuple[str, ...] = ("shell",)) -> AgentBuild:
+def _minimal_build(
+    runtime: ToolRuntimeContext,
+    *,
+    tools: tuple[str, ...] = ("shell",),
+    persona: SubagentPersona | None = None,
+) -> AgentBuild:
     runtime.config.agents["helper"] = AgentConfig(
         display_name="Helper",
         role="Keep the build machine healthy.",
@@ -47,6 +63,7 @@ def _minimal_build(runtime: ToolRuntimeContext, *, tools: tuple[str, ...] = ("sh
         runtime.runtime_paths,
         runtime.execution_identity,
         agent_mode="minimal",
+        persona=persona,
         knowledge=None,
         model=turn_model(runtime.config, runtime.runtime_paths, "helper"),
         plugins=config_plugins(runtime.config, runtime.runtime_paths),
@@ -145,6 +162,8 @@ def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_li
             description="Review a diff.",
             instructions="Read the whole diff first.",
             source_path=review,
+            references=("rubric.md", "strange\udcff.md"),
+            scripts=("check.py",),
         ),
         Skill(
             name="tdd",
@@ -153,7 +172,8 @@ def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_li
             source_path=tdd,
         ),
     )
-    build = replace(build, surface=replace(build.surface, skills=skills))
+    toolkit = SkillsToolkit({skill.name: skill for skill in skills}, workspace_roots={})
+    build = replace(build, surface=replace(build.surface, skill_toolkit=toolkit))
 
     turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
 
@@ -162,10 +182,83 @@ def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_li
     assert "Read the whole diff first." not in system
     review_document = turn.context_documents["skill:code-review"]
     assert review_document.startswith("code-review\nDirectory: skills/code-review\n")
+    assert "References: 'rubric.md', 'strange\\udcff.md'" in review_document
+    assert "Scripts: 'check.py'" in review_document
+    assert "mindroom-agent context read skill:code-review/references/<file>" in review_document
+    assert "mindroom-agent context read skill:code-review/scripts/<file>" in review_document
     assert review_document.endswith("Read the whole diff first.")
     assert turn.context_documents["skill:tdd"].startswith(f"tdd\nDirectory: {tdd.as_posix()}\n")
     assert turn.context_documents["skill:tdd"].endswith("Write the failing test.")
     assert not any(name.startswith("skill-") for name in turn.context_documents)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_context_reads_only_the_authored_builds_listed_skill_files_on_demand(tmp_path: Path) -> None:
+    """Support files are read at request time under the workspace cap, even if replaced after the build."""
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    base = _minimal_build(runtime)
+    assert base.surface.output_file_policy is not None
+    roots = base.surface.output_file_policy.workspace_root / "skills"
+    for skill in ("kept", "hidden"):
+        (roots / skill / "references").mkdir(parents=True)
+        (roots / skill / "SKILL.md").write_text(f"---\nname: {skill}\ndescription: notes\n---\nInstructions.")
+        (roots / skill / "references" / "notes.md").write_text("Original notes.")
+    kept = roots / "kept"
+    (kept / "scripts").mkdir()
+    (kept / "scripts" / "notes.md").write_text("Script text.")
+    long_name = "long-" + "a" * 140 + ".md"
+    reference = kept / "references" / long_name
+    reference.touch()
+    persona = SubagentPersona("inline", "limited", "Check the notes.", skills=("kept",))
+    build = _minimal_build(runtime, persona=persona)
+    documents = minimal_context_documents(build)
+    assert "skill:hidden" not in documents
+    text = "😀" * 20000
+    reference.write_text(text)
+    (kept / "references" / "unlisted.md").touch()
+
+    async with response_cli_lifetime():
+        owner = bind_minimal_owner(
+            build,
+            _catalog(runtime),
+            response_context=_turn_context(),
+            context_documents=documents,
+            delegation_depth=1,
+            refresh_scheduler=None,
+        )
+        async with owner._window("bash") as window:
+
+            async def read(name: str, offset: int = 0) -> dict[str, object]:
+                return await owner.operation(
+                    ContextReadOperation(operation="context.read", name=f"skill:{name}", offset=offset, limit=65536),
+                    window=window,
+                )
+
+            first = await read(f"kept/{long_name}")
+            assert len(canonical_json(first).encode()) <= 65536
+            offset = first["next_offset"]
+            assert isinstance(offset, int)
+            last = await read(f"kept/references/{long_name}", offset)
+            assert f"{first['text']}{last['text']}" == text
+            assert last["next_offset"] is None
+            assert (await read("kept/references/notes.md"))["text"] == "Original notes."
+            assert (await read("kept/scripts/notes.md"))["text"] == "Script text."
+            with pytest.raises(CliOperationError, match=r"ambiguous.*references/notes\.md or scripts/notes\.md"):
+                await read("kept/notes.md")
+            with pytest.raises(CliOperationError, match="Context document is unavailable"):
+                await read("hidden/notes.md")
+            for path in ("references/unlisted.md", "references/../scripts/notes.md"):
+                with pytest.raises(CliOperationError, match="no listed reference or script"):
+                    await read(f"kept/{path}")
+
+            reference.write_bytes(b"x" * (MAX_WORKSPACE_SKILL_FILE_BYTES + 1))
+            with pytest.raises(CliOperationError, match="Error reading workspace skill file"):
+                await read(f"kept/{long_name}")
+            reference.unlink()
+            reference.symlink_to(roots / "hidden" / "references" / "notes.md")
+            with pytest.raises(CliOperationError, match="Error reading workspace skill file"):
+                await read(f"kept/{long_name}")
 
 
 def test_a_catalog_runs_under_its_own_agent_s_runtime_context(tmp_path: Path) -> None:

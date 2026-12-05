@@ -62,6 +62,8 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="list, search QUERY, describe TOOLKIT [FUNCTION], call TOOLKIT [FUNCTION] (or TOOLKIT.FUNCTION)",
     ).add_subparsers(dest="action", required=True)
     listing = tools.add_parser("list")
+    listing.add_argument("toolkit_name", nargs="?", metavar="TOOLKIT", help="list only this toolkit")
+    listing.add_argument("--toolkit", help="list only this toolkit")
     listing.add_argument("--cursor")
     listing.add_argument("--limit", type=int, default=100)
     search = tools.add_parser("search")
@@ -125,11 +127,22 @@ def _parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.group == "workers":
         _select_worker_command(parser, args, worker_command)
-    if args.group == "tools" and args.action in {"describe", "call"}:
-        _select_tool(parser, args)
+    if args.group == "tools":
+        if args.action in {"describe", "call"}:
+            _select_tool(parser, args)
+        elif args.action == "list":
+            _select_list_toolkit(parser, args)
     if (args.group, args.action) in {("calls", "wait"), ("tools", "call")} and (args.timeout or 0) < 0:
         parser.error("--timeout must be nonnegative")
     return args
+
+
+def _select_list_toolkit(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.toolkit is None:
+        args.toolkit = args.toolkit_name
+    elif args.toolkit_name is not None and args.toolkit_name != args.toolkit:
+        parser.error("positional TOOLKIT and --toolkit must match")
+    del args.toolkit_name
 
 
 def _split_worker_command(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -718,7 +731,7 @@ def _script_tool_call(args: argparse.Namespace) -> dict[str, object]:
 
 def _resolve_single_function(client: AgentCliClient, toolkit: str) -> tuple[str, str]:
     """Resolve one single-function toolkit via ``tools.describe`` before claiming a call ID."""
-    described = client.operation({"operation": "tools.describe", "toolkit": toolkit})
+    described = client.operation({"operation": "tools.describe", "toolkit": toolkit, "require_single": True})
     resolved_toolkit = described.get("toolkit")
     resolved_function = described.get("function")
     if (

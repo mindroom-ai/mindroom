@@ -80,8 +80,9 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     }
     for index, document in enumerate(surface.context_documents):
         documents[f"context-{index + 1}"] = document
-    for skill in surface.skills:
-        documents[f"skill:{skill.name}"] = _skill_document(skill, surface.output_file_policy)
+    if surface.skill_toolkit is not None:
+        for skill in surface.skill_toolkit.skills:
+            documents[f"skill:{skill.name}"] = _skill_document(skill, surface.output_file_policy)
     for index, toolkit in enumerate(build.spec.toolkits):
         if toolkit.guidance:
             documents[f"toolkit-{index + 1}"] = toolkit.guidance
@@ -98,7 +99,13 @@ def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
     directory = skill.source_path
     if policy is not None and not policy.tools_use_workdir and directory.is_relative_to(policy.workspace_root):
         directory = directory.relative_to(policy.workspace_root)
-    return f"{skill.name}\nDirectory: {directory.as_posix()}\n\n{skill.instructions}"
+    lines = [skill.name, f"Directory: {directory.as_posix()}"]
+    for kind, filenames in (("references", skill.references), ("scripts", skill.scripts)):
+        if filenames:
+            listing = ", ".join(map(repr, filenames))
+            lines.append(f"{kind.capitalize()}: {listing}")
+            lines.append(f"Read with `mindroom-agent context read skill:{skill.name}/{kind}/<file>`.")
+    return "\n".join([*lines, "", skill.instructions])
 
 
 def _minimal_sandbox_note(build: AgentBuild) -> str:
@@ -152,7 +159,7 @@ def minimal_turn(
         toolkit_names=surface.toolkit_names,
         instructions=surface.minimal_instructions,
         context_files=surface.context_files,
-        skill_names=[skill.name for skill in surface.skills],
+        skill_names=[] if surface.skill_toolkit is None else [skill.name for skill in surface.skill_toolkit.skills],
         memory_root=surface.memory_root,
         runtime_context=surface.runtime_context,
         named_workers=surface.named_workers,
@@ -291,6 +298,7 @@ def bind_minimal_owner(
         refresh_scheduler=refresh_scheduler,
         reload_ends_run=True,
         sandbox_only=sandbox_only,
+        skills=build.surface.skill_toolkit,
         run_child=run_child,
     )
 

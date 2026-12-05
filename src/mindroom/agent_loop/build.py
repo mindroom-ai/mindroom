@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
-    from mindroom.tool_system.skills import Skill
+    from mindroom.tool_system.skills import SkillsToolkit
     from mindroom.workers.models import WorkerSandboxConfig
 
 
@@ -39,7 +39,7 @@ class AgentSurface:
     Minimal mode's bootstrap message names the agent by ``identity`` when an authored persona replaces it, lists
     ``toolkit_names`` as its roster, points at its file memory under ``memory_root``, names the CLI command that runs
     in a named worker when ``named_workers`` says its shell offers them, and ends with the Mind agent's
-    ``runtime_context`` and the ``minimal_instructions``; ``interactive_prompt`` and ``skills`` are context documents
+    ``runtime_context`` and the ``minimal_instructions``; ``interactive_prompt`` and the skills from ``skill_toolkit`` are context documents
     beside the role and instructions. ``output_file_policy`` saves large CLI results and their media in the agent's
     workspace.
     """
@@ -58,7 +58,7 @@ class AgentSurface:
     named_workers: bool = False
     minimal_instructions: tuple[str, ...] = ()
     interactive_prompt: str = ""
-    skills: tuple[Skill, ...] = ()
+    skill_toolkit: SkillsToolkit | None = None
     output_file_policy: ToolOutputFilePolicy | None
     worker_sandbox: WorkerSandboxConfig | None = None
 

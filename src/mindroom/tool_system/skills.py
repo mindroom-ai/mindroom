@@ -264,22 +264,47 @@ class SkillsToolkit(Toolkit):
         if skill is None:
             return self._not_found(skill_name)
         listed = kind.listed(skill)
+        if filename and filename not in listed:
+            normalized = filename.removeprefix("./").removeprefix(f"{kind.dirname}/")
+            if normalized in listed:
+                filename = normalized
         if not filename or not filename.strip() or filename not in listed:
             return json.dumps(_unlisted_file_error(skill_name, kind, filename, listed))
-        workspace_root = self._workspace_roots.get(skill_name)
-        if workspace_root is not None:
-            content = self._read_workspace_skill_file(workspace_root, skill, kind.dirname, filename)
-            return json.dumps({"skill_name": skill_name, kind.path_key: filename, **content})
+        content = self._read_listed_skill_file(skill, kind, filename)
+        return json.dumps({"skill_name": skill_name, kind.path_key: filename, **content})
+
+    def read_context_file(self, skill_name: str, selector: str) -> str | None:
+        """Read one listed support file by its qualified or unambiguous bare name, on demand."""
+        if (skill := self._skills.get(skill_name)) is None:
+            return None
+        directory, separator, path = selector.partition("/")
+        filename = path if separator else selector
+        kinds = [
+            kind
+            for kind in (_REFERENCES, _SCRIPTS)
+            if (not separator or directory == kind.dirname) and filename in kind.listed(skill)
+        ]
+        if len(kinds) == 2:
+            msg = f"Skill file {filename!r} is ambiguous; specify references/{filename} or scripts/{filename}"
+            raise ValueError(msg)
+        if not kinds:
+            msg = f"Skill {skill_name!r} has no listed reference or script {selector!r}"
+            raise ValueError(msg)
+        result = self._read_listed_skill_file(skill, kinds[0], filename)
+        if "error" in result:
+            raise ValueError(result["error"])
+        return result["content"]
+
+    def _read_listed_skill_file(self, skill: Skill, kind: _SkillFileKind, filename: str) -> dict[str, str]:
+        if (workspace_root := self._workspace_roots.get(skill.name)) is not None:
+            return self._read_workspace_skill_file(workspace_root, skill, kind.dirname, filename)
         path = _configured_skill_file(skill.source_path / kind.dirname, filename)
         if path is None:
-            return json.dumps({"error": f"Invalid {kind.noun} path: '{filename}'", "skill_name": skill_name})
+            return {"error": f"Invalid {kind.noun} path: '{filename}'"}
         try:
-            content = path.read_text(encoding="utf-8")
-        except Exception as exc:
-            return json.dumps(
-                {"error": f"Error reading {kind.noun} file: {exc}", "skill_name": skill_name, kind.path_key: filename},
-            )
-        return json.dumps({"skill_name": skill_name, kind.path_key: filename, "content": content})
+            return {"content": path.read_text(encoding="utf-8")}
+        except (OSError, ValueError) as exc:
+            return {"error": f"Error reading {kind.noun} file: {exc}"}
 
     def _read_workspace_skill_file(
         self,

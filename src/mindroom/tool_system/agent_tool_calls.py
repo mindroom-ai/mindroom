@@ -166,6 +166,15 @@ class UnknownToolkitError(UnknownToolError):
         super().__init__(message)
 
 
+class AmbiguousToolkitError(UnknownToolError):
+    """A toolkit-only selector cannot resolve to a single function."""
+
+    def __init__(self, toolkit: str, keys: list[ToolKey]) -> None:
+        self.keys = tuple(sorted(keys, key=lambda key: key.function))
+        functions = ", ".join(key.function for key in self.keys)
+        super().__init__(f"Toolkit {toolkit!r} has multiple functions: {functions}; specify TOOLKIT.FUNCTION")
+
+
 @dataclass
 class PreparedAgentToolCatalog:
     """One turn's catalog of the agent's tools, each under the registered tool it comes from.
@@ -394,16 +403,20 @@ class PreparedAgentToolCatalog:
         self._check_open()
         return tuple(self._bindings.values())
 
-    def metadata(self) -> list[dict[str, object]]:
+    def metadata(self, toolkit: str | None = None) -> list[dict[str, object]]:
         """Return discovery records without preparing deferred schemas."""
         self._check_open()
-        return [
+        records: list[dict[str, object]] = [
             {"toolkit": key.toolkit, "function": key.function, "description": binding.function.description or ""}
             for key, binding in self._bindings.items()
-        ] + [
+            if toolkit is None or key.toolkit == toolkit
+        ]
+        records.extend(
             {"toolkit": item.name, "description": item.description, "deferred": True}
             for item in self._deferred.values()
-        ]
+            if toolkit is None or item.name == toolkit
+        )
+        return records
 
     def prepared_single_key(self, toolkit: str) -> ToolKey | None:
         """Return the sole already-prepared key for ``toolkit``, or None if deferred, missing, or multi-function."""
@@ -420,9 +433,7 @@ class PreparedAgentToolCatalog:
                 return matches[0]
             if not matches:
                 raise UnknownToolkitError(key)
-            functions = sorted(binding.key.function for binding in matches)
-            msg = f"Toolkit {key!r} has multiple functions: {', '.join(functions)}; specify TOOLKIT.FUNCTION"
-            raise UnknownToolError(msg)
+            raise AmbiguousToolkitError(key, [binding.key for binding in matches])
         binding = self._bindings.get(key)
         if binding is None:
             functions = sorted(known.function for known in self._bindings if known.toolkit == key.toolkit)
@@ -735,6 +746,7 @@ __all__ = [
     "AgentToolCallMedia",
     "AgentToolCallStep",
     "AgentToolCallWaiting",
+    "AmbiguousToolkitError",
     "DeferredAgentToolkit",
     "HeadlessToolAuthority",
     "PreparedAgentToolBinding",

@@ -53,7 +53,7 @@ _UNWANTED_SELECTORS = (
 _LOW_VALUE_NAME_PATTERN = re.compile(r"(?:^|[-_])(nav|navbar|menu|search|modal|header|footer|sidebar)(?:$|[-_])")
 _FAILED_CRAWL_CONTENT = "Failed to extract any content"
 _FAILED_STARTING_URL = "Failed to crawl starting URL"
-_MAX_PAGE_BYTES = 2 * 1024 * 1024
+_MAX_PAGE_BYTES = 10 * 1024 * 1024
 
 
 class _EmptyCrawlContentError(httpx.RequestError):

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority, PreparedAgentToolBinding
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
+    from mindroom.tool_system.skills import SkillsToolkit
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
@@ -145,6 +146,7 @@ def bind_response_owner(
     refresh_scheduler: KnowledgeRefreshScheduler | None,
     reload_ends_run: bool,
     sandbox_only: bool = False,
+    skills: SkillsToolkit | None = None,
     run_child: ChildResponseRunner | None = None,
 ) -> LiveTurnTools:
     """Register the response's owner and grant on its first attempt, or rebind its catalog after a rebuild.
@@ -165,7 +167,7 @@ def bind_response_owner(
         msg = "Minimal Bash requires an active managed response owner"
         raise RuntimeError(msg)
     if (existing := lifetime.owner) is not None:
-        existing.bind_catalog(catalog, context=context_documents)
+        existing.bind_catalog(catalog, context=context_documents, skills=skills)
         return existing
     expected_target = catalog.worker_target()
     if not sandbox_only and (
@@ -200,6 +202,7 @@ def bind_response_owner(
         delegation_depth=delegation_depth,
         refresh_scheduler=refresh_scheduler,
         sandbox_only=sandbox_only,
+        skills=skills,
         run_child=run_child,
     )
     if sandbox_only:
