@@ -565,19 +565,22 @@ def test_macos_type_text_routes_apps_to_background_and_primary_screen_to_hid(
 def test_macos_unicode_events_use_utf16_lengths(monkeypatch: pytest.MonkeyPatch, *, focus_changes: bool) -> None:
     """Emoji are posted intact, and a focus change prevents the next event pair."""
     configured: list[tuple[bool, int, str]] = []
-    posted: list[bool | str] = []
+    posted: list[str | tuple[bool, str]] = []
 
-    def create_event(_source: object, _keycode: int, key_down: bool) -> dict[str, bool]:
-        return {"key_down": key_down}
+    @dataclass
+    class KeyEvent:
+        key_down: bool
+        text: str = ""
 
-    def set_unicode(event: dict[str, bool], length: int, text: str) -> None:
-        configured.append((event["key_down"], length, text))
+    def set_unicode(event: KeyEvent, length: int, text: str) -> None:
+        event.text = text
+        configured.append((event.key_down, length, text))
 
-    def post_event(_tap: object, event: dict[str, bool]) -> None:
-        posted.append(event["key_down"])
+    def post_event(_tap: object, event: KeyEvent) -> None:
+        posted.append((event.key_down, event.text))
 
     quartz = SimpleNamespace(
-        CGEventCreateKeyboardEvent=create_event,
+        CGEventCreateKeyboardEvent=lambda _source, _keycode, key_down: KeyEvent(key_down),
         CGEventKeyboardSetUnicodeString=set_unicode,
         CGEventPost=post_event,
         kCGHIDEventTap="hid",
@@ -594,9 +597,9 @@ def test_macos_unicode_events_use_utf16_lengths(monkeypatch: pytest.MonkeyPatch,
     with pytest.raises(DesktopProviderError, match="focus changed") if focus_changes else nullcontext():
         _type_macos_unicode(first_chunk + "🙂b", before_chunk=guard)
 
-    expected_post_order: list[bool | str] = ["guard", True, False, "guard"]
+    expected_post_order: list[str | tuple[bool, str]] = ["guard", (True, first_chunk), (False, first_chunk), "guard"]
     if not focus_changes:
-        expected_post_order += [True, False]
+        expected_post_order += [(True, "🙂b"), (False, "🙂b")]
     assert configured == [(True, 15, first_chunk), (False, 15, first_chunk), (True, 3, "🙂b"), (False, 3, "🙂b")]
     assert posted == expected_post_order
 

@@ -350,8 +350,9 @@ With `return_attachment=true`, `screenshot` also returns an `att_*` handle that 
 - `click_element`, `perform_action`, `scroll_element`, and `set_value` act on an element from the latest state; `set_value` works only on elements that report they are writable.
 - `click`, `double_click`, `hover`, and `drag` use coordinates from `0` to `1000` inside the app window, not raw screen pixels, and `scroll` scrolls a bounded number of pages.
 - `type_text` types up to 2,000 characters; line breaks and tabs need an element target, otherwise send Enter or Tab with `keypress`.
-- `keypress` supports navigation keys, shift plus navigation, command or ctrl plus a, c, x, v, z, or f, command or ctrl plus shift plus z, and Cmd+S.
-  Cmd+L is allowed subject to the same window, focus, and secure-input checks as other app-targeted chords.
+- `keypress` supports navigation keys and Shift plus navigation, Tab, Enter, or Return.
+  Use Cmd or Ctrl with A, C, X, V, Z, F, S, L, K, Enter, or Return, or with Shift+Z or Shift+F.
+  Cmd+L and Ctrl+L are subject to the same window, focus, and secure-input checks as other app-targeted chords.
   App-switching, quit, and launch shortcuts are rejected because they could reach apps outside the allowlist.
 
 Pass `observation="tree"` to skip the screenshot when semantic state is enough, `observation="screenshot"` to omit the element list, or `observation="none"` on intermediate `desktop_control` actions (reusing `state_id`) to skip follow-up capture altogether; `action="screenshot"` defaults to `observation="screenshot"` and other app actions default to `both`. On `desktop_control` actions that capture a follow-up observation, optional `settle_ms` (`0`–`2000`) waits after input before taking the fresh observation. If the paired desktop helper is an older version without `observation="none"` or `settle_ms`, MindRoom transparently downgrades those optimization flags with a non-fatal notice rather than failing the action; `desktop_read(action="status")` reports `bridge.version`, `observation_modes`, and `max_settle_ms`.

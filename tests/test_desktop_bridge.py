@@ -7473,11 +7473,13 @@ async def test_dispatched_click_with_unverified_effect_is_not_reported_as_comple
 
 
 @pytest.mark.asyncio
-async def test_oversized_click_follow_up_preserves_unverified_warning(
+@pytest.mark.parametrize("action", ["double_click", "batch"])
+async def test_oversized_follow_up_preserves_recovery_warning(
     transport: AsyncMock,
     monkeypatch: pytest.MonkeyPatch,
+    action: str,
 ) -> None:
-    """The receipt still warns against repeating a click when window metadata alone exceeds the limit."""
+    """Keep receipt guidance when window metadata alone exceeds the observation limit."""
     provider = FakeProvider()
     collect = provider.get_app_state
     windows = tuple(DesktopWindowInfo(index, "🌿" * 160, focused=False) for index in range(32))
@@ -7486,6 +7488,7 @@ async def test_oversized_click_follow_up_preserves_unverified_warning(
         "double_click",
         Mock(side_effect=BackgroundClickEffectUnverifiedError("Do not retry.")),
     )
+    monkeypatch.setattr(provider, "keypress", Mock(side_effect=AccessibilityError("Second step failed.")))
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
     try:
         await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
@@ -7495,16 +7498,33 @@ async def test_oversized_click_follow_up_preserves_unverified_warning(
             "get_app_state",
             lambda app, **kw: replace(collect(app, **kw), windows=windows),
         )
-        await _send(bridge, "double_click", 2, app=APP_ID, state_id=state_id, x=100, y=200)
+        if action == "batch":
+            await _send(
+                bridge,
+                action,
+                2,
+                app=APP_ID,
+                state_id=state_id,
+                steps=[{"action": "click", "x": 100, "y": 200}, {"action": "keypress", "keys": ["return"]}],
+            )
+        else:
+            await _send(bridge, action, 2, app=APP_ID, state_id=state_id, x=100, y=200)
 
         response = _response(transport)
         assert response.ok
-        assert response.result["action_outcome"] == "unknown"
+        assert response.result["action_outcome"] == ("partial" if action == "batch" else "unknown")
         assert "state" not in response.result
         assert response.screenshot is None
         warning = str(response.result["warning"])
-        assert "Do not retry." in warning
         assert "inline reply size limit" in warning
+        assert "get_app_state" in warning
+        if action == "batch":
+            assert response.result["failed_step"] == {"index": 1, "action": "keypress", "error": "Second step failed."}
+            assert "1 of 2 steps" in warning
+            assert "Do not repeat the completed steps automatically" in warning
+            assert "inspect the fresh app state" not in warning
+        else:
+            assert "Do not retry." in warning
     finally:
         bridge.close()
 

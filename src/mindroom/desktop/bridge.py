@@ -154,6 +154,7 @@ _READ_STATE_PARAMETERS: dict[str, frozenset[str]] = {
 }
 _OBSERVATION_ACCESS_ENDED = "Access to this application ended before the observation could be returned."
 _OMITTED_STATE_WARNING = "Desktop state exceeded the inline reply size limit and was omitted."
+_BATCH_FOLLOW_UP_ADVICE = "inspect the fresh app state before deciding the next step."
 _CHROMIUM_BROWSER_HINT = (
     "Stable-targeted desktop browser control is enabled on this bridge; prefer "
     "browser_read/browser_control(target='desktop') for web pages, forms, and navigation, "
@@ -2453,7 +2454,7 @@ class DesktopBridge:
         warning = (
             f"Desktop batch completed {completed_steps} of {total_steps} steps before step {failed_index} "
             f"({failed_action}) failed: {error_text} Do not repeat the completed steps automatically; "
-            "inspect the fresh app state before deciding the next step."
+            f"{_BATCH_FOLLOW_UP_ADVICE}"
         )
         return _Execution(
             {
@@ -3014,7 +3015,12 @@ class DesktopBridge:
             )
             if key in result
         }
-        preserved["warning"] = _follow_up_warning(result, partial=_OMITTED_STATE_WARNING)
+        warning = _follow_up_warning(result, partial=_OMITTED_STATE_WARNING)
+        if command.action == "batch" and result.get("action_outcome") == "partial":
+            before, advice, after = warning.rpartition(_BATCH_FOLLOW_UP_ADVICE)
+            if advice:
+                warning = f"{before}request get_app_state before deciding the next step.{after}"
+        preserved["warning"] = warning
         if not fits_inline(command, preserved):
             preserved["warning"] = _OMITTED_STATE_WARNING
         return success_response(command, result=preserved)
