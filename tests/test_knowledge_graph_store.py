@@ -861,19 +861,17 @@ async def test_startup_failures_back_off_until_the_database_recovers(store: Grap
     """Even calls across multiple graph scopes share the same capped cooldown."""
     now = 100.0
     error = "Bad file format reading the append only file"
-    with (
-        patch.object(store_module, "monotonic", side_effect=lambda: now),
-        patch.object(embedded_server, "start_embedded_server", AsyncMock(side_effect=RuntimeError(error))) as start,
-    ):
-        for attempts, delay in enumerate((5, 10, 20, 40, 80, 160, 300, 300), start=1):
-            with pytest.raises(RuntimeError, match=rf"^{error}$"):
-                await store.delete_fact(ALPHA, "missing")
-            with pytest.raises(RuntimeError, match=f"retry in {delay}s: {error}"):
-                await store.delete_fact(BETA, "missing")
-            assert start.await_count == attempts
-            now += delay
+    with patch.object(store_module, "monotonic", side_effect=lambda: now):
+        with patch.object(embedded_server, "start_embedded_server", side_effect=RuntimeError(error)) as start:
+            for attempts, delay in enumerate((5, 10, 20, 40, 80, 160, 300, 300), start=1):
+                with pytest.raises(RuntimeError, match=rf"^{error}$"):
+                    await store.delete_fact(ALPHA, "missing")
+                with pytest.raises(RuntimeError, match=f"retry in {delay}s: {error}"):
+                    await store.delete_fact(BETA, "missing")
+                assert start.await_count == attempts
+                now += delay
 
-    assert await store.delete_fact(ALPHA, "missing") is None
+        assert await store.delete_fact(ALPHA, "missing") is None
     assert (store._startup_failures, store._startup_backoff_until, store._last_startup_error) == (0, 0, "")
 
 

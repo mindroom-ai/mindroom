@@ -164,7 +164,7 @@ async def _wait_until_ready(
         now = monotonic()
         log = _log_progress(log_path)
         if log is not None and log != last_log:
-            deadline = min(cap, max(deadline, now + _READY_TIMEOUT_SECONDS))
+            deadline = max(deadline, min(cap, now + _READY_TIMEOUT_SECONDS))
         last_log = log
         if now >= deadline:
             msg = f"The embedded knowledge graph database did not start within {deadline - started:.0f} seconds"
@@ -176,9 +176,11 @@ async def _wait_until_ready(
                     if await client.ping():
                         return
             except (BusyLoadingError, RedisTimeoutError, TimeoutError) as exc:
-                # A silent socket can mean an unresponsive cold start or quiet replay of existing data.
-                if has_persisted_data or isinstance(exc, BusyLoadingError):
-                    deadline = min(cap, max(deadline, monotonic() + _READY_TIMEOUT_SECONDS))
+                # Only explicit LOADING can extend startup past the cap; silence may be a hung cold start.
+                loading = isinstance(exc, BusyLoadingError)
+                if loading or has_persisted_data:
+                    extension = monotonic() + _READY_TIMEOUT_SECONDS
+                    deadline = max(deadline, extension if loading else min(cap, extension))
             except (OSError, RedisError):
                 pass
             finally:

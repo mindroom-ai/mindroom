@@ -95,6 +95,33 @@ async def test_a_server_still_loading_its_data_is_waited_for(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_loading_replies_extend_startup_past_the_silent_socket_cap(tmp_path: Path) -> None:
+    """Explicit LOADING replies keep a replay going past 300 seconds, even if the log grows too."""
+    socket = tmp_path / "falkordb.sock"
+    socket.touch()
+    server = EmbeddedServer(Mock(spec=asyncio.subprocess.Process, returncode=None), str(socket))
+    log_path = tmp_path / "server.log"
+    now = 0.0
+
+    async def ping() -> bool:
+        nonlocal now
+        if now >= 310:
+            return True
+        now += 10
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write("* Loading append-only file\n")
+        msg = "Redis is loading the dataset in memory"
+        raise BusyLoadingError(msg)
+
+    with (
+        patch.object(embedded_server, "monotonic", side_effect=lambda: now),
+        patch.object(embedded_server, "_POLL_SECONDS", 0),
+        patch.object(Redis, "ping", side_effect=ping),
+    ):
+        await embedded_server._wait_until_ready(server, log_path, has_persisted_data=True, log_offset=0)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("persisted", "growing_log", "ready_at", "expected_seconds"),
     [
