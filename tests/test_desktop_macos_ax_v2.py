@@ -879,7 +879,7 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
 ) -> None:
     """Re-observe after a native scroll, without using stale bounds or completing the pointer step."""
     bridge, backend, services = ax_receipt_bridge
-    bridge.grant_control()
+    bridge.grant_local_control(60)
     row = services.attributes["button"]
     y = 100 if action == "click_element" else 900
     row.update(role="AXRow", position=SimpleNamespace(x=100, y=y), size=SimpleNamespace(width=200, height=30))
