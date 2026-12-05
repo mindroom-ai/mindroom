@@ -109,13 +109,14 @@ def write_agent_file(
     Paths resolve as for reads; any setting but ``unrestricted`` refuses paths outside the workspace and agents
     without one.
     """
-    requested = expand_user_path(raw_path)
     restrict = file_access != "unrestricted"
     if restrict and workspace_root is None:
         msg = f"Path '{raw_path}' requires an agent workspace; file_access is 'workspace'."
         raise ValueError(msg)
     base_dir = resolve_tool_base_dir(workspace_root)
-    resolved = resolve_base_dir_path(base_dir, str(requested), restrict)
+    # Unrestricted resolution expands leading ``~`` inside resolve_base_dir_path; avoid a second pass on ``./~``.
+    target = str(expand_user_path(raw_path)) if restrict else raw_path
+    resolved = resolve_base_dir_path(base_dir, target, restrict)
     write_resolved_file(base_dir, resolved, payload)
     return resolved
 

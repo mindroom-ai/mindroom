@@ -35,6 +35,7 @@ from mindroom.media_delivery import SUPPORTED_IMAGE_FORMATS
 from mindroom.path_confinement import is_git_metadata_path
 from mindroom.path_safety import (
     blocked_git_metadata_message,
+    expanded_tilde_root,
     format_path_for_output,
     is_within_base_dir,
     read_resolved_file,
@@ -1053,15 +1054,21 @@ class FilesystemTools(Toolkit):
         except ValueError as e:
             return f"Error: {e}"
         effective_glob = glob
+        missing_expanded_root = False
         if not self.restrict_to_base_dir and glob is not None:
             normalized_path, normalized_glob = split_search_pattern(search_path, glob)
             if normalized_path.exists():
                 search_path = normalized_path
                 effective_glob = normalized_glob
+            elif expanded_tilde_root(glob) is not None:
+                effective_glob = normalized_glob
+                missing_expanded_root = True
 
         validation_error = _validate_grep_request(search_path, path, effective_glob, limit, context)
         if validation_error:
             return validation_error
+        if missing_expanded_root:
+            return "No matches found."
 
         search = (pattern, search_path, self.base_dir, effective_glob, ignore_case, literal, context, limit)
         rg_result = _run_ripgrep(*search, self.restrict_to_base_dir)
@@ -1096,16 +1103,24 @@ class FilesystemTools(Toolkit):
         except ValueError as e:
             return f"Error: {e}"
         search_pattern = pattern
+        missing_expanded_root = False
         if not self.restrict_to_base_dir:
             normalized_path, normalized_pattern = split_search_pattern(search_path, pattern)
             if normalized_path.exists():
                 search_path = normalized_path
                 search_pattern = normalized_pattern
+            elif expanded_tilde_root(pattern) is not None:
+                search_pattern = normalized_pattern
+                missing_expanded_root = True
 
         if not search_path.exists():
             return f"Error: Path not found: {path or '.'}"
         if limit < 1:
             return "Error: limit must be >= 1."
+        if missing_expanded_root:
+            if glob_error := _validate_glob_pattern(search_pattern):
+                return glob_error
+            return f"No files matching '{pattern}' found."
 
         return _find_files_in(
             search_path,

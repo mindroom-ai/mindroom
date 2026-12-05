@@ -143,17 +143,22 @@ def resolve_base_dir_path(base_dir: Path, path: str, restrict_to_base_dir: bool 
     return resolved
 
 
+def expanded_tilde_root(pattern: str) -> Path | None:
+    """Return the expanded absolute home root for a leading ``~`` / ``~user`` pattern, or None."""
+    pattern_path = Path(pattern)
+    if not pattern.startswith("~") or not pattern_path.parts:
+        return None
+    expanded = expand_user_path(pattern_path.parts[0])
+    return expanded if expanded.is_absolute() else None
+
+
 def split_search_pattern(base_dir: Path, pattern: str) -> tuple[Path, str]:
     """Resolve the concrete search root ahead of the first glob component."""
     pattern_path = Path(pattern)
     if pattern_path.is_absolute():
         search_root = Path(pattern_path.anchor)
         parts = list(pattern_path.relative_to(search_root).parts)
-    elif (
-        pattern.startswith("~")
-        and pattern_path.parts
-        and (expanded_home := expand_user_path(pattern_path.parts[0])).is_absolute()
-    ):
+    elif (expanded_home := expanded_tilde_root(pattern)) is not None:
         search_root = expanded_home
         parts = list(pattern_path.parts[1:])
     else:

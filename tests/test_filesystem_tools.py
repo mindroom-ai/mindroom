@@ -2664,6 +2664,27 @@ class TestFilesystemToolsFileAccess:
         assert f"{match_file}:1:needle = 1" in tools.grep("needle", glob="~/sub/*.py")
 
     @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
+    def test_unrestricted_missing_home_glob_parent_does_not_fallback_to_workspace_tilde(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ripgrep: bool,
+    ) -> None:
+        """A ~/nonexistent/*.txt glob reports no matches instead of searching a literal workspace ~/... directory."""
+        _use_ripgrep(monkeypatch, ripgrep)
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        (base_dir / "~" / "nonexistent").mkdir(parents=True)
+        (base_dir / "~" / "nonexistent" / "trap.txt").write_text("needle\n")
+        tmp_home.mkdir()
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        tools = FilesystemTools(base_dir=str(base_dir), file_access="unrestricted")
+
+        assert tools.find_files("~/nonexistent/*.txt") == "No files matching '~/nonexistent/*.txt' found."
+        assert tools.grep("needle", glob="~/nonexistent/*.txt") == "No matches found."
+
+    @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
     def test_workspace_mode_does_not_escape_via_tilde(
         self,
         tmp_path: Path,

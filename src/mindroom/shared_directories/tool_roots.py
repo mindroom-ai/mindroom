@@ -62,7 +62,7 @@ def _matching_root(raw_path: object, toolkit: _SharedDirectoryAwareToolkit) -> t
     """Return the shared directory a path names and the path below it."""
     if not isinstance(raw_path, str) or not raw_path:
         return None
-    requested = expand_user_path(raw_path)
+    requested = Path(raw_path) if toolkit.restrict_to_base_dir else expand_user_path(raw_path)
     # Lexical only: the rooted toolkit resolves links itself and refuses any that leave the root.
     candidate = Path(os.path.normpath(requested if requested.is_absolute() else toolkit.base_dir / requested))
     # Paths inside a workspace stay the workspace's; without one, base_dir is only the process working directory,

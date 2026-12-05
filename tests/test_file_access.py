@@ -14,6 +14,7 @@ from mindroom.file_access import (
     open_upload_source,
     read_upload_source,
     resolve_agent_file,
+    write_agent_file,
 )
 from mindroom.path_confinement import open_regular_file_within_root
 
@@ -141,6 +142,44 @@ def test_workspace_mode_rejects_tilde_path_outside_workspace(
             file_access="workspace",
             field_name="attachment",
         )
+
+
+def test_write_agent_file_does_not_double_expand_dot_tilde_in_unrestricted_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unrestricted writes keep ./~/... literal under the workspace while still expanding ~/... once."""
+    workspace = tmp_path / "ws"
+    tmp_home = tmp_path / "home"
+    workspace.mkdir()
+    tmp_home.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_home))
+
+    literal_written = write_agent_file(
+        "./~/notes.txt",
+        b"literal",
+        workspace_root=workspace,
+        file_access="unrestricted",
+    )
+    assert literal_written == (workspace / "~" / "notes.txt").resolve()
+    assert literal_written.read_bytes() == b"literal"
+    assert not (tmp_home / "notes.txt").exists()
+    resolved_literal = resolve_agent_file(
+        "./~/notes.txt",
+        workspace_root=workspace,
+        file_access="unrestricted",
+        field_name="f",
+    )
+    assert resolved_literal.display_path == str(literal_written)
+
+    home_written = write_agent_file(
+        "~/notes.txt",
+        b"home",
+        workspace_root=workspace,
+        file_access="unrestricted",
+    )
+    assert home_written == (tmp_home / "notes.txt").resolve()
+    assert home_written.read_bytes() == b"home"
 
 
 def test_both_modes_reject_missing_files_and_directories(tmp_path: Path) -> None:
