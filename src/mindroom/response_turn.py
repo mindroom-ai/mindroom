@@ -373,6 +373,7 @@ class ResponseTurnContext:
     thread_id: str | None
     requester_id: str | None
     matrix_run_metadata: dict[str, Any] | None
+    recovered_model_calls: int = 0
     # The current message's author when it is not the requester: an entity's reply written for that human.
     current_sender_id: str | None = None
     # Interactive selections reply to the question but consume history through the selecting source.
@@ -1128,6 +1129,8 @@ def _record_completed_turn(
         run_metadata=run.run_metadata,
         assistant_text=settle.recorded_text,
         completed_tools=(*run.prior_completed_tools, *settle.recorded_tools),
+        model_call_limit_reached=run.model_call_budget is not None
+        and run.model_call_budget.stop_reason == "max_model_calls",
     )
     if sinks.on_completed is not None:
         sinks.on_completed(resolution)
@@ -1327,7 +1330,11 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     # A replay's run metadata holds what the attempts a restart cut short spent, as a resume names its paused run's.
     prior_usage = merge_usage(prior_usage_by_run(ctx.matrix_run_metadata), resume.prior_usage)
     if sinks.model_call_budget is not None:
-        sinks.model_call_budget.started = max(sinks.model_call_budget.started, resume.model_calls)
+        sinks.model_call_budget.started = max(
+            sinks.model_call_budget.started,
+            resume.model_calls,
+            ctx.recovered_model_calls,
+        )
     run = TurnRunState(
         record=sinks.turn_recorder or TurnRecorder(),
         prior_usage=prior_usage,

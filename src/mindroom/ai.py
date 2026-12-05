@@ -1327,6 +1327,7 @@ async def run_delegated_child_response(
     supports_native_tool_approval: bool = True,
     approval_config: Config | None = None,
     prior_usage: Mapping[str, RunMetrics] | None = None,
+    model_calls: int = 0,
     include_folded_tool_outputs: bool = True,
 ) -> str:
     """Execute the normal response envelope for a prepared child owned by either adapter.
@@ -1425,6 +1426,7 @@ async def run_delegated_child_response(
             sinks=sinks,
             resume=TurnResume(
                 prior_usage=prior_usage or {},
+                model_calls=model_calls,
                 include_folded_tool_outputs=include_folded_tool_outputs,
             ),
         )

@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Self
 from uuid import uuid4
@@ -58,7 +59,7 @@ from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
     from contextlib import AbstractContextManager
     from types import TracebackType
 
@@ -332,6 +333,26 @@ class _TurnControl:
         self.steering.seal()
 
 
+_OPEN_CONVERSATIONS: set[tuple[Path, str, str]] = set()
+_OPEN_CONVERSATIONS_LOCK = Lock()
+
+
+@contextmanager
+def _reserve_conversation(storage: Path, agent: str, session_id: str) -> Iterator[None]:
+    """Keep one session owner per conversation, even on different event loops in this process."""
+    key = storage, agent, session_id
+    with _OPEN_CONVERSATIONS_LOCK:
+        if key in _OPEN_CONVERSATIONS:
+            msg = f"HeadlessSession is already open for agent {agent!r} and session_id {session_id!r} in this storage"
+            raise RuntimeError(msg)
+        _OPEN_CONVERSATIONS.add(key)
+    try:
+        yield
+    finally:
+        with _OPEN_CONVERSATIONS_LOCK:
+            _OPEN_CONVERSATIONS.remove(key)
+
+
 class HeadlessSession:
     """An async context manager for sequential, steerable turns in one headless conversation."""
 
@@ -389,10 +410,11 @@ class HeadlessSession:
             raise RuntimeError(msg)
         self._loop = asyncio.get_running_loop()
         validated, paths, workdir, identity, local = self._validate()
-        plugins = load_and_check_plugins(validated, paths, identity, local, minimal=self._minimal)
-        persist_offline_entity_accounts(validated, paths)
-        tools = plugins.tools
         async with AsyncExitStack() as stack:
+            stack.enter_context(_reserve_conversation(paths.storage_root, identity.agent_name, self.session_id))
+            plugins = load_and_check_plugins(validated, paths, identity, local, minimal=self._minimal)
+            persist_offline_entity_accounts(validated, paths)
+            tools = plugins.tools
             authority = await stack.enter_async_context(_requester_context(validated, paths, identity, plugins=plugins))
             mcp = await stack.enter_async_context(_headless_mcp_scope(validated, paths, identity.agent_name, tools))
             await stack.enter_async_context(_headless_model_connections())

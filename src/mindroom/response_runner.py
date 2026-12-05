@@ -208,6 +208,7 @@ if TYPE_CHECKING:
 
 # How many restarts may cut one turn short before its replay stops continuing from the stopped attempts' own messages.
 _NATIVE_RECOVERY_LIMIT = 2
+_MODEL_CALL_LIMIT_NOTICE = "Stopped after reaching the model-call limit."
 _COMPACTION_DEFERRED = "Couldn't compact now. Try /compact again later."
 
 
@@ -1261,6 +1262,7 @@ class ResponseRunner:
             thread_id=target.resolved_thread_id,
             requester_id=requester_id,
             matrix_run_metadata=_turn_run_metadata(request),
+            recovered_model_calls=request.recovered_model_calls,
             owner_run=request.owner_run,
             current_sender_id=request.response_envelope.origin.speaker_id,
             history_boundary_event_id=request.history_boundary_event_id,
@@ -1472,7 +1474,11 @@ class ResponseRunner:
                 # The turn's runs name the recovered runs they continue, which its answer links and whose cost it reports.
                 received = (await carried_job_cost(turn.ran, load_jobs)).to_metadata()
                 carried = with_prior_usage({CONTINUED_RUNS_METADATA_KEY: turn.attempts, **received}, turn.usage) or {}
-                request = replace(request, matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried})
+                request = replace(
+                    request,
+                    matrix_run_metadata={**(request.matrix_run_metadata or {}), **carried},
+                    recovered_model_calls=turn.model_calls,
+                )
         return self._with_recorded_interrupted_attempt(request, handle, recorded)
 
     def _with_recorded_interrupted_attempt(
@@ -2445,6 +2451,9 @@ class ResponseRunner:
         def response_stream() -> AsyncIterator[StreamInputChunk]:
             return turn.stream(turn.runtime, active_event_ids, compaction_lifecycle, sinks)
 
+        def empty_reply_text() -> str:
+            return _MODEL_CALL_LIMIT_NOTICE if recorder.model_call_limit_reached and not request.quiet else ""
+
         def final_extra_content() -> dict[str, Any] | None:
             # A turn that published no run metadata still names the run the record holds.
             fallback = ai_run_extra_content_from_metadata(recorder.run_metadata) or {}
@@ -2473,6 +2482,7 @@ class ResponseRunner:
                     response_identity=response_identity,
                     run_metadata_content=run_metadata_content,
                     final_extra_content=final_extra_content,
+                    empty_reply_text=empty_reply_text,
                     progress=progress,
                 )
             else:
@@ -2483,16 +2493,16 @@ class ResponseRunner:
                     tool_trace=tool_trace,
                     compactions=compactions,
                     final_extra_content=final_extra_content,
+                    empty_reply_text=empty_reply_text,
                     progress=progress,
                 )
         if (
             outcome.ending == Failed(FailureCause.NOTHING_TO_SHOW)
             and not outcome.is_visible_response
             and recorder.outcome == "completed"
-            and reply_ended_for_follow_up()
+            and (recorder.model_call_limit_reached or reply_ended_for_follow_up())
         ):
-            # A waiting message ended the run after calls it showed nothing of: the run is complete and stored, and
-            # the message carries on as its own reply, so this one's placeholder goes without a failure note.
+            # The run ended cleanly without visible output, so retire its placeholder without a failure note.
             return FinalDeliveryOutcome(
                 ending=Completed(),
                 tool_trace=outcome.tool_trace,
@@ -2508,6 +2518,7 @@ class ResponseRunner:
         response_identity: ResponseIdentity,
         run_metadata_content: dict[str, Any],
         final_extra_content: Callable[[], dict[str, Any] | None],
+        empty_reply_text: Callable[[], str],
         progress: TurnProgress,
     ) -> FinalDeliveryOutcome:
         """Stream the turn into its reply and finalize what the stream left."""
@@ -2570,6 +2581,7 @@ class ResponseRunner:
                         stream_completion=completion,
                         identity=response_identity,
                         extra_content=final_extra_content(),
+                        empty_reply_text=empty_reply_text(),
                         existing_event_id=shown_event_id,
                         allow_new_terminal_message=None if participation is None else lambda: participation.approved,
                     ),
@@ -2597,6 +2609,7 @@ class ResponseRunner:
         tool_trace: list[ToolTraceEntry],
         compactions: ReplyCompactions,
         final_extra_content: Callable[[], dict[str, Any] | None],
+        empty_reply_text: Callable[[], str],
         progress: TurnProgress,
     ) -> FinalDeliveryOutcome:
         """Collect the turn's stream into one reply, then deliver it whole."""
@@ -2660,6 +2673,7 @@ class ResponseRunner:
                 tool_trace=tool_trace if runtime.show_tool_calls else None,
                 hidden_tool_trace=tuple(tool_trace) if request.silent_schedule and not runtime.show_tool_calls else (),
                 extra_content=final_extra_content(),
+                empty_reply_text=empty_reply_text(),
             ),
         )
         self._note_final_delivery_timing(request, delivery)

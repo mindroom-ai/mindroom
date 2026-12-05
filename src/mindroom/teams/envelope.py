@@ -543,7 +543,7 @@ class _TeamTurn:
             prompt_preview=prepared.prompt_text[:_MAX_LOG_MESSAGE_LENGTH],
         )
         storage = bind_turn_session(run, replays=partial(self.replays, budget=run.model_call_budget))
-        if run.model_call_budget is not None:
+        if run.model_call_budget is not None and run.model_call_budget.limit is not None:
             storage = replace(storage, before_persist=partial(self._before_persist_attempt, run, continuation_state))
         on_usage_updated = (
             team_usage_progress_hook(
@@ -946,8 +946,7 @@ async def _team_response_stream(
 
     if sinks.model_call_budget is None:
         limit = config.resolve_scope(turn.configured_team_name).max_model_calls_per_turn
-        if limit is not None:
-            sinks = replace(sinks, model_call_budget=ModelCallBudget(limit))
+        sinks = replace(sinks, model_call_budget=ModelCallBudget(limit))
 
     def unexpected_error_text(error: Exception) -> str:
         active = sinks.active_model() if sinks.active_model is not None else None

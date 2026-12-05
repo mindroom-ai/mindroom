@@ -235,6 +235,7 @@ class InterruptedTurn(NamedTuple):
     ran: dict[str, dict[str, Any] | None]
     prompt_folded: bool = False
     owner_run_fulfilled: bool = False
+    model_calls: int = 0
 
 
 async def wake_was_folded(store: ConversationStore, session_id: str, scope: HistoryScope, ids: Collection[str]) -> bool:
@@ -271,6 +272,7 @@ def recover_interrupted_turn(
     usage: list[Mapping[str, RunMetrics]] = []
     ran: dict[str, dict[str, Any] | None] = {}
     owner_run_fulfilled = False
+    model_calls = 0
     prompt_folded = has_folded_wake(store, session_id=session_id, scope_key=scope.key, event_ids=event_ids)
     # The loaded session leaves out the runs a summary covers, so the turn's attempts are read from every stored run.
     runs = store.list_runs(session_id)
@@ -294,6 +296,11 @@ def recover_interrupted_turn(
             store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
+            # Rows are in log order. Current counts include earlier attempts; older rows only tell us their own spend.
+            if run.model_calls is None:
+                model_calls += run.model_calls_before_resume
+            else:
+                model_calls = max(model_calls, run.model_calls)
             prompt_folded = prompt_folded or stored_turn_input(run.messages).prompt_folded
             # A team run's stored member rows are the member runs its usage counts (``team_usage_runs``).
             members = [member for member in runs if member.parent_run_id == run.run_id]
@@ -301,7 +308,7 @@ def recover_interrupted_turn(
             usage += [prior_usage_by_run(run.metadata), {} if own is None else {run.run_id: own}]
             ran.update({record.run_id: record.metadata for record in (run, *members)})
     spent = {run_id: used for run_id, used in merge_usage(*usage).items() if run_id != LEGACY_COST_ID}
-    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run_fulfilled)
+    return InterruptedTurn(attempts, spent, ran, prompt_folded, owner_run_fulfilled, model_calls)
 
 
 def link_response_event(store: ConversationStore, session_id: str, run_id: str, response_event_id: str) -> None:

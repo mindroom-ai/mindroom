@@ -111,6 +111,32 @@ async def test_headless_session_reopens_the_stopped_conversation_from_disk(
         assert "note.txt" in _sent(model.requests[-1], "tool")
 
 
+@pytest.mark.asyncio
+async def test_only_one_headless_session_can_open_the_same_resolved_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A storage alias cannot open a second writer; closing the owner makes the history available again."""
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(storage, target_is_directory=True)
+    config = _config(tools=[])
+    model = ScriptedModel([answer("First answer"), answer("Continued")])
+    install_model_providers(monkeypatch, {"default": model})
+    async with headless.HeadlessSession(config, agent="coder", storage=storage) as original:
+        session_id = original.session_id
+        assert (await original.send("Remember this prompt")).text == "First answer"
+        with pytest.raises(RuntimeError, match="HeadlessSession is already open"):
+            async with headless.HeadlessSession(config, agent="coder", storage=alias, session_id=session_id):
+                pytest.fail("opened another writer for the same conversation")
+
+    async with headless.HeadlessSession(config, agent="coder", storage=alias, session_id=session_id) as reopened:
+        assert (await reopened.send("Continue")).text == "Continued"
+    assert "Remember this prompt" in _sent(model.requests[-1], "user")
+    assert "First answer" in _sent(model.requests[-1], "assistant")
+
+
 @pytest.mark.parametrize("session_id", ["", "ordinary-session", "headless:" + "a" * 31, "headless:" + "A" * 32])
 def test_headless_session_rejects_non_durable_ids(tmp_path: Path, session_id: str) -> None:
     """Resuming only accepts the same durable session IDs as headless execution."""
