@@ -169,7 +169,7 @@ class SchedulerTools(Toolkit):
                 room_id=context.room_id,
                 runtime_paths=context.runtime_paths,
                 thread_id=context.resolved_thread_id,
-                config=context.config,
+                config=context.current_config,
             )
 
         if action == "cancel":

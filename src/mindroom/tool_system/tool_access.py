@@ -374,14 +374,14 @@ def bm25_term_score(
     return idf * field_weight
 
 
-def _metadata_exact_match(item: Mapping[str, object], query: str) -> int:
+def _metadata_exact_match(item: Mapping[str, object], queries: Collection[str]) -> int:
     toolkit = item.get("toolkit")
     toolkit = toolkit.lower() if isinstance(toolkit, str) else ""
     function = item.get("function", item.get("name"))
     function = function.lower() if isinstance(function, str) else ""
-    if toolkit and function and query == f"{toolkit}.{function}":
+    if toolkit and function and f"{toolkit}.{function}" in queries:
         return 2
-    return int(query in (toolkit, function))
+    return int(toolkit in queries or function in queries)
 
 
 def _metadata_search_document(item: Mapping[str, object]) -> tuple[str, Counter[str]]:
@@ -394,15 +394,29 @@ def search_tool_metadata[T: Mapping[str, object]](
     items: Sequence[T],
     query: str,
     limit: int,
+    *,
+    canonicalize: Callable[[str], str] | None = None,
 ) -> list[T]:
-    """Prefer exact identities, then token matches, ordered by word coverage within each tier."""
+    """Prefer exact identities, then token matches by word coverage, optionally expanding toolkit aliases."""
     raw_query = query.strip().lower()
     if not raw_query:
         return list(items[:limit])
-    query_groups = bm25_query_groups(query, unicode_words=True)
+    exact_queries = (raw_query,) if canonicalize is None else (raw_query, canonicalize(raw_query))
+
+    def alias_terms(*candidates: str) -> set[str]:
+        terms: set[str] = set()
+        if canonicalize is not None:
+            for candidate in candidates:
+                if (canonical := canonicalize(candidate)) != candidate:
+                    terms.update(tokenize_search_text(canonical, unicode_words=True))
+        return terms
+
+    query_groups = bm25_query_groups(query, aliases=alias_terms, unicode_words=True)
     tokens_by_word: dict[str, set[str]] = {}
     for word in _words(query, unicode_words=True):
-        tokens_by_word.setdefault(word.lower(), set()).update(tokenize_search_text(word, unicode_words=True))
+        lower = word.lower()
+        tokens = tokens_by_word.setdefault(lower, set())
+        tokens.update(tokenize_search_text(word, unicode_words=True), alias_terms(lower))
     content_words = tokens_by_word.keys() - _STOP_WORDS or tokens_by_word.keys()
     documents = [_metadata_search_document(item) for item in items]
     idfs, average_length = bm25_corpus_stats(((counts.keys(), counts.total()) for _, counts in documents), query_groups)
@@ -410,7 +424,7 @@ def search_tool_metadata[T: Mapping[str, object]](
     matches: list[tuple[int, float, int, T]] = []
     for item, (searchable, counts) in zip(items, documents, strict=True):
         length = counts.total()
-        exact = _metadata_exact_match(item, raw_query)
+        exact = _metadata_exact_match(item, exact_queries)
         score = sum(
             max(bm25_term_score(counts[term], length, average_length, idfs[term]) for term in group)
             for group in query_groups

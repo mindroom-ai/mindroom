@@ -184,8 +184,9 @@ The sandbox has a 30-second Python compute limit. Time spent waiting for guest t
 Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
 Use `describe_tool(toolkit, function=None)` to see compact schemas.
 Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
-Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
-The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
+Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
+The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.
+If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](../architecture/security-posture.md#file-access).
 Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
 Pass `reset_state=True` to start a call with a fresh namespace.
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.

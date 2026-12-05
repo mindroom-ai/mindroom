@@ -29,7 +29,7 @@ from mindroom.tool_system.declarations import ToolFileAccess
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
-from mindroom.workers.backend_kinds import worker_backend_kind
+from mindroom.workers.backend_kinds import worker_mounts_agent_workspace
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
@@ -56,9 +56,6 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-# Set on the primary when its shared ``static_runner`` mounts the agents' storage, as the Kubernetes chart's does, so a
-# toolkit routed there works in the agent's workspace; a runner that sees only its own scratch storage leaves it off.
-_STATIC_RUNNER_AGENT_STORAGE_ENV = "MINDROOM_STATIC_RUNNER_AGENT_STORAGE"
 # As long as plugin routes wait for a room read, and the Computer for its whole check.
 _ACCESS_TIMEOUT_SECONDS = 20
 _ACCESS_UNAVAILABLE = "Agent access is unavailable; try again."
@@ -259,12 +256,12 @@ def _toolkit_host(
     """Return where the agent's calls of ``tool_name`` run, as its turns place them.
 
     ``primary`` is the primary process; ``workspace_worker`` a worker that mounts the agent's workspace: a dedicated
-    Docker or Kubernetes worker, or the shared ``static_runner`` where ``_STATIC_RUNNER_AGENT_STORAGE_ENV`` says it
+    Docker or Kubernetes worker, or the shared ``static_runner`` where ``MINDROOM_STATIC_RUNNER_AGENT_STORAGE`` says it
     mounts the agents' storage; ``scratch_worker`` the shared runner otherwise, which sees only its own storage.
     """
     if not agent_tools.runs_in_worker(tool_name, tool_placement(runtime_paths, agent_tools.tools)):
         return "primary"
-    if worker_backend_kind(runtime_paths).dedicated or runtime_paths.env_flag(_STATIC_RUNNER_AGENT_STORAGE_ENV):
+    if worker_mounts_agent_workspace(runtime_paths):
         return "workspace_worker"
     return "scratch_worker"
 

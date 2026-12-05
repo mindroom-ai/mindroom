@@ -408,7 +408,8 @@ async def test_a_minimal_subagent_started_after_a_reload_runs_its_bash(
     its base is: an overlay built before a reload leaves a child whose tools that reload revokes.
     """
     config = _config(helper_tools=["shell"])
-    snapshot = config.model_copy(update={"timezone": "Europe/Amsterdam"})
+    snapshot = config.model_copy(deep=True)
+    _add_reranker(snapshot)
     paths = _paths(tmp_path, _CLI_DEPLOYMENT_ENV)
     entity_ids(config, paths)
     identity = _identity()

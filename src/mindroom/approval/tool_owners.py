@@ -39,12 +39,99 @@ __all__ = [
     "validate_approval_tool_owners",
 ]
 
-# Fields of an agent's own entry that shape only its prompt and model, never the toolkits a prepared catalog built or
-# their permissions. Every other field of the entry, and any config section `_catalog_authority` does not name,
-# including one added later, counts as the catalog's authority.
-_PROMPT_ONLY_AGENT_FIELDS = frozenset(
-    {"display_name", "role", "instructions", "minimal_instructions", "model", "cheap_model", "markdown"},
+# Root `Config` sections whose authority is checked per agent, per call, or live rather than dumped whole.
+_SCOPED_CONFIG_FIELDS = frozenset({"agents", "personal_agents", "teams", "tool_approval"})
+
+# Root `Config` fields that never affect a prepared CLI catalog's toolkits or permissions. Every other root field,
+# including any added later, stays included in `_catalog_authority` (fail-closed).
+_NON_CATALOG_CONFIG_FIELDS = frozenset(
+    {
+        "calls",
+        "debug",
+        "event_journal",
+        "judgments",
+        "matrix_space",
+        "models",
+        "prompts",
+        "room_defaults",
+        "room_models",
+        "room_thread_summary_models",
+        "rooms",
+        "scheduler_catch_up_grace_seconds",
+        "server_emoji",
+        "slack",
+        "tailnet_ssh",
+        "timezone",
+        "triggers",
+        "voice",
+    },
 )
+
+# `DefaultsConfig` fields that shape only prompts, streaming/UI presentation, Matrix dispatch/history replay,
+# thread summaries, or background automations—never prepared toolkits or permissions. Every other
+# `DefaultsConfig` field (including future ones) stays included in `_catalog_authority` (fail-closed).
+_NON_CATALOG_DEFAULTS_FIELDS = frozenset(
+    {
+        "automations",
+        "cheap_model",
+        "coalescing",
+        "cold_cache",
+        "enable_streaming",
+        "large_message_strategy",
+        "markdown",
+        "max_consecutive_agent_replies",
+        "max_preload_file_chars",
+        "max_tool_calls_from_history",
+        "mid_turn",
+        "num_history_messages",
+        "num_history_runs",
+        "participation",
+        "room_activity",
+        "show_reasoning",
+        "show_stop_button",
+        "show_tool_calls",
+        "streaming",
+        "thread_summary_first_threshold",
+        "thread_summary_model",
+        "thread_summary_passive",
+        "thread_summary_subsequent_interval",
+        "thread_summary_temperature",
+        "tool_trace_preview",
+    },
+)
+
+# `AgentConfig` fields of an agent's own entry that never affect the toolkits a prepared catalog built or their
+# permissions (its `rooms` are checked separately as a subset on reload). Every other field of the entry, including
+# any added later, stays included in `_catalog_authority` (fail-closed).
+_NON_CATALOG_AGENT_FIELDS = frozenset(
+    {
+        "automations",
+        "cheap_model",
+        "cold_cache",
+        "display_name",
+        "instructions",
+        "markdown",
+        "max_tool_calls_from_history",
+        "mid_turn",
+        "minimal_instructions",
+        "model",
+        "num_history_messages",
+        "num_history_runs",
+        "participation",
+        "role",
+        "room_activity",
+        "room_thread_modes",
+        "show_reasoning",
+        "show_tool_calls",
+        "thread_exports",
+        "thread_mode",
+        "timezone",
+    },
+)
+
+# `RouterConfig` fields that never affect a prepared catalog's toolkits or permissions (`router.access` stays
+# included fail-closed).
+_NON_CATALOG_ROUTER_FIELDS = frozenset({"accept_invites", "judgment", "model", "threshold"})
 # Private config state that records where the config came from or how agents were generated, never what they hold;
 # every other private field, such as whether approved egress is enabled, counts as authority.
 _PROVENANCE_PRIVATE_FIELDS = frozenset(
@@ -228,53 +315,38 @@ async def _warm_owned_mcp_servers(
 def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None:
     """Return the config inputs this agent's catalog depends on, or None once the agent is gone.
 
-    Other agents' and teams' entries are excluded; calls re-authorize the requester live.
-    ``models``, ``room_models``, ``room_thread_summary_models``, ``defaults.thread_summary_model``, and
-    ``router.model`` pick models only. ``defaults.thread_summary_passive`` enables passive thread titling only.
-    ``prompts`` shapes prompt text only, and ``debug.log_llm_requests`` is read live when recording tool calls.
-    The agent's own ``rooms`` are checked as a subset on reload. ``calls``,
-    ``voice``, ``matrix_space``, ``server_emoji``, ``event_journal``, ``slack``, ``tailnet_ssh``, and
-    ``scheduler_catch_up_grace_seconds`` configure no prepared CLI tool or its permissions (runtime services,
-    ingress, or gateway code read them; per-agent ``slack`` tool overrides and ``tailnet_ssh`` opt-ins stay on the
-    agent entry). ``personal_agents`` keeps only this agent's own template; ``tool_approval`` is checked per called
-    key.
-    ``config.triggers`` configures no prepared toolkit at build time; ``triggers`` and ``callback_manager`` read
-    ``context.current_config`` on each call via ``require_external_trigger_owner_context()``.
+    Authority is fail-closed via explicit exclusion sets: any field not listed in
+    ``_SCOPED_CONFIG_FIELDS``, ``_NON_CATALOG_CONFIG_FIELDS``, ``_NON_CATALOG_DEFAULTS_FIELDS``,
+    ``_NON_CATALOG_AGENT_FIELDS``, or ``_NON_CATALOG_ROUTER_FIELDS``—including fields added later—remains
+    part of the catalog's authority.
+
+    ``agents`` keeps only this agent's own entry (with ``rooms`` subset-checked on reload), ``personal_agents`` keeps
+    only this agent's own template, ``teams`` is re-checked live in ``_prepared_requester_allowed``, and
+    ``tool_approval`` is checked per called key in ``_call_approval_authority``. Tools that read excluded fields on
+    invocation (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``, ``tool_trace_preview``) read
+    ``current_config`` live; ``thread_mode`` and ``room_thread_modes`` shape Matrix reply threading rather than tool
+    permissions.
     """
     agent = config.agents.get(agent_name)
     if agent is None:
         return None
     private = config.__pydantic_private__ or {}
-    dump = config.model_dump(
-        exclude={
-            "agents": True,
-            "teams": True,
-            "models": True,
-            "room_models": True,
-            "room_thread_summary_models": True,
-            "debug": True,
-            "prompts": True,
-            "voice": True,
-            "calls": True,
-            "matrix_space": True,
-            "server_emoji": True,
-            "event_journal": True,
-            "slack": True,
-            "tailnet_ssh": True,
-            "scheduler_catch_up_grace_seconds": True,
-            "triggers": True,
-            "personal_agents": True,
-            "tool_approval": True,
-            "defaults": {"thread_summary_model", "thread_summary_passive"},
-            "router": {"model"},
-        },
-    )
+    exclude: dict[str, set[str] | bool] = {
+        **dict.fromkeys(_SCOPED_CONFIG_FIELDS | _NON_CATALOG_CONFIG_FIELDS, True),
+        "defaults": set(_NON_CATALOG_DEFAULTS_FIELDS),
+        "router": set(_NON_CATALOG_ROUTER_FIELDS),
+    }
+    dump = config.model_dump(exclude=exclude)
     personal_instance = config.personal_agent_instance(agent_name)
     own_template = config.personal_agents.get(personal_instance.template) if personal_instance is not None else None
     return {
         **dump,
-        "agent": agent.model_dump(exclude=set(_PROMPT_ONLY_AGENT_FIELDS) | {"rooms"}),
-        "personal_agent_template": own_template.model_dump() if own_template is not None else None,
+        "agent": agent.model_dump(exclude=set(_NON_CATALOG_AGENT_FIELDS) | {"rooms"}),
+        "personal_agent_template": (
+            own_template.model_dump(exclude={"agent": set(_NON_CATALOG_AGENT_FIELDS)})
+            if own_template is not None
+            else None
+        ),
         "private": {
             name: value.get(agent_name) if name in _PER_AGENT_PRIVATE_FIELDS else value
             for name, value in private.items()

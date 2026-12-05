@@ -267,6 +267,72 @@ def test_workspace_skill_authoring_gating(
     assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is expected
 
 
+@pytest.mark.parametrize("case", ["writable", "deferred-code-mode", "excluded", "approval-gated", "skill-manage"])
+def test_monty_workspace_skill_authoring_without_output_redirect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Only callable writers enable skill authoring; a nested skill manager makes the fallback unnecessary."""
+    pytest.importorskip("pydantic_monty")
+    writers = ("write_file", "edit_file")
+    filesystem: dict[str, Any] = {"defer": "code_mode"}
+    code_mode = {"code_mode": {"defer": True}} if case == "deferred-code-mode" else "code_mode"
+    tools = [code_mode, {"filesystem": filesystem}]
+    if case == "excluded":
+        filesystem["exclude_tools"] = list(writers)
+    if case == "skill-manage":
+        tools.append({"skill_manage": {"defer": "code_mode"}})
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": tools},
+        approval_matches=writers if case == "approval-gated" else (),
+        native_tool_search=False,
+    )
+    if case == "deferred-code-mode":
+        assert {"tool_search", "call_tool"} <= build.spec.model_functions.keys()
+        assert build.request_template.deferred_tools.portable
+        assert "code_mode" in build.request_template.deferred_tools.names
+    expected = case in {"writable", "deferred-code-mode"}
+    assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is expected
+    assert OUTPUT_REDIRECT_PROMPT not in build.prompt.instructions
+
+
+@pytest.mark.parametrize(
+    ("tools", "mode"),
+    [
+        pytest.param(["code_mode", {"filesystem": {"defer": "code_mode"}}], "standard", id="monty"),
+        pytest.param(["filesystem"], "standard", id="eager"),
+        pytest.param([{"filesystem": {"defer": True}}], "minimal", id="cli-deferred"),
+    ],
+)
+@pytest.mark.parametrize("mounts_storage", [False, True], ids=["scratch-only", "workspace-mounted"])
+def test_workspace_skill_authoring_requires_worker_workspace_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: list[Any],
+    mode: AgentMode,
+    mounts_storage: bool,
+) -> None:
+    """Workspace skills won't load from a worker that only writes into scratch storage."""
+    if "code_mode" in tools:
+        pytest.importorskip("pydantic_monty")
+    process_env = {"MINDROOM_WORKER_BACKEND": "static_runner", "MINDROOM_SANDBOX_PROXY_URL": "http://runner.invalid"}
+    if mounts_storage:
+        process_env["MINDROOM_STATIC_RUNNER_AGENT_STORAGE"] = "true"
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": tools, "worker_tools": ["filesystem"]},
+        process_env=process_env,
+        agent_mode=mode,
+    )
+    if mode == "minimal":
+        assert any(entry.name == "filesystem" for entry in build.surface.deferred)
+    assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is mounts_storage
+
+
 @pytest.mark.parametrize(
     ("tools", "blocked_fn", "approval", "mode", "expected"),
     [
