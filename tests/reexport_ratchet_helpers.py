@@ -1,4 +1,4 @@
-"""AST helpers for checking defining-module imports and SDK exports used outside `src/`."""
+"""AST helpers for checking defining-module imports, exports, and Tach interfaces."""
 
 from __future__ import annotations
 
@@ -207,16 +207,17 @@ def module_definitions(
     return defined - aliases
 
 
-def literal_exports(tree: ast.Module) -> set[str]:
-    """Read a facade's literal `__all__` without importing MindRoom."""
+def literal_exports(tree: ast.Module, *, required: bool = True) -> set[str]:
+    """Read a literal `__all__`, treating an absent optional list as empty."""
     for statement in tree.body:
         match statement:
             case (
                 ast.Assign(targets=[ast.Name(id="__all__")], value=value)
-                | ast.AnnAssign(target=ast.Name(id="__all__"), value=value)
-            ) if isinstance(value, ast.List | ast.Tuple):
+                | ast.AnnAssign(target=ast.Name(id="__all__"), value=ast.expr() as value)
+            ):
+                assert isinstance(value, ast.List | ast.Tuple), "__all__ must be a literal list or tuple"
                 names = ast.literal_eval(value)
                 assert all(isinstance(name, str) for name in names), "__all__ must contain only names"
                 return set(names)
-    msg = "Facade must declare a literal __all__"
-    raise AssertionError(msg)
+    assert not required, "Module must declare a literal __all__"
+    return set()

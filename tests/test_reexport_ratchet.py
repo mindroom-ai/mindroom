@@ -1,7 +1,7 @@
-"""Check defining-module access outside `src/` and pin `mindroom.hooks` fleet compatibility.
+"""Check defining-module access outside `src/` and pin the hooks and memory facades.
 
 `privata --no-reexports` and `[tool.privata.allow-reexports]` in `pyproject.toml`
-cover re-exports, defining-module imports within `src/`, and stale literal Tach interfaces.
+cover re-exports and defining-module imports within `src/`.
 """
 
 from __future__ import annotations
@@ -52,6 +52,15 @@ def test_hooks_facade_exposes_only_fleet_plugin_compat_symbols() -> None:
         "TurnTrust",
         "emit",
         "hook",
+    }
+
+
+def test_memory_facade_exposes_only_documented_plugin_helpers() -> None:
+    """Require both plugin helpers to be listed in the public export list."""
+    source = MINDROOM_SOURCE / "memory" / "__init__.py"
+    assert literal_exports(ast.parse(source.read_bytes(), filename=str(source))) == {
+        "refresh_agent_memory_search",
+        "write_scope_markdown_file",
     }
 
 

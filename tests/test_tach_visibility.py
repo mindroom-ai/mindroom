@@ -6,7 +6,8 @@ A grant to a declared module whose `depends_on` lacks the granting module pre-ap
 because `exact = true` keeps every `depends_on` list equal to the module's runtime imports.
 This test fails on both, so a module's `visibility` list names exactly the declared modules that import it.
 Tach likewise ignores an `[[interfaces]]` block whose `from` names an undeclared module, so the tests also require a declared one.
-Stale literal `expose` entries are checked by `privata`.
+Privata checks missing interface modules and stale literal `expose` names, including dotted names.
+These tests also reject bare `expose` entries that name only incidental imports.
 """
 
 from __future__ import annotations
@@ -14,6 +15,14 @@ from __future__ import annotations
 import ast
 import tomllib
 from pathlib import Path
+
+from tests.reexport_ratchet_helpers import (
+    literal_exports,
+    mindroom_sources,
+    module_definitions,
+    module_scope,
+    source_package,
+)
 
 TACH_CONFIG = Path(__file__).resolve().parents[1] / "tach.toml"
 REPO_ROOT = TACH_CONFIG.parent
@@ -116,6 +125,27 @@ def test_interfaces_name_only_declared_modules() -> None:
     declared = {module["path"] for module in config["modules"]}
     undeclared = sorted({path for interface in config["interfaces"] for path in interface["from"]} - declared)
     assert undeclared == [], "Each interface must name a declared module; delete or redeclare these blocks"
+
+
+def test_literal_interfaces_name_definitions_or_exports() -> None:
+    """Bare exposures must name definitions, explicit exports, or real submodules."""
+    config = tomllib.loads(TACH_CONFIG.read_text(encoding="utf-8"))
+    sources = mindroom_sources(MINDROOM_SOURCE)
+    stale = set()
+    for interface in config["interfaces"]:
+        bare_names = {name for name in interface["expose"] if name.isidentifier()}
+        if not bare_names:
+            continue
+        for module in interface["from"]:
+            if (source := sources.get(module)) is None:
+                continue  # Privata checks missing modules.
+            tree = ast.parse(source.read_bytes(), filename=str(source))
+            defined = module_definitions(module_scope(tree), sources, source_package(source, MINDROOM_SOURCE))
+            exports = literal_exports(tree, required=False)
+            stale.update(
+                f"{module}.{name}" for name in bare_names - defined - exports if f"{module}.{name}" not in sources
+            )
+    assert not stale, f"Bare Tach interface entries must name definitions or exports: {sorted(stale)}"
 
 
 def _strongly_connected_components(graph: dict[str, list[str]]) -> list[list[str]]:
