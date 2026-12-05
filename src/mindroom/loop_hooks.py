@@ -29,6 +29,7 @@ from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
+from mindroom.config.models import ModelTable
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
@@ -256,7 +257,7 @@ def _pinned_models_with_live_policy(pinned: Config, live: Config) -> Config:
         )
         for name, model in pinned.models.items()
     }
-    return pinned.model_copy(update={"ai_policy": live.ai_policy, "models": models})
+    return pinned.model_copy(update={"ai_policy": live.ai_policy, "models": ModelTable(models)})
 
 
 def _loop_hooks(

@@ -459,21 +459,26 @@ async def test_reloading_judgment_denial_blocks_both_participation_models(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["matching", "repointed", "removed"])
+@pytest.mark.parametrize(
+    ("change", "model_name"),
+    [("matching", "default"), ("matching", "default@high"), ("repointed", "default"), ("removed", "default")],
+)
 async def test_participation_checks_live_tags_on_pinned_judgment_routes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: str,
+    model_name: str,
 ) -> None:
     """A live tag attests only to the same destination; allowed routes keep the turn's fallback order."""
     config = Config.model_validate(
         {
             "models": {
                 "default": {
-                    "provider": "synthetic",
+                    "provider": "ollama",
                     "id": "primary",
                     "tags": ["local"],
                     "fallbacks": ["cloud", "backup"],
+                    "reasoning": {"levels": ["low", "high"], "default": "low"},
                 },
                 "cloud": {"provider": "synthetic", "id": "cloud", "tags": ["local"]},
                 "backup": {"provider": "synthetic", "id": "backup", "tags": ["local"]},
@@ -491,7 +496,7 @@ async def test_participation_checks_live_tags_on_pinned_judgment_routes(
 
     async def primary_rejected() -> None:
         msg = "Test primary credentials expired"
-        raise AuthenticationFailed(msg, provider="synthetic")
+        raise AuthenticationFailed(msg, provider="ollama")
 
     primary = ScriptedModel([[Await(primary_rejected)], answer("Pinned reply")])
     backup = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
@@ -499,18 +504,22 @@ async def test_participation_checks_live_tags_on_pinned_judgment_routes(
     built: list[str] = []
 
     def adapter(model: ModelConfig, *_args: object, **_kwargs: object) -> ScriptedModel:
+        if model.id == "primary":
+            assert model.reasoning is not None
+            assert model.reasoning.default == ("high" if model_name.endswith("@high") else "low")
         built.append(model.id)
         return adapters[model.id]
 
     monkeypatch.setattr(provider_registry, "_build_adapter", adapter)
     gate = ParticipationGate()
     build = _agent_build(primary)
-    hooks = agent_loop_hooks(build, _hook_turn(config, test_runtime_paths(tmp_path)), participation=gate)
+    turn = replace(_hook_turn(config, test_runtime_paths(tmp_path)), model_name=model_name)
+    hooks = agent_loop_hooks(build, turn, participation=gate)
     with live_config_context(lambda: live):
         _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
 
     if change == "matching":
-        assert gate.approved
+        assert gate.decision == ParticipationDecision(action="respond", reason="Can help")
         assert record.content == "Pinned reply"
         assert built == ["primary", "backup"]
         assert len(primary.requests) == 2

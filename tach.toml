@@ -1713,6 +1713,7 @@ depends_on = [
     "mindroom.agent_loop",
     "mindroom.ai_runtime",
     "mindroom.approval.receipt",
+    "mindroom.config.models",
     "mindroom.delegation.lifecycle",
     "mindroom.history.message_content",
     "mindroom.history.mid_turn_compaction",
