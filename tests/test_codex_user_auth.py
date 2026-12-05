@@ -26,12 +26,14 @@ from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay, complete
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp
+from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, after_checkpoint_state, native_compaction_route
 from mindroom.providers import registry
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
     borrow_user_codex_key,
     codex_account_id,
+    codex_login_owner,
     codex_login_status,
     delete_codex_auth,
     user_codex_home,
@@ -47,7 +49,7 @@ from mindroom.tool_system.worker_routing import build_requester_execution_identi
 from mindroom.usage.provider_limits import discover_accounts
 from tests.providers.golden_support import encoded_response, httpx2_transport
 from tests.providers.openai_family_support import unsigned_jwt
-from tests.providers.test_openai_family_wire import _completed, _item_event, _responses_reply, _text_events
+from tests.providers.test_openai_family_wire import _completed, _item_event, _response, _responses_reply, _text_events
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -59,6 +61,7 @@ _ALIAS = "@alice-bridge:example.org"
 _BOB = "@bob:example.org"
 _CODEX = ModelConfig(provider="codex", id="gpt-6.2-sol", extra_kwargs={"auth_scope": "user"})
 _REQUEST = ModelRequest(messages=(Message(role="user", content="Hello"),))
+_OWNER_KEY = "mindroom_codex_account"
 
 
 def _payload(*, exp: int = 4102444800) -> dict[str, object]:
@@ -119,6 +122,29 @@ def test_user_auth_is_private_and_status_does_not_refresh(tmp_path: Path, monkey
     assert delete_codex_auth(home)
     assert not delete_codex_auth(home)
     assert not codex_login_status(codex_home=home).signed_in
+
+
+def test_codex_owner_prefers_account_id_then_id_token_subject(tmp_path: Path) -> None:
+    paths = _encrypted_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    home = user_codex_home(tmp_path, _ALICE)
+    signed_out = hashlib.sha256(f"{home.resolve()}:".encode()).hexdigest()[:16]
+    assert codex_login_owner(codex_home=home, credentials_manager=manager) == signed_out
+    tokens = {
+        "access_token": unsigned_jwt({"exp": 4102444800, "sub": "access-subject"}),
+        "id_token": unsigned_jwt({"sub": "id-subject"}),
+    }
+    auth = {"auth_mode": "chatgpt", "tokens": tokens}
+    write_codex_auth(home, auth, credentials_manager=manager)
+    subject_owner = hashlib.sha256(f"{home.resolve()}:id-subject".encode()).hexdigest()[:16]
+    assert codex_login_owner(codex_home=home, credentials_manager=manager) == subject_owner
+    tokens["account_id"] = "account"
+    write_codex_auth(home, auth, credentials_manager=manager)
+    account_owner = hashlib.sha256(f"{home.resolve()}:account".encode()).hexdigest()[:16]
+    assert codex_login_owner(codex_home=home, credentials_manager=manager) == account_owner
+    stale = unsigned_jwt({"exp": 1, "sub": "previous-owner"})
+    with pytest.raises(ProviderUnavailable, match="Codex sign-in changed"):
+        codex_login_owner(codex_home=home, credentials_manager=manager, access_token=stale)
 
 
 def test_encrypted_login_can_be_read_refreshed_and_conditionally_deleted(
@@ -376,15 +402,27 @@ def _replay_runtime(paths: RuntimePaths, client: httpx2.AsyncClient, *, requeste
     )
 
 
-def _save_account(paths: RuntimePaths, account: str, *, shared_home: Path | None = None) -> None:
+def _save_account(
+    paths: RuntimePaths,
+    account: str,
+    *,
+    requester: str = _ALICE,
+    shared_home: Path | None = None,
+) -> None:
     write_codex_auth(
-        shared_home or user_codex_home(paths.storage_root, _ALICE),
+        shared_home or user_codex_home(paths.storage_root, requester),
         {
             "auth_mode": "chatgpt",
             "tokens": {"account_id": account, "access_token": unsigned_jwt({"exp": 4102444800, "sub": account})},
         },
         credentials_manager=get_runtime_credentials_manager(paths) if shared_home is None else None,
     )
+
+
+def _native(adapter: ResponsesAdapter) -> NativeCompactionReplay:
+    native = adapter.native_compaction_settings(threshold=60_000, history_generation="g1", allow_authored=False)
+    assert native is not None
+    return native
 
 
 def _reasoned_output(label: str, text: str) -> list[dict[str, object]]:
@@ -401,17 +439,28 @@ def _reasoned_output(label: str, text: str) -> list[dict[str, object]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shared_first", [False, True], ids=["reconnect", "shared-to-user"])
-async def test_codex_rebuilds_foreign_reasoning_but_keeps_text_and_tool_history(
+@pytest.mark.parametrize("transition", ["shared-to-user", "user-to-shared", "user-to-user"])
+@pytest.mark.parametrize("checkpoint_kind", ["none", "in-band", "after-answer"])
+async def test_codex_rebuilds_foreign_state_but_keeps_text_and_tool_history(
     tmp_path: Path,
-    shared_first: bool,
+    transition: str,
+    checkpoint_kind: str,
 ) -> None:
     paths = _encrypted_paths(tmp_path)
-    home = tmp_path / "shared-codex" if shared_first else None
-    first_model = _CODEX if home is None else _CODEX.model_copy(update={"extra_kwargs": {"codex_home": str(home)}})
-    _save_account(paths, "account-a", shared_home=home)
+    home = tmp_path / "shared-codex"
+    shared = _CODEX.model_copy(update={"extra_kwargs": {"codex_home": str(home)}})
+    first_model = shared if transition == "shared-to-user" else _CODEX
+    second_model = shared if transition == "user-to-shared" else _CODEX
+    second_requester = _BOB if transition == "user-to-user" else _ALICE
+    # The same ChatGPT account ID must not let shared auth or another requester's personal route use this state.
+    _save_account(paths, "same-account", shared_home=home if first_model is shared else None)
+    _save_account(
+        paths,
+        "same-account",
+        requester=second_requester,
+        shared_home=home if second_model is shared else None,
+    )
     text = "I will check the forecast."
-    reasoning = {"id": "rs_a", "type": "reasoning", "summary": [], "encrypted_content": "reasoning-for-a"}
     call = {
         "id": "fc_1",
         "type": "function_call",
@@ -420,61 +469,67 @@ async def test_codex_rebuilds_foreign_reasoning_but_keeps_text_and_tool_history(
         "arguments": "{}",
         "status": "completed",
     }
-    message = {
-        "id": "msg_1",
-        "type": "message",
-        "role": "assistant",
-        "status": "completed",
-        "content": [{"type": "output_text", "text": text, "annotations": []}],
-    }
+    output = [*_reasoned_output("first", text), call]
+    checkpoint = {"id": "cmp_a", "type": "compaction", "encrypted_content": "checkpoint-for-first"}
+    initial = Message(role="user", content="Read these notes", files=[File(content="notes", mime_type="text/plain")])
     sent: list[httpx2.Request] = []
 
     def upstream(request: httpx2.Request) -> httpx.Response:
         sent.append(request)
-        if request.headers["chatgpt-account-id"] == "account-a":
+        if len(sent) == 1:
             return encoded_response(
                 _responses_reply(
                     *_text_events(text),
                     _item_event("added", call),
-                    _completed([reasoning, message, call]),
+                    _completed([checkpoint, *output] if checkpoint_kind == "in-band" else output),
                 ),
             )
-        if b"reasoning-for-a" in request.content:
+        if b"reasoning-for-first" in request.content or b"checkpoint-for-first" in request.content:
             return httpx.Response(400, json={"error": {"code": "invalid_encrypted_content"}})
         return encoded_response(_responses_reply(*_text_events("Sunny."), _completed()))
 
     async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
-        runtime = _replay_runtime(paths, client)
-        first = build_provider(first_model, runtime)
-        answer = (await complete(first, _REQUEST)).message
-        assert is_v2_stamp(answer.meta.cache_routing)
-        assert reasoning in (answer.provider_data or {})[RESPONSE_OUTPUT_KEY]
-        assert answer.tool_calls
-        assert answer.tool_calls[0]["call_id"] == "call_1"
-        follow_up = replace(
-            _REQUEST,
-            messages=[*_REQUEST.messages, answer, Message(role="tool", tool_call_id="call_1", content="sun")],
-        )
+        first = build_provider(first_model, _replay_runtime(paths, client))
+        second = build_provider(second_model, _replay_runtime(paths, client, requester=second_requester))
         assert isinstance(first, ResponsesAdapter)
-        assert replays_encrypted_state(request_replay(first.wire, follow_up, cache_route_key=first.cache_route_key))
-
-        _save_account(paths, "account-b")
-        second = build_provider(_CODEX, runtime) if shared_first else first
-        result = await complete(second, follow_up)
-        assert result.message.content == "Sunny."
-        assert result.message.meta.cache_routing != answer.meta.cache_routing
         assert isinstance(second, ResponsesAdapter)
-        assert not replays_encrypted_state(
-            request_replay(second.wire, follow_up, cache_route_key=second.cache_route_key),
-        )
+        first_native, second_native = _native(first), _native(second)
+        assert first_native.route != second_native.route
+        answer = (await complete(first, ModelRequest(messages=[initial], native_compaction=first_native))).message
+        assert is_v2_stamp(answer.meta.cache_routing)
+        assert answer.provider_data is not None
+        assert answer.provider_data[RESPONSE_OUTPUT_KEY] == output
+        if checkpoint_kind == "after-answer":
+            answer.provider_data[AFTER_CHECKPOINT_KEY] = after_checkpoint_state(
+                first_native.route,
+                "prefix",
+                [checkpoint],
+            )
+        messages = [initial, answer, Message(role="tool", tool_call_id="call_1", content="sun")]
+        before = ModelRequest(messages=messages, native_compaction=first_native)
+        original = request_replay(first.wire, before, encrypted_owner=answer.provider_data.get(_OWNER_KEY))
+        assert original.history == (messages if checkpoint_kind == "none" else messages[1:])
+        assert replays_encrypted_state(original)
+
+        follow_up = replace(before, native_compaction=second_native)
+        result = await complete(second, follow_up)
+        second_owner = (result.message.provider_data or {}).get(_OWNER_KEY)
+        assert second_owner != answer.provider_data.get(_OWNER_KEY)
         rebuilt = replace(
             follow_up,
-            messages=[follow_up.messages[0], replace(answer, provider_data=None), follow_up.messages[-1]],
+            messages=[initial, replace(answer, meta=MessageMeta(), provider_data=None), messages[-1]],
         )
-        assert second.request_tokens(follow_up) == second.request_tokens(rebuilt)
+        # Even an accidentally reused compaction route must keep the full prefix and its media in the estimate.
+        with bind_request_headers(lambda: pytest.fail("estimates must not read bound headers")):
+            assert second.request_tokens(follow_up) == second.request_tokens(before) == second.request_tokens(rebuilt)
+        for request in (follow_up, before):
+            replay = request_replay(second.wire, request, encrypted_owner=second_owner)
+            assert replay.history == messages
+            assert not replays_encrypted_state(replay)
 
-    assert [request.headers["chatgpt-account-id"] for request in sent] == ["account-a", "account-b"]
+    assert [request.headers["chatgpt-account-id"] for request in sent] == ["same-account", "same-account"]
     items = json.loads(sent[1].content)["input"]
+    assert items[0]["content"][1]["type"] == "input_file"
     assert items[1:] == [
         {"role": "assistant", "content": text},
         {key: value for key, value in call.items() if key != "id"},
@@ -535,7 +590,10 @@ async def test_personal_codex_rebuilds_unstamped_shared_history(tmp_path: Path, 
         assert isinstance(adapter, ResponsesAdapter)
         newer_question = Message(role="user", content="What did the forecast say?")
         own = (await complete(adapter, ModelRequest(messages=[newer_question]))).message
-        assert own.meta.cache_routing == adapter.cache_route_key
+        assert (own.provider_data or {})[_OWNER_KEY] == codex_login_owner(
+            codex_home=user_codex_home(paths.storage_root, _ALICE),
+            credentials_manager=get_runtime_credentials_manager(paths),
+        )
         follow_up = ModelRequest(
             messages=[
                 Message(role="user", content="Check the forecast."),
@@ -589,8 +647,16 @@ async def test_shared_codex_replays_unstamped_and_other_requesters_reasoning(tmp
         alice = build_provider(model, _replay_runtime(paths, client))
         bob = build_provider(model, _replay_runtime(paths, client, requester=_BOB))
         assert isinstance(bob, ResponsesAdapter)
+        assert bob.identity.endpoint is not None
+        assert _native(bob).route == native_compaction_route(
+            provider=bob.identity.provider,
+            model_id=bob.identity.id,
+            endpoint=bob.identity.endpoint,
+            history_generation="g1",
+        )
         request = ModelRequest(messages=[*_REQUEST.messages, legacy, Message(role="user", content="And today?")])
         answer = (await complete(alice, request)).message
+        assert _OWNER_KEY not in (answer.provider_data or {})
         assert is_v2_stamp(answer.meta.cache_routing)
         assert answer.meta.cache_routing != bob.cache_route_key
         await complete(
@@ -601,6 +667,7 @@ async def test_shared_codex_replays_unstamped_and_other_requesters_reasoning(tmp
     assert [request.headers["chatgpt-account-id"] for request in sent] == ["shared", "shared"]
     first, second = (json.loads(request.content) for request in sent)
     assert first["prompt_cache_key"] != second["prompt_cache_key"]
+    assert first["input"][1:3] == legacy_output
     assert second["input"] == [
         {"role": "user", "content": "Hello"},
         *legacy_output,
@@ -619,34 +686,42 @@ async def test_codex_uses_new_account_checkpoint_only_after_replaying_full_histo
     def upstream(request: httpx2.Request) -> httpx.Response:
         account = request.headers["chatgpt-account-id"]
         sent.append(request)
-        if account == "account-b" and b"checkpoint-for-account-a" in request.content:
+        if account == "account-b" and (
+            b"checkpoint-for-account-a" in request.content or b"reasoning-for-a" in request.content
+        ):
             return httpx.Response(400, json={"error": {"code": "invalid_encrypted_content"}})
         checkpoint = {
             "id": f"cmp_{account[-1]}",
             "type": "compaction",
             "encrypted_content": f"checkpoint-for-{account}",
         }
-        output = [checkpoint] if len(sent) in {1, 3} else []
-        return encoded_response(_responses_reply(*_text_events(f"Answer from {account}"), _completed(output)))
+        text = f"Answer from {account}"
+        output = (
+            [checkpoint, *_reasoned_output("a", text)] if len(sent) == 1 else [checkpoint] if len(sent) == 4 else []
+        )
+        return encoded_response(_responses_reply(*_text_events(text), _completed(output)))
 
     notes = "A file from before the old checkpoint. " * 1_000
     initial = Message(role="user", content="Read these notes", files=[File(content=notes, mime_type="text/plain")])
     async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
         adapter = build_provider(_CODEX, _replay_runtime(paths, client))
         assert isinstance(adapter, ResponsesAdapter)
-        native = adapter.native_compaction_settings(threshold=60_000, history_generation="g1", allow_authored=False)
-        assert native is not None
+        native = _native(adapter)
         request = ModelRequest(messages=[initial], native_compaction=native)
         old = (await complete(adapter, request)).message
         assert isinstance(old.meta.native_compaction, dict)
         assert old.meta.native_compaction["items"][0]["encrypted_content"] == "checkpoint-for-account-a"
-        follow_up = replace(request, messages=[initial, old, Message(role="user", content="Continue with account B")])
+        follow_up = replace(request, messages=[initial, old, Message(role="user", content="Continue")])
         original_context = adapter.context_key(follow_up)
         assert adapter.request_tokens(follow_up) < count(adapter.token_counter, notes)
+        await complete(adapter, follow_up)
 
         _save_account(paths, "account-b")
         assert adapter.context_key(follow_up) != original_context
         assert adapter.request_tokens(follow_up) > count(adapter.token_counter, notes)
+        new_native = _native(adapter)
+        assert new_native.route != native.route
+        follow_up = replace(follow_up, native_compaction=new_native)
         without_checkpoint = (await complete(adapter, follow_up)).message
         next_request = replace(
             follow_up,
@@ -656,7 +731,7 @@ async def test_codex_uses_new_account_checkpoint_only_after_replaying_full_histo
         new = (await complete(adapter, next_request)).message
         assert new.content == "Answer from account-b"
         assert isinstance(new.meta.native_compaction, dict)
-        assert new.meta.native_compaction["route"] == native.route
+        assert new.meta.native_compaction["route"] == new_native.route
         final = replace(
             next_request,
             messages=[*next_request.messages, new, Message(role="user", content="Continue again")],
@@ -664,15 +739,124 @@ async def test_codex_uses_new_account_checkpoint_only_after_replaying_full_histo
         assert adapter.request_tokens(final) < count(adapter.token_counter, notes)
         await complete(adapter, final)
 
-    for request_before_new_checkpoint in sent[1:3]:
+    assert json.loads(sent[1].content)["input"] == [
+        {"id": "cmp_a", "type": "compaction", "encrypted_content": "checkpoint-for-account-a"},
+        *_reasoned_output("a", "Answer from account-a"),
+        {"role": "user", "content": "Continue"},
+    ]
+    for request_before_new_checkpoint in sent[2:4]:
         inputs = json.loads(request_before_new_checkpoint.content)["input"]
         assert inputs[0]["content"][0]["text"] == "Read these notes"
         assert inputs[0]["content"][1]["type"] == "input_file"
         assert inputs[1] == {"role": "assistant", "content": "Answer from account-a"}
         assert not any(item.get("type") == "compaction" for item in inputs)
-    assert json.loads(sent[3].content)["input"] == [
+    assert json.loads(sent[4].content)["input"] == [
         {"id": "cmp_b", "type": "compaction", "encrypted_content": "checkpoint-for-account-b"},
         {"role": "user", "content": "Continue again"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account_id", [None, "before"], ids=["adds-account-id", "changes-account-id"])
+async def test_codex_refresh_uses_the_borrowed_account_for_replay_and_stamping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    account_id: str | None,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    home = user_codex_home(tmp_path, _ALICE)
+    tokens = {
+        "access_token": unsigned_jwt({"exp": 4102444800}),
+        "id_token": unsigned_jwt({"sub": "old-subject"}),
+        "refresh_token": "saved",
+        **({"account_id": account_id} if account_id else {}),
+    }
+    auth = {"auth_mode": "chatgpt", "tokens": tokens}
+    write_codex_auth(home, auth, credentials_manager=manager)
+    fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
+    refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "account_id": "after"}))
+    monkeypatch.setattr(httpx, "post", refresh)
+    sent: list[httpx2.Request] = []
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        sent.append(request)
+        if len(sent) == 1:
+            checkpoint = {"id": "cmp_old", "type": "compaction", "encrypted_content": "checkpoint-before-refresh"}
+            return encoded_response(
+                _responses_reply(*_text_events("Before"), _completed([checkpoint, *_reasoned_output("old", "Before")])),
+            )
+        if b"checkpoint-before-refresh" in request.content or b"reasoning-for-old" in request.content:
+            return httpx.Response(400, json={"error": {"code": "invalid_encrypted_content"}})
+        incomplete = {"type": "response.incomplete", "sequence_number": 9, "response": _response("incomplete")}
+        return encoded_response(_responses_reply(*_text_events("After"), incomplete))
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        adapter = build_provider(_CODEX, _replay_runtime(paths, client))
+        assert isinstance(adapter, ResponsesAdapter)
+        native = _native(adapter)
+        previous = await complete(adapter, replace(_REQUEST, native_compaction=native))
+        tokens["access_token"] = unsigned_jwt({"exp": 1})
+        write_codex_auth(home, auth, credentials_manager=manager)
+        follow_up = ModelRequest(
+            messages=[*_REQUEST.messages, previous.message, Message(role="user", content="Continue")],
+            native_compaction=native,
+        )
+        result = await complete(adapter, follow_up)
+        assert result.stop_reason == "incomplete"
+        owner = (result.message.provider_data or {})[_OWNER_KEY]
+        assert owner != (previous.message.provider_data or {})[_OWNER_KEY]
+        assert owner == hashlib.sha256(f"{home.resolve()}:after".encode()).hexdigest()[:16]
+        assert _native(adapter).route != native.route
+
+    refresh.assert_called_once()
+    assert sent[0].headers.get("chatgpt-account-id") == account_id
+    assert sent[1].headers["chatgpt-account-id"] == "after"
+    assert json.loads(sent[1].content)["input"] == [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Before"},
+        {"role": "user", "content": "Continue"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_codex_reconnect_without_account_id_changes_context_and_does_not_chain(tmp_path: Path) -> None:
+    paths = _encrypted_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    home = user_codex_home(tmp_path, _ALICE)
+    sent: list[httpx2.Request] = []
+
+    def connect(subject: str) -> None:
+        tokens = {
+            "access_token": unsigned_jwt({"exp": 4102444800, "sub": subject}),
+            "id_token": unsigned_jwt({"sub": subject}),
+        }
+        write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens}, credentials_manager=manager)
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        sent.append(request)
+        return encoded_response(_responses_reply(*_text_events("Sunny."), _completed()))
+
+    connect("first")
+    model = _CODEX.model_copy(update={"extra_kwargs": {"auth_scope": "user", "store": True}})
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        adapter = build_provider(model, _replay_runtime(paths, client))
+        answer = (await complete(adapter, _REQUEST)).message
+        follow_up = ModelRequest(messages=[*_REQUEST.messages, answer, Message(role="user", content="And tomorrow?")])
+        original_cache, original_context = adapter.cache_route_key, adapter.context_key(follow_up)
+        await complete(adapter, follow_up)
+        connect("second")
+        assert adapter.cache_route_key == original_cache
+        assert adapter.context_key(follow_up) != original_context
+        await complete(adapter, follow_up)
+
+    first_follow_up, after_reconnect = (json.loads(request.content) for request in sent[1:])
+    assert first_follow_up["previous_response_id"] == "resp_1"
+    assert "previous_response_id" not in after_reconnect
+    assert after_reconnect["input"] == [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Sunny."},
+        {"role": "user", "content": "And tomorrow?"},
     ]
 
 

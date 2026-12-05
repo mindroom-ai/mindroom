@@ -84,6 +84,7 @@ _TERMINAL_EVENT_TYPES = _ENDED_EVENT_TYPES | {"response.failed"}
 # The output items the model writes itself; every other item is a hosted tool's call or output.
 _MODEL_ITEM_TYPES = frozenset({"message", "reasoning", "function_call"})
 _STORED_KEY = "mindroom_response_stored"
+_ENCRYPTED_OWNER_KEY = "mindroom_codex_account"
 _CONVERSATION_DIGEST_KEY = "mindroom_conversation_sha256"
 
 
@@ -98,7 +99,6 @@ class ResponsesWire:
     default_instructions: str
     # Route scope for persisted sticky-replay reset boundaries (OpenRouter Responses only).
     reset_scope: str | None = None
-    strict_encrypted_route: bool = False
 
 
 def request_store(wire: ResponsesWire, request: ModelRequest) -> bool | None:
@@ -124,7 +124,7 @@ class ResponsesReplay:
     native_route: str | None
     # Messages before this index in ``history`` rebuild from canonical text and calls without encrypted state.
     encrypted_from: int = 0
-    encrypted_route_key: str | None = None
+    encrypted_owner: str | None = None
 
 
 def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
@@ -197,12 +197,9 @@ def _continuable(message: Message, before: Sequence[Message], cache_route_key: s
     return (message.provider_data or {}).get(_CONVERSATION_DIGEST_KEY) == conversation_digest(before)
 
 
-def _matches_encrypted_route(message: Message, encrypted_route_key: str | None) -> bool:
-    """Require an explicit matching route stamp when encrypted state is scoped to one personal account."""
-    if encrypted_route_key is None:
-        return True
-    stamped_route = message.meta.cache_routing
-    return is_v2_stamp(stamped_route) and stamped_route == encrypted_route_key
+def _matches_encrypted_owner(message: Message, encrypted_owner: str | None) -> bool:
+    stored = (message.provider_data or {}).get(_ENCRYPTED_OWNER_KEY)
+    return (stored if isinstance(stored, str) else None) == encrypted_owner
 
 
 def responses_replay(
@@ -214,19 +211,19 @@ def responses_replay(
     reset_scope: str | None = None,
     strip_encrypted: bool = False,
     cache_route_key: str | None = None,
-    encrypted_route_key: str | None = None,
+    encrypted_owner: str | None = None,
 ) -> ResponsesReplay:
     """Decide whether a request with storage setting ``store`` continues the latest stored response in ``messages``.
 
     Portable replay, an unstored request, a history without a stored response, and one whose latest response was not
-    stored or holds another conversation send the history explicitly. A known mismatch with the stored cache route
-    also rules out chaining. The history is ``native_replay``'s projection, which a reset on ``reset_scope`` or a
-    request that sends no encrypted state (``strip_encrypted``) starts over.
+    stored or holds another conversation send the history explicitly. A mismatch with the encrypted owner or a
+    known mismatch with the stored cache route also rules out chaining. The history is ``native_replay``'s projection,
+    which a reset on ``reset_scope`` or a request that sends no encrypted state (``strip_encrypted``) starts over.
     """
     route = native_compaction.route if native_compaction is not None else None
-    if encrypted_route_key is not None and route is not None and not strip_encrypted:
+    if route is not None and not strip_encrypted:
         latest_checkpoint = next((message for message in reversed(messages) if checkpoint_items(message, route)), None)
-        if latest_checkpoint is not None and not _matches_encrypted_route(latest_checkpoint, encrypted_route_key):
+        if latest_checkpoint is not None and not _matches_encrypted_owner(latest_checkpoint, encrypted_owner):
             # Rebuilding the checkpoint's message cannot recover the prefix it replaced.
             route = None
     projected = native_replay(messages, route, reset_scope=reset_scope, stripped=strip_encrypted)
@@ -235,6 +232,7 @@ def responses_replay(
     continues = (
         latest is not None
         and latest[0] >= encrypted_from
+        and _matches_encrypted_owner(latest[1], encrypted_owner)
         and not portable_replay
         and store is not False
         and _continuable(latest[1], history[: latest[0]], cache_route_key)
@@ -246,7 +244,7 @@ def responses_replay(
         previous_response_id=None if chained is None else chained[2],
         native_route=projected.route,
         encrypted_from=encrypted_from,
-        encrypted_route_key=encrypted_route_key,
+        encrypted_owner=encrypted_owner,
     )
 
 
@@ -255,6 +253,7 @@ def request_replay(
     request: ModelRequest,
     *,
     cache_route_key: str | None = None,
+    encrypted_owner: str | None = None,
 ) -> ResponsesReplay:
     """Return how ``request`` continues its history on ``wire`` (``responses_replay``)."""
     return responses_replay(
@@ -265,7 +264,7 @@ def request_replay(
         reset_scope=wire.reset_scope,
         strip_encrypted=request.strip_encrypted_replay,
         cache_route_key=cache_route_key,
-        encrypted_route_key=cache_route_key if wire.strict_encrypted_route else None,
+        encrypted_owner=encrypted_owner,
     )
 
 
@@ -312,7 +311,7 @@ def _call_ids(messages: Sequence[Message]) -> dict[str, str]:
 
 
 def _assistant_items(message: Message, index: int, replay: ResponsesReplay) -> list[dict[str, Any]]:
-    encrypted = index >= replay.encrypted_from and _matches_encrypted_route(message, replay.encrypted_route_key)
+    encrypted = index >= replay.encrypted_from and _matches_encrypted_owner(message, replay.encrypted_owner)
     return assistant_replay_items(message, replay.native_route, encrypted=encrypted)
 
 
@@ -610,6 +609,7 @@ class ResponsesStream:
     native_compaction: NativeCompactionReplay | None
     conversation_digest: str
     encrypted_replay_reset: str | None = None
+    encrypted_owner: str | None = None
     compact_on_demand: bool = False
     parts: ResponsesTurnParts = field(default_factory=ResponsesTurnParts)
     # Whether the response ended, completed or incomplete; a stream that stops before then did not finish the turn.
@@ -693,6 +693,8 @@ class ResponsesStream:
         if response.id:
             parts.provider_data["response_id"] = response.id
         parts.provider_data[_STORED_KEY] = self.store is not False
+        if self.encrypted_owner is not None:
+            parts.provider_data[_ENCRYPTED_OWNER_KEY] = self.encrypted_owner
         if self.store is not False:
             parts.provider_data[_CONVERSATION_DIGEST_KEY] = self.conversation_digest
         if self.encrypted_replay_reset is not None:

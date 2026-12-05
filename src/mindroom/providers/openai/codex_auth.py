@@ -38,6 +38,7 @@ __all__ = [
     "borrow_user_codex_key",
     "codex_account_id",
     "codex_installation_metadata",
+    "codex_login_owner",
     "codex_login_status",
     "codex_session_headers",
     "delete_codex_auth",
@@ -204,6 +205,29 @@ def codex_account_id(
     return _account_id(tokens) if tokens is not None else None
 
 
+def codex_login_owner(
+    *,
+    codex_home: str | Path | None,
+    credentials_manager: CredentialsManager | None = None,
+    account_id: str | None = None,
+    access_token: str | None = None,
+) -> str:
+    """Fingerprint a personal login, preferring the account ID of the client that will send the request."""
+    if not account_id and codex_home:
+        tokens = _chatgpt_tokens(codex_home=codex_home, credentials_manager=credentials_manager) or {}
+        if access_token is not None and tokens.get("access_token") != access_token:
+            # A reconnect replaced the login we borrowed. Do not use its subject for the old client.
+            msg = "Codex sign-in changed while preparing the request. Try again."
+            raise ProviderUnavailable(msg, provider="codex")
+        account_id = _account_id(tokens)
+        if not account_id and isinstance(id_token := tokens.get("id_token"), str):
+            sub = (_jwt_payload(id_token) or {}).get("sub")
+            if isinstance(sub, str):
+                account_id = sub
+    home = Path(codex_home).resolve() if codex_home else ""
+    return hashlib.sha256(f"{home}:{account_id or ''}".encode()).hexdigest()[:16]
+
+
 def _chatgpt_tokens(
     *,
     codex_home: str | Path | None,
@@ -355,7 +379,7 @@ def _jwt_payload(token: str) -> dict[str, Any] | None:
         payload += "=" * (-len(payload) % 4)
         decoded = base64.urlsafe_b64decode(payload)
         parsed = json.loads(decoded)
-    except (IndexError, ValueError, json.JSONDecodeError):
+    except (IndexError, ValueError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -419,7 +443,7 @@ def _rejected_refresh_code(error_body: str) -> str | None:
 
 
 def _update_tokens(tokens: dict[str, Any], refreshed: dict[str, Any]) -> None:
-    for key in ("access_token", "id_token", "refresh_token"):
+    for key in ("access_token", "id_token", "refresh_token", "account_id"):
         if refreshed.get(key):
             tokens[key] = refreshed[key]
 
