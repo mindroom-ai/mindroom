@@ -267,6 +267,31 @@ def test_workspace_skill_authoring_gating(
     assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is expected
 
 
+@pytest.mark.parametrize("case", ["writable", "excluded", "approval-gated", "skill-manage"])
+def test_monty_workspace_skill_authoring_without_output_redirect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Only callable writers enable skill authoring; a nested skill manager makes the fallback unnecessary."""
+    pytest.importorskip("pydantic_monty")
+    writers = ("write_file", "edit_file")
+    filesystem: dict[str, Any] = {"defer": "code_mode"}
+    tools = ["code_mode", {"filesystem": filesystem}]
+    if case == "excluded":
+        filesystem["exclude_tools"] = list(writers)
+    if case == "skill-manage":
+        tools.append({"skill_manage": {"defer": "code_mode"}})
+    build, _ = _build(
+        tmp_path,
+        monkeypatch,
+        agent_cfg={"tools": tools},
+        approval_matches=writers if case == "approval-gated" else (),
+    )
+    assert (WORKSPACE_SKILL_AUTHORING_PROMPT in build.prompt.instructions) is (case == "writable")
+    assert OUTPUT_REDIRECT_PROMPT not in build.prompt.instructions
+
+
 @pytest.mark.parametrize(
     ("tools", "blocked_fn", "approval", "mode", "expected"),
     [

@@ -1198,12 +1198,28 @@ def _prompt_tool_capabilities(
 
     discoverable = _discoverable_functions(offered, portable_deferred_tools=portable_deferred_tools)
     function_keys = {(function.registered_toolkit, function.name) for function in discoverable}
-    has_skill_manage = ("skill_manage", "skill_manage") in function_keys or (
+    has_code_mode = any(
+        function.name == function.registered_toolkit == "code_mode"
+        for entry in offered
+        if entry.adapted.model_visible and (entry.deferral is None or not portable_deferred_tools)
+        for function in entry.adapted.functions
+    )
+    nested_reachable = tuple(
+        function
+        for entry in offered
+        for function in entry.adapted.functions
+        if _standard_cli_reaches(function, cli_shell=cli_shell)
+        or (has_code_mode and code_mode_callable(function, tools=agent_tools.tools))
+    )
+    skill_functions = (*discoverable, *nested_reachable)
+    has_skill_manage = any(
+        function.name == function.registered_toolkit == "skill_manage" for function in skill_functions
+    ) or (
         (skill_manage_entry := deferred_configs.get("skill_manage")) is not None
         and deferred_entry_offers(skill_manage_entry, function_name="skill_manage")
     )
     has_workspace_skill_writer = any(
-        _is_workspace_writer(function, agent_tools.tools) for function in discoverable
+        _is_workspace_writer(function, agent_tools.tools) for function in skill_functions
     ) or any(deferred_entry_offers(entry) for entry in deferred_configs.values())
     supports_output_redirect = any(_function_accepts_output_path(function) for function in discoverable) or any(
         name not in _NO_OUTPUT_REDIRECT_TOOLKITS for name in deferred_configs

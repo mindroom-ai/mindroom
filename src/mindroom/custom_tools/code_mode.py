@@ -642,7 +642,7 @@ class _ScriptCalls:
         if offset >= len(rows):
             return []
         visible = []
-        for row in search_tool_metadata(rows, query, len(rows)):
+        for row in search_tool_metadata(rows, query, len(rows), canonicalize=canonical_tool_name):
             binding = await self.catalog.bind(ToolKey(str(row["toolkit"]), str(row["function"])))
             if await self._available(binding):
                 if offset:

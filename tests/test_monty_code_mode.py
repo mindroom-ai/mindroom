@@ -67,6 +67,7 @@ from mindroom.shared_directories.store import (
     shared_directory_relative_path,
 )
 from mindroom.teams.members import _as_member
+from mindroom.tool_system import sandbox_proxy
 from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool, tool
 from mindroom.tool_system.call_record import recording_tool_calls
@@ -321,6 +322,11 @@ rows = [r for r in all_rows if r['toolkit'] == 'filesystem']
 assert sorted(r['function'] for r in rows) == ['edit_file', 'find_files', 'ls', 'read_file', 'write_file']
 assert all(r['toolkit'] not in ('file', 'coding', 'shell') for r in all_rows)
 assert list_tools(toolkit='file') == rows
+for query in ('coding', 'file'):
+    assert search_tools(query, limit=1)[0]['toolkit'] == 'filesystem'
+for query in ('file.read_file', 'coding read'):
+    match = search_tools(query, limit=1)[0]
+    assert (match['toolkit'], match['function']) == ('filesystem', 'read_file')
 read = search_tools('read', toolkit='coding')[0]
 assert (read['toolkit'], read['function']) == ('filesystem', 'read_file')
 assert sorted(d['name'] for d in describe_tool('file')) == sorted(r['function'] for r in rows)
@@ -362,6 +368,21 @@ assert 'not available' in refusal(lambda: tool('shell.run_shell_command', args='
 
 
 @pytest.mark.asyncio
+async def test_file_search_still_finds_other_toolkits(authority: DetachedRequesterContext) -> None:
+    """An alias with no target in the catalog remains a normal search term."""
+
+    def download_file() -> str:
+        return "downloaded"
+
+    result = await _script_result(
+        "search_tools('file', limit=1)[0]['function']",
+        authority,
+        toolkit(download_file, name="mail"),
+    )
+    assert "Result: download_file" in result
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("file_access", ["workspace", "unrestricted"])
 async def test_filesystem_in_code_mode_obeys_path_policy(
     authority: DetachedRequesterContext,
@@ -398,6 +419,42 @@ else:
     assert "Result: path policy checked" in _result(record)
     assert outside.read_text(encoding="utf-8") == ("original" if file_access == "workspace" else "updated")
     assert shared.read_text(encoding="utf-8") == "shared text"
+
+
+@pytest.mark.asyncio
+async def test_worker_routed_filesystem_keeps_its_target_and_approval_policy(
+    authority: DetachedRequesterContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Monty forwards only the authorized call to the worker stand-in with the original turn identity."""
+    authority.config.agents["code"].tools = ["code_mode", ToolConfigEntry(name="filesystem", defer="code_mode")]
+    authority.config.tool_approval.rules = [ApprovalRuleConfig(match="write_file", action="require_approval")]
+    paths = resolve_runtime_paths(
+        config_path=authority.runtime_paths.config_path,
+        process_env={"MINDROOM_SANDBOX_PROXY_URL": "http://sandbox.invalid"},
+    )
+    detached = replace(authority, runtime_paths=paths)
+    identity = current_execution_identity()
+    assert identity is not None
+    dispatch = Mock(return_value="contents from the worker")
+    monkeypatch.setattr(sandbox_proxy, "_call_proxy_sync", dispatch)
+    model = _script(f"""\
+{_REFUSAL}
+assert 'not available' in refusal(lambda: tool('file.write_file', path='notes.txt', content='no'), 'gated write ran')
+tool('file.read_file', path='notes.txt')
+""")
+    with detached_authority_scope(detached, identity):
+        _, record = await _run_configured(model, detached)
+
+    assert "Result: contents from the worker" in _result(record)
+    dispatch.assert_called_once()
+    sent = dispatch.call_args.kwargs
+    assert sent["function_name"] == "read_file"
+    assert sent["kwargs"] == {"path": "notes.txt"}
+    stand_in = sent["stand_ins"]
+    assert stand_in.tool_name == "filesystem"
+    assert stand_in.worker_target.routing_agent_name == "code"
+    assert stand_in.worker_target.execution_identity == identity
 
 
 @pytest.mark.asyncio
@@ -1871,6 +1928,7 @@ async def test_guest_matrix_catalog_survives_trigger_policy_reload(tmp_path: Pat
     runtime = replace(await _matrix_runtime(tmp_path, config, "code"), config_provider=lambda: current)
 
     def read() -> str:
+        """Read about the external trigger manager."""
         return "visible"
 
     def reload_config() -> None:
@@ -1893,6 +1951,7 @@ def check(expected_events):
     assert tool('data.read') == 'visible'
     assert list_tools(toolkit='external_trigger_manager') == list_tools(toolkit='triggers')
     assert describe_tool('external_trigger_manager.triggers_read')['toolkit'] == 'triggers'
+    assert search_tools('external_trigger_manager', limit=1)[0]['toolkit'] == 'triggers'
     listing = json.loads(tool('external_trigger_manager.triggers_read', action='list'))
     assert listing['status'] == 'ok', listing
     source = listing['event_sources'][0]
