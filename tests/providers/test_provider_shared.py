@@ -580,6 +580,17 @@ def test_a_turn_is_timed_from_its_first_output(output: TextDelta | ReasoningDelt
     assert message.meta.model == ModelProvenance("m", "P")
 
 
+@pytest.mark.parametrize("empty", [TextDelta(""), ReasoningDelta("")], ids=["text", "reasoning"])
+def test_empty_deltas_are_not_timed_output(empty: TextDelta | ReasoningDelta) -> None:
+    """An empty delta is passed through but cannot start TTFT or contribute a decode chunk."""
+    timer = TurnTimer()
+
+    assert list(timer.chunk([empty])) == [empty]
+    assert (timer.first_output_at, timer.first_decode_at, timer.last_decode_at) == (None, None, None)
+    assert timer.decode_chunks == 0
+    assert not timer.saw_reasoning
+
+
 @pytest.mark.parametrize(
     ("first", "span", "reasoning_tokens", "decode_tokens"),
     [

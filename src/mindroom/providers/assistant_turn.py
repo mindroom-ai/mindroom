@@ -60,9 +60,9 @@ def _stamp_model(message: Message, identity: ModelIdentity) -> None:
 class TurnTimer:
     """When one turn's request started and when its output arrived, as monotonic times.
 
-    Text, reasoning, and complete tool calls are output; usage reports and stream progress are not. An adapter passes
-    every output event it yields through ``output`` or ``chunk``, including the tool calls it completes only after its
-    stream ends. ``text_decode_only`` measures visible text on routes that stream summaries instead of reasoning.
+    Non-empty text and reasoning deltas and complete tool calls are output; usage reports and stream progress are not.
+    An adapter passes every output event it yields through ``output`` or ``chunk``, including tool calls it completes
+    only after its stream ends. ``text_decode_only`` measures visible text on routes that stream reasoning summaries.
     """
 
     started: float = field(default_factory=time.monotonic)
@@ -83,9 +83,12 @@ class TurnTimer:
 
     def _note_output(self, event: StreamEvent) -> bool:
         """Record the event's timing and return whether it carries decode output."""
-        if isinstance(event, StreamProgress) and event.hosted_tool and self.first_decode_at is not None:
+        if isinstance(event, StreamProgress) and event.hosted_tool:
+            # Hosted tool output can be billed without appearing in the decode window.
             self.decode_unreliable = True
         if not isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
+            return False
+        if not isinstance(event, ToolCallReady) and not event.text:
             return False
         now = time.monotonic()
         if self.first_output_at is None:

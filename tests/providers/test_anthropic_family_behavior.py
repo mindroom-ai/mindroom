@@ -7,7 +7,6 @@ import json
 import time
 from dataclasses import replace
 from functools import partial
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 from unittest.mock import AsyncMock, Mock
 
@@ -367,27 +366,25 @@ async def test_a_completed_stream_counts_its_usage_once(tmp_path: Path, *, cumul
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interrupted", [False, True], ids=["before-output", "between-output"])
-async def test_a_server_tool_started_during_output_invalidates_decode_timing(
+@pytest.mark.parametrize("tool_first", [True, False], ids=["before-output", "between-output"])
+async def test_a_server_tool_invalidates_decode_timing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    interrupted: bool,
+    tool_first: bool,
 ) -> None:
-    """Only a hosted tool started after the first timed delta can interrupt the decode window."""
-    first = time.monotonic() + 1.0
-    clock = iter((first, first + (9.0 if interrupted else 0.25), first + 10.0))
-    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    """A hosted tool's output can count toward usage without appearing in the timed text."""
+    patch_turn_clock(monkeypatch, 0, 0.25 if tool_first else 9, 10)
     tool = {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "weather"}}
     text = {"type": "text", "text": "Let me check. "}
-    blocks = [text, tool] if interrupted else [tool, text]
+    blocks = [tool, text] if tool_first else [text, tool]
     wire = Wire(sse_reply([*blocks, {"type": "text", "text": "Sunny."}]))
 
     turn = await claude_turn(route_provider("anthropic", tmp_path, wire), ModelRequest(messages=_user()))
 
     metrics = turn.message.metrics
     assert metrics.tokens.output_tokens == CLAUDE_USAGE["output_tokens"]
-    assert (metrics.decode_duration, metrics.decode_output_tokens) == ((None, 0) if interrupted else (0.25, 9))
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == (None, 0)
 
 
 @pytest.mark.asyncio
