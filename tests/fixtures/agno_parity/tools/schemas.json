@@ -13145,7 +13145,7 @@
           "properties": {
             "room_id": {
               "type": "string",
-              "description": "Target room ID, alias, or configured room name."
+              "description": "Target room ID, alias, configured room key, or joined-room display name."
             },
             "thread_id": {
               "type": "string",

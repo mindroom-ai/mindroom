@@ -194,7 +194,7 @@ async def resolve_requested_room_id(
     resolved_room_id = await resolve_room_reference(context.client, normalized_room_id, context.runtime_paths)
     if isinstance(resolved_room_id, str):
         return resolved_room_id, None
-    if resolved_room_id is None:
+    if resolved_room_id is None and normalized_room_id not in context.current_config.managed_room_keys():
         matches = await _joined_room_name_matches(context, normalized_room_id, contact_room_ok=contact_room_ok)
         if len(matches) == 1:
             return matches[0], None

@@ -409,6 +409,23 @@ async def test_room_references_take_precedence_over_display_names(reference: str
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("real_membership")
+async def test_unprovisioned_room_key_does_not_fall_back_to_display_name() -> None:
+    """A configured room key without a recorded room must not target another joined room."""
+    ctx = _all_rooms_context()
+    ctx.current_config.agents[ctx.agent_name].rooms = ["ops"]
+    shared = "!shared:localhost"
+    ctx.client.rooms[shared].name = "Ops"
+
+    assert await resolve_requested_room_id(ctx, "Ops") == (shared, None)
+    assert await resolve_requested_room_id(ctx, "ops") == (
+        None,
+        "Unknown room 'ops'; pass a room ID, alias, or configured room name.",
+    )
+    ctx.client.joined_members.assert_awaited_once_with(shared)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
 async def test_contact_display_name_is_scoped_to_tools_that_allow_it() -> None:
     """Do not reveal contact names to other tools, even when the requester owns the contact."""
     ctx = _all_rooms_context()
