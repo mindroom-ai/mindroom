@@ -68,7 +68,8 @@ Mounted in `src/mindroom/api/main.py` alongside `connections.router`. Uses `requ
 
 - `GET /api/connections/model-accounts`:
   - Returns `ModelAccountsResponse(accounts=[...])`.
-  - When the committed runtime config has at least one `provider: codex` model with `auth_scope == "user"`, returns one `ModelAccountEntry` for `provider: "codex"`:
+  - Returns one `ModelAccountEntry` for `provider: "codex"` when the committed runtime config has a `provider: codex` model with `auth_scope == "user"`, or when the caller has saved credentials or a pending or recently settled challenge.
+    Keeping the account visible after model removal lets the caller disconnect or cancel.
     - `provider: "codex"`
     - `display_name: "Codex (ChatGPT)"`
     - `models: list[str]` (display names or model keys of configured user-scoped Codex models)
@@ -76,7 +77,7 @@ Mounted in `src/mindroom/api/main.py` alongside `connections.router`. Uses `requ
     - `plan_type: str | None`
     - `cli_available: bool` (`shutil.which("codex") is not None`)
     - `challenge: ModelAccountChallenge | None` (`login_id`, `verification_url`, `user_code`, `expires_at`, `status`, `error`)
-  - Returns `accounts: []` when no user-scoped Codex model is configured.
+  - Otherwise returns `accounts: []`.
 - `POST /api/connections/model-accounts/codex/connect`:
   - Same-origin check; requires at least one user-scoped Codex model in config (404 otherwise); returns 503 if `codex` CLI is unavailable or concurrency cap reached.
   - Starts or reuses the caller's active device-code challenge and returns `ModelAccountChallenge`.

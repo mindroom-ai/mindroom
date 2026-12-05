@@ -177,7 +177,7 @@ async def _app_server(cli: str) -> AsyncIterator[tuple[Process, Path]]:
                 await spawn
             if not spawn.cancelled() and spawn.exception() is None:
                 process = spawn.result()
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, PermissionError):
                     os.killpg(process.pid, signal.SIGKILL)
                 await process.communicate()
 
@@ -215,7 +215,7 @@ class CodexLoginManager:
 
     def __init__(self) -> None:
         self._active: dict[_Owner, _Login] = {}
-        self._recent: dict[_Owner, CodexLoginChallenge] = {}
+        self._recent: dict[_Owner, tuple[CodexLoginChallenge, float]] = {}
 
     @staticmethod
     def cli_available() -> bool:
@@ -225,10 +225,11 @@ class CodexLoginManager:
     def _challenge(self, owner: _Owner) -> CodexLoginChallenge | None:
         if (login := self._active.get(owner)) is not None:
             return login.ready.result() if login.ready.done() else None
-        recent = self._recent.get(owner)
-        if recent is not None and recent.expires_at + _RESULT_TTL > time.time():
-            return recent
-        self._recent.pop(owner, None)
+        if (recent := self._recent.get(owner)) is not None:
+            result, deadline = recent
+            if deadline > time.time():
+                return result
+            del self._recent[owner]
         return None
 
     async def snapshot(
@@ -264,7 +265,7 @@ class CodexLoginManager:
                 msg = "Too many Codex sign-ins are in progress. Try again shortly."
                 raise CodexLoginUnavailableError(msg)
             now = time.time()
-            self._recent = {key: item for key, item in self._recent.items() if item.expires_at + _RESULT_TTL > now}
+            self._recent = {key: item for key, item in self._recent.items() if item[1] > now}
             self._recent.pop(owner, None)
             login = _Login(asyncio.get_running_loop().create_future())
             self._active[owner] = login
@@ -278,8 +279,8 @@ class CodexLoginManager:
         login = self._active.pop(owner)
         if not login.ready.done():
             login.ready.set_result(None)
-        if not task.cancelled() and (result := task.result()) is not None:
-            self._recent[owner] = result
+        if not task.cancelled() and task.exception() is None and (result := task.result()) is not None:
+            self._recent[owner] = (result, time.time() + _RESULT_TTL)
 
     async def cancel_login(self, runtime_paths: RuntimePaths, user_id: str) -> None:
         """Cancel and reap this user's helper without changing their existing login."""

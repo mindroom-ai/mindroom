@@ -25,6 +25,7 @@ from mindroom.llm.provider import ModelRequest, ModelSelected
 from mindroom.message_target import MessageTarget
 from mindroom.participation import ParticipationDecision
 from mindroom.providers.login_notices import (
+    FallbackLoginNotice,
     disconnected_notice_sent,
     mark_disconnected_notice_sent,
     reset_disconnected_notice,
@@ -34,6 +35,7 @@ from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_lifecycle import SpanOutcome
 from mindroom.response_sources import Owned
+from mindroom.response_turn import CompletedAttempt, TurnResume, TurnSinks
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ShutdownBudget
 from mindroom.turn_origin import TurnIntent, classify_turn_origin
 from tests.bot_helpers import (
@@ -56,6 +58,7 @@ from tests.response_attempt_helpers import install_direct_response_admission
 from tests.response_runner_helpers import _bot, _plain_request, _target
 from tests.scripted_agent_helpers import stored_runs
 from tests.team_turn_helpers import delegate
+from tests.test_response_turn import _collect_turn, _model_switch_execution, _streamed
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -93,11 +96,13 @@ async def test_pipeline_marks_login_failover_only(login_required: bool) -> None:
 
 
 def test_disconnected_episode_and_terminal_copy(tmp_path: Path) -> None:
+    alias = tmp_path / ".." / tmp_path.name
     for user in ("@alice:localhost", "@bob:localhost"):
         assert not disconnected_notice_sent(tmp_path, user, "codex")
-        mark_disconnected_notice_sent(tmp_path, user, "codex")
+        mark_disconnected_notice_sent(alias, user, "codex")
         assert disconnected_notice_sent(tmp_path, user, "codex")
-    reset_disconnected_notice(tmp_path, "@alice:localhost", "codex")
+        assert disconnected_notice_sent(alias, user, "codex")
+    reset_disconnected_notice(alias, "@alice:localhost", "codex")
     assert not disconnected_notice_sent(tmp_path, "@alice:localhost", "codex")
     assert disconnected_notice_sent(tmp_path, "@bob:localhost", "codex")
     error = login_required_error()
@@ -108,6 +113,26 @@ def test_disconnected_episode_and_terminal_copy(tmp_path: Path) -> None:
     )
     paths = resolve_runtime_paths(storage_path=tmp_path, process_env={"MINDROOM_PUBLIC_URL": "https://example.org/"})
     assert "https://example.org/connections/#model-accounts" in describe_reply_error(error, runtime_paths=paths).summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [False, True], ids=["model-switch", "empty-retry"])
+async def test_same_turn_retry_preserves_login_fallback(*, empty: bool) -> None:
+    fallback = FallbackLoginNotice("codex", "backup")
+    spent = CompletedAttempt(
+        is_empty=empty,
+        tool_executions=() if empty else (_model_switch_execution("after-toolcall"),),
+        login_fallback=fallback,
+    )
+    final = CompletedAttempt(response_text="final answer")
+    completed: list[CompletedAttempt] = []
+    chunks = await _collect_turn(
+        _streamed(AsyncMock(return_value=final)),
+        sinks=TurnSinks(on_completed=completed.append),
+        resume=TurnResume(attempt=spent),
+    )
+    assert chunks == ["notice:final answer"]
+    assert completed == [replace(final, login_fallback=fallback)]
 
 
 @pytest.mark.asyncio

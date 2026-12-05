@@ -6,11 +6,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import stat
 import sys
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Literal
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -155,6 +157,21 @@ async def test_login_lifecycle(
 
 
 @pytest.mark.asyncio
+async def test_app_server_reaps_after_killpg_permission_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = Mock(pid=1234, communicate=AsyncMock())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    kill_group = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(os, "killpg", kill_group)
+
+    async with codex_login._app_server("codex") as (_, scratch):
+        assert scratch.is_dir()
+
+    kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
+    process.communicate.assert_awaited_once()
+    assert not scratch.exists()
+
+
+@pytest.mark.asyncio
 async def test_login_capacity_missing_cli_and_disconnect_pending(
     tmp_path: Path,
     fake_cli: tuple[Path, Path],
@@ -186,6 +203,8 @@ async def test_snapshot_never_pairs_completion_with_a_prepublication_credential_
     manager = CodexLoginManager()
     paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
     started, release = Event(), Event()
+    clock = Mock(return_value=1000.0)
+    monkeypatch.setattr(codex_login, "time", Mock(time=clock))
 
     def read(*, codex_home: Path, credentials_manager: CredentialsManager) -> CodexLoginStatus:
         status = codex_login_status(codex_home=codex_home, credentials_manager=credentials_manager)
@@ -201,6 +220,7 @@ async def test_snapshot_never_pairs_completion_with_a_prepublication_credential_
             stale = tasks.create_task(manager.snapshot(paths, _USER))
             try:
                 assert await asyncio.to_thread(started.wait, 5)
+                clock.return_value += 90
                 fake_cli[1].write_text("ok", encoding="utf-8")
                 async with asyncio.timeout(5):
                     while True:
@@ -214,5 +234,10 @@ async def test_snapshot_never_pairs_completion_with_a_prepublication_credential_
         assert status.signed_in
         assert challenge is not None
         assert challenge.status == "completed"
+        # Keep settled results for one minute from settlement, not from challenge start or expiry.
+        clock.return_value += 59
+        assert (await manager.snapshot(paths, _USER))[1] is challenge
+        clock.return_value += 1
+        assert (await manager.snapshot(paths, _USER))[1] is None
     finally:
         await manager.close_all()

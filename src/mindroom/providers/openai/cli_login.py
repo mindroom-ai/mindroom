@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -78,7 +79,12 @@ def write_private_bytes(path: Path, payload: bytes) -> None:
     temp_path = path.with_name(f"{path.name}.tmp")
     temp_path.unlink(missing_ok=True)
     fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as temp_file:
-        temp_file.write(payload)
-    temp_path.replace(path)
+    try:
+        with os.fdopen(fd, "wb") as temp_file:
+            temp_file.write(payload)
+        temp_path.replace(path)
+    except BaseException:
+        with suppress(OSError):
+            temp_path.unlink(missing_ok=True)
+        raise
     path.chmod(0o600)

@@ -48,17 +48,17 @@ class FallbackLoginCapture:
 
 def disconnected_notice_sent(storage_root: Path, user_id: str, provider: str) -> bool:
     """Check whether this account has been notified in the current disconnected episode."""
-    return (storage_root, user_id, provider) in _notified
+    return (storage_root.resolve(), user_id, provider) in _notified
 
 
 def mark_disconnected_notice_sent(storage_root: Path, user_id: str, provider: str) -> None:
     """Suppress more notices for this account after a successful send."""
-    _notified.add((storage_root, user_id, provider))
+    _notified.add((storage_root.resolve(), user_id, provider))
 
 
 def reset_disconnected_notice(storage_root: Path, user_id: str, provider: str) -> None:
     """Let a new disconnected episode notify the user after their credentials change."""
-    _notified.discard((storage_root, user_id, provider))
+    _notified.discard((storage_root.resolve(), user_id, provider))
 
 
 def connections_model_accounts_url(runtime_paths: RuntimePaths | None) -> str | None:

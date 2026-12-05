@@ -8,7 +8,9 @@ import hashlib
 import json
 import stat
 import time
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -28,6 +30,7 @@ from mindroom.llm.request_context import bind_request_headers
 from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.native_compaction import AFTER_CHECKPOINT_KEY, after_checkpoint_state, native_compaction_route
 from mindroom.providers import registry
+from mindroom.providers.openai import cli_login
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
@@ -54,7 +57,7 @@ from tests.providers.openai_family_support import unsigned_jwt
 from tests.providers.test_openai_family_wire import _completed, _item_event, _response, _responses_reply, _text_events
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
     from openai import AsyncOpenAI
 
@@ -126,6 +129,31 @@ def test_user_auth_is_private_and_status_does_not_refresh(tmp_path: Path, monkey
     assert delete_codex_auth(home)
     assert not delete_codex_auth(home)
     assert not codex_login_status(codex_home=home).signed_in
+
+
+@pytest.mark.parametrize("operation", ["write", "replace"])
+def test_private_write_failure_preserves_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
+    auth = tmp_path / "auth.json"
+    auth.write_bytes(b"original")
+    error = OSError(f"{operation} failed")
+    fail = Mock(side_effect=error)
+    if operation == "write":
+        fdopen = cli_login.os.fdopen
+
+        @contextmanager
+        def fail_write(fd: int, mode: str) -> Iterator[Mock]:
+            with fdopen(fd, mode):
+                yield Mock(write=fail)
+
+        monkeypatch.setattr(cli_login.os, "fdopen", fail_write)
+    else:
+        monkeypatch.setattr(Path, "replace", fail)
+
+    with pytest.raises(OSError, match=f"{operation} failed") as raised:
+        cli_login.write_private_bytes(auth, b"new")
+    assert raised.value is error
+    assert auth.read_bytes() == b"original"
+    assert not auth.with_name("auth.json.tmp").exists()
 
 
 @pytest.mark.parametrize("owner_in_tokens", [False, True], ids=["top-level-owner", "token-owner"])
