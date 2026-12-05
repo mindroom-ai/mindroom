@@ -81,8 +81,10 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     for index, document in enumerate(surface.context_documents):
         documents[f"context-{index + 1}"] = document
     if surface.skill_toolkit is not None:
+        reader = build.spec.functions.get("skill")
+        can_read = reader is not None and reader.registered_toolkit is None and not reader.direct_only
         for skill in surface.skill_toolkit.skills:
-            documents[f"skill:{skill.name}"] = _skill_document(skill, surface.output_file_policy)
+            documents[f"skill:{skill.name}"] = _skill_document(skill, surface.output_file_policy, can_read=can_read)
     for index, toolkit in enumerate(build.spec.toolkits):
         if toolkit.guidance:
             documents[f"toolkit-{index + 1}"] = toolkit.guidance
@@ -90,7 +92,7 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     return documents
 
 
-def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
+def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None, *, can_read: bool) -> str:
     """Name a skill and the directory its files live in, then give its instructions.
 
     A skill in the workspace is named relative to it, where Bash starts, because a worker mounts the workspace at
@@ -104,7 +106,8 @@ def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None) -> str:
         if filenames:
             listing = ", ".join(map(repr, filenames))
             lines.append(f"{kind.capitalize()}: {listing}")
-            lines.append(f"Read with `mindroom-agent context read skill:{skill.name}/{kind}/<file>`.")
+            if can_read:
+                lines.append(f"Read with `mindroom-agent context read skill:{skill.name}/{kind}/<file>`.")
     return "\n".join([*lines, "", skill.instructions])
 
 

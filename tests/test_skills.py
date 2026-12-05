@@ -1310,6 +1310,18 @@ def test_skill_tool_normalizes_only_a_matching_prefix(tmp_path: Path, action: st
         assert "error" in _call(skills, "skill", action, "local", f"{prefix}example.txt")
 
 
+def test_context_file_selector_prefers_longest_offered_skill_name(tmp_path: Path) -> None:
+    """A slash in a skill's declared name is not part of the reference or script path."""
+    references = tmp_path / "references"
+    references.mkdir()
+    (references / "rubric.md").write_text("Review rubric.")
+    skills = {name: Skill(name, "", "", tmp_path, references=("rubric.md",)) for name in ("team", "team/review")}
+    toolkit = SkillsToolkit(skills, workspace_roots={})
+    assert toolkit.read_context_file("team/review/references/rubric.md") == "Review rubric."
+    assert toolkit.read_context_file("team/review/rubric.md") == "Review rubric."
+    assert toolkit.read_context_file("unknown/rubric.md") is None
+
+
 def test_skill_tool_treats_blank_path_as_unset_on_instructions_and_rejects_on_files(tmp_path: Path) -> None:
     """Empty/whitespace path is ignored for instructions, while blank path is rejected for reference and script."""
     storage, workspace_skills = _workspace_skills(tmp_path)

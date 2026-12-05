@@ -516,7 +516,6 @@ depends_on = [
     "mindroom.approval.tool_owners",
     "mindroom.tool_jobs.execution",
     "mindroom.tool_system.agent_tool_calls",
-    "mindroom.tool_system.tool_access",
 ]
 visibility = [
     "mindroom.agent_cli.cli_shell_agent",

@@ -273,12 +273,15 @@ class SkillsToolkit(Toolkit):
         content = self._read_listed_skill_file(skill, kind, filename)
         return json.dumps({"skill_name": skill_name, kind.path_key: filename, **content})
 
-    def read_context_file(self, skill_name: str, selector: str) -> str | None:
-        """Read one listed support file by its qualified or unambiguous bare name, on demand."""
-        if (skill := self._skills.get(skill_name)) is None:
+    def read_context_file(self, selector: str) -> str | None:
+        """Read a listed support file after the longest matching skill name in the selector."""
+        name = max((name for name in self._skills if selector.startswith(f"{name}/")), key=len, default=None)
+        if name is None:
             return None
-        directory, separator, path = selector.partition("/")
-        filename = path if separator else selector
+        skill = self._skills[name]
+        file_ref = selector[len(name) + 1 :]
+        directory, separator, path = file_ref.partition("/")
+        filename = path if separator else file_ref
         kinds = [
             kind
             for kind in (_REFERENCES, _SCRIPTS)
@@ -288,7 +291,7 @@ class SkillsToolkit(Toolkit):
             msg = f"Skill file {filename!r} is ambiguous; specify references/{filename} or scripts/{filename}"
             raise ValueError(msg)
         if not kinds:
-            msg = f"Skill {skill_name!r} has no listed reference or script {selector!r}"
+            msg = f"Skill {name!r} has no listed reference or script {file_ref!r}"
             raise ValueError(msg)
         result = self._read_listed_skill_file(skill, kinds[0], filename)
         if "error" in result:

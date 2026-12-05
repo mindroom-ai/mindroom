@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
+import nio
 import pytest
 
 from mindroom import agents
@@ -22,6 +25,7 @@ from mindroom.agent_cli.response_owner import tool_catalog
 from mindroom.agent_cli.session import CONFIG_RELOAD_CALL, CliCatalogReloadedError, CliOperationError, TurnToolRegistry
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.agent import AgentConfig
+from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.delegation.state import SubagentPersona
 from mindroom.error_handling import MinimalModeUnavailableError
 from mindroom.hooks import EnrichmentItem
@@ -33,13 +37,23 @@ from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.skills import MAX_WORKSPACE_SKILL_FILE_BYTES, Skill, SkillsToolkit
+from mindroom.tool_system.toolkits import adapt_toolkit
+from tests.access_schema_support import (
+    OBSERVER_USER_ID,
+    joined_members_response,
+    member_event,
+    refresh_memberships,
+    with_responder_access,
+)
 from tests.minimal_agent_fixtures import agent_cli_api  # noqa: F401 - pytest fixture
 from tests.test_agent_cli_authority import _catalog, _runtime_context, _turn_context
 from tests.turn_model_helpers import turn_model
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
+    from mindroom.agent_cli.turn import LiveTurnTools
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
@@ -175,7 +189,11 @@ def test_the_bootstrap_names_each_skill_and_its_document_says_where_its_files_li
         ),
     )
     toolkit = SkillsToolkit({skill.name: skill for skill in skills}, workspace_roots={})
-    build = replace(build, surface=replace(build.surface, skill_toolkit=toolkit))
+    build = replace(
+        build,
+        spec=replace(build.spec, toolkits=(*build.spec.toolkits, adapt_toolkit(toolkit))),
+        surface=replace(build.surface, skill_toolkit=toolkit),
+    )
 
     turn = minimal_turn(build, session_preamble="", transient_memory="", system_enrichment=(), transient_enrichment=())
 
@@ -220,56 +238,65 @@ async def test_context_reads_only_the_authored_builds_listed_skill_files_on_dema
     reference.write_text(text)
     (kept / "references" / "unlisted.md").touch()
 
+    async with _skill_window(build, runtime, delegation_depth=1) as (owner, window):
+
+        async def read(name: str, offset: int = 0) -> dict[str, object]:
+            return await owner.operation(
+                ContextReadOperation(operation="context.read", name=f"skill:{name}", offset=offset, limit=65536),
+                window=window,
+            )
+
+        first = await read(f"kept/{long_name}")
+        assert len(canonical_json(first).encode()) <= 65536
+        offset = first["next_offset"]
+        assert isinstance(offset, int)
+        last = await read(f"kept/references/{long_name}", offset)
+        assert f"{first['text']}{last['text']}" == text
+        assert last["next_offset"] is None
+        assert (await read("kept/references/notes.md"))["text"] == "Original notes."
+        assert (await read("kept/scripts/notes.md"))["text"] == "Script text."
+        with pytest.raises(CliOperationError, match=r"ambiguous.*references/notes\.md or scripts/notes\.md"):
+            await read("kept/notes.md")
+        with pytest.raises(CliOperationError, match="Context document is unavailable"):
+            await read("hidden/notes.md")
+        for path in ("references/unlisted.md", "references/../scripts/notes.md"):
+            with pytest.raises(CliOperationError, match="no listed reference or script"):
+                await read(f"kept/{path}")
+
+        reference.write_bytes(b"x" * (MAX_WORKSPACE_SKILL_FILE_BYTES + 1))
+        with pytest.raises(CliOperationError, match="Error reading workspace skill file"):
+            await read(f"kept/{long_name}")
+        reference.unlink()
+        reference.symlink_to(roots / "hidden" / "references" / "notes.md")
+        with pytest.raises(CliOperationError, match="Error reading workspace skill file"):
+            await read(f"kept/{long_name}")
+
+
+@asynccontextmanager
+async def _skill_window(
+    build: AgentBuild,
+    runtime: ToolRuntimeContext,
+    *,
+    delegation_depth: int = 0,
+) -> AsyncIterator[tuple[LiveTurnTools, str]]:
+    catalog = _catalog(runtime)
+    await catalog.prepare(build.spec.toolkits)
     async with response_cli_lifetime():
         owner = bind_minimal_owner(
             build,
-            _catalog(runtime),
+            catalog,
             response_context=_turn_context(),
-            context_documents=documents,
-            delegation_depth=1,
+            context_documents=minimal_context_documents(build),
+            delegation_depth=delegation_depth,
             refresh_scheduler=None,
         )
         async with owner._window("bash") as window:
-
-            async def read(name: str, offset: int = 0) -> dict[str, object]:
-                return await owner.operation(
-                    ContextReadOperation(operation="context.read", name=f"skill:{name}", offset=offset, limit=65536),
-                    window=window,
-                )
-
-            first = await read(f"kept/{long_name}")
-            assert len(canonical_json(first).encode()) <= 65536
-            offset = first["next_offset"]
-            assert isinstance(offset, int)
-            last = await read(f"kept/references/{long_name}", offset)
-            assert f"{first['text']}{last['text']}" == text
-            assert last["next_offset"] is None
-            assert (await read("kept/references/notes.md"))["text"] == "Original notes."
-            assert (await read("kept/scripts/notes.md"))["text"] == "Script text."
-            with pytest.raises(CliOperationError, match=r"ambiguous.*references/notes\.md or scripts/notes\.md"):
-                await read("kept/notes.md")
-            with pytest.raises(CliOperationError, match="Context document is unavailable"):
-                await read("hidden/notes.md")
-            for path in ("references/unlisted.md", "references/../scripts/notes.md"):
-                with pytest.raises(CliOperationError, match="no listed reference or script"):
-                    await read(f"kept/{path}")
-
-            reference.write_bytes(b"x" * (MAX_WORKSPACE_SKILL_FILE_BYTES + 1))
-            with pytest.raises(CliOperationError, match="Error reading workspace skill file"):
-                await read(f"kept/{long_name}")
-            reference.unlink()
-            reference.symlink_to(roots / "hidden" / "references" / "notes.md")
-            with pytest.raises(CliOperationError, match="Error reading workspace skill file"):
-                await read(f"kept/{long_name}")
+            yield owner, window
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("agent_cli_api")
-async def test_reload_blocks_fresh_reads_of_removed_configured_skills(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An existing Bash window can read its snapshot, but a reload fences new skill-file reads."""
+@pytest.fixture
+def configured_reference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Offer a configured skill, whose files may not exist in a worker's workspace."""
     root = tmp_path / "configured"
     skill = root / "runbook"
     (skill / "references").mkdir(parents=True)
@@ -277,38 +304,82 @@ async def test_reload_blocks_fresh_reads_of_removed_configured_skills(
     reference = skill / "references" / "notes.md"
     reference.write_text("Original notes.")
     monkeypatch.setattr("mindroom.tool_system.skills.default_skill_roots", lambda _plugins: [root])
+    return reference
 
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api")
+async def test_reload_blocks_fresh_reads_of_removed_configured_skills(
+    tmp_path: Path,
+    configured_reference: Path,
+) -> None:
+    """An existing Bash window can read its snapshot, but a reload fences new skill-file reads."""
     runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
     current = runtime.config
     runtime = replace(runtime, config_provider=lambda: current)
     build = _minimal_build(runtime, skills=("runbook",))
-    documents = minimal_context_documents(build)
-    async with response_cli_lifetime():
-        owner = bind_minimal_owner(
-            build,
-            _catalog(runtime),
-            response_context=_turn_context(),
-            context_documents=documents,
-            delegation_depth=0,
-            refresh_scheduler=None,
+    doc = ContextReadOperation(operation="context.read", name="skill:runbook")
+    support_file = ContextReadOperation(operation="context.read", name="skill:runbook/references/notes.md")
+    async with _skill_window(build, runtime) as (owner, window):
+        assert (await owner.operation(support_file, window=window))["text"] == "Original notes."
+
+        current = runtime.config.model_copy(deep=True)
+        current.agents["helper"].role = "An unrelated live edit."
+        configured_reference.write_text("Updated notes.")
+        assert (await owner.operation(support_file, window=window))["text"] == "Updated notes."
+
+        current = current.model_copy(deep=True)
+        current.agents["helper"].skills = []
+        configured_reference.write_text("Notes added after removal.")
+        assert (await owner.operation(doc, window=window))["text"] == minimal_context_documents(build)["skill:runbook"]
+        with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):
+            await owner.operation(support_file, window=window)
+        assert [call.tool_name for call in owner.control_calls] == [CONFIG_RELOAD_CALL]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api", "configured_reference")
+async def test_approval_hidden_skill_reader_does_not_read_fresh_files(tmp_path: Path) -> None:
+    """An approval rule hides the reader, not the minimal turn's instruction snapshot."""
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    runtime.config.tool_approval.rules = [ApprovalRuleConfig(match="skill", action="require_approval")]
+    build = _minimal_build(runtime, skills=("runbook",))
+    assert "skill" not in build.spec.functions
+    async with _skill_window(build, runtime) as (owner, window):
+        support_file = ContextReadOperation(operation="context.read", name="skill:runbook/notes.md")
+        with pytest.raises(CliOperationError, match="Skill file reader is unavailable"):
+            await owner.operation(support_file, window=window)
+        doc = ContextReadOperation(operation="context.read", name="skill:runbook")
+        text = (await owner.operation(doc, window=window))["text"]
+        assert isinstance(text, str)
+        assert text.endswith("Instructions.")
+        assert "mindroom-agent context read skill:runbook/" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("agent_cli_api", "configured_reference", "enforce_turn_authorization")
+async def test_membership_revocation_blocks_fresh_skill_file_reads_in_an_open_window(tmp_path: Path) -> None:
+    """Live membership is rechecked even after this window has successfully read a support file."""
+    runtime = _runtime_context(tmp_path, cli_registry=TurnToolRegistry())
+    build = _minimal_build(runtime, skills=("runbook",))
+    config = with_responder_access(runtime.config, "helper", current_room_members=True)
+    memberships = runtime.require_agent_reply_memberships()
+    client = AsyncMock()
+    client.joined_rooms.return_value = nio.JoinedRoomsResponse(rooms=[runtime.room_id])
+    client.joined_members.return_value = joined_members_response(runtime.room_id, runtime.requester_id)
+    await refresh_memberships(memberships, config, runtime.runtime_paths, client)
+
+    async with _skill_window(build, runtime) as (owner, window):
+        support_file = ContextReadOperation(operation="context.read", name="skill:runbook/notes.md")
+        assert (await owner.operation(support_file, window=window))["text"] == "Original notes."
+        assert memberships.apply_member_event(
+            config,
+            runtime.room_id,
+            member_event(runtime.requester_id, "leave", previous="join"),
+            control_user_id=OBSERVER_USER_ID,
         )
-        async with owner._window("bash") as window:
-            doc = ContextReadOperation(operation="context.read", name="skill:runbook")
-            support_file = ContextReadOperation(operation="context.read", name="skill:runbook/references/notes.md")
-            assert (await owner.operation(support_file, window=window))["text"] == "Original notes."
-
-            current = runtime.config.model_copy(deep=True)
-            current.agents["helper"].role = "An unrelated live edit."
-            reference.write_text("Updated notes.")
-            assert (await owner.operation(support_file, window=window))["text"] == "Updated notes."
-
-            current = current.model_copy(deep=True)
-            current.agents["helper"].skills = []
-            reference.write_text("Notes added after removal.")
-            assert (await owner.operation(doc, window=window))["text"] == documents["skill:runbook"]
-            with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):
-                await owner.operation(support_file, window=window)
-            assert [call.tool_name for call in owner.control_calls] == [CONFIG_RELOAD_CALL]
+        with pytest.raises(CliOperationError, match="Skill file reader is unavailable"):
+            await owner.operation(support_file, window=window)
 
 
 def test_a_catalog_runs_under_its_own_agent_s_runtime_context(tmp_path: Path) -> None:
