@@ -19,8 +19,7 @@ from mindroom.config.models import ModelConfig
 from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.health_state import EmbedderHealthRecorder
 from mindroom.embeddings.openai_embedder import OpenAIEmbedder
-from mindroom.knowledge_graph.async_support import run_on_loop
-from mindroom.knowledge_graph.store import _GraphLoop
+from mindroom.knowledge_graph.store import GraphitiStore
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.llm.request_context import bind_request_headers
@@ -229,9 +228,9 @@ async def test_finished_loop_pool_is_dropped(tmp_path: Path, server: _ModelsServ
 async def test_knowledge_graph_loop_closes_its_pool_when_it_stops(tmp_path: Path, server: _ModelsServer) -> None:
     """Stopping the knowledge graph's loop closes the model connections it opened."""
     provider = _provider(tmp_path, "openai", server.url)
-    graph = _GraphLoop()
-    await run_on_loop(graph.loop, _send(provider))
-    await graph.stop()
+    store = GraphitiStore(Config, test_runtime_paths(tmp_path), asyncio.get_running_loop())
+    await store._run(_send(provider))
+    await store.close()
     await asyncio.wait_for(server.closed.wait(), timeout=5)
 
 
