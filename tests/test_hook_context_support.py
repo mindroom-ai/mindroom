@@ -15,8 +15,10 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import HOOK_SOURCE_KEY, ORIGINAL_SENDER_KEY, ROUTER_AGENT_NAME, SOURCE_KIND_KEY
-from mindroom.hooks import EVENT_CONFIG_RELOADED, ConfigReloadedContext, HookContextSupport, HookRegistry, hook
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.context import ConfigReloadedContext, HookContextSupport
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_CONFIG_RELOADED
 from mindroom.logging_config import get_logger
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.orchestration.config_updates import ConfigUpdatePlan

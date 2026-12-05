@@ -30,7 +30,7 @@ from mindroom.history.native import restore_native_history, with_native_history
 from mindroom.history.replay import configured_replay_plan
 from mindroom.history.session_context import load_scope_session, resolve_bound_team_scope
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
-from mindroom.hooks import render_system_enrichment_block
+from mindroom.hooks.enrichment import render_system_enrichment_block
 from mindroom.llm.provider import ModelRequest, RequestOverrides
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
@@ -68,7 +68,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_calls import ApprovalCall
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import HistoryScope, ResolvedReplayPlan
-    from mindroom.hooks import EnrichmentItem
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.events import RunEvent, ToolCompleted, ToolStarted
     from mindroom.llm.runs import AnyRunRecord, RunRequirement

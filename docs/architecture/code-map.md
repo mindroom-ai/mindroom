@@ -700,8 +700,8 @@ Matrix sync callback
 | `tool_system/settings.py` | Tool settings resolution, authored override validation, and metadata and validation snapshot export |
 | `tool_system/runtime_context.py` | Shared runtime ContextVar for tool calls (including attachment scope), the identity a call runs as (`current_execution_identity`, detached and team-member scopes), and the hook bindings a turn carries |
 | `tool_system/tool_function.py` | The tool values the agent loop sees: `ToolFunction` (finished schema, the gate that says why a call waits, the stop flag, entrypoint) and the owner of how a call of it pauses, `AdaptedToolkit`, `ToolValue`, a finished tool value's text and normalized media, and `ToolOutcome`, a call's value with its stop and failure flags |
-| `tool_system/authoring.py` | The tool authoring API: `Toolkit`, `@tool`, `passthrough_tool` for authored schemas, and `current_call()` |
-| `tool_system/context_scope.py` | Active tool call, conversation, and detached-requester context scopes |
+| `tool_system/authoring.py` | The tool authoring API: `Toolkit`, `@tool`, and `passthrough_tool` for authored schemas |
+| `tool_system/context_scope.py` | Active tool call (`CurrentCall`, `current_call()`), conversation, and detached-requester context scopes |
 | `tool_system/tool_schema.py` | Derives the description and parameter schema of every tool function whose signature gives them from its docstring and annotations (with `Any` and `object` accepting any JSON value and `*args`/`**kwargs` left out of the schema), and validates a call's arguments against them |
 | `tool_system/toolkits.py` | Adapts authored toolkits and callables to `ToolFunction`, with configured filters, output files, and worker stand-ins; also provides `toolkit_functions()` and collects streamed tool results |
 | `tool_system/toolkit_connections.py` | Connects the `requires_connect` toolkits, such as Postgres, around each run that offers them, and holds the per-call toolkit lifetime (connect, owned bodies, close, retained cleanup) the script broker and MCP gateway share |

@@ -34,14 +34,9 @@ from mindroom.final_delivery import (
 )
 from mindroom.history.session_context import create_scope_session_storage, load_scope_session
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EVENT_MESSAGE_AFTER_RESPONSE,
-    EVENT_SESSION_STARTED,
-    AfterResponseContext,
-    HookRegistry,
-    SessionHookContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_MESSAGE_AFTER_RESPONSE, EVENT_SESSION_STARTED
 from mindroom.llm.messages import Message
 from mindroom.llm.runs import RunStatus, TeamRunRecord
 from mindroom.message_target import MessageTarget
@@ -97,6 +92,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.delivery_gateway import StreamingDeliveryRequest
+    from mindroom.hooks.context import AfterResponseContext, SessionHookContext
     from mindroom.response_turn import ResponseTurnContext, TurnRunState, TurnSinks
     from mindroom.session_storage.store import ConversationStore
     from mindroom.teams.envelope import TeamTurnSpec

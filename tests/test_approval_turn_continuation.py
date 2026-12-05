@@ -49,7 +49,7 @@ from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import owner_scope
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta

@@ -41,16 +41,15 @@ from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.storage import new_scope_session, read_scope_state
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import CompactionOutcome, HistoryScope
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
+from mindroom.hooks.context import (
     HookBindings,
-    HookRegistry,
     MessageEnvelope,
     ToolAfterCallContext,
     ToolBeforeCallContext,
-    hook,
 )
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.errors import _MODEL_SAFEGUARD_REFUSAL_MESSAGE, ModelSafeguardRefusal, RateLimited
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message, is_queued_notice_message, system_text
@@ -80,8 +79,9 @@ from mindroom.thread_models import resolve_thread_model_override
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.runtime import register_background_runtime
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.call_record import recording_tool_calls
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.events import FailedReply
 from mindroom.tool_system.runtime_context import member_tool_scope, require_tool_runtime_context, tool_runtime_context
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, GitHubPRScope, TurnRestrictions

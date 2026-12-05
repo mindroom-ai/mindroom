@@ -12,7 +12,7 @@ import pytest
 
 from mindroom.config.main import Config
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.tool_jobs.execution import agent_tool_middleware
 from mindroom.tool_system import authoring
 from mindroom.tool_system.invocation import ToolCall, ToolCallContext, execute_tool_call
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
     from mindroom.agent_loop.build import AgentBuild
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookRegistry
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.invocation import ToolMiddleware
     from mindroom.tool_system.tool_function import ToolOutcome

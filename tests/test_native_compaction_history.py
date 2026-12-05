@@ -54,7 +54,9 @@ from mindroom.history.types import (
     ScopeSummary,
     with_force_compaction,
 )
-from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, HookRegistry, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.errors import ModelSafeguardRefusal
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message
@@ -126,6 +128,7 @@ if TYPE_CHECKING:
         NativeHistory,
         PreparedHistoryState,
     )
+    from mindroom.hooks.context import CompactionHookContext
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import RunRecord
     from mindroom.providers.anthropic.messages import ClaudeProvider

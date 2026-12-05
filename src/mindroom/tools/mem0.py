@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mindroom.failure_text import failure_text
 from mindroom.redaction import redact_sensitive_text
-from mindroom.tool_system.authoring import Toolkit, current_call
+from mindroom.tool_system.authoring import Toolkit
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.declarations import (
     ConfigField,
     SetupType,

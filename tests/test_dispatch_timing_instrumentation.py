@@ -13,16 +13,9 @@ import pytest
 
 from mindroom import ai as ai_module
 from mindroom.config.plugin import PluginEntryConfig
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    EVENT_TOOL_ENVIRONMENT,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.runs import ToolExecution
 from mindroom.matrix.client_delivery import send_message_result
@@ -35,6 +28,8 @@ from tests.agent_tool_helpers import tool_policy
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
 
 
 def _record_timing_event(

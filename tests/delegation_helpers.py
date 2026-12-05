@@ -40,7 +40,7 @@ from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.knowledge.utils import KnowledgeAccessSupport
 from mindroom.llm.events import RunFinished
 from mindroom.llm.messages import Message as OwnedMessage
@@ -81,7 +81,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationState
     from mindroom.history.run_checkpoint import InterruptedTurn
-    from mindroom.hooks import HookRegistry
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.response_turn import CompletedApprovalRun, PausedAttempt

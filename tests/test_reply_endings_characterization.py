@@ -74,19 +74,13 @@ from mindroom.goal_mode import GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run, persist_interrupted_replay_snapshot
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.session_context import create_scope_session_storage, resolve_bound_team_scope
-from mindroom.hooks import (
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
     EVENT_MESSAGE_FINAL_RESPONSE_TRANSFORM,
     EVENT_SESSION_STARTED,
-    AfterResponseContext,
-    BeforeResponseContext,
-    CancelledResponseContext,
-    FinalResponseTransformContext,
-    HookRegistry,
-    SessionHookContext,
-    hook,
 )
 from mindroom.ingress_validation import IngressValidator
 from mindroom.llm.messages import Message, system_text
@@ -158,6 +152,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.models import MatrixDelivery
     from mindroom.history.types import HistoryScope
+    from mindroom.hooks.context import (
+        AfterResponseContext,
+        BeforeResponseContext,
+        CancelledResponseContext,
+        FinalResponseTransformContext,
+        SessionHookContext,
+    )
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.ingress_validation import _InboundEvent
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.reply_turn.request import ResponseRequest

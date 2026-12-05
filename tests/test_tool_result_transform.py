@@ -15,20 +15,22 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    HookBindings,
+    ToolAfterCallContext,
+    ToolBeforeCallContext,
+    ToolResultTransformContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.execution import _EMIT_DEPTH, _MAX_EMIT_DEPTH
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_RESULT_TRANSFORM,
-    HookBindings,
-    HookRegistry,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolResultTransformContext,
-    hook,
+    default_timeout_ms_for_event,
 )
-from mindroom.hooks.execution import _EMIT_DEPTH, _MAX_EMIT_DEPTH
-from mindroom.hooks.types import default_timeout_ms_for_event
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.media import Image
 from mindroom.mcp.errors import MCPToolCallError

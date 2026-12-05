@@ -24,17 +24,15 @@ from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import RuntimePaths, tracking_dir
 from mindroom.custom_tools.claude_agent import ClaudeAgentTools
-from mindroom.hooks import (
-    EVENT_TOOL_AFTER_CALL,
-    EVENT_TOOL_BEFORE_CALL,
-    EVENT_TOOL_ENVIRONMENT,
+from mindroom.hooks.context import (
     HookBindings,
-    HookRegistry,
     ToolAfterCallContext,
     ToolBeforeCallContext,
     ToolEnvironmentContext,
-    hook,
 )
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_AFTER_CALL, EVENT_TOOL_BEFORE_CALL, EVENT_TOOL_ENVIRONMENT
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.script_runtime import _DEFAULT_SHUTDOWN_TIMEOUT_SECONDS, ScriptRuntimeLifecycle
 from mindroom.script_runs import broker as broker_module

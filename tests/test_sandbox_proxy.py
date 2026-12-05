@@ -56,7 +56,7 @@ from mindroom.constants import (
     subprocess_path_with_prepends,
 )
 from mindroom.credentials.manager import CredentialsManager, get_runtime_credentials_manager, save_scoped_credentials
-from mindroom.hooks import HookRegistry
+from mindroom.hooks.registry import HookRegistry
 from mindroom.llm.media import Image
 from mindroom.message_target import MessageTarget
 from mindroom.runtime_env_policy import SHARED_CREDENTIALS_PATH_ENV, VENDOR_TELEMETRY_ENV_VALUES

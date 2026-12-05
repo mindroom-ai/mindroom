@@ -12,16 +12,14 @@ from typing import TYPE_CHECKING
 from mindroom.approval.events import card_approvable
 from mindroom.event_journal.approval_cards import TIMEOUT_REASON
 from mindroom.event_journal.approval_signals import DecidedCard
-from mindroom.hooks import (
-    EVENT_APPROVAL_DECIDED,
-    EVENT_APPROVAL_REQUESTED,
+from mindroom.hooks.context import (
     ApprovalDecidedContext,
     ApprovalDecisionInfo,
-    ApprovalOutcome,
     ApprovalRequestedContext,
     ApprovalRequestInfo,
-    emit,
 )
+from mindroom.hooks.execution import emit
+from mindroom.hooks.types import EVENT_APPROVAL_DECIDED, EVENT_APPROVAL_REQUESTED, ApprovalOutcome
 from mindroom.logging_config import get_logger
 
 if TYPE_CHECKING:

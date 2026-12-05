@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
     from mindroom.dispatch_handoff import DispatchEvent, DispatchPayloadMetadata
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
@@ -295,7 +295,7 @@ class ConversationResolver:
         active_follow_up: bool = False,
     ) -> MessageEnvelope:
         """Build the normalized inbound envelope consumed by message hooks from one turn's classified provenance."""
-        from mindroom.hooks import MessageEnvelope  # noqa: PLC0415
+        from mindroom.hooks.context import MessageEnvelope  # noqa: PLC0415
 
         return MessageEnvelope(
             source_event_id=event.event_id,

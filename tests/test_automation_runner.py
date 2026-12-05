@@ -16,10 +16,9 @@ import tiktoken
 
 from mindroom import background_tasks, requester_identity
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.automations import automation
 from mindroom.automations import runner as runner_module
 from mindroom.automations.builtins import resolve_automation_definition
-from mindroom.automations.registry import AutomationDefinition, compile_automations
+from mindroom.automations.registry import AutomationDefinition, automation, compile_automations
 from mindroom.automations.runner import AutomationRunner
 from mindroom.automations.steps import Ask, AutomationContext, Done
 from mindroom.automations.threads import automation_threads, automations_tracking_root

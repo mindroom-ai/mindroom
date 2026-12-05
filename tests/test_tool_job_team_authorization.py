@@ -21,7 +21,8 @@ from mindroom.delegation.lifecycle import (
     start_child_turn,
 )
 from mindroom.delegation.state import PersonaSourceKind, SubagentPersona
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, ToolBeforeCallContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.messages import Message
 from mindroom.loop_hooks import HookTurn, leader_loop_hooks
 from mindroom.teams.members import _team_member, build_team_spec, resolve_exact_team_members
@@ -80,6 +81,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import ToolBeforeCallContext
     from mindroom.llm.runs import RunRecord
     from mindroom.tool_jobs.execution import JobActor
 

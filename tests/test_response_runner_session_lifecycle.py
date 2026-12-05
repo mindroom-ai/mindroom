@@ -27,21 +27,24 @@ from mindroom.final_delivery import (
     Suppression,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    AfterResponseContext,
+    BeforeResponseContext,
+    CancelledResponseContext,
+    MessageEnvelope,
+    SessionHookContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     BUILTIN_EVENT_NAMES,
     EVENT_MESSAGE_AFTER_RESPONSE,
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_CANCELLED,
     EVENT_SESSION_STARTED,
-    AfterResponseContext,
-    BeforeResponseContext,
-    CancelledResponseContext,
-    HookRegistry,
-    MessageEnvelope,
-    SessionHookContext,
-    hook,
+    default_timeout_ms_for_event,
+    validate_event_name,
 )
-from mindroom.hooks.types import default_timeout_ms_for_event, validate_event_name
 from mindroom.llm.errors import ProviderError
 from mindroom.llm.events import ToolCompleted
 from mindroom.llm.provider import TextDelta

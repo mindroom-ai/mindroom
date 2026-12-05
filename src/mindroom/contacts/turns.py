@@ -17,7 +17,7 @@ from mindroom.contacts.parties import agent_party, party_matrix_ids, party_refer
 from mindroom.contacts.policy import NO_CONTACT_RULES, effective_rules
 from mindroom.contacts.store import agent_contacts, contact_room_ids, is_contact_room, read_contacts
 from mindroom.entity_resolution import current_entity_id, entity_identity_registry
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.requester_identity import resolve_human_requester_alias
 from mindroom.session_ids import session_in_room
 from mindroom.tool_system.plugins import config_plugins
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactParty, ContactRecord, SideName
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.tool_system.registry import ToolRegistry
 
 __all__ = [

@@ -15,7 +15,7 @@ from mindroom.config.main import Config, ConfigRuntimeValidationError, iter_conf
 from mindroom.config.models import DebugConfig, ModelConfig
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
-from mindroom.hooks import render_transient_context
+from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.providers.anthropic import messages as claude_messages

@@ -11,7 +11,7 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.final_delivery import Cancelled, Completed, FinalDeliveryOutcome
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.llm.runs import RunStatus
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget

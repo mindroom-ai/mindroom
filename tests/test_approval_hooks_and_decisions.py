@@ -26,7 +26,7 @@ from mindroom.config.main import Config
 from mindroom.event_journal import approval_calls
 from mindroom.event_journal.approval_calls import ApprovalDecision
 from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
-from mindroom.hooks import HookRegistry, HookRegistryState
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.plugin_api import (
     EVENT_APPROVAL_DECIDED,

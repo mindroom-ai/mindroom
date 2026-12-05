@@ -148,7 +148,7 @@ if TYPE_CHECKING:
         CompactionOutcome,
         PendingIdleCompaction,
     )
-    from mindroom.hooks import MessageEnvelope, ResponseDraft
+    from mindroom.hooks.context import MessageEnvelope, ResponseDraft
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.response_lifecycle import ResponseHookService
     from mindroom.response_sources import ResponseSources

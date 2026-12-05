@@ -31,7 +31,7 @@ from mindroom.embeddings.errors import EmbedderRequestError
 from mindroom.embeddings.factory import create_configured_embedder, embedder_client_signature
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.summarizer import _load_compaction_model
-from mindroom.hooks import HookBindings
+from mindroom.hooks.context import HookBindings
 from mindroom.judgment.evaluator import create_choice_evaluator, create_judgment_evaluator
 from mindroom.judgment.state import JudgmentMessage, JudgmentQuestion, JudgmentRequest, build_judgment_request
 from mindroom.knowledge.retrieval import Candidate, Selection, retrieve

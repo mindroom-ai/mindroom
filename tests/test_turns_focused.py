@@ -99,15 +99,11 @@ from mindroom.event_journal.opening import open_event_journal
 from mindroom.event_journal.store import EventJournalStore, PrincipalStore
 from mindroom.event_journal.turn_rows import TurnRecordStore
 from mindroom.execution_preparation import _build_unseen_context_messages, render_prepared_messages_text
-from mindroom.hooks import (
-    EVENT_MESSAGE_RECEIVED,
-    HookContextSupport,
-    HookRegistry,
-    HookRegistryState,
-    MessageReceivedContext,
-    hook,
-)
+from mindroom.hooks.context import HookContextSupport, MessageReceivedContext
+from mindroom.hooks.decorators import hook
 from mindroom.hooks.ingress import IngressHookRunner
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
 from mindroom.inbound_turn_normalizer import (
     InboundTurnNormalizer,
     InboundTurnNormalizerDeps,
@@ -218,7 +214,7 @@ if TYPE_CHECKING:
 
     from mindroom.coalescing.ingress_ticket import IngressTicket
     from mindroom.delivery_gateway import DeliveryGateway, EditTextRequest, SendTextRequest
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.event_info import EventInfo

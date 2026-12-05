@@ -39,7 +39,8 @@ from mindroom.constants import AI_RUN_METADATA_KEY
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.delegation.steering import MAX_STEERING_CHARS, SteeringMailbox
 from mindroom.entity_resolution import persist_offline_entity_accounts
-from mindroom.hooks import HookBindings, HookRegistryState
+from mindroom.hooks.context import HookBindings
+from mindroom.hooks.registry import HookRegistryState
 from mindroom.llm.message_meta import MessageMeta
 from mindroom.llm.messages import Message
 from mindroom.llm.request_context import bind_request_headers
@@ -75,7 +76,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import HookCallback
+    from mindroom.hooks.types import HookCallback
     from mindroom.llm.provider import TurnCompleted
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.authoring import Toolkit

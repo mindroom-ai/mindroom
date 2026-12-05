@@ -35,10 +35,7 @@ from mindroom.final_delivery import (
     Suppressed,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EnrichmentItem,
-    MessageEnvelope,
-)
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.knowledge.utils import _KnowledgeResolution
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.users import AgentMatrixUser
@@ -74,6 +71,7 @@ if TYPE_CHECKING:
     from mindroom.config.knowledge import KnowledgeBaseConfig
     from mindroom.conversation_resolver import MessageContext
     from mindroom.event_journal.store import EventJournalStore
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.inbound_turn_normalizer import DispatchPayload
     from mindroom.knowledge.read_protocol import SearchHit
     from mindroom.media_inputs import MediaInputs

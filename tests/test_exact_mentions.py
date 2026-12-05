@@ -14,16 +14,10 @@ from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.constants import EXACT_MENTIONS_KEY, ROUTER_AGENT_NAME, WAKE_MENTIONED_KEY
 from mindroom.dispatch_source import HOOK_SOURCE_KIND
-from mindroom.hooks import (
-    EVENT_AGENT_STARTED,
-    EVENT_SCHEDULE_FIRED,
-    HookContext,
-    HookContextSupport,
-    HookRegistry,
-    ScheduleFiredContext,
-)
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.context import HookContext, HookContextSupport, ScheduleFiredContext
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.hooks.sender import build_hook_message_sender
+from mindroom.hooks.types import EVENT_AGENT_STARTED, EVENT_SCHEDULE_FIRED
 from mindroom.logging_config import get_logger
 from mindroom.matrix.identity import MatrixID
 from mindroom.matrix.large_messages import prepare_large_message

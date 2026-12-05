@@ -18,18 +18,16 @@ from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.request_messages import scope_history_messages
 from mindroom.history.run_visibility import replays_in_scope
 from mindroom.history.storage import remove_history_of_redacted_events
-from mindroom.hooks import (
+from mindroom.hooks.context import ToolAfterCallContext, ToolBeforeCallContext, ToolEnvironmentContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.types import (
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_REACTION_RECEIVED,
     EVENT_TOOL_AFTER_CALL,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TURN_ENDED,
-    ToolAfterCallContext,
-    ToolBeforeCallContext,
-    ToolEnvironmentContext,
     TurnOutcome,
-    hook,
 )
 from mindroom.llm.runs import RunRecord, RunStatus
 from mindroom.matrix.event_types import WORKFLOW_RUN_CONTENT_KEY
@@ -64,7 +62,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from mindroom.config.models import ToolDeferMode
-    from mindroom.hooks import BeforeResponseContext, ReactionReceivedContext
+    from mindroom.hooks.context import BeforeResponseContext, ReactionReceivedContext
     from mindroom.reply_turn.request import ResponseRequest
     from tests.test_reply_endings_characterization import _Turn
     from tests.test_workflow_local_integration import LocalWorkflowStack

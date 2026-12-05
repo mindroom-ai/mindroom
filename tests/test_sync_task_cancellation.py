@@ -43,7 +43,7 @@ from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.email_invites import store as email_invite_store
 from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
-from mindroom.hooks import HookRegistry, HookRegistryState
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.integrations import bind_integrations
 from mindroom.journal_dispatch import JournalDispatcher
 from mindroom.matrix.client_session import MindRoomAsyncClient

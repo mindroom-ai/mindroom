@@ -15,14 +15,9 @@ import pytest
 from structlog.testing import capture_logs
 
 from mindroom.contacts.parties import remote_party
-from mindroom.hooks import (
-    EVENT_MESSAGE_RECEIVED,
-    EVENT_REACTION_RECEIVED,
-    HookRegistry,
-    MessageReceivedContext,
-    ReactionReceivedContext,
-    hook,
-)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED, EVENT_REACTION_RECEIVED
 from tests.bot_helpers import _hook_plugin, _room_file_event, dispatch_reaction_durably
 from tests.conftest import drain_coalescing, install_generate_response_mock
 from tests.contacts.test_admission import ADMIN, CAROL, CONTACT_ROOM, _agent, _contact, _event, _setup
@@ -43,6 +38,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks.context import MessageReceivedContext, ReactionReceivedContext
 
 RUN, REFUSED, IGNORED = "run", "refused", "ignored"
 PATHS = ("edit", "message hook post", "media", "reaction hook post")

@@ -17,7 +17,7 @@ from mindroom.delivery_gateway import SendTextRequest
 from mindroom.dispatch_handoff import PreparedIngress
 from mindroom.dispatch_source import INTERACTIVE_SELECTION_SOURCE_KIND, MESSAGE_SOURCE_KIND
 from mindroom.error_handling import log_reply_error
-from mindroom.hooks import MessageEnvelope
+from mindroom.hooks.context import MessageEnvelope
 from mindroom.inbound_turn_normalizer import DispatchPayloadWithAttachmentsRequest
 from mindroom.matrix.member_display_names import room_member_display_names
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT

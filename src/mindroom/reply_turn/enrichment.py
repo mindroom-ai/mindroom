@@ -15,7 +15,8 @@ from mindroom.constants import (
 from mindroom.contacts.turns import contact_room
 from mindroom.entity_resolution import entity_identity_registry
 from mindroom.history.interrupted_replay import render_stopped_attempt
-from mindroom.hooks import EnrichmentItem, render_enrichment_block
+from mindroom.hooks.enrichment import render_enrichment_block
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.managed_room_notice import join_names, responder_display_names
 from mindroom.matrix.client_visible_messages import replace_visible_message
 from mindroom.matrix.member_display_names import room_member_display_names
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.matrix.identity import MatrixID
     from mindroom.message_target import MessageTarget

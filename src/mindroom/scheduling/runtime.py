@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.event_journal.scheduled_approvals import ScheduledApprovalArmState
-    from mindroom.hooks import HookRegistryLifetime
+    from mindroom.hooks.registry import HookRegistryLifetime
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
 

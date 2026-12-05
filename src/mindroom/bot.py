@@ -24,17 +24,10 @@ from mindroom.email_invites.receiver import register_email_invite_receiver, revo
 from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.legacy_ledger import legacy_responses_file_path
 from mindroom.event_journal.models import AdmissionResult, EventClass, EventKind, InboundEvent
-from mindroom.hooks import (
-    EVENT_AGENT_STARTED,
-    EVENT_AGENT_STOPPED,
-    EVENT_BOT_READY,
-    AgentLifecycleContext,
-    HookContextSupport,
-    HookRegistry,
-    HookRegistryLifetime,
-    emit,
-)
+from mindroom.hooks.context import AgentLifecycleContext, HookContextSupport
+from mindroom.hooks.execution import emit
 from mindroom.hooks.ingress import IngressHookRunner
+from mindroom.hooks.types import EVENT_AGENT_STARTED, EVENT_AGENT_STOPPED, EVENT_BOT_READY
 from mindroom.integrations import reply_mirror_for
 from mindroom.matrix.decrypt_diagnostics import DecryptionDiagnostics
 from mindroom.matrix.durable_ingestion import run_ingestion_pump
@@ -151,6 +144,7 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import EndedApproval
     from mindroom.event_journal.models import AdmissionFacts, IngestionRecordAdmission
     from mindroom.event_journal.store import PrincipalStore
+    from mindroom.hooks.registry import HookRegistry, HookRegistryLifetime
     from mindroom.matrix.identity import MatrixID
     from mindroom.matrix.media import MatrixMediaEvent
     from mindroom.room_settings import RoomSetting

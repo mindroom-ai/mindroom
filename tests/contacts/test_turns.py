@@ -51,21 +51,23 @@ from mindroom.dispatch_source import MESSAGE_SOURCE_KIND, SILENT_SCHEDULE_SOURCE
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import EventClass, EventKind, InboundEvent
 from mindroom.final_delivery import Failed, FailureCause, Suppressed, Suppression
-from mindroom.hooks import (
+from mindroom.hooks.context import (
+    BeforeResponseContext,
+    MessageEnvelope,
+    MessageReceivedContext,
+    ReactionReceivedContext,
+    ResponseDraft,
+    ToolBeforeCallContext,
+)
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.enrichment import render_system_enrichment_block
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import (
     EVENT_MESSAGE_BEFORE_RESPONSE,
     EVENT_MESSAGE_RECEIVED,
     EVENT_REACTION_RECEIVED,
     EVENT_TOOL_BEFORE_CALL,
-    BeforeResponseContext,
-    HookRegistry,
-    MessageEnvelope,
-    MessageReceivedContext,
-    ReactionReceivedContext,
-    ToolBeforeCallContext,
-    hook,
-    render_system_enrichment_block,
 )
-from mindroom.hooks.context import ResponseDraft
 from mindroom.llm.media import Audio
 from mindroom.logging_config import get_logger
 from mindroom.matrix.guarded_rooms import guarded_room, send_refused
@@ -123,7 +125,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.contacts.store import ContactStatus
     from mindroom.final_delivery import FinalDeliveryOutcome
-    from mindroom.hooks import EnrichmentItem
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.response_turn import ResponseTurnContext
 
 CAROL = "@carol:localhost"

@@ -53,7 +53,10 @@ from mindroom.custom_tools.sleep import SleepTools
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.tool_output_lookup import bind_tool_output_reader
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TOOL_BEFORE_CALL, HookBindings, HookRegistry, ToolBeforeCallContext, hook
+from mindroom.hooks.context import HookBindings, ToolBeforeCallContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_CALL
 from mindroom.llm.media import Image
 from mindroom.llm.messages import Message
 from mindroom.redaction import REDACTED
@@ -66,7 +69,8 @@ from mindroom.tool_jobs.execution import with_job_admission
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_system.agent_tool_calls import DeferredAgentToolkit
-from mindroom.tool_system.authoring import Toolkit, current_call, passthrough_tool
+from mindroom.tool_system.authoring import Toolkit, passthrough_tool
+from mindroom.tool_system.context_scope import current_call
 from mindroom.tool_system.output_files import ToolOutputFilePolicy
 from mindroom.tool_system.owner_tools import tool_output_offer
 from mindroom.tool_system.progress import report_tool_progress
@@ -2400,7 +2404,8 @@ async def test_minimal_bash_delivers_cli_media_on_nonzero_exit_and_drops_when_wi
 ) -> None:
     """Minimal bash delivers inner CLI media to the model on non-zero exit and drops it when withheld."""
     from mindroom.agent_loop.tools import tool_result_message  # noqa: PLC0415
-    from mindroom.hooks import EVENT_TOOL_RESULT_TRANSFORM, ToolResultTransformContext  # noqa: PLC0415
+    from mindroom.hooks.context import ToolResultTransformContext  # noqa: PLC0415
+    from mindroom.hooks.types import EVENT_TOOL_RESULT_TRANSFORM  # noqa: PLC0415
     from mindroom.llm.runs import ToolExecution  # noqa: PLC0415
 
     async def produce() -> ToolValue:

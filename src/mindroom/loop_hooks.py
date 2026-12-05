@@ -41,7 +41,9 @@ from mindroom.history.native_compaction_hook import native_compaction_after_turn
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBatchCall, ToolBeforeBatchContext, emit_tool_before_batch
+from mindroom.hooks.context import ToolBatchCall, ToolBeforeBatchContext
+from mindroom.hooks.execution import emit_tool_before_batch
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory.entrypoint_snapshots import stamp_entrypoint_snapshot
@@ -80,7 +82,7 @@ if TYPE_CHECKING:
         ResolvedHistorySettings,
         ResolvedReplayPlan,
     )
-    from mindroom.hooks import HookRegistry
+    from mindroom.hooks.registry import HookRegistry
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, ModelSelected, StopReason
     from mindroom.participation import ParticipationGate

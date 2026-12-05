@@ -38,8 +38,9 @@ from mindroom.history.run_checkpoint import (
 )
 from mindroom.history.storage import new_scope_session, remove_history_of_redacted_events
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBeforeBatchContext, hook
+from mindroom.hooks.decorators import hook
 from mindroom.hooks.enrichment import continuation_notice_message
+from mindroom.hooks.types import EVENT_TOOL_BEFORE_BATCH
 from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message, is_continuation_notice
 from mindroom.llm.provider import TextDelta, ToolCallReady, TurnCompleted, UsageReported
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import LoopState, TextContinuation
+    from mindroom.hooks.context import ToolBeforeBatchContext
     from mindroom.llm.provider import ModelRequest
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.session_storage.store import ConversationStore

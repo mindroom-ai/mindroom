@@ -26,8 +26,10 @@ from mindroom.dispatch_replay_guard import has_newer_unresponded_in_thread
 from mindroom.dispatch_source import TRUSTED_INTERNAL_RELAY_SOURCE_KIND
 from mindroom.entity_resolution import current_entity_id
 from mindroom.event_journal.models import SemanticConsumer
-from mindroom.hooks import EVENT_REACTION_RECEIVED, HookRegistry, HookRegistryState, ReactionReceivedContext, hook
-from mindroom.hooks.context import HookContextSupport
+from mindroom.hooks.context import HookContextSupport, ReactionReceivedContext
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
+from mindroom.hooks.types import EVENT_REACTION_RECEIVED
 from mindroom.ingress_validation import IngressValidator, IngressValidatorDeps
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage

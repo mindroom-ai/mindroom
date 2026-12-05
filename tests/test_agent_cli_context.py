@@ -14,7 +14,7 @@ from mindroom.agent_cli.response_owner import tool_catalog
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.agent import AgentConfig
 from mindroom.error_handling import MinimalModeUnavailableError
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.knowledge.search import KnowledgeSourceDescription
 from mindroom.llm.messages import system_text
 from mindroom.run_storage import RunStorage

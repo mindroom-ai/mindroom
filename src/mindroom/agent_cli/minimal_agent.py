@@ -19,7 +19,11 @@ from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import join_sections
 from mindroom.error_handling import MinimalModeUnavailableError, minimal_mode_failure_message
 from mindroom.failure_text import failure_text
-from mindroom.hooks import render_enrichment_block, render_system_enrichment_block, render_transient_context
+from mindroom.hooks.enrichment import (
+    render_enrichment_block,
+    render_system_enrichment_block,
+    render_transient_context,
+)
 from mindroom.llm.messages import Message, system_text
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
 from mindroom.tool_system.context_scope import get_detached_requester_context, get_tool_runtime_context
@@ -34,7 +38,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.model_loop import LoopHooks
     from mindroom.agent_loop.spec import AgentSpec, RunContext
     from mindroom.delegation.state import ChildResponseRunner
-    from mindroom.hooks import EnrichmentItem
+    from mindroom.hooks.types import EnrichmentItem
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.llm.runs import RunRecord
     from mindroom.response_turn import ResponseTurnContext

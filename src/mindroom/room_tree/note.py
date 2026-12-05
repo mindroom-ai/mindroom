@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindroom.constants import MATRIX_MESSAGE_TARGET_ENRICHMENT_KEY
 from mindroom.custom_tools.attachment_helpers import room_access_allowed
-from mindroom.hooks import EnrichmentItem
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_room_admin import names_canonical_parent
 

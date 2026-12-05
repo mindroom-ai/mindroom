@@ -22,7 +22,9 @@ from mindroom.constants import (
 )
 from mindroom.conversation_resolver import MessageContext
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
-from mindroom.hooks import EVENT_MESSAGE_ENRICH, EnrichmentItem, HookRegistry, MessageEnrichContext, hook
+from mindroom.hooks.decorators import hook
+from mindroom.hooks.registry import HookRegistry
+from mindroom.hooks.types import EVENT_MESSAGE_ENRICH, EnrichmentItem
 from mindroom.inbound_turn_normalizer import DispatchPayload
 from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 from mindroom.matrix.thread_history_result import ThreadHistoryResult
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.dispatch_handoff import MediaDispatchEvent
+    from mindroom.hooks.context import MessageEnrichContext
     from mindroom.message_target import MessageTarget
 
 

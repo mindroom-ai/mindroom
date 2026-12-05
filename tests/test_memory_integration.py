@@ -20,7 +20,7 @@ from mindroom.delegation.personas import _inline_persona
 from mindroom.dispatch_source import ScheduledHistoryBudget
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope, ScopeSummary
-from mindroom.hooks import render_transient_context
+from mindroom.hooks.enrichment import render_transient_context
 from mindroom.llm.prompt_cache import PromptCachePolicy
 from mindroom.memory.entrypoint_snapshots import ConversationRef, entrypoint_snapshot_path
 from mindroom.memory.functions import MemoryPromptParts, search_agent_memories

@@ -33,8 +33,8 @@ from mindroom.constants import (
     SOURCE_KIND_KEY,
 )
 from mindroom.event_journal.models import EventClass
-from mindroom.hooks import HookContextSupport, HookRegistry
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.context import HookContextSupport
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.logging_config import get_logger
 from mindroom.matrix.journal_ingress import ingestion_timeline_views
 from mindroom.matrix.users import AgentMatrixUser

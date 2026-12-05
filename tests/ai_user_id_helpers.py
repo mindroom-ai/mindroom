@@ -28,12 +28,9 @@ from mindroom.event_journal.identity import journal_principal_id
 from mindroom.event_journal.store import EventJournalStore
 from mindroom.history.session_context import resolve_bound_team_scope
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    HookContextSupport,
-    HookRegistry,
-)
+from mindroom.hooks.context import HookContextSupport
 from mindroom.hooks.ingress import IngressHookRunner
-from mindroom.hooks.registry import HookRegistryState
+from mindroom.hooks.registry import HookRegistry, HookRegistryState
 from mindroom.knowledge.utils import KnowledgeAvailabilityDetail, _KnowledgeResolution
 from mindroom.logging_config import get_logger
 from mindroom.matrix.client_delivery import DeliveredMatrixEvent

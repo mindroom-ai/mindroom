@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from mindroom.automations import Ask, AutomationContext, automation
 from mindroom.automations.builtins import _BUILTIN_AUTOMATION_DEFINITIONS, resolve_automation_definition
 from mindroom.automations.registry import (
     AutomationCatalog,
+    automation,
     automation_reference_errors,
     compile_automations,
     iter_module_automations,
@@ -25,6 +25,8 @@ from mindroom.config.plugin import PluginEntryConfig
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from mindroom.automations.steps import Ask, AutomationContext
 
 
 class _Plugin:

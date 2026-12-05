@@ -25,9 +25,7 @@ from mindroom.dispatch_source import (
     VOICE_SOURCE_KIND,
 )
 from mindroom.history.types import HistoryScope
-from mindroom.hooks import (
-    EnrichmentItem,
-)
+from mindroom.hooks.types import EnrichmentItem
 from mindroom.inbound_turn_normalizer import (
     DispatchPayload,
     DispatchPayloadWithAttachmentsRequest,

@@ -247,7 +247,7 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.bot_runtime_view import BotRuntimeView
     from mindroom.event_journal.store import PrincipalStore
-    from mindroom.hooks import MessageEnvelope
+    from mindroom.hooks.context import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.reply_scope import ReplyRuntime, SpanHandle
     from mindroom.response_lifecycle import ResponseLifecycle

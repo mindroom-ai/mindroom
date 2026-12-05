@@ -33,7 +33,9 @@ from mindroom.history.types import (
     owner_scope,
     replayed_summary_text,
 )
-from mindroom.hooks import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE, CompactionHookContext, TranscriptLine, emit
+from mindroom.hooks.context import CompactionHookContext, TranscriptLine
+from mindroom.hooks.execution import emit
+from mindroom.hooks.types import EVENT_COMPACTION_AFTER, EVENT_COMPACTION_BEFORE
 from mindroom.llm.runs import RunRecord
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.lanes import run_session_storage_operation
