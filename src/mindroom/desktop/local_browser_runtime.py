@@ -354,7 +354,6 @@ async def install_browser_page_guards(
         return
     session: CDPSession = await new_cdp_session(page)
     try:
-        await _block_workers_in_current_documents(page, session)
         if intercept_redirects:
             session.on(
                 "Fetch.requestPaused",
@@ -374,6 +373,8 @@ async def install_browser_page_guards(
                 {"patterns": [{"urlPattern": "*", "requestStage": "Request"}], "handleAuthRequests": False},
             )
         await session.send("Network.setBypassServiceWorker", {"bypass": True})
+        # Arm request checks first so a slow frame cannot delay them.
+        await _block_workers_in_current_documents(page, session)
     except BaseException:
         with suppress(Exception):
             await session.detach()

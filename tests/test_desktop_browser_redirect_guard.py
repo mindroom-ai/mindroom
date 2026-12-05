@@ -108,6 +108,19 @@ _POPUP_WORKER_STATE_JS = """async () => {
   return {registered, sharedWorker: typeof SharedWorker};
 }"""
 
+_RESTORE_WORKERS_JS = """() => {
+  const result = [];
+  try {
+    Object.defineProperty(ServiceWorkerContainer.prototype, "register", { value: () => Promise.resolve() });
+    result.push("redefined");
+  } catch {
+    result.push("locked");
+  }
+  globalThis.SharedWorker = function SharedWorker() {};
+  result.push(typeof SharedWorker);
+  return result;
+}"""
+
 
 def _chromium_args(*extra: str) -> tuple[str, ...]:
     # No proxy, so a host HTTP(S)_PROXY cannot intercept the mapped test hostname.
@@ -212,9 +225,13 @@ async def test_page_guard_cdp_session_is_detached_unless_it_intercepts(
             await install_browser_page_guards(page, intercept_redirects=intercept_redirects)
     assert session.detach.await_count == int(detached)
     # The main frame is reached through the page session; child frames through Playwright.
-    frame.evaluate.assert_awaited_once()
     main_frame.evaluate.assert_not_awaited()
-    session.send.assert_any_await("Runtime.evaluate", {"expression": BROWSER_WORKER_BLOCK_SCRIPT})
+    if fail_on is None:
+        frame.evaluate.assert_awaited_once()
+        session.send.assert_any_await("Runtime.evaluate", {"expression": BROWSER_WORKER_BLOCK_SCRIPT})
+    else:
+        # Request checks are armed before the bounded document pass, so a failed setup never reaches it.
+        frame.evaluate.assert_not_awaited()
     if intercept_redirects and fail_on is None:
         session.send.assert_any_await("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
 
@@ -472,6 +489,8 @@ async def test_cdp_adopted_popup_cannot_start_workers_in_its_current_document(
                 # Running the block again on the same document keeps it and does not throw.
                 await popup.evaluate(BROWSER_WORKER_BLOCK_SCRIPT)
                 assert await popup.evaluate(_POPUP_WORKER_STATE_JS) == blocked
+                # Page scripts can neither redefine nor overwrite the blocked APIs.
+                assert await popup.evaluate(_RESTORE_WORKERS_JS) == ["locked", "undefined"]
                 # Control: the unguarded user tab on the same origin can still use both worker kinds.
                 assert await user_page.evaluate(_POPUP_WORKER_STATE_JS) == {
                     "registered": "resolved",

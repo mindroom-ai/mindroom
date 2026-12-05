@@ -39,7 +39,8 @@ _WS_BLOCKED_CLOSE_REASON = "Destination blocked"
 # non-configurable so page scripts cannot restore them, and a second run on the same document is a no-op.
 BROWSER_WORKER_BLOCK_SCRIPT = """(() => {
   const define = (target, name, descriptor) => {
-    try { Object.defineProperty(target, name, descriptor); } catch {}
+    const locked = "value" in descriptor ? { ...descriptor, writable: false } : descriptor;
+    try { Object.defineProperty(target, name, { ...locked, configurable: false }); } catch {}
   };
   const container = globalThis.ServiceWorkerContainer && ServiceWorkerContainer.prototype;
   if (container) {
