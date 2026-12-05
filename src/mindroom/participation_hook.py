@@ -126,14 +126,14 @@ def _used(names: Sequence[object]) -> str:
     return f"[used tools: {', '.join(name for name in names if isinstance(name, str))}]"
 
 
-def _external_decision_messages(messages: Sequence[Message]) -> tuple[JudgmentMessage, ...] | str:
-    """Project room text with tool calls and files as placeholders, or say why the reply model must judge."""
+def _external_decision_messages(messages: Sequence[Message]) -> tuple[tuple[JudgmentMessage, ...] | str, bool]:
+    """Return judge-safe text or why it cannot be sent, and whether compaction hid the last assistant reply."""
     conversation: list[Message] = []
-    compacted_without_assistant_reply = False
+    post_compaction_start: int | None = None
     for message in messages:
         # A compaction summary may retell tool results. Only the reply model can use it to tell what was already said.
         if is_compaction_summary(message):
-            compacted_without_assistant_reply = True
+            post_compaction_start = len(conversation)
             continue
         if (
             message.role not in {"user", "assistant"}
@@ -147,16 +147,18 @@ def _external_decision_messages(messages: Sequence[Message]) -> tuple[JudgmentMe
         spoken = spoken_message(message)
         conversation.append(spoken)
         if spoken.role == "assistant":
-            compacted_without_assistant_reply = False
-    if compacted_without_assistant_reply:
-        return "compacted_history"
+            post_compaction_start = None
+    if post_compaction_start is not None:
+        # If the reply model cannot decide, the judge needs real messages after the last summary, not stale ones.
+        conversation = conversation[post_compaction_start:]
     # The judge reads the last eight messages, counting a run of agent messages, such as one reply's tool calls, as one.
     starts = [
         index
         for index, message in enumerate(conversation)
         if index == 0 or message.role == "user" or conversation[index - 1].role == "user"
     ]
-    return _project_external_decision_messages(conversation[starts[-8] if len(starts) >= 8 else 0 :])
+    projected = _project_external_decision_messages(conversation[starts[-8] if len(starts) >= 8 else 0 :])
+    return projected, post_compaction_start is not None
 
 
 def _project_external_decision_messages(conversation: Sequence[Message]) -> tuple[JudgmentMessage, ...] | str:
@@ -213,15 +215,34 @@ async def _request_decision(
     if gate.is_enabled is not None and not gate.is_enabled():
         return ParticipationDecision(action="error", reason="participation_disabled")
     fallback = "no_judgment_backend"
-    if gate.decider is not None:
-        conversation = _external_decision_messages(state.messages)
-        outcome = conversation if isinstance(conversation, str) else await gate.decider(conversation)
-        if isinstance(outcome, ParticipationDecision):
-            logger.info("Participation judged", judge="decisions")
-            return outcome
-        fallback = outcome
+    compacted_conversation: tuple[JudgmentMessage, ...] = ()
+    decider = gate.decider
+    if decider is not None:
+        conversation, compacted_without_assistant_reply = _external_decision_messages(state.messages)
+        if isinstance(conversation, str):
+            fallback = conversation
+        elif compacted_without_assistant_reply:
+            fallback = "compacted_history"
+            compacted_conversation = conversation
+        else:
+            outcome = await decider(conversation)
+            if isinstance(outcome, ParticipationDecision):
+                logger.info("Participation judged", judge="decisions")
+                return outcome
+            fallback = outcome
     logger.info("Participation judged", judge="reply_model", fallback=fallback)
-    return await _reply_model_decision(model, gate, state, judgment_model)
+    decision = await _reply_model_decision(model, gate, state, judgment_model)
+    if (
+        decider is not None
+        and compacted_conversation
+        and decision.action == "error"
+        and decision.reason != "policy_blocked"
+    ):
+        outcome = await decider(compacted_conversation)
+        if isinstance(outcome, ParticipationDecision):
+            logger.info("Participation judged", judge="decisions", fallback=decision.reason)
+            return outcome
+    return decision
 
 
 async def _reply_model_decision(

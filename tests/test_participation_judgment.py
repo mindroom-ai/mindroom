@@ -15,7 +15,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
-from mindroom.ai_policy import agent_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, agent_ai_policy_scope
 from mindroom.attachments.storage import (
     AttachmentRecord,
     format_attachment_annotation,
@@ -852,6 +852,93 @@ async def test_compaction_without_a_new_assistant_reply_falls_back_to_the_reply_
     assert any(message.content == summary.content for message in model.requests[0].messages)
     judged = [entry for entry in logs if entry["event"] == "Participation judged"]
     assert [(entry["judge"], entry["fallback"]) for entry in judged] == [("reply_model", "compacted_history")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_blocked", [False, True], ids=["provider-rejected", "policy-denied"])
+async def test_compaction_can_retry_a_failed_check_with_the_external_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    policy_blocked: bool,
+) -> None:
+    """A provider that cannot disable tools can still reply after compaction, but a policy denial stays final."""
+    gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.9)
+    error = (
+        AIPolicyError("chat", "reply model", {"cloud"}, frozenset({"local"}), None)
+        if policy_blocked
+        else ValueError("This provider does not support tool_choice=none.")
+    )
+
+    async def reject_check() -> None:
+        raise error
+
+    summary = "The assistant found a copy of the handbook."
+    messages = [
+        Message(role="assistant", content="I'll look for a copy."),
+        compaction_summary_message(summary, run_local=False),
+        Message(role="user", content=_msg("@alice:example.org", "Where did you find it?")),
+    ]
+    model = ScriptedModel([[Await(reject_check)], answer("On the wiki.")])
+
+    with capture_logs() as logs:
+        record = await _reply(model, gate, messages)
+
+    assert model.requests[0].tool_choice == "none"
+    judged = [(entry["judge"], entry["fallback"]) for entry in logs if entry["event"] == "Participation judged"]
+    if policy_blocked:
+        assert not record.content
+        assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
+        assert len(model.requests) == 1
+        assert posted == []
+        assert judged == [("reply_model", "compacted_history")]
+    else:
+        assert record.content == "On the wiki."
+        assert gate.decision == ParticipationDecision(
+            action="respond",
+            reason="judgment_backend=openai_decisions;decision=True",
+        )
+        assert len(model.requests) == 2
+        [wire] = posted
+        assert summary not in json.dumps(wire)
+        assert [message["content"] for message in wire["input"]] == [
+            'user: <msg from="speaker_1"><![CDATA[Where did you find it?]]></msg>',
+        ]
+        assert judged == [("reply_model", "compacted_history"), ("decisions", "decision_failed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "fallback"),
+    [
+        (None, "compacted_history"),
+        ([{"type": "text", "text": "Can you find it?"}], "unreadable_content"),
+        ("Please check [Inline file attachment omitted] handbook.pdf", "unreadable_reference"),
+    ],
+)
+async def test_compaction_does_not_retry_with_empty_or_unreadable_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str | list[dict[str, str]] | None,
+    fallback: str,
+) -> None:
+    """Without readable conversation after compaction, a failed reply-model check is final."""
+    gate, _ids, posted = _decisions(tmp_path, monkeypatch, 0.9)
+    messages = [
+        Message(role="assistant", content="I'll look for the handbook."),
+        compaction_summary_message("The assistant started looking.", run_local=False),
+    ]
+    if content is not None:
+        messages.append(Message(role="user", content=content))
+
+    with capture_logs() as logs:
+        record = await _reply(ScriptedModel([[Await(_fail_judge)]]), gate, messages)
+
+    assert not record.content
+    assert gate.decision == ParticipationDecision(action="error", reason="decision_failed")
+    assert posted == []
+    judged = [(entry["judge"], entry["fallback"]) for entry in logs if entry["event"] == "Participation judged"]
+    assert judged == [("reply_model", fallback)]
 
 
 @pytest.mark.asyncio
