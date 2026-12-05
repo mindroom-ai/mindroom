@@ -2726,6 +2726,36 @@ class TestFilesystemToolsFileAccess:
         assert not workspace_file.exists()
         assert home_file.read_text() == "home content\n"
 
+    def test_unrestricted_ls_escapes_leading_tilde_entries_in_base_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Unrestricted ls() prefixes ./ onto ~ entries in base_dir so follow-up calls stay in base_dir."""
+        base_dir = tmp_path / "base"
+        tmp_home = tmp_path / "home"
+        (base_dir / "~").mkdir(parents=True)
+        (base_dir / "sub").mkdir()
+        tmp_home.mkdir()
+        (base_dir / "~" / "workspace_only.txt").write_text("workspace tilde\n")
+        (base_dir / "~draft.txt").write_text("draft body\n")
+        (base_dir / "readme.md").write_text("readme\n")
+        (base_dir / "sub" / "~child.txt").write_text("child\n")
+        (tmp_home / "home_only.txt").write_text("real home\n")
+        monkeypatch.setenv("HOME", str(tmp_home))
+
+        unrestricted = FilesystemTools(base_dir=str(base_dir), file_access="unrestricted")
+        root_listing = unrestricted.ls().splitlines()
+        assert root_listing == ["readme.md", "sub/", "./~/", "./~draft.txt"]
+        assert unrestricted.ls(".") == "\n".join(root_listing)
+        assert unrestricted.ls("sub") == "~child.txt"
+        assert unrestricted.ls("./~/") == "workspace_only.txt"
+        assert "workspace tilde" in unrestricted.read_file("./~/workspace_only.txt")
+        assert "draft body" in unrestricted.read_file("./~draft.txt")
+
+        workspace_tools = FilesystemTools(base_dir=str(base_dir), file_access="workspace")
+        assert workspace_tools.ls().splitlines() == ["readme.md", "sub/", "~/", "~draft.txt"]
+
     @pytest.mark.parametrize("ripgrep", [True, False], ids=["ripgrep", "python"])
     def test_workspace_mode_does_not_escape_via_tilde(
         self,

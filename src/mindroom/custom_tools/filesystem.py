@@ -686,13 +686,18 @@ def _pagination_hint(start: int, end: int, total: int) -> str:
     return ""
 
 
-def _list_directory(target: Path, limit: int) -> str:
+def _list_directory(target: Path, limit: int, *, escape_leading_tilde: bool = False) -> str:
     """List directory contents with directory indicators."""
     entries: list[str] = []
     try:
         for item in sorted(target.iterdir(), key=lambda p: p.name.lower()):
-            name = (spelled_output_path(item) or item.name) + ("/" if item.is_dir() else "")
-            entries.append(name)
+            if (spelled := spelled_output_path(item)) is not None:
+                name = spelled
+            elif escape_leading_tilde and item.name.startswith("~"):
+                name = f"./{item.name}"
+            else:
+                name = item.name
+            entries.append(name + ("/" if item.is_dir() else ""))
             if len(entries) > limit:
                 break
     except OSError as e:
@@ -1199,7 +1204,11 @@ class FilesystemTools(Toolkit):
         if limit < 1:
             return "Error: limit must be >= 1."
 
-        return _list_directory(target, limit)
+        return _list_directory(
+            target,
+            limit,
+            escape_leading_tilde=not self.restrict_to_base_dir and target == self.base_dir,
+        )
 
 
 # ── Grep helpers ────────────────────────────────────────────────────
