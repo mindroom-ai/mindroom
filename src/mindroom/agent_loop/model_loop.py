@@ -97,15 +97,21 @@ class ModelCallBudget:
         """Whether starting another request would exceed the turn's limit."""
         return self.limit is not None and self.started >= self.limit
 
+    def start_request(self) -> int:
+        """Charge a logical request before dispatch and return the new total."""
+        self.started += 1
+        return self.started
+
     @property
     def stops_response(self) -> bool:
         """Whether a caller stop, rather than the loop's tool guard, ends the response itself."""
         return self.stop_reason in ("max_model_calls", "interrupted")
 
-    def stop_if_exhausted(self) -> bool:
-        """Record why a retry or continuation cannot start, preserving any earlier stop."""
+    def stop_if_exhausted(self, *, entity: str | None) -> bool:
+        """Report once when the budget prevents another request, preserving any earlier caller stop."""
         if not self.stops_response and self.exhausted:
             self.stop_reason = "max_model_calls"
+            logger.warning("model_call_limit_reached", entity=entity, budget=self.limit, calls=self.started)
         return self.stops_response
 
 
@@ -523,6 +529,10 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
                 budget=state.max_tool_calls_per_turn,
                 model_requests=state.request_index,
             )
+        elif limit == "max_model_calls":
+            budget = state.model_call_budget
+            assert budget is not None
+            budget.stop_if_exhausted(entity=_entity(state.record))
         return EndRun(limit)
     for hook in hooks.before_request:
         decision = await hook(state)
@@ -1039,8 +1049,7 @@ async def _stream_turn(  # noqa: C901, PLR0912
     """
 
     def start_stream() -> AsyncIterator[StreamEvent]:
-        if budget is not None:
-            budget.started += 1
+        record.model_calls = budget.start_request() if budget is not None else (record.model_calls or 0) + 1
         if control is not None:
             control.request_started()
         return model.stream(request)

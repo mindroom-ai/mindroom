@@ -1974,6 +1974,7 @@ agents:
 | `num_history_runs`, `num_history_messages`, `max_tool_calls_from_history` | | | See [History Settings](https://docs.mindroom.chat/configuration/history/#history-settings) |
 | `compaction` | object | `defaults.compaction` | Per-agent compaction overrides; `enabled: false` turns automatic compaction off. See [Agent Compaction Settings](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) |
 | `max_tool_calls_per_turn` | int, >= 1 | `null` | Tool calls one turn may execute. Further calls return a tool error, and after this many plus two model requests the turn ends with the text produced so far, which also stops loops of unknown or malformed tool calls. Separately, a tool whose calls failed in 8 model requests of one turn, with no success in between, is refused for the rest of the turn with its last error, redacted; several failed calls in one request count once, and calls that never ran (unknown tools, undecodable arguments, the call limit) do not count. Only failed calls count: a tool that returns an error as its ordinary output, such as a `shell` command that exits with an error, is never refused. If the model calls the refused tool again, the turn ends with the text so far and a line naming the tool and its last error |
+| `max_model_calls_per_turn` | int, >= 1 | `null` | Logical model requests the agent may start in one turn; `null` inherits `defaults.max_model_calls_per_turn`. The turn keeps its text and settled tool results when a further request would exceed this limit |
 | `created_agents_per_owner` | int, >= 0 | `0` | How many agents each person may create through this agent with `agent_manager_write(action="create", ...)`; `0` turns agent creation off. It applies to this agent only and is not inherited from `defaults`. See [Created Agents and Self-Updates](https://docs.mindroom.chat/personal-agents/#created-agents-and-self-updates) |
 | `show_tool_calls` | bool | `null` | Show tool-call markers and trace metadata in Matrix messages; see [Tool Calls During Streaming](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming) |
 | `show_reasoning` | bool | `null` | Show the model's reasoning on streamed replies to everyone in the room; see [Reasoning](https://docs.mindroom.chat/streaming/#reasoning) |
@@ -1986,6 +1987,8 @@ agents:
 | `dedicated_subagent_workers` | bool | `false` | Let this agent run a subagent in a worker of its own on the Docker or Kubernetes worker backend; see [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) |
 | `named_workers` | int | `0` | How many [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) this agent's shell commands may have at once for one requester on the Kubernetes worker backend; the agent's workers must be per requester and agent (`worker_scope: user_agent`, or `private.per: user_agent`); `0` turns named workers off |
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](https://docs.mindroom.chat/thread-exports/#thread-exports) |
+
+The model-call limit counts requests at start, including requests that fail or are interrupted. It spans retries of empty replies, model switches, and approval resumes of the same turn. Provider-level retries and fallbacks, requests to compact history, and requests made by subagents do not spend the caller's limit. Each subagent applies its own configured limit.
 
 Unset fields that appear in the inheritance table under [Defaults](#defaults) take the `defaults` value; a per-agent value overrides it.
 `memory_backend` and `memory_search` inherit from the top-level `memory:` section instead.
@@ -2194,6 +2197,7 @@ See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/#
 defaults:
   tools: [scheduler]
   max_tool_calls_per_turn: 200
+  max_model_calls_per_turn: 30
   worker_tools: [shell, filesystem]
   enable_streaming: true
   max_preload_file_chars: 30000
@@ -2214,6 +2218,7 @@ These defaults apply to each agent that leaves the same field unset:
 | `compaction` | enabled; see [Agent Compaction Settings](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) |
 | `room_activity` | off, `window_minutes: 120`, `max_threads: 5`; see [Activity in Other Threads](https://docs.mindroom.chat/configuration/threads/#activity-in-other-threads) |
 | `max_tool_calls_per_turn` | `1000` |
+| `max_model_calls_per_turn` | `null` (no model-call cap) |
 | `show_tool_calls` | `true` |
 | `show_reasoning` | `true` |
 | `worker_tools` | `null` (the deployment's execution mode decides) |
@@ -3430,6 +3435,7 @@ teams:
 | `access` | object | `null` | Who may converse with the team: `current_room_members`, `members_of_rooms`, and `users`. When omitted, members of the team's own managed `rooms` have access. See [Responder access](https://docs.mindroom.chat/authorization/#responder-access) |
 | `model` | string | `"default"` | Key under `models:` used for coordination and synthesis |
 | `max_tool_calls_per_turn` | int, >= 1 | `defaults.max_tool_calls_per_turn` | Tool calls the team may execute in one turn, delegations to members included; each member keeps its own budget, and the end-of-budget behavior matches [agents](https://docs.mindroom.chat/configuration/agents/#configuration-options) |
+| `max_model_calls_per_turn` | int, >= 1 | `defaults.max_model_calls_per_turn` | Logical model requests the team leader may start per turn, including after an approval pause. Members and subagents use their own limits. The team keeps the text and tool results it has so far when the limit stops another leader request |
 | `num_history_runs`, `num_history_messages`, `max_tool_calls_from_history`, `compaction` | | | History replay and compaction for the team's shared history; see [Team History and Compaction](https://docs.mindroom.chat/configuration/history/#team-history-and-compaction) |
 
 Team keys follow the agent [naming rules](https://docs.mindroom.chat/configuration/agents/#naming-rules), and a key cannot be used under both `agents:` and `teams:`.
@@ -24889,7 +24895,7 @@ print(result.text)
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
 | `requester_id` | The Matrix user ID the agent answers; it must be in `administrators`, and defaults to the first of them. |
 | `minimal` | Run the lead agent in [minimal mode](https://docs.mindroom.chat/tools/agent-cli/) instead of standard mode. |
-| `max_model_calls` | Cap the lead agent's logical model requests per turn. Use an integer of at least `1` (not a boolean), or `None` for no cap. |
+| `max_model_calls` | Cap the lead agent's logical model requests per turn. Use an integer of at least `1` (not a boolean), or `None` to use the agent's configured [`max_model_calls_per_turn`](https://docs.mindroom.chat/configuration/agents/#configuration-options), which is unlimited by default. |
 | `request_headers` | A function that takes a `HeadlessRun` and returns the headers that run's model requests carry; see [Request headers](#request-headers). |
 
 Provider API keys come from the process environment, or from `.env` in `config_dir`.
@@ -24921,7 +24927,9 @@ It cannot be combined with `minimal=True`: workflow scripts select the mode of e
 
 ## Keep a conversation open
 
-`HeadlessSession(config, *, agent, storage, ...)` accepts the same options as `run_turn()` except `prompt`. It reuses the conversation history, plugins, MCP connections, and model connection lease across sends. Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
+`HeadlessSession(config, *, agent, storage, ...)` accepts the same options as `run_turn()` except `prompt`, plus an optional `session_id`.
+It reuses the conversation history, plugins, MCP connections, and model connection lease across sends.
+Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
 
 ```python
 from mindroom.headless import HeadlessSession
@@ -24934,7 +24942,15 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`. A non-`None` option overrides the session default for that send only.
+`send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`.
+A non-`None` option overrides the session default for that send only.
+The model-call limit uses the send override first, then the session default, then the agent's configured limit.
+
+To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
+It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an invalid ID raises `ValueError`.
+Reopening restores the saved history, including prompts and settled output from budget-stopped or interrupted turns.
+The next `send()` starts a new turn with a fresh budget.
+Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
 
 Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 
@@ -28978,6 +28994,18 @@ Check whether the run was a runaway loop, such as the same tool call repeated or
 Each call to a tool the run does not offer logs a `tool_not_offered` warning, and each call whose arguments cannot be decoded logs an `invalid_tool_arguments` warning with `reason` `decode` or `not_object`; both carry `entity` and `tool_name`, never the arguments.
 For legitimate long work, raise that entity's `max_tool_calls_per_turn`.
 Skill reviews also log this record under the reviewed agent's name, with a fixed `budget` of 16 that `max_tool_calls_per_turn` does not change.
+
+### `model_call_limit_reached`
+
+Logged when an agent or team leader would start another model request but has reached its configured [`max_model_calls_per_turn`](https://docs.mindroom.chat/configuration/agents/#configuration-options) or explicit headless limit.
+The run ends cleanly with the text and settled tool results it already has.
+Finishing on the last permitted request without needing another does not log this event.
+
+| Field | Meaning |
+|-------|---------|
+| `entity` | Agent or team name |
+| `budget` | Maximum logical requests for this turn |
+| `calls` | Logical requests already started, including those started before an approval pause |
 
 ### `failing_tool_call_refused`
 

@@ -772,6 +772,7 @@ async def test_an_approved_call_resumes_into_a_completed_run_with_its_result() -
             decided=approved_call(waiting, PRODUCT),
             added=[result(call, PRODUCT)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert record.messages[: len(paused.messages)] == paused.messages
@@ -827,6 +828,7 @@ async def test_a_denied_call_resumes_into_a_completed_run_that_answers_it_with_t
             decided=denied_call(waiting, reason),
             added=[result(call, reason, is_error=True)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)
@@ -866,6 +868,7 @@ async def test_a_team_member_s_approved_call_resumes_into_the_member_s_completed
             decided=approved_call(waiting, PRODUCT),
             added=[result(call, PRODUCT)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert record.parent_run_id == "team-paused"
@@ -893,6 +896,7 @@ async def test_an_external_result_resumes_into_a_completed_run_that_answers_the_
             decided=executed,
             added=[result(call, helper_result, is_error=None)],
             answered=answered,
+            model_calls=2,
         ),
     )
     assert not any(isinstance(event, ToolStarted | ToolCompleted) for event in events)

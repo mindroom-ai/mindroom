@@ -44,7 +44,7 @@ print(result.text)
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
 | `requester_id` | The Matrix user ID the agent answers; it must be in `administrators`, and defaults to the first of them. |
 | `minimal` | Run the lead agent in [minimal mode](tools/agent-cli.md) instead of standard mode. |
-| `max_model_calls` | Cap the lead agent's logical model requests per turn. Use an integer of at least `1` (not a boolean), or `None` for no cap. |
+| `max_model_calls` | Cap the lead agent's logical model requests per turn. Use an integer of at least `1` (not a boolean), or `None` to use the agent's configured [`max_model_calls_per_turn`](configuration/agents.md#configuration-options), which is unlimited by default. |
 | `request_headers` | A function that takes a `HeadlessRun` and returns the headers that run's model requests carry; see [Request headers](#request-headers). |
 
 Provider API keys come from the process environment, or from `.env` in `config_dir`.
@@ -76,7 +76,9 @@ It cannot be combined with `minimal=True`: workflow scripts select the mode of e
 
 ## Keep a conversation open
 
-`HeadlessSession(config, *, agent, storage, ...)` accepts the same options as `run_turn()` except `prompt`. It reuses the conversation history, plugins, MCP connections, and model connection lease across sends. Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
+`HeadlessSession(config, *, agent, storage, ...)` accepts the same options as `run_turn()` except `prompt`, plus an optional `session_id`.
+It reuses the conversation history, plugins, MCP connections, and model connection lease across sends.
+Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
 
 ```python
 from mindroom.headless import HeadlessSession
@@ -89,7 +91,15 @@ async def converse(config):
         return first, follow_up
 ```
 
-`send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`. A non-`None` option overrides the session default for that send only.
+`send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`.
+A non-`None` option overrides the session default for that send only.
+The model-call limit uses the send override first, then the session default, then the agent's configured limit.
+
+To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
+It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an invalid ID raises `ValueError`.
+Reopening restores the saved history, including prompts and settled output from budget-stopped or interrupted turns.
+The next `send()` starts a new turn with a fresh budget.
+Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
 
 Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
 

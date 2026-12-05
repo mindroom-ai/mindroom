@@ -104,6 +104,7 @@ from mindroom.response_turn import (
     build_matrix_run_metadata,
     collect_streamed_response_content,
     completed_attempt_followup,
+    discard_empty_reply_messages,
     is_empty_reply,
     pause_without_approval_error,
     paused_attempt_from_response,
@@ -138,7 +139,6 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
 from mindroom.turn_model import ModelScope, TurnModel, resolve_turn_model
-from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -568,10 +568,7 @@ def _before_persist_attempt(
         elif not followup.will_continue:
             control.settle()
     if is_empty and budget is not None and budget.stops_response:
-        # Persist the user prompt without teaching the next request to give an empty assistant answer.
-        blank = [message for message in record.messages if message.role == "assistant"]
-        carry_request_usage(record, blank)
-        record.messages = [message for message in record.messages if message.role != "assistant"]
+        discard_empty_reply_messages(record)
 
 
 def _begin_attempt(
@@ -1485,6 +1482,11 @@ class TurnResult:
             return build() if build is not None else {}
 
 
+def _default_agent_model_call_budget(config: Config, name: str) -> ModelCallBudget:
+    limit = config.resolve_scope(name).max_model_calls_per_turn if name in config.agents else None
+    return ModelCallBudget(limit)
+
+
 async def ai_response(
     ctx: ResponseTurnContext,
     runtime_paths: RuntimePaths,
@@ -1503,7 +1505,7 @@ async def ai_response(
     failed: list[HandledAttempt] = []
     sinks = sinks or TurnSinks()
     subagent_cost = SubagentCost() if sinks.subagent_cost is None else sinks.subagent_cost
-    budget = sinks.model_call_budget or ModelCallBudget()
+    budget = sinks.model_call_budget or _default_agent_model_call_budget(config, ctx.entity_label)
     reporting = replace(
         sinks,
         model_call_budget=budget,
@@ -1693,6 +1695,8 @@ async def _stream_agent_response(  # noqa: C901, PLR0915
     ctx = _with_background_tool_jobs(ctx, config, runtime_paths)
     sinks = sinks or TurnSinks()
     agent_name = ctx.entity_label
+    if sinks.model_call_budget is None:
+        sinks = replace(sinks, model_call_budget=_default_agent_model_call_budget(config, agent_name))
 
     def reply_error(
         error: Exception,

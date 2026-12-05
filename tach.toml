@@ -938,7 +938,6 @@ depends_on = [
     "mindroom.agent_cli.lifetime",
     "mindroom.agent_cli.minimal_agent",
     "mindroom.turn_model",
-    "mindroom.usage.storage",
     "mindroom.config.resolution",
     "mindroom.delegation.cost",
     "mindroom.budgets.pricing",
@@ -985,6 +984,7 @@ depends_on = [
     "mindroom.background_tasks",
     "mindroom.error_handling",
     "mindroom.logging_config",
+    "mindroom.usage.storage",
 ]
 visibility = [
     "mindroom.agent_cli.delegation",
@@ -11654,6 +11654,11 @@ exclusive = true
 
 [[interfaces]]
 from = ["mindroom.tool_system.worker_routing"]
+expose = ["is_headless_session_id"]
+visibility = ["mindroom.headless"]
+
+[[interfaces]]
+from = ["mindroom.tool_system.worker_routing"]
 expose = ["durable_conversation_scope"]
 visibility = [
     "mindroom._headless_workflow",
@@ -15080,7 +15085,7 @@ depends_on = [
 path = "mindroom.usage.storage"
 depends_on = ["mindroom.history.types", "mindroom.llm"]
 visibility = [
-    "mindroom.ai",
+    "mindroom.response_turn",
     "mindroom.session_storage.legacy_agno3_conversion",
     "mindroom.session_storage.legacy_usage_ledger",
     "mindroom.session_storage.legacy_usage_totals",
@@ -19480,6 +19485,7 @@ depends_on = [
     "mindroom.tool_system.agent_tools",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
     "mindroom.usage.storage",
     "mindroom.workflow_runs.store",

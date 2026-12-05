@@ -65,6 +65,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream, con
 from mindroom.tool_system.events import CollectedStreamPresentation, FailedReply
 from mindroom.tool_system.runtime_context import get_tool_runtime_context, retained_runtime_attachment_ids
 from mindroom.turn_continuation import TURN_CONTINUATION_LIMIT, continuation_decision_from_tools, stopped_calls
+from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
@@ -125,6 +126,7 @@ __all__ = [
     "collect_streamed_response_content",
     "completed_attempt_followup",
     "detached_turn_context",
+    "discard_empty_reply_messages",
     "is_empty_reply",
     "own_approved_calls",
     "pause_without_approval_error",
@@ -519,7 +521,8 @@ class TurnResume:
     """Where a resumed turn starts: the restored attempt to settle first, if any, and the same-turn attempts spent.
 
     ``prior_usage`` is the usage of the turn's attempts before the first one the resume settles or runs, by the run
-    id of each, which the reply's usage adds (``TurnRunState.prior_usage``).
+    id of each, which the reply's usage adds (``TurnRunState.prior_usage``). ``model_calls`` restores the lead's
+    count across the completed attempts and the resumed run before another attempt can start.
     """
 
     attempt: CompletedAttempt | None = None
@@ -527,6 +530,7 @@ class TurnResume:
     prior_usage: Mapping[str, RunMetrics] = field(default_factory=dict)
     # Approval continuations must not read disk folds before pending redactions are applied.
     include_folded_tool_outputs: bool = True
+    model_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -1164,6 +1168,12 @@ class _CompletedAttemptFollowup:
         return self.retry_empty or self.model_switch is not None
 
 
+def discard_empty_reply_messages(record: AnyRunRecord) -> None:
+    """Persist an explicitly stopped empty reply's input without replaying a blank assistant answer."""
+    carry_request_usage(record, [message for message in record.messages if message.role == "assistant"])
+    record.messages = [message for message in record.messages if message.role != "assistant"]
+
+
 def completed_attempt_followup(
     ctx: ResponseTurnContext,
     run: TurnRunState,
@@ -1179,14 +1189,18 @@ def completed_attempt_followup(
         return _CompletedAttemptFollowup()
     if is_empty:
         quiet = ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up()
-        retry = not quiet and run.can_retry_empty_reply and (budget is None or not budget.stop_if_exhausted())
+        retry = (
+            not quiet
+            and run.can_retry_empty_reply
+            and (budget is None or not budget.stop_if_exhausted(entity=ctx.entity_label))
+        )
         return _CompletedAttemptFollowup(retry_empty=retry, quiet_empty=quiet)
     decision = continuation_decision_from_tools(
         (*stopped_calls(tool_executions), *control_calls),
         original_prompt="" if run.record.prompt_folded else continuation.original_prompt,
         continuation_count=run.continuation_count,
     )
-    if decision.continuation is not None and budget is not None and budget.stop_if_exhausted():
+    if decision.continuation is not None and budget is not None and budget.stop_if_exhausted(entity=ctx.entity_label):
         return _CompletedAttemptFollowup()
     return _CompletedAttemptFollowup(model_switch=decision.continuation, limit_message=decision.limit_message)
 
@@ -1312,6 +1326,8 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
     """
     # A replay's run metadata holds what the attempts a restart cut short spent, as a resume names its paused run's.
     prior_usage = merge_usage(prior_usage_by_run(ctx.matrix_run_metadata), resume.prior_usage)
+    if sinks.model_call_budget is not None:
+        sinks.model_call_budget.started = max(sinks.model_call_budget.started, resume.model_calls)
     run = TurnRunState(
         record=sinks.turn_recorder or TurnRecorder(),
         prior_usage=prior_usage,

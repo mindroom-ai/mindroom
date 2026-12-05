@@ -52,6 +52,7 @@ from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     detached_authority_scope,
 )
+from mindroom.tool_system.worker_routing import is_headless_session_id
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.usage.storage import carry_request_usage
 from mindroom.workflow_runs.store import WorkflowRunStoreError
@@ -348,9 +349,13 @@ class HeadlessSession:
         request_headers: RequestHeadersSpec | None = None,
         minimal: bool = False,
         max_model_calls: int | None = None,
+        session_id: str | None = None,
     ) -> None:
         _validate_model_call_limit(max_model_calls)
-        self._session_id = f"headless:{uuid4().hex}"
+        if session_id is not None and not is_headless_session_id(session_id):
+            msg = "session_id must be 'headless:' followed by 32 lowercase hexadecimal characters"
+            raise ValueError(msg)
+        self._session_id = session_id if session_id is not None else f"headless:{uuid4().hex}"
         self._validate = partial(
             validated_config,
             config,
@@ -444,7 +449,8 @@ class HeadlessSession:
         _validate_model_call_limit(max_model_calls)
         identity, authority = opened.identity, opened.authority
         agent, config, paths = identity.agent_name, authority.config, authority.runtime_paths
-        budget = ModelCallBudget(self._max_model_calls if max_model_calls is None else max_model_calls)
+        limit = self._max_model_calls if max_model_calls is None else max_model_calls
+        budget = ModelCallBudget(limit) if limit is not None else None
         task = asyncio.current_task()
         assert task is not None
         control = _TurnControl(task)

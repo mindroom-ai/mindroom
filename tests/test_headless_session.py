@@ -38,6 +38,87 @@ def _restore_logging(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("entry", "limit"), [("configured", 1), ("run_turn", 2), ("session", 2), ("send", 3)])
+async def test_headless_budget_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    limit: int,
+) -> None:
+    """An explicit send limit wins over the session limit, which wins over config."""
+    config = _config(max_model_calls_per_turn=1)
+    model = ScriptedModel(
+        [calls(tool_call("write_file", str(i), path="note.txt", content=str(i))) for i in range(limit)],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    if entry in {"configured", "run_turn"}:
+        result = await run_turn(
+            config,
+            agent="coder",
+            prompt="Write the note",
+            storage=tmp_path,
+            workdir=tmp_path,
+            max_model_calls=2 if entry == "run_turn" else None,
+        )
+    else:
+        async with headless.HeadlessSession(
+            config,
+            agent="coder",
+            storage=tmp_path,
+            workdir=tmp_path,
+            max_model_calls=2,
+        ) as session:
+            result = await session.send("Write the note", max_model_calls=3 if entry == "send" else None)
+    assert (result.stop_reason, result.model_calls, result.tool_calls) == ("max_model_calls", limit, limit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_headless_session_reopens_the_stopped_conversation_from_disk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: bool,
+) -> None:
+    """A new session can reopen a settled conversation with the same ID and storage."""
+    started = asyncio.Event()
+
+    async def wait_for_interrupt() -> None:
+        started.set()
+        await asyncio.Future()
+
+    first = (
+        [Await(wait_for_interrupt)]
+        if interrupt
+        else calls(tool_call("write_file", "save", path="note.txt", content="hi"))
+    )
+    model = ScriptedModel([first, answer("Continued")])
+    install_model_providers(monkeypatch, {"default": model})
+    config = _config(max_model_calls_per_turn=1)
+    async with headless.HeadlessSession(config, agent="coder", storage=tmp_path, workdir=tmp_path) as original:
+        session_id = original.session_id
+        send = asyncio.create_task(original.send("Remember this request"))
+        if interrupt:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert original.interrupt()
+        result = await send
+        assert result.stop_reason == ("interrupted" if interrupt else "max_model_calls")
+
+    async with headless.HeadlessSession(config, agent="coder", storage=tmp_path, session_id=session_id) as reopened:
+        assert reopened.session_id == session_id
+        assert (await reopened.send("Continue")).text == "Continued"
+    assert "Remember this request" in _sent(model.requests[-1], "user")
+    if not interrupt:
+        assert "note.txt" in _sent(model.requests[-1], "tool")
+
+
+@pytest.mark.parametrize("session_id", ["", "ordinary-session", "headless:" + "a" * 31, "headless:" + "A" * 32])
+def test_headless_session_rejects_non_durable_ids(tmp_path: Path, session_id: str) -> None:
+    """Resuming only accepts the same durable session IDs as headless execution."""
+    with pytest.raises(ValueError, match=r"session_id.*lowercase hexadecimal"):
+        headless.HeadlessSession(_config(), agent="coder", storage=tmp_path, session_id=session_id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prose", [None, "Writing the file."])
 async def test_budget_keeps_settled_tool_batch(
     tmp_path: Path,

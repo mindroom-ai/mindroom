@@ -20,7 +20,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
-from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, run_model_loop
+from mindroom.agent_loop.model_loop import NO_HOOKS, LoopEnded, LoopHooks, ModelCallBudget, run_model_loop
 from mindroom.agent_loop.tools import NestedToolHost, PreparedTools
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.failure_text import failure_text
@@ -273,6 +273,7 @@ def resumed_record[R: AnyRunRecord](paused: R) -> R:
         raise ValueError(msg)
     record = deepcopy(replace(paused, messages=[]))
     record.carried_content = record.content
+    record.model_calls = paused.model_calls_before_resume
     record.status = RunStatus.running
     if record.metrics is None:
         record.metrics = RunMetrics()
@@ -317,6 +318,18 @@ def decide_requirements(
     return list(requirements.values())
 
 
+def _with_model_call_budget(spec: AgentSpec, record: AnyRunRecord, hooks: LoopHooks) -> LoopHooks:
+    """Use a caller's shared budget or the spec's own limit; carry paused requests into either."""
+    budget = hooks.model_call_budget
+    if budget is None and spec.max_model_calls_per_turn is not None:
+        budget = ModelCallBudget(spec.max_model_calls_per_turn)
+        hooks = replace(hooks, model_call_budget=budget)
+    if budget is not None:
+        budget.started = max(budget.started, record.model_calls or 0)
+        record.model_calls = budget.started
+    return hooks
+
+
 async def drive_run[R: AnyRunRecord](
     spec: AgentSpec,
     record: R,
@@ -345,6 +358,7 @@ async def drive_run[R: AnyRunRecord](
     run_closes = AsyncExitStack()
     run_closes.push_async_callback(close_toolkits, closes)  # Toolkit connections close last.
     functions, limit = spec.model_functions, spec.max_tool_calls_per_turn
+    hooks = _with_model_call_budget(spec, record, hooks)
     nested_host = None
     try:
         await connect_toolkits(spec.toolkits, closes)
