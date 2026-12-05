@@ -2026,7 +2026,7 @@ def test_mac_attached_sheets_discovered_prioritized_actionable_and_tracked(
         lambda ref: window_ids.get(ref),
     )
 
-    # Large parent window (>MAX_ACCESSIBILITY_ELEMENTS background buttons) plus attached Save sheet (also listed in children to test dedup).
+    # Large parent window (>_MAX_ACCESSIBILITY_ELEMENTS background buttons) plus attached Save sheet (also listed in children to test dedup).
     bg_buttons = [f"bg-{i}" for i in range(_MAX_ACCESSIBILITY_ELEMENTS + 10)]
     for name in bg_buttons:
         services.attributes[name] = {"role": "AXButton", "title": name}
@@ -2938,7 +2938,7 @@ def test_mac_click_element_coordinate_fallback_guards_window_title_and_sheet_dri
         "position": SimpleNamespace(x=50, y=50),
         "size": SimpleNamespace(width=300, height=200),
     }
-    with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
+    with pytest.raises(AccessibilityWindowChangedError, match="blocking sheet"):
         backend.click_element(state_press_unsupported.app_id, state_press_unsupported.state_id, row_el.index)
     assert state_press_unsupported.state_id not in backend._states
 
@@ -3212,7 +3212,7 @@ def test_prepare_element_keypress_with_condensed_filtered_sheets_and_window_pinn
     no_sheet_state = backend.get_app_state("com.example.Editor")
     search_index = next(el.index for el in no_sheet_state.elements if el.role == "AXSearchField")
     services.attributes["window-1"]["sheets"] = UserList(["save-sheet"])
-    with pytest.raises(AccessibilityWindowChangedError, match="window sheet changed"):
+    with pytest.raises(AccessibilityWindowChangedError, match="blocking sheet"):
         backend.prepare_element_keypress("com.example.Editor", no_sheet_state.state_id, search_index)
     assert services.focused_element is None
     assert no_sheet_state.state_id not in backend._states

@@ -57,9 +57,10 @@ _MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on 
 class UserInterruptedError(RuntimeError):
     """Raised when physical Esc interrupts an in-flight desktop input action."""
 
-    def __init__(self, *, input_sent: bool = False) -> None:
+    def __init__(self, *, input_sent: bool = False, partial: bool = False) -> None:
         super().__init__(USER_INTERRUPTED_ERROR)
-        self.input_sent = input_sent
+        self.input_sent = input_sent or partial
+        self.action_outcome = "partial" if partial else "unknown" if input_sent else "not_sent"
 
 
 _IOKIT_PATH = "/System/Library/Frameworks/IOKit.framework/IOKit"
