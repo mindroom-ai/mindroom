@@ -475,4 +475,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ge
     )
 
 
-__all__ = ["GeminiProvider", "build_provider"]
+__all__ = [
+    "GeminiProvider",
+    "build_provider",
+]

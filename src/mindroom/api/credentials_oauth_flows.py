@@ -22,6 +22,13 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.worker_routing import WorkerScope
 
+__all__ = [
+    "consume_pending_oauth_request",
+    "issue_pending_oauth_state",
+    "pending_oauth_opener_origin",
+    "pending_oauth_state_browser_auth_source",
+]
+
 _PENDING_OAUTH_STATE_TTL_SECONDS = 600
 _PENDING_OAUTH_STATE_KIND = "dashboard_oauth_state"
 

@@ -59,6 +59,32 @@ if TYPE_CHECKING:
     from mindroom.llm.media import File
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "OMITTED_INLINE_FILES_HEADING",
+    "OMITTED_INLINE_FILES_PATTERN",
+    "AttachmentRecord",
+    "attachment_records_for_visible_message",
+    "attachments_for_tool_payload",
+    "filter_attachments_for_context",
+    "format_attachment_annotation",
+    "format_attachments_prompt",
+    "format_omitted_inline_files_note",
+    "format_voice_transcript_attachment_guidance",
+    "load_attachment",
+    "mentions_attachments",
+    "parent_attachment_refs_in_history",
+    "parse_attachment_ids_from_event_source",
+    "parse_attachment_ids_from_thread_history",
+    "register_audio_attachment",
+    "register_bytes_attachment",
+    "register_local_attachment",
+    "register_matrix_media_attachment",
+    "register_thread_history_media_attachments",
+    "resolve_attachments",
+    "resolve_thread_attachment_ids",
+    "wait_for_attachment_cleanup_tasks",
+]
+
 logger = get_logger(__name__)
 
 _AttachmentKind = Literal["audio", "file", "image", "video"]

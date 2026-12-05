@@ -70,7 +70,7 @@ from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline.connectivity import connectivity_retry_stream
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
-from mindroom.providers.registry import build_model_provider, fallback_chain
+from mindroom.providers.registry import _fallback_chain, build_model_provider
 from tests.fakes.request_sizing import PlainRequestSizing
 from tests.fakes.token_counter import fake_token_counter
 from tests.providers.bare_adapter import drain, drain_into
@@ -749,8 +749,8 @@ def test_a_fallback_brings_its_own_chain_right_after_it(runtime_paths: RuntimePa
         },
     )
 
-    assert [model.name for model in fallback_chain(config, runtime_paths, "merlin")] == ["codex", "kimi", "bedrock"]
-    assert fallback_chain(config, runtime_paths, "kimi") == ()
+    assert [model.name for model in _fallback_chain(config, runtime_paths, "merlin")] == ["codex", "kimi", "bedrock"]
+    assert _fallback_chain(config, runtime_paths, "kimi") == ()
 
 
 def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: RuntimePaths) -> None:
@@ -768,7 +768,7 @@ def test_only_a_model_with_fallbacks_gets_the_fallback_stage(runtime_paths: Runt
     assert not (
         isinstance(plain.inner, WrappedProvider) and getattr(plain.inner.stage, "func", None) is fallback_stream
     )
-    [codex] = fallback_chain(config, runtime_paths, "merlin")
+    [codex] = _fallback_chain(config, runtime_paths, "merlin")
     assert codex.build() is codex.build()
 
 
@@ -789,7 +789,7 @@ def test_a_fallback_keeps_the_reasoning_level_only_when_it_offers_it(
         },
     )
 
-    for model in fallback_chain(config, runtime_paths, "merlin@high"):
+    for model in _fallback_chain(config, runtime_paths, "merlin@high"):
         model.build()
 
     assert built == ["codex@high", "bedrock"]

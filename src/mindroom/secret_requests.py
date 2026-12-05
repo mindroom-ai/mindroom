@@ -26,6 +26,26 @@ if TYPE_CHECKING:
     from mindroom.config.egress_broker import EgressService
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "SECRET_REQUEST_CONTENT_KEY",
+    "SECRET_REQUEST_TTL_SECONDS",
+    "TEMPORARY_SECRET_KEEP_SECONDS",
+    "KeyTarget",
+    "PendingSecretRequest",
+    "SecretKeep",
+    "SecretRequestOutcome",
+    "SecretRequestStatus",
+    "TemporaryTarget",
+    "secret_holder",
+    "secret_request_body",
+    "secret_request_content",
+    "secret_request_hosts",
+    "secret_request_log_fields",
+    "secret_request_registry",
+    "temporary_secret_body",
+    "temporary_secrets",
+]
+
 logger = get_logger(__name__)
 
 SECRET_REQUEST_CONTENT_KEY = "io.mindroom.secret_request"  # noqa: S105 - Matrix content key, not a secret

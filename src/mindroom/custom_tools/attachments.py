@@ -72,6 +72,16 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = [
+    "AttachmentReadError",
+    "AttachmentTools",
+    "read_context_attachment",
+    "resolve_context_attachment_path",
+    "resolve_context_attachment_record",
+    "resolve_send_attachment",
+    "send_resolved_attachments",
+]
+
 _LocalAttachmentKind = Literal["audio", "file", "image", "video"]
 _ResolvedSendAttachment = AttachmentRecord | RuntimeEncryptedMediaAttachment
 _WORKER_ATTACHMENT_USAGE = (

@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import FileAccess
 
+__all__ = ["MoviePyVideoTools"]
+
 logger = get_logger(__name__)
 
 _STAGING_PREFIX = "mindroom-moviepy-"

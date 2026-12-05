@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolValue
     from mindroom.worker_computer.browser_proxy import BrowserEgress
 
+__all__ = ["WorkerBrowserMCP"]
+
 
 class WorkerBrowserMCP:
     """Retain a guarded MCP browser; every call must arrive through the Computer gate."""

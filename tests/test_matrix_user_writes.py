@@ -22,7 +22,7 @@ from mindroom.config.approval import ToolApprovalConfig
 from mindroom.constants import AGENT_AUTHORED_KEY
 from mindroom.custom_tools import matrix_user_writes
 from mindroom.custom_tools.matrix_user_reads import MatrixRequestError
-from mindroom.custom_tools.matrix_user_writes import mark_read
+from mindroom.custom_tools.matrix_user_writes import _mark_read
 from mindroom.entity_resolution import current_entity_id
 from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
 from mindroom.matrix.user_masquerade import create_user_masquerade_client
@@ -1818,8 +1818,8 @@ async def test_mark_read_sends_a_private_receipt_and_clears_the_flag(
         create_user_masquerade_client(paths, token=TOKEN, person_user_id=OWNER, agent_user_id=AGENT),
     )
     try:
-        seen = await mark_read(client, ROOM, event_id="$seen")
-        newest = await mark_read(client, ROOM, event_id=None)
+        seen = await _mark_read(client, ROOM, event_id="$seen")
+        newest = await _mark_read(client, ROOM, event_id=None)
     finally:
         await client.close()
 
@@ -1867,7 +1867,7 @@ async def test_mark_read_reports_when_only_the_markers_moved(
     )
     try:
         with pytest.raises(MatrixRequestError) as error:
-            await mark_read(client, ROOM, event_id="$seen")
+            await _mark_read(client, ROOM, event_id="$seen")
     finally:
         await client.close()
 
@@ -1897,7 +1897,7 @@ async def test_mark_read_of_an_event_outside_the_room_changes_nothing(
     )
     try:
         with pytest.raises(MatrixRequestError, match=expected):
-            await mark_read(client, ROOM, event_id="$elsewhere")
+            await _mark_read(client, ROOM, event_id="$elsewhere")
     finally:
         await client.close()
 

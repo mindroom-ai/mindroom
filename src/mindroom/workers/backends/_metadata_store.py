@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from pathlib import Path
     from threading import Lock
 
+__all__ = ["list_worker_state_paths", "load_worker_metadata", "save_worker_metadata"]
+
 
 class _WorkerStatePathsLike(Protocol):
     """Filesystem paths required for worker metadata persistence."""

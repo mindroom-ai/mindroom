@@ -12,6 +12,8 @@ import json
 import struct
 from typing import Any
 
+__all__ = ["AudioProtocolError", "decode_key", "encode_frame", "encode_key", "read_frame"]
+
 _MAX_FRAME_BYTES = 1 << 20
 _HEADER = struct.Struct(">I")
 

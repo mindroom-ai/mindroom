@@ -14,6 +14,8 @@ from mindroom.tool_system import media_transport
 from mindroom.tool_system.tool_function import read_tool_value
 from mindroom.tool_system.worker_proxy_client import to_json_compatible
 
+__all__ = ["serialize_worker_tool_result"]
+
 type _Media = Image | Audio | Video | File
 
 

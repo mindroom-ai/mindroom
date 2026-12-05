@@ -23,7 +23,7 @@ from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers import model_http_client
 from mindroom.providers.pipeline import remote_media
 from mindroom.providers.pipeline import retry as retry_stage
-from mindroom.providers.pipeline.media import FALLBACK_MARKER
+from mindroom.providers.pipeline.media import _FALLBACK_MARKER
 from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES
 from tests.providers.golden_support import (
     Wire,
@@ -45,7 +45,7 @@ _PNG = bytes.fromhex(
     "1f15c4890000000d49444154789c636001000000050001a5f645400000000049454e44ae426082",
 )
 _PDF = b"%PDF-1.4\n%%EOF\n"
-_NOTE = f"{FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+_NOTE = f"{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
 
 
 @pytest.fixture(autouse=True)
@@ -350,7 +350,7 @@ async def test_a_url_that_cannot_be_downloaded_leaves_the_rest_of_the_media_in_t
 
     assert (turn.content, len(wire.requests)) == ("ok", 1)
     sent = json.dumps(wire.body())
-    assert f"Look\\n\\n{FALLBACK_MARKER}\\nNot sent: {kind} (att_gone)." in sent
+    assert f"Look\\n\\n{_FALLBACK_MARKER}\\nNot sent: {kind} (att_gone)." in sent
     assert kept_marker in sent or kept_marker.replace("+", "-").replace("/", "_") in sent
 
 

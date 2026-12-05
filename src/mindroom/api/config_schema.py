@@ -8,6 +8,8 @@ from fastapi import APIRouter
 
 from mindroom.config.main import dashboard_config_schema
 
+__all__ = ["get_config_schema", "router"]
+
 router = APIRouter(prefix="/api/config", tags=["config"])
 
 

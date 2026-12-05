@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-DESKTOP_IDENTITY_FIELDS = frozenset({"device_user_id", "device_id", "device_ed25519"})
+_DESKTOP_IDENTITY_FIELDS = frozenset({"device_user_id", "device_id", "device_ed25519"})
 
 
 class DesktopConfigurationStatus(str, Enum):
@@ -52,7 +52,7 @@ def desktop_configuration_state(credentials: dict[str, Any] | None) -> DesktopCo
         )
     timeout_seconds = float(timeout_value)
 
-    missing_fields = tuple(sorted(field for field in DESKTOP_IDENTITY_FIELDS if not values.get(field)))
+    missing_fields = tuple(sorted(field for field in _DESKTOP_IDENTITY_FIELDS if not values.get(field)))
     if missing_fields:
         return DesktopConfigurationState(
             status=DesktopConfigurationStatus.SETUP_REQUIRED,
@@ -60,7 +60,7 @@ def desktop_configuration_state(credentials: dict[str, Any] | None) -> DesktopCo
             timeout_seconds=timeout_seconds,
         )
 
-    identity_values = {field: values[field] for field in DESKTOP_IDENTITY_FIELDS}
+    identity_values = {field: values[field] for field in _DESKTOP_IDENTITY_FIELDS}
     if any(not isinstance(value, str) for value in identity_values.values()):
         return DesktopConfigurationState(
             status=DesktopConfigurationStatus.INVALID,
@@ -134,7 +134,6 @@ def desktop_pairing_owners(
 
 
 __all__ = [
-    "DESKTOP_IDENTITY_FIELDS",
     "DesktopConfigurationState",
     "DesktopConfigurationStatus",
     "desktop_configuration_state",

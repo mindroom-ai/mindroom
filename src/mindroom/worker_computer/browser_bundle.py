@@ -5,6 +5,13 @@ existing action provider supports an operator executable override; native MCP
 always uses this fixed server/browser pairing.
 """
 
+__all__ = [
+    "COMPUTER_BROWSER_EXECUTABLE",
+    "COMPUTER_BROWSER_GUARD",
+    "COMPUTER_BROWSER_MCP_CONFIG",
+    "COMPUTER_BROWSER_MCP_SERVER",
+]
+
 _BUNDLE_ROOT = "/opt/mindroom-browser-mcp"
 COMPUTER_BROWSER_EXECUTABLE = f"{_BUNDLE_ROOT}/chromium"
 COMPUTER_BROWSER_MCP_SERVER = f"{_BUNDLE_ROOT}/node_modules/@playwright/mcp/cli.js"

@@ -35,6 +35,8 @@ from mindroom.workers.runtime import worker_visible_storage_root
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["CallbackManagerTools"]
+
 _CALLBACK_KIND = "mindroom.callback.completed"
 _MAX_LABEL_LENGTH = 200
 _CALLBACKS_DIR = Path(".mindroom/callbacks")

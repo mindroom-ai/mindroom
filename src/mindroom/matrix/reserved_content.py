@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__ = ["MINDROOM_RESERVED_PREFIXES", "reserved_content_keys"]
+
 # MindRoom Chat trusts its `chat.mindroom.` keys on an agent account's notice, such as the call-failure notice.
 MINDROOM_RESERVED_PREFIXES = ("com.mindroom.", "io.mindroom.", "chat.mindroom.")
 

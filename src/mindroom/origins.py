@@ -15,6 +15,24 @@ from mindroom.runtime_env_policy import CONNECTIONS_ALLOWED_ORIGINS_ENV
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "allowed_client_origins",
+    "configured_public_url",
+    "connections_chat_origin",
+    "connections_client_origin_allowed",
+    "connections_origins_configured",
+    "connections_sign_in_enabled",
+    "connections_sign_in_page",
+    "dashboard_origin",
+    "deployment_origin",
+    "is_local_origin",
+    "local_api_origin",
+    "normalized_origin",
+    "parse_browser_origin",
+    "published_reports_require_sign_in",
+    "with_api_port",
+]
+
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # The private networks MindRoom Chat also accepts over plain HTTP: RFC 1918 and IPv6 unique-local addresses.
 _PRIVATE_NETWORKS = tuple(

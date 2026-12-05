@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 from mindroom.api import config_lifecycle
 from mindroom.thread_export.models import ThreadExportStats
 
+__all__ = ["ThreadExportRequest", "export_threads", "router"]
+
 router = APIRouter(prefix="/api/threads", tags=["threads"])
 
 

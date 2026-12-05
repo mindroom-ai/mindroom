@@ -16,6 +16,15 @@ from mindroom.script_runs.launch_contract import MAX_SOURCE_BYTES
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = [
+    "SAVED_WORKFLOW_NAME_RE",
+    "WORKFLOWS_DIR",
+    "SavedWorkflow",
+    "list_saved",
+    "save_source",
+    "validate_workflow_name",
+]
+
 WORKFLOWS_DIR = "workflows"
 SAVED_WORKFLOW_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 _ENCODING_COOKIE_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-_.a-zA-Z0-9]+)")

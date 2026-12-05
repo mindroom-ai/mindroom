@@ -87,6 +87,8 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal import HydrationView, RefreshRequest, RoomHistoryRecovery
 
+__all__ = ["HYDRATED_PROMPT_WINDOW_MESSAGES", "ConversationHydrator", "ConversationReadError", "readable_event"]
+
 logger = get_logger(__name__)
 
 # What every page of a recursive walk must report: only that the server

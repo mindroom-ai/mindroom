@@ -34,6 +34,15 @@ if TYPE_CHECKING:
     from mindroom.matrix_rtc.focus import SfuGrant
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
 
+__all__ = [
+    "CallJoinError",
+    "CallSession",
+    "CallSessionDeps",
+    "CallStartRevokedError",
+    "VoiceBridgeLike",
+    "required_device_id",
+]
+
 logger = get_logger(__name__)
 
 #: Refresh the membership state event this long before its expiry window ends.

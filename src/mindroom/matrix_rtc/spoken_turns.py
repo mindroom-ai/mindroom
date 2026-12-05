@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+__all__ = ["merge_spoken_turns", "spoken_continuation"]
+
 # Speech providers can close a transcript item mid-sentence, so the next one may start with punctuation.
 _GLUED_PUNCTUATION = tuple(",.;:!?…)]}")
 

@@ -9,6 +9,8 @@ from mindroom.matrix.room_membership import room_membership_snapshot
 if TYPE_CHECKING:
     import nio
 
+__all__ = ["room_member_display_names"]
+
 
 def room_member_display_names(room: nio.MatrixRoom) -> dict[str, str]:
     """Use application lookup names when available without rewriting nio's members."""

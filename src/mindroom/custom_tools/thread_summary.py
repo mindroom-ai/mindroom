@@ -12,6 +12,8 @@ from mindroom.matrix.provenance import TurnOutput
 from mindroom.thread_summary.notices import ThreadSummaryWriteError, set_manual_thread_summary
 from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["ThreadSummaryTools"]
+
 
 class ThreadSummaryTools(Toolkit):
     """Tools for manually setting Matrix thread summaries."""

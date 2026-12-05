@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from mindroom.message_target import MessageTarget
     from mindroom.turn_store import TurnStore
 
+__all__ = ["VisibleVoiceEchoLifecycle"]
+
 # How long a bot waits for the receipt of another bot that posts the transcript and has failed or not run yet.
 _OWNER_RECEIPT_GRACE_SECONDS = 0.25
 # One lock per voice message for every bot of this process: a bot that does not post the transcript still waits

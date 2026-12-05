@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from pathlib import Path
 
+__all__ = ["SyncContinuityRecord", "SyncContinuityStore", "migrate_legacy_sync_continuity_files"]
+
 _RECORD_VERSION = "mindroom-sync-continuity-v4"
 
 

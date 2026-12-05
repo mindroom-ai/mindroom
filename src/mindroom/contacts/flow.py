@@ -72,6 +72,27 @@ if TYPE_CHECKING:
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = [
+    "ContactActor",
+    "accept_contact",
+    "announce_acceptance",
+    "answerer_problem",
+    "decline_contact",
+    "existing_contact",
+    "leave_contact_room",
+    "list_contacts",
+    "own_side_terms",
+    "post_in_thread",
+    "post_request_notice",
+    "reject_contact_invite",
+    "remove_contact",
+    "request_contact",
+    "tool_actor",
+    "update_contact",
+    "withdraw_removed_contact_invites",
+    "withdraw_unjoined_owner_invites",
+]
+
 logger = get_logger(__name__)
 
 type _Decision = Literal["accept", "decline"]

@@ -12,12 +12,12 @@ import pytest
 
 from mindroom.llm.runs import RunRecord, RunStatus, TeamRunRecord, ToolExecution
 from mindroom.teams.delegate_tools import (
+    _NO_MEMBER_RESPONSE,
     DELEGATION_TOOLS,
-    NO_MEMBER_RESPONSE,
+    _collaborate_result_text,
+    _member_result_text,
     answer_delegation,
-    collaborate_result_text,
     delegate_functions,
-    member_result_text,
 )
 from mindroom.teams.spec import TeamMode
 from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call
@@ -34,11 +34,11 @@ _TOOLS = [
 
 
 def test_member_result_text_gives_text_else_tool_results_else_the_no_response_notice() -> None:
-    assert member_result_text(RunRecord(run_id="r", content="42")) == "42"
-    assert member_result_text(RunRecord(run_id="r", content="", tools=_TOOLS)) == "first,second"
-    assert member_result_text(RunRecord(run_id="r", content=None, tools=_TOOLS)) == "first,second"
-    assert member_result_text(RunRecord(run_id="r", content=None)) == NO_MEMBER_RESPONSE
-    assert member_result_text(RunRecord(run_id="r", content=" ", tools=[])) == NO_MEMBER_RESPONSE
+    assert _member_result_text(RunRecord(run_id="r", content="42")) == "42"
+    assert _member_result_text(RunRecord(run_id="r", content="", tools=_TOOLS)) == "first,second"
+    assert _member_result_text(RunRecord(run_id="r", content=None, tools=_TOOLS)) == "first,second"
+    assert _member_result_text(RunRecord(run_id="r", content=None)) == _NO_MEMBER_RESPONSE
+    assert _member_result_text(RunRecord(run_id="r", content=" ", tools=[])) == _NO_MEMBER_RESPONSE
 
 
 def test_collaborate_result_text_labels_every_member_s_piece_and_separates_them() -> None:
@@ -56,7 +56,7 @@ def test_collaborate_result_text_labels_every_member_s_piece_and_separates_them(
     ]
     record = TeamRunRecord(run_id="t", team_id="squad")
 
-    assert collaborate_result_text(members, children, record) == (
+    assert _collaborate_result_text(members, children, record) == (
         "Agent Writer: 42\n\nAgent Checker: Checker overloaded\n\nAgent Reader: first,second"
     )
     assert record.member_responses == []

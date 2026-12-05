@@ -44,13 +44,6 @@ from .types import (
     format_hook_source,
 )
 
-
-class _UnsetType:
-    """Sentinel type for omitted optional hook arguments."""
-
-
-_UNSET = _UnsetType()
-
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
@@ -96,6 +89,60 @@ if TYPE_CHECKING:
             sender: str,
         ) -> Awaitable[AgentMessageSnapshot | None]:
             """Read the latest visible sender message for one room or thread scope."""
+
+
+__all__ = [
+    "AfterResponseContext",
+    "AgentLifecycleContext",
+    "ApprovalDecidedContext",
+    "ApprovalDecisionInfo",
+    "ApprovalRequestInfo",
+    "ApprovalRequestedContext",
+    "BeforeResponseContext",
+    "CallHookContext",
+    "CancelledResponseContext",
+    "CancelledResponseInfo",
+    "CompactionHookContext",
+    "ConfigReloadedContext",
+    "ContactBeforeSendContext",
+    "CustomEventContext",
+    "FinalResponseDraft",
+    "FinalResponseTransformContext",
+    "HookBindings",
+    "HookContext",
+    "HookContextSupport",
+    "JudgmentCompletedContext",
+    "MessageEnrichContext",
+    "MessageEnvelope",
+    "MessageReceivedContext",
+    "ReactionReceivedContext",
+    "ResponseDraft",
+    "ResponseResult",
+    "RoomMemberJoinedContext",
+    "RoomMemberLeftContext",
+    "ScheduleFiredContext",
+    "SessionHookContext",
+    "SystemEnrichContext",
+    "ToolAfterCallContext",
+    "ToolBatchCall",
+    "ToolBeforeBatchContext",
+    "ToolBeforeCallContext",
+    "ToolEnvironmentContext",
+    "ToolResultTransformContext",
+    "TranscriptLine",
+    "TurnLifecycleContext",
+    "TurnPlanContext",
+    "TurnPromptCacheEstimate",
+    "message_envelope_for_hook_context",
+    "service_hook_bindings",
+]
+
+
+class _UnsetType:
+    """Sentinel type for omitted optional hook arguments."""
+
+
+_UNSET = _UnsetType()
 
 
 @dataclass(frozen=True, slots=True)

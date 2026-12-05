@@ -11,8 +11,8 @@ if TYPE_CHECKING:
 
     from playwright.async_api import CDPSession, Page
 
-CDP_DETACH_TIMEOUT_SECONDS = 2.0
-CDP_FAST_DETACH_TIMEOUT_SECONDS = 0.2
+_CDP_DETACH_TIMEOUT_SECONDS = 2.0
+_CDP_FAST_DETACH_TIMEOUT_SECONDS = 0.2
 _RELEASE_OBJECT_TIMEOUT_SECONDS = 1.0
 
 _SESSION_DETACH_MARKERS = (
@@ -48,7 +48,7 @@ def _start_detach_task(
     timeout_s: float | None = None,
 ) -> asyncio.Task[None] | None:
     """Schedule one bounded background ``cdp.detach()`` task when an event loop is running."""
-    resolved = CDP_DETACH_TIMEOUT_SECONDS if timeout_s is None else timeout_s
+    resolved = _CDP_DETACH_TIMEOUT_SECONDS if timeout_s is None else timeout_s
 
     async def _do_detach() -> None:
         with suppress(Exception):
@@ -71,11 +71,11 @@ async def detach_cdp_session(
     timeout_s: float | None = None,
 ) -> None:
     """Detach ``cdp`` with a bounded wait; on timeout let cleanup finish asynchronously."""
-    resolved_timeout = CDP_DETACH_TIMEOUT_SECONDS if timeout_s is None else timeout_s
+    resolved_timeout = _CDP_DETACH_TIMEOUT_SECONDS if timeout_s is None else timeout_s
     task = _start_detach_task(cdp, timeout_s=resolved_timeout)
     if task is None:
         return
-    wait_s = min(CDP_FAST_DETACH_TIMEOUT_SECONDS, resolved_timeout) if fast else resolved_timeout
+    wait_s = min(_CDP_FAST_DETACH_TIMEOUT_SECONDS, resolved_timeout) if fast else resolved_timeout
     with suppress(TimeoutError, Exception):
         await asyncio.wait_for(asyncio.shield(task), timeout=wait_s)
 
@@ -183,12 +183,10 @@ class WarmCDPSession:
         """Synchronously close this holder and schedule bounded background detach when an event loop is running."""
         self._closed = True
         if (session := self._clear_session()) is not None:
-            _start_detach_task(session, timeout_s=CDP_FAST_DETACH_TIMEOUT_SECONDS if fast else None)
+            _start_detach_task(session, timeout_s=_CDP_FAST_DETACH_TIMEOUT_SECONDS if fast else None)
 
 
 __all__ = [
-    "CDP_DETACH_TIMEOUT_SECONDS",
-    "CDP_FAST_DETACH_TIMEOUT_SECONDS",
     "WarmCDPSession",
     "detach_cdp_session",
     "is_session_detach_error",

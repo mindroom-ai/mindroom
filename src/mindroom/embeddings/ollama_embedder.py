@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from mindroom.embeddings.base import EmbeddingPurpose
 
+__all__ = ["OllamaEmbedder"]
+
 _PROVIDER = "ollama"
 
 

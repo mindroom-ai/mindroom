@@ -71,8 +71,8 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
 
 from mindroom.delegation.parent_updates import (
-    MAX_BLOCKER_WAKES_PER_TURN,
-    MAX_RETAINED_UPDATES,
+    _MAX_BLOCKER_WAKES_PER_TURN,
+    _MAX_RETAINED_UPDATES,
     PARENT_CHANNEL_KEY,
     ParentChannelState,
     parse_parent_channel,
@@ -92,7 +92,7 @@ def test_updates_do_not_hide_an_unread_blocker() -> None:
         created_at="2026-11-28T00:00:00+00:00",
     )
     assert "secret-token-123" not in blocker.message
-    for i in range(MAX_RETAINED_UPDATES + 2):
+    for i in range(_MAX_RETAINED_UPDATES + 2):
         state, _ = record_parent_update(
             state,
             message=f"Progress {i}",
@@ -100,11 +100,11 @@ def test_updates_do_not_hide_an_unread_blocker() -> None:
             kind="update",
             created_at=blocker.created_at,
         )
-    assert len(state.updates) == MAX_RETAINED_UPDATES
+    assert len(state.updates) == _MAX_RETAINED_UPDATES
     assert undelivered_updates(state)[0] == blocker
     assert state.attachment_ids == blocker.attachment_ids == ("att_example",)
     assert parse_parent_channel(json.loads(json.dumps(serialize_parent_channel(state)))) == state
-    assert state.next_seq == MAX_RETAINED_UPDATES + 4
+    assert state.next_seq == _MAX_RETAINED_UPDATES + 4
 
 
 @pytest.mark.asyncio
@@ -278,7 +278,7 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                 assert "parent_updates" not in json.loads(await JobTools(paths).job(action="list"))[0]
                 await coordinator._admit_follow_ups(runtime)
                 bot.admit_job_follow_up.assert_not_awaited()
-            for wake in range(MAX_BLOCKER_WAKES_PER_TURN + 1):
+            for wake in range(_MAX_BLOCKER_WAKES_PER_TURN + 1):
                 for text in ("first", "second"):
                     await runtime.record_parent_update(
                         job.job_id,
@@ -290,7 +290,7 @@ async def test_foreground_blocker_then_bounded_idle_wakes(  # noqa: PLR0915
                 # Two new blockers coalesce; repeating the pass cannot wake for the same sequence again.
                 await coordinator._admit_follow_ups(runtime)
                 await coordinator._admit_follow_ups(runtime)
-                assert bot.admit_job_follow_up.await_count == min(wake + 1, MAX_BLOCKER_WAKES_PER_TURN)
+                assert bot.admit_job_follow_up.await_count == min(wake + 1, _MAX_BLOCKER_WAKES_PER_TURN)
             assert bot.admit_job_follow_up.await_args.kwargs == {
                 "subagent_update": True,
                 "turn_restrictions": TurnRestrictions(),

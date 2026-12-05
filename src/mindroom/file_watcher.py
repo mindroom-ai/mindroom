@@ -13,6 +13,8 @@ from mindroom.logging_config import get_logger
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
+__all__ = ["watch_paths"]
+
 logger = get_logger(__name__)
 _WATCH_SCAN_INTERVAL_SECONDS = 1.0
 _WATCH_TREE_DEBOUNCE_SECONDS = 1.0

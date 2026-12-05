@@ -28,6 +28,32 @@ if TYPE_CHECKING:
     from .approval_cards import ApprovalDecisionMetadata, RecordedApprovalDecision
     from .backend import Row, Transaction
 
+__all__ = [
+    "JOB_ENDED_REASON",
+    "JOB_RUN_PREFIX",
+    "LIVE_CARD",
+    "REPLY_STOPPED_REASON",
+    "ApprovalCall",
+    "ApprovalDecision",
+    "BackgroundApprovalDecision",
+    "CallKey",
+    "DecisionStatus",
+    "OwnerKind",
+    "approval_arguments_digest",
+    "delete_reply_calls",
+    "deny_pending",
+    "detached_decision",
+    "insert_detached",
+    "insert_reply_generation",
+    "prune",
+    "reply_call",
+    "reply_call_rows",
+    "resolve_call",
+    "set_approver",
+    "tool_job_run_id",
+    "undecided_tool_call_ids",
+]
+
 type OwnerKind = Literal["reply", "job", "script", "scheduled"]
 type DecisionStatus = Literal["approved", "denied", "expired"]
 

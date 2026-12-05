@@ -17,6 +17,16 @@ from mindroom.matrix.server_features import homeserver_unstable_features
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "RETRY_BACKOFF_SECONDS",
+    "LiveSendOutcome",
+    "frame_fits",
+    "frame_plaintext_size",
+    "homeserver_relays_live_frames",
+    "plaintext_size_fits",
+    "send_live_frame",
+]
+
 logger = get_logger(__name__)
 
 # MindRoom's Tuwunel fork lists this while it relays custom ephemeral events only to syncs that opt into their type.

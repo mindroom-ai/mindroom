@@ -32,6 +32,19 @@ if TYPE_CHECKING:
     from mindroom.hooks import MessageEnvelope
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = [
+    "CONTACT_ACCEPTANCE_HOOK_PREFIX",
+    "contact_admission",
+    "contact_counterparty_agent",
+    "contact_kickoff_item",
+    "contact_room",
+    "contact_session_check",
+    "contact_tool_choices",
+    "contact_turn_instructions",
+    "contact_turn_tools",
+    "is_active_remote_agent_in_room",
+    "unmentioned_message_answerer",
+]
 
 CONTACT_ACCEPTANCE_HOOK_PREFIX = "native:contacts:"
 

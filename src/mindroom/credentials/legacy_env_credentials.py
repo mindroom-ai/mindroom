@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
     from mindroom.credentials.manager import CredentialsManager
 
+__all__ = ["remove_environment_copies"]
+
 logger = get_logger(__name__)
 
 

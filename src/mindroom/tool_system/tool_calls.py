@@ -23,6 +23,14 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "ToolCallTiming",
+    "record_tool_failure",
+    "record_tool_success",
+    "sanitize_failure_text",
+    "sanitize_failure_value",
+]
+
 logger = get_logger(__name__)
 
 _TRUNCATED = "... [truncated]"

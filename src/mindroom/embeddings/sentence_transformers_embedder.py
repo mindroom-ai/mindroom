@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import EmbeddingPurpose
 
+__all__ = ["create_sentence_transformers_embedder"]
+
 
 class _SentenceTransformerModel(Protocol):
     """The two encode calls MindRoom makes on a loaded ``SentenceTransformer``."""

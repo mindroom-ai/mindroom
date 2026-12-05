@@ -12,6 +12,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = [
+    "EVENT_SOURCE_ID_PATTERN",
+    "Ed25519EventSourceConfig",
+    "ExternalEventSourceConfig",
+    "GitHubEventSourceConfig",
+    "HmacEventSourceConfig",
+    "TriggersConfig",
+    "normalize_ed25519_public_key",
+]
+
 _ENV_VAR_NAME_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 EVENT_SOURCE_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")

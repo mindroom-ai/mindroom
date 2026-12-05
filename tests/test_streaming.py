@@ -45,7 +45,7 @@ from mindroom.streaming import (
     StreamingDeliveryError,
     StreamingLifecycleSuspensionError,
     StreamingPresentation,
-    StreamingResponse,
+    _StreamingResponse,
     _tool_traces_match,
     send_streaming_response,
     stream_progress_edits,
@@ -270,7 +270,7 @@ async def test_a_progress_drain_failure_seen_only_as_the_stream_stops_fails_the_
 
     async def finish_once_the_drain_failed(
         _response_stream: AsyncIterator[object],
-        _streaming: StreamingResponse,
+        _streaming: _StreamingResponse,
         progress_task: asyncio.Task[None] | None,
         _delivery_task: asyncio.Task[None] | None,
         _delivery_queue: asyncio.Queue[object | None],
@@ -504,7 +504,7 @@ async def test_visible_progress_waits_for_matrix_acknowledgement(config: Config,
             return None
         return await gateway.send(client, room_id, content)
 
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
         config=config,
@@ -581,7 +581,7 @@ async def test_stream_driver_publishes_only_visible_text_to_progress_callback(co
 async def test_hidden_tool_calls_publish_no_trace_to_progress_callback(config: Config) -> None:
     """Hidden tool calls leave no markers, so marker-shaped agent text must not meet their trace."""
     traces: list[tuple[ToolTraceEntry, ...]] = []
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
         config=config,
@@ -611,7 +611,7 @@ async def test_streaming_mentions_fail_closed_without_a_complete_roster(config: 
         room.add_member(client.user_id, None, None)
         client.rooms[target.room_id] = room
     gateway = _FakeGateway()
-    stream = StreamingResponse(
+    stream = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=target,
         config=config,
@@ -639,7 +639,7 @@ async def test_nonterminal_delivery_formats_off_event_loop_thread(config: Config
         delivered_content.update(content)
         return DeliveredMatrixEvent(event_id="$stream_1", content_sent=dict(content))
 
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
         config=config,
@@ -701,7 +701,7 @@ async def test_stream_reuses_markdown_without_reusing_delivery_metadata(config: 
     ) as render:
         for _ in range(2):
             gateway = _FakeGateway()
-            streaming = StreamingResponse(
+            streaming = _StreamingResponse(
                 provenance=UNRESTRICTED_OUTPUT,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
                 config=config,
@@ -728,7 +728,7 @@ async def test_stream_reuses_markdown_without_reusing_delivery_metadata(config: 
 @pytest.mark.parametrize("change", ["text", "mention_config"])
 async def test_stream_rerenders_changed_markdown(config: Config, change: str) -> None:
     """Reuse must not retain old text or old mention display names after config changes."""
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
         config=config,
@@ -779,7 +779,7 @@ async def test_placeholder_ack_waits_for_answer_ack_before_marking_substantive(c
         delivered_bodies.append(new_content["body"])
         return DeliveredMatrixEvent(event_id="$answer-edit", content_sent=dict(new_content))
 
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
         config=config,
@@ -814,7 +814,7 @@ async def test_placeholder_ack_waits_for_answer_ack_before_marking_substantive(c
 
 def test_delivery_snapshot_isolates_tool_trace(config: Config) -> None:
     """Snapshot formatting should not observe later live tool-trace mutations."""
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
         config=config,
@@ -841,7 +841,7 @@ def test_delivery_snapshot_isolates_tool_trace(config: Config) -> None:
 
 def test_delivery_preparation_builds_thread_relation_only_for_initial_send(config: Config) -> None:
     """Edit payloads must not put dead thread or reply relations in m.new_content."""
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", "$thread", "$reply"),
         config=config,
@@ -887,7 +887,7 @@ def test_delivery_preparation_builds_thread_relation_only_for_initial_send(confi
 
 def test_streaming_edits_hide_an_interactive_block_until_it_closes(config: Config) -> None:
     """A question block still arriving is raw JSON, so edits show the text before it until the block closes."""
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", "$thread", "$reply"),
         config=config,
@@ -911,7 +911,7 @@ def test_streaming_edits_hide_an_interactive_block_until_it_closes(config: Confi
 
 def test_progress_with_only_an_unfinished_interactive_block_shows_placeholder(config: Config) -> None:
     """An unfinished block without any preceding text shows the placeholder without a warning."""
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", "$thread", "$reply"),
         config=config,
@@ -943,7 +943,7 @@ def test_streaming_edits_hide_a_mention_still_arriving(
     shown_user_id: str | None,
 ) -> None:
     """An edit leaves out a trailing mention until it is complete, so it never pills a prefix of the ID."""
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", "$thread", "$reply"),
         config=config,
@@ -978,7 +978,7 @@ _PICK_BLOCK_JSON = '{"question": "Pick one", "options": [{"emoji": "✅", "label
 )
 def test_in_progress_edits_render_every_complete_interactive_block(config: Config, streamed: str) -> None:
     """Edits show each block the parser accepts as its question and keep a block still arriving hidden."""
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", "$thread", "$reply"),
         config=config,
@@ -1184,7 +1184,7 @@ async def test_a_failed_progress_edit_is_retried_at_the_update_cadence_not_on_th
             return None
         return DeliveredMatrixEvent(event_id="$edit", content_sent=dict(new_content))
 
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
         config=config,
@@ -1608,7 +1608,7 @@ async def test_stopping_a_resumed_stream_keeps_the_stopped_text(config: Config) 
 async def test_a_failed_first_resumed_edit_keeps_the_stopped_text(config: Config) -> None:
     """A resumed reply has an acknowledged body even before its first new edit lands."""
     client = make_matrix_client_mock(user_id="@mindroom_helper:localhost")
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", "$thread", "$source"),
         config=config,

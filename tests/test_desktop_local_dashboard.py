@@ -19,7 +19,7 @@ import pytest
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.desktop import local_dashboard
-from mindroom.desktop.native_host import NativeDesktopHost, serve_native_stream
+from mindroom.desktop.native_host import _NativeDesktopHost, _serve_native_stream
 from mindroom.desktop.native_protocol import NativeProtocolError, NativeRequest, parse_native_request
 from mindroom.services.config import ServiceStatus
 from mindroom.services.launchd import manager as launchd_manager
@@ -83,7 +83,7 @@ async def test_dashboard_key_reaches_only_a_port_that_the_mindroom_service_alone
         config_path=tmp_path / "config.yaml",
         process_env={"MINDROOM_URL": f"http://127.0.0.1:{port}", "MINDROOM_API_KEY": "service-only-key"},
     )
-    host = NativeDesktopHost(paths, helper_version="test")
+    host = _NativeDesktopHost(paths, helper_version="test")
     request = NativeRequest(str(uuid4()), "dashboard_configuration", {})
 
     assert await host.handle(request) == {"url": f"http://127.0.0.1:{port}", "api_key": "service-only-key"}
@@ -114,7 +114,7 @@ async def test_dashboard_reads_and_refreshes_config_adjacent_env_without_pairing
     env = tmp_path / ".env"
     env.write_text('MINDROOM_API_KEY="test-first-key"\nMINDROOM_URL=http://localhost:8877\n')
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
-    host = NativeDesktopHost(paths, helper_version="test")
+    host = _NativeDesktopHost(paths, helper_version="test")
     request = NativeRequest(str(uuid4()), "dashboard_configuration", {})
     assert await host.handle(request) == {"url": "http://127.0.0.1:8877", "api_key": "test-first-key"}
     env.write_text("MINDROOM_API_KEY='test-rotated-key'\n")
@@ -148,7 +148,7 @@ async def test_dashboard_rejects_nonlocal_or_ambiguous_destination(tmp_path: Pat
             "MINDROOM_API_KEY": "do-not-echo-this-key",
         },
     )
-    host = NativeDesktopHost(paths, helper_version="test")
+    host = _NativeDesktopHost(paths, helper_version="test")
     with pytest.raises(NativeProtocolError) as caught:
         await host.handle(NativeRequest(str(uuid4()), "dashboard_configuration", {}))
     assert caught.value.code == "dashboard_configuration_invalid"
@@ -165,7 +165,7 @@ async def test_dashboard_supports_no_key_and_ipv6(tmp_path: Path) -> None:
             "MINDROOM_URL": "http://[::1]:8877/",
         },
     )
-    result = await NativeDesktopHost(paths, helper_version="test").handle(
+    result = await _NativeDesktopHost(paths, helper_version="test").handle(
         NativeRequest(str(uuid4()), "dashboard_configuration", {}),
     )
     assert result == {"url": "http://[::1]:8877", "api_key": None}
@@ -181,7 +181,7 @@ def test_dashboard_request_is_only_a_native_protocol_action() -> None:
 async def test_dashboard_configuration_does_not_wait_for_lifecycle_lock(tmp_path: Path) -> None:
     """A slow login or bridge start must not delay this local config read."""
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
-    host = NativeDesktopHost(paths, helper_version="test")
+    host = _NativeDesktopHost(paths, helper_version="test")
     await host._setup_lock.acquire()
     try:
         result = await asyncio.wait_for(
@@ -202,7 +202,7 @@ async def test_dashboard_port_check_keeps_the_helper_loop_running(
     loop_ran = threading.Event()
     monkeypatch.setattr(local_dashboard, "_service_owns_port", lambda _port: loop_ran.wait(timeout=5))
     paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={"MINDROOM_API_KEY": "test-key"})
-    host = NativeDesktopHost(paths, helper_version="test")
+    host = _NativeDesktopHost(paths, helper_version="test")
 
     async def bridge_work() -> None:
         await asyncio.sleep(0)
@@ -234,10 +234,10 @@ def test_dashboard_configuration_bypasses_saturated_regular_stdio_lane() -> None
             await self.release.wait()
             return {}
 
-        def add_status_change_listener(self, _callback: object) -> object:
+        def _add_status_change_listener(self, _callback: object) -> object:
             return lambda: None
 
-        async def start_extension_hub(self) -> None:
+        async def _start_extension_hub(self) -> None:
             return None
 
         async def shutdown(self) -> None:
@@ -252,7 +252,7 @@ def test_dashboard_configuration_bypasses_saturated_regular_stdio_lane() -> None
         for request in requests
     )
     output = io.BytesIO()
-    asyncio.run(serve_native_stream(SaturatedHost(), input_stream=io.BytesIO(records), output_stream=output))  # type: ignore[arg-type]
+    asyncio.run(_serve_native_stream(SaturatedHost(), input_stream=io.BytesIO(records), output_stream=output))  # type: ignore[arg-type]
     responses = {
         message["request_id"]: message
         for line in output.getvalue().splitlines()

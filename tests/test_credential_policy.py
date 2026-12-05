@@ -15,7 +15,7 @@ from mindroom.credentials.policy import (
     is_global_credential_service,
     looks_like_oauth_credentials,
 )
-from mindroom.egress_broker.oauth_reuse import OAUTH_REUSE_CREDENTIAL_SERVICE
+from mindroom.egress_broker.oauth_reuse import _OAUTH_REUSE_CREDENTIAL_SERVICE
 
 
 @pytest.mark.parametrize(
@@ -81,8 +81,8 @@ def test_agent_keys_account_opt_ins_stay_primary_only(scope: str | None) -> None
 
     The generic credentials API rejects egress documents and worker leases skip them.
     """
-    policy = credential_service_policy(OAUTH_REUSE_CREDENTIAL_SERVICE, scope)
-    assert is_egress_broker_service(OAUTH_REUSE_CREDENTIAL_SERVICE)
+    policy = credential_service_policy(_OAUTH_REUSE_CREDENTIAL_SERVICE, scope)
+    assert is_egress_broker_service(_OAUTH_REUSE_CREDENTIAL_SERVICE)
     assert not policy.leasable
     assert not policy.grantable
 

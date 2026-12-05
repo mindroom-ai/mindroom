@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["Link", "LinkBook", "read_links", "update_links"]
+
 
 class Link(BaseModel):
     """One SSH node for a worker key."""

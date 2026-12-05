@@ -23,6 +23,14 @@ if TYPE_CHECKING:
     from mindroom.memory.auto_flush import FlushConversationState, FlushScope
     from mindroom.session_storage.store import ConversationStore, LoggedRun
 
+__all__ = [
+    "migrate_auto_flush_progress",
+    "released_flush_start",
+    "released_note_covers",
+    "released_note_turns",
+    "remove_legacy_flush_queue",
+]
+
 _QUEUE_FILENAMES = ("memory_flush_state.json", "memory_flush_state.json.tmp")
 # The released tag's spelling, which stays as released whatever the current tag becomes.
 _RELEASED_TAG_PREFIX = "[auto_flush:"

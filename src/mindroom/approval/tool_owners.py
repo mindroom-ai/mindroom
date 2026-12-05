@@ -31,6 +31,14 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "authorize_prepared_tool_call",
+    "check_prepared_catalog_authority",
+    "require_original_toolkit",
+    "required_approval_tool_names",
+    "validate_approval_tool_owners",
+]
+
 # Root `Config` sections whose authority is checked per agent, per call, or live rather than dumped whole.
 _SCOPED_CONFIG_FIELDS = frozenset({"agents", "personal_agents", "teams", "tool_approval"})
 

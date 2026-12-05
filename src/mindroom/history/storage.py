@@ -66,6 +66,26 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.llm.usage import MessageMetrics, ProviderCall
 
+__all__ = [
+    "append_compaction_chunk",
+    "append_fold",
+    "has_queued_force_compaction",
+    "latest_summary_row_id",
+    "new_scope_session",
+    "persist_native_after_checkpoint",
+    "read_chunk_basis",
+    "read_fold_basis",
+    "read_scope_seen_event_ids",
+    "read_scope_state",
+    "record_summary_usage",
+    "remove_history_of_redacted_events",
+    "remove_runs_answering",
+    "run_folded_tool_call_ids",
+    "set_force_compaction",
+    "set_pending_idle_compaction",
+    "update_pruned_tool_outputs",
+]
+
 
 async def record_summary_usage(
     model: ModelIdentity,

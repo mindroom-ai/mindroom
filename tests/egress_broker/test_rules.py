@@ -18,12 +18,12 @@ from mindroom.config.egress_broker import (
 from mindroom.egress_broker.rules import (
     EgressRules,
     Route,
+    _host_has_rules,
+    _is_ambiguous_path,
+    _match_rule,
+    _path_matches,
     config_covers_rule,
-    host_has_rules,
     inject_credentials,
-    is_ambiguous_path,
-    match_rule,
-    path_matches,
     read_only_allows,
     route_request,
     strip_hop_by_hop,
@@ -59,7 +59,7 @@ def test_exact_host_beats_wildcard() -> None:
             "exact": EgressService(rules=[_rule("api.github.com")]),
         },
     )
-    result = match_rule(config, "api.github.com", 443, "/user")
+    result = _match_rule(config, "api.github.com", 443, "/user")
     assert result is not None
     assert result.rule.host == "api.github.com"
 
@@ -68,11 +68,11 @@ def test_wildcard_matches_one_label_only() -> None:
     """Wildcard *.example.com matches only one additional label."""
     config = _config(_rule("*.example.com"))
     # Matches one label
-    assert match_rule(config, "a.example.com", 443, "/") is not None
+    assert _match_rule(config, "a.example.com", 443, "/") is not None
     # Does not match two labels
-    assert match_rule(config, "a.b.example.com", 443, "/") is None
+    assert _match_rule(config, "a.b.example.com", 443, "/") is None
     # Does not match base domain
-    assert match_rule(config, "example.com", 443, "/") is None
+    assert _match_rule(config, "example.com", 443, "/") is None
 
 
 def test_port_specific_rule_wins_and_other_port_never_matches() -> None:
@@ -83,17 +83,17 @@ def test_port_specific_rule_wins_and_other_port_never_matches() -> None:
         _rule("api.example.com", port=8080, auth=EgressAuth(type="header", name="X-Other")),
     )
     # Port 443 matches the port-specific rule
-    result = match_rule(config, "api.example.com", 443, "/")
+    result = _match_rule(config, "api.example.com", 443, "/")
     assert result is not None
     assert result.rule.auth.name == "X-Key"
 
     # Port 8080 matches its specific rule
-    result = match_rule(config, "api.example.com", 8080, "/")
+    result = _match_rule(config, "api.example.com", 8080, "/")
     assert result is not None
     assert result.rule.auth.name == "X-Other"
 
     # Port 9000 matches the rule without port
-    result = match_rule(config, "api.example.com", 9000, "/")
+    result = _match_rule(config, "api.example.com", 9000, "/")
     assert result is not None
     assert result.rule.auth.name is None
 
@@ -104,7 +104,7 @@ def test_longest_path_prefix_wins() -> None:
         _rule("api.example.com", "/"),
         _rule("api.example.com", "/repos/", auth=EgressAuth(type="header", name="X-Repos")),
     )
-    result = match_rule(config, "api.example.com", 443, "/repos/x")
+    result = _match_rule(config, "api.example.com", 443, "/repos/x")
     assert result is not None
     assert result.rule.path_prefix == "/repos/"
 
@@ -113,7 +113,7 @@ def test_equally_specific_rules_go_to_the_service_whose_name_sorts_first() -> No
     """A tie goes to the service whose name sorts first, whatever order the services are written in."""
     tied = EgressService(rules=[_rule("api.example.com")])
     for services in ({"zeta": tied, "alpha": tied}, {"alpha": tied, "zeta": tied}):
-        result = match_rule(EgressBrokerConfig(services=services), "api.example.com", 443, "/")
+        result = _match_rule(EgressBrokerConfig(services=services), "api.example.com", 443, "/")
         assert result is not None
         assert result.service == "alpha"
 
@@ -122,7 +122,7 @@ def test_equally_specific_rules_of_one_service_keep_their_order() -> None:
     """Within one service, the first of two equally specific rules wins."""
     first = _rule("api.example.com", auth=EgressAuth(type="header", name="X-First"))
     second = _rule("api.example.com", auth=EgressAuth(type="header", name="X-Second"))
-    result = match_rule(_config(first, second), "api.example.com", 443, "/")
+    result = _match_rule(_config(first, second), "api.example.com", 443, "/")
     assert result is not None
     assert result.rule is first
 
@@ -165,9 +165,9 @@ def test_a_request_routes_to_a_service_that_serves_its_agent() -> None:
 def test_no_rule_returns_none_and_host_has_rules_false() -> None:
     """No matching rule returns None and host_has_rules returns False."""
     config = _config(_rule("api.example.com"))
-    assert match_rule(config, "other.example.com", 443, "/") is None
-    assert not host_has_rules(config, "other.example.com", 443)
-    assert host_has_rules(config, "api.example.com", 443)
+    assert _match_rule(config, "other.example.com", 443, "/") is None
+    assert not _host_has_rules(config, "other.example.com", 443)
+    assert _host_has_rules(config, "api.example.com", 443)
 
 
 def _github_repo_config(*, restrict: bool, graphql: bool = False) -> EgressBrokerConfig:
@@ -206,16 +206,16 @@ def _github_repo_config(*, restrict: bool, graphql: bool = False) -> EgressBroke
 )
 def test_path_matches_by_segment(prefix: str, path: str, expected: bool) -> None:
     """A prefix without a trailing slash matches whole segments; one with a trailing slash matches by plain prefix."""
-    assert path_matches(prefix, path) is expected
+    assert _path_matches(prefix, path) is expected
 
 
 def test_match_rule_skips_sibling_repository_sharing_a_prefix() -> None:
     """`/repos/o/agent-cli` never selects the rule for `/repos/o/agent-cli-old`, so it gets no credentials."""
     config = _github_repo_config(restrict=False)
 
-    assert match_rule(config, "api.github.com", 443, "/repos/basnijholt/agent-cli/pulls") is not None
-    assert match_rule(config, "api.github.com", 443, "/repos/basnijholt/agent-cli-old") is None
-    assert match_rule(config, "api.github.com", 443, "/repos/basnijholt/agent-cli-old/pulls") is None
+    assert _match_rule(config, "api.github.com", 443, "/repos/basnijholt/agent-cli/pulls") is not None
+    assert _match_rule(config, "api.github.com", 443, "/repos/basnijholt/agent-cli-old") is None
+    assert _match_rule(config, "api.github.com", 443, "/repos/basnijholt/agent-cli-old/pulls") is None
 
 
 @pytest.mark.parametrize(
@@ -255,7 +255,7 @@ def test_ambiguous_paths_are_detected(path: str) -> None:
 
     A path still changing after four rounds of percent-decoding is ambiguous too.
     """
-    assert is_ambiguous_path(path)
+    assert _is_ambiguous_path(path)
 
 
 @pytest.mark.parametrize(
@@ -282,7 +282,7 @@ def test_ordinary_paths_are_not_ambiguous(path: str) -> None:
 
     GitLab's `group%2Fproject` and clients that encode `/` in label or branch names must keep working.
     """
-    assert not is_ambiguous_path(path)
+    assert not _is_ambiguous_path(path)
 
 
 def test_route_matches_injects_and_forwards_unmatched_paths_without_restriction() -> None:
@@ -359,7 +359,7 @@ def test_restrict_from_any_service_on_the_host_applies() -> None:
     assert open_route.match.service == "open"
     assert _route(config, "other.example.com", 443, "/c") == Route(
         host_has_rules=True,
-        match=match_rule(config, "other.example.com", 443, "/c"),
+        match=_match_rule(config, "other.example.com", 443, "/c"),
     )
 
     port_bound = EgressService(
@@ -570,7 +570,7 @@ def test_a_restrict_only_service_never_injects() -> None:
     alone = _merged({}, {"limit": _limit(_rule("api.example.com", "/ok"))})
     assert route_request(alone, "api.example.com", 443, "/ok/x") == Route(host_has_rules=True)
     assert route_request(alone, "api.example.com", 443, "/no").refusal == "path_not_allowed"
-    assert match_rule(alone.effective, "api.example.com", 443, "/ok/x") is None
+    assert _match_rule(alone.effective, "api.example.com", 443, "/ok/x") is None
     assert alone.intercepts("api.example.com", 443)
 
 

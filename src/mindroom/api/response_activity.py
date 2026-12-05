@@ -20,6 +20,8 @@ from mindroom.runtime_state import get_runtime_state
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+__all__ = ["detailed_response_activity", "response_activity", "router", "track_openai_request"]
+
 router = APIRouter(prefix="/api/responses", tags=["responses"])
 
 

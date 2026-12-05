@@ -32,6 +32,20 @@ if TYPE_CHECKING:
     from ._entrypoint_snapshots import ConversationRef
     from ._shared import MemoryResult
 
+__all__ = [
+    "MemoryPromptParts",
+    "add_agent_memory",
+    "append_agent_daily_memory",
+    "build_memory_prompt_parts",
+    "conversation_entrypoint_preamble",
+    "delete_agent_memory",
+    "get_agent_memory",
+    "list_all_agent_memories",
+    "search_agent_memories",
+    "store_conversation_memory",
+    "update_agent_memory",
+]
+
 logger = get_logger(__name__)
 
 

@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from mindroom.terminal.client import TerminalStream, WorkerTerminals
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["TerminalTools"]
+
 _COLS, _ROWS = 120, 32
 _DEFAULT_TIMEOUT_SECONDS = 30.0
 _MAX_TIMEOUT_SECONDS = 600.0

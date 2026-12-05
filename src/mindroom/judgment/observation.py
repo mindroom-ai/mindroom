@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from mindroom.judgment.answers import JudgmentFailure
     from mindroom.llm.usage import ProviderCall
 
+__all__ = ["JudgmentObserver", "JudgmentSummary", "bind_judgment_observer", "current_judgment_observer"]
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class JudgmentSummary:

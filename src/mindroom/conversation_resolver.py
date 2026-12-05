@@ -61,6 +61,14 @@ if TYPE_CHECKING:
     from mindroom.thread_utils import RoomMentionAnalysis
     from mindroom.turns.facts import IngressFacts
 
+__all__ = [
+    "ConversationResolver",
+    "ConversationResolverDeps",
+    "DegradedThreadHistoryError",
+    "MessageContext",
+    "read_fresh_thread_history",
+]
+
 # nio retries a stalled or rate-limited homeserver read without limit.
 _RELATED_THREAD_LOOKUP_TIMEOUT_SECONDS = 10.0
 

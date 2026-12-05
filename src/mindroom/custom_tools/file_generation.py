@@ -18,6 +18,8 @@ from mindroom.path_confinement import open_directory_within_root
 from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.tool_function import ToolValue
 
+__all__ = ["FileGenerationTools"]
+
 logger = get_logger(__name__)
 
 _FileFormat = Literal["json", "csv", "pdf", "docx", "html", "txt", "code"]

@@ -28,6 +28,22 @@ if TYPE_CHECKING:
 
     from mindroom.oauth.providers import OAuthProvider
 
+__all__ = [
+    "OAUTH_CLIENT_CONFIG_RESPONSE_FIELDS",
+    "OAuthCredentialServiceMatch",
+    "OAuthCredentialServices",
+    "dashboard_credentials_for_save",
+    "dashboard_may_edit_oauth_match",
+    "oauth_services_for_request",
+    "preserve_oauth_client_config_from_existing",
+    "reject_oauth_api_key_read_field",
+    "reject_oauth_api_key_write_field",
+    "reject_oauth_client_config_copy",
+    "reject_oauth_credentials_document",
+    "reject_oauth_token_service",
+    "validate_oauth_client_config_fields",
+]
+
 _OAUTH_TOKEN_CREDENTIALS_ERROR = "OAuth token credentials must be managed through the OAuth connect flow."  # noqa: S105
 _OAUTH_CLIENT_CONFIG_FIELDS = frozenset({"client_id", "client_secret", "redirect_uri"})
 OAUTH_CLIENT_CONFIG_RESPONSE_FIELDS = _OAUTH_CLIENT_CONFIG_FIELDS - {"client_secret"}

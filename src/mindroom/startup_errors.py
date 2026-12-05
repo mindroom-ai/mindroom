@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__ = ["EventJournalLostError", "MatrixSessionPoisonedError", "PermanentStartupError"]
+
 
 class PermanentStartupError(ValueError):
     """Raised for startup failures that should not be retried."""

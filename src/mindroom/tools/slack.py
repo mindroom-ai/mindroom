@@ -18,6 +18,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.slack import SlackTools
 
+__all__ = ["slack_tools"]
+
 
 @register_tool_with_metadata(
     name="slack",

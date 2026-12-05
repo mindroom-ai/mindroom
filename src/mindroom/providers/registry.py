@@ -68,9 +68,7 @@ __all__ = [
     "build_model_provider",
     "check_extra_kwargs",
     "configured_model",
-    "fallback_chain",
     "model_token_counter",
-    "stream_idle_timeout_seconds",
 ]
 
 logger = get_logger(__name__)
@@ -199,7 +197,7 @@ def build_model_provider(
     ``execution_identity`` scopes Codex and Kimi prompt-cache and session keys, and Claude Code and GitHub Copilot
     processes.
     Raises ``ValueError`` for an unknown model name, an unsupported provider, or ``extra_kwargs`` its route
-    does not accept. A model with ``fallbacks`` answers through its fallback chain (``fallback_chain``), whose
+    does not accept. A model with ``fallbacks`` answers through its fallback chain (``_fallback_chain``), whose
     providers are built on first use.
     """
     bound_scope = current_ai_policy_scope()
@@ -211,7 +209,7 @@ def build_model_provider(
         purpose=purpose,
         bound_scope=bound_scope,
     )
-    chain = fallback_chain(config, runtime_paths, model_name, execution_identity=execution_identity, purpose=purpose)
+    chain = _fallback_chain(config, runtime_paths, model_name, execution_identity=execution_identity, purpose=purpose)
     if chain:
         bound_requester = execution_identity.requester_id if execution_identity is not None else None
 
@@ -265,7 +263,7 @@ def _cooldown_key(config: Config, model_name: str) -> str:
     return f"{base_name}:{model.provider}:{model.id}:{model.host or ''}"
 
 
-def fallback_chain(
+def _fallback_chain(
     config: Config,
     runtime_paths: RuntimePaths,
     model_name: str,
@@ -338,7 +336,7 @@ def _build_single_provider(
     )
     provider = wrap_provider(
         adapter,
-        idle_timeout_seconds=stream_idle_timeout_seconds(model_config, runtime_paths),
+        idle_timeout_seconds=_stream_idle_timeout_seconds(model_config, runtime_paths),
         media_fallback_prompt=config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
         request_log=request_log,
     )
@@ -369,7 +367,7 @@ def _sets_base_url(value: object) -> bool:
     return any((key == "base_url" and bool(item)) or _sets_base_url(item) for key, item in settings.items())
 
 
-def stream_idle_timeout_seconds(model_config: ModelConfig, runtime_paths: RuntimePaths) -> float | None:
+def _stream_idle_timeout_seconds(model_config: ModelConfig, runtime_paths: RuntimePaths) -> float | None:
     """Return the silence limit for one model's streamed requests, or None for no limit.
 
     Unset, hosted providers on their built-in endpoint get 300 s; local servers and configured endpoints, a

@@ -74,6 +74,8 @@ if TYPE_CHECKING:
 
 from mindroom.config.main import CONFIG_LOAD_USER_ERROR_TYPES, Config, iter_config_validation_messages
 
+__all__ = ["doctor"]
+
 
 def doctor(config_path: Path | None = None, storage_path: Path | None = None) -> None:
     """Check your environment for common issues.

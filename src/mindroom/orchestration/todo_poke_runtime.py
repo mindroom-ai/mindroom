@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.todo_poke import MessageCursor
     from mindroom.event_journal import ConversationCursor
 
+__all__ = ["TodoPokeRuntimeCoordinator"]
 
 logger = get_logger(__name__)
 _HUMAN_ACTIVITY_WINDOW_MESSAGES = 50

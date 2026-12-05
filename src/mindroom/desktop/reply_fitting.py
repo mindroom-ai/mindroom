@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 
     from mindroom.desktop.protocol import DesktopCommand, EncryptedDesktopMedia
 
+__all__ = ["fits_inline", "leftmost_fitting", "response_metrics", "success_response"]
+
 
 def response_metrics(*, elapsed_ms: int, structured_bytes: int, screenshot_bytes: int) -> dict[str, int]:
     """Build the metrics every executed reply carries."""

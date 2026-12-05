@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from contextlib import ExitStack
     from pathlib import Path
 
+__all__ = ["ConversionSpaceError", "leave_write_ahead_log", "write_conversion_backup"]
+
 _TEMPORARY_SUFFIX = ".tmp"
 
 

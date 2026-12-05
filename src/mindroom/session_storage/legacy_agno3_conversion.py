@@ -86,7 +86,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # The suffix of the backup a database in the Agno layout gets before its conversion.
-BACKUP_SUFFIX = ".pre-storage-v2"
+_BACKUP_SUFFIX = ".pre-storage-v2"
 # Startup skips a locked database at once; its owner converts it with the full timeout when it next opens it.
 _STARTUP_LOCK_TIMEOUT_SECONDS = 0.0
 # The dropped Agno tables leave their pages free; compacting the file pays off once they are a quarter of it.
@@ -270,7 +270,7 @@ def _convert(
     write_conversion_backup(
         path,
         descriptors,
-        suffix=BACKUP_SUFFIX,
+        suffix=_BACKUP_SUFFIX,
         size_factor=2.5,
         copied_bytes=adoption_copy_bytes(connection, names),
     )
@@ -872,7 +872,6 @@ def _write_meta(connection: sqlite3.Connection, names: TableNames, next_seq: int
 
 
 __all__ = [
-    "BACKUP_SUFFIX",
     "convert_conversation_database",
     "migrate_conversation_storage",
 ]

@@ -4,6 +4,8 @@ from pydantic import BaseModel, ConfigDict, Field, NonNegativeFloat
 
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = ["BudgetsConfig"]
+
 
 class BudgetsConfig(BaseModel):
     """Default monthly USD cap per requester, with a fallback model once a cap is reached."""

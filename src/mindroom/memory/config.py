@@ -38,6 +38,16 @@ if TYPE_CHECKING:
     from mindroom.embeddings.base import Embedder, EmbeddingPurpose
     from mindroom.llm.errors import ProviderError
 
+__all__ = [
+    "MEM0_COLLECTION_PREFIX",
+    "create_memory_instance",
+    "mem0_chroma_path",
+    "mem0_collection_name",
+    "mem0_ollama_host",
+    "mem0_store_exists",
+    "recorded_embedder_failures",
+]
+
 _T = TypeVar("_T")
 
 logger = get_logger(__name__)

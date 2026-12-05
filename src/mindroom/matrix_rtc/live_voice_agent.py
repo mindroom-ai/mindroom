@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from livekit.agents.llm import ChatContext, RealtimeSessionReconnectedEvent
     from livekit.plugins.openai.realtime import GPTLiveDelegation, GPTLiveSession
 
+__all__ = ["LiveVoiceBridge", "LiveVoiceSession"]
+
 logger = get_logger(__name__)
 _DELEGATION_ERROR = "Voice call error: the agent could not complete the delegated request. Please try again."
 _EMPTY_DELEGATION_RESPONSE = "No response is available from the agent for this request."

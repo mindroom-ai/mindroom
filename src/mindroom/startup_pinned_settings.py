@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["has_pending_restart"]
+
 
 def has_pending_restart(config: Config, runtime_paths: RuntimePaths) -> bool:
     """Return whether any startup-pinned settings differ from the saved config."""

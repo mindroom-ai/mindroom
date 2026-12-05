@@ -24,6 +24,18 @@ from mindroom.tool_system.worker_routing import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = [
+    "PrivateInstance",
+    "PrivateInstanceIdentity",
+    "PrivateInstanceIdentityError",
+    "ensure_private_instance_identity",
+    "load_private_instance_identity",
+    "load_private_instance_record_payload",
+    "parse_private_instance_identity_payload",
+    "private_instances_for_agent",
+    "reconstruct_private_instance_worker_key",
+]
+
 _RECORD_FILENAME: Final = ".mindroom-private-instance.json"
 _LOCK_FILENAME: Final = ".mindroom-private-instance.lock"
 _RECORD_FORMAT: Final = "mindroom-private-instance"

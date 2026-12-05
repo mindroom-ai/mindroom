@@ -24,6 +24,8 @@ from mindroom.tools.native_helpers import restrict_actions
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["telegram_tools"]
+
 _TelegramReadAction = Literal["get_chat", "get_file"]
 _TelegramSendAction = Literal["message", "photo", "document", "video", "audio", "animation", "sticker"]
 _TelegramManageAction = Literal["edit", "delete", "react", "pin"]

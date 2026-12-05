@@ -62,6 +62,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["DelegateTools"]
+
 
 def _model_choice(name: str, model: ModelConfig) -> str:
     """Format one model name, compactly listing reasoning levels with `*` on the default."""

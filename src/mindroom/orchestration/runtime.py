@@ -92,9 +92,7 @@ __all__ = [
     "create_logged_task",
     "current_task_is_process_shutdown",
     "is_permanent_startup_error",
-    "is_sync_restart_cancel",
     "log_cancelled_response",
-    "log_cancelled_response_source",
     "log_startup_phase_finished",
     "log_startup_phase_started",
     "matrix_ingestion_grace_seconds",
@@ -107,7 +105,7 @@ __all__ = [
 ]
 
 
-def is_sync_restart_cancel(exc: asyncio.CancelledError) -> bool:
+def _is_sync_restart_cancel(exc: asyncio.CancelledError) -> bool:
     """Return whether one cancellation was caused by a sync restart."""
     return classify_cancel_source(exc) == "sync_restart"
 
@@ -126,7 +124,7 @@ def log_cancelled_response(
         process_shutdown = current_task_is_process_shutdown()
     except RuntimeError:
         process_shutdown = False
-    log_cancelled_response_source(
+    _log_cancelled_response_source(
         logger,
         cancel_source=classify_cancel_source(exc),
         message_id=message_id,
@@ -137,7 +135,7 @@ def log_cancelled_response(
     )
 
 
-def log_cancelled_response_source(
+def _log_cancelled_response_source(
     logger: structlog.stdlib.BoundLogger,
     *,
     cancel_source: CancelSource,
@@ -446,7 +444,7 @@ async def _run_sync_iteration(bot: AgentBot, *, attempt: int) -> _SyncIterationO
             outcome = _SyncIterationOutcome(restart_reason_category="unexpected_sync_return")
     except asyncio.CancelledError as exc:
         logger.info("sync_task_cancelled", agent=bot.agent_name)
-        if is_sync_restart_cancel(exc):
+        if _is_sync_restart_cancel(exc):
             # A replacement runtime is taking over, so its predecessor's responses
             # must carry sync-restart provenance into the drain below.
             outcome = _SyncIterationOutcome(shutdown_intent=SYNC_RESTART_SHUTDOWN)

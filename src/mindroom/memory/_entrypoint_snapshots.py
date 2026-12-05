@@ -27,6 +27,8 @@ from mindroom.yaml_io import write_text_atomic
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["ConversationRef", "entrypoint_snapshot_path", "stable_entrypoint_preamble", "stamp_entrypoint_snapshot"]
+
 # Retain idle copies for at least a day, or the route's cold bound if it is longer.
 _PRUNE_IDLE_SECONDS = 24 * 3600
 

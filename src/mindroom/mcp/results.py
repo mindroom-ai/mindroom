@@ -25,6 +25,8 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+__all__ = ["tool_value_from_call_result"]
+
 
 def _summarize_embedded_resource(block: EmbeddedResource) -> str:
     resource = block.resource

@@ -13,11 +13,11 @@ import pytest
 
 from mindroom.agent_loop.build import prompt_for_turn
 from mindroom.agent_loop.prompt import (
+    _MATRIX_MARKDOWN_OUTPUT_FORMAT,
+    _MATRIX_TOOL_FOLDING_FORMAT,
     MARKDOWN_OUTPUT_FORMAT,
-    MATRIX_MARKDOWN_OUTPUT_FORMAT,
-    MATRIX_TOOL_FOLDING_FORMAT,
     PromptSpec,
-    render_instructions,
+    _render_instructions,
     render_system_messages,
 )
 from mindroom.agents import create_agent
@@ -77,12 +77,12 @@ def test_instructions_render_as_bullets_unless_one_is_a_block() -> None:
 
     Each is stripped, so a block that ends with a newline is still one blank line from the next.
     """
-    assert render_instructions(["Answer briefly.\n"]) == "Answer briefly.\n"
-    assert render_instructions(["Answer briefly.", " Cite sources. "]) == "- Answer briefly.\n- Cite sources."
-    assert render_instructions(["Answer briefly.", "When unsure:\n- say so\n"]) == (
+    assert _render_instructions(["Answer briefly.\n"]) == "Answer briefly.\n"
+    assert _render_instructions(["Answer briefly.", " Cite sources. "]) == "- Answer briefly.\n- Cite sources."
+    assert _render_instructions(["Answer briefly.", "When unsure:\n- say so\n"]) == (
         "- Answer briefly.\n\nWhen unsure:\n- say so"
     )
-    assert render_instructions(["When unsure:\n- say so\n", "Then:\n- stop\n"]) == (
+    assert _render_instructions(["When unsure:\n- say so\n", "Then:\n- stop\n"]) == (
         "When unsure:\n- say so\n\nThen:\n- stop"
     )
 
@@ -140,8 +140,8 @@ def test_matrix_prompt_examples_are_unbackticked() -> None:
         "$$display$$",
     )
     for example in examples:
-        assert example in MATRIX_MARKDOWN_OUTPUT_FORMAT
-        assert f"`{example}`" not in MATRIX_MARKDOWN_OUTPUT_FORMAT
+        assert example in _MATRIX_MARKDOWN_OUTPUT_FORMAT
+        assert f"`{example}`" not in _MATRIX_MARKDOWN_OUTPUT_FORMAT
 
     assert "@alice:example.org" in AGENT_IDENTITY_CONTEXT_TEMPLATE
     assert "`@alice:example.org`" not in AGENT_IDENTITY_CONTEXT_TEMPLATE
@@ -214,7 +214,7 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
     outside_text = system_text(prompt_for_turn(outside_build))
     plain_text = system_text(prompt_for_turn(plain_build))
 
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT in matrix_text
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in matrix_text
     assert "add a language tag to fenced code blocks" in matrix_text
     assert "GFM tables" in matrix_text
     assert "Mermaid fences (```mermaid)" in matrix_text
@@ -230,15 +230,15 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
     assert "<https://matrix.to/#/!room_id/$event_id>" in matrix_text
     assert r"(not `\(...\)`/`\[...\]`)." in matrix_text
     # Tool-less Matrix agents omit the tool-folding rule.
-    assert MATRIX_TOOL_FOLDING_FORMAT not in matrix_text
+    assert _MATRIX_TOOL_FOLDING_FORMAT not in matrix_text
     assert MARKDOWN_OUTPUT_FORMAT in outside_text
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT not in outside_text
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT not in outside_text
     assert "Mermaid fences" not in outside_text
     assert "<span data-mx-spoiler>" not in outside_text
     assert "<https://matrix.to/#/!room_id>" not in outside_text
-    assert MATRIX_TOOL_FOLDING_FORMAT not in outside_text
+    assert _MATRIX_TOOL_FOLDING_FORMAT not in outside_text
     assert MARKDOWN_OUTPUT_FORMAT not in plain_text
-    assert MATRIX_TOOL_FOLDING_FORMAT not in plain_text
+    assert _MATRIX_TOOL_FOLDING_FORMAT not in plain_text
 
     config.agents["general"].tools = ["calculator"]
     tool_build = create_agent(
@@ -252,6 +252,6 @@ def test_agent_markdown_format_uses_matrix_rules_only_inside_matrix(
         outside_matrix=False,
     )
     tool_text = system_text(prompt_for_turn(tool_build))
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT in tool_text
-    assert MATRIX_TOOL_FOLDING_FORMAT in tool_text
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in tool_text
+    assert _MATRIX_TOOL_FOLDING_FORMAT in tool_text
     assert "self-contained final answer after your last tool call" not in plain_text

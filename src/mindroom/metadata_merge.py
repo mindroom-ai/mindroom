@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, cast
 
+__all__ = ["deep_merge_metadata"]
+
 
 def deep_merge_metadata(
     base: dict[str, Any] | None,

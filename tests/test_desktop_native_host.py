@@ -45,10 +45,10 @@ from mindroom.desktop.native_config import (
     save_native_config,
 )
 from mindroom.desktop.native_host import (
-    NativeBridgeRuntime,
-    NativeDesktopHost,
-    NativeHostDependencies,
-    serve_native_stream,
+    _NativeBridgeRuntime,
+    _NativeDesktopHost,
+    _NativeHostDependencies,
+    _serve_native_stream,
 )
 from mindroom.desktop.native_protocol import NativeProtocolError, NativeRequest, parse_native_request
 from mindroom.desktop.protocol import (
@@ -90,7 +90,7 @@ from tests.test_desktop_bridge import _wait_until_gone
 if TYPE_CHECKING:
     from collections.abc import Buffer, Callable
 
-    from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+    from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 
 
 @pytest.fixture(scope="module")
@@ -254,11 +254,11 @@ def _request(action: str, **parameters: object) -> NativeRequest:
     return NativeRequest(str(uuid4()), action, parameters)
 
 
-def _account_status(host: NativeDesktopHost) -> dict[str, Any]:
+def _account_status(host: _NativeDesktopHost) -> dict[str, Any]:
     return cast("dict[str, dict[str, Any]]", host.status()["accounts"])[_ACCOUNT_KEY]
 
 
-def _device_status(host: NativeDesktopHost) -> dict[str, Any]:
+def _device_status(host: _NativeDesktopHost) -> dict[str, Any]:
     return cast("dict[str, Any]", host.status()["device"])
 
 
@@ -273,14 +273,14 @@ def _local_access_request(revision: int, roots: list[str], *, enabled: bool) -> 
     return request
 
 
-def _host(tmp_path: Path, runtime: FakeRuntime | None = None, **dependencies: Any) -> NativeDesktopHost:  # noqa: ANN401
+def _host(tmp_path: Path, runtime: FakeRuntime | None = None, **dependencies: Any) -> _NativeDesktopHost:  # noqa: ANN401
     _account_root(tmp_path).mkdir(parents=True, exist_ok=True)
     if runtime is not None:
         dependencies["runtime_factory"] = lambda *_: runtime
-    return NativeDesktopHost(
+    return _NativeDesktopHost(
         _device_paths(tmp_path),
         helper_version="1",
-        dependencies=NativeHostDependencies(**dependencies),
+        dependencies=_NativeHostDependencies(**dependencies),
     )
 
 
@@ -768,8 +768,8 @@ class _OfflineMatrix:
     owner: FakeMatrixOwner
     deps: DesktopBridgeSessionDeps
 
-    def runtime(self, runtime_paths: RuntimePaths, config: NativeDesktopConfig) -> NativeBridgeRuntime:
-        return NativeBridgeRuntime(runtime_paths, config, self.deps)
+    def runtime(self, runtime_paths: RuntimePaths, config: NativeDesktopConfig) -> _NativeBridgeRuntime:
+        return _NativeBridgeRuntime(runtime_paths, config, self.deps)
 
     def bridge(self) -> DesktopBridge:
         """Return the started bridge from its one registered admission callback."""
@@ -815,15 +815,15 @@ async def test_running_bridge_reports_the_session_it_opened_not_a_later_saved_lo
     assert _account_status(host)["bridge"]["last_error"]["code"] == "session_conflict"
 
 
-def _offline_host(tmp_path: Path, offline: _OfflineMatrix) -> NativeDesktopHost:
+def _offline_host(tmp_path: Path, offline: _OfflineMatrix) -> _NativeDesktopHost:
     from mindroom.desktop.browser_extension_hub import BrowserExtensionHub  # noqa: PLC0415
 
     hub = BrowserExtensionHub()
-    return NativeDesktopHost(
+    return _NativeDesktopHost(
         _device_paths(tmp_path),
         helper_version="1.2.3",
-        dependencies=NativeHostDependencies(
-            runtime_factory=lambda paths, config: NativeBridgeRuntime(
+        dependencies=_NativeHostDependencies(
+            runtime_factory=lambda paths, config: _NativeBridgeRuntime(
                 paths,
                 config,
                 offline.deps,
@@ -840,7 +840,7 @@ async def _shell_host(
     monkeypatch: pytest.MonkeyPatch,
     *,
     browser: bool = False,
-) -> tuple[NativeDesktopHost, DesktopBridge]:
+) -> tuple[_NativeDesktopHost, DesktopBridge]:
     """Configure and start a real shell session, returning the host and its hand-driven bridge."""
     monkeypatch.setattr("mindroom.desktop.bridge_session.DesktopBridge", ManualBridge)
     host = _offline_host(tmp_path, offline)
@@ -850,7 +850,7 @@ async def _shell_host(
     return host, await _start_shell_bridge(host, offline)
 
 
-async def _start_shell_bridge(host: NativeDesktopHost, offline: _OfflineMatrix) -> DesktopBridge:
+async def _start_shell_bridge(host: _NativeDesktopHost, offline: _OfflineMatrix) -> DesktopBridge:
     """Start the configured shell session through the native channel and return its hand-driven bridge."""
     await host.handle(_request("start"))
     return offline.bridge()
@@ -904,7 +904,7 @@ def _shell_event(
     )
 
 
-async def _wait_for_native_pending(host: NativeDesktopHost) -> dict[str, object]:
+async def _wait_for_native_pending(host: _NativeDesktopHost) -> dict[str, object]:
     # Allow the journal and shell lane a few seconds to reach approval on a loaded test machine.
     for _ in range(1000):
         pending = _account_status(host)["shell"]["pending"]
@@ -924,7 +924,7 @@ async def test_native_decision_runs_exact_pending_shell_command_once(
     host, bridge = await _shell_host(tmp_path, offline_runtime_session, monkeypatch)
     event = _shell_event("printf ran >> marker", tmp_path)
     await bridge.on_to_device_event(event)
-    execution = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    execution = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     pending = await _wait_for_native_pending(host)
     assert {key: pending[key] for key in ("request_id", "requester_id", "agent_name", "command", "cwd")} == {
         "request_id": "shell-1",
@@ -963,7 +963,7 @@ async def test_native_decision_runs_exact_pending_shell_command_once(
 
     await host.handle(_request("decide_shell", **decision))
     await execution
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert (tmp_path / "marker").read_text() == "ran"
     completed = bridge_transport.await_args.kwargs["content"]
     assert completed["result"]["exit_code"] == 0
@@ -981,8 +981,8 @@ async def test_native_decision_runs_exact_pending_shell_command_once(
 
     restarted = await _start_shell_bridge(host, offline_runtime_session)
     await restarted.on_to_device_event(event)
-    await restarted.execute_pending(shell_starts=True)
-    await restarted.deliver_pending()
+    await restarted._execute_pending(shell_starts=True)
+    await restarted._deliver_pending()
     assert bridge_transport.await_args.kwargs["content"] == completed
     assert (tmp_path / "marker").read_text() == "ran"
     await host.shutdown()
@@ -1012,18 +1012,18 @@ async def test_native_shell_grant_is_local_bounded_and_revocable(
     granted = await host.handle(_request("grant_shell", duration_seconds=900))
     assert _result_account(granted)["shell"]["auto_approve_remaining_seconds"] == 900
     await bridge.on_to_device_event(_shell_event("printf granted > granted", tmp_path))
-    await bridge.execute_pending(shell_starts=True)
+    await bridge._execute_pending(shell_starts=True)
     assert (tmp_path / "granted").read_text() == "granted"
 
     revoked = await host.handle(_request("revoke_shell"))
     assert _result_account(revoked)["shell"]["auto_approve_remaining_seconds"] == 0
     await bridge.on_to_device_event(_shell_event("touch after-revoke", tmp_path, request_id="shell-2", sequence=2))
-    execution = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    execution = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     await _wait_for_native_pending(host)
     assert not (tmp_path / "after-revoke").exists()
     await host.handle(_request("revoke_shell"))
     await execution
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert "did not run" in bridge_transport.await_args.kwargs["content"]["error"]
     assert not (tmp_path / "after-revoke").exists()
 
@@ -1031,7 +1031,7 @@ async def test_native_shell_grant_is_local_bounded_and_revocable(
     assert _result_account(forever)["shell"]["auto_approve_until_revoked"] is True
     assert _result_account(forever)["shell"]["auto_approve_remaining_seconds"] == 0
     await bridge.on_to_device_event(_shell_event("printf kept > kept", tmp_path, request_id="shell-3", sequence=3))
-    await bridge.execute_pending(shell_starts=True)
+    await bridge._execute_pending(shell_starts=True)
     assert (tmp_path / "kept").read_text() == "kept"
     revoked = await host.handle(_request("revoke_shell"))
     assert _result_account(revoked)["shell"]["auto_approve_until_revoked"] is False
@@ -1052,8 +1052,8 @@ async def test_native_status_lists_handles_and_can_kill_one(
     event = _shell_event(command, tmp_path, timeout_seconds=1)
     try:
         await bridge.on_to_device_event(event)
-        await bridge.execute_pending(shell_starts=True)
-        await bridge.deliver_pending()
+        await bridge._execute_pending(shell_starts=True)
+        await bridge._deliver_pending()
         handle = bridge_transport.await_args.kwargs["content"]["result"]["handle"]
         [entry] = _account_status(host)["shell"]["handles"]
         assert {key: entry[key] for key in ("handle", "requester_id", "agent_name", "command_preview", "state")} == {
@@ -1105,7 +1105,7 @@ async def test_native_status_reports_a_remotely_started_browser_session_as_conne
 ) -> None:
     """Status follows the provider's live session and extension hub state."""
     host, bridge = await _shell_host(tmp_path, offline_runtime_session, monkeypatch, browser=True)
-    browser = cast("LocalPlaywrightDesktopBrowser", bridge.browser_provider)
+    browser = cast("_LocalPlaywrightDesktopBrowser", bridge.browser_provider)
     running = False
 
     async def fake_execute(action: str, _parameters: dict[str, object]) -> object:
@@ -1128,7 +1128,7 @@ async def test_native_status_reports_a_remotely_started_browser_session_as_conne
     await browser.execute("stop", {})
     assert _account_status(host)["browser"]["extension"] == "disconnected"
     await host.shutdown()
-    await host.extension_hub.stop()
+    await host._extension_hub.stop()
 
 
 class _RecordingOutput(io.BytesIO):
@@ -1169,7 +1169,7 @@ async def test_revoke_shell_keeps_native_channel_responsive_while_command_stops(
     command = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)} >/dev/null 2>&1 & wait"
     event = _shell_event(command, tmp_path)
     await bridge.on_to_device_event(event)
-    execution = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    execution = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     pid_file = tmp_path / "child.pid"
     output = _RecordingOutput(shell)
     terminate = ManagedProcess.terminate_tree
@@ -1196,7 +1196,7 @@ async def test_revoke_shell_keeps_native_channel_responsive_while_command_stops(
         child = int(pid_file.read_text())
         records = b"".join(_wire_record(action) for action in ("revoke_shell", "status", "stop"))
         await asyncio.wait_for(
-            serve_native_stream(host, input_stream=io.BytesIO(records), output_stream=output),
+            _serve_native_stream(host, input_stream=io.BytesIO(records), output_stream=output),
             timeout=SETTLE_TIMEOUT_SECONDS,
         )
         await asyncio.wait_for(execution, timeout=SETTLE_TIMEOUT_SECONDS)
@@ -1209,7 +1209,7 @@ async def test_revoke_shell_keeps_native_channel_responsive_while_command_stops(
         assert _result_account(stopped["result"])["bridge"]["state"] == "stopped"
         restarted = await _start_shell_bridge(host, offline_runtime_session)
         await restarted.on_to_device_event(event)
-        await restarted.deliver_pending()
+        await restarted._deliver_pending()
         assert "was stopped" in bridge_transport.await_args.kwargs["content"]["error"]
         await host.shutdown()
         await _wait_until_gone(child)
@@ -1335,7 +1335,7 @@ async def test_runtime_start_uses_the_saved_cloudflare_access_choice(
     applications = fake_cloudflare_access(monkeypatch)
     open_client = AsyncMock(return_value=offline_runtime_session.owner)
     deps = DesktopBridgeSessionDeps(open_client=open_client, prepare_client=AsyncMock())
-    runtime = NativeBridgeRuntime(runtime_paths(tmp_path), _folder_config(empty_selected_root), deps)
+    runtime = _NativeBridgeRuntime(runtime_paths(tmp_path), _folder_config(empty_selected_root), deps)
     await runtime.start()
     try:
         [(_, _, headers)] = [call.args for call in open_client.await_args_list]
@@ -1394,7 +1394,7 @@ def _wire_record(action: str, parameters: dict[str, object] | None = None, *, re
 
 
 async def _native(
-    host: NativeDesktopHost,
+    host: _NativeDesktopHost,
     action: str,
     parameters: dict[str, object] | None = None,
 ) -> dict[str, object]:
@@ -1897,7 +1897,7 @@ def test_app_only_save_preserves_browser_config_when_paths_disappear(tmp_path: P
     assert saved.to_payload()["browser"] == payload["browser"]
 
 
-def _setup_edit_host(tmp_path: Path) -> NativeDesktopHost:
+def _setup_edit_host(tmp_path: Path) -> _NativeDesktopHost:
     payload = _config_payload()
     payload.update(enabled=False, capture={"max_screenshot_width": 1200, "jpeg_quality": 65}, pairing_id="reviewed-id")
     payload["browser"] = {
@@ -2287,7 +2287,7 @@ def test_stream_emits_correlated_error_and_stops_on_eof(tmp_path: Path) -> None:
     runtime = FakeRuntime()
     host = _host(tmp_path, runtime)
     output_stream = io.BytesIO()
-    asyncio.run(serve_native_stream(host, input_stream=io.BytesIO(_wire_record("start")), output_stream=output_stream))
+    asyncio.run(_serve_native_stream(host, input_stream=io.BytesIO(_wire_record("start")), output_stream=output_stream))
     messages = output_stream.getvalue().decode().splitlines()
     assert '"type":"hello"' in messages[0]
     assert any('"code":"configuration_missing"' in line for line in messages)
@@ -2299,7 +2299,7 @@ def test_stream_drains_one_oversized_record_before_next_request(tmp_path: Path) 
     request_id = str(uuid4())
     input_stream = io.BytesIO(b"{" + b"x" * 70_000 + b"}\n" + _wire_record("status", request_id=request_id))
     output_stream = io.BytesIO()
-    asyncio.run(serve_native_stream(host, input_stream=input_stream, output_stream=output_stream))
+    asyncio.run(_serve_native_stream(host, input_stream=input_stream, output_stream=output_stream))
     output = output_stream.getvalue().decode()
     assert output.count('"code":"request_too_large"') == 1
     assert f'"request_id":"{request_id}"' in output
@@ -2333,10 +2333,10 @@ def test_stream_caps_regular_requests_and_preserves_revoke_lane(immediate_action
             finally:
                 self.active -= 1
 
-        def add_status_change_listener(self, _callback: object) -> object:
+        def _add_status_change_listener(self, _callback: object) -> object:
             return lambda: None
 
-        async def start_extension_hub(self) -> None:
+        async def _start_extension_hub(self) -> None:
             return None
 
         async def shutdown(self) -> None:
@@ -2347,7 +2347,7 @@ def test_stream_caps_regular_requests_and_preserves_revoke_lane(immediate_action
     records = [_wire_record("login", request_id=request_id) for request_id in login_ids]
     input_stream = io.BytesIO(b"".join([*records, b"not json\n", _wire_record(immediate_action)]))
     output_stream = io.BytesIO()
-    asyncio.run(serve_native_stream(host, input_stream=input_stream, output_stream=output_stream))  # type: ignore[arg-type]
+    asyncio.run(_serve_native_stream(host, input_stream=input_stream, output_stream=output_stream))  # type: ignore[arg-type]
     messages = [json.loads(line) for line in output_stream.getvalue().splitlines()]
 
     assert host.maximum_active == 4
@@ -2385,7 +2385,7 @@ def test_eof_waits_for_inflight_stop_and_retains_runtime_ownership(tmp_path: Pat
         await host.handle(_request("configure", expected_revision=0, config=_config_payload()))
         await host.handle(_request("start"))
         input_stream = io.BytesIO(_wire_record("stop"))
-        stream = asyncio.create_task(serve_native_stream(host, input_stream=input_stream, output_stream=io.BytesIO()))
+        stream = asyncio.create_task(_serve_native_stream(host, input_stream=input_stream, output_stream=io.BytesIO()))
         await runtime.stop_started.wait()
         await asyncio.sleep(0)
         pending_at_eof = not stream.done()
@@ -2762,8 +2762,8 @@ async def test_upsert_and_remove_controller_actions(
     await bridge.on_to_device_event(
         _shell_event("sleep 30", tmp_path, request_id="keep-1", sequence=1, timeout_seconds=1),
     )
-    await bridge.execute_pending(shell_starts=True)
-    await bridge.deliver_pending()
+    await bridge._execute_pending(shell_starts=True)
+    await bridge._deliver_pending()
     handle_1 = str(DesktopResponse.from_content(bridge_transport.await_args.kwargs["content"]).result["handle"])
 
     # Failed Matrix verification while running leaves config and bridge untouched.
@@ -2781,8 +2781,8 @@ async def test_upsert_and_remove_controller_actions(
     )
     assert [h["handle"] for h in _account_status(host)["shell"]["handles"]] == [handle_1]
     await bridge.on_to_device_event(_status_event(ctrl_2, "@bob:example.org", "helper"))
-    await bridge.execute_pending(shell_starts=False)
-    await bridge.deliver_pending()
+    await bridge._execute_pending(shell_starts=False)
+    await bridge._deliver_pending()
     assert bridge_transport.await_args.args[1] == ctrl_2
 
     # Removing ctrl_2 keeps ctrl_1's handle; removing last controller stops bridge with safe empty status.
@@ -3006,8 +3006,8 @@ async def test_pair_targets_selected_controller_while_running_preserving_handles
         await bridge.on_to_device_event(
             _shell_event("sleep 30", tmp_path, request_id="live-keep", sequence=1, timeout_seconds=1),
         )
-        await bridge.execute_pending(shell_starts=True)
-        await bridge.deliver_pending()
+        await bridge._execute_pending(shell_starts=True)
+        await bridge._deliver_pending()
         handle_1 = str(DesktopResponse.from_content(bridge_transport.await_args.kwargs["content"]).result["handle"])
 
         await host.handle(_upsert_request(1, ctrl_2, requester_ids=["@carol:example.org"], agent_names=["coder"]))
@@ -3426,15 +3426,15 @@ async def test_native_host_browser_extension_state_tracks_session_separately_fro
         peer_connected, peer_gone_evt = asyncio.Event(), asyncio.Event()
         hub.add_active_peer_listener(lambda peer: peer_connected.set() if peer is not None else peer_gone_evt.set())
         runtime = _BrowserToggleRuntime()
-        host = NativeDesktopHost(
+        host = _NativeDesktopHost(
             _device_paths(tmp_path),
             helper_version="1.2.3",
-            dependencies=NativeHostDependencies(
+            dependencies=_NativeHostDependencies(
                 runtime_factory=lambda _paths, _config: runtime,
                 extension_hub=hub,
             ),
         )
-        await host.start_extension_hub()
+        await host._start_extension_hub()
         _reader, writer = await asyncio.open_unix_connection(str(sock_path))
         try:
             hello = json.dumps(

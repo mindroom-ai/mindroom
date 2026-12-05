@@ -6,6 +6,8 @@ from pathlib import Path
 
 from mindroom.constants import resolve_primary_runtime_paths, subprocess_path_with_prepends
 
+__all__ = ["ServiceConfigMissingError", "resolve_service_environment"]
+
 _USER_PATH_ENTRIES = (
     str(Path.home() / ".local" / "bin"),
     str(Path.home() / ".cargo" / "bin"),

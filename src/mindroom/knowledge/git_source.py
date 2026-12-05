@@ -63,7 +63,10 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-__all__ = ["GitKnowledgeSource", "GitSyncResult"]
+__all__ = [
+    "GitKnowledgeSource",
+    "GitSyncResult",
+]
 
 _REFRESH_SUBPROCESS_ENV = "MINDROOM_KNOWLEDGE_REFRESH_SUBPROCESS"
 _OwnedTaskResult = TypeVar("_OwnedTaskResult")

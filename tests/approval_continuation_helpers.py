@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom import reply_lifecycle as rl
-from mindroom.approval.receipt import build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.event_journal.approval_continuations import ApprovalAdvance, ApprovalContinuation
@@ -41,7 +41,7 @@ RECEIPT_CALLS = (
         human_approval_required=True,
     ),
 )
-RECEIPT_TEXT = build_approval_receipt(RECEIPT_CALLS)
+RECEIPT_TEXT = _build_approval_receipt(RECEIPT_CALLS)
 # Every receipt opens with this line; the model sees it as a message of its own.
 _RECEIPT_HEADER = RECEIPT_TEXT.splitlines()[0]
 

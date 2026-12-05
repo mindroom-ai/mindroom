@@ -25,6 +25,17 @@ if TYPE_CHECKING:
     from mindroom.entity_resolution import EntityIdentityRegistry
     from mindroom.tool_system.events import ToolTraceEntry
 
+__all__ = [
+    "format_entity_mention",
+    "format_message_with_mentions",
+    "format_user_mention",
+    "parse_mentions_in_text",
+    "resolve_entity_name_for_mention_localpart",
+    "resolve_mentioned_user_ids_from_text",
+    "room_message_formatter",
+    "visible_markdown",
+]
+
 _ENTITY_MENTION_PATTERN = re.compile(r"(?<![\w])@(?P<localpart>\w+)(?::[^\s]+)?", flags=re.IGNORECASE)
 _FULL_MATRIX_ID_CANDIDATE_PATTERN = re.compile(r"(?<![-A-Za-z0-9._=/+])@\S+")
 _BACKTICK_RUN_PATTERN = re.compile(r"`+")

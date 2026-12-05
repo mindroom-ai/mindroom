@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 
     from mindroom.custom_tools.ddgs_search import DuckDuckGoTools
 
+__all__ = ["ddgs_config_fields", "duckduckgo_tools"]
+
 
 def ddgs_config_fields(
     field_order: tuple[str, ...],

@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
     from mindroom.knowledge.registry import KnowledgeSourceRoot
 
+__all__ = ["refresh_source_root_lock"]
+
 _REFRESH_FILE_LOCK_POLL_SECONDS = 0.1
 #: One in-loop lock per source root while anything holds or waits for it; an idle lock is dropped with its last user.
 _refresh_locks: weakref.WeakValueDictionary[KnowledgeSourceRoot, asyncio.Lock] = weakref.WeakValueDictionary()

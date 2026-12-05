@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["SharedDirectoryTools"]
+
 _WRITE_ACTIONS: dict[str, tuple[str, ...]] = {
     "create": (),
     "invite": ("agent_name",),

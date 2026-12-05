@@ -5,6 +5,15 @@ from __future__ import annotations
 import sys
 from typing import Any, Literal
 
+__all__ = [
+    "BACKGROUND_AFTER",
+    "ToolWaitMode",
+    "application_arguments",
+    "background_after_schema",
+    "read_background_after",
+    "validate_wait_seconds",
+]
+
 type ToolWaitMode = Literal["native", "inline", "managed"]
 
 # Seconds a managed call may hold its reply before it continues in the background.

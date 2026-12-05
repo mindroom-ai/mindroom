@@ -96,6 +96,28 @@ if TYPE_CHECKING:
 
     from .kubernetes_config import KubernetesWorkerBackendConfig
 
+__all__ = [
+    "ANNOTATION_SANDBOX_AGENT_NAME",
+    "ANNOTATION_STATE_SUBPATH",
+    "ANNOTATION_TEMPLATE_HASH",
+    "ANNOTATION_WORKER_KEY",
+    "ANNOTATION_WORKSPACE_TEMPLATE_HASH",
+    "LABEL_WORKER_ID",
+    "KubernetesDeployment",
+    "KubernetesResourceManager",
+    "lifecycle_from_annotations",
+    "metadata_annotations",
+    "parse_private_agent_names_annotation",
+    "parse_resource_profile_annotation",
+    "parse_sandbox_annotation",
+    "parse_state_scope_worker_key_annotation",
+    "service_dns_name",
+    "service_host",
+    "usage_annotations",
+    "with_lifecycle_transition",
+    "worker_auth_token",
+]
+
 logger = get_logger(__name__)
 
 _READY_POLL_INTERVAL_SECONDS = 1.0

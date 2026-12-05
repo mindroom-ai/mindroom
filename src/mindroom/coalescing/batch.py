@@ -43,6 +43,23 @@ if TYPE_CHECKING:
     from mindroom.turns.facts import IngressFacts, RunIdentity
     from mindroom.turns.interactive_selection import InteractiveSelectionDispatch
 
+__all__ = [
+    "CoalescingKey",
+    "CoalescingOwner",
+    "PendingEvent",
+    "PreparedTurn",
+    "RequesterCoalescingOwner",
+    "TimestampFormatter",
+    "active_follow_up_coalescing_key",
+    "build_prepared_turn",
+    "coalesced_prompt",
+    "coalescing_owner_log_label",
+    "is_active_follow_up_coalescing_key",
+    "pending_event_addressing",
+    "requester_coalescing_key",
+    "split_reply_segment",
+    "tagged_coalesced_prompt",
+]
 
 logger = get_logger(__name__)
 

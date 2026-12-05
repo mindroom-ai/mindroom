@@ -20,15 +20,16 @@ from .schema import POSTGRES_DIALECT, SchemaDialect, render
 from .upgrades import upgrade_schema
 from .write_queue import CLOSED_MESSAGE, WriteOutcome, WriteQueue
 
-# An arbitrary constant that only this schema setup uses, so the lock it
-# takes cannot collide with an application advisory lock.
-_SCHEMA_LOCK_KEY = 7_403_118_615_233_901
-
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from .backend import Operation, PublishSignals, Row
 
+__all__ = ["PostgresBackend"]
+
+# An arbitrary constant that only this schema setup uses, so the lock it
+# takes cannot collide with an application advisory lock.
+_SCHEMA_LOCK_KEY = 7_403_118_615_233_901
 
 _POOL_SIZE = 4
 # The journal lock's session. A runtime that vanishes without closing it (a

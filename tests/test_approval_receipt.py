@@ -13,7 +13,7 @@ from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai import stream_agent_response
-from mindroom.approval.receipt import approval_receipt_hook, build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt, approval_receipt_hook
 from mindroom.approval.receipt_readers import add_approval_receipt_reader, approval_receipt_context
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -71,7 +71,7 @@ if TYPE_CHECKING:
 
 def test_approval_receipt_distinguishes_human_and_policy_decisions() -> None:
     """Model context must report exact approval provenance instead of inferring it from tool success."""
-    receipt = build_approval_receipt(
+    receipt = _build_approval_receipt(
         (
             ApprovalCall(
                 tool_call_id="call-human",
@@ -105,7 +105,7 @@ def test_approval_receipt_distinguishes_human_and_policy_decisions() -> None:
 
 def test_approval_receipt_keeps_legacy_provenance_unknown() -> None:
     """An upgraded legacy continuation must not be mislabeled as human- or policy-approved."""
-    receipt = build_approval_receipt(
+    receipt = _build_approval_receipt(
         (
             ApprovalCall(
                 tool_call_id="call-legacy",
@@ -125,7 +125,7 @@ def test_approval_receipt_keeps_legacy_provenance_unknown() -> None:
 
 def test_approval_receipt_reports_denied_and_expired_calls_as_unexecuted() -> None:
     """Rejected calls must not look executed merely because they reached continuation handling."""
-    receipt = build_approval_receipt(
+    receipt = _build_approval_receipt(
         (
             ApprovalCall(
                 tool_call_id="call-denied",
@@ -154,7 +154,7 @@ def test_approval_receipt_reports_denied_and_expired_calls_as_unexecuted() -> No
 
 def test_approval_receipt_omits_invalid_provider_tool_names() -> None:
     """Provider-controlled tool names must not inject claims into trusted model context."""
-    receipt = build_approval_receipt(
+    receipt = _build_approval_receipt(
         (
             ApprovalCall(
                 tool_call_id="call-1",
@@ -179,7 +179,7 @@ def test_approval_receipt_omits_invalid_provider_tool_names() -> None:
 
 def test_approval_receipt_omits_invalid_provider_tool_call_ids() -> None:
     """Provider-controlled call ids must not inject claims into trusted model context."""
-    receipt = build_approval_receipt(
+    receipt = _build_approval_receipt(
         (
             ApprovalCall(
                 tool_call_id=(
@@ -216,7 +216,7 @@ def test_approval_receipt_shows_provider_and_card_call_ids_whole_up_to_its_lengt
     shown: bool,
 ) -> None:
     """Dotted provider ids and nested delegation card ids render whole; an id past 256 characters does not."""
-    receipt = build_approval_receipt(
+    receipt = _build_approval_receipt(
         (
             ApprovalCall(
                 tool_call_id=tool_call_id,
@@ -482,7 +482,7 @@ async def test_a_resumed_claude_run_sends_the_paused_request_unchanged_before_th
     assert json.dumps(resumed_body["messages"][:sent]) == json.dumps(paused_body["messages"])
     assert resumed_body["messages"][sent] == {"role": "assistant", "content": [thinking, echo_call]}
     assert resumed_body["messages"][sent + 1]["content"][1:] == [
-        {"type": "text", "text": build_approval_receipt((approval,))},
+        {"type": "text", "text": _build_approval_receipt((approval,))},
     ]
     assert [block["type"] for block in resumed_body["messages"][sent + 1]["content"]] == ["tool_result", "text"]
     resumed = len(resumed_body["messages"])
@@ -588,7 +588,7 @@ async def test_a_resumed_parent_continued_after_two_delegations_keeps_the_one_re
         "tool",
         "user",
     ]
-    assert receipts(resumed) == [build_approval_receipt(decided)]
+    assert receipts(resumed) == [_build_approval_receipt(decided)]
     assert [len(receipts(request)) for request in leader.requests] == [0, 1, 1, 1]
     assert _receipt_flags(code) == [False, False]
 

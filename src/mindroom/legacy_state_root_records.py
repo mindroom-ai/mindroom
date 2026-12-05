@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["migrate_state_root_records"]
+
 _RECEIPT = "state_root_records_moved.json"
 _MAX_RECORD_BYTES = 4 << 20
 logger = get_logger(__name__)

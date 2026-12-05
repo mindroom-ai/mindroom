@@ -24,7 +24,12 @@ from mindroom.file_locks import advisory_file_lock
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-__all__ = ["BundleChange", "BundleInstallResult", "classify_bundle_change", "install_config_bundle"]
+__all__ = [
+    "BundleChange",
+    "BundleInstallResult",
+    "classify_bundle_change",
+    "install_config_bundle",
+]
 
 _METADATA = ".mindroom-bundle.json"
 _MAX_REVISION_LENGTH = 128

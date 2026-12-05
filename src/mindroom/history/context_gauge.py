@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, ModelRequest
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = ["context_gauge"]
 
 _GAUGE_KEY = "context_budget"
 

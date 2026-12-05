@@ -46,6 +46,8 @@ if TYPE_CHECKING:
         ScheduledCallRefusal,
     )
 
+__all__ = ["ApprovalStore"]
+
 _DEFAULT_ROOM_CARD_LIMIT = 256
 
 

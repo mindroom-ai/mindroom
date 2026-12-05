@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.event_journal import RoomMembershipPosition
     from mindroom.runtime_protocols import SupportsClientConfigMemberships
 
+__all__ = ["DecryptionDiagnostics"]
+
 
 @dataclass
 class DecryptionDiagnostics:

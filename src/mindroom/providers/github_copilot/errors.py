@@ -15,6 +15,8 @@ from mindroom.llm.errors import (
 )
 from mindroom.providers.errors import classify_provider_error
 
+__all__ = ["classify_copilot_error"]
+
 _AUTH_HINT = "GitHub Copilot did not authorize the request. Check the configured account's sign-in and model access."
 _QUOTA_HINT = "GitHub Copilot's account quota is exhausted."
 _GENERIC_HINT = "GitHub Copilot could not complete the request."

@@ -71,9 +71,9 @@ from mindroom.native_compaction import (
     request_replay_basis,
 )
 from mindroom.providers.anthropic.native_compaction import native_replay_messages_for_route
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.claude_wire_blocks import CLAUDE_BLOCKS_KEY
-from mindroom.providers.openai.responses_wire import conversation_digest, responses_replay
+from mindroom.providers.openai.responses_wire import _responses_replay, conversation_digest
 from mindroom.providers.registry import build_model_provider
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage import summary_rows
@@ -456,7 +456,7 @@ async def _prepare_after_native_answer(
     answer = Message(role="assistant", content="Ready", metrics=MessageMetrics(tokens=TokenCounts(input_tokens=30000)))
     stamp_request_identity(answer, model, ModelRequest(messages=(transcript,), native_compaction=settings))
     record_native_checkpoint(answer, _CHECKPOINT if checkpoint else [], settings)
-    stamp_model(answer, model.identity)
+    _stamp_model(answer, model.identity)
     run = _completed_run("old", messages=[transcript, answer])
     run.model = model.identity.id
     run.model_provider = model.identity.provider
@@ -1175,7 +1175,7 @@ def _native_scope_fixture(
         record_native_checkpoint(earlier.messages[-1], [checkpoint], replace(native, basis=basis))
     warm = ModelRequest(messages=(*earlier.messages, current), native_compaction=native, portable_replay=True)
     stamp_request_identity(answer, model, warm)
-    stamp_model(answer, model.identity)
+    _stamp_model(answer, model.identity)
     session = _session("session", runs=[earlier, run])
     db = create_agent_state_storage("test_agent", tmp_path)
     seed_session(db, session)
@@ -1951,7 +1951,7 @@ def test_incomplete_checkpoint_suppresses_earlier_checkpoint_in_claude_and_respo
         Message(role="user", content="Latest prompt"),
     ]
     native_settings = NativeCompactionReplay(route=route, threshold=10_000, basis="next-basis")
-    replay_state = responses_replay(
+    replay_state = _responses_replay(
         responses_messages,
         store=False,
         portable_replay=True,

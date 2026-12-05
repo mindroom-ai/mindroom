@@ -100,6 +100,39 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName, WorkerSandboxConfig
 
+__all__ = [
+    "ChildRunObservation",
+    "DelegationPendingError",
+    "active_delegation_edges",
+    "authorize_delegation",
+    "bot_in_room",
+    "caller_grants_child",
+    "child_own_usage",
+    "child_run_context",
+    "child_steering_before_request_hook",
+    "child_steering_continue_hook",
+    "child_tool_runtime_context",
+    "child_usage_hook",
+    "delegation_grant",
+    "detached_child_run_scope",
+    "finish_child_turn",
+    "live_delegation_config",
+    "note_child_run_id",
+    "observe_child_event",
+    "original_prompt",
+    "prepare_child_turn",
+    "price_child",
+    "reload_stopped_child_result",
+    "report_child_approval_wait",
+    "reserve_child_turn",
+    "running_child_id",
+    "running_child_run",
+    "settle_child_response",
+    "start_child_turn",
+    "workflow_call_prompt",
+    "workflow_runs_agent",
+]
+
 logger = get_logger(__name__)
 
 type _DelegationGrant = Literal["delegate", "workflow"]

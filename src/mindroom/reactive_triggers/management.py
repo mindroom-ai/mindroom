@@ -28,6 +28,18 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.event_sources import EventSourceRegistry
 
+__all__ = [
+    "EXPIRED_TRIGGER_REENABLE_ERROR",
+    "TriggerRecord",
+    "can_view_reactive_trigger",
+    "delete_trigger_sync",
+    "effective_trigger_state",
+    "get_trigger_record",
+    "is_trigger_owner",
+    "read_thread_tag_present",
+    "refresh_reactive_state_on_reenable",
+    "set_trigger_enabled_sync",
+]
 
 type TriggerRecord = ExternalTriggerRecord | ReactiveTriggerRecord
 

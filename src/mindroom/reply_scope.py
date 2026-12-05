@@ -75,6 +75,30 @@ if TYPE_CHECKING:
     from mindroom.tool_system.events import ToolTracePreviewLimits
     from mindroom.turn_restrictions import TurnRestrictions
 
+__all__ = [
+    "ClaimRefused",
+    "ReplyRuntime",
+    "ReplyWrite",
+    "ReplyWriteRefusedError",
+    "SpanHandle",
+    "SpanSlot",
+    "approval_note_write",
+    "current_reply_event_id",
+    "current_slot",
+    "current_span",
+    "current_span_stopped",
+    "initial_write",
+    "interrupted_end",
+    "owed_note_write",
+    "pause_decision",
+    "pause_write",
+    "release_decision",
+    "replaced_for_config_change",
+    "suppress_decision",
+    "terminal_source_decision",
+    "terminal_write",
+]
+
 
 @dataclass
 class SpanHandle:

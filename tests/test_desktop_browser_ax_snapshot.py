@@ -31,7 +31,7 @@ from mindroom.browser.browser_ax_snapshot import (
     redact_secrets,
 )
 from mindroom.browser.browser_dom_snapshot import index_dom_snapshot_documents
-from mindroom.browser.browser_snapshot_models import MAX_SNAPSHOT_NAME_CHARS, FrameAXContext, extract_ax_elements
+from mindroom.browser.browser_snapshot_models import _MAX_SNAPSHOT_NAME_CHARS, FrameAXContext, extract_ax_elements
 from mindroom.browser.browser_state_diff import compute_snapshot_diff
 from mindroom.browser.cdp_targeting import ResolvedRef, dispatch_click, dispatch_drag, dispatch_fill, dispatch_select
 from mindroom.browser.input_authority import (
@@ -857,7 +857,7 @@ async def test_cdp_snapshot_offloads_cpu_work_to_thread_and_bounds_detach_timeou
 
     monkeypatch.setattr(bas, "index_dom_snapshot_documents", _wrapped_index)
     monkeypatch.setattr(bas, "extract_ax_elements", _wrapped_extract)
-    monkeypatch.setattr("mindroom.browser.cdp_session.CDP_DETACH_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.browser.cdp_session._CDP_DETACH_TIMEOUT_SECONDS", 0.05)
 
     class _HangingDetachCDP:
         async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1365,7 +1365,7 @@ async def test_chromium_snapshot_redacts_names_at_clip_boundary(
     """Check both a secret split by clipping and a card exposed only after clipping."""
     if dom_fallback:
         monkeypatch.setattr("mindroom.browser.page_snapshot.capture_cdp_ax_snapshot", AsyncMock(return_value="timeout"))
-    prefix = "x" * (MAX_SNAPSHOT_NAME_CHARS - visible_chars - 1) + " "
+    prefix = "x" * (_MAX_SNAPSHOT_NAME_CHARS - visible_chars - 1) + " "
     label = prefix + secret
     async with _launch_headless_chromium(tmp_path) as (_, _, page):
         await page.set_content(f'<button aria-label="{label}">Go</button>')

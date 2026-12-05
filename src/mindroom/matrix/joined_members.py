@@ -6,6 +6,8 @@ import asyncio
 
 import nio
 
+__all__ = ["read_joined_members"]
+
 # The bots' client refuses a member list with this when its sync applied a change of the room's members during the
 # read, as the join of someone who calls right after joining does; a read after that change answers.
 _MEMBERSHIP_CHANGED = "room membership changed during lookup"

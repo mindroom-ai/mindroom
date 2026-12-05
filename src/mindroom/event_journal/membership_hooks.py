@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .backend import Transaction
 
+__all__ = ["is_suppressed", "mark_completed", "record_baseline"]
+
 
 def record_baseline(transaction: Transaction, principal_id: str, room_id: str, user_id: str) -> None:
     """Record the current receipt frontier without backdating duplicate observations."""

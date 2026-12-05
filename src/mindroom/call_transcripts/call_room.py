@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
     from mindroom.call_transcripts.service import EndedRow, TranscriptMessage
 
+__all__ = ["CallRoom"]
+
 logger = get_logger(__name__)
 
 _CALL_NOTES_CONTENT_KEY = "io.mindroom.call_notes"

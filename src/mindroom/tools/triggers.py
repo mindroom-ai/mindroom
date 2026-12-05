@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
     from mindroom.custom_tools.triggers import TriggersTools
 
+__all__ = ["triggers_tools"]
 
 _NON_CODE_TRIGGER_ACTIONS = frozenset(
     {

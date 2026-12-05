@@ -44,6 +44,19 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = [
+    "RequestCredentialsTarget",
+    "dashboard_candidate_stores",
+    "delete_credentials_for_target",
+    "load_credentials_for_target",
+    "request_may_target_scoped_credentials",
+    "resolve_request_credentials_target",
+    "resolve_requester_credentials_target",
+    "save_credentials_for_target",
+    "target_reads_service_from",
+    "worker_target_for_credentials_target",
+]
+
 
 @dataclass(frozen=True)
 class RequestCredentialsTarget:

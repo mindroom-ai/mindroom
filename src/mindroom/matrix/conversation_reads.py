@@ -43,6 +43,20 @@ if TYPE_CHECKING:
     from mindroom.event_journal.reads import ThreadActivity
     from mindroom.matrix.conversation_hydration import ConversationHydrator
 
+__all__ = [
+    "ConversationReader",
+    "DeliveredResponse",
+    "ThreadReadMode",
+    "complete_thread_history",
+    "consecutive_agent_messages",
+    "latest_agent_message_snapshot",
+    "projected_thread_history",
+    "projected_visible_message",
+    "projected_visible_messages",
+    "refetched_thread_history",
+    "with_delivered_response",
+]
+
 logger = get_logger(__name__)
 
 # A caller asking for one sender's newest visible message wants the current

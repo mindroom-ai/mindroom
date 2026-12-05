@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.indexing_config import IndexingSettings
 
+__all__ = ["migrate_knowledge_index_state"]
+
 logger = get_logger(__name__)
 
 _LEGACY_STATE_FILE = "indexing_settings.json"

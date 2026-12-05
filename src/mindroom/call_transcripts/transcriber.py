@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["SpeechTranscriber"]
+
 logger = get_logger(__name__)
 
 

@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.plugins import PluginReloadResult
 
+__all__ = ["PluginWatchState", "watch_plugins_task"]
+
 logger = get_logger(__name__)
 
 

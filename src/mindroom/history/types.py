@@ -17,6 +17,41 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import NativeCompactionReplay
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = [
+    "COMPACTION_SUMMARY_MIN_INPUT_TOKENS",
+    "COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS",
+    "NO_STORED_HISTORY",
+    "CompactionAvailabilityReason",
+    "CompactionDecision",
+    "CompactionLifecycle",
+    "CompactionLifecycleFailure",
+    "CompactionLifecycleProgress",
+    "CompactionLifecycleStart",
+    "CompactionLifecycleStatus",
+    "CompactionMode",
+    "CompactionOutcome",
+    "CompactionReplyOutcome",
+    "HistoryPolicy",
+    "HistoryPreparationInputs",
+    "HistoryScope",
+    "HistoryScopeState",
+    "NativeCompactionAnchor",
+    "NativeHistory",
+    "PendingIdleCompaction",
+    "PreparedHistoryState",
+    "ResolvedHistoryExecutionPlan",
+    "ResolvedHistorySettings",
+    "ResolvedReplayPlan",
+    "ScopeSummary",
+    "history_scope_state_from_metadata",
+    "owner_scope",
+    "replayed_summary_text",
+    "with_force_compaction",
+    "with_force_compaction_flag",
+    "with_pending_idle_compaction",
+    "with_pruned_tool_outputs",
+]
+
 COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS = 1_000
 COMPACTION_SUMMARY_MIN_INPUT_TOKENS = 2 * COMPACTION_SUMMARY_RETRY_FLOOR_TOKENS + 1
 

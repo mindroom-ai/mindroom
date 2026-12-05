@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = ["authorize_cross_room_fork_access"]
+
 _SAFE_OUTPUT_HISTORY_VISIBILITIES = frozenset({"shared", "invited", "joined"})
 _FULL_PARENT_HISTORY_VISIBILITIES = frozenset({"shared", "world_readable"})
 _DENIED = CrossRoomForkAuthorization(CrossRoomForkDecision.DENIED)

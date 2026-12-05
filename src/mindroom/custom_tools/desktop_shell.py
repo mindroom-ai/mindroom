@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["desktop_setup_error", "run_desktop_shell_command"]
+
 _APPROVAL_WAIT_THRESHOLD_SECONDS = 2.5
 _POLL_BACKOFF_SECONDS = (0.5, 0.5, 1.0, 2.0, 4.0, 8.0, 10.0)
 _TIMEOUT_KILL_GRACE_DELAYS = (0.0, 0.25, 0.4, 0.85)

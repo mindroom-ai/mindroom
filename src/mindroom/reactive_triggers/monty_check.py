@@ -35,6 +35,13 @@ if TYPE_CHECKING:
     from mindroom.script_runs.broker import ScriptToolBroker
     from mindroom.script_runs.models import ScriptRunRecord
 
+__all__ = [
+    "MontyScriptCheckError",
+    "MontyScriptCheckUnavailableError",
+    "resolve_script_check_source",
+    "run_monty_script_check",
+]
+
 type _ToolCall = Callable[[str, ScriptToolGrant, dict[str, object]], Awaitable[object]]
 # Match the compact ASCII JSON body sent by ScriptGatewayTransport.
 _TOOL_REQUEST_ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"))

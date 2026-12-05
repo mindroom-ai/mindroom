@@ -68,6 +68,22 @@ from mindroom.tool_system.events import has_placeholder_body, html_block_spans, 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+__all__ = [
+    "EDIT_MESSAGE_SIZE_LIMIT",
+    "MatrixEventTooLargeError",
+    "MatrixSidecarUploadError",
+    "calculate_event_size",
+    "content_fits_normal_event",
+    "fit_reasoning_to_ordinary_event",
+    "fit_silent_run_content",
+    "fits_one_event",
+    "is_edit_message",
+    "prepare_large_message",
+    "should_send_oversized_nonterminal_streaming_edit",
+    "sidecar_upload_is_usable",
+    "upload_json_sidecar",
+]
+
 logger = get_logger(__name__)
 
 # Conservative limits accounting for Matrix overhead

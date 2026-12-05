@@ -62,6 +62,8 @@ if TYPE_CHECKING:
     from .projection import ProjectedEvent
     from .tool_jobs import ToolJobSnapshotUpdate
 
+__all__ = ["EventJournalStore", "PrincipalStore", "ToolJobStore"]
+
 _DEFAULT_APPROVAL_CONTINUATION_OWNER_LIMIT = 100
 
 

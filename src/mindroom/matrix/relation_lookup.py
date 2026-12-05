@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal import RelationView
 
+__all__ = ["RelationLookup"]
+
 
 class _SupportsClient(Protocol):
     """The one thing this needs from the bot runtime."""

@@ -13,7 +13,7 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
-from mindroom.ai_policy import AIPolicyError, reset_reported_blocks
+from mindroom.ai_policy import AIPolicyError, _reset_reported_blocks
 from mindroom.authorization import classify_responder_candidates_from_cached_room, ensure_room_membership_synced
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -552,7 +552,7 @@ class TestVoiceHandler:
         raw_transcript = "@private raw transcript" if pending_grant else "raw transcript"
         stt_client, requests = _recording_stt_client(raw_transcript)
         normalizer = ScriptedModel([answer("Normalized transcript.")])
-        reset_reported_blocks()
+        _reset_reported_blocks()
         with (
             patch("mindroom.voice.handler.httpx.AsyncClient", side_effect=stt_client),
             patch("mindroom.providers.registry._build_adapter", return_value=normalizer),

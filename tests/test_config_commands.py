@@ -39,7 +39,7 @@ from mindroom.config.main import Config
 from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delivery_gateway import SendTextRequest
-from mindroom.event_journal.opening import record_opened_event_journal
+from mindroom.event_journal.opening import _record_opened_event_journal
 from mindroom.matrix.provenance import TurnOutput
 from mindroom.matrix.state import MatrixState
 from mindroom.message_target import MessageTarget
@@ -2318,7 +2318,7 @@ async def test_apply_config_change_reports_all_pending_restart_conditions(
     )
     runtime_paths = _runtime_paths_for_config(config_path)
     startup = load_config(runtime_paths)
-    record_opened_event_journal(startup.event_journal, runtime_paths=runtime_paths)
+    _record_opened_event_journal(startup.event_journal, runtime_paths=runtime_paths)
     instance = pin_background_tool_jobs(startup, runtime_paths)
     try:
         if jobs_pending:
@@ -2370,7 +2370,7 @@ async def test_a_saved_journal_edit_survives_a_later_unrelated_write(tmp_path: P
         encoding="utf-8",
     )
     runtime_paths = _runtime_paths_for_config(config_path)
-    record_opened_event_journal(load_config(runtime_paths).event_journal, runtime_paths=runtime_paths)
+    _record_opened_event_journal(load_config(runtime_paths).event_journal, runtime_paths=runtime_paths)
     await apply_config_change("event_journal.database_url", "postgresql://journal.invalid/moved", runtime_paths)
     await apply_config_change("event_journal.backend", "postgres", runtime_paths)
     after_journal_edit = yaml.safe_load(config_path.read_text(encoding="utf-8"))["event_journal"]

@@ -51,12 +51,12 @@ if TYPE_CHECKING:
 
     type _Media = Image | Audio | Video | File
 
-__all__ = ["ANSWERED_AUDIO_MARKER", "FALLBACK_MARKER", "media_fallback_projection", "media_fallback_stream"]
+__all__ = ["media_fallback_projection", "media_fallback_stream"]
 
 logger = get_logger(__name__)
 
-FALLBACK_MARKER = "[Inline media unavailable for this model]"
-ANSWERED_AUDIO_MARKER = "[Earlier inline audio omitted]"
+_FALLBACK_MARKER = "[Inline media unavailable for this model]"
+_ANSWERED_AUDIO_MARKER = "[Earlier inline audio omitted]"
 _ANSWERED_AUDIO_PROMPT = 'Already sent in an earlier request; call attachment(action="get", attachment_id=..., view=True) to hear it again if needed.'
 _UNSUPPORTED_VIEW_MESSAGE = (
     "The active model rejected the viewed image input; the retained attachment is still available."
@@ -107,7 +107,7 @@ def _note(
     named: Sequence[tuple[MediaKind, _Media]],
     prompt: str,
     *,
-    marker: str = FALLBACK_MARKER,
+    marker: str = _FALLBACK_MARKER,
 ) -> str:
     """Return a media-omission note, which names the ``named`` items when there are any."""
     if not named:
@@ -130,7 +130,7 @@ def _without_answered_audio(messages: Sequence[Message]) -> list[Message]:
                 _note(
                     [("audio", clip) for clip in message.audio],
                     _ANSWERED_AUDIO_PROMPT,
-                    marker=ANSWERED_AUDIO_MARKER,
+                    marker=_ANSWERED_AUDIO_MARKER,
                 ),
             ),
         )

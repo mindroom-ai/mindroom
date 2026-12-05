@@ -212,7 +212,7 @@ class BrowserTabRegistry:
         self.active_target_id = None
 
 
-async def tab_title(page: Page, *, timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS) -> str | None:
+async def _tab_title(page: Page, *, timeout_seconds: float = TAB_TITLE_TIMEOUT_SECONDS) -> str | None:
     """Return a tab's title, or None when its page cannot answer, such as one a script froze or whose renderer crashed."""
     try:
         return await within_seconds(timeout_seconds, page.title())
@@ -405,7 +405,7 @@ async def list_tabs(
             entry["dialog"] = active.to_payload()
             entry["title"] = cached_tab_title(tab)
         else:
-            title = await tab_title(tab.page, timeout_seconds=title_timeout_seconds)
+            title = await _tab_title(tab.page, timeout_seconds=title_timeout_seconds)
             entry["title"] = title
             if title is None:
                 entry["unresponsive"] = True
@@ -416,7 +416,7 @@ async def list_tabs(
     return payload_tabs
 
 
-async def handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
+async def _handle_dialog(tab: BrowserTabState, dialog: Dialog) -> None:
     """Answer one browser dialog if pre-armed; otherwise record it passively as ``tab.active_dialog``."""
     if (behavior := _take_pending_dialog(tab)) is None:
         record_active_dialog(tab, dialog)
@@ -493,7 +493,6 @@ __all__ = [
     "friendly_playwright_browser_error_message",
     "give_chromium_a_short_tmpdir",
     "goto_page",
-    "handle_dialog",
     "is_playwright_error",
     "is_session_detach_error",
     "list_tabs",
@@ -512,7 +511,6 @@ __all__ = [
     "resolve_snapshot_max_chars",
     "run_interruptible_by_dialog",
     "stage_upload_files",
-    "tab_title",
     "validate_act_request",
     "wait_for_browser_settle",
     "within_seconds",

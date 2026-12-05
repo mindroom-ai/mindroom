@@ -65,9 +65,9 @@ def test_saas_default_config_models_match_central_defaults() -> None:
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
 
     assert config["models"] == {
-        name: preset.to_config_dict() for name, preset in model_defaults.SAAS_MODEL_PRESETS.items()
+        name: preset.to_config_dict() for name, preset in model_defaults._SAAS_MODEL_PRESETS.items()
     }
-    assert config["memory"]["embedder"]["config"]["model"] == model_defaults.OPENROUTER_OPENAI_EMBEDDING_SMALL
+    assert config["memory"]["embedder"]["config"]["model"] == model_defaults._OPENROUTER_OPENAI_EMBEDDING_SMALL
 
 
 def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
@@ -82,7 +82,7 @@ def test_saas_default_config_works_with_only_an_openrouter_key() -> None:
     assert config.memory.backend == "file"
     assert config.voice.enabled is True
     assert config.voice.stt.provider == "openai_compatible"
-    assert config.voice.stt.model == model_defaults.OPENROUTER_OPENAI_TRANSCRIPTION
+    assert config.voice.stt.model == model_defaults._OPENROUTER_OPENAI_TRANSCRIPTION
     assert config.voice.stt.host == model_defaults.OPENROUTER_BASE_URL_DEFAULT
     assert config.voice.stt.credentials_service == "openrouter"
     assert config.models[config.voice.intelligence.model].provider == "openrouter"
@@ -218,8 +218,8 @@ def test_saas_named_gemini_preset_uses_current_hydrogen() -> None:
         "google/gemini-3.8-flash",
     }
 
-    assert model_defaults.SAAS_MODEL_PRESETS["gemini_hydrogen"].id == expected_model
-    assert superseded_models.isdisjoint(preset.id for preset in model_defaults.SAAS_MODEL_PRESETS.values())
+    assert model_defaults._SAAS_MODEL_PRESETS["gemini_hydrogen"].id == expected_model
+    assert superseded_models.isdisjoint(preset.id for preset in model_defaults._SAAS_MODEL_PRESETS.values())
 
 
 def test_anthropic_frontier_presets_use_current_models() -> None:
@@ -261,12 +261,12 @@ def test_anthropic_frontier_presets_use_current_models() -> None:
         "claude-opus-5-5",
         1_000_000,
     )
-    assert model_defaults.SAAS_MODEL_PRESETS["fable"] == model_defaults.ModelPreset(
+    assert model_defaults._SAAS_MODEL_PRESETS["fable"] == model_defaults.ModelPreset(
         "openrouter",
         "anthropic/claude-fable-5.2",
         1_000_000,
     )
-    assert model_defaults.SAAS_MODEL_PRESETS["opus"] == model_defaults.ModelPreset(
+    assert model_defaults._SAAS_MODEL_PRESETS["opus"] == model_defaults.ModelPreset(
         "openrouter",
         "anthropic/claude-opus-5.5",
         1_000_000,
@@ -296,7 +296,7 @@ def _current_presets() -> list[model_defaults.ModelPreset]:
             for _, preset in alternatives
         ),
         *(preset for additions in model_defaults.CONFIG_INIT_ADDITIONAL_MODELS.values() for _, preset in additions),
-        *model_defaults.SAAS_MODEL_PRESETS.values(),
+        *model_defaults._SAAS_MODEL_PRESETS.values(),
     ]
 
 
@@ -337,7 +337,7 @@ def test_current_google_and_openrouter_specialist_models() -> None:
         "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
     )
-    assert model_defaults.CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS == (
+    assert model_defaults._CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS == (
         "claude-fable-5",
         "claude-mythos-5",
         "claude-mythos-preview",
@@ -356,7 +356,7 @@ def test_current_google_and_openrouter_specialist_models() -> None:
         1_048_576,
     )
     assert "gemini_lite" not in openrouter_alternatives
-    assert "gemini_lite" not in model_defaults.SAAS_MODEL_PRESETS
+    assert "gemini_lite" not in model_defaults._SAAS_MODEL_PRESETS
     assert openrouter_alternatives["kimi"] == model_defaults.ModelPreset(
         "openrouter",
         "moonshotai/kimi-k3.1-pro",
@@ -382,14 +382,14 @@ def test_sonnet_presets_use_current_generation() -> None:
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["anthropic"].id == "claude-sonnet-5-5"
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["vertexai_claude"].id == "claude-sonnet-5-5"
     assert model_defaults.CONFIG_INIT_MODEL_PRESETS["openrouter"].id == "anthropic/claude-sonnet-5.5"
-    assert model_defaults.SAAS_MODEL_PRESETS["sonnet"].id == "anthropic/claude-sonnet-5.5"
+    assert model_defaults._SAAS_MODEL_PRESETS["sonnet"].id == "anthropic/claude-sonnet-5.5"
     assert bedrock_alternatives["sonnet"].id == "anthropic.claude-sonnet-5-5"
     assert bedrock_alternatives["haiku"].id == "anthropic.claude-haiku-5-5"
     assert "claude-sonnet-5" not in {
         model_defaults.CONFIG_INIT_MODEL_PRESETS["anthropic"].id,
         model_defaults.CONFIG_INIT_MODEL_PRESETS["vertexai_claude"].id,
         model_defaults.CONFIG_INIT_MODEL_PRESETS["openrouter"].id,
-        model_defaults.SAAS_MODEL_PRESETS["sonnet"].id,
+        model_defaults._SAAS_MODEL_PRESETS["sonnet"].id,
         bedrock_alternatives["sonnet"].id,
         bedrock_alternatives["haiku"].id,
     }
@@ -454,12 +454,12 @@ def test_openai_presets_use_current_models() -> None:
         "openai_sol": model_defaults.ModelPreset("openai", "gpt-6.2-sol", 1_050_000),
         "openai_luna": model_defaults.ModelPreset("openai", "gpt-6-luna", 1_050_000),
     }
-    assert model_defaults.SAAS_MODEL_PRESETS["sol"] == model_defaults.ModelPreset(
+    assert model_defaults._SAAS_MODEL_PRESETS["sol"] == model_defaults.ModelPreset(
         "openrouter",
         "openai/gpt-6.2-sol",
         1_050_000,
     )
-    assert model_defaults.SAAS_MODEL_PRESETS["luna"] == model_defaults.ModelPreset(
+    assert model_defaults._SAAS_MODEL_PRESETS["luna"] == model_defaults.ModelPreset(
         "openrouter",
         "openai/gpt-6-luna",
         1_050_000,
@@ -470,7 +470,7 @@ def test_glm_presets_use_current_generation() -> None:
     """GLM presets should track the current GLM generation on OpenRouter."""
     openrouter_alternatives = dict(model_defaults.CONFIG_INIT_MODEL_ALTERNATIVES["openrouter"])
 
-    assert model_defaults.SAAS_MODEL_PRESETS["glm"].id == "z-ai/glm-5.3"
+    assert model_defaults._SAAS_MODEL_PRESETS["glm"].id == "z-ai/glm-5.3"
     assert openrouter_alternatives["glm"].id == "z-ai/glm-5.3"
 
 
@@ -478,7 +478,7 @@ def test_config_init_openrouter_alternatives_cover_saas_openrouter_models() -> N
     """Config init should comment every non-default OpenRouter model alias we expose elsewhere."""
     openrouter_saas_aliases = {
         name
-        for name, preset in model_defaults.SAAS_MODEL_PRESETS.items()
+        for name, preset in model_defaults._SAAS_MODEL_PRESETS.items()
         if preset.provider == "openrouter" and name not in {"default", "sonnet"}
     }
     openrouter_alternative_aliases = {

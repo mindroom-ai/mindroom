@@ -18,6 +18,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.workflow import WorkflowTools
 
+__all__ = ["workflow_tools"]
+
 
 def _limit(name: str, label: str, default: float | None, minimum: float = 1) -> ConfigField:
     return ConfigField(

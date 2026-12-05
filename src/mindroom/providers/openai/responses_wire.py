@@ -69,8 +69,6 @@ __all__ = [
     "replays_encrypted_state",
     "request_replay",
     "request_store",
-    "responses_input",
-    "responses_replay",
     "responses_request_kwargs",
     "responses_stop_reason",
     "usage_report",
@@ -195,7 +193,7 @@ def _continuable(message: Message, before: Sequence[Message], cache_route_key: s
     return (message.provider_data or {}).get(_CONVERSATION_DIGEST_KEY) == conversation_digest(before)
 
 
-def responses_replay(
+def _responses_replay(
     messages: Sequence[Message],
     *,
     store: bool | None,
@@ -239,8 +237,8 @@ def request_replay(
     *,
     cache_route_key: str | None = None,
 ) -> ResponsesReplay:
-    """Return how ``request`` continues its history on ``wire`` (``responses_replay``)."""
-    return responses_replay(
+    """Return how ``request`` continues its history on ``wire`` (``_responses_replay``)."""
+    return _responses_replay(
         request.messages,
         store=request_store(wire, request),
         portable_replay=request.portable_replay,
@@ -341,7 +339,7 @@ def replays_encrypted_state(replay: ResponsesReplay) -> bool:
     )
 
 
-def responses_input(
+def _responses_input(
     replay: ResponsesReplay,
     *,
     cache_system_prompt: bool,
@@ -501,7 +499,7 @@ def responses_request_kwargs(
     )
     if wire.route == "codex":
         _codex_params(params, settings, wire)
-    formatted_input = responses_input(
+    formatted_input = _responses_input(
         replay,
         cache_system_prompt=settings.cache_system_prompt and request.overrides.prompt_cache,
         explicit_breakpoint=wire.explicit_breakpoint,

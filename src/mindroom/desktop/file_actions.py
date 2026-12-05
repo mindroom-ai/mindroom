@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from mindroom.desktop.filesystem import DesktopFilesystem
     from mindroom.desktop.protocol import DesktopCommand
 
+__all__ = ["execute_file"]
+
 
 async def execute_file(files: DesktopFilesystem | None, command: DesktopCommand) -> dict[str, object]:
     """Read through pinned folder descriptors on a worker thread."""

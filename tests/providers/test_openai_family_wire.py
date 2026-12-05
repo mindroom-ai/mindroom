@@ -89,8 +89,8 @@ from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import ResponsesStream
 from mindroom.providers.pipeline import retry as retry_stage
-from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.pipeline.media import ANSWERED_AUDIO_MARKER, FALLBACK_MARKER
+from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
+from mindroom.providers.pipeline.media import _ANSWERED_AUDIO_MARKER, _FALLBACK_MARKER
 from mindroom.providers.prompt_cache_policy import configured_prompt_cache_policy
 from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
@@ -498,7 +498,7 @@ async def test_openrouter_malformed_function_call_triggers_guidance_retry_before
     assert turn.content == "Fixed."
     assert len(sent) == 2
     second_messages = json.loads(sent[1].content)["messages"]
-    assert second_messages[-1]["content"] == MALFORMED_FUNCTION_CALL_GUIDANCE
+    assert second_messages[-1]["content"] == _MALFORMED_FUNCTION_CALL_GUIDANCE
 
 
 @pytest.mark.asyncio
@@ -1463,7 +1463,7 @@ async def test_openrouter_chat_sends_voice_audio_only_before_an_assistant_messag
     first, second, third = (built.body(i)["messages"][0] for i in range(3))
     assert any(part.get("type") == "input_audio" for part in first["content"])
     assert isinstance(second["content"], str)
-    assert ANSWERED_AUDIO_MARKER in second["content"]
+    assert _ANSWERED_AUDIO_MARKER in second["content"]
     assert "audio (att_voice)" in second["content"]
     assert json.dumps(second, sort_keys=True) == json.dumps(third, sort_keys=True)
 
@@ -1649,7 +1649,7 @@ async def test_attachments_deleted_since_their_turn_are_sent_as_the_media_note(
 
     body = built.body()
     sent = body["messages"][0] if "messages" in body else body["input"][0]
-    assert sent["content"] == f"Compare these.\n\n{FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    assert sent["content"] == f"Compare these.\n\n{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
     assert [log["path"] for log in logs if log["event"] == "media_file_unreadable"] == [str(photo), str(report)]
     assert len(built.requests) == 1
 
@@ -3525,7 +3525,7 @@ async def test_openrouter_responses_media_fallback_after_recovery_stays_stripped
     inputs = [json.dumps(json.loads(request.content)["input"]) for request in sent]
     assert ["encrypted_content" in sent_input for sent_input in inputs] == [True, False, False]
     assert ["input_image" in sent_input for sent_input in inputs] == [True, True, False]
-    assert FALLBACK_MARKER in inputs[2]
+    assert _FALLBACK_MARKER in inputs[2]
     # The answer records the reset, so the next request keeps the old upstream's state out too.
     assert turn.message.meta.encrypted_replay_reset == adapter.capabilities.replay_reset_scope
 

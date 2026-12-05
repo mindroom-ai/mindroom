@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode
 
+__all__ = ["WorkflowPeerTools", "workflow_peer_engine_scope"]
 
 _PEER_ENGINE: ContextVar[WorkflowEngine | None] = ContextVar("headless_workflow_peer_engine", default=None)
 

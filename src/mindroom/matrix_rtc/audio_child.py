@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
     from mindroom.matrix_rtc.voice_agent import LiveVoiceUsage
 
+__all__ = []
+
 logger = get_logger(__name__)
 
 _PR_SET_PDEATHSIG = 1

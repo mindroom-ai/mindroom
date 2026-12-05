@@ -11,6 +11,9 @@ from mindroom.path_confinement import open_regular_file_within_root
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
+__all__ = ["legacy_attachment_source", "open_legacy_attachment_source"]
+
+
 # LEGACY_COMPAT: Attachment records that reference the registered caller file in place.
 # Legacy format: `attachments/<id>.json` whose `local_path` is the resolved workspace or absolute source path, selected when its parent is not the current `incoming_media/` directory.
 # Last legacy release: v2026.9.279 registered local files in place; replacement: v2026.9.280 retains an opaque copy in `incoming_media/` and records only that copy.

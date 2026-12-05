@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.config.reload_status import ConfigReloadStatus
     from mindroom.constants import RuntimePaths
 
+__all__ = ["config_check_applied", "config_fingerprint", "request_reload_status", "wait_for_applied"]
+
 
 def request_reload_status(runtime_paths: RuntimePaths, url: str | None, timeout: float) -> ConfigReloadStatus:
     """Read the latest runtime reload result, rejecting malformed or conflicting responses."""

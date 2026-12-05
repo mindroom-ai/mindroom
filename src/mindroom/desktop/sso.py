@@ -81,7 +81,7 @@ class _SsoCallbackHandler(BaseHTTPRequestHandler):
         """Keep callback URLs and their one-time tokens out of terminal logs."""
 
 
-def matrix_sso_login_url(
+def _matrix_sso_login_url(
     homeserver: str,
     *,
     redirect_url: str,
@@ -108,7 +108,7 @@ def receive_sso_login_token(
     with _SsoCallbackServer(callback_path) as server:
         host, port = cast("tuple[str, int]", server.server_address)
         redirect_url = f"http://{host}:{port}{callback_path}"
-        login_url = matrix_sso_login_url(homeserver, redirect_url=redirect_url, idp_id=idp_id)
+        login_url = _matrix_sso_login_url(homeserver, redirect_url=redirect_url, idp_id=idp_id)
 
         opened = False
         if open_browser:
@@ -136,4 +136,4 @@ def receive_sso_login_token(
         return server.login_token
 
 
-__all__ = ["DesktopSsoError", "matrix_sso_login_url", "receive_sso_login_token"]
+__all__ = ["DesktopSsoError", "receive_sso_login_token"]

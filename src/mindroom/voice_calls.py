@@ -37,6 +37,8 @@ from mindroom.room_agent_access import admission_room_members, admit_room_agent,
 if TYPE_CHECKING:
     from mindroom.matrix_rtc.call_manager import ActiveWsCall, CallManager
 
+__all__ = ["discover_voice_agents", "router", "stream_voice_call"]
+
 logger = get_logger(__name__)
 router = APIRouter(prefix="/api/calls/v1/rooms/{room_id}/agents")
 _START_TIMEOUT_S = 10

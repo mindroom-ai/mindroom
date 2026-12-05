@@ -218,7 +218,7 @@ def _job_scope() -> _JobScope | None:
     return _JobScope(context, runtime, resources)
 
 
-def project_definitions(
+def _project_definitions(
     definitions: Sequence[ToolSpec],
     managed: Mapping[str, float | None],
     *,
@@ -292,7 +292,7 @@ def _definition_projector(actor: JobActor) -> DefinitionProjector:
         for name in managed
         if (description := actor.tools[name].function.managed_description) is not None
     }
-    return partial(project_definitions, managed=managed, managed_descriptions=descriptions)
+    return partial(_project_definitions, managed=managed, managed_descriptions=descriptions)
 
 
 def _default_wait(function: ToolFunction, *, job_kind: str | None = None) -> float | None:
@@ -712,7 +712,6 @@ __all__ = [
     "assembled_job_tools",
     "job_definitions_hook",
     "offered_definitions",
-    "project_definitions",
     "wait_mode",
     "with_job_admission",
 ]

@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from mindroom.inbound_turn_normalizer import DispatchPayload
     from mindroom.turn_policy import PreparedDispatch
 
+__all__ = ["HookIngressPolicy", "IngressHookRunner", "hook_ingress_policy"]
+
 
 @dataclass(frozen=True, slots=True)
 class HookIngressPolicy:

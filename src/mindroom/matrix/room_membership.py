@@ -24,6 +24,17 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "cached_joined_member_ids",
+    "cached_member_ids",
+    "ensure_room_membership_synced",
+    "invalidate_membership_lookups",
+    "joined_mention_entity_names",
+    "room_has_only",
+    "room_membership_is_complete",
+    "room_membership_snapshot",
+]
+
 logger = get_logger(__name__)
 
 type _ProjectedMembers = tuple[tuple[str, str | None, str | None, bool], ...]

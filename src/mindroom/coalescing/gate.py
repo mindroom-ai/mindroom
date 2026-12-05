@@ -337,7 +337,7 @@ class CoalescingGate:
                 return key, pending_event
         return None
 
-    def queued_pending_events(self, key: CoalescingKey) -> tuple[PendingEvent, ...]:
+    def _queued_pending_events(self, key: CoalescingKey) -> tuple[PendingEvent, ...]:
         """Return the unclaimed events still queued under one coalescing key."""
         gate = self._gates.get(key)
         return tuple(queued.pending_event for queued in gate.queue) if gate is not None else ()
@@ -346,7 +346,7 @@ class CoalescingGate:
         """Return whether a queue still holds a run other than this run identity's own messages for this agent."""
         return any(
             pending_event.facts.run_identity != run_identity or pending_event.event.for_another_participant
-            for pending_event in self.queued_pending_events(key)
+            for pending_event in self._queued_pending_events(key)
         )
 
     def _gate_owns_source_event(self, source_event_id: str) -> bool:
@@ -790,7 +790,7 @@ class CoalescingGate:
             queued_follow_up_notices=(
                 tuple(
                     pending_event.notice
-                    for pending_event in self.queued_pending_events(key)
+                    for pending_event in self._queued_pending_events(key)
                     if pending_event.notice is not None
                 )
                 if is_active_follow_up_coalescing_key(key)
@@ -894,7 +894,7 @@ class CoalescingGate:
             pending_event.facts.origin.blocks_unmentioned_managed_sender
             and event.raw_event is None
             and event.for_another_participant is not False
-            and not any(queued.event.sender == event.sender for queued in self.queued_pending_events(follow_up_key))
+            and not any(queued.event.sender == event.sender for queued in self._queued_pending_events(follow_up_key))
         ):
             # An agent's text that does not mention this agent is settled as chatter when dispatched, so it does not
             # wait for the response. An upload still waits, since a caption that mentions this agent may follow, and so

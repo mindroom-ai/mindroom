@@ -17,6 +17,16 @@ from mindroom.dispatch_source import (
 )
 from mindroom.turn_restrictions import TurnRestrictions
 
+__all__ = [
+    "SenderKind",
+    "TurnIntent",
+    "TurnOrigin",
+    "TurnTrust",
+    "classify_turn_origin",
+    "original_sender_for_router_relay",
+    "requester_id_from_trusted_original_sender",
+]
+
 
 class SenderKind(StrEnum):
     """Transport-level sender category for one inbound turn."""

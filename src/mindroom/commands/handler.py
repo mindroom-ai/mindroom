@@ -87,6 +87,8 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowRun
 
+__all__ = ["CommandHandlerContext", "generate_welcome_message_for_room", "handle_command"]
+
 logger = get_logger(__name__)
 
 _SCHEDULE_COMMAND_TYPES = frozenset({CommandType.LIST_SCHEDULES, CommandType.CANCEL_SCHEDULE})

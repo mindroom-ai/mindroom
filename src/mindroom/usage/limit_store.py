@@ -20,7 +20,6 @@ __all__ = [
     "WindowKind",
     "build_window",
     "claude_window_metadata",
-    "clear",
     "codex_window_metadata",
     "finite_float",
     "format_utc_iso",
@@ -229,7 +228,7 @@ def get_passive_windows(provider: str, scope_key: str) -> PassiveLimitReading | 
         return PassiveLimitReading(windows=sort_windows(list(state[0].values())), observed_at=state[1])
 
 
-def clear() -> None:
+def _clear() -> None:
     """Remove all passively observed rate-limit readings (intended for tests)."""
     with _LOCK:
         _STORE.clear()

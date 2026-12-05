@@ -15,6 +15,34 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.workers.backend import WorkerBackend
 
+__all__ = [
+    "LABEL_TAILNET_SSH",
+    "LABEL_TAILNET_SSH_RELEASE",
+    "LABEL_WORKER_SANDBOX",
+    "SANDBOX_ALLOWED_TOOLKITS",
+    "SANDBOX_RUNNER_API_ROOT",
+    "SCRIPT_RESOURCE_PROFILE_NAMES",
+    "WORKER_SSH_PORT",
+    "ConfiguredWorkerBackend",
+    "ProgressSink",
+    "ScriptResourceProfile",
+    "ScriptResourceProfileName",
+    "ScriptResourceProfiles",
+    "WorkerHandle",
+    "WorkerLaunchConfig",
+    "WorkerMaintenanceResult",
+    "WorkerReadyPhase",
+    "WorkerReadyProgress",
+    "WorkerSandboxConfig",
+    "WorkerSpec",
+    "WorkerSshEndpoint",
+    "WorkerStatus",
+    "normalize_sandbox_runner_api_root",
+    "process_worker_key",
+    "worker_api_endpoint",
+    "worker_api_root",
+]
+
 WorkerStatus = Literal["starting", "ready", "idle", "failed"]
 WorkerReadyPhase = Literal["cold_start", "waiting", "preparing", "ready", "failed"]
 ScriptResourceProfileName = Literal["small", "standard", "large"]

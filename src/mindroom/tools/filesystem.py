@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.tool_function import AdaptedToolkit
 
+__all__ = ["filesystem_tools", "with_view_file_hint"]
+
 
 @register_tool_with_metadata(
     name="filesystem",

@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.personal_agents import CreatedAgentEntry, GeneratedAgentEdits, PersonalAgentRoster
 
+__all__ = ["GeneratedAgentInfo", "expand_generated_agents", "resolve_generated_tool_choices"]
+
 logger = get_logger(__name__)
 
 

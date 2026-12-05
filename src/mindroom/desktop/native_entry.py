@@ -16,6 +16,8 @@ from mindroom.desktop.native_messaging_shim import run_native_messaging_shim
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = []
+
 
 def _dispatch_native_messaging_argv(argv: Sequence[str]) -> int | None:
     """Handle Chrome Native Messaging or ``--native-messaging-host`` launches before heavy imports.

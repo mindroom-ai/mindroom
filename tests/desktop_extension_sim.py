@@ -17,10 +17,10 @@ import pytest
 
 from mindroom.browser.page_snapshot import give_chromium_a_short_tmpdir
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub
-from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
-from mindroom.desktop.local_browser_runtime import resolve_local_chromium_executable
+from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser_runtime import _resolve_local_chromium_executable
 from mindroom.desktop.native_messaging_framing import (
-    CHUNK_THRESHOLD_BYTES,
+    _CHUNK_THRESHOLD_BYTES,
     ChunkReassembler,
     encode_chunked_frames,
 )
@@ -39,7 +39,7 @@ def find_chromium_binary() -> str | None:
     for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
         if found := shutil.which(name):
             return found
-    resolved = resolve_local_chromium_executable(None)
+    resolved = _resolve_local_chromium_executable(None)
     return str(resolved) if resolved is not None else None
 
 
@@ -376,7 +376,7 @@ class SimulatedChromeExtension:
             async with self._uds_write_lock:
                 if self._uds_writer is writer and not writer.is_closing():
                     for frame in frames:
-                        assert len(frame) <= CHUNK_THRESHOLD_BYTES
+                        assert len(frame) <= _CHUNK_THRESHOLD_BYTES
                         writer.write(struct.pack("<I", len(frame)) + frame)
                     await writer.drain()
 
@@ -649,14 +649,14 @@ async def extension_e2e_harness(
     allow_private_networks: bool = True,
     filesystem: DesktopFilesystem | None = None,
     scoped_cleanup: bool = False,
-) -> AsyncIterator[tuple[BrowserExtensionHub, SimulatedChromeExtension, LocalPlaywrightDesktopBrowser]]:
+) -> AsyncIterator[tuple[BrowserExtensionHub, SimulatedChromeExtension, _LocalPlaywrightDesktopBrowser]]:
     """Run real headless Chromium + SimulatedChromeExtension + BrowserExtensionHub + LocalPlaywrightDesktopBrowser."""
     proc, cdp_port = await launch_headless_chromium(tmp_path, initial_url=initial_url)
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mr-ext-") as sock_dir:
         sock_path = Path(sock_dir) / "relay.sock"
         hub = BrowserExtensionHub(socket_path=sock_path)
         sim = SimulatedChromeExtension(cdp_port, sock_path)
-        provider = LocalPlaywrightDesktopBrowser(
+        provider = _LocalPlaywrightDesktopBrowser(
             mode="extension",
             output_dir=tmp_path / "out",
             allow_private_networks=allow_private_networks,

@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from mindroom.config.main import Config
-from mindroom.prompt_templates import PromptTemplateError, render_prompt_template
+from mindroom.prompt_templates import _PromptTemplateError, render_prompt_template
 
 
 def test_config_accepts_known_prompt_override() -> None:
@@ -173,7 +173,7 @@ def test_config_rejects_prompt_override_with_placeholder_conversion() -> None:
 
 def test_render_prompt_template_rejects_missing_field_value() -> None:
     """Runtime rendering fails clearly when a call site forgets a field value."""
-    with pytest.raises(PromptTemplateError, match="Missing prompt placeholder value: agents_info"):
+    with pytest.raises(_PromptTemplateError, match="Missing prompt placeholder value: agents_info"):
         render_prompt_template("{message} {agents_info}", message="hello")
 
 

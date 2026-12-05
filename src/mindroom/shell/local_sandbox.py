@@ -31,6 +31,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
 
+__all__ = [
+    "LocalSandboxError",
+    "LocalSandboxMode",
+    "LocalSandboxNetwork",
+    "LocalSandboxPolicy",
+    "PreparedLocalSandbox",
+    "local_sandbox_launch_settings",
+    "prepare_local_sandbox",
+]
+
 LocalSandboxMode = Literal["off", "read_only", "workspace_write"]
 LocalSandboxNetwork = Literal["off", "broker_only", "full"]
 

@@ -17,7 +17,7 @@ from structlog.testing import capture_logs
 from mindroom import reply_lifecycle as rl
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, LoopHooks
 from mindroom.agent_loop.run import run_agent
-from mindroom.ai_policy import current_ai_policy_scope, narrow_ai_policy_scope
+from mindroom.ai_policy import _narrow_ai_policy_scope, current_ai_policy_scope
 from mindroom.ai_runtime import queued_message_signal_context, queued_notice_after_tool_batch
 from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.bot_runtime_view import BotRuntimeState
@@ -965,7 +965,7 @@ async def test_retitling_a_thread_summarizes_it_now_counting_the_message_just_po
         tasks.append(asyncio.create_task(coro, context=context))
 
     with (
-        narrow_ai_policy_scope([], label="another execution"),
+        _narrow_ai_policy_scope([], label="another execution"),
         patch("mindroom.post_response_effects.create_background_task", side_effect=schedule),
     ):
         support.retitle_thread("!room:localhost", "$thread", event_id="$notes", body="We planned the launch.")
@@ -1020,7 +1020,7 @@ async def test_retitle_new_call_transcript_root(
         agent_name="general",
     )
 
-    with narrow_ai_policy_scope([], label="another execution"), capture_logs() as logs:
+    with _narrow_ai_policy_scope([], label="another execution"), capture_logs() as logs:
         support.retitle_thread(room_id, root_id, event_id=root_id, body=body, use_global_ai_policy=use_global_ai_policy)
         assert await wait_for_background_tasks(owner=runtime)
 

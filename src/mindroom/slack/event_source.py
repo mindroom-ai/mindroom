@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
     from mindroom.slack.turns import DeliveryResult, SlackAttempt
 
+__all__ = ["SLACK_EVENT_SOURCE_ID", "SlackEventSource", "emit_slack_watch_event", "usable_slack_credentials"]
+
 logger = get_logger(__name__)
 
 SLACK_EVENT_SOURCE_ID = "slack"

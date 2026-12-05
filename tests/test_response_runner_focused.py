@@ -35,7 +35,7 @@ from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.approval import receipt_readers as approval_receipt
 from mindroom.approval import response as approval_response
 from mindroom.approval.auto_approve_windows import start_auto_approve
-from mindroom.approval.receipt import build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.receipt_readers import take_unsent_receipt
 from mindroom.approval.response import continuation_target, plan_approval_calls, require_ordered_pause_presentation
 from mindroom.approval.tool_approval import NO_APPROVER_REASON
@@ -5133,7 +5133,7 @@ async def test_continuation_tool_context_preserves_original_correlation_id(tmp_p
         assert receipt is not None
         # The paused run the continuation names reads the receipt.
         assert set(receipt.readers) == {continuation.run_id}
-        receipts.append(build_approval_receipt(receipt.readers[continuation.run_id]))
+        receipts.append(_build_approval_receipt(receipt.readers[continuation.run_id]))
         return CompletedApprovalRun(response_text="done", metadata_content={})
 
     with (
@@ -5233,7 +5233,7 @@ async def test_a_chained_approval_s_receipt_records_every_call_the_run_s_approva
     async def continue_run(*_args: object, **_kwargs: object) -> CompletedApprovalRun:
         receipt_calls = take_unsent_receipt(second.run_id, lambda call_id: call_id)
         assert receipt_calls is not None
-        receipts.append(build_approval_receipt(receipt_calls))
+        receipts.append(_build_approval_receipt(receipt_calls))
         return CompletedApprovalRun(response_text="done", metadata_content={})
 
     with (

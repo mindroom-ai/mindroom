@@ -56,7 +56,7 @@ async def _verify_controller_then_publish_keys(client: nio.AsyncClient, controll
     await prepare_desktop_client(client)
 
 
-def controller_policies_from_config(config: NativeDesktopConfig) -> tuple[DesktopControllerPolicy, ...]:
+def _controller_policies_from_config(config: NativeDesktopConfig) -> tuple[DesktopControllerPolicy, ...]:
     """Build per-controller bridge policies from a saved native configuration."""
     return tuple(
         DesktopControllerPolicy(
@@ -101,7 +101,7 @@ class DesktopBridgeSession:
 
     def update_controllers(self, config: NativeDesktopConfig) -> dict[str, object]:
         """Hot-reload the live bridge's controller policies from saved config."""
-        return self.bridge.update_controllers(controller_policies_from_config(config))
+        return self.bridge.update_controllers(_controller_policies_from_config(config))
 
     @property
     def live(self) -> bool:
@@ -280,7 +280,7 @@ async def _build_bridge(
             browser_enabled=config.browser.enabled,
             allowed_file_roots=config.files.roots,
             shell_enabled=config.shell.enabled,
-            controllers=controller_policies_from_config(config),
+            controllers=_controller_policies_from_config(config),
         ),
         browser_provider=browser,
         filesystem=filesystem,
@@ -309,7 +309,6 @@ __all__ = [
     "DesktopBridgeSession",
     "DesktopBridgeSessionDeps",
     "DesktopWorkerStoppedError",
-    "controller_policies_from_config",
     "first_worker_exit",
     "start_desktop_bridge_session",
 ]

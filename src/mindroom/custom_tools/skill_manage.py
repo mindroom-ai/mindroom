@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["SkillManageTools"]
+
 
 class SkillManageTools(Toolkit):
     """Create and change the agent's workspace skills."""

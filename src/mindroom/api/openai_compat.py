@@ -124,6 +124,8 @@ if TYPE_CHECKING:
     from mindroom.teams.envelope import PreparedTeamExecution
     from mindroom.teams.runtime import TeamRunEvent
 
+__all__ = ["chat_completions", "list_models", "router"]
+
 logger = get_logger(__name__)
 
 

@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["UsageStatsTools"]
+
 _UsageAction = Literal["self", "private", "all"]
 _STANDARD_ACTIONS: tuple[_UsageAction, ...] = ("self", "private")
 

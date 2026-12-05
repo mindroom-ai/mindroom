@@ -11,6 +11,20 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+__all__ = [
+    "JobControl",
+    "ReplyToolCalls",
+    "counted_tool_call",
+    "current_job_id",
+    "current_pending_human_messages",
+    "job_checkpoint",
+    "job_control_context",
+    "job_owns_execution",
+    "job_stopped_by_shutdown",
+    "pending_human_messages_context",
+    "waiting_on_jobs",
+]
+
 
 class _PendingHumanMessages(Protocol):
     """Newer human messages waiting for the running reply of their conversation."""

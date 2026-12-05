@@ -13,6 +13,8 @@ from mindroom.config.validation import non_empty_stripped
 if TYPE_CHECKING:
     from collections.abc import Hashable
 
+__all__ = ["HookOverrideConfig", "PluginEntryConfig"]
+
 
 def _settings_key(value: object) -> tuple[type, Hashable]:
     """Freeze config values by type, ignoring mapping order but not sequence order."""

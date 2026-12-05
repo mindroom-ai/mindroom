@@ -20,6 +20,8 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, EncodedResultPayload, ToolJobRuntime
 
+__all__ = ["ToolResultPayload", "encode_result_payload", "encode_tool_result", "read_result_payload"]
+
 _MEDIA = {kind.__name__: kind for kind in (Image, Audio, Video, File)}
 # The media of a tool value under the field names saved payloads use.
 _TOOL_VALUE_MEDIA = ("images", "audios", "videos", "files")

@@ -22,6 +22,8 @@ from mindroom.tools.native_helpers import UNSET, UnsetType, require_non_empty, r
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["aws_lambda_tools"]
+
 
 def _build_lambda_client(region_name: str, runtime_paths: RuntimePaths | None) -> Any:  # noqa: ANN401
     import boto3.session

@@ -13,6 +13,8 @@ from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kin
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["check_workers_absent_for_storage_upgrade"]
+
 
 def _remaining_seconds(deadline: float) -> float:
     remaining = deadline - time.monotonic()

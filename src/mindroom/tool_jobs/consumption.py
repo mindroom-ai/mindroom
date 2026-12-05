@@ -31,6 +31,20 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.results import ToolResultPayload
     from mindroom.tool_jobs.runtime import BackgroundJob, JobClaim, ToolJobRuntime
 
+__all__ = [
+    "ConsumptionOwner",
+    "PreparedConsumption",
+    "StagedConsumptions",
+    "acknowledge_saved_run",
+    "consume_tool_job",
+    "consumption_context",
+    "finalize_consumption",
+    "job_failure_text",
+    "job_outcome",
+    "session_state_delta",
+    "set_consumption_storage",
+]
+
 _OWNER: ContextVar[ConsumptionOwner | None] = ContextVar("tool_job_consumption", default=None)
 logger = get_logger(__name__)
 

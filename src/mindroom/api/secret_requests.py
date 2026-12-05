@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from mindroom.config.egress_broker import EgressService
     from mindroom.secret_requests import PendingSecretRequest, SecretRequestOutcome, TemporaryTarget
 
+__all__ = ["SecretRequestAnswer", "answer_secret_request", "router"]
+
 logger = get_logger(__name__)
 _NOT_ACTIVE = "This request is no longer active."
 

@@ -97,6 +97,18 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "SyncToolCompletionTracker",
+    "build_tool_hook_middleware",
+    "dispatch_external_tool_hooks",
+    "mask_given_secret_text",
+    "owned_sync_tool_completion",
+    "resolve_tool_batch_hooks",
+    "run_async_entrypoint_blocking_call",
+    "run_sync_tool_entrypoint",
+    "track_sync_tool_completion",
+]
+
 _DECLINED_RESULT_TEMPLATE = (
     "[TOOL CALL DECLINED]\n"
     "Tool: {tool_name}\n"

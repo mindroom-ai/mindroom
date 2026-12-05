@@ -19,8 +19,8 @@ from mindroom.delegation.lifecycle import child_run_context, start_child_turn
 from mindroom.matrix.state import matrix_state_for_runtime
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -761,7 +761,7 @@ async def test_keyed_title_retains_original_and_retry_denials(
         expected = {"denied": [AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY]}
     elif mode in {"explicit-null", "malformed"}:
         assert "title_turn_restrictions" in row
-        expected = MALFORMED_TURN_RESTRICTIONS.to_dict()
+        expected = _MALFORMED_TURN_RESTRICTIONS.to_dict()
     else:
         assert "title_turn_restrictions" not in row
         expected = None

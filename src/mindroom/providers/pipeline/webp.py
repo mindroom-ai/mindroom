@@ -38,7 +38,6 @@ __all__ = [
     "media_route",
     "should_learn_webp_unsupported",
     "transcode_webp_if",
-    "transcode_webp_messages",
 ]
 
 PAYLOAD_TOO_LARGE_STATUS = 413
@@ -143,7 +142,7 @@ def _transcode_webp_bytes(data: bytes) -> tuple[bytes, str] | None:
         return None
 
 
-def transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | None:
+def _transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | None:
     """Transcode local WebP images in ``messages`` to PNG/JPEG; return None when no image was transcoded."""
     rewritten: list[Message] = []
     changed = False
@@ -168,7 +167,7 @@ def transcode_webp_messages(messages: Sequence[Message]) -> list[Message] | None
 
 async def transcode_webp_if(should_check: bool, base: Sequence[Message]) -> tuple[Sequence[Message], bool]:
     """Transcode local WebP images off the event loop when ``should_check`` is True."""
-    if not should_check or (transcoded := await asyncio.to_thread(transcode_webp_messages, base)) is None:
+    if not should_check or (transcoded := await asyncio.to_thread(_transcode_webp_messages, base)) is None:
         return base, False
     return transcoded, True
 

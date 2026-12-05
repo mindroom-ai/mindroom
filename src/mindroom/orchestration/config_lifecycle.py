@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.orchestration.config_updates import ConfigUpdatePlan
     from mindroom.response_admission import ResponseAdmissionGate
 
+__all__ = ["ConfigReloadLifecycle", "load_published_config", "load_startup_config"]
+
 logger = get_logger(__name__)
 
 _CONFIG_RELOAD_DEBOUNCE_SECONDS = 2.0

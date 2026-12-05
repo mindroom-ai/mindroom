@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ready_index_effective_availability", "refresh_cooldown_key", "refresh_trigger"]
+
 _REFRESH_RETRY_COOLDOWN_SECONDS = 300.0
 _EMBEDDED_GIT_USERINFO_FINGERPRINT_KEY = secrets.token_bytes(32)
 

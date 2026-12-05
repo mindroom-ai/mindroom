@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ConfigLoad", "config_error_detail", "load_config_attempt", "raw_source_fingerprint"]
+
 logger = get_logger(__name__)
 
 

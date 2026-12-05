@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.turn_model import TurnModel
 
+__all__ = ["has_turn_planners", "resolve_turn_plan"]
+
 
 def _context(
     runtime: ToolRuntimeSupport,

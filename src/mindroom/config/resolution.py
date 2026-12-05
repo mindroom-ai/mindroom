@@ -31,6 +31,35 @@ if TYPE_CHECKING:
     from mindroom.config.models import FileAccess, IdleCompactionConfig, ToolDeferMode
     from mindroom.config.room_activity import RoomActivityConfig
 
+__all__ = [
+    "AgentToolFacts",
+    "ResolvedAgent",
+    "ResolvedScope",
+    "agent_automations",
+    "agent_knowledge_base_ids",
+    "agent_policy",
+    "agent_tool_facts",
+    "authored_compaction_model_fields",
+    "authored_tool_entries",
+    "automation_block_reason",
+    "cheap_model",
+    "configured_entity",
+    "edits_knowledge_graph",
+    "entity_model_name",
+    "entity_timezone",
+    "expanded_tool_names",
+    "file_access",
+    "memory_backend",
+    "memory_search",
+    "resolve_agent",
+    "resolve_scope",
+    "room_activity",
+    "show_reasoning",
+    "show_tool_calls",
+    "team_memory_backend",
+    "uses_knowledge_graph",
+]
+
 # A deployment's approved-egress switch gives every agent that takes the default tools this tool.
 _APPROVED_EGRESS_TOOL_NAME = "approved_egress"
 

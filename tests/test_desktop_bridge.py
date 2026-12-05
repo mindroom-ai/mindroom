@@ -38,8 +38,8 @@ from mindroom.desktop.accessibility import (
     DesktopApp,
     DesktopRect,
     DesktopWindowInfo,
-    MacAccessibilityBackend,
-    filter_accessibility_state,
+    _filter_accessibility_state,
+    _MacAccessibilityBackend,
 )
 from mindroom.desktop.bridge import (
     DesktopBridge,
@@ -63,7 +63,7 @@ from mindroom.desktop.command_journal import (
     desktop_journal_path,
 )
 from mindroom.desktop.filesystem import DesktopFilesystem
-from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 from mindroom.desktop.local_browser_runtime import write_pdf_artifact
 from mindroom.desktop.media import DesktopMediaError, download_encrypted_media
 from mindroom.desktop.os_safety import DisplaySleepAssertion, EscapeInterruptMonitor, protected_security_app_error
@@ -211,7 +211,7 @@ def transport(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 
 async def _execute(bridge: DesktopBridge) -> None:
     """Drain both executor lanes once, as the bridge's two worker loops would."""
-    await asyncio.gather(bridge.execute_pending(shell_starts=False), bridge.execute_pending(shell_starts=True))
+    await asyncio.gather(bridge._execute_pending(shell_starts=False), bridge._execute_pending(shell_starts=True))
 
 
 async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> None:
@@ -229,7 +229,7 @@ async def _handle(bridge: DesktopBridge, event: AuthenticatedToDeviceEvent) -> N
             bridge._observations.invalidate_diff_bases(STATE.app_id)
     await bridge.on_to_device_event(event)
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
 
 
 def _local_bridge(
@@ -470,7 +470,7 @@ async def test_exact_local_approval_runs_shell_once_and_restart_never_replays(
     assert not (tmp_path / "marker").exists()
     bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
     await execution
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     completed = _response(transport)
     assert completed.result["exit_code"] == 0
     assert (tmp_path / "marker").read_text() == "private-shell-text"
@@ -482,7 +482,7 @@ async def test_exact_local_approval_runs_shell_once_and_restart_never_replays(
     bridge.close()
 
     restarted = _local_bridge(shell=_local_shell(), journal_path=journal)
-    restarted.recover_interrupted()
+    restarted._recover_interrupted()
     await _handle(restarted, _event(command))
     assert _response(transport).to_content() == completed.to_content()
     assert restarted.local_status()["shell"]["pending"] is None
@@ -530,7 +530,7 @@ async def test_stop_settles_shell_work_promptly_without_replay(
     bridge.close()
 
     restarted = _local_bridge(shell=_local_shell(), journal_path=journal)
-    restarted.recover_interrupted()
+    restarted._recover_interrupted()
     await _handle(restarted, _event(command))
     assert _response(transport).to_content() == stopped.to_content()
     assert restarted.local_status()["shell"]["pending"] is None
@@ -570,8 +570,8 @@ async def test_stop_preserves_undelivered_cancellation_when_delivery_fails(
     sender = None
     if failure == "sender_busy":
         await bridge.on_to_device_event(_event(_command("status", request_id="status", sequence=2)))
-        await bridge.execute_pending(shell_starts=False)
-        sender = asyncio.create_task(bridge.deliver_pending())
+        await bridge._execute_pending(shell_starts=False)
+        sender = asyncio.create_task(bridge._deliver_pending())
         await asyncio.wait_for(sending.wait(), 1)
     try:
         await asyncio.wait_for(bridge.stop(), 1)
@@ -588,13 +588,13 @@ async def test_stop_preserves_undelivered_cancellation_when_delivery_fails(
     transport.reset_mock()
     restarted = _local_bridge(shell=_local_shell(), journal_path=journal)
     try:
-        restarted.recover_interrupted()
-        await restarted.deliver_pending()
+        restarted._recover_interrupted()
+        await restarted._deliver_pending()
         replies = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
         cancellation = next(reply for reply in replies if reply.request_id == command.request_id)
         assert "did not run" in (cancellation.error or "")
         assert not (tmp_path / "marker").exists()
-        assert not restarted._journal.pending_responses()
+        assert not restarted._journal._pending_responses()
     finally:
         restarted.close()
 
@@ -619,7 +619,7 @@ async def test_other_callers_see_shell_state_without_pending_command(transport: 
         parameters={"request_id": "request-1"},
     )
     await bridge.on_to_device_event(_event(receipt))
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).result == {"request_id": "request-1", "state": "not_found"}
     # Shell starts wait for approval in their own lane, so status still runs while this request is pending.
     await _handle(bridge, _event(_command("status", request_id="status", sequence=3, requester_id=BOB)))
@@ -687,7 +687,7 @@ async def test_app_input_is_refused_while_a_shell_command_awaits_approval(
     provider = FakeProvider()
     bridge = _control_shell_bridge(provider, _local_shell())
     await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path, expires_at_ms=120_000)))
-    shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    shell_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     pending = await _wait_for_pending_shell(bridge)
     await _handle(bridge, _event(_app_input(action, parameters, sequence=2)))
     refused = _response(transport)
@@ -750,7 +750,7 @@ async def test_launch_and_browser_control_are_interlocked_with_shell_approval(
         clock=lambda: NOW_SECONDS,
     )
     await bridge.on_to_device_event(_event(_run_shell(PRIVATE_COMMAND, tmp_path)))
-    shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    shell_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     pending = await _wait_for_pending_shell(bridge)
     launch = _command("launch_app", request_id="launch", sequence=2)
     focus = _command(
@@ -795,12 +795,12 @@ async def test_shell_approval_is_shown_only_after_app_input_in_progress_finishes
         controller_key=bridge._primary_controller_key(),
     )
     await bridge.on_to_device_event(_event(click))
-    input_lane = asyncio.create_task(bridge.execute_pending(shell_starts=False))
+    input_lane = asyncio.create_task(bridge._execute_pending(shell_starts=False))
     try:
         assert await asyncio.to_thread(provider.started.wait, 5)
         run = _run_shell(PRIVATE_COMMAND, tmp_path, sequence=2, expires_at_ms=120_000)
         await bridge.on_to_device_event(_event(run))
-        shell_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+        shell_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
         for _ in range(20):
             await asyncio.sleep(0.01)
             assert bridge.local_status()["shell"]["pending"] is None
@@ -811,7 +811,7 @@ async def test_shell_approval_is_shown_only_after_app_input_in_progress_finishes
     assert pending["request_id"] == "run"
     bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     await shell_lane
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).error == "Shell command denied locally."
     assert provider.calls[0][0] == "click"
     bridge.close()
@@ -1163,7 +1163,7 @@ async def test_worst_case_escaped_output_is_inline_only_while_the_encrypted_repl
             )
             await bridge.on_to_device_event(_event(replace(command, session_id=_LONGEST_SESSION_ID)))
             await _execute(bridge)
-            await bridge.deliver_pending()
+            await bridge._deliver_pending()
             body = requests[-1]["body"]
             assert "/sendToDevice/m.room.encrypted/" in requests[-1]["path"]
             assert len(json.dumps(body, separators=(",", ":")).encode()) <= _MAX_TO_DEVICE_BYTES
@@ -1178,7 +1178,7 @@ async def test_worst_case_escaped_output_is_inline_only_while_the_encrypted_repl
             parameters={"request_id": inline_id},
         )
         await bridge.on_to_device_event(_event(receipt))
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         assert len(json.dumps(requests[-1]["body"], separators=(",", ":")).encode()) <= _MAX_TO_DEVICE_BYTES
         await bridge.stop()
         bridge.close()
@@ -1323,7 +1323,7 @@ async def test_bridge_refreshes_macos_apps_during_worker_launch(
     monkeypatch.setitem(sys.modules, "AppKit", appkit)
     monkeypatch.setitem(sys.modules, "ApplicationServices", SimpleNamespace())
     monkeypatch.setattr("mindroom.desktop.accessibility._LAUNCH_ATTEMPTS", 6)
-    backend = MacAccessibilityBackend(frozenset({APP_ID}), lambda: (1920, 1080))
+    backend = _MacAccessibilityBackend(frozenset({APP_ID}), lambda: (1920, 1080))
     provider = FakeProvider()
     monkeypatch.setattr(provider, "launch_app", backend.launch_app)
     bridge = DesktopBridge(object(), provider, _policy(allow_control=True), clock=lambda: NOW_SECONDS)
@@ -1438,7 +1438,7 @@ async def test_request_status_reports_queued_work_without_executing_it(transport
     await bridge.on_to_device_event(_event(_command()))
     query = _command("request_status", request_id="query", sequence=2, parameters={"request_id": "request-1"})
     await bridge.on_to_device_event(_event(query))
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).result == {"request_id": "request-1", "state": "queued"}
     assert provider.calls == []
 
@@ -1462,7 +1462,7 @@ async def test_request_status_restores_completed_result_for_original_caller(
     )
     bridge._journal._max_entries = 1
     await bridge.on_to_device_event(_event(query))
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     result = _response(transport).result
     assert result == {"request_id": "request-1", "state": "completed", "response": original.to_content()}
     assert provider.calls == [("status", None)]
@@ -1483,7 +1483,7 @@ async def test_request_status_hides_another_allowed_callers_receipt(transport: A
         parameters={"request_id": "request-1"},
     )
     await bridge.on_to_device_event(_event(query))
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).result == {"request_id": "request-1", "state": "not_found"}
 
 
@@ -1892,11 +1892,11 @@ def _fake_playwright_browser(
     *,
     mode: Literal["profile", "cdp"] = "profile",
     call_timeout_seconds: float = 90,
-) -> tuple[LocalPlaywrightDesktopBrowser, _FakePlaywrightManager]:
+) -> tuple[_LocalPlaywrightDesktopBrowser, _FakePlaywrightManager]:
     context = _FakeContext([page] if page is not None else None)
     manager = _FakePlaywrightManager(profile_context=context, cdp_browser=_FakeBrowser([context]))
     monkeypatch.setattr("mindroom.desktop.local_browser._async_playwright", lambda: manager)
-    return LocalPlaywrightDesktopBrowser(
+    return _LocalPlaywrightDesktopBrowser(
         mode=mode,
         output_dir=output_dir,
         cdp_url="ws://127.0.0.1:9222" if mode == "cdp" else None,
@@ -2196,7 +2196,7 @@ async def test_interrupted_pairing_retires_its_latch_only_after_settlement(
         await bridge.on_to_device_event(_event(command, second.controller))  # Queued in the same tab lane.
         if unpair_before_escape:
             bridge.update_controllers(next_pairings)
-            assert not bridge.user_interrupted
+            assert not bridge._user_interrupted
             if rotate:
                 with pytest.raises(ValueError, match="Wait for interrupted desktop control"):
                     bridge.grant_local_control(60, controller_key=controller_journal_key(first.controller))
@@ -2209,7 +2209,7 @@ async def test_interrupted_pairing_retires_its_latch_only_after_settlement(
         release.set()
     assert bridge.local_status()["controllers"][second_key]["interrupted_by_user"] is True
     assert "interrupted_by_user" not in bridge.grant_local_control(60, controller_key=second_key)
-    assert not bridge.user_interrupted
+    assert not bridge._user_interrupted
     if not rotate:
         bridge.update_controllers((second, first))
     await _handle(bridge, event)
@@ -2358,7 +2358,7 @@ async def test_stop_access_fences_input_while_bounded_browser_setup_drains(  # n
     if phase in {"manager", "guards"}:
         browser, relay = _install_fake_extension_start(monkeypatch, tmp_path, context, timeout=1)
     else:
-        browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, call_timeout_seconds=1)
+        browser = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path, call_timeout_seconds=1)
     proxy = SimpleNamespace(endpoint="socks5://127.0.0.1:1234", start=stall, close=AsyncMock())
     open_tab = AsyncMock(side_effect=AssertionError("browser setup must not run"))
     if phase == "url":
@@ -2484,7 +2484,7 @@ async def test_parked_browser_input_still_needs_live_authority(  # noqa: PLR0915
             assert parked is not None
             assert page.actions == [("fill",)]
             if fence == "stop":
-                monkeypatch.setattr(bridge, "deliver_pending", drain_reply)
+                monkeypatch.setattr(bridge, "_deliver_pending", drain_reply)
                 stop = asyncio.create_task(bridge.stop())
                 await draining.wait()
                 assert not stop.done()
@@ -2553,7 +2553,7 @@ async def test_browser_workers_drain_or_leave_started_receipts_without_replay(
     transport.reset_mock()
     async with AsyncExitStack() as resources:
         restarted = _make_browser_bridge(resources, browser, journal_path=journal_path)
-        restarted.recover_interrupted()
+        restarted._recover_interrupted()
         for sequence in (1, 2):
             await _handle(restarted, _event(_browser_command("act", sequence, "ab"[sequence - 1], kind="wait")))
             assert _response(transport).result["action_outcome"] == "unknown"
@@ -2614,7 +2614,7 @@ async def test_browser_capture_during_prompt_is_a_failed_bridge_call(
     page = SimpleNamespace(screenshot=AsyncMock(), pdf=AsyncMock())
     tab = BrowserTabState(target_id="tab-1", page=page)
     record_active_dialog(tab, SimpleNamespace(type="prompt", message="Continue?", default_value=""))
-    browser = LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
+    browser = _LocalPlaywrightDesktopBrowser(mode="profile", output_dir=tmp_path)
     monkeypatch.setattr(browser, "require_bound_tab", AsyncMock(return_value=(tab.target_id, tab)))
     upload = AsyncMock()
     monkeypatch.setattr("mindroom.desktop.bridge.upload_encrypted_media", upload)
@@ -3206,7 +3206,7 @@ async def _app_error(
     command = _command(action, request_id=f"r{sequence}", sequence=sequence, parameters=parameters)
     await bridge.on_to_device_event(_event(command))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     return _response(transport).error
 
 
@@ -3363,7 +3363,7 @@ async def test_revoked_computer_scope_asks_user_to_resume(transport: AsyncMock, 
     if not queued:
         await bridge.on_to_device_event(event)
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
 
     response = _response(transport)
     assert response.error == "Whole-computer control is no longer active. Ask the user to resume control."
@@ -3478,7 +3478,7 @@ async def test_admission_persists_without_running_the_desktop(transport: AsyncMo
     await _execute(bridge)
     assert provider.calls == [("status", None)]
     transport.assert_not_awaited()
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
 
 
@@ -3499,10 +3499,10 @@ async def test_failed_response_delivery_retries_without_repeating_action(
     await bridge.on_to_device_event(_event(_command("status")))
     await _execute(bridge)
     transport.side_effect = OlmToDeviceError("offline")
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     first_content = transport.await_args.kwargs["content"]
     transport.side_effect = None
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert transport.await_args.kwargs["content"] == first_content
     assert provider.calls == [("status", None)]
     assert _response(transport).ok
@@ -3517,7 +3517,7 @@ async def test_queued_command_rechecks_expiry_before_execution(transport: AsyncM
     await bridge.on_to_device_event(_event(_command("status")))
     now += 120
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert provider.calls == []
     assert not _response(transport).ok
     assert "expired" in (_response(transport).error or "")
@@ -3558,7 +3558,7 @@ async def test_slow_action_does_not_block_new_durable_admission(transport: Async
         release.set()
         await worker
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert transport.await_count == 2
 
 
@@ -3576,7 +3576,7 @@ async def test_controller_revocation_between_admission_and_execution_blocks_acti
         AsyncMock(side_effect=OlmToDeviceError("Controller identity changed.")),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert provider.calls == []
     assert not _response(transport).ok
 
@@ -3684,7 +3684,7 @@ async def test_observed_opaque_ref_drives_exact_semantic_target(transport: Async
     )
     await bridge.on_to_device_event(_event(command))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert ("click_element", (APP_ID, "state-1", 0)) in provider.calls
     assert _response(transport).result["state"]["state_id"] == "state-2"
@@ -3709,7 +3709,7 @@ async def test_bridge_rejects_reference_observed_by_another_allowed_requester(tr
     )
     await bridge.on_to_device_event(_event(command))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "scope" in _response(transport).error
     assert provider.calls == [("get_app_state", APP_ID)]
@@ -3779,7 +3779,7 @@ async def test_queued_shell_request_with_same_id_needs_its_own_local_approval(
     run_b = replace(_run_shell("printf second > b.txt", tmp_path, requester_id=BOB), agent_name="agent_b")
     await bridge.on_to_device_event(_controller_event(ctrl_a, run_a))
     await bridge.on_to_device_event(_controller_event(ctrl_b, run_b))
-    start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    start_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     try:
         first = await _wait_for_pending_shell(bridge)
         assert (first["controller_key"], first["request_id"]) == (key_a, run_a.request_id)
@@ -3847,7 +3847,7 @@ async def test_controller_update_withdraws_only_disallowed_shell_approvals(
     allowed = (requester, agent) == (ALICE, "agent_a")
     try:
         with shell.agent_input() if held else nullcontext():
-            start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+            start_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
             if held:
                 await asyncio.sleep(0)
                 with pytest.raises(DesktopShellError, match="waiting for local approval"), shell.agent_input():
@@ -3869,7 +3869,7 @@ async def test_controller_update_withdraws_only_disallowed_shell_approvals(
                         bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=300)
 
         await asyncio.wait_for(start_lane, timeout=3)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         response = _response(transport)
         assert response.ok is allowed
         assert (tmp_path / "marker").exists() is allowed
@@ -3977,11 +3977,11 @@ async def test_two_controllers_per_controller_full_access_isolation(
             expires_at_ms=round((NOW_SECONDS + 60) * 1000),
         )
         await bridge.on_to_device_event(_controller_event(ctrl_b, bg_b))
-        exec_b = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+        exec_b = asyncio.create_task(bridge._execute_pending(shell_starts=True))
         approval_id = str((await _wait_for_pending_shell(bridge))["approval_id"])
         bridge.decide_local_shell(approval_id, approved=True, auto_approve_seconds=0)
         await exec_b
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         handle_b = str(_response(transport).result["handle"])
 
         bg_a = replace(
@@ -4049,7 +4049,7 @@ async def test_responses_route_back_to_issuing_controller(
         await bridge.on_to_device_event(_controller_event(ctrl_a, cmd_a))
         await bridge.on_to_device_event(_controller_event(ctrl_b, cmd_b))
         await _execute(bridge)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         assert [call.args[1] for call in transport.await_args_list] == [ctrl_a, ctrl_b]
 
         # Removing controller A revokes its access and ignores further commands from A while B continues working.
@@ -4063,7 +4063,7 @@ async def test_responses_route_back_to_issuing_controller(
             _controller_event(ctrl_b, replace(cmd_b, request_id="after-remove", sequence=2)),
         )
         await _execute(bridge)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         assert [call.args[1] for call in transport.await_args_list] == [ctrl_b]
     finally:
         await bridge.stop()
@@ -4105,7 +4105,7 @@ async def test_omitted_controller_key_grants_only_primary_while_revoke_clears_al
             ),
         )
         await _execute(bridge)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         assert not _response(transport).ok
         assert "observe-only" in (_response(transport).error or "")
 
@@ -4258,7 +4258,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     await bridge.on_to_device_event(_event(dropped_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "index" in (_response(transport).error or "")
 
@@ -4278,7 +4278,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     await bridge.on_to_device_event(_event(fallback_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert provider.window_fallback_calls == [("click", True)]
     tree_only_state_id = _response(transport).result["state"]["state_id"]
@@ -4299,7 +4299,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     await bridge.on_to_device_event(_event(tree_fallback_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "stable complete observation" in (_response(transport).error or "")
 
@@ -4316,7 +4316,7 @@ async def test_oversized_ax_state_fits_inline_and_drops_unreturned_elements(
     )
     await bridge.on_to_device_event(_event(kept_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert _response(transport).content_bytes() <= MAX_INLINE_RESPONSE_BYTES
 
@@ -4389,7 +4389,7 @@ async def test_pending_app_observation_and_receipt_are_withheld_after_revoke(
     status = _command("request_status", request_id="receipt", sequence=2, parameters={"request_id": cmd.request_id})
     await bridge.on_to_device_event(_event(status))
     bridge.revoke_local_control()
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     sent = [DesktopResponse.from_content(call.kwargs["content"]) for call in transport.await_args_list]
     assert len(sent) == 2
     replies = {reply.request_id: reply for reply in sent}
@@ -4448,7 +4448,7 @@ async def test_screenshot_mode_omits_elements_and_rejects_bare_element_index(
     )
     await bridge.on_to_device_event(_event(click_el))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "index" in (_response(transport).error or "")
 
@@ -4461,7 +4461,7 @@ async def test_screenshot_mode_omits_elements_and_rejects_bare_element_index(
     )
     await bridge.on_to_device_event(_event(click_xy))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
 
 
@@ -4547,7 +4547,7 @@ async def test_two_controllers_cannot_cross_reference_observations(
     )
     await bridge.on_to_device_event(_controller_event(other, other_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "scope" in (_response(transport).error or "")
 
@@ -4589,7 +4589,7 @@ async def test_screenshot_observation_skips_elements_and_failed_screenshot_block
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert provider.include_elements_calls == [False, False]
     assert provider.window_fallback_calls == [("click", True)]
@@ -4607,7 +4607,7 @@ async def test_screenshot_observation_skips_elements_and_failed_screenshot_block
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     failed_state_id = _response(transport).result["state"]["state_id"]
     assert _response(transport).screenshot is None
 
@@ -4629,7 +4629,7 @@ async def test_screenshot_observation_skips_elements_and_failed_screenshot_block
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "stable complete observation" in (_response(transport).error or "")
 
@@ -4731,7 +4731,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert _response(transport).ok
     assert provider.window_fallback_calls == [("click", True)]
 
@@ -4748,7 +4748,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "window geometry changed" in (_response(transport).error or "")
 
@@ -4759,7 +4759,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         _event(_command("get_app_state", request_id="small-1", sequence=4, parameters={"app": APP_ID})),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     small_response = _response(transport)
     assert small_response.ok
     assert small_response.result["state"]["truncated"] is False
@@ -4777,7 +4777,7 @@ async def test_wire_trimmed_screenshot_backed_click_succeeds_after_unrelated_ax_
         ),
     )
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     assert not _response(transport).ok
     assert "Accessibility state changed" in (_response(transport).error or "")
 
@@ -4838,7 +4838,7 @@ async def test_kill_shell_by_request_id_dismisses_pending_approval_in_parallel_b
     marker = tmp_path / "never-run"
     start_cmd = _run_shell(f"touch {marker}", tmp_path, request_id="run-pending", sequence=1)
     await bridge.on_to_device_event(_event(start_cmd))
-    start_lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    start_lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     for _ in range(100):
         if shell.status()["pending"] is not None:
             break
@@ -4847,9 +4847,9 @@ async def test_kill_shell_by_request_id_dismisses_pending_approval_in_parallel_b
 
     cancel_cmd = _command("kill_shell", request_id="cancel-1", sequence=2, parameters={"request_id": "run-pending"})
     await bridge.on_to_device_event(_event(cancel_cmd))
-    await bridge.execute_pending(shell_starts=False)
+    await bridge._execute_pending(shell_starts=False)
     await asyncio.wait_for(start_lane, timeout=2)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
 
     assert shell.status()["pending"] is None
     assert not marker.exists()
@@ -4890,7 +4890,7 @@ async def test_kill_shell_retires_a_queued_start_in_the_durable_journal(
     marker = tmp_path / "never-run"
     queued = _run_shell(f"touch {marker}", tmp_path, request_id="queued", sequence=2)
     await bridge.on_to_device_event(_event(queued))
-    lane = asyncio.create_task(bridge.execute_pending(shell_starts=True))
+    lane = asyncio.create_task(bridge._execute_pending(shell_starts=True))
     pending = None
     if checking_pin:
         await asyncio.wait_for(entered.wait(), timeout=2)
@@ -4912,7 +4912,7 @@ async def test_kill_shell_retires_a_queued_start_in_the_durable_journal(
         bridge.decide_local_shell(str(pending["approval_id"]), approved=False, auto_approve_seconds=0)
     release.set()
     await asyncio.wait_for(lane, timeout=2)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     transport.reset_mock()
     bridge.close()
 
@@ -4943,7 +4943,7 @@ async def _send(
         cmd = replace(cmd, expires_at_ms=expires_at_ms)
     await bridge.on_to_device_event(_event(cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
 
 
 @pytest.mark.asyncio
@@ -6546,7 +6546,7 @@ async def test_bridge_scoped_and_filtered_get_app_state_end_to_end(
     async def dispatch(cmd: DesktopCommand) -> DesktopResponse:
         await bridge.on_to_device_event(_event(cmd))
         await _execute(bridge)
-        await bridge.deliver_pending()
+        await bridge._deliver_pending()
         return _response(transport)
 
     # Untargeted coordinate fallback is blocked on the filtered state even though a screenshot was captured.
@@ -6781,7 +6781,7 @@ async def test_bridge_diff_isolates_callers_and_falls_back_when_over_budget(tran
     )
     await bridge.on_to_device_event(_event(bob_cmd))
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     bob_resp = _response(transport)
     assert bob_resp.ok
     assert "diff" not in bob_resp.result["state"]
@@ -7221,7 +7221,7 @@ async def test_bridge_diff_cache_isolates_window_pinning_active_switches_title_d
                 window_id=resolved_wid,
                 window_title=self.window_titles[resolved_wid],
             )
-            return filter_accessibility_state(
+            return _filter_accessibility_state(
                 base,
                 interactive_only=interactive_only,
                 query=query,
@@ -8728,7 +8728,7 @@ async def test_wait_for_preserves_diff_base_isolates_pinned_windows_and_handles_
                 window_title=root_el.name,
                 has_attached_sheet=has_sheet,
             )
-            return filter_accessibility_state(
+            return _filter_accessibility_state(
                 base,
                 interactive_only=interactive_only,
                 query=query,
@@ -9340,7 +9340,7 @@ async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(t
     )
     await bridge.on_to_device_event(click_event)
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     click_resp = _response(transport)
     assert click_resp.ok is True
     assert click_resp.result["action_completed"] is True
@@ -9368,7 +9368,7 @@ async def test_status_advertises_stable_browser_capabilities_and_chromium_hint(t
     )
     await bridge.on_to_device_event(batch_event)
     await _execute(bridge)
-    await bridge.deliver_pending()
+    await bridge._deliver_pending()
     batch_resp = _response(transport)
     assert batch_resp.ok is True
     assert batch_resp.result["action_completed"] is True

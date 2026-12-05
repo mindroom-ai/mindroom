@@ -60,6 +60,32 @@ if TYPE_CHECKING:
     from mindroom.scheduling.scheduled_tool_calls import LiveFunction
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = [
+    "SCHEDULE_CANCELLED_REASON",
+    "CronSchedule",
+    "ScheduledTaskRecord",
+    "ScheduledWorkflow",
+    "build_edited_scheduled_workflow",
+    "cancel_all_scheduled_tasks",
+    "cancel_scheduled_task",
+    "edit_scheduled_task",
+    "get_scheduled_task",
+    "get_scheduled_tasks_for_room",
+    "list_scheduled_tasks",
+    "pending_schedule_thread_ids_from_state",
+    "persist_scheduled_task_state",
+    "require_scheduled_task",
+    "save_edited_scheduled_task",
+    "schedule_approved_tool_call",
+    "schedule_task",
+    "scheduled_call_workflow_digest",
+    "scheduled_cron_timezone",
+    "scheduled_task_state_lock",
+    "scheduled_task_timezone",
+    "task_records",
+    "withdraw_scheduled_call",
+]
+
 logger = get_logger(__name__)
 
 

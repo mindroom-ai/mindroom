@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
     from mindroom.plugin_http import AgentWorkspace, ClientUser
 
+__all__ = ["RECHECK_SECONDS", "close", "close_answering", "rechecked", "until_first"]
+
 # As often as the Computer's stream rechecks its viewer, and each check as long.
 RECHECK_SECONDS = 15.0
 

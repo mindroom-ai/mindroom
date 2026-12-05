@@ -42,6 +42,19 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
     from pathlib import Path
 
+__all__ = [
+    "SkillEditError",
+    "SkillFile",
+    "archive_unused_skills",
+    "content_digest",
+    "create_skill",
+    "learned_skill_directories",
+    "read_skill_file",
+    "remove_skill_file",
+    "support_file_paths",
+    "write_skill_file",
+]
+
 logger = get_logger(__name__)
 
 # Hermes SKILL_PROMPT_DESC_LIMIT: new skills must fit the one-line skill index every prompt carries.

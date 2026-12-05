@@ -63,6 +63,40 @@ if TYPE_CHECKING:
     from mindroom.oauth import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = [
+    "ADMIN_KEY_REFUSAL",
+    "AgentKeysScope",
+    "AuditLogsResponse",
+    "AuditRecordResponse",
+    "EgressOAuthProviderOption",
+    "EgressPresetResponse",
+    "EgressRuleLocation",
+    "EgressRuleSummary",
+    "EgressSourceStatus",
+    "EgressValidation",
+    "GitHubAppRepositories",
+    "OAuthReuseRequest",
+    "PlaceholderValidation",
+    "PresetsResponse",
+    "PutSecretRequest",
+    "agent_services",
+    "audit_logs_response",
+    "effective_services",
+    "egress_oauth_status",
+    "egress_service_status",
+    "github_app_repositories",
+    "key_refusal",
+    "key_save_refusal",
+    "load_concurrently",
+    "oauth_provider_of_service",
+    "presets_response",
+    "require_access_offered",
+    "require_egress_broker_enabled",
+    "resolve_agent_keys_scope",
+    "rule_summaries",
+    "service_oauth_provider",
+]
+
 logger = get_logger(__name__)
 
 ADMIN_KEY_REFUSAL = "Only an administrator sets this service's key, on the dashboard"

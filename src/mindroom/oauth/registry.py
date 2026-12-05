@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = ["oauth_provider_registry"]
+
 logger = get_logger(__name__)
 
 

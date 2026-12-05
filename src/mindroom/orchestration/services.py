@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from mindroom.config.main import Config
 
+__all__ = ["RuntimeService"]
+
 
 class RuntimeService(Protocol):
     """A long-running service that each config sync starts, reconfigures, or stops."""

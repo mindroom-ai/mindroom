@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["GoogleSheetsTools"]
+
 logger = get_logger(__name__)
 
 _SERVICE_NAME = "Google Sheets"

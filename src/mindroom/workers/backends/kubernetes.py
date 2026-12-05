@@ -92,7 +92,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "KubernetesWorkerBackend",
     "KubernetesWorkerBackendConfig",
     "check_kubernetes_workers_absent_for_storage_upgrade",
     "configure_kubernetes_worker_backend",
@@ -200,7 +199,7 @@ def configure_kubernetes_worker_backend(
             storage_root=storage_root,
         ),
         cleanup_signature=kubernetes_backend_cleanup_signature(config, runtime_paths, storage_root=storage_root),
-        build=lambda current_launch: KubernetesWorkerBackend(
+        build=lambda current_launch: _KubernetesWorkerBackend(
             runtime_paths=runtime_paths,
             config=config,
             auth_token=auth_token,
@@ -210,7 +209,7 @@ def configure_kubernetes_worker_backend(
     )
 
 
-class KubernetesWorkerBackend:
+class _KubernetesWorkerBackend:
     """Kubernetes-backed worker provider for dedicated worker pods."""
 
     backend_name = WorkerBackendKind.KUBERNETES.value

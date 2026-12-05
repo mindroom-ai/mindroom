@@ -19,6 +19,12 @@ from mindroom.matrix.provisioning_env import (
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "local_client_credentials_rejected",
+    "register_user_via_provisioning_service",
+    "required_local_provisioning_client_credentials_for_registration",
+]
+
 
 def required_local_provisioning_client_credentials_for_registration(
     *,

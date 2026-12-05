@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.hooks import MessageEnvelope
 
+__all__ = ["record_silent_schedule_result_if_needed", "record_silent_schedule_started_if_needed"]
+
 _SCHEMA_VERSION = 1
 _RUN_DIRECTORY = ".mindroom/scheduled_runs"
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__all__ = ["cap_preload_text"]
+
 
 def cap_preload_text(text: str, max_chars: int) -> tuple[str, bool]:
     """Return what of the file ``text`` the prompt inlines within ``max_chars`` characters, and whether it was cut.

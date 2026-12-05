@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+__all__ = ["build_callback_script", "prune_orphaned_callback_scripts", "write_callback_script"]
+
 _GITIGNORE_CONTENT = "*\n"
 _MAX_SCANNED_CALLBACK_ENTRIES = 1024
 _CALLBACK_SCRIPT_NAME_PATTERN = re.compile(r"^callback_[0-9a-f]{16}\.sh$")

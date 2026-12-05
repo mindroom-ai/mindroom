@@ -6,6 +6,25 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
+__all__ = [
+    "OAUTH_CREDENTIAL_FIELDS",
+    "OAUTH_DYNAMIC_CLIENT_REGISTERED_REDIRECT_URI_KEY",
+    "OAUTH_DYNAMIC_CLIENT_REGISTERED_TOKEN_URL_KEY",
+    "OAUTH_DYNAMIC_CLIENT_REGISTRATION_SOURCE",
+    "RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY",
+    "CredentialPlacement",
+    "CredentialServicePolicy",
+    "credential_service_policy",
+    "dashboard_may_edit_oauth_service",
+    "egress_credential_service",
+    "filter_oauth_credential_fields",
+    "is_egress_broker_service",
+    "is_global_credential_service",
+    "is_oauth_client_config_service",
+    "is_oauth_token_service",
+    "looks_like_oauth_credentials",
+]
+
 _WorkerScope = Literal["shared", "user", "user_agent"]
 
 RUNTIME_BOOTSTRAPPED_CLIENT_CONFIG_KEY = "_oauth_client_runtime_bootstrap"

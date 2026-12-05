@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["GoogleTasksTools"]
+
 _SERVICE_NAME = "Google Tasks"
 _DEFAULT_TASK_LIST_ID = "@default"
 _MAX_TASK_LISTS = 1000

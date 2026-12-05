@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.session_storage.store import ConversationStore, LoggedRun
 
+__all__ = ["migrate_ingestion_progress", "released_ingestion_markers"]
+
 # A released ingestion marker is `[created_at, run_id, piece]`.
 _RELEASED_MARKER_LENGTH = 3
 logger = get_logger(__name__)

@@ -22,7 +22,7 @@ import pytest
 import pytest_asyncio
 
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.agents import apply_tool_approval_capability
+from mindroom.agents import _apply_tool_approval_capability
 from mindroom.config.agent import AgentConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.custom_tools.workflow import WorkflowTools
@@ -413,7 +413,7 @@ async def test_require_approval_rule_launches_only_after_the_user_approves(tmp_p
         await stack.open_jobs()
         context = stack.context
         toolkit = WorkflowTools(context.config)
-        offered = apply_tool_approval_capability(
+        offered = _apply_tool_approval_capability(
             adapt_toolkit(toolkit, key="workflow"),
             toolkit,
             context.config,

@@ -97,6 +97,8 @@ if TYPE_CHECKING:
     from mindroom.visible_response_reconciliation import VisibleResponseReconciler
     from mindroom.voice.ingress import VoiceIngress
 
+__all__ = ["TurnIngress", "TurnIngressDeps"]
+
 
 class _EditRegenerator(Protocol):
     """Minimal edit-regeneration surface needed by turn sequencing."""

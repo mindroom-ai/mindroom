@@ -11,6 +11,8 @@ from mindroom.tools.duckduckgo import ddgs_config_fields
 if TYPE_CHECKING:
     from mindroom.custom_tools.ddgs_search import GoogleSearchTools
 
+__all__ = ["googlesearch_tools"]
+
 
 @register_tool_with_metadata(
     name="googlesearch",

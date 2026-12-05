@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.tool_jobs.runtime import BackgroundJob
 
+__all__ = [
+    "JobNotices",
+    "clear_turn_start_job_notes",
+    "job_notice_context",
+    "job_notice_hook",
+    "turn_start_job_context_messages",
+]
+
 
 @dataclass
 class JobNotices:

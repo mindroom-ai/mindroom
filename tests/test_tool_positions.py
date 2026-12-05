@@ -47,7 +47,7 @@ from mindroom.matrix.client_delivery import (
 )
 from mindroom.matrix.client_visible_messages import (
     ResolvedVisibleMessage,
-    bundled_replacement_body,
+    _bundled_replacement_body,
     extract_visible_edit_body,
     resolve_visible_event_source,
     thread_root_body_preview,
@@ -1057,7 +1057,7 @@ async def test_a_read_puts_markers_back_for_just_the_accounts_a_send_takes_them_
             (await resolve_event_source_content(event))["content"],
             source["content"],
             edit_content,
-            await bundled_replacement_body(edited, client=_client(), **known),
+            await _bundled_replacement_body(edited, client=_client(), **known),
             await thread_root_body_preview(nio.RoomMessage.parse_event(event), client=_client(), **known),
             _message_lines([event, its_edit]),
         ]

@@ -27,7 +27,7 @@ from structlog.testing import capture_logs
 
 from mindroom.agent_loop.helper import complete_prompt
 from mindroom.agent_loop.model_loop import LoopHooks
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
 from mindroom.agent_loop.run import run_agent
 from mindroom.error_handling import describe_reply_error
 from mindroom.history.summary_call import generate_compaction_summary
@@ -1759,7 +1759,7 @@ async def test_a_call_the_output_limit_cut_off_is_answered_without_running_it(ro
         )
 
     assert (record.content, len(bodies)) == (f"{_PARTIAL}\n\nok", 2)
-    assert _tool_results(route, bodies[1]) == [("call_1", CUT_OFF_TOOL_CALL_RESULT)]
+    assert _tool_results(route, bodies[1]) == [("call_1", _CUT_OFF_TOOL_CALL_RESULT)]
     if route == "openai_responses":
         assert bodies[1]["previous_response_id"] == "resp_1"
     assert [entry.get("stop_reason") for entry in logs if entry["event"] == "LLM usage"] == ["output_limit", "end"]

@@ -34,18 +34,45 @@ from mindroom.logging_config import get_logger
 from mindroom.origins import configured_public_url, local_api_origin
 from mindroom.server_fetch_url import ServerFetchUrlError
 
+if TYPE_CHECKING:
+    import httpx2
+
+    from mindroom.constants import RuntimePaths
+    from mindroom.oauth.credential_store_types import OAuthCredentialStoreContext
+
+__all__ = [
+    "OAuthCallbackRefusedError",
+    "OAuthClaimValidationError",
+    "OAuthClientConfig",
+    "OAuthClientConfigResolution",
+    "OAuthConnectionRequired",
+    "OAuthConsentGroup",
+    "OAuthLegacyCredentials",
+    "OAuthProvider",
+    "OAuthProviderError",
+    "OAuthRefreshRejectedError",
+    "OAuthRuntimeEndpoints",
+    "OAuthTokenEndpointChangedError",
+    "OAuthTokenResponseBodyError",
+    "OAuthTokenResult",
+    "OAuthUserFacingError",
+    "is_oauth_connection_required_result",
+    "is_oauth_loopback_hostname",
+    "is_terminal_oauth_refresh_error_code",
+    "is_valid_hosted_oauth_callback_for_request",
+    "oauth_connect_url_requires_host_browser",
+    "oauth_connection_required_payload",
+    "oauth_consent_group_provider",
+    "oauth_expires_at_from_response",
+    "token_endpoint_origin",
+]
+
 # Silences the OAuth clients, which are imported where a client is built because they pull in requests and joserfc.
 warnings.filterwarnings(
     "ignore",
     category=AuthlibDeprecationWarning,
     module="authlib._joserfc_helpers",
 )
-
-if TYPE_CHECKING:
-    import httpx2
-
-    from mindroom.constants import RuntimePaths
-    from mindroom.oauth.credential_store_types import OAuthCredentialStoreContext
 
 logger = get_logger(__name__)
 

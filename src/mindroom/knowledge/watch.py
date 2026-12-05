@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 
+__all__ = ["KnowledgeSourceWatcher"]
+
 logger = get_logger(__name__)
 
 # Inotify, the Linux backend, follows links while it adds a recursive watch. The macOS and Windows backends watch a

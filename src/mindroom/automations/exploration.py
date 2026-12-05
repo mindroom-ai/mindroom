@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
+__all__ = ["check_exploration"]
+
 logger = get_logger(__name__)
 
 _DAY_SECONDS = 86_400

@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["normalize_legacy_indexing_settings"]
+
+
 # LEGACY_COMPAT: Knowledge metadata without include/exclude filter identities.
 # Legacy format: Knowledge-index metadata omitted base include_patterns and exclude_patterns.
 # Last legacy release: v2026.6.41; replacement: v2026.6.42 persisted both filter identities.

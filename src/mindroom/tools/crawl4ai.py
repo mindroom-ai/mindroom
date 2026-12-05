@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["crawl4ai_tools"]
+
 logger = get_logger(__name__)
 
 

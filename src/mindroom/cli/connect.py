@@ -43,14 +43,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "DevicePairSession",
     "PairCompleteResult",
-    "local_client_fingerprint",
     "pair_local_install",
-    "persist_local_provisioning_env",
-    "render_qr",
-    "replace_owner_placeholders_in_config",
-    "run_device_pairing",
     "self_hosted_pairing_error",
 ]
 
@@ -90,7 +84,7 @@ class PairCompleteResult:
 
 
 @dataclass(frozen=True)
-class DevicePairSession:
+class _DevicePairSession:
     """A pending device pairing the user approves in MindRoom Chat."""
 
     pair_code: str
@@ -204,14 +198,14 @@ def _start_session(
     *,
     client_name: str,
     client_fingerprint: str,
-) -> DevicePairSession:
+) -> _DevicePairSession:
     """Start a device pairing session with the provisioning service."""
     started = _post_json(
         post_request,
         f"{base_url}/start",
         {"client_name": client_name.strip(), "client_pubkey_or_fingerprint": client_fingerprint},
     )
-    return DevicePairSession(
+    return _DevicePairSession(
         pair_code=_required_non_empty_string(started, "pair_code"),
         device_secret=_required_non_empty_string(started, "device_secret"),
         approve_url=_parse_approve_url(_required_non_empty_string(started, "approve_url")),
@@ -229,7 +223,7 @@ def _start_session_with_retry(
     sleep: Callable[[float], None],
     warn: Callable[[str], None] | None,
     stopped: Callable[[], bool],
-) -> DevicePairSession | None:
+) -> _DevicePairSession | None:
     """Start a session, retrying transient failures with doubling backoff so unattended services survive boot.
 
     Returns None when stopped() reports that pairing is no longer needed between retries.
@@ -257,7 +251,7 @@ def _start_session_with_retry(
 def _wait_for_approval(
     post_request: Callable[..., httpx.Response],
     base_url: str,
-    session: DevicePairSession,
+    session: _DevicePairSession,
     *,
     sleep: Callable[[float], None],
     stopped: Callable[[], bool],
@@ -339,12 +333,12 @@ def _raise_or_warn_before_renewal(
     raise ValueError(msg)
 
 
-def run_device_pairing(
+def _run_device_pairing(
     *,
     provisioning_url: str,
     client_name: str,
     client_fingerprint: str,
-    announce: Callable[[DevicePairSession], None],
+    announce: Callable[[_DevicePairSession], None],
     post_request: Callable[..., httpx.Response] | None = None,
     sleep: Callable[[float], None] | None = None,
     renew_expired: bool = True,
@@ -404,7 +398,7 @@ def run_device_pairing(
         _raise_or_warn_before_renewal(outcome, renew_expired=renew_expired, warn=warn)
 
 
-def render_qr(text: str) -> str:
+def _render_qr(text: str) -> str:
     """Render text as a compact QR code made of block characters."""
     import segno  # noqa: PLC0415
 
@@ -413,7 +407,7 @@ def render_qr(text: str) -> str:
     return buffer.getvalue()
 
 
-def local_client_fingerprint(*, config_path: Path) -> str:
+def _local_client_fingerprint(*, config_path: Path) -> str:
     """Return a stable, non-secret local fingerprint."""
     raw = f"{socket.gethostname()}:{config_path.expanduser().resolve()}"
     return f"sha256:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
@@ -478,15 +472,15 @@ def pair_local_install(
 
     with _pairing_display(console, provisioning_url=resolved_url) as show_pair_code:
 
-        def announce(session: DevicePairSession) -> None:
+        def announce(session: _DevicePairSession) -> None:
             show_pair_code(session)
             if open_browser:
                 webbrowser.open(session.approve_url)
 
-        result = run_device_pairing(
+        result = _run_device_pairing(
             provisioning_url=resolved_url,
             client_name=name,
-            client_fingerprint=local_client_fingerprint(config_path=runtime_paths.config_path),
+            client_fingerprint=_local_client_fingerprint(config_path=runtime_paths.config_path),
             announce=announce,
             post_request=post_request,
             sleep=sleep,
@@ -509,7 +503,7 @@ def pair_local_install(
     console.print("[green]Connected.[/green]")
     if persist_env:
         try:
-            env_path = persist_local_provisioning_env(
+            env_path = _persist_local_provisioning_env(
                 provisioning_url=resolved_url,
                 client_id=result.client_id,
                 client_secret=result.client_secret,
@@ -539,7 +533,7 @@ def _pairing_display(
     console: Console,
     *,
     provisioning_url: str = constants.DEFAULT_MATRIX_HOMESERVER,
-) -> Iterator[Callable[[DevicePairSession], None]]:
+) -> Iterator[Callable[[_DevicePairSession], None]]:
     """Yield the callback that shows each pair code, spinning in a terminal until pairing ends.
 
     Anywhere else it prints plain lines, which logs keep and the macOS app reads the link from.
@@ -558,7 +552,7 @@ def _pairing_display(
     console.print(section(title))
     with console.status("Requesting a pair code…") as waiting:
 
-        def show_pair_code(session: DevicePairSession) -> None:
+        def show_pair_code(session: _DevicePairSession) -> None:
             # Printing while the spinner runs keeps the spinner below; restarting it would erase lines above it.
             console.print(_terminal_pairing_request(session, width=console.width))
             expires_at = session.expires_at.astimezone().strftime("%H:%M")
@@ -567,22 +561,22 @@ def _pairing_display(
         yield show_pair_code
 
 
-def _print_plain_pairing_request(console: Console, session: DevicePairSession, *, with_qr: bool) -> None:
+def _print_plain_pairing_request(console: Console, session: _DevicePairSession, *, with_qr: bool) -> None:
     """Print the approval link on its own line with the pair code, for logs, the macOS app, and dumb terminals."""
     console.print("\nConnect this machine to MindRoom:")
     print_literal("  ", session.approve_url, console=console)
     console.print(f"  or enter code {session.pair_code} in {_LOCAL_MINDROOM_SETTINGS}", markup=False)
     console.print(f"  Approve only if the page shows code {session.pair_code}", markup=False)
     if with_qr:
-        console.print(render_qr(session.approve_url), markup=False, highlight=False)
+        console.print(_render_qr(session.approve_url), markup=False, highlight=False)
     console.print("Waiting for approval (Ctrl+C to cancel)…")
 
 
-def _terminal_pairing_request(session: DevicePairSession, *, width: int) -> Group:
+def _terminal_pairing_request(session: _DevicePairSession, *, width: int) -> Group:
     """Return the approval link on its own unwrapped line, then the QR code beside the pair code to check."""
     # The QR code's full blocks are its light modules, so fixed colors keep it scannable in light themes too.
     # Its odd module count leaves a last line of upper half blocks, whose lower half lies outside the code.
-    *qr_rows, qr_last_row = render_qr(session.approve_url).rstrip("\n").splitlines()
+    *qr_rows, qr_last_row = _render_qr(session.approve_url).rstrip("\n").splitlines()
     qr_code = Text.assemble(("\n".join(qr_rows), "#ffffff on #000000"), "\n", (qr_last_row, "#ffffff"), no_wrap=True)
     qr_width = len(qr_last_row)
     details = Text.assemble(
@@ -639,7 +633,7 @@ def _confirm_approver_or_raise(
 def _replace_owner_placeholders_or_warn(console: Console, config_path: Path, owner_user_id: str) -> None:
     """Fill owner placeholders after credentials are saved; a failure here must not lose the pairing."""
     try:
-        replaced = replace_owner_placeholders_in_config(config_path=config_path, owner_user_id=owner_user_id)
+        replaced = _replace_owner_placeholders_in_config(config_path=config_path, owner_user_id=owner_user_id)
     except (OSError, ValueError) as exc:
         print_literal(
             "[yellow]Warning:[/yellow] ",
@@ -697,7 +691,7 @@ def self_hosted_pairing_error(runtime_paths: RuntimePaths) -> str | None:
     )
 
 
-def persist_local_provisioning_env(
+def _persist_local_provisioning_env(
     *,
     provisioning_url: str,
     client_id: str,
@@ -729,7 +723,7 @@ def _owner_placeholder_config_files(config_path: Path) -> tuple[Path, ...]:
     return tuple(sorted(source_files))
 
 
-def replace_owner_placeholders_in_config(*, config_path: Path, owner_user_id: str) -> bool:
+def _replace_owner_placeholders_in_config(*, config_path: Path, owner_user_id: str) -> bool:
     """Replace owner placeholder tokens in the config and its !include files."""
     if parse_owner_matrix_user_id(owner_user_id) is None:
         return False

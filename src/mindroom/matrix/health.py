@@ -12,6 +12,23 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import httpx
 
+__all__ = [
+    "MATRIX_INGESTION_GRACE_SECONDS",
+    "MATRIX_SYNC_STARTUP_GRACE_SECONDS",
+    "MATRIX_SYNC_WATCHDOG_TIMEOUT_SECONDS",
+    "MSC4186_UNSTABLE_FEATURE",
+    "clear_matrix_sync_state",
+    "get_matrix_ingestion_progress",
+    "get_matrix_sync_health_snapshot",
+    "mark_matrix_ingestion_progress",
+    "mark_matrix_sync_loop_started",
+    "mark_matrix_sync_success",
+    "matrix_versions_url",
+    "reset_matrix_sync_health",
+    "response_advertises_sliding_sync",
+    "response_has_matrix_versions",
+]
+
 _MATRIX_VERSIONS_PATH = "/_matrix/client/versions"
 MSC4186_UNSTABLE_FEATURE = "org.matrix.simplified_msc3575"
 _MATRIX_SYNC_HEALTH_STALE_SECONDS = 180.0

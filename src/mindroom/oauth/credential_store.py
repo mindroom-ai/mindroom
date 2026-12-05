@@ -32,6 +32,13 @@ if TYPE_CHECKING:
     from mindroom.oauth.credential_store_types import OAuthCredentialStoreContext
     from mindroom.oauth.providers import OAuthLegacyCredentials
 
+__all__ = [
+    "OAuthCredentialTransaction",
+    "OAuthCredentialUnreadableError",
+    "oauth_credential_reader",
+    "oauth_credential_transaction",
+    "oauth_credentials_may_exist",
+]
 
 _SCHEMA_VERSION = 1
 _LOCK_RETRY_SECONDS = 0.05

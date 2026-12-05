@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, ModelRequest
 
 __all__ = [
-    "STAMP_VERSION",
     "is_v2_stamp",
     "message_digest",
     "plain_context_key",
@@ -33,7 +32,7 @@ __all__ = [
     "wire_context_key",
 ]
 
-STAMP_VERSION = "v2:"
+_STAMP_VERSION = "v2:"
 
 # The message fields no route sends.
 _UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
@@ -41,12 +40,12 @@ _UNSENT_FIELDS = frozenset({"id", "created_at", "from_history", "metrics"})
 
 def v2_digest(payload: object) -> str:
     """Fingerprint a stably serialized payload with the wire-derived stamp version."""
-    return STAMP_VERSION + hashlib.sha256(stable_serialize(payload).encode("utf-8", "surrogatepass")).hexdigest()
+    return _STAMP_VERSION + hashlib.sha256(stable_serialize(payload).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def is_v2_stamp(stamp: str | None) -> bool:
     """Whether the stamp was written with the wire-derived format."""
-    return stamp is not None and stamp.startswith(STAMP_VERSION)
+    return stamp is not None and stamp.startswith(_STAMP_VERSION)
 
 
 def wire_context_key(
@@ -93,14 +92,14 @@ def request_prefixes(
     if key is None:
         return [None] * (len(request.messages) + 1)
     digest = hashlib.sha256(key.encode())
-    identities: list[str | None] = [STAMP_VERSION + digest.hexdigest()]
+    identities: list[str | None] = [_STAMP_VERSION + digest.hexdigest()]
     for message in request.messages:
         piece = None if identities[-1] is None else message_digest(message, count_queued_notices=count_queued_notices)
         if piece is None:
             identities.append(None)
             continue
         digest.update(piece)
-        identities.append(STAMP_VERSION + digest.hexdigest())
+        identities.append(_STAMP_VERSION + digest.hexdigest())
     return identities
 
 

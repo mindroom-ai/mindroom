@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["run_direct_child_turn"]
+
 logger = get_logger(__name__)
 
 

@@ -24,6 +24,8 @@ else:
 if TYPE_CHECKING:
     from typing import TextIO
 
+__all__ = ["DebugReportSources", "build_debug_report", "collect_ids"]
+
 _AI_RUN_KEY = "io.mindroom.ai_run"
 _JOURNAL_SOURCES = ("turns", "event_redactions", "journal_events", "delivery_outbox")
 _MAX_JSONL_RECORDS = 1000

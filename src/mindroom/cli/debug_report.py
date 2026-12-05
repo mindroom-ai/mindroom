@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.debug_report import DebugReportSources
 
+__all__ = ["debug_report"]
+
 _BUG_REPORT_TYPE = "io.mindroom.bug_report"
 
 

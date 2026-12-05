@@ -17,7 +17,7 @@ from mindroom.contacts.store import (
     read_contacts,
     update_contacts,
 )
-from mindroom.turn_restrictions import MALFORMED_TURN_RESTRICTIONS
+from mindroom.turn_restrictions import _MALFORMED_TURN_RESTRICTIONS
 from tests.conftest import test_runtime_paths
 
 if TYPE_CHECKING:
@@ -145,7 +145,7 @@ def test_a_present_invalid_contact_policy_fails_closed(invalid: object) -> None:
     data = record.model_dump(mode="json")
     assert "turn_restrictions" not in data
     assert ContactRecord.model_validate({**data, "turn_restrictions": invalid}).turn_restrictions == (
-        MALFORMED_TURN_RESTRICTIONS
+        _MALFORMED_TURN_RESTRICTIONS
     )
 
 

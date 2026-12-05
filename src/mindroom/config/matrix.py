@@ -13,6 +13,16 @@ from mindroom.runtime_env_policy import is_runtime_database_url_env_name
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "EventJournalConfig",
+    "MatrixSpaceConfig",
+    "MatrixSyncConfig",
+    "MindRoomUserConfig",
+    "RoomDirectoryVisibility",
+    "RoomJoinRule",
+    "ServerEmojiConfig",
+]
+
 _MatrixSyncMode = Literal["sliding", "classic"]
 RoomJoinRule = Literal["invite", "public", "knock"]
 RoomDirectoryVisibility = Literal["public", "private"]

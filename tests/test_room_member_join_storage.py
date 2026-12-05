@@ -10,7 +10,7 @@ import pytest
 from nio.durable import RecordKind, SyncBatch, SyncRecord
 
 from mindroom.event_journal import membership_hooks
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from tests.test_durable_ingestion_admission import ACCOUNT, ROOM, Session, principal_for
 from tests.test_room_member_hooks import _room_member_event
 
@@ -34,7 +34,7 @@ def _member(event_id: str, *, history: bool = False) -> SyncRecord:
 
 
 async def _admit(principal: PrincipalStore, stream: UUID, sequence: int, record: SyncRecord) -> None:
-    await consume_one_ingestion_batch(Session(SyncBatch(stream, sequence, (record,))), principal, account_id=ACCOUNT)
+    await _consume_one_ingestion_batch(Session(SyncBatch(stream, sequence, (record,))), principal, account_id=ACCOUNT)
 
 
 @pytest.mark.asyncio

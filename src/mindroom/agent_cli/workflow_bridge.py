@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
     from mindroom.workflow import ToolError
 
+__all__ = ["CallRecorder", "CliBackend", "record_calls"]
 
 _OUTCOMES = ("completed", "failed", "cancelled", "indeterminate")
 

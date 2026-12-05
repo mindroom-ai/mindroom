@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = ["begun", "ensure_delete_journal", "enter_wal"]
+
 _WAL_RETRY_SECONDS = 0.05
 
 

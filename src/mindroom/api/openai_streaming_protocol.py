@@ -36,6 +36,20 @@ if TYPE_CHECKING:
     from mindroom.ai import AIStreamChunk
     from mindroom.tool_system.events import ToolTracePreviewLimits
 
+__all__ = [
+    "SSE_DONE",
+    "CompletionStreamState",
+    "OpenAIJSONResponse",
+    "OpenAIStreamingResponse",
+    "ToolStreamState",
+    "error_response",
+    "extract_stream_text",
+    "finalize_pending_tools",
+    "format_stream_tool_event",
+    "new_completion_id",
+    "sse_chunk",
+]
+
 SSE_DONE = "data: [DONE]\n\n"
 
 

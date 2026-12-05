@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.lumalabs import LumaLabTools
 
+__all__ = ["lumalabs_tools"]
+
 
 @register_tool_with_metadata(
     name="lumalabs",

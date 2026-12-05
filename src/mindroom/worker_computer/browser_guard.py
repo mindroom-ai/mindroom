@@ -15,6 +15,8 @@ from mindroom.server_fetch_url import ServerFetchUrlError
 if TYPE_CHECKING:
     from asyncio import StreamReader, StreamWriter
 
+__all__ = ["BrowserURLVerifier"]
+
 _MAX_BODY = 16 * 1024
 _MAX_URL = 8 * 1024
 _DEADLINE = 10.0

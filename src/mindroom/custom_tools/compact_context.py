@@ -16,6 +16,8 @@ from mindroom.tool_system.runtime_context import get_tool_runtime_context
 if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["CompactContextTools"]
+
 logger = get_logger(__name__)
 
 

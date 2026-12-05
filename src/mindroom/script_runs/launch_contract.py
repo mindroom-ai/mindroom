@@ -9,6 +9,23 @@ import hashlib
 import json
 from pathlib import Path
 
+__all__ = [
+    "CAPABILITY_FILE_NAME",
+    "ENTRY_ENV",
+    "GATEWAY_URL_ENV",
+    "MAX_SCRIPT_TOOL_REQUEST_BYTES",
+    "MAX_SOURCE_BYTES",
+    "MAX_TOKEN_BYTES",
+    "RUN_ID_ENV",
+    "SNAPSHOT_ROOT_ENV",
+    "SOURCE_DIGEST_ENV",
+    "SOURCE_FILE_NAME",
+    "TOKEN_PATH_ENV",
+    "WORKSPACE_ROOT_ENV",
+    "digest_arguments",
+    "snapshot_dir",
+]
+
 GATEWAY_URL_ENV = "MINDROOM_SCRIPT_GATEWAY_URL"
 RUN_ID_ENV = "MINDROOM_SCRIPT_RUN_ID"
 SOURCE_DIGEST_ENV = "MINDROOM_SCRIPT_SOURCE_DIGEST"

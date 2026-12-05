@@ -8,6 +8,14 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "INTERACTIVE_PROMPT_KEY",
+    "InteractivePrompt",
+    "InteractiveSelection",
+    "interactive_prompt_content",
+    "interactive_prompt_from_content",
+]
+
 INTERACTIVE_PROMPT_KEY = "io.mindroom.interactive"
 
 

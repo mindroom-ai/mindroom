@@ -15,6 +15,19 @@ from mindroom.atomic_file import atomic_write_bytes_at
 from mindroom.matrix.legacy_state import normalize_legacy_matrix_state
 from mindroom.matrix_identifiers import extract_server_name_from_homeserver
 
+__all__ = [
+    "MatrixAccount",
+    "MatrixRoom",
+    "MatrixState",
+    "get_room_alias_from_id",
+    "get_room_id",
+    "load_rooms",
+    "matrix_state_for_runtime",
+    "resolve_room_aliases",
+    "resolve_room_id",
+    "update_matrix_state",
+]
+
 _MATRIX_STATE_STAT_TTL_SECONDS = 1.0
 _matrix_state_write_generation = 0
 # Serializes every write of the file across threads, including the legacy

@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+__all__ = ["PYTHON_CLI_NOTE", "minimal_system_message"]
 
 PYTHON_CLI_NOTE = (
     "For 3+ calls or to filter large output, use `mindroom-agent python`: "

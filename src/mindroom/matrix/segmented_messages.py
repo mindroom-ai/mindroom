@@ -521,4 +521,9 @@ def segment_matrix_content(
     return SegmentedMatrixContent(first=first, continuations=continuations)
 
 
-__all__ = ["SEGMENT_COUNT_KEY", "SegmentedMatrixContent", "first_segment_target_bytes", "segment_matrix_content"]
+__all__ = [
+    "SEGMENT_COUNT_KEY",
+    "SegmentedMatrixContent",
+    "first_segment_target_bytes",
+    "segment_matrix_content",
+]

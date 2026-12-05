@@ -12,6 +12,8 @@ if TYPE_CHECKING:
     from mindroom.config.access import ResponderAccessConfig, RoomJoinPolicy
     from mindroom.config.main import Config
 
+__all__ = ["EffectiveRoomPolicy", "resolve_responder_access", "resolve_room_policy"]
+
 
 @dataclass(frozen=True, slots=True)
 class EffectiveRoomPolicy:

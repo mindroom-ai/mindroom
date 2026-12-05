@@ -26,7 +26,7 @@ def saas_config() -> dict:
     config = yaml.safe_load(template)
 
     # Hosted tenants choose from the central OpenRouter presets in the dashboard.
-    config["models"] = {name: preset.to_config_dict() for name, preset in model_defaults.SAAS_MODEL_PRESETS.items()}
+    config["models"] = {name: preset.to_config_dict() for name, preset in model_defaults._SAAS_MODEL_PRESETS.items()}
     config["router"]["model"] = "luna"
     config["defaults"]["compaction"] = {"enabled": True, "threshold_tokens": 200_000}
 
@@ -35,7 +35,7 @@ def saas_config() -> dict:
     config["memory"]["embedder"] = {
         "provider": "openai",
         "config": {
-            "model": model_defaults.OPENROUTER_OPENAI_EMBEDDING_SMALL,
+            "model": model_defaults._OPENROUTER_OPENAI_EMBEDDING_SMALL,
             "host": model_defaults.OPENROUTER_BASE_URL_DEFAULT,
             "credentials_service": "openrouter",
             "dimensions": model_defaults.OPENAI_EMBEDDING_DIMENSIONS[model_defaults.OPENAI_EMBEDDING_SMALL],
@@ -53,7 +53,7 @@ def saas_config() -> dict:
         "enabled": True,
         "stt": {
             "provider": "openai_compatible",
-            "model": model_defaults.OPENROUTER_OPENAI_TRANSCRIPTION,
+            "model": model_defaults._OPENROUTER_OPENAI_TRANSCRIPTION,
             "host": model_defaults.OPENROUTER_BASE_URL_DEFAULT,
             "credentials_service": "openrouter",
         },

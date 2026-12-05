@@ -206,12 +206,12 @@ def _run_docker_shell_benchmark(image: str, iterations: int, warmup: int) -> lis
         WorkerProxyClientConfig,
         execute_worker_proxy_request,
     )
-    from mindroom.workers.backends.docker import DockerWorkerBackend  # noqa: PLC0415
+    from mindroom.workers.backends.docker import _DockerWorkerBackend  # noqa: PLC0415
     from mindroom.workers.models import WorkerSpec  # noqa: PLC0415
     from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION, ExecuteRequest  # noqa: PLC0415
     from mindroom.workers.runtime import (  # noqa: PLC0415
-        build_worker_launch_config,
-        serialized_dedicated_worker_validation_snapshot,
+        _build_worker_launch_config,
+        _serialized_dedicated_worker_validation_snapshot,
     )
 
     with tempfile.TemporaryDirectory(prefix="mindroom-docker-benchmark-") as tmp:
@@ -227,11 +227,11 @@ def _run_docker_shell_benchmark(image: str, iterations: int, warmup: int) -> lis
             },
         )
         config = load_config(runtime)
-        launch = build_worker_launch_config(
+        launch = _build_worker_launch_config(
             config,
-            tool_validation_snapshot=serialized_dedicated_worker_validation_snapshot(runtime, runtime_config=config),
+            tool_validation_snapshot=_serialized_dedicated_worker_validation_snapshot(runtime, runtime_config=config),
         )
-        manager = DockerWorkerBackend.from_runtime(
+        manager = _DockerWorkerBackend.from_runtime(
             runtime,
             auth_token=secrets.token_urlsafe(32),
             current_launch=lambda: launch,

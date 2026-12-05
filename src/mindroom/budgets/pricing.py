@@ -19,6 +19,16 @@ if TYPE_CHECKING:
     from mindroom.config.models import ModelPricing
     from mindroom.llm.usage import ProviderCall, RunMetrics
 
+__all__ = [
+    "PricedModel",
+    "cost_usd",
+    "format_cost_usd",
+    "model_prices",
+    "price_provider_calls",
+    "price_run_usage",
+    "run_cost_usd",
+]
+
 logger = get_logger(__name__)
 
 

@@ -31,6 +31,18 @@ if TYPE_CHECKING:
 
     from mindroom.judgment.state import JudgmentRequest
 
+__all__ = [
+    "InvalidJudgmentResponseError",
+    "JudgmentClient",
+    "JudgmentModelDriftError",
+    "JudgmentWire",
+    "WireAnswer",
+    "WireChoice",
+    "exact_keys",
+    "probability",
+    "token_usage",
+]
+
 _MAX_RESPONSE_BYTES = 64 * 1024
 
 

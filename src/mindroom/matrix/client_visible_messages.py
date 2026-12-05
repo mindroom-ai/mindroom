@@ -311,7 +311,7 @@ def bundled_replacement_candidates(event_source: Mapping[str, Any]) -> list[dict
     return candidates
 
 
-async def bundled_replacement_body(
+async def _bundled_replacement_body(
     event_source: Mapping[str, Any],
     *,
     client: nio.AsyncClient,
@@ -458,7 +458,7 @@ async def thread_root_body_preview(
     else:
         event_source = raw_source
         fallback_body = _room_message_fallback_body(event)
-    replacement_body = await bundled_replacement_body(
+    replacement_body = await _bundled_replacement_body(
         replacement_source,
         client=client,
         config=config,
@@ -550,7 +550,7 @@ def _edit_payload_rank(event: VisibleRoomMessage) -> tuple[bool, int, str]:
 
 
 @dataclass(slots=True)
-class EditCandidates:
+class _EditCandidates:
     """Replacement candidates among raw message events, kept per original and per sender.
 
     Matrix replacement events are only legitimate from the sender of the event they replace, but
@@ -587,11 +587,11 @@ class EditCandidates:
             by_sender[event.sender] = event
         return True
 
-    def original_event_ids(self) -> list[str]:
+    def _original_event_ids(self) -> list[str]:
         """Return every original event ID some candidate claims to replace."""
         return list(self._by_original_and_sender)
 
-    def winner_for(
+    def _winner_for(
         self,
         original_event_id: str,
         *,
@@ -615,17 +615,17 @@ class EditCandidates:
         return newest
 
 
-async def apply_latest_edits_to_messages(
+async def _apply_latest_edits_to_messages(
     client: nio.AsyncClient | None,
     *,
     messages_by_event_id: dict[str, ResolvedVisibleMessage],
-    edit_candidates: EditCandidates,
+    edit_candidates: _EditCandidates,
     trusted_sender_ids: Collection[str] = (),
 ) -> None:
     """Apply latest edits to message records, reconstructing originals that were never seen."""
-    for original_event_id in edit_candidates.original_event_ids():
+    for original_event_id in edit_candidates._original_event_ids():
         existing_message = messages_by_event_id.get(original_event_id)
-        edit_event = edit_candidates.winner_for(
+        edit_event = edit_candidates._winner_for(
             original_event_id,
             sender=None if existing_message is None else existing_message.sender,
         )
@@ -684,7 +684,7 @@ async def resolve_latest_visible_messages(
 ) -> dict[str, ResolvedVisibleMessage]:
     """Resolve the latest visible message state by original event ID for a set of message events."""
     messages_by_event_id: dict[str, ResolvedVisibleMessage] = {}
-    edit_candidates = EditCandidates()
+    edit_candidates = _EditCandidates()
 
     for event in events:
         event_info = EventInfo.from_event(event.source)
@@ -705,7 +705,7 @@ async def resolve_latest_visible_messages(
             latest_event_id=event.event_id,
         )
 
-    await apply_latest_edits_to_messages(
+    await _apply_latest_edits_to_messages(
         client,
         messages_by_event_id=messages_by_event_id,
         edit_candidates=edit_candidates,
@@ -780,11 +780,8 @@ async def latest_visible_sources(
 
 
 __all__ = [
-    "EditCandidates",
     "RawRoomEventResponse",
     "ResolvedVisibleMessage",
-    "apply_latest_edits_to_messages",
-    "bundled_replacement_body",
     "bundled_replacement_candidates",
     "decrypt_bundled_replacement",
     "decrypt_event_with_edit",

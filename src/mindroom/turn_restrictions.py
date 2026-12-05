@@ -18,7 +18,6 @@ __all__ = [
     "ALL_CAPABILITIES",
     "AUTOMATION_WRITE_CAPABILITY",
     "DENY_ALL",
-    "MALFORMED_TURN_RESTRICTIONS",
     "SCRIPT_CHECK_WRITE_CAPABILITY",
     "SLACK_WRITE_CAPABILITY",
     "UNATTENDED_TURN_RESTRICTIONS",
@@ -125,7 +124,7 @@ class TurnRestrictions:
 UNRESTRICTED = TurnRestrictions()
 DENY_ALL = TurnRestrictions(frozenset({ALL_CAPABILITIES}))
 UNATTENDED_TURN_RESTRICTIONS = TurnRestrictions(frozenset({SCRIPT_CHECK_WRITE_CAPABILITY}))
-MALFORMED_TURN_RESTRICTIONS = TurnRestrictions(
+_MALFORMED_TURN_RESTRICTIONS = TurnRestrictions(
     frozenset({ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY}),
 )
 
@@ -178,7 +177,7 @@ def parse_turn_restrictions(raw: object, *, allow_none: bool = False) -> TurnRes
         return _parse_restricted(raw)
     except ValueError:
         logging.getLogger(__name__).warning("Malformed turn restrictions; denying all capabilities")
-        return MALFORMED_TURN_RESTRICTIONS
+        return _MALFORMED_TURN_RESTRICTIONS
 
 
 def from_legacy_hook_source(hook_source: object) -> TurnRestrictions:

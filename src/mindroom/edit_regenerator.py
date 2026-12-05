@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from mindroom.turn_store import TurnStore
     from mindroom.turns.facts import IngressFacts
 
+__all__ = ["EditRegenerator", "EditRegeneratorDeps"]
 
 logger = get_logger(__name__)
 

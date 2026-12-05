@@ -27,6 +27,22 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "SESSION_PROTOCOL",
+    "ClientSession",
+    "ClientSessionStore",
+    "allowed_client_origin",
+    "client_session_store",
+    "exchange_openid_token",
+    "has_any_session_subprotocol",
+    "offered_credential",
+    "offered_session",
+    "presented_session",
+    "presented_ws_session",
+    "revoke_client_session",
+    "router",
+]
+
 _CLIENT_SESSION_TTL_SECONDS = 3600
 # About 13 MB when full; high enough that sign-ins evict only their own user's sessions in practice.
 _CLIENT_SESSION_CAPACITY = 10_000

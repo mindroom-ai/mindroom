@@ -18,7 +18,7 @@ from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.custom_tools.spotify import SpotifyTools
 from mindroom.oauth.providers import OAuthConnectionRequired, OAuthProviderError
 from mindroom.oauth.service import OAUTH_REFRESH_REJECTED_REASON, OAUTH_RESET_REQUIRED_REASON
-from mindroom.oauth.spotify import SPOTIFY_SCOPES, spotify_oauth_provider
+from mindroom.oauth.spotify import _SPOTIFY_SCOPES, spotify_oauth_provider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.oauth_test_utils import corrupt_oauth_credential_payload, publish_oauth_credentials
 
@@ -60,7 +60,7 @@ def _publish_expiring_connection(manager: CredentialsManager) -> None:
             "refresh_token": "spotify-refresh",
             "expires_at": time.time() + 5,
             "client_id": "spotify-client",
-            "scopes": list(SPOTIFY_SCOPES),
+            "scopes": list(_SPOTIFY_SCOPES),
             "token_uri": _TOKEN_URL,
             "_source": "oauth",
             "_oauth_provider": "spotify",

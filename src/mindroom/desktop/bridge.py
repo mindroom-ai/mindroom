@@ -226,7 +226,7 @@ class DesktopControllerPolicy:
             msg = "Desktop bridge agent names must not be empty."
             raise ValueError(msg)
 
-    def caller_allowed(self, request: DesktopCommand | DesktopShellRequest) -> bool:
+    def _caller_allowed(self, request: DesktopCommand | DesktopShellRequest) -> bool:
         """Return whether this controller's allowlist admits the human and agent provenance."""
         return request.requester_id in self.allowed_requester_ids and request.agent_name in self.allowed_agent_names
 
@@ -264,7 +264,7 @@ class DesktopBridgePolicy:
                 msg = "Desktop bridge primary controller fields must match controllers[0]."
                 raise ValueError(msg)
         seen_devices: set[tuple[str, str]] = set()
-        for entry in self.effective_controllers:
+        for entry in self._effective_controllers:
             device_key = (entry.controller.user_id, entry.controller.device_id)
             if device_key in seen_devices:
                 msg = "Desktop bridge controllers must not contain duplicate devices."
@@ -272,19 +272,19 @@ class DesktopBridgePolicy:
             seen_devices.add(device_key)
 
     @property
-    def effective_controllers(self) -> tuple[DesktopControllerPolicy, ...]:
+    def _effective_controllers(self) -> tuple[DesktopControllerPolicy, ...]:
         """Return all configured controllers, defaulting to the top-level primary controller."""
         return self.controllers or (
             DesktopControllerPolicy(self.controller, self.allowed_requester_ids, self.allowed_agent_names),
         )
 
-    def caller_allowed(self, command: DesktopCommand, controller_key: str | None = None) -> bool:
+    def _caller_allowed(self, command: DesktopCommand, controller_key: str | None = None) -> bool:
         """Return whether local static policy admits the human and agent provenance for one controller."""
         if controller_key is None:
             return command.requester_id in self.allowed_requester_ids and command.agent_name in self.allowed_agent_names
-        for entry in self.effective_controllers:
+        for entry in self._effective_controllers:
             if controller_journal_key(entry.controller) == controller_key:
-                return entry.caller_allowed(command)
+                return entry._caller_allowed(command)
         return False
 
 
@@ -397,7 +397,7 @@ class DesktopBridge:
             msg = "Desktop shell policy and local shell provider must be enabled together."
             raise ValueError(msg)
         self._controllers = {
-            controller_journal_key(entry.controller): entry for entry in self.policy.effective_controllers
+            controller_journal_key(entry.controller): entry for entry in self.policy._effective_controllers
         }
         self._observations = DesktopObservations(clock=self.monotonic_clock)
         self._journal = DesktopCommandJournal.load(
@@ -419,7 +419,7 @@ class DesktopBridge:
         self._escape_monitor = (self.escape_monitor_factory or EscapeInterruptMonitor)(self._on_physical_escape)
 
     @property
-    def user_interrupted(self) -> bool:
+    def _user_interrupted(self) -> bool:
         """Return whether any controller is currently interrupted by the user pressing physical Esc."""
         with self._control_lock:
             return bool(self._interrupted_controllers) or self._user_interrupted_event.is_set()
@@ -618,7 +618,7 @@ class DesktopBridge:
         self._journal.queue_response(response, controller_key)
         self._response_available.set()
 
-    def recover_interrupted(self) -> None:
+    def _recover_interrupted(self) -> None:
         """Record uncertain outcomes for started work without an active executor."""
         for entry in self._journal.started(all_controllers=True):
             command = entry.command
@@ -631,7 +631,7 @@ class DesktopBridge:
                 )
                 self._response_available.set()
 
-    async def execute_pending(self, *, shell_starts: bool) -> None:
+    async def _execute_pending(self, *, shell_starts: bool) -> None:
         """Drain admitted work, with shell approval independent of the desktop executor."""
         lock = self._shell_start_lock if shell_starts else self._execution_lock
         if lock.locked():
@@ -734,7 +734,7 @@ class DesktopBridge:
                 if controller_key in self._retired_interruptions and self._clear_interruption(controller_key):
                     self._retired_interruptions.remove(controller_key)
 
-    async def deliver_pending(self) -> bool:
+    async def _deliver_pending(self) -> bool:
         """Retry recorded results without rerunning desktop work or disclosing out-of-scope observations."""
         progressed = False
         async with self._delivery_lock:
@@ -763,7 +763,7 @@ class DesktopBridge:
 
     async def run(self) -> None:
         """Run independent action and response workers until locally stopped."""
-        self.recover_interrupted()
+        self._recover_interrupted()
         self._work_available.set()
         self._shell_work_available.set()
         self._response_available.set()
@@ -788,13 +788,13 @@ class DesktopBridge:
         while True:
             await work_available.wait()
             work_available.clear()
-            await self.execute_pending(shell_starts=shell_starts)
+            await self._execute_pending(shell_starts=shell_starts)
 
     async def _deliver_loop(self) -> None:
         while True:
             await self._response_available.wait()
             self._response_available.clear()
-            await self.deliver_pending()
+            await self._deliver_pending()
             if any(
                 controller_key in self._controllers
                 for _, controller_key, _ in self._journal.pending_responses_with_controller()
@@ -967,7 +967,7 @@ class DesktopBridge:
             controllers=controllers,
         )
         # Replay protection follows the pinned device; live grants follow the pairing.
-        new_map = {controller_journal_key(entry.controller): entry for entry in next_policy.effective_controllers}
+        new_map = {controller_journal_key(entry.controller): entry for entry in next_policy._effective_controllers}
         invalidated_keys = [
             key
             for key, old_entry in self._controllers.items()
@@ -978,7 +978,7 @@ class DesktopBridge:
 
         def caller_allowed(request: DesktopShellRequest) -> bool:
             entry = new_map.get(request.controller_key)
-            return entry is not None and entry.caller_allowed(request)
+            return entry is not None and entry._caller_allowed(request)
 
         if self.shell is not None:
             self.shell.cancel_disallowed_pending(caller_allowed)
@@ -1028,7 +1028,7 @@ class DesktopBridge:
                     # Native/CLI shutdown closes transport immediately after this method returns.
                     # Include an already-busy sender in the bound; undelivered receipts stay durable.
                     async with asyncio.timeout(_STOP_DELIVERY_TIMEOUT_SECONDS):
-                        await self.deliver_pending()
+                        await self._deliver_pending()
                 except TimeoutError:
                     logger.warning("desktop_stop_response_delivery_timed_out")
                 except Exception:
@@ -1700,7 +1700,7 @@ class DesktopBridge:
             error = "Desktop command was issued too far in the future."
         elif command.expires_at_ms <= now_ms:
             error = "Desktop command expired before local execution."
-        elif controller_entry is None or not controller_entry.caller_allowed(command):
+        elif controller_entry is None or not controller_entry._caller_allowed(command):
             error = "Desktop command requester or agent is not allowed by local policy."
         elif command.action in DESKTOP_FILE_ACTIONS | DESKTOP_SHELL_ACTIONS:
             error = self._local_capability_error(command.action)
@@ -1849,7 +1849,7 @@ class DesktopBridge:
                     msg = "Desktop access stopped while browser action was running."
                 elif control and controller_key in self._interrupted_controllers:
                     raise asyncio.CancelledError(_BROWSER_ESCAPE)
-                elif controller is None or controller.pairing_id != pairing or not controller.caller_allowed(command):
+                elif controller is None or controller.pairing_id != pairing or not controller._caller_allowed(command):
                     msg = "Desktop command requester or agent is no longer allowed by local policy."
                 elif control and (grant is None or self._control_grants.get(controller_key) is not grant):
                     msg = "Local desktop control grant ended or was replaced."
@@ -2697,7 +2697,7 @@ class DesktopBridge:
         }
         with self._control_lock:
             status["escape_kill_switch_armed"] = self._escape_kill_switch_armed
-        if self._is_controller_interrupted(controller_key) if controller_key is not None else self.user_interrupted:
+        if self._is_controller_interrupted(controller_key) if controller_key is not None else self._user_interrupted:
             status["interrupted_by_user"] = True
         if controller_key is not None:
             with self._control_lock:

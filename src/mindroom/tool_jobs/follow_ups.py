@@ -22,6 +22,19 @@ if TYPE_CHECKING:
     from mindroom.event_journal import JournalEvent
     from mindroom.tool_jobs.runtime import BackgroundJob, ToolJobRuntime
 
+__all__ = [
+    "follow_up_envelope",
+    "follow_up_event",
+    "follow_up_jobs",
+    "follow_up_key",
+    "follow_up_turn_restrictions",
+    "has_working_jobs_for_reply",
+    "held_jobs",
+    "held_notice",
+    "next_blocker_follow_up_id",
+    "next_follow_up_id",
+]
+
 # How many follow-ups run in a row in a conversation without a human message; after that, results wait for one.
 _FOLLOW_UP_LIMIT = 20
 

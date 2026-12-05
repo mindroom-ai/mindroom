@@ -27,28 +27,28 @@ from mindroom.cli.desktop import desktop_app
 from mindroom.desktop import browser_extension_install, native_entry, native_messaging_framing, native_messaging_shim
 from mindroom.desktop.browser_extension_hub import (
     BrowserExtensionHub,
-    ExtensionPeerDisconnectedError,
     ExtensionRPCError,
+    _ExtensionPeerDisconnectedError,
 )
 from mindroom.desktop.browser_extension_install import (
-    build_chrome_web_store_zip,
-    build_native_messaging_manifest,
-    bundled_browser_extension_dir,
+    _build_chrome_web_store_zip,
+    _build_native_messaging_manifest,
+    _bundled_browser_extension_dir,
+    _default_user_extension_dir,
+    _sync_browser_extension_dir,
     bundled_browser_extension_version,
-    default_user_extension_dir,
     install_browser_extension,
     is_extension_version_outdated,
-    sync_browser_extension_dir,
 )
-from mindroom.desktop.native_host import NativeDesktopHost, NativeHostDependencies, serve_native_stream
+from mindroom.desktop.native_host import _NativeDesktopHost, _NativeHostDependencies, _serve_native_stream
 from mindroom.desktop.native_messaging_framing import (
-    CHUNK_THRESHOLD_BYTES,
-    MAX_CONCURRENT_CHUNK_STREAMS,
+    _CHUNK_THRESHOLD_BYTES,
+    _MAX_CONCURRENT_CHUNK_STREAMS,
     MAX_FRAME_BYTES,
     MINDROOM_BROWSER_EXTENSION_ID,
     NATIVE_MESSAGING_HOST_NAME,
     ChunkReassembler,
-    allowed_browser_extension_ids,
+    _allowed_browser_extension_ids,
     allowed_browser_extension_origins,
     compute_extension_id,
     encode_chunked_frames,
@@ -107,7 +107,7 @@ async def _read_shim_message(
     while True:
         header = await asyncio.wait_for(stdout.readexactly(4), timeout=5.0)
         (length,) = struct.unpack("<I", header)
-        assert length <= CHUNK_THRESHOLD_BYTES
+        assert length <= _CHUNK_THRESHOLD_BYTES
         raw = await asyncio.wait_for(stdout.readexactly(length), timeout=5.0)
         if (assembled := reassembler.feed(json.loads(raw.decode("utf-8")))) is not None:
             return assembled
@@ -132,7 +132,7 @@ async def _wait_until(predicate: Any, *, max_seconds: float = 5.0) -> None:  # n
 
 def test_extension_manifest_key_permissions_and_icons() -> None:
     """Bundled MV3 manifest has least-privilege permissions, deterministic key ID, and valid PNG icons."""
-    ext_dir = bundled_browser_extension_dir()
+    ext_dir = _bundled_browser_extension_dir()
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
 
     assert manifest["manifest_version"] == 3
@@ -197,14 +197,14 @@ def test_bundled_manifest_version_unavailable_or_invalid(tmp_path: Path) -> None
 
 def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -> None:
     """Preserve bundled assets, exclude hidden entries, and don't overwrite the zip on validation failure."""
-    source = shutil.copytree(bundled_browser_extension_dir(), tmp_path / "source")
+    source = shutil.copytree(_bundled_browser_extension_dir(), tmp_path / "source")
     (source / ".DS_Store").touch()
     (source / ".hidden").mkdir()
     (source / ".hidden" / "file.js").touch()
     output = source / "store.zip"
-    assert build_chrome_web_store_zip(output, source_dir=source) == output
+    assert _build_chrome_web_store_zip(output, source_dir=source) == output
     archive_bytes = output.read_bytes()
-    assert build_chrome_web_store_zip(output, source_dir=source).read_bytes() == archive_bytes
+    assert _build_chrome_web_store_zip(output, source_dir=source).read_bytes() == archive_bytes
     manifest_file = source / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     with ZipFile(output) as archive:
@@ -225,20 +225,20 @@ def test_chrome_web_store_archive_is_keyless_and_deterministic(tmp_path: Path) -
     for invalid in invalid_manifests:
         manifest_file.write_text(json.dumps({**manifest, **invalid}), encoding="utf-8")
         with pytest.raises(ValueError, match="Chrome Web Store packaging"):
-            build_chrome_web_store_zip(output, source_dir=source)
+            _build_chrome_web_store_zip(output, source_dir=source)
         assert output.read_bytes() == archive_bytes
 
 
 def test_store_and_unpacked_origins(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """The installer and shim agree on both IDs, and the shim still accepts exactly one origin."""
-    store_id = native_messaging_framing.MINDROOM_CHROME_WEB_STORE_EXTENSION_ID
+    store_id = native_messaging_framing._MINDROOM_CHROME_WEB_STORE_EXTENSION_ID
     assert store_id == "fhemaejefdfpeohidegklmbpbnbbinij"
     monkeypatch.setattr(native_entry, "run_native_messaging_shim", lambda: 0)
-    assert allowed_browser_extension_ids() == (store_id, MINDROOM_BROWSER_EXTENSION_ID)
+    assert _allowed_browser_extension_ids() == (store_id, MINDROOM_BROWSER_EXTENSION_ID)
     unpacked_origin = f"chrome-extension://{MINDROOM_BROWSER_EXTENSION_ID}/"
     origins = (f"chrome-extension://{store_id}/", unpacked_origin)
     assert allowed_browser_extension_origins() == origins
-    assert build_native_messaging_manifest(Path("/helper"))["allowed_origins"] == list(origins)
+    assert _build_native_messaging_manifest(Path("/helper"))["allowed_origins"] == list(origins)
     for origin in origins:
         assert native_entry._dispatch_native_messaging_argv([origin]) == 0
     assert native_entry._dispatch_native_messaging_argv(origins) == 1
@@ -246,16 +246,16 @@ def test_store_and_unpacked_origins(monkeypatch: pytest.MonkeyPatch, capsys: pyt
     assert all(origin in error for origin in origins)
 
     custom_id = "a" * 32
-    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", custom_id)
-    assert allowed_browser_extension_ids() == (custom_id, MINDROOM_BROWSER_EXTENSION_ID)
+    monkeypatch.setattr(native_messaging_framing, "_MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", custom_id)
+    assert _allowed_browser_extension_ids() == (custom_id, MINDROOM_BROWSER_EXTENSION_ID)
     assert allowed_browser_extension_origins() == (f"chrome-extension://{custom_id}/", unpacked_origin)
 
-    monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", None)
-    assert allowed_browser_extension_ids() == (MINDROOM_BROWSER_EXTENSION_ID,)
+    monkeypatch.setattr(native_messaging_framing, "_MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", None)
+    assert _allowed_browser_extension_ids() == (MINDROOM_BROWSER_EXTENSION_ID,)
     assert allowed_browser_extension_origins() == (unpacked_origin,)
 
     for invalid in ("a" * 31, "q" * 32, store_id.upper()):
-        monkeypatch.setattr(native_messaging_framing, "MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", invalid)
+        monkeypatch.setattr(native_messaging_framing, "_MINDROOM_CHROME_WEB_STORE_EXTENSION_ID", invalid)
         with pytest.raises(ValueError, match="Invalid Chromium extension ID"):
             allowed_browser_extension_origins()
 
@@ -278,17 +278,17 @@ def test_framing_chunking_reassembly_bounds_and_stale_eviction() -> None:
         large_msg = {"t": "res", "id": f"r-{size}", "result": {"data": "A" * size}}
         chunks = encode_chunked_frames(json.dumps(large_msg, separators=(",", ":")).encode("utf-8"))
         assert len(chunks) >= 2
-        assert all(len(frame) <= CHUNK_THRESHOLD_BYTES for frame in chunks)
+        assert all(len(frame) <= _CHUNK_THRESHOLD_BYTES for frame in chunks)
         results = [reassembler.feed(json.loads(frame.decode("utf-8")), now=100.0) for frame in chunks]
         assert results[:-1] == [None] * (len(chunks) - 1)
         assert results[-1] == large_msg
 
-    for stream_idx in range(MAX_CONCURRENT_CHUNK_STREAMS):
+    for stream_idx in range(_MAX_CONCURRENT_CHUNK_STREAMS):
         partial = {"t": "chunk", "id": f"s-{stream_idx}", "i": 0, "n": 2, "d": "e30="}
         assert reassembler.feed(partial, now=200.0) is None
     with pytest.raises(ValueError, match="Too many concurrent chunk streams"):
         reassembler.feed({"t": "chunk", "id": "s-overflow", "i": 0, "n": 2, "d": "e30="}, now=200.0)
-    assert reassembler.evict_stale(now=210.0) == MAX_CONCURRENT_CHUNK_STREAMS
+    assert reassembler._evict_stale(now=210.0) == _MAX_CONCURRENT_CHUNK_STREAMS
     assert reassembler.feed({"t": "chunk", "id": "s-fresh", "i": 0, "n": 2, "d": "e30="}, now=210.0) is None
 
 
@@ -584,7 +584,7 @@ async def test_hub_reconnect_replaces_active_peer_without_transient_failover(sho
         assert replacement is not old_peer
         assert active_switches == [replacement]
         assert replacement.browser_name == "Brave"
-        with pytest.raises(ExtensionPeerDisconnectedError):
+        with pytest.raises(_ExtensionPeerDisconnectedError):
             await pending_req
 
         async with replacement._write_lock:
@@ -746,10 +746,10 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
 ) -> None:
     """serve_native_stream starts the extension hub and pushes live extension_peer status frames without any accounts."""
     live_sock = short_sock_dir / "host" / "relay.sock"
-    host = NativeDesktopHost(
+    host = _NativeDesktopHost(
         runtime_paths(tmp_path),
         helper_version="1.0.0",
-        dependencies=NativeHostDependencies(extension_hub=BrowserExtensionHub(socket_path=live_sock)),
+        dependencies=_NativeHostDependencies(extension_hub=BrowserExtensionHub(socket_path=live_sock)),
     )
     read_fd, write_fd = os.pipe()
     stdin_stream = os.fdopen(read_fd, "rb", buffering=0)
@@ -772,10 +772,10 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
             return super().write(data)
 
     stream_task = asyncio.create_task(
-        serve_native_stream(host, input_stream=stdin_stream, output_stream=_StatusSink()),
+        _serve_native_stream(host, input_stream=stdin_stream, output_stream=_StatusSink()),
     )
     try:
-        await _wait_until(lambda: host.extension_hub.running and len(pushed_statuses) >= 1)
+        await _wait_until(lambda: host._extension_hub.running and len(pushed_statuses) >= 1)
         assert pushed_statuses[0]["state"] == "waiting"
 
         _peer_r, peer_w = await _connect_raw_peer(live_sock, browser_name="Brave", instance_id="live-1")
@@ -798,7 +798,7 @@ async def test_native_host_pushes_live_status_frames_on_extension_state_changes(
         with suppress(Exception):
             await asyncio.wait_for(stream_task, timeout=5.0)
         stdin_stream.close()
-        await host.extension_hub.stop()
+        await host._extension_hub.stop()
 
 
 def test_extension_sync_replaces_destination_symlink_without_leaking_backup(tmp_path: Path) -> None:
@@ -807,7 +807,7 @@ def test_extension_sync_replaces_destination_symlink_without_leaking_backup(tmp_
     referent.mkdir()
     dest = tmp_path / "extension"
     dest.symlink_to(referent, target_is_directory=True)
-    assert sync_browser_extension_dir(dest) == dest
+    assert _sync_browser_extension_dir(dest) == dest
     assert not dest.is_symlink()
     assert (dest / "manifest.json").is_file()
     assert list(referent.iterdir()) == []
@@ -828,7 +828,7 @@ def test_extension_sync_discards_backup_when_target_reappears(tmp_path: Path, mo
 
     monkeypatch.setattr(Path, "rename", rename_with_competing_install)
     with pytest.raises(OSError, match=r" -> .*extension"):
-        sync_browser_extension_dir(dest)
+        _sync_browser_extension_dir(dest)
 
     assert list(dest.iterdir()) == [dest / "winner"]
     assert list(tmp_path.iterdir()) == [dest]
@@ -859,13 +859,13 @@ async def test_hub_start_autosyncs_only_outdated_installed_extension(
     updated: bool,
 ) -> None:
     """Publish fresh unpacked files at startup without changing other installs or failing to start."""
-    source = shutil.copytree(bundled_browser_extension_dir(), tmp_path / "bundle")
+    source = shutil.copytree(_bundled_browser_extension_dir(), tmp_path / "bundle")
     manifest_file = source / "manifest.json"
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     manifest["version"] = "1.3.1"
     manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
-    monkeypatch.setattr(browser_extension_install, "bundled_browser_extension_dir", lambda: source)
-    dest = default_user_extension_dir()
+    monkeypatch.setattr(browser_extension_install, "_bundled_browser_extension_dir", lambda: source)
+    dest = _default_user_extension_dir()
     assert dest.is_relative_to(tmp_path)
     if version is not None:
         installed = tmp_path / "checkout" if layout == "symlink" else dest
@@ -1008,7 +1008,7 @@ def test_installer_launcher_preserves_venv_symlink_and_executes_cleanly(
 
 def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_path: Path) -> None:
     """Brave-only macOS installs also write Google/Chrome/NativeMessagingHosts/chat.mindroom.browser.json."""
-    from mindroom.desktop.browser_extension_install import detect_browser_native_messaging_dirs  # noqa: PLC0415
+    from mindroom.desktop.browser_extension_install import _detect_browser_native_messaging_dirs  # noqa: PLC0415
 
     brave_home = tmp_path / "brave-only-home"
     (brave_home / "Library" / "Application Support" / "BraveSoftware" / "Brave-Browser").mkdir(parents=True)
@@ -1037,7 +1037,7 @@ def test_macos_brave_only_install_writes_chrome_native_messaging_manifest(tmp_pa
     fresh_home = tmp_path / "fresh-home"
     apps_dir = tmp_path / "Applications"
     (apps_dir / "Brave Browser.app").mkdir(parents=True)
-    detected_dirs = detect_browser_native_messaging_dirs(
+    detected_dirs = _detect_browser_native_messaging_dirs(
         home=fresh_home,
         platform="darwin",
         applications_dir=apps_dir,

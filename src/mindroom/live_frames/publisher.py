@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 
     import nio
 
+__all__ = ["LivePublisher"]
+
 logger = get_logger(__name__)
 
 _FRAME_INTERVAL_SECONDS = 0.1

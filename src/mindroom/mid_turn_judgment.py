@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from mindroom.hooks import MessageEnvelope
     from mindroom.judgment.state import JudgmentRequest
 
+__all__ = ["create_mid_turn_gate"]
 
 logger = get_logger(__name__)
 

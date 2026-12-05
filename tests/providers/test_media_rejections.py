@@ -40,7 +40,7 @@ from mindroom.providers.openai.errors import rejected_media as openai_rejected_m
 from mindroom.providers.openai.responses_wire import conversation_digest
 from mindroom.providers.pipeline import retry as retry_stage
 from mindroom.providers.pipeline import webp as webp_stage
-from mindroom.providers.pipeline.media import FALLBACK_MARKER
+from mindroom.providers.pipeline.media import _FALLBACK_MARKER
 from tests.providers.family_support import CLAUDE_DEPRECATION_FILTER, FAMILIES, prompt_text, sends, user_parts
 from tests.providers.golden_support import Wire, hide_provider_environment, pipeline_provider
 
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.filterwarnings(CLAUDE_DEPRECATION_FILTER)
 
 _PROMPT = "Plan my packing."
-_NOTE = f"{FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+_NOTE = f"{_FALLBACK_MARKER}\n{INLINE_MEDIA_FALLBACK_PROMPT}"
 _PHOTO = Image(id="att_photo", content=b"PNG photo", mime_type="image/png")
 _SCAN = Image(id="att_scan", content=b"PNG scan", mime_type="image/png")
 _REPORT = File(id="att_report", content=b"%PDF-1.4 report", filename="report.pdf", mime_type="application/pdf")
@@ -166,7 +166,7 @@ async def _sent_after(family: str, root: Path, rejection: httpx.Response, *media
 
 
 def _named(*labels: str) -> str:
-    return f"{_PROMPT}\n\n{FALLBACK_MARKER}\nNot sent: {', '.join(labels)}.\n{INLINE_MEDIA_FALLBACK_PROMPT}"
+    return f"{_PROMPT}\n\n{_FALLBACK_MARKER}\nNot sent: {', '.join(labels)}.\n{INLINE_MEDIA_FALLBACK_PROMPT}"
 
 
 # --- OpenAI Chat Completions --------------------------------------------------------------------------------------

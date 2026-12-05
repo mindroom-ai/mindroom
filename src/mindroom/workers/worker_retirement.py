@@ -19,13 +19,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "open_worker_state_root",
-    "open_workers_root",
     "read_worker_identity",
-    "read_worker_marker",
     "remove_directory_tree_at",
     "require_worker_identity",
     "worker_state_directories",
-    "write_worker_marker",
 ]
 
 
@@ -165,7 +162,7 @@ def require_worker_identity(
         raise ValueError(msg)
 
 
-def read_worker_marker(workers_fd: int, filename: str) -> str | None:
+def _read_worker_marker(workers_fd: int, filename: str) -> str | None:
     """Read a bounded regular file beside a worker's state without following links."""
     try:
         return _read_bounded_file(workers_fd, filename).decode("utf-8")
@@ -173,7 +170,7 @@ def read_worker_marker(workers_fd: int, filename: str) -> str | None:
         return None
 
 
-def write_worker_marker(workers_fd: int, filename: str, key: str) -> None:
+def _write_worker_marker(workers_fd: int, filename: str, key: str) -> None:
     """Publish a marker beside the worker atomically, without opening the destination for writing."""
     _validate_segment(filename)
     temporary = f".retiring-{uuid4().hex}"
@@ -217,7 +214,7 @@ class _BoundWorkerStateRoot:
         """Read the key from the unfinished retirement marker, if any."""
         if self.workers_fd is None:
             return None
-        return read_worker_marker(self.workers_fd, self.worker_name + _RETIREMENT_MARKER_SUFFIX)
+        return _read_worker_marker(self.workers_fd, self.worker_name + _RETIREMENT_MARKER_SUFFIX)
 
     @contextmanager
     def retire(self, worker_key: str, path: tuple[str, ...], field_path: tuple[str, ...]) -> Iterator[None]:
@@ -229,7 +226,7 @@ class _BoundWorkerStateRoot:
         marker = self.worker_name + _RETIREMENT_MARKER_SUFFIX
         if not resumed and self.exists and self.workers_fd is not None:
             try:
-                write_worker_marker(self.workers_fd, marker, worker_key)
+                _write_worker_marker(self.workers_fd, marker, worker_key)
             except OSError as exc:
                 if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
                     raise
@@ -287,7 +284,7 @@ def _remove_tree(parent_fd: int, name: str) -> None:
 
 
 @contextmanager
-def open_workers_root(trusted_root: Path, workers_subpath: tuple[str, ...]) -> Iterator[int]:
+def _open_workers_root(trusted_root: Path, workers_subpath: tuple[str, ...]) -> Iterator[int]:
     """Open the directory that contains worker state without following symlinks."""
     descriptors = [os.open(trusted_root.expanduser(), _DIRECTORY_OPEN_FLAGS)]
     try:
@@ -302,7 +299,7 @@ def open_workers_root(trusted_root: Path, workers_subpath: tuple[str, ...]) -> I
 def worker_state_directories(trusted_root: Path, workers_subpath: tuple[str, ...]) -> set[str]:
     """List worker trees and remove regular retirement markers whose trees are already gone."""
     try:
-        with open_workers_root(trusted_root, workers_subpath) as workers_fd, os.scandir(workers_fd) as entries:
+        with _open_workers_root(trusted_root, workers_subpath) as workers_fd, os.scandir(workers_fd) as entries:
             by_name = {entry.name: entry for entry in entries}
             for name, entry in by_name.items():
                 if (

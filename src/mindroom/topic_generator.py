@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["configured_room_topic", "ensure_room_has_topic", "generate_room_topic_ai"]
+
 logger = get_logger(__name__)
 
 

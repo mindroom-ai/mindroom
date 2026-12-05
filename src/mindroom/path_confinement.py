@@ -25,6 +25,18 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from re import Pattern
 
+__all__ = [
+    "MAX_READ_BYTES",
+    "is_git_metadata_path",
+    "open_directory_within_root",
+    "open_regular_file_at",
+    "open_regular_file_within_root",
+    "read_regular_file_within_root",
+    "resolve_path_within_root",
+    "sweep_generated_output",
+    "write_file_within_root",
+]
+
 MAX_READ_BYTES = 64 << 20
 # Directories a walk only passes through need search permission, not read permission.
 _WALK_ONLY = getattr(os, "O_PATH", 0)

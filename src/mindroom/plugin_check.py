@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.catalog import ToolMetadata
 
+__all__ = ["OutsideImport", "check_plugin", "imports_outside_plugin_api", "resolve_plugin_root"]
+
 # The plugin API, as docs/plugins.md documents it: the modules a plugin may import whole, and the names it may import
 # from other modules, plus the SDKs docs/tools/background-scripts.md offers to scripts, such as a skill's. Every other
 # `mindroom` module can change in any release.

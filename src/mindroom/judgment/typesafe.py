@@ -18,6 +18,8 @@ from mindroom.judgment.client import (
 if TYPE_CHECKING:
     from mindroom.judgment.answers import TokenUsage
 
+__all__ = ["SYSTEM_ONE"]
+
 _PINNED_MODEL = "jev-1.13.0"
 
 _ENDPOINT = "https://api.typesafe.ai/v1/systemone"

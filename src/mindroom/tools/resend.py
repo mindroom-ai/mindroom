@@ -13,6 +13,8 @@ from mindroom.tool_system.declarations import (
 )
 from mindroom.tool_system.registration import register_tool_with_metadata
 
+__all__ = ["resend_tools"]
+
 
 class _ResendTools(Toolkit):
     """Send transactional email through Resend."""

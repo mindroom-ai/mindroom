@@ -1078,10 +1078,10 @@ def test_cli_device_pairing_messages_match_service_models(tmp_path: Path) -> Non
     calls: list[tuple[str, dict[str, object]]] = []
     post = _fake_transport([httpx.Response(200, json=_START), httpx.Response(200, json=_CONNECTED)], calls)
 
-    cli_connect.run_device_pairing(
+    cli_connect._run_device_pairing(
         provisioning_url="https://provisioning.example",
         client_name="devbox",
-        client_fingerprint=cli_connect.local_client_fingerprint(config_path=tmp_path / "config.yaml"),
+        client_fingerprint=cli_connect._local_client_fingerprint(config_path=tmp_path / "config.yaml"),
         announce=lambda _session: None,
         post_request=post,
         sleep=lambda _seconds: None,

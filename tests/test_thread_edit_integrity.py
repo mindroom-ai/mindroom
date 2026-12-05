@@ -25,9 +25,9 @@ import nio
 import pytest
 
 from mindroom.matrix.client_visible_messages import (
-    EditCandidates,
     ResolvedVisibleMessage,
-    apply_latest_edits_to_messages,
+    _apply_latest_edits_to_messages,
+    _EditCandidates,
     bundled_replacement_candidates,
     decrypt_bundled_replacement,
     is_visible_room_message,
@@ -59,7 +59,7 @@ def _original_message(*, sender: str = _AUTHOR, body: str = "original") -> Resol
     )
 
 
-def _record(candidates: EditCandidates, event: VisibleRoomMessage) -> None:
+def _record(candidates: _EditCandidates, event: VisibleRoomMessage) -> None:
     # The pool gate is asserted rather than assumed. `record` itself type-checks
     # nothing, so every caller in production decides membership first with
     # `is_visible_room_message`; a fixture that skipped that would be able to
@@ -70,10 +70,10 @@ def _record(candidates: EditCandidates, event: VisibleRoomMessage) -> None:
 
 
 async def _apply(
-    candidates: EditCandidates,
+    candidates: _EditCandidates,
     messages: dict[str, ResolvedVisibleMessage],
 ) -> None:
-    await apply_latest_edits_to_messages(
+    await _apply_latest_edits_to_messages(
         AsyncMock(),
         messages_by_event_id=messages,
         edit_candidates=candidates,
@@ -87,7 +87,7 @@ class TestReplacementSenderRule:
     @pytest.mark.asyncio
     async def test_foreign_replacement_does_not_rewrite_another_members_message(self) -> None:
         """A room member cannot rewrite someone else's message as the agent reads it."""
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -113,7 +113,7 @@ class TestReplacementSenderRule:
         Keeping a single global newest candidate would drop the author's edit on the floor the
         moment anyone else sent a later replacement for the same event.
         """
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -146,7 +146,7 @@ class TestReplacementSenderRule:
     @pytest.mark.asyncio
     async def test_synthesized_missing_original_keeps_the_editors_own_sender(self) -> None:
         """An unseen original cannot be impersonated: the synthesized message is the editor's."""
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -184,7 +184,7 @@ class TestSynthesizedMessagePlacement:
         turns into a fact. Believing it lets anyone who can send an edit file the message it
         reconstructs under a thread of their choosing.
         """
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -210,7 +210,7 @@ class TestSynthesizedMessagePlacement:
     @pytest.mark.asyncio
     async def test_message_read_with_its_edit_keeps_its_own_thread_and_position(self) -> None:
         """A message that was read is placed by itself, whatever its edit does or does not say."""
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -241,7 +241,7 @@ class TestSynthesizedMessagePlacement:
         either a client bug or an attempt to drag a conversation somewhere its participants cannot
         see it, and both answers are the same: leave the message where its own event put it.
         """
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -266,7 +266,7 @@ class TestSynthesizedMessagePlacement:
     @pytest.mark.asyncio
     async def test_edit_naming_a_thread_does_not_file_a_room_level_message_into_it(self) -> None:
         """A room-level message stays at room level however its edit is decorated."""
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -313,7 +313,7 @@ class TestReplacementWinnerSelection:
                 replacement_of=_ORIGINAL_ID,
             ),
         ]
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         for event in reversed(events) if reversed_arrival else events:
             _record(candidates, event)
         messages = {_ORIGINAL_ID: _original_message()}
@@ -343,7 +343,7 @@ class TestReplacementWinnerSelection:
             server_timestamp=4_000,
             replacement_of=_ORIGINAL_ID,
         )
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         for event in [duplicate, older, duplicate] if reversed_arrival else [older, duplicate, duplicate]:
             _record(candidates, event)
         messages = {_ORIGINAL_ID: _original_message()}
@@ -374,13 +374,13 @@ class TestReplacementWinnerSelection:
         )
 
         forward: dict[str, ResolvedVisibleMessage] = {_ORIGINAL_ID: _original_message()}
-        forward_candidates = EditCandidates()
+        forward_candidates = _EditCandidates()
         _record(forward_candidates, first_payload)
         _record(forward_candidates, second_payload)
         await _apply(forward_candidates, forward)
 
         backward: dict[str, ResolvedVisibleMessage] = {_ORIGINAL_ID: _original_message()}
-        backward_candidates = EditCandidates()
+        backward_candidates = _EditCandidates()
         _record(backward_candidates, second_payload)
         _record(backward_candidates, first_payload)
         await _apply(backward_candidates, backward)
@@ -399,7 +399,7 @@ class TestReplacementWinnerSelection:
             replacement_of=_ORIGINAL_ID,
         )
         malformed.source["content"].pop("m.new_content")
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(candidates, malformed)
         messages = {_ORIGINAL_ID: _original_message()}
 
@@ -432,7 +432,7 @@ class TestEveryMsgtypeWithABodyRanksTogether:
     @pytest.mark.asyncio
     async def test_the_newest_replacement_wins_even_when_it_is_an_emote(self) -> None:
         """A newer emote replacement outranks an older text one."""
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -469,7 +469,7 @@ class TestEveryMsgtypeWithABodyRanksTogether:
         The msgtype carries no privilege in the ranking, so an older emote edit
         never displaces a newer text revision.
         """
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _emote_event(
@@ -502,7 +502,7 @@ class TestEveryMsgtypeWithABodyRanksTogether:
     @pytest.mark.asyncio
     async def test_the_newest_replacement_wins_even_when_it_is_a_picture(self) -> None:
         """A newer caption replacement outranks an older text one."""
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _text_event(
@@ -543,7 +543,7 @@ class TestEveryMsgtypeWithABodyRanksTogether:
         The msgtype carries no privilege in the ranking, so an older caption edit
         never displaces a newer text revision.
         """
-        candidates = EditCandidates()
+        candidates = _EditCandidates()
         _record(
             candidates,
             _image_event(

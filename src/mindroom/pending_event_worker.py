@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal import JournalEvent, ReplayView
 
+__all__ = ["PendingEventWorker"]
+
 logger = get_logger(__name__)
 
 _INITIAL_RETRY_DELAY_SECONDS = 1.0

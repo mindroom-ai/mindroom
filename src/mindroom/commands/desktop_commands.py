@@ -62,7 +62,7 @@ class DesktopCommandScope:
     controller_identity: Callable[[str], DesktopControllerIdentity]
 
 
-def chat_pairing_desktop_error(config: Config, agent_name: str) -> str | None:
+def _chat_pairing_desktop_error(config: Config, agent_name: str) -> str | None:
     """Return why an agent cannot own requester-scoped Desktop pairing."""
     return desktop_pairing_error(config, agent_name)
 
@@ -132,7 +132,7 @@ def desktop_room_agent(
     eligibility_check = (
         desktop_disconnect_error
         if parsed is not None and parsed.operation == "disconnect"
-        else chat_pairing_desktop_error
+        else _chat_pairing_desktop_error
     )
     if target_agent is not None:
         if target_agent not in answering:
@@ -182,7 +182,7 @@ async def admits_desktop_revocation(
 
 
 def _validate_desktop_scope(scope: DesktopCommandScope) -> None:
-    eligibility_error = chat_pairing_desktop_error(scope.config, scope.agent_name)
+    eligibility_error = _chat_pairing_desktop_error(scope.config, scope.agent_name)
     if eligibility_error is not None:
         raise DesktopPairingError(eligibility_error)
 
@@ -387,7 +387,6 @@ def handle_desktop_command(args_text: str, *, scope: DesktopCommandScope) -> str
 __all__ = [
     "DesktopCommandScope",
     "admits_desktop_revocation",
-    "chat_pairing_desktop_error",
     "desktop_room_agent",
     "handle_desktop_command",
 ]

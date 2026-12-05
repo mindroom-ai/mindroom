@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["with_room_tree"]
+
 logger = get_logger(__name__)
 _ROOM_TREE_ENRICHMENT_KEY = "room_tree"
 # The rooms beside and under the agent's room one note checks and names at most; it counts the rest.

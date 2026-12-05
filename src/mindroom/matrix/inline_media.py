@@ -12,6 +12,13 @@ from typing import Any
 
 from mindroom.constants import INLINE_MEDIA_CONTENT_KEY
 
+__all__ = [
+    "attach_inline_media",
+    "copy_referenced_inline_media",
+    "register_inline_media",
+    "strip_inline_media_from_content",
+]
+
 _MAX_ENTRIES = 512
 _LOCK = Lock()
 _REGISTRY: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()

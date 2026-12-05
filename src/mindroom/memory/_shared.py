@@ -11,6 +11,20 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = [
+    "FILE_MEMORY_DAILY_DIR",
+    "FILE_MEMORY_ENTRYPOINT",
+    "FILE_MEMORY_ENTRYPOINT_HEADER",
+    "FILE_MEMORY_ENTRY_PATTERN",
+    "FILE_MEMORY_PATH_ID_PATTERN",
+    "MemoryEntrypointContext",
+    "MemoryNotFoundError",
+    "MemoryResult",
+    "MemorySearchOutcome",
+    "ScopedMemoryCrud",
+    "new_memory_id",
+]
+
 
 class MemoryResult(TypedDict, total=False):
     """Type for memory search results from the configured backend."""

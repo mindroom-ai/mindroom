@@ -15,6 +15,15 @@ if TYPE_CHECKING:
 
     from playwright.async_api import Route, WebSocketRoute
 
+__all__ = [
+    "continue_or_abort_browser_fetch",
+    "continue_or_abort_browser_websocket",
+    "run_browser_dns_lookup",
+    "run_browser_tool_url_check",
+    "validate_browser_fetch_url",
+    "validate_browser_websocket_url",
+]
+
 _BROWSER_INTERNAL_SCHEMES = frozenset({"about", "blob", "data"})
 _WEBSOCKET_TO_HTTP_SCHEME = {
     "ws": "http",

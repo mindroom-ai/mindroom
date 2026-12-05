@@ -11,6 +11,8 @@ from mindroom.constants import (
     VISIBLE_ROUTER_VOICE_ECHO_KEY,
 )
 
+__all__ = ["encryption_visible_metadata"]
+
 
 def encryption_visible_metadata(content: Mapping[Any, Any]) -> dict[str, str | bool]:
     """Return metadata copied outside the encrypted event payload.

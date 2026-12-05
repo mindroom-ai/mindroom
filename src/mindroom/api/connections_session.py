@@ -43,6 +43,16 @@ from mindroom.origins import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
+__all__ = [
+    "SIGN_IN_NOT_ALLOWED",
+    "current_session",
+    "hand_off",
+    "router",
+    "set_portal_cookie",
+    "sign_in",
+    "verified_connections_user",
+]
+
 logger = get_logger(__name__)
 
 SIGN_IN_NOT_ALLOWED = "Connections sign-in is not allowed from this client"

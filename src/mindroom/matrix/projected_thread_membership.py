@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.relation_lookup import RelationLookup
     from mindroom.matrix.thread_history_result import ThreadHistoryResult
 
+__all__ = ["projected_thread_membership_access", "resolve_thread_root_event_id"]
+
 logger = get_logger(__name__)
 
 

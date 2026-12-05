@@ -93,11 +93,11 @@ class ModelCallBudget:
     stop_reason: LoopStopReason | None = None
 
     @property
-    def exhausted(self) -> bool:
+    def _exhausted(self) -> bool:
         """Whether starting another request would exceed the turn's limit."""
         return self.limit is not None and self.started >= self.limit
 
-    def start_request(self) -> int:
+    def _start_request(self) -> int:
         """Charge a logical request before dispatch and return the new total."""
         self.started += 1
         return self.started
@@ -109,7 +109,7 @@ class ModelCallBudget:
 
     def stop_if_exhausted(self, *, entity: str | None) -> bool:
         """Report once when the budget prevents another request, preserving any earlier caller stop."""
-        if not self.stops_response and self.exhausted:
+        if not self.stops_response and self._exhausted:
             self.stop_reason = "max_model_calls"
             logger.warning("model_call_limit_reached", entity=entity, budget=self.limit, calls=self.started)
         return self.stops_response
@@ -150,12 +150,12 @@ class LoopState:
     @property
     def can_request(self) -> bool:
         """Whether another request fits this run's request cap."""
-        return self.request_limit is None
+        return self._request_limit is None
 
     @property
-    def request_limit(self) -> LoopStopReason | None:
+    def _request_limit(self) -> LoopStopReason | None:
         """Which budget prevents another request, if any."""
-        if self.model_call_budget is not None and self.model_call_budget.exhausted:
+        if self.model_call_budget is not None and self.model_call_budget._exhausted:
             return "max_model_calls"
         limit = self.max_tool_calls_per_turn
         return "max_tool_calls" if limit is not None and self.request_index >= limit + _EXTRA_MODEL_REQUESTS else None
@@ -521,7 +521,7 @@ async def _before_request(hooks: LoopHooks, state: LoopState) -> RequestDecision
     """Apply request limits and interruption before invoking pre-request hooks."""
     if _interrupted(hooks):
         return EndRun("interrupted")
-    if (limit := state.request_limit) is not None:
+    if (limit := state._request_limit) is not None:
         if limit == "max_tool_calls":
             logger.warning(
                 "tool_call_limit_reached",
@@ -551,7 +551,7 @@ async def _continue_after_text(hooks: LoopHooks, state: LoopState, turn: TurnCom
         if isinstance(decision, PassText):
             continue
         if isinstance(decision, ContinueText):
-            limit = state.request_limit
+            limit = state._request_limit
             if limit == "max_tool_calls":
                 return False
             # Let the request boundary report a model budget stop without appending an unsent notice.
@@ -1049,7 +1049,7 @@ async def _stream_turn(  # noqa: C901, PLR0912
     """
 
     def start_stream() -> AsyncIterator[StreamEvent]:
-        record.model_calls = budget.start_request() if budget is not None else (record.model_calls or 0) + 1
+        record.model_calls = budget._start_request() if budget is not None else (record.model_calls or 0) + 1
         if control is not None:
             control.request_started()
         return model.stream(request)

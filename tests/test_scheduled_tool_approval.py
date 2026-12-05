@@ -22,7 +22,7 @@ from mindroom.agent_loop.run import resume_agent
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
 from mindroom.approval import manager as approval_manager
-from mindroom.approval.inbound import parse_approval_response_event
+from mindroom.approval.inbound import _parse_approval_response_event
 from mindroom.approval.tool_approval import ToolApprovalTransportError, scheduled_call_offers_any_arguments
 from mindroom.config.agent import AgentConfig, TeamConfig
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -2005,7 +2005,7 @@ def _response_event(content: dict[str, object]) -> nio.UnknownEvent:
 @pytest.mark.parametrize("scope", ["exact_arguments", "any_arguments"])
 def test_response_carries_an_approved_scheduled_scope(scope: str) -> None:
     """A client approves a scheduled call's card for one of the offered scopes."""
-    payload = parse_approval_response_event(_response_event({"status": "approved", "scheduled_scope": scope}))
+    payload = _parse_approval_response_event(_response_event({"status": "approved", "scheduled_scope": scope}))
 
     assert payload.status == "approved"
     assert payload.scheduled_scope == scope
@@ -2024,7 +2024,7 @@ def test_response_carries_an_approved_scheduled_scope(scope: str) -> None:
 )
 def test_malformed_scheduled_scope_never_becomes_a_decision(content: dict[str, object]) -> None:
     """A scope that cannot apply makes the whole response inert rather than a plain approval."""
-    payload = parse_approval_response_event(_response_event(content))
+    payload = _parse_approval_response_event(_response_event(content))
 
     assert payload.status is None
     assert payload.action is None

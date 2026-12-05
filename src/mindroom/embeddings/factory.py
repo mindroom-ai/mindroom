@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.embeddings.base import Embedder
     from mindroom.embeddings.health_state import EmbedderHealthRecorder
 
+__all__ = ["create_configured_embedder", "embedder_client_signature", "resolve_embedder_settings"]
+
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedEmbedderSettings:

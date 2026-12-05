@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["GraphScope", "graph_scope", "graph_scope_for_instance", "graph_scopes"]
+
 
 @dataclass(frozen=True)
 class GraphScope:

@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mindroom.config.validation import duplicate_items
 
+__all__ = ["AuthorizationConfig"]
+
 
 class AuthorizationConfig(BaseModel):
     """Authorization configuration with fine-grained permissions."""

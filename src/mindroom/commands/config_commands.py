@@ -28,6 +28,8 @@ from mindroom.tool_jobs.settings import pending_background_tool_jobs_restart
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["apply_config_change", "handle_config_command"]
+
 logger = get_logger(__name__)
 
 _CONFIG_CHANGE_REJECTED_MESSAGE = "Changes were NOT applied."

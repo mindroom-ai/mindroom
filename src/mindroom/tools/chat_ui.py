@@ -17,6 +17,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.chat_ui import ChatUITools
 
+__all__ = ["chat_ui_tools"]
+
 
 @register_tool_with_metadata(
     name="chat_ui",

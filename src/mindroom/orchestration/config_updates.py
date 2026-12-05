@@ -21,6 +21,16 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
 
+__all__ = [
+    "ConfigUpdatePlan",
+    "build_config_update_plan",
+    "catalog_change_restarts",
+    "catalog_refresh_restarts",
+    "configured_entity_names",
+    "mcp_dependents",
+    "plugin_change_paths",
+]
+
 logger = get_logger(__name__)
 
 _ENTITY_CONSTRUCTION_PROMPTS = frozenset(

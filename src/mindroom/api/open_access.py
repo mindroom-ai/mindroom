@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["open_access_rejection"]
+
 _ALLOWED_HOSTS_ENV = "MINDROOM_DASHBOARD_ALLOWED_HOSTS"
 # The runtime is told it is reached at these URLs, so their hosts are its own.
 _SELF_URL_ENVS = ("MINDROOM_PUBLIC_URL", "MINDROOM_URL", "MINDROOM_SCRIPT_GATEWAY_URL")

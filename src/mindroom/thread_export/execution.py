@@ -45,6 +45,8 @@ if TYPE_CHECKING:
     from mindroom.thread_export.projected_history import ProjectedThreadReader
     from mindroom.thread_export.storage import FileIdentity, WrittenIndexEntry
 
+__all__ = ["ExportedThreads", "export_threads_for_targets_for_client", "retract_room_export"]
+
 # A thread's summary, and whether it follows from the thread's messages and trusted senders alone.
 type _CurrentSummary = Callable[[str, str, Sequence[ResolvedVisibleMessage]], tuple[str | None, bool]]
 

@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ModelNotesWriter"]
+
 # Longer notes are cut to this length, so the notes never make the message too large for one event by themselves.
 _MAX_NOTES_CHARACTERS = 4000
 _INSTRUCTIONS = """A call between people has ended, and you get its transcript. Write the notes someone who missed it would read.

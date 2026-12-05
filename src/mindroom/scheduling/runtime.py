@@ -58,6 +58,8 @@ if TYPE_CHECKING:
     from mindroom.scheduling.recurring_schedule import RecurringOccurrence
     from mindroom.scheduling.tasks import ScheduledTaskRecord, ScheduledWorkflow
 
+__all__ = ["ScheduledTaskRuntime"]
+
 logger = get_logger(__name__)
 
 

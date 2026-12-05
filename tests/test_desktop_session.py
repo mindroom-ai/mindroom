@@ -27,10 +27,10 @@ from mindroom.desktop.session import (
     DesktopLoginMethod,
     DesktopMatrixSession,
     DesktopSessionError,
+    _desktop_transport_binding_path,
     _open_owned_session,
     _transport_binding,
     desktop_http_headers,
-    desktop_transport_binding_path,
     load_desktop_session,
     login_desktop_client,
     open_desktop_client,
@@ -597,7 +597,7 @@ async def test_owned_session_rejects_mismatched_binding(tmp_path: Path, field: s
     runtime_paths = make_runtime_paths(tmp_path)
     owner = await _open_owned_session(_session(), runtime_paths=runtime_paths, allow_create=True)
     await owner.close()
-    path = desktop_transport_binding_path(runtime_paths, _session())
+    path = _desktop_transport_binding_path(runtime_paths, _session())
     payload = json.loads(path.read_text())
     payload[field] = "00000000-0000-0000-0000-000000000001" if field == "stream_id" else "different"
     path.write_text(json.dumps(payload))
@@ -656,7 +656,7 @@ async def test_token_login_revokes_unexpected_account_before_adoption(
             runtime_paths=runtime_paths,
         )
     assert revoked == [("@wrong:example.org", "WRONG")]
-    assert not desktop_transport_binding_path(runtime_paths, wrong_session).exists()
+    assert not _desktop_transport_binding_path(runtime_paths, wrong_session).exists()
 
 
 @pytest.mark.asyncio

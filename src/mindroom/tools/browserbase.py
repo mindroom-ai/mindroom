@@ -23,6 +23,8 @@ from mindroom.tools.native_helpers import error_json, reject_unexpected_args, re
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["browserbase_tools"]
+
 logger = get_logger(__name__)
 
 _BrowserbaseAction = Literal["navigate", "get_page_content", "close_session"]

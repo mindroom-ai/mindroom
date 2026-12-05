@@ -15,6 +15,8 @@ from mindroom.cli.config import (
     print_literal,
 )
 
+__all__ = ["config_migrate"]
+
 
 def config_migrate(
     path: Path | None = CONFIG_PATH_OPTION,

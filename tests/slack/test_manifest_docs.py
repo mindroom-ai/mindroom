@@ -10,7 +10,7 @@ from typing import Any
 import yaml
 
 from mindroom.api.slack_events import router
-from mindroom.slack.oauth import SLACK_USER_SCOPES, slack_oauth_provider
+from mindroom.slack.oauth import _SLACK_USER_SCOPES, slack_oauth_provider
 
 _PAGE = Path(__file__).parents[2] / "docs" / "tools" / "slack.md"
 _ORIGIN = "https://mindroom.example.com"
@@ -28,7 +28,7 @@ def test_manifest_requests_the_user_scopes_the_provider_asks_for() -> None:
     """People approve exactly the scopes the app's manifest grants, the bot can map authors by email, and both upload."""
     scopes = _manifest()["oauth_config"]["scopes"]
 
-    assert scopes["user"] == list(SLACK_USER_SCOPES)
+    assert scopes["user"] == list(_SLACK_USER_SCOPES)
     assert "users:read.email" in scopes["bot"]
     assert "files:write" in scopes["bot"]
     assert "files:write" in scopes["user"]

@@ -17,8 +17,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MAX_ATTACHMENTS_PER_NOTIFY",
-    "MAX_BLOCKER_WAKES_PER_TURN",
-    "MAX_RETAINED_UPDATES",
     "PARENT_CHANNEL_KEY",
     "ParentChannelState",
     "ParentUpdate",
@@ -39,9 +37,9 @@ __all__ = [
 
 PARENT_CHANNEL_KEY = "parent_channel"
 _MAX_PARENT_UPDATE_CHARS = 4_000
-MAX_RETAINED_UPDATES = 10
+_MAX_RETAINED_UPDATES = 10
 MAX_ATTACHMENTS_PER_NOTIFY = 5
-MAX_BLOCKER_WAKES_PER_TURN = 3
+_MAX_BLOCKER_WAKES_PER_TURN = 3
 
 
 @dataclass(frozen=True)
@@ -84,7 +82,7 @@ def record_parent_update(
         created_at,
     )
     updates = [*state.updates, update]
-    if len(updates) > MAX_RETAINED_UPDATES:
+    if len(updates) > _MAX_RETAINED_UPDATES:
         updates.pop(
             next((i for i, note in enumerate(updates) if note.kind == "update" or note.seq <= state.delivered_seq), 0),
         )
@@ -113,7 +111,7 @@ def has_unseen_blocker(state: ParentChannelState, *, after_seq: int = 0) -> bool
 
 def can_wake_for_blocker(state: ParentChannelState) -> bool:
     """Whether a new unread blocker may start another idle follow-up."""
-    return state.blocker_wakes < MAX_BLOCKER_WAKES_PER_TURN and has_unseen_blocker(state, after_seq=state.woke_seq)
+    return state.blocker_wakes < _MAX_BLOCKER_WAKES_PER_TURN and has_unseen_blocker(state, after_seq=state.woke_seq)
 
 
 def mark_delivered(state: ParentChannelState, up_to_seq: int) -> ParentChannelState:

@@ -25,6 +25,8 @@ from mindroom.tool_system.runtime_context import get_tool_runtime_context
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["EmailInviteTools"]
+
 _BAD_ADDRESS = "Error: that is not an email address this tool accepts (one plain ASCII address)."
 _CHANGED = "Error: the invite changed meanwhile; ask again."
 _LIMITS = {

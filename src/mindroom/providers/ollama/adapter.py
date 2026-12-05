@@ -400,4 +400,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Ol
     )
 
 
-__all__ = ["OllamaProvider", "build_provider"]
+__all__ = [
+    "OllamaProvider",
+    "build_provider",
+]

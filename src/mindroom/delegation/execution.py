@@ -100,8 +100,6 @@ from mindroom.turn_continuation import continuation_decision_from_tools, stopped
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.workers.placements import placement_for_session
 
-logger = get_logger(__name__)
-
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
@@ -124,6 +122,16 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, BackgroundOutcome, JobSpec, ToolJobRuntime
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+
+__all__ = [
+    "advance_hidden_delegation_call",
+    "answered_delegation_calls",
+    "delegation_call_job",
+    "drive_delegation_stream",
+    "resume_from_approval",
+]
+
+logger = get_logger(__name__)
 
 
 class _DelegationOptions(TypedDict):

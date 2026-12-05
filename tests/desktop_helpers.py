@@ -18,7 +18,7 @@ from mindroom.desktop.accessibility import (
     AccessibilityState,
     DesktopApp,
     DesktopRect,
-    filter_accessibility_state,
+    _filter_accessibility_state,
 )
 from mindroom.desktop.bridge import DesktopBridge
 from mindroom.desktop.bridge_session import DesktopBridgeSessionDeps
@@ -183,7 +183,7 @@ def fake_cloudflare_access(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         applications.append(app_url)
         return SimpleNamespace(current_token=lambda: "access-token")
 
-    monkeypatch.setattr("mindroom.desktop.cloudflare_access.CloudflareAccessTokenProvider.create", create)
+    monkeypatch.setattr("mindroom.desktop.cloudflare_access._CloudflareAccessTokenProvider.create", create)
     return applications
 
 
@@ -266,7 +266,7 @@ class FakeProvider:
             elements=STATE.elements if include_elements else (),
             window_id=window_id,
         )
-        return filter_accessibility_state(
+        return _filter_accessibility_state(
             base,
             interactive_only=interactive_only,
             query=query,

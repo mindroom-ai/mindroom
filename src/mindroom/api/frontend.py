@@ -23,6 +23,8 @@ from mindroom.frontend_assets import ensure_frontend_dist_dir
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["router", "serve_frontend"]
+
 router = APIRouter()
 
 _API_ROUTE_PREFIXES = frozenset({"api", "v1"})

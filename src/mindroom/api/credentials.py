@@ -49,6 +49,23 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "CredentialStatus",
+    "SetApiKeyRequest",
+    "SetCredentialsRequest",
+    "copy_credentials",
+    "delete_credentials",
+    "get_api_key",
+    "get_credential_status",
+    "get_credentials",
+    "list_services",
+    "router",
+    "save_dashboard_api_key",
+    "set_api_key",
+    "set_credentials",
+    "validate_credentials",
+]
+
 router = APIRouter(prefix="/api/credentials", tags=["credentials"])
 
 

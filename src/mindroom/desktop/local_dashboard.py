@@ -17,6 +17,7 @@ from mindroom.services.launchd import manager as launchd_manager
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["local_dashboard_configuration"]
 
 _LOCAL_URL = re.compile(r"http://(localhost|127\.0\.0\.1|\[::1\]):([0-9]{1,5})/?\Z", re.ASCII)
 _LSOF = "/usr/sbin/lsof"

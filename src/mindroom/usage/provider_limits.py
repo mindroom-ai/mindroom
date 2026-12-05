@@ -48,10 +48,6 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
 __all__ = [
-    "CACHE_TTL_SECONDS",
-    "REFRESH_COOLDOWN_SECONDS",
-    "USAGE_REPORT_TTL_SECONDS",
-    "USAGE_REPORT_WAIT_SECONDS",
     "AgentUsage7d",
     "DailyAccountUsage",
     "ModelUsage7d",
@@ -59,15 +55,14 @@ __all__ = [
     "ProviderUsageSnapshot",
     "TokenMix",
     "UnavailableReason",
-    "clear_cache",
     "fit_to_device_budget",
     "get_provider_usage_snapshot",
 ]
 
-CACHE_TTL_SECONDS = 60.0
-REFRESH_COOLDOWN_SECONDS = 10.0
-USAGE_REPORT_TTL_SECONDS = 300.0
-USAGE_REPORT_WAIT_SECONDS = 2.5
+_CACHE_TTL_SECONDS = 60.0
+_REFRESH_COOLDOWN_SECONDS = 10.0
+_USAGE_REPORT_TTL_SECONDS = 300.0
+_USAGE_REPORT_WAIT_SECONDS = 2.5
 _MAX_CACHE_ENTRIES = 16
 _MAX_LAST_GOOD_ENTRIES = 64
 logger = get_logger(__name__)
@@ -180,7 +175,7 @@ def _monotonic() -> float:
     return time.monotonic()
 
 
-def clear_cache() -> None:
+def _clear_cache() -> None:
     """Clear cached snapshots, 7-day usage reports, and last-good probe readings (intended for tests)."""
     _CACHE_EPOCH[0] += 1
     _CACHE.clear()
@@ -350,7 +345,7 @@ async def _resolve_daily_usage(
     if fallback_usage is not None or usage_task is None:
         return fallback_usage
     try:
-        return await asyncio.wait_for(asyncio.shield(usage_task), timeout=USAGE_REPORT_WAIT_SECONDS)
+        return await asyncio.wait_for(asyncio.shield(usage_task), timeout=_USAGE_REPORT_WAIT_SECONDS)
     except TimeoutError:
         return _get_cached_usage(usage_key)
     except Exception:
@@ -372,7 +367,7 @@ async def _compute_snapshot(
     runtime_key = (cache_key[0], cache_key[1])
     usage_key: _CacheKey = (*runtime_key, _usage_sources_signature(config))
     cached_usage, cached_monotonic = _USAGE_REPORT_CACHE.get(usage_key, (None, None))
-    usage_ttl = REFRESH_COOLDOWN_SECONDS if force_refresh else USAGE_REPORT_TTL_SECONDS
+    usage_ttl = _REFRESH_COOLDOWN_SECONDS if force_refresh else _USAGE_REPORT_TTL_SECONDS
     usage_task = (
         _ensure_usage_refresh(config, runtime_paths, usage_key, since, epoch)
         if cached_monotonic is None or (_monotonic() - cached_monotonic) >= usage_ttl
@@ -423,7 +418,7 @@ async def get_provider_usage_snapshot(
 ) -> ProviderUsageSnapshot:
     """Return cached or freshly probed per-account limits and 7-day usage."""
     cache_key = (runtime_paths.config_path, runtime_paths.storage_root, _config_signature(config))
-    min_age = REFRESH_COOLDOWN_SECONDS if force_refresh else CACHE_TTL_SECONDS
+    min_age = _REFRESH_COOLDOWN_SECONDS if force_refresh else _CACHE_TTL_SECONDS
     if (cached := _CACHE.get(cache_key)) is not None and (_monotonic() - cached[1]) < min_age:
         _CACHE.move_to_end(cache_key)
         return cached[0]

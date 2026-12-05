@@ -19,6 +19,8 @@ from mindroom.tool_system.worker_routing import (
     worker_scope_allows_shared_only_integrations,
 )
 
+__all__ = ["HomeAssistantTools"]
+
 _ReadAction = Literal["list_entities", "get_state"]
 _ControlAction = Literal[
     "turn_on",

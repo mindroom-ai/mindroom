@@ -48,7 +48,7 @@ from mindroom.memory.auto_flush import _extract_memory_summary
 from mindroom.message_target import MessageTarget
 from mindroom.participation import ParticipationGate
 from mindroom.providers import registry
-from mindroom.providers.assistant_turn import stamp_model
+from mindroom.providers.assistant_turn import _stamp_model
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.response_turn import TurnSinks
 from mindroom.routing import suggest_responder
@@ -244,7 +244,7 @@ async def _answered(
     response = respond(request)
     if response.content:
         yield TextDelta(response.content)
-    stamp_model(response, adapter.identity)
+    _stamp_model(response, adapter.identity)
     yield TurnCompleted(message=response, stop_reason="tool_use" if response.tool_calls else "end")
 
 

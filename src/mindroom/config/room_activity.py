@@ -2,6 +2,8 @@
 
 from pydantic import BaseModel, ConfigDict, Field
 
+__all__ = ["AgentRoomActivityConfig", "RoomActivityConfig"]
+
 
 class RoomActivityConfig(BaseModel):
     """Whether, and how far back, an agent's thread replies hear about activity in the room's other threads."""

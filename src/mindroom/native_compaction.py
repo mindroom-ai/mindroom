@@ -21,6 +21,27 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.llm.runs import AnyRunRecord
 
+__all__ = [
+    "AFTER_CHECKPOINT_KEY",
+    "NativeCheckpoint",
+    "after_checkpoint_items",
+    "after_checkpoint_state",
+    "checkpoint_items",
+    "checkpoint_tail",
+    "extract_native_checkpoint",
+    "iter_readable_checkpoints",
+    "native_checkpoint_id",
+    "native_checkpoint_state",
+    "native_compaction_route",
+    "native_replay",
+    "native_replay_route_matches",
+    "on_demand_checkpoint_item",
+    "recorded_native_settings",
+    "replay_basis",
+    "request_replay_basis",
+    "resumed_replay_basis",
+]
+
 logger = get_logger(__name__)
 
 

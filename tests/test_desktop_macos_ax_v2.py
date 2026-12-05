@@ -18,7 +18,7 @@ from PIL import Image
 from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
 from mindroom.desktop import macos_capture, macos_input, macos_paste
 from mindroom.desktop.accessibility import (
-    MAX_ACCESSIBILITY_ELEMENTS,
+    _MAX_ACCESSIBILITY_ELEMENTS,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBlockingSheetError,
     AccessibilityElement,
@@ -27,8 +27,8 @@ from mindroom.desktop.accessibility import (
     AccessibilityWindowChangedError,
     DesktopRect,
     KeyboardTarget,
-    MacAccessibilityBackend,
     _bounded_public_text,
+    _MacAccessibilityBackend,
     matches_wait_condition,
 )
 from mindroom.desktop.bridge import DesktopBridge, DesktopBridgePolicy, DesktopControllerPolicy, controller_journal_key
@@ -176,11 +176,11 @@ class _BatchedMacServices(FakeMacServices):
         return self.action_errors.get((reference, action), 0)
 
 
-def _batched_backend() -> tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace]:
+def _batched_backend() -> tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace]:
     application = FakeRunningApplication()
     services = _BatchedMacServices()
     workspace = FakeWorkspace(application)
-    backend = object.__new__(MacAccessibilityBackend)
+    backend = object.__new__(_MacAccessibilityBackend)
     backend._allowed_app_ids = frozenset({"com.example.Editor"})
     backend._screen_size = lambda: (1920, 1080)
     backend._services = services
@@ -550,7 +550,7 @@ def test_focus_tree_preserved_under_truncation_and_ignores_foreign_window_focus(
     backend, services, _ = _batched_backend()
     services.app_attribute_errors["AXManualAccessibility"] = -25205
 
-    breadth = MAX_ACCESSIBILITY_ELEMENTS + 20 if grafted else MAX_ACCESSIBILITY_ELEMENTS // 2
+    breadth = _MAX_ACCESSIBILITY_ELEMENTS + 20 if grafted else _MAX_ACCESSIBILITY_ELEMENTS // 2
     many_children = [f"item-{i}" for i in range(breadth)]
     many_children.append("deep-container")
     services.attributes["window-1"]["children"] = UserList(many_children)
@@ -576,7 +576,7 @@ def test_focus_tree_preserved_under_truncation_and_ignores_foreign_window_focus(
 
     stored = backend._collect_app_state("com.example.Editor", state_id="s-trunc")
     assert stored.public.truncated is grafted
-    assert len(stored.public.elements) == min(breadth + 3, MAX_ACCESSIBILITY_ELEMENTS)
+    assert len(stored.public.elements) == min(breadth + 3, _MAX_ACCESSIBILITY_ELEMENTS)
     # Referential integrity: every index matches its position and every parent_index < index.
     for position, el in enumerate(stored.public.elements):
         assert el.index == position
@@ -767,7 +767,7 @@ def test_click_element_calls_ax_scroll_to_visible_before_center_click_fallback(
 @pytest.fixture
 def ax_receipt_bridge(
     monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[tuple[DesktopBridge, MacAccessibilityBackend, _BatchedMacServices]]:
+) -> Iterator[tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices]]:
     """Run bridge actions against fake AX and inert OS guards."""
     monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
@@ -811,7 +811,7 @@ def ax_receipt_bridge(
     ],
 )
 async def test_escape_after_scroll_to_visible_reports_receipt(
-    ax_receipt_bridge: tuple[DesktopBridge, MacAccessibilityBackend, _BatchedMacServices],
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
     monkeypatch: pytest.MonkeyPatch,
     action: str,
     interrupt_at: str,
@@ -876,7 +876,7 @@ async def test_escape_after_scroll_to_visible_reports_receipt(
     [("scroll_element", 0), ("scroll_element", 1), ("perform_action", 0)],
 )
 async def test_standalone_ax_dispatch_honors_escape_and_reports_progress(
-    ax_receipt_bridge: tuple[DesktopBridge, MacAccessibilityBackend, _BatchedMacServices],
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
     monkeypatch: pytest.MonkeyPatch,
     action: str,
     pages_sent: int,
@@ -1317,7 +1317,7 @@ def test_rich_paste_markdown_html_text_and_clipboard_save_restore(
     macos_paste.paste_with_clipboard(text=md_text, fmt="md", before_paste=guard, send_paste=send_paste)
 
     assert guard_calls == 1
-    assert sleeps == [macos_paste.DEFAULT_RESTORE_DELAY_SECONDS]
+    assert sleeps == [macos_paste._DEFAULT_RESTORE_DELAY_SECONDS]
     assert len(seen_during_paste) == 1
     pasted = seen_during_paste[0]
     assert list(pasted) == [
@@ -1890,7 +1890,7 @@ def test_plain_paste_stops_if_escape_arrives_during_final_ax_focus_read(monkeypa
 @pytest.fixture
 def inactive_editor(
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard]:
+) -> tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard]:
     """Expose an inactive editor with Paste and Undo menu items and an owned fake pasteboard."""
     backend, services, workspace = _batched_backend()
     app = workspace.applications[0]
@@ -1923,7 +1923,7 @@ def inactive_editor(
     return backend, services, workspace, pb
 
 
-def _paste_into_inactive_editor(backend: MacAccessibilityBackend) -> None:
+def _paste_into_inactive_editor(backend: _MacAccessibilityBackend) -> None:
     state = backend.get_app_state(APP_ID)
     provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
     provider.paste(app_id=APP_ID, state_id=state.state_id, text="**body**", fmt="md", element_index=1)
@@ -1932,7 +1932,7 @@ def _paste_into_inactive_editor(backend: MacAccessibilityBackend) -> None:
 @pytest.mark.parametrize("result", ["inserted", "no-edit", "disabled", "focus-drift"])
 def test_inactive_editor_markdown_paste_and_undo(
     monkeypatch: pytest.MonkeyPatch,
-    inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
     result: str,
 ) -> None:
     """A pinned inactive editor is changed only by enabled menu items, and paste must prove an edit."""
@@ -1993,7 +1993,7 @@ def test_inactive_editor_markdown_paste_and_undo(
 
 
 def test_plain_text_paste_without_native_insertion_explains_disabled_menu(
-    inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
 ) -> None:
     """A disabled Paste item also explains recovery after native plain-text insertion is unavailable."""
     backend, services, _, pb = inactive_editor
@@ -2012,7 +2012,7 @@ def test_plain_text_paste_without_native_insertion_explains_disabled_menu(
 
 
 def test_disabled_undo_in_frontmost_app_suggests_observation_first(
-    inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
 ) -> None:
     """Disabled Undo never falls through to a raw keystroke or activates the editor."""
     backend, services, workspace, _ = inactive_editor
@@ -2038,7 +2038,7 @@ def test_disabled_undo_in_frontmost_app_suggests_observation_first(
 @pytest.mark.parametrize("during_delivery", [False, True])
 def test_clipboard_copy_during_menu_paste(
     monkeypatch: pytest.MonkeyPatch,
-    inactive_editor: tuple[MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
+    inactive_editor: tuple[_MacAccessibilityBackend, _BatchedMacServices, FakeWorkspace, _FakePasteboard],
     during_delivery: bool,
 ) -> None:
     """A copy during menu lookup prevents delivery; an in-flight copy makes the outcome unknown."""

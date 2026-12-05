@@ -27,7 +27,7 @@ from mindroom.desktop.browser_contract import PlaywrightBrowserError
 from mindroom.desktop.browser_extension_hub import BrowserExtensionHub, ExtensionPeer, ExtensionRPCError
 from mindroom.desktop.extension_cdp_relay import ExtensionCDPRelay
 from mindroom.desktop.filesystem import DesktopFilesystem
-from mindroom.desktop.local_browser import LocalPlaywrightDesktopBrowser
+from mindroom.desktop.local_browser import _LocalPlaywrightDesktopBrowser
 from mindroom.desktop.local_browser_extension import ExtensionBrowserController
 from tests.desktop_extension_sim import (
     SimulatedChromeExtension,
@@ -88,7 +88,7 @@ def _listed_tabs(result: BrowserProviderResult) -> list[dict[str, Any]]:
 
 
 async def _verify_artifacts_and_lifecycle(
-    provider: LocalPlaywrightDesktopBrowser,
+    provider: _LocalPlaywrightDesktopBrowser,
     sim: SimulatedChromeExtension,
     *,
     pre_id: str,
@@ -136,7 +136,7 @@ async def _verify_artifacts_and_lifecycle(
 
 
 async def _assert_unattached_close(
-    provider: LocalPlaywrightDesktopBrowser,
+    provider: _LocalPlaywrightDesktopBrowser,
     sim: SimulatedChromeExtension,
     second_id: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -214,7 +214,7 @@ async def test_extension_attached_close_retries_tabs_api_on_the_same_target(
 
 
 async def _assert_pause_resume_preserves_chrome_target(
-    provider: LocalPlaywrightDesktopBrowser,
+    provider: _LocalPlaywrightDesktopBrowser,
     sim: SimulatedChromeExtension,
     target: str,
 ) -> None:
@@ -399,7 +399,7 @@ async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_
             await provider.execute("stop", {})
 
             # 3. Strict mode (allow_private_networks=False) blocks loopback WS and private-DNS HTTP on owned tab!
-            strict_provider = LocalPlaywrightDesktopBrowser(
+            strict_provider = _LocalPlaywrightDesktopBrowser(
                 mode="extension",
                 output_dir=tmp_path / "strict-out",
                 allow_private_networks=False,
@@ -407,10 +407,10 @@ async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_
             )
             try:
                 await strict_provider.execute("start", {})
-                context = await strict_provider.primary_context()
+                context = await strict_provider._primary_context()
                 guarded_page = await context.new_page()
                 strict_provider.owned_pages.add(guarded_page)
-                await strict_provider.install_page_route(guarded_page)
+                await strict_provider._install_page_route(guarded_page)
                 await guarded_page.set_content("<html><body>strict-ext-tab</body></html>")
                 expected_close = {"event": "close", "code": 1008, "reason": "Destination blocked"}
                 assert (
@@ -430,7 +430,7 @@ async def test_extension_e2e_dialog_protection_oopif_child_sessions_and_private_
 
 
 async def _stop_with_unclosable_tab(
-    provider: LocalPlaywrightDesktopBrowser,
+    provider: _LocalPlaywrightDesktopBrowser,
     sim: SimulatedChromeExtension,
     target_id: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -539,15 +539,15 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
 
     route, route_websocket = AsyncMock(), AsyncMock(side_effect=install_websocket_route)
     page = cast("Page", Mock(route=route, route_web_socket=route_websocket))
-    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
+    provider = _LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
 
     async def join_installation() -> None:
         waiting.set()
-        await provider.install_page_route(page)
+        await provider._install_page_route(page)
 
     try:
         async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            first = tasks.create_task(provider.install_page_route(page))
+            first = tasks.create_task(provider._install_page_route(page))
             await installing.wait()
             second = tasks.create_task(join_installation())
             await waiting.wait()
@@ -573,7 +573,7 @@ async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(tmp_pat
     base_url = f"http://127.0.0.1:{port}"
     async with server, extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, sim, provider):
         await provider.execute("start", {})
-        context = await provider.primary_context()
+        context = await provider._primary_context()
         opener = await context.new_page()
         [opener_tab_id] = sim.attached_tab_ids
         popup_url = f"{base_url}/popup"
@@ -733,7 +733,7 @@ async def test_extension_e2e_active_peer_switching_and_failover_across_two_brows
         hub = BrowserExtensionHub(socket_path=sock_path)
         sim_a = SimulatedChromeExtension(port_a, sock_path, browser_name="Chrome", instance_id="sim-a")
         sim_b = SimulatedChromeExtension(port_b, sock_path, browser_name="Brave", instance_id="sim-b")
-        provider = LocalPlaywrightDesktopBrowser(
+        provider = _LocalPlaywrightDesktopBrowser(
             mode="extension",
             output_dir=tmp_path / "out",
             allow_loopback=True,
@@ -934,11 +934,11 @@ async def test_extension_relay_waits_for_cancelled_attach_before_legacy_detach_a
         with pytest.raises(ExtensionRPCError, match="no longer current"):
             await relay.attach_tab(8, before_send=lambda: None)
         if replies:
-            peer.resolve_response(sent["id"], {"result": {"tabId": 7, "targetInfo": {"targetId": "late"}}})
+            peer._resolve_response(sent["id"], {"result": {"tabId": 7, "targetInfo": {"targetId": "late"}}})
         detach = await calls.get()
         assert detach["method"] == "tabs.detachAll"
         assert 7 not in relay._tab_sessions
-        peer.resolve_response(detach["id"], {"result": {}})
+        peer._resolve_response(detach["id"], {"result": {}})
         await stop
 
 
@@ -2203,7 +2203,7 @@ async def test_explicit_read_rechecks_unbound_page_for_announced_tab(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Retry proof on a new read without a new Page event, and never publish a different tab's proof."""
-    provider = LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=1)
+    provider = _LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path, call_timeout_seconds=1)
     relay, _, session, calls = _make_fake_relay_with_announced_tab()
     relay._emit_attached(session)
     other = relay._register_tab_session(8, {"targetInfo": {"targetId": "other"}})
@@ -2282,7 +2282,7 @@ async def test_extension_relay_stop_only_closes_tabs_with_safe_worker(peer_versi
 
 async def _keep_tab_with_dialog_and_stop(
     sim: SimulatedChromeExtension,
-    provider: LocalPlaywrightDesktopBrowser,
+    provider: _LocalPlaywrightDesktopBrowser,
     target_id: str,
     chrome_tab_id: int,
 ) -> None:
@@ -2469,7 +2469,7 @@ async def test_shared_peer_relay_stop_closes_only_exclusive_agent_tabs() -> None
             # Chrome reports that tab 4 has since been kept by the user; 3 and 5 were user tabs.
             open_tabs.remove(params["tabId"])
             result = {"removedTabIds": [params["tabId"]]}
-        peer.resolve_response(sent["id"], {"result": result})
+        peer._resolve_response(sent["id"], {"result": result})
 
     writer.write.side_effect = respond
     first, second = (ExtensionCDPRelay(hub, peer, scoped_cleanup=True) for _ in range(2))
@@ -2512,7 +2512,7 @@ async def test_shared_peer_relay_stop_closes_exclusive_popup_descendants(sibling
         elif method == "tabs.detach" and params.get("closeAgentTab"):
             # Popup 4 was kept in Chrome after its attachment event.
             result = {"removedTabIds": [] if params["tabId"] == 4 else [params["tabId"]]}
-        peer.resolve_response(sent["id"], {"result": result})
+        peer._resolve_response(sent["id"], {"result": result})
 
     writer.write.side_effect = respond
     first, second = ExtensionCDPRelay(hub, peer), ExtensionCDPRelay(hub, peer)
@@ -2567,7 +2567,7 @@ async def test_scoped_relay_stop_does_not_close_tabs_left_by_an_earlier_relay() 
         elif method == "tabs.detachAll" and params["closeAgentTabs"]:
             result = {"removedTabIds": list(open_tabs)}
             open_tabs.clear()
-        peer.resolve_response(sent["id"], {"result": result})
+        peer._resolve_response(sent["id"], {"result": result})
 
     writer.write.side_effect = respond
     first = ExtensionCDPRelay(hub, peer, scoped_cleanup=True)

@@ -66,7 +66,7 @@ class _Workspace(Protocol):
 
 
 PRIMARY_SCREEN_APP_ID = "primary-screen"
-MAX_ACCESSIBILITY_ELEMENTS = 350
+_MAX_ACCESSIBILITY_ELEMENTS = 350
 MAX_RETAINED_STATES = 128
 STATE_TTL_SECONDS = 120.0
 _ELEMENT_REF_HEX_CHARS = 8
@@ -777,7 +777,7 @@ class _StoredMacState:
     child_window_id: int | None | _UnsetType = _UNSET
 
 
-class MacAccessibilityBackend:
+class _MacAccessibilityBackend:
     """macOS AXUIElement backend with exact app allowlisting and stale-state checks."""
 
     all_apps = False
@@ -965,7 +965,7 @@ class MacAccessibilityBackend:
                 raise AccessibilityError(msg)
             fresh_root_index = matching_indexes[0]
         self._remember_state(stored, replace_state_id=replace_state_id)
-        return filter_accessibility_state(
+        return _filter_accessibility_state(
             stored.public,
             interactive_only=interactive_only,
             query=query,
@@ -2753,7 +2753,7 @@ class MacAccessibilityBackend:
             )
             current_parent = parent_index
             if include:
-                if len(elements) >= MAX_ACCESSIBILITY_ELEMENTS:
+                if len(elements) >= _MAX_ACCESSIBILITY_ELEMENTS:
                     truncated = True
                     break
                 index = len(elements)
@@ -2872,7 +2872,7 @@ class MacAccessibilityBackend:
             reindex=lambda el, new_index, new_parent: replace(el, index=new_index, parent_index=new_parent),
             anchor_index=anchor_index,
             needed_slots=len(pending_nodes),
-            max_elements=MAX_ACCESSIBILITY_ELEMENTS,
+            max_elements=_MAX_ACCESSIBILITY_ELEMENTS,
         )
         for ref, node_ancestors, node_depth, meta, settable in pending_nodes:
             (
@@ -3310,7 +3310,7 @@ class MacAccessibilityBackend:
 
     @staticmethod
     def _require_element_enabled(stored: _StoredMacState, element_index: int) -> None:
-        MacAccessibilityBackend._validate_element_index(stored, element_index)
+        _MacAccessibilityBackend._validate_element_index(stored, element_index)
         if stored.public.elements[element_index].enabled is False:
             msg = f"Accessibility element {element_index} is disabled."
             raise AccessibilityError(msg)
@@ -3355,7 +3355,7 @@ class MacAccessibilityBackend:
             raise AccessibilityError(msg)
 
 
-class ScreenshotOnlyAccessibilityBackend:
+class _ScreenshotOnlyAccessibilityBackend:
     """Portable state binding for explicit primary-screen coordinate fallback."""
 
     all_apps = False
@@ -3668,10 +3668,10 @@ def create_accessibility_backend(
     """Create the native semantic backend or a state-bound pixel fallback."""
     if sys.platform == "darwin":
         try:
-            return MacAccessibilityBackend(allowed_app_ids, screen_size)
+            return _MacAccessibilityBackend(allowed_app_ids, screen_size)
         except ImportError:
-            return ScreenshotOnlyAccessibilityBackend(allowed_app_ids, screen_size)
-    return ScreenshotOnlyAccessibilityBackend(allowed_app_ids, screen_size)
+            return _ScreenshotOnlyAccessibilityBackend(allowed_app_ids, screen_size)
+    return _ScreenshotOnlyAccessibilityBackend(allowed_app_ids, screen_size)
 
 
 def _primary_screen_state(screen_size: tuple[int, int], *, state_id: str) -> AccessibilityState:
@@ -3735,7 +3735,7 @@ def _subtree_elements(
     return tuple(element for element in elements if element.index in included)
 
 
-def filter_accessibility_state(
+def _filter_accessibility_state(
     state: AccessibilityState,
     *,
     interactive_only: bool = False,
@@ -4098,7 +4098,6 @@ def _expected_menu_shortcut(keys: Sequence[str]) -> tuple[str, int] | None:
 
 __all__ = [
     "CHROMIUM_APP_IDS",
-    "MAX_ACCESSIBILITY_ELEMENTS",
     "MAX_RETAINED_STATES",
     "PRIMARY_SCREEN_APP_ID",
     "STATE_TTL_SECONDS",
@@ -4120,12 +4119,9 @@ __all__ = [
     "DesktopWindowInfo",
     "ElementActionTarget",
     "KeyboardTarget",
-    "MacAccessibilityBackend",
-    "ScreenshotOnlyAccessibilityBackend",
     "app_targetable",
     "create_accessibility_backend",
     "diff_accessibility_states",
-    "filter_accessibility_state",
     "matches_wait_condition",
     "rect_inside",
     "state_fingerprint",

@@ -37,7 +37,7 @@ STREAM_STALLED = "stream_stalled"
 # another route in a fallback chain can still answer.
 TLS_CERTIFICATE_ERROR = "tls_certificate_error"
 # The text of a safeguard refusal, which error runs store.
-MODEL_SAFEGUARD_REFUSAL_MESSAGE = "The model's safeguards refused the response"
+_MODEL_SAFEGUARD_REFUSAL_MESSAGE = "The model's safeguards refused the response"
 
 
 class ProviderError(Exception):
@@ -164,7 +164,7 @@ class ModelSafeguardRefusal(ProviderError):  # noqa: N818
                 f"The model's safeguards blocked the response ({provider_code}). "
                 "Choose a different model or revise the prompt, then try again."
                 if provider_code
-                else MODEL_SAFEGUARD_REFUSAL_MESSAGE
+                else _MODEL_SAFEGUARD_REFUSAL_MESSAGE
             )
         super().__init__(
             message,
@@ -209,7 +209,6 @@ __all__ = [
     "ENCRYPTED_REPLAY_REJECTED",
     "MALFORMED_TOOL_CALL",
     "MISSING_API_KEY",
-    "MODEL_SAFEGUARD_REFUSAL_MESSAGE",
     "QUOTA_EXHAUSTED",
     "SAFEGUARD_REFUSAL",
     "STREAM_STALLED",

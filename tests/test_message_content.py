@@ -1085,7 +1085,7 @@ class TestResolvedMessageExtraction:
 
         with (
             patch(
-                "mindroom.matrix.client_visible_messages.bundled_replacement_body",
+                "mindroom.matrix.client_visible_messages._bundled_replacement_body",
                 new=AsyncMock(return_value=None),
             ) as mock_bundled,
             patch(

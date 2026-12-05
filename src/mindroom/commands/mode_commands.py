@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["handle_mode_command"]
+
 
 def handle_mode_command(
     args_text: str,

@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.external_triggers.store import ExternalTriggerRecord
 
+__all__ = ["ExternalTriggerHeartbeatMonitor"]
+
 
 class ExternalTriggerHeartbeatMonitor:
     """Post one notice per quiet period to the currently authorized trigger target."""

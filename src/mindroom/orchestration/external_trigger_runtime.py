@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
 
+__all__ = ["ExternalTriggerRuntimeCoordinator"]
+
 
 @dataclass
 class ExternalTriggerRuntimeCoordinator:

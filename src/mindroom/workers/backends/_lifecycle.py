@@ -14,6 +14,19 @@ from weakref import WeakValueDictionary
 
 from mindroom.workers.models import WorkerHandle, WorkerSshEndpoint, WorkerStatus
 
+__all__ = [
+    "DEFAULT_IDLE_TIMEOUT_SECONDS",
+    "WorkerLifecycleState",
+    "WorkerLocks",
+    "initial_worker_lifecycle_state",
+    "mark_worker_failed",
+    "mark_worker_idle",
+    "mark_worker_ready",
+    "prepare_worker_ensure_lifecycle",
+    "touch_worker_lifecycle",
+    "worker_handle",
+]
+
 DEFAULT_IDLE_TIMEOUT_SECONDS = 1800.0
 
 

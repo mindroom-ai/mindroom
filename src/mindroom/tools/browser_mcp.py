@@ -17,6 +17,8 @@ from mindroom.worker_computer.mcp_catalog import browser_mcp_catalog
 if TYPE_CHECKING:
     from mindroom.custom_tools.browser_mcp import BrowserMCPTools
 
+__all__ = ["browser_mcp_tools"]
+
 
 @register_tool_with_metadata(
     name="browser_mcp",

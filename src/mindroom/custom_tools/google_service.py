@@ -27,6 +27,15 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = [
+    "GoogleApiToolkit",
+    "GoogleCloudToolkit",
+    "filter_google_tools",
+    "google_http_error_result",
+    "matches_google_function",
+    "visible_google_function_map",
+]
+
 logger = get_logger(__name__)
 
 _ClientT = TypeVar("_ClientT")

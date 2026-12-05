@@ -64,11 +64,11 @@ from mindroom.streaming import (
     StreamCompletion,
     StreamingDeliveryError,
     StreamingPresentation,
-    StreamingResponse,
     _DeliveryRequest,
     _drive_stream_delivery,
     _flush_phase_boundary_if_needed,
     _queue_delivery_request,
+    _StreamingResponse,
     build_restart_interrupted_body,
     clean_partial_reply_text,
     is_interrupted_partial_reply,
@@ -160,7 +160,7 @@ async def _noop_typing_indicator(*_args: object, **_kwargs: object) -> AsyncIter
     yield
 
 
-class _ImmediateStreamingResponse(StreamingResponse):
+class _ImmediateStreamingResponse(_StreamingResponse):
     """A streaming response that sends every update as soon as it arrives."""
 
     def __init__(self, **kwargs: object) -> None:
@@ -222,7 +222,7 @@ async def _finish_delivery(
 async def _consume_streaming_chunks_for_test(
     client: nio.AsyncClient,
     response_stream: AsyncIterator[object],
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
 ) -> None:
     delivery_queue: asyncio.Queue[_DeliveryRequest | None] = asyncio.Queue()
     delivery_task = asyncio.create_task(_drive_stream_delivery(client, streaming, delivery_queue))
@@ -269,7 +269,7 @@ def test_a_tool_trace_snapshot_never_drops_the_longer_trace(
 ) -> None:
     """A snapshot from another stream style keeps the longer trace, and a same-length one replaces it."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
         config=config,
@@ -292,7 +292,7 @@ async def test_dropped_optional_delivery_still_sends_latest_visible_text(tmp_pat
     mock_response.event_id = "$latest_visible_text"
     mock_client.room_send.return_value = mock_response
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
         config=config,
@@ -335,7 +335,7 @@ async def test_a_progress_edit_its_records_defer_is_skipped_not_failed(tmp_path:
     mock_client.room_send.return_value = mock_response
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
     records = FakeReplyRecords(progress_permissions=[ProgressPermission.DEFER, ProgressPermission.SEND])
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
         config=config,
@@ -650,7 +650,7 @@ class TestStreamingBehavior:
 
         # Create streaming response
         config = self.config
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=config,
@@ -712,7 +712,7 @@ class TestStreamingBehavior:
             return DeliveredMatrixEvent(event_id="$edit", content_sent=dict(new_content))
 
         mock_edit = AsyncMock(side_effect=delivered_edit)
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", "$thread_123", "$original_123"),
             config=self.config,
@@ -749,7 +749,7 @@ class TestStreamingBehavior:
     async def test_rate_limited_oversized_nonterminal_edit_resolves_capture_completion(self) -> None:
         """Skipping an oversized in-progress edit should still unblock capture waiters."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", "$thread_123", "$original_123"),
             config=self.config,
@@ -776,7 +776,7 @@ class TestStreamingBehavior:
 
     def test_streaming_update_interval_starts_fast_then_slows(self) -> None:
         """Test progressive throttling: frequent edits first, slower later."""
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -800,7 +800,7 @@ class TestStreamingBehavior:
 
     def test_streaming_char_threshold_starts_small_then_grows(self) -> None:
         """Character trigger should ramp from a low threshold to steady-state."""
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -824,7 +824,7 @@ class TestStreamingBehavior:
 
     def test_replacement_streaming_tracks_chars_since_last_update(self) -> None:
         """Replacement streams should still advance char-trigger counters."""
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             replaces_text=True,
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
@@ -841,7 +841,7 @@ class TestStreamingBehavior:
 
     def test_stream_started_at_not_set_before_first_send(self) -> None:
         """Test that stream_started_at is None until first _throttled_send."""
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -935,7 +935,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$stream_456"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -961,7 +961,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$stream_char_1"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -990,7 +990,7 @@ class TestStreamingBehavior:
             mock_response.event_id = "$stream_tool_1"
             mock_client.room_send.return_value = mock_response
 
-            streaming = StreamingResponse(
+            streaming = _StreamingResponse(
                 provenance=UNRESTRICTED_OUTPUT,
                 target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
                 config=self.config,
@@ -1036,7 +1036,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$stream_tool_gap_1"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1090,7 +1090,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = slow_room_send
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1153,7 +1153,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = slow_room_send
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1222,7 +1222,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = slow_room_send
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1290,7 +1290,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = room_send
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1347,7 +1347,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$tool_start_after_text"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1425,7 +1425,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = slow_room_send
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             replaces_text=replaces_text,
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
@@ -1478,7 +1478,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$tool_start_after_unsent_text"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1535,7 +1535,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = room_send
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1581,7 +1581,7 @@ class TestStreamingBehavior:
     async def test_idle_flush_fires_on_text_after_pause(self) -> None:
         """A long gap before the next text chunk should trigger an idle flush on that text event."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1621,7 +1621,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$stream_whitespace_1"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1660,7 +1660,7 @@ class TestStreamingBehavior:
     async def test_edits_that_land_behind_live_text_keep_the_throttle(self) -> None:
         """A stream that outruns every edit's round trip still gets throttled edits, not one per delta."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1704,7 +1704,7 @@ class TestStreamingBehavior:
         """A team snapshot that replaces the body during an edit counts in full toward the next edit."""
         mock_client = _make_matrix_client_mock()
         first_send_landed = asyncio.Event()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             replaces_text=True,
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
@@ -1767,7 +1767,7 @@ class TestStreamingBehavior:
             return mock_response
 
         mock_client.room_send.side_effect = room_send
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1819,7 +1819,7 @@ class TestStreamingBehavior:
     async def test_trace_only_change_during_an_edit_leaves_nothing_pending(self) -> None:
         """A tool-trace change with no new text, made while an edit is in flight, leaves no characters pending."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1866,7 +1866,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = room_send
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1926,7 +1926,7 @@ class TestStreamingBehavior:
         mock_response.__class__ = nio.RoomSendResponse
         mock_response.event_id = "$boundary_refresh_start"
         mock_client.room_send.return_value = mock_response
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1949,7 +1949,7 @@ class TestStreamingBehavior:
     async def test_idle_flush_followed_by_small_chunk_does_not_double_emit(self) -> None:
         """An idle flush should reset the idle baseline before the next small chunk arrives."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -1985,7 +1985,7 @@ class TestStreamingBehavior:
     async def test_idle_flush_does_not_fire_during_steady_streaming(self) -> None:
         """Small inter-delta gaps should not inflate edit cadence via the idle trigger."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2015,7 +2015,7 @@ class TestStreamingBehavior:
     async def test_idle_flush_triggers_after_delta_gap(self) -> None:
         """A single buffered chunk should flush once the idle gap exceeds max_idle."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2056,7 +2056,7 @@ class TestStreamingBehavior:
         async def deliver(_client: object, _room_id: str, content: dict[str, object]) -> DeliveredMatrixEvent:
             return DeliveredMatrixEvent(event_id="$final", content_sent=dict(content))
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2106,7 +2106,7 @@ class TestStreamingBehavior:
     async def test_idle_does_not_fire_below_min_char_interval(self) -> None:
         """Idle-triggered edits should still respect the anti-spam minimum interval floor."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2142,7 +2142,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$stream_progress_1"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2169,7 +2169,7 @@ class TestStreamingBehavior:
         """Hidden tool calls should keep an existing thinking message visibly alive."""
         mock_client = _make_matrix_client_mock()
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2210,7 +2210,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$cold_start_1"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2241,7 +2241,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$placeholder_progress_1"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -2362,7 +2362,7 @@ class TestStreamingBehavior:
             sent_messages.append((room_id, content))
             return DeliveredMatrixEvent(event_id="$stream_1", content_sent=dict(content))
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=target,
             config=self.config,
@@ -2542,7 +2542,7 @@ class TestStreamingBehavior:
 
         # Create streaming response
         config = self.config
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=config,
@@ -2938,7 +2938,7 @@ class TestStreamingBehavior:
             yield " world"
 
         with (
-            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
+            patch("mindroom.streaming._StreamingResponse", new=_ImmediateStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
             pytest.raises(StreamingDeliveryError, match="edit blew up") as exc_info,
         ):
@@ -2986,7 +2986,7 @@ class TestStreamingBehavior:
             stream_finished.set()
 
         with (
-            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
+            patch("mindroom.streaming._StreamingResponse", new=_ImmediateStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
             pytest.raises(StreamingDeliveryError, match="late edit blew up") as exc_info,
         ):
@@ -3029,7 +3029,7 @@ class TestStreamingBehavior:
 
         records = FakeReplyRecords()
         with (
-            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
+            patch("mindroom.streaming._StreamingResponse", new=_ImmediateStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
         ):
             outcome = await send_streaming_response(
@@ -3090,7 +3090,7 @@ class TestStreamingBehavior:
 
         records = FakeReplyRecords()
         with (
-            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
+            patch("mindroom.streaming._StreamingResponse", new=_ImmediateStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
         ):
             outcome = await send_streaming_response(
@@ -3133,7 +3133,7 @@ class TestStreamingBehavior:
             assert streaming.committed_presentation().acknowledged_body == body
             visible.append(body)
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123", room_mode=True),
             config=self.config,
@@ -3199,7 +3199,7 @@ class TestStreamingBehavior:
         """A boundary requesting capture of an empty buffer cannot strand the stream consumer."""
         client = _make_matrix_client_mock()
         records = FakeReplyRecords()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -3218,7 +3218,7 @@ class TestStreamingBehavior:
     async def test_drive_stream_delivery_preserves_oldest_prior_delta_at_for_idle_flush(self) -> None:
         """Merged requests must retain the oldest unsent delta so idle flush still fires."""
         mock_client = _make_matrix_client_mock()
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -3260,7 +3260,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$merged_force_refresh"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             replaces_text=True,
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
@@ -3306,7 +3306,7 @@ class TestStreamingBehavior:
         )
         recorded_force_flags: list[bool] = []
 
-        class RecordingStreamingResponse(StreamingResponse):
+        class RecordingStreamingResponse(_StreamingResponse):
             async def _send_or_edit_message(
                 self,
                 client: nio.AsyncClient,
@@ -3317,7 +3317,7 @@ class TestStreamingBehavior:
 
         async def pause_after_buffering_tool(
             _response_stream: AsyncIterator[object],
-            streaming: StreamingResponse,
+            streaming: _StreamingResponse,
             _progress_task: asyncio.Task[None] | None,
             _delivery_task: asyncio.Task[None] | None,
             _delivery_queue: asyncio.Queue[object | None],
@@ -3355,7 +3355,7 @@ class TestStreamingBehavior:
                 "mindroom.streaming._consume_stream_with_progress_supervision",
                 new=pause_after_buffering_tool,
             ),
-            patch("mindroom.streaming.StreamingResponse", new=RecordingStreamingResponse),
+            patch("mindroom.streaming._StreamingResponse", new=RecordingStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=edit),
         ):
             if flush_succeeds:
@@ -3478,7 +3478,7 @@ class TestStreamingBehavior:
             yield "hello"
 
         with (
-            patch("mindroom.streaming.StreamingResponse", new=_ImmediateStreamingResponse),
+            patch("mindroom.streaming._StreamingResponse", new=_ImmediateStreamingResponse),
             patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
         ):
             await send_streaming_response(
@@ -3566,7 +3566,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_123"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -3682,7 +3682,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_hidden_tools"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -3720,7 +3720,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_markdown"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -3763,7 +3763,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_visible_body"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -4008,7 +4008,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_same_worker"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -4048,7 +4048,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_two_workers"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -4083,7 +4083,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_retry"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -4131,7 +4131,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_failed_visible"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -4170,7 +4170,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_tool_start"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -4216,7 +4216,7 @@ class TestStreamingBehavior:
         mock_response.event_id = "$warmup_hidden_tool_start"
         mock_client.room_send.return_value = mock_response
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -4278,7 +4278,7 @@ class TestStreamingBehavior:
 
         mock_client.room_send.side_effect = room_send
 
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$original_123"),
             config=self.config,
@@ -4345,7 +4345,7 @@ class TestStreamingConfig:
     def test_streaming_config_defaults_match_hardcoded(self) -> None:
         """StreamingConfig defaults must match StreamingResponse dataclass field defaults."""
         sc = StreamingConfig()
-        sr = StreamingResponse.__dataclass_fields__
+        sr = _StreamingResponse.__dataclass_fields__
         assert sc.update_interval == sr["update_interval"].default
         assert sc.min_update_interval == sr["min_update_interval"].default
         assert sc.interval_ramp_seconds == sr["interval_ramp_seconds"].default
@@ -4373,14 +4373,14 @@ class TestStreamingConfig:
         async def empty_stream() -> AsyncIterator[str]:
             yield "hello"
 
-        captured: list[StreamingResponse] = []
+        captured: list[_StreamingResponse] = []
 
-        class CapturingStreamingResponse(StreamingResponse):
+        class CapturingStreamingResponse(_StreamingResponse):
             def __init__(self, **kwargs: object) -> None:
                 super().__init__(**kwargs)
                 captured.append(self)
 
-        with patch("mindroom.streaming.StreamingResponse", new=CapturingStreamingResponse):
+        with patch("mindroom.streaming._StreamingResponse", new=CapturingStreamingResponse):
             outcome = await send_streaming_response(
                 provenance=UNRESTRICTED_OUTPUT,
                 client=mock_client,
@@ -4453,10 +4453,10 @@ class TestStreamTransportStopsWithItsMembership:
         *,
         membership_is_current: bool,
         records: FakeReplyRecords | None = None,
-    ) -> StreamingResponse:
+    ) -> _StreamingResponse:
         """Return one stream already showing a message, under a live or ended membership."""
         config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=MessageTarget.resolve("!test:localhost", None, "$root"),
             config=config,
@@ -4669,7 +4669,7 @@ async def test_tool_markers_strip_to_clean_wire_body_without_blank_lines(
         for chunk in chunks:
             yield chunk
 
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
@@ -4706,7 +4706,7 @@ async def test_tool_markers_strip_to_clean_wire_body_without_blank_lines(
     assert [event["body_line"] for event in collected_wire["io.mindroom.tool_trace"]["events"]] == expected_body_line
     assert tool_markers_in_text(collected_wire) == collected_content
 
-    hidden = StreamingResponse(
+    hidden = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
@@ -4723,7 +4723,7 @@ async def test_tool_markers_strip_to_clean_wire_body_without_blank_lines(
 async def test_prose_boundary_is_preserved_in_streamed_and_collected_replies(tmp_path: Path) -> None:
     """A model-request boundary starts one new paragraph even if its first delta is only newlines."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
@@ -4747,7 +4747,7 @@ async def test_tool_marker_edge_cases_hidden_progress_replacement_and_teams(tmp_
     mock_client = _sending_client_mock()
 
     # 1. Leading hidden ToolStarted marks progress while accumulated_text stays empty.
-    hidden = StreamingResponse(
+    hidden = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
@@ -4779,7 +4779,7 @@ async def test_tool_marker_edge_cases_hidden_progress_replacement_and_teams(tmp_
 
     # 3. Replacement-mode snapshot quoting a pending marker inline still appends and completes the real marker line.
     inline_sentence = "What does 🔧 `read` [1] ⏳ mean?"
-    replacement = StreamingResponse(
+    replacement = _StreamingResponse(
         replaces_text=True,
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
@@ -4849,7 +4849,7 @@ async def test_marker_shaped_prose_joins_as_plain_text_however_its_deltas_split(
 ) -> None:
     """With no tool event between them, deltas that look like a marker join as they came, in every kind of reply."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
@@ -4901,7 +4901,7 @@ async def test_a_replacement_snapshot_holds_its_pending_call_as_one_marker_parag
 ) -> None:
     """A snapshot that only quotes its pending call's marker gets the call's own, which alone the completion marks."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    replacement = StreamingResponse(
+    replacement = _StreamingResponse(
         replaces_text=True,
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
@@ -4924,7 +4924,7 @@ async def test_a_replacement_snapshot_holds_its_pending_call_as_one_marker_parag
 def test_newlines_dropped_after_a_tool_call_do_not_count_as_received_text(tmp_path: Path) -> None:
     """Only appended characters count toward the next edit; an empty append still marks a presentation change."""
     config = bind_runtime_paths(Config(), test_runtime_paths(tmp_path))
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,
@@ -4961,7 +4961,7 @@ async def test_streaming_tool_calls_only_progress_edit_sends_thinking_placeholde
     mock_client.user_id = "@mindroom_code:localhost"
 
     pending_call = ToolExecution(tool_call_id="call-2", tool_name="shell", tool_args={"cmd": "pwd"}).call
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve("!room:localhost", None, "$src"),
         config=config,

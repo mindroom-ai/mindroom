@@ -30,11 +30,11 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
     from mindroom.llm.usage import MessageMetrics
 
-__all__ = ["CONNECTIVITY_ERROR_CODES", "connectivity_retry_stream"]
+__all__ = ["connectivity_retry_stream"]
 
 logger = get_logger(__name__)
 
-CONNECTIVITY_ERROR_CODES = frozenset({TRANSPORT_TIMEOUT, CONNECTION_ERROR, STREAM_STALLED})
+_CONNECTIVITY_ERROR_CODES = frozenset({TRANSPORT_TIMEOUT, CONNECTION_ERROR, STREAM_STALLED})
 _CONNECTIVITY_WAIT_LIMIT_SECONDS = 1800.0
 _MAX_RECONNECT_ATTEMPTS = 3
 _PROBE_TIMEOUT_SECONDS = 3.0
@@ -208,7 +208,7 @@ async def _connectivity_retry_stream(
         except ProviderUnavailable as error:
             if (
                 attempt.committed
-                or error.code not in CONNECTIVITY_ERROR_CODES
+                or error.code not in _CONNECTIVITY_ERROR_CODES
                 or reconnect_attempts >= _MAX_RECONNECT_ATTEMPTS
                 or await _probe_homeserver_reachable(runtime_paths) is not False
             ):

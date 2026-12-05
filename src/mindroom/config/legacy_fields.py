@@ -40,6 +40,28 @@ if TYPE_CHECKING:
         def matches_agent(self, agent_name: str) -> bool: ...
         def fixed_arguments_match(self, fixed_arguments: Mapping[str, Any]) -> str: ...
 
+
+__all__ = [
+    "RETIRED_AUTO_FLUSH_FIELDS",
+    "RETIRED_DEFAULTS_FIELDS",
+    "RETIRED_IDLE_SWEEP_FIELDS",
+    "RETIRED_MEMORY_FIELDS",
+    "RETIRED_PROMPT_NAMES",
+    "approval_rule_a_file_rename_escapes",
+    "drop_retired_fields",
+    "reject_legacy_agent_fields",
+    "reject_legacy_defaults_fields",
+    "rename_legacy_external_trigger_policy",
+    "rename_legacy_knowledge_reranker",
+    "retired_action_argument_approval_error",
+    "retired_builtin_approval_error",
+    "retired_consolidated_approval_error",
+    "retired_model_setting",
+    "retired_stored_tool_setting",
+    "retired_tool_message",
+    "retired_tool_override",
+]
+
 # LEGACY_COMPAT: Scalar knowledge_base agent configuration.
 # Legacy format: Agent config accepted scalar knowledge_base instead of knowledge_bases.
 # Last legacy release: v2026.2.32; replacement: v2026.2.33 removed the scalar field.

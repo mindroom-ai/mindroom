@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.hooks import MessageEnvelope
 
+__all__ = ["is_slack_project_turn", "mirror_reply_to_slack"]
+
 logger = get_logger(__name__)
 
 # The hook source of a project turn, as delivery writes it: the channel, then the thread's root `ts`.

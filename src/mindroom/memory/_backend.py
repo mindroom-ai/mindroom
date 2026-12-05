@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from ._shared import MemoryEntrypointContext, MemoryResult, MemorySearchOutcome
 
+__all__ = ["ResolvedMemoryBackend", "resolve_memory_backend"]
+
 
 class ResolvedMemoryBackend(Protocol):
     """One resolved storage backend behind the public memory facade.

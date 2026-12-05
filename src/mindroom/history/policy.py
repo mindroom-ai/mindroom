@@ -19,6 +19,13 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.models import CompactionConfig
 
+__all__ = [
+    "classify_compaction_decision",
+    "describe_compaction_unavailability",
+    "fork_input_limit_tokens",
+    "resolve_history_preparation_inputs",
+]
+
 
 def _compaction_input_budget(
     context_window: int,

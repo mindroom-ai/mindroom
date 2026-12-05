@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from mindroom.llm.messages import Message
     from mindroom.providers.session_prompt import Answer, PromptPart
 
+__all__ = ["plan_continuation", "rebuild_input"]
+
 
 def _image(image: Image, provider: str) -> tuple[str, str] | None:
     data = image.content

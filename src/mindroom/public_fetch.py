@@ -16,6 +16,15 @@ from mindroom.server_fetch_url import ServerFetchAsyncHTTPTransport, ServerFetch
 if TYPE_CHECKING:
     from collections.abc import Coroutine
 
+__all__ = [
+    "CONNECT_TIMEOUT_SECONDS",
+    "PublicFetchError",
+    "PublicFetchResult",
+    "fetch_public_url",
+    "fetch_public_url_sync",
+    "run_fetch_sync",
+]
+
 type _PublicFetchErrorCode = Literal[
     "url_not_allowed",
     "timeout",

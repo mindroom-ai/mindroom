@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["get_tool", "invoke_tool", "may_need_approval", "search_agents", "search_tools"]
+
 _MESSAGES: dict[GatewayErrorCode, str] = {
     GatewayErrorCode.CONNECTION_REQUIRED: "Connect this service to continue.",
     GatewayErrorCode.TOOL_NOT_FOUND: "This tool is not assigned to the selected agent.",

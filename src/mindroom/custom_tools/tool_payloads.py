@@ -10,6 +10,8 @@ from mindroom.tool_system.runtime_context import ToolRuntimeContext, get_tool_ru
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["custom_tool_payload", "tool_context_or_error"]
+
 
 def custom_tool_payload(
     tool_name: str,

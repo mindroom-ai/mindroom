@@ -39,6 +39,22 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
+__all__ = [
+    "EventSourceIgnoredReason",
+    "ExternalSourceAuthError",
+    "ExternalSourceBadRequestError",
+    "ExternalSourceReplayError",
+    "ExternalSourceUnavailableError",
+    "IgnoredExternalEvent",
+    "check_external_event_source_access",
+    "event_source_replay_store",
+    "fan_out_external_event",
+    "validate_subscription_against_source",
+    "verify_and_normalize_ed25519_event",
+    "verify_and_normalize_github_webhook",
+    "verify_and_normalize_hmac_webhook",
+]
+
 _MAX_GITHUB_DELIVERY_BYTES = 256
 _MAX_TITLE_CHARS = 500
 _MAX_SUMMARY_CHARS = 2000

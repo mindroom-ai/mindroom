@@ -40,6 +40,8 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
 
+__all__ = ["EntityFleet", "EntityFleetHooks", "EntityStartResults"]
+
 logger = get_logger(__name__)
 
 _DEFERRED_RESPONSE_DIAGNOSTIC_INTERVAL_SECONDS = 5.0

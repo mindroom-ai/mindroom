@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
     from mindroom.cancellation import TaskCancelSource
 
+__all__ = ["SpanRegistry", "send_stop_button"]
+
 logger = get_logger(__name__)
 
 

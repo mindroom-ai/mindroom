@@ -10,6 +10,19 @@ from mindroom.workers.models import WorkerMaintenanceResult
 if TYPE_CHECKING:
     from mindroom.workers.models import ProgressSink, WorkerHandle, WorkerLaunchConfig, WorkerSpec, WorkerStatus
 
+__all__ = [
+    "RetiringWorkerBackend",
+    "WorkerBackend",
+    "WorkerBackendDefaults",
+    "WorkerBackendError",
+    "WorkerStartTimeoutError",
+    "effective_idle_status",
+    "filter_and_sort_worker_handles",
+    "maintain_workers",
+    "mirrored_credential_services",
+    "worker_startup_timeout_seconds",
+]
+
 
 class WorkerBackendError(RuntimeError):
     """Raised when a worker backend cannot satisfy a request."""

@@ -29,7 +29,7 @@ from mindroom.shell import policy as shell_policy
 from mindroom.tool_jobs.approvals import ToolJobApproval
 from mindroom.tool_jobs.background_after import background_after_schema
 from mindroom.tool_jobs.control import JobControl, job_control_context
-from mindroom.tool_jobs.execution import approval_can_run_as_job, offered_definitions, project_definitions, wait_mode
+from mindroom.tool_jobs.execution import _project_definitions, approval_can_run_as_job, offered_definitions, wait_mode
 from mindroom.tool_jobs.instances import pin_background_tool_jobs
 from mindroom.tool_jobs.resources import execution_resources
 from mindroom.tool_jobs.results import encode_tool_result
@@ -252,7 +252,7 @@ def test_a_strict_definition_requires_the_wait_budget_and_a_declared_one_stays()
         strict=None,
     )
 
-    projected = project_definitions((strict, declared), {"strict": None, "declared": None})
+    projected = _project_definitions((strict, declared), {"strict": None, "declared": None})
 
     assert projected[0].parameters == {
         "type": "object",

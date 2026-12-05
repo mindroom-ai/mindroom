@@ -10,6 +10,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
 
+__all__ = ["thread_resolution_tools"]
+
 
 @register_tool_with_metadata(
     name="thread_resolution",

@@ -18,6 +18,18 @@ if TYPE_CHECKING:
     from mindroom.cli.setup_wizard import WizardIO
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "MatrixServerPreset",
+    "StarterMatrixSelection",
+    "custom_matrix_env_updates",
+    "ensure_kept_env_compatible",
+    "hosted_matrix_selection",
+    "is_self_hosted_placeholder",
+    "render_matrix_env_block",
+    "resolve_interactive_matrix_server",
+    "unconfigured_self_hosted_matrix_selection",
+]
+
 MatrixServerPreset = Literal["self-hosted", "mindroom.chat"]
 _MatrixAuthMethod = Literal["token", "shared_secret", "open", "provisioning"]
 _MenuChoice = Literal["mindroom.chat", "custom"]

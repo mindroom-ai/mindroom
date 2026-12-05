@@ -104,6 +104,17 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
     from mindroom.timing import DispatchPipelineTiming
 
+__all__ = [
+    "PreparedScopeHistory",
+    "compact_scope_now",
+    "finalize_history_preparation",
+    "history_budget_for_runs",
+    "note_prepared_history_timing",
+    "prepare_scope_history",
+    "run_scope_compaction_with_lifecycle",
+    "scope_fork_from_warm_frame",
+    "try_tier1_prune",
+]
 
 logger = get_logger(__name__)
 

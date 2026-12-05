@@ -18,6 +18,8 @@ from mindroom.api.report_headers import set_report_headers
 from mindroom.origins import connections_sign_in_page, deployment_origin, published_reports_require_sign_in
 from mindroom.report_publishing.store import PUBLIC_REPORT_SLUG_RE, ReportPublishingError, ReportPublishingStore
 
+__all__ = ["public_report", "public_report_asset", "public_report_index", "public_router", "sign_in_landing"]
+
 public_router = APIRouter(tags=["report-publishing"])
 
 # A link is the only key to a report in the open mode, so it must not travel in a referrer or reach a search index.

@@ -29,6 +29,24 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "PendingInvitation",
+    "SharedDirectory",
+    "SharedDirectoryError",
+    "accept_shared_directory_invitation",
+    "add_shared_directory_member",
+    "create_shared_directory",
+    "decline_shared_directory_invitation",
+    "delete_shared_directory",
+    "invite_pending_shared_directory_member",
+    "is_shareable_agent",
+    "load_shared_directories",
+    "pending_shared_directory_invitations",
+    "remove_shared_directory_member",
+    "shared_directory_access",
+    "shared_directory_relative_path",
+]
+
 _LEDGER_FILENAME = "shared_directories.json"
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ledger_lock = threading.Lock()

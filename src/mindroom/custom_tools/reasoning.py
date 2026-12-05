@@ -15,6 +15,8 @@ from mindroom.tool_system.invocation import current_tool_call
 if TYPE_CHECKING:
     from collections.abc import Collection
 
+__all__ = ["ReasoningTools"]
+
 logger = get_logger(__name__)
 
 _DEFAULT_RUN_ID = "default"

@@ -13,6 +13,8 @@ from mindroom.tool_system.runtime_context import append_tool_runtime_attachment_
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolValue
 
+__all__ = ["finalize_tool_media"]
+
 
 def _ready_receipt(result: ToolValue) -> dict[str, Any] | None:
     """Return the JSON receipt of a ready image view, or None when ``result`` is not one."""

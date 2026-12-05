@@ -32,6 +32,14 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "claim_vocabulary_check",
+    "format_tag_vocabulary_for_description",
+    "format_tag_vocabulary_with_counts",
+    "load_tag_vocabulary_snapshot",
+    "maybe_rebuild_tag_vocabulary",
+]
+
 logger = get_logger(__name__)
 
 _VOCABULARY_DESCRIPTION_TAG_LIMIT = 20

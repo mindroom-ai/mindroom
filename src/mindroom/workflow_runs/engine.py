@@ -64,6 +64,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.store import WorkflowRunStore
 
+__all__ = ["ResumeAccess", "WorkflowEngine"]
+
 logger = get_logger(__name__)
 
 # How many failed calls the first line of a report names; `workflow_read(action="get", ...)` lists them all.

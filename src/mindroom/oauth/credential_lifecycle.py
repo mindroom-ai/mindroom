@@ -48,6 +48,40 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthClientConfig, OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "OAuthCredentialConflictError",
+    "OAuthCredentialContext",
+    "OAuthCredentialsRefreshResult",
+    "OAuthCredentialsSnapshot",
+    "OAuthCredentialsStatus",
+    "OAuthGroupConnectResult",
+    "OAuthGroupMember",
+    "OAuthGroupSkipReason",
+    "exchange_and_store_oauth_credentials",
+    "exchange_and_store_oauth_group_credentials",
+    "load_oauth_credentials_snapshot",
+    "load_oauth_credentials_snapshot_sync",
+    "load_oauth_credentials_status",
+    "load_oauth_reset_connection_generation",
+    "oauth_account_label",
+    "oauth_credential_generation",
+    "oauth_credentials_have_required_scopes",
+    "oauth_credentials_have_scopes",
+    "oauth_credentials_match_client_id",
+    "oauth_credentials_satisfy_identity_policy",
+    "oauth_credentials_usable",
+    "oauth_credentials_worker_target",
+    "oauth_reset_operation_result",
+    "oauth_verified_claim",
+    "refresh_oauth_credentials",
+    "refresh_oauth_credentials_blocking",
+    "refresh_oauth_credentials_sync",
+    "refresh_oauth_credentials_with_result",
+    "reset_oauth_credentials",
+    "reset_oauth_credentials_blocking",
+    "resolve_oauth_credential_context",
+]
+
 _OAUTH_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS = 60
 _OAUTH_REFRESH_FAILED_MESSAGE = "OAuth credential refresh failed"
 _OAUTH_TRANSACTION_REENTRY_MESSAGE = "OAuth provider adapters cannot re-enter the credential lifecycle"

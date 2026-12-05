@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 # ``PromptSpec.markdown`` decides whether the prompt states the Markdown output format (``PromptSpec.markdown_format``).
 MARKDOWN_OUTPUT_FORMAT = "Your replies are shown as Markdown, so format them with Markdown where it helps the reader."
-MATRIX_MARKDOWN_OUTPUT_FORMAT = (
+_MATRIX_MARKDOWN_OUTPUT_FORMAT = (
     f"{MARKDOWN_OUTPUT_FORMAT}\n"
     "- Single newlines break lines; add a language tag to fenced code blocks; supports GFM tables, Mermaid fences "
     "(```mermaid), GitHub callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`), "
@@ -33,7 +33,7 @@ MATRIX_MARKDOWN_OUTPUT_FORMAT = (
     "(optional `?via=server`).\n"
     "- External image URLs (`![](https://...)`) are not rendered; link to them with [label](url) or <url> instead."
 )
-MATRIX_TOOL_FOLDING_FORMAT = (
+_MATRIX_TOOL_FOLDING_FORMAT = (
     "- MindRoom Chat collapses earlier text and tool calls up through your last tool call once your reply finishes; "
     "write a self-contained final answer after your last tool call."
 )
@@ -42,8 +42,8 @@ MATRIX_TOOL_FOLDING_FORMAT = (
 def matrix_markdown_output_format(*, has_tools: bool) -> str:
     """Return Matrix Markdown formatting rules, adding the tool-folding rule only when tools are offered."""
     if not has_tools:
-        return MATRIX_MARKDOWN_OUTPUT_FORMAT
-    return f"{MATRIX_MARKDOWN_OUTPUT_FORMAT}\n{MATRIX_TOOL_FOLDING_FORMAT}"
+        return _MATRIX_MARKDOWN_OUTPUT_FORMAT
+    return f"{_MATRIX_MARKDOWN_OUTPUT_FORMAT}\n{_MATRIX_TOOL_FOLDING_FORMAT}"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -53,7 +53,7 @@ class PromptSpec:
     ``persona`` is an authored prompt that leads the stable part in place of the agent's identity.
     ``role`` fills ``<your_role>``: an agent's identity, runtime facts, preloaded files, and authored role (only the
     runtime facts under a persona), or a team's identity.
-    ``markdown`` states ``markdown_format`` right after the role (``MATRIX_MARKDOWN_OUTPUT_FORMAT`` for Matrix turns,
+    ``markdown`` states ``markdown_format`` right after the role (``_MATRIX_MARKDOWN_OUTPUT_FORMAT`` for Matrix turns,
     ``MARKDOWN_OUTPUT_FORMAT`` outside Matrix): an agent and a team leader set ``markdown`` from the ``markdown``
     setting, and a voice call, realtime or cascaded, turns it off (``matrix_rtc.call_tools._spoken``), since a call
     speaks its replies.
@@ -73,7 +73,7 @@ class PromptSpec:
     turn_context: str | None = None
 
 
-def render_instructions(instructions: Sequence[str]) -> str:
+def _render_instructions(instructions: Sequence[str]) -> str:
     """Render an instruction list as one system-prompt section.
 
     A single instruction stays verbatim; single-line instructions become ``- `` bullets; a multi-line instruction
@@ -105,7 +105,7 @@ def render_system_messages(spec: PromptSpec) -> tuple[Message, ...]:
             spec.persona,
             f"<your_role>\n{spec.role.strip()}\n</your_role>" if spec.role and spec.role.strip() else None,
             spec.markdown_format if spec.markdown else None,
-            render_instructions(spec.instructions) if spec.instructions else None,
+            _render_instructions(spec.instructions) if spec.instructions else None,
             *spec.tool_instructions,
             spec.skills_block,
             spec.knowledge_block,
@@ -117,11 +117,8 @@ def render_system_messages(spec: PromptSpec) -> tuple[Message, ...]:
 
 __all__ = [
     "MARKDOWN_OUTPUT_FORMAT",
-    "MATRIX_MARKDOWN_OUTPUT_FORMAT",
-    "MATRIX_TOOL_FOLDING_FORMAT",
     "PromptSpec",
     "join_sections",
     "matrix_markdown_output_format",
-    "render_instructions",
     "render_system_messages",
 ]

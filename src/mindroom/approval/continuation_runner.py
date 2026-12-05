@@ -168,6 +168,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.events import ToolTraceEntry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["ApprovalContinuationRunner"]
+
 # The note a settled failure shows below its reply; an error's carries its reason.
 _FAILURE_NOTES = {
     ApprovalFailureKind.USER_STOP: NoteKind.CANCELLED,

@@ -23,6 +23,8 @@ from mindroom.turn_restrictions import TurnRestrictions
 if TYPE_CHECKING:
     from mindroom.commands.parsing import Command
 
+__all__ = ["IngressFacts", "RunIdentity", "command_for", "is_voice_echo", "source_disposition_for"]
+
 _USER_RELAY_SOURCE_KINDS: frozenset[str] = frozenset({TRUSTED_INTERNAL_RELAY_SOURCE_KIND, VOICE_SOURCE_KIND})
 _AUTHORED_SOURCE_KINDS = {
     MESSAGE_SOURCE_KIND,

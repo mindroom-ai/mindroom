@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.indexing_config import IndexingSettings
     from mindroom.knowledge.read_protocol import SearchHit
 
+__all__ = ["PublishedIndexReader"]
+
 #: A search's whole budget: embedding the query, waiting for the collection, and ranking it.
 _SEARCH_TIMEOUT_SECONDS = 30.0
 #: Searches wait on collection locks and load matrices here, never in the event loop's shared default executor.

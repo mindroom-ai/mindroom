@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.response_turn import ResponseTurnContext
 
+__all__ = ["room_activity_context_message"]
+
 logger = get_logger(__name__)
 _MINUTE_MS = 60_000
 # The newest messages of the window one note counts; a busier window leaves its oldest uncounted.

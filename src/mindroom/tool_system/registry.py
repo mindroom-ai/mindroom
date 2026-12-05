@@ -20,6 +20,21 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.authoring import Toolkit
 
+__all__ = [
+    "CANDIDATE_PLUGIN_MODULE_PREFIX",
+    "PLUGIN_MODULE_PREFIX",
+    "ToolMetadataValidationError",
+    "ToolRegistry",
+    "ToolkitGrants",
+    "builtin_tool_registry",
+    "compose_tool_registry",
+    "factory_origin",
+    "plugin_load_active",
+    "plugin_module_registrations",
+    "record_plugin_root",
+    "register_tool",
+]
+
 logger = get_logger(__name__)
 
 # Canonical plugin modules, and the modules config validation executes for a candidate config.

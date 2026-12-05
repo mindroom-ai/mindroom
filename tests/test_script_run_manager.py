@@ -63,7 +63,7 @@ from mindroom.workers.models import (
     WorkerHandle,
     WorkerSpec,
 )
-from mindroom.workers.runtime import build_worker_launch_config
+from mindroom.workers.runtime import _build_worker_launch_config
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import (
     SETTLE_TIMEOUT_SECONDS,
@@ -540,7 +540,7 @@ async def test_a_launch_admitted_after_a_reload_binds_the_reloaded_authority(
     def derive_launch(_paths: object) -> object:
         # Deriving a launch can build the tool validation snapshot, which must not hold up the event loop.
         derived_on.append(threading.get_ident())
-        return build_worker_launch_config(applied["config"], tool_validation_snapshot={})
+        return _build_worker_launch_config(applied["config"], tool_validation_snapshot={})
 
     monkeypatch.setattr(manager_module.ScriptRunManager, "_admit_launch", admit_after_a_reload)
     monkeypatch.setattr(manager_module, "current_worker_launch_config", derive_launch)

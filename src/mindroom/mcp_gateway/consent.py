@@ -5,6 +5,8 @@ from __future__ import annotations
 from html import escape
 from urllib.parse import urlsplit
 
+__all__ = ["render_consent_error_page", "render_consent_page"]
+
 _HEAD = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect to MindRoom</title>
 <style>body{font:16px system-ui;background:#f7f8fa;color:#17212b;margin:0;padding:8vh 24px}main{max-width:560px;margin:auto;padding:32px;background:white;border-radius:16px;box-shadow:0 4px 24px #0001}button{font:inherit;padding:10px 20px;margin:12px 12px 0 0;cursor:pointer}p{line-height:1.6}small{overflow-wrap:anywhere}</style></head>"""
 

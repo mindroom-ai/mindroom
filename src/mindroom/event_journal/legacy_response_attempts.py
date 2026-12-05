@@ -12,6 +12,8 @@ if TYPE_CHECKING:
     from .backend import Transaction
     from .upgrades import SchemaInspector
 
+__all__ = ["upgrade_continuation_identity"]
+
 # LEGACY_COMPAT: Approval continuations an earlier release left pending.
 # Legacy format: approval_continuations without a span_id column, keeping their entity in an entity_name column and
 # their pending sources in approval_continuation_sources; v2026.9.138 through v2026.10.227 also kept their reply's

@@ -51,6 +51,19 @@ if TYPE_CHECKING:
     from mindroom.personal_room_lifecycle import PersonalRoomLifecycle
     from mindroom.runtime_protocols import OrchestratorRuntime
 
+__all__ = [
+    "StewardDuties",
+    "StewardDutiesDeps",
+    "moderator_rights_message",
+    "put_room_state_as_steward",
+    "reconcile_held_room_states",
+    "republish_thread_mode_as_steward",
+    "room_state_response_as_steward",
+    "runs_room_hooks",
+    "setting_write_failure_message",
+    "steward_may_write_state",
+]
+
 
 def moderator_rights_message(feature: str) -> str:
     """Return what an agent answers when a person's room refuses the state write a feature needs."""

@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.delegation.lifecycle import ChildRunObservation
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["SubagentParentTools"]
+
 
 class SubagentParentTools(Toolkit):
     """Notify the parent without using the inherited Matrix conversation."""

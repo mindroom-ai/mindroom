@@ -54,6 +54,8 @@ if TYPE_CHECKING:
     from mindroom.slack.event_source import SlackEventSource
     from mindroom.slack.turns import DeliveryResult
 
+__all__ = ["SlackRuntime", "deliver_slack_event", "retry_slack_event"]
+
 logger = get_logger(__name__)
 
 _NOTICE_SECONDS = 86_400

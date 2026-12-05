@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["LOCAL_HOOK_PLUGIN_NAME", "plugin_state_root", "validate_plugin_name"]
+
 _PLUGIN_NAME_PATTERN = re.compile(r"^[a-z0-9_-]+$")
 LOCAL_HOOK_PLUGIN_NAME = "__headless__"
 

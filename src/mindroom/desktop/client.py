@@ -109,7 +109,7 @@ class DeviceCapabilities:
     recorded_at: float = 0.0
 
 
-class DeviceCapabilitiesCache:
+class _DeviceCapabilitiesCache:
     """Bounded per-device capability cache refreshed on status replies and skew rejections."""
 
     def __init__(
@@ -148,7 +148,7 @@ class DeviceCapabilitiesCache:
         self._entries.move_to_end(target)
         return stamped
 
-    def update_from_status(
+    def _update_from_status(
         self,
         target: PinnedMatrixDevice,
         status_result: Mapping[str, object],
@@ -244,7 +244,7 @@ class DesktopResponseRouter:
         self._client_ref = weakref.ref(client)
         self._pending: dict[str, _PendingDesktopResponse] = {}
         self._send_locks: dict[PinnedMatrixDevice, asyncio.Lock] = {}
-        self.capabilities = DeviceCapabilitiesCache()
+        self.capabilities = _DeviceCapabilitiesCache()
         self._browser_parallel: OrderedDict[PinnedMatrixDevice, float] = OrderedDict()
         self._browser_stable: OrderedDict[_BrowserCaller, tuple[bool, float]] = OrderedDict()
         self._browser_probes: weakref.WeakValueDictionary[_BrowserCaller, asyncio.Lock] = weakref.WeakValueDictionary()
@@ -276,7 +276,7 @@ class DesktopResponseRouter:
         if response.ok and response.result.get("action_outcome") == "unknown":
             return  # A journal receipt is not a capability observation.
         if command.action == "status" and response.ok:
-            self.capabilities.update_from_status(target, response.result)
+            self.capabilities._update_from_status(target, response.result)
             bridge = response.result.get("bridge")
             self._record_browser_parallel(target, bridge.get("browser") if isinstance(bridge, dict) else None)
             return
@@ -458,6 +458,5 @@ __all__ = [
     "DesktopRequestError",
     "DesktopResponseRouter",
     "DeviceCapabilities",
-    "DeviceCapabilitiesCache",
     "desktop_response_router",
 ]

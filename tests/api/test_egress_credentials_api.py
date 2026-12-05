@@ -52,7 +52,7 @@ from mindroom.egress_broker.user_services import (
 from mindroom.oauth import credential_store as oauth_credential_store
 from mindroom.oauth import github as github_oauth
 from mindroom.oauth import registry as oauth_registry
-from mindroom.oauth.github import LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
+from mindroom.oauth.github import _LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
 from mindroom.oauth.providers import OAuthProvider
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, resolve_worker_target
 from tests.api.conftest import (
@@ -1285,7 +1285,7 @@ def _use_real_github_provider(
     monkeypatch.setattr(
         github_oauth,
         "_login_lookup_client",
-        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=LOGIN_LOOKUP_TIMEOUT_SECONDS),
+        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=_LOGIN_LOOKUP_TIMEOUT_SECONDS),
     )
     return lookups
 
@@ -3352,6 +3352,14 @@ def test_an_add_of_any_stored_name_is_a_412_before_anything_changes(
 
 
 # --- Inactive entries ---
+
+
+def test_inactive_reason_keeps_its_openapi_component_name() -> None:
+    """Preserve the public schema name of the reason an entry is inactive."""
+    schemas = main.app.openapi()["components"]["schemas"]
+    assert "InactiveReason" in schemas
+    assert "_InactiveReason" not in schemas
+    assert schemas["InactiveUserService"]["properties"]["reason"]["$ref"] == "#/components/schemas/InactiveReason"
 
 
 def test_active_services_are_not_listed_as_inactive(egress_portal: dict[str, Any]) -> None:

@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.microsoft_graph import GraphSession
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MicrosoftSharePointTools"]
+
 _TOOL_NAME = "microsoft_sharepoint"
 _MAX_ITEMS = 50
 # Up to 50 items come back into the conversation at once, so one text value stays short.

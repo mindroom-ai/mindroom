@@ -33,6 +33,8 @@ if TYPE_CHECKING:
     from mindroom.terminal.client import TerminalStream, WorkerTerminals
     from mindroom.terminal.session import TerminalInfo
 
+__all__ = ["close_terminal", "list_terminals", "open_terminal", "router", "terminal_stream"]
+
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["terminals"])
 
 _NO_TERMINALS = "This agent has no terminals."

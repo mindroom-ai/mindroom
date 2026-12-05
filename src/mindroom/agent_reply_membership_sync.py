@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["AgentReplyMembershipSync"]
+
 _REFRESH_BACKOFF_INITIAL_SECONDS = 5.0
 _REFRESH_BACKOFF_MAX_SECONDS = 300.0
 

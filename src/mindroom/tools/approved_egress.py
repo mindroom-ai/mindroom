@@ -48,6 +48,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["approved_egress_tools"]
+
 _DEFAULT_MAX_TTL_SECONDS = 6 * 60 * 60
 _DEFAULT_POLICY_API_URL = "http://mindroom-egress-proxy:8080"
 _MAX_ALLOWLIST_ENTRIES_IN_TOOL_DESCRIPTION = 80

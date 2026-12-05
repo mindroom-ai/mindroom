@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.history_visibility import RoomHistory
     from mindroom.matrix.room_reconciliation import RoomStateSnapshot
 
+__all__ = ["bind_room_members", "unbind_room_members"]
+
 _LOOKUP_FAILED = "Room membership lookup failed; try again."
 _STATE_READ_FAILED = "Room state read failed; try again."
 _DIRECT_LOOKUP_FAILED = "Direct message lookup failed; try again."

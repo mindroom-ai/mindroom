@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mindroom.egress_broker.secrets import SecretRequest, SecretResult
     from mindroom.github_app_auth import GitHubAppTokenProvider
 
-__all__ = ["GITHUB_APP_PERMISSIONS", "github_app_secret", "request_repository"]
+__all__ = ["github_app_secret"]
 
 logger = get_logger(__name__)
 
@@ -34,7 +34,7 @@ logger = get_logger(__name__)
 # CI results, including the Actions run behind each check, which need `checks`, `statuses`, and `actions`. GitHub adds
 # metadata read to every token anyway.
 _CI_RESULTS = {"checks": "read", "statuses": "read", "actions": "read"}
-GITHUB_APP_PERMISSIONS: Mapping[GitHubRepositoryAccess, Mapping[str, str]] = MappingProxyType(
+_GITHUB_APP_PERMISSIONS: Mapping[GitHubRepositoryAccess, Mapping[str, str]] = MappingProxyType(
     {
         "read": MappingProxyType(
             {"contents": "read", "metadata": "read", "issues": "read", "pull_requests": "read", **_CI_RESULTS},
@@ -52,7 +52,7 @@ _GIT_HOST = "github.com"
 _GIT_HOST_ATTACHMENTS = "user-attachments"
 
 
-def request_repository(host: str, path: str) -> str | None:
+def _request_repository(host: str, path: str) -> str | None:
     """Return the `owner/repository` a GitHub request's path names, or None for one that names none.
 
     Such paths are `/repos/<owner>/<repository>/...` on the API and upload hosts and `/<owner>/<repository>[.git]/...`
@@ -96,7 +96,7 @@ async def github_app_secret(
     and the `read` token every listed repository. GitHub refuses a token every repository it does not cover, which
     stays the boundary for requests whose repository the path does not name.
     """
-    access = _token_scope(app, request_repository(request.host, request.path))
+    access = _token_scope(app, _request_repository(request.host, request.path))
     if isinstance(access, SecretRepositoryNotAllowed):
         return access
     credentials = await asyncio.to_thread(load_github_app_credentials, credentials_manager, app)
@@ -111,7 +111,7 @@ async def github_app_secret(
             credentials,
             owner=owner,
             repositories=repositories,
-            permissions=GITHUB_APP_PERMISSIONS[access],
+            permissions=_GITHUB_APP_PERMISSIONS[access],
         )
     except (ValueError, RuntimeError, httpx.HTTPError) as exc:
         # The provider's messages name the installation and HTTP status, never a key, token, or response body.

@@ -63,9 +63,6 @@ __all__ = [
     "docker_primary_runtime_paths",
     "docker_workers_root",
     "normalize_docker_name_prefix",
-    "validate_docker_endpoint_host",
-    "validate_docker_extra_labels",
-    "validate_docker_mount_layout",
 ]
 
 _DEFAULT_READY_TIMEOUT_SECONDS = 60.0
@@ -130,7 +127,7 @@ _DOCKER_RESERVED_LABEL_NAMES = frozenset(
 )
 
 
-def validate_docker_extra_labels(extra_labels: Mapping[str, str]) -> None:
+def _validate_docker_extra_labels(extra_labels: Mapping[str, str]) -> None:
     """Reject extra labels that would override backend-owned Docker metadata."""
     invalid_names = sorted(name for name in extra_labels if name in _DOCKER_RESERVED_LABEL_NAMES)
     if not invalid_names:
@@ -140,7 +137,7 @@ def validate_docker_extra_labels(extra_labels: Mapping[str, str]) -> None:
     raise WorkerBackendError(msg)
 
 
-def validate_docker_mount_layout(*, storage_mount_path: str, config_path: str) -> None:
+def _validate_docker_mount_layout(*, storage_mount_path: str, config_path: str) -> None:
     """Reject projected-config mount layouts that overlap the writable worker state root."""
     storage_root = PurePosixPath(storage_mount_path)
     config_dir = PurePosixPath(config_path).parent
@@ -152,7 +149,7 @@ def validate_docker_mount_layout(*, storage_mount_path: str, config_path: str) -
         raise WorkerBackendError(msg)
 
 
-def validate_docker_endpoint_host(*, endpoint_host: str) -> None:
+def _validate_docker_endpoint_host(*, endpoint_host: str) -> None:
     """Reject unusable endpoint hosts for worker health checks and returned handles."""
     if endpoint_host != "0.0.0.0":  # noqa: S104 - explicit wildcard bind host validation
         return
@@ -251,12 +248,12 @@ class DockerWorkerBackendConfig:
                     f"If overriding {_USER_ENV}, ensure the non-root worker user can access its bind mounts."
                 )
                 raise WorkerBackendError(msg)
-        validate_docker_extra_labels(self.extra_labels)
-        validate_docker_mount_layout(
+        _validate_docker_extra_labels(self.extra_labels)
+        _validate_docker_mount_layout(
             storage_mount_path=self.storage_mount_path,
             config_path=self.config_path,
         )
-        validate_docker_endpoint_host(endpoint_host=self.endpoint_host)
+        _validate_docker_endpoint_host(endpoint_host=self.endpoint_host)
 
     def validate_runtime_security(self, runtime_paths: RuntimePaths) -> None:
         """Require a compatible pool policy when Computer is enabled."""

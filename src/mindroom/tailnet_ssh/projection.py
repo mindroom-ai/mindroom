@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
     from mindroom.tailnet_ssh.store import Link
 
+__all__ = ["write_projection"]
+
 _SSHD_CONFIG = b"""Port 2222
 PidFile none
 UsePAM no

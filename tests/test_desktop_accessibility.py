@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 from mindroom.desktop.accessibility import (
-    MAX_ACCESSIBILITY_ELEMENTS,
+    _MAX_ACCESSIBILITY_ELEMENTS,
     PRIMARY_SCREEN_APP_ID,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityCapture,
@@ -29,9 +29,9 @@ from mindroom.desktop.accessibility import (
     DesktopWindowInfo,
     ElementActionTarget,
     KeyboardTarget,
-    MacAccessibilityBackend,
-    ScreenshotOnlyAccessibilityBackend,
     _element_signature,
+    _MacAccessibilityBackend,
+    _ScreenshotOnlyAccessibilityBackend,
     diff_accessibility_states,
     matches_wait_condition,
     state_fingerprint,
@@ -296,11 +296,11 @@ class FakeMacServices:
         return 0
 
 
-def _fake_mac_backend() -> tuple[MacAccessibilityBackend, FakeMacServices, FakeWorkspace]:
+def _fake_mac_backend() -> tuple[_MacAccessibilityBackend, FakeMacServices, FakeWorkspace]:
     application = FakeRunningApplication()
     services = FakeMacServices()
     workspace = FakeWorkspace(application)
-    backend = object.__new__(MacAccessibilityBackend)
+    backend = object.__new__(_MacAccessibilityBackend)
     backend._allowed_app_ids = frozenset({"com.example.Editor"})
     backend._screen_size = lambda: (1920, 1080)
     backend._services = services
@@ -527,7 +527,7 @@ def test_mac_tree_uses_visible_rows_for_outline() -> None:
 def test_mac_truncated_state_skips_costly_stabilization() -> None:
     """A bounded partial tree remains usable without repeatedly walking a very large app."""
     backend, services, _ = _fake_mac_backend()
-    children = UserList([f"button-{index}" for index in range(MAX_ACCESSIBILITY_ELEMENTS)])
+    children = UserList([f"button-{index}" for index in range(_MAX_ACCESSIBILITY_ELEMENTS)])
     services.attributes["window-1"]["children"] = children
     for child in children:
         services.attributes[child] = {"role": "AXButton", "title": child}
@@ -536,7 +536,7 @@ def test_mac_truncated_state_skips_costly_stabilization() -> None:
 
     assert state.truncated
     assert state.to_result()["stability"] == "truncated"
-    assert len(state.elements) == MAX_ACCESSIBILITY_ELEMENTS
+    assert len(state.elements) == _MAX_ACCESSIBILITY_ELEMENTS
     assert services.collection_count == 1
     target = next(element for element in state.elements if element.name == "button-0")
     services.attributes["button-0"]["title"] = "changed"
@@ -1056,7 +1056,7 @@ def test_all_apps_backend_lists_and_admits_every_running_app_but_mindroom() -> N
 
 def test_screenshot_only_backend_reaches_the_primary_screen_only_while_all_apps_is_set() -> None:
     """Portable pixel mode gains the primary screen, and no semantic app, from computer scope."""
-    backend = ScreenshotOnlyAccessibilityBackend(frozenset({"com.example.Editor"}), lambda: (1920, 1080))
+    backend = _ScreenshotOnlyAccessibilityBackend(frozenset({"com.example.Editor"}), lambda: (1920, 1080))
 
     with pytest.raises(AccessibilityError, match="allowlist"):
         backend.get_app_state(PRIMARY_SCREEN_APP_ID)
@@ -1070,7 +1070,7 @@ def test_screenshot_only_backend_reaches_the_primary_screen_only_while_all_apps_
 
 def test_screenshot_only_backend_requires_explicit_primary_screen_allowlist() -> None:
     """Portable pixel mode cannot pretend to provide semantic access to an arbitrary app."""
-    backend = ScreenshotOnlyAccessibilityBackend(
+    backend = _ScreenshotOnlyAccessibilityBackend(
         frozenset({PRIMARY_SCREEN_APP_ID, "com.example.Editor"}),
         lambda: (1920, 1080),
     )
@@ -1089,7 +1089,7 @@ def test_screenshot_only_backend_requires_explicit_primary_screen_allowlist() ->
 
 def test_fallback_state_id_expires_when_replaced() -> None:
     """Each fresh observation invalidates all older pixel coordinates."""
-    backend = ScreenshotOnlyAccessibilityBackend(
+    backend = _ScreenshotOnlyAccessibilityBackend(
         frozenset({PRIMARY_SCREEN_APP_ID}),
         lambda: (1920, 1080),
     )
@@ -1104,7 +1104,7 @@ def test_fallback_state_id_expires_when_replaced() -> None:
 def test_fallback_state_expires_when_screen_geometry_changes() -> None:
     """Coordinates cannot be reused after monitor or resolution changes."""
     geometry = [(1920, 1080)]
-    backend = ScreenshotOnlyAccessibilityBackend(
+    backend = _ScreenshotOnlyAccessibilityBackend(
         frozenset({PRIMARY_SCREEN_APP_ID}),
         lambda: geometry[0],
     )
@@ -1117,7 +1117,7 @@ def test_fallback_state_expires_when_screen_geometry_changes() -> None:
 
 def test_screenshot_only_backend_rejects_semantic_actions() -> None:
     """The agent must consciously choose pixel fallback where elements are unavailable."""
-    backend = ScreenshotOnlyAccessibilityBackend(
+    backend = _ScreenshotOnlyAccessibilityBackend(
         frozenset({PRIMARY_SCREEN_APP_ID}),
         lambda: (1920, 1080),
     )
@@ -1445,7 +1445,7 @@ def test_prepare_keyboard_rejects_app_state_without_window_reference(monkeypatch
 
 def test_primary_screen_keyboard_input_needs_no_app_focus_guard() -> None:
     """The primary-screen target already covers whichever app has keyboard focus."""
-    backend = ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080))
+    backend = _ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080))
     state = backend.get_app_state(PRIMARY_SCREEN_APP_ID)
     backend.prepare_keyboard(PRIMARY_SCREEN_APP_ID, state.state_id)()
     with pytest.raises(AccessibilityError, match="stale"):
@@ -1646,7 +1646,7 @@ def test_mac_window_fallback_revalidates_window_without_activating(
     if kind == "screenshot_only":
         state = backend.get_app_state("com.example.Editor", include_elements=False)
     elif kind == "truncated":
-        children = UserList([f"button-{index}" for index in range(MAX_ACCESSIBILITY_ELEMENTS)])
+        children = UserList([f"button-{index}" for index in range(_MAX_ACCESSIBILITY_ELEMENTS)])
         services.attributes["window-1"]["children"] = children
         for child in children:
             services.attributes[child] = {"role": "AXButton", "title": child}
@@ -2026,8 +2026,8 @@ def test_mac_attached_sheets_discovered_prioritized_actionable_and_tracked(
         lambda ref: window_ids.get(ref),
     )
 
-    # Large parent window (>MAX_ACCESSIBILITY_ELEMENTS background buttons) plus attached Save sheet (also listed in children to test dedup).
-    bg_buttons = [f"bg-{i}" for i in range(MAX_ACCESSIBILITY_ELEMENTS + 10)]
+    # Large parent window (>_MAX_ACCESSIBILITY_ELEMENTS background buttons) plus attached Save sheet (also listed in children to test dedup).
+    bg_buttons = [f"bg-{i}" for i in range(_MAX_ACCESSIBILITY_ELEMENTS + 10)]
     for name in bg_buttons:
         services.attributes[name] = {"role": "AXButton", "title": name}
     services.attributes["window-1"]["children"] = UserList(["save-sheet", *bg_buttons])
@@ -2172,7 +2172,7 @@ def test_mac_multi_window_listing_selection_and_pinning(monkeypatch: pytest.Monk
     backend._allowed_app_ids = frozenset({"com.example.Editor", PRIMARY_SCREEN_APP_ID})
     for target_backend in (
         backend,
-        ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080)),
+        _ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080)),
     ):
         with pytest.raises(AccessibilityError, match="does not support window_id"):
             target_backend.get_app_state(PRIMARY_SCREEN_APP_ID, window_id=101)
@@ -2964,7 +2964,7 @@ def test_mac_attached_sheet_filters_and_multi_window_root_ref_isolation(
         lambda ref: window_ids.get(ref),
     )
 
-    bg_buttons = [f"bg-{i}" for i in range(MAX_ACCESSIBILITY_ELEMENTS + 10)]
+    bg_buttons = [f"bg-{i}" for i in range(_MAX_ACCESSIBILITY_ELEMENTS + 10)]
     for name in bg_buttons:
         services.attributes[name] = {"role": "AXButton", "title": name}
     services.attributes["window-1"]["title"] = "Main Window"
@@ -3128,7 +3128,7 @@ def test_prepare_element_keypress_revalidates_after_focus_and_rejects_on_screens
     with pytest.raises(AccessibilityActionOutcomeUnknownError):
         backend.prepare_element_keypress(state.app_id, state.state_id, 1)
 
-    shot_backend = ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080))
+    shot_backend = _ScreenshotOnlyAccessibilityBackend(frozenset({PRIMARY_SCREEN_APP_ID}), lambda: (1920, 1080))
     shot_state = shot_backend.get_app_state(PRIMARY_SCREEN_APP_ID)
     with pytest.raises(AccessibilityError, match="Element-targeted keypress requires macOS accessibility"):
         shot_backend.prepare_element_keypress(PRIMARY_SCREEN_APP_ID, shot_state.state_id, 0)
@@ -3146,7 +3146,7 @@ def test_prepare_element_keypress_with_condensed_filtered_sheets_and_window_pinn
         lambda ref: window_ids.get(ref),
     )
 
-    bg_buttons = [f"bg-{i}" for i in range(MAX_ACCESSIBILITY_ELEMENTS + 10)]
+    bg_buttons = [f"bg-{i}" for i in range(_MAX_ACCESSIBILITY_ELEMENTS + 10)]
     for name in bg_buttons:
         services.attributes[name] = {"role": "AXButton", "title": name}
     services.attributes["window-1"]["title"] = "Main Window"
@@ -3965,7 +3965,7 @@ def test_mac_xpc_sheet_propagates_input_window_id_and_allow_xpc_panel_across_tar
 
 def _assert_pinned_save_checks_secure_focus(
     monkeypatch: pytest.MonkeyPatch,
-    backend: MacAccessibilityBackend,
+    backend: _MacAccessibilityBackend,
     services: FakeMacServices,
     workspace: FakeWorkspace,
 ) -> None:

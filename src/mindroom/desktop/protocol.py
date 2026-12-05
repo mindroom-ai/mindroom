@@ -36,7 +36,7 @@ DESKTOP_PAIRING_CONFIRM_EVENT_TYPE = "io.mindroom.desktop.pairing_confirm.v1"
 DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE = "io.mindroom.desktop.pairing_confirmed.v1"
 DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE = "io.mindroom.desktop.disconnect_request.v1"
 DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE = "io.mindroom.desktop.disconnect_confirmed.v1"
-DESKTOP_PROTOCOL_VERSION = 2
+_DESKTOP_PROTOCOL_VERSION = 2
 DESKTOP_SHELL_PROTOCOL_VERSION = 2
 _PAIRING_V1_VERSION = 1
 _MIN_PAIRING_NONCE_CHARS = 16
@@ -44,7 +44,7 @@ MAX_COMMAND_TTL_MS = 120_000
 MAX_SETTLE_MS = 2_000
 DEFAULT_WAIT_FOR_TIMEOUT_MS = 3_000
 MAX_WAIT_FOR_TIMEOUT_MS = 10_000
-MAX_WINDOW_ID = 0xFFFFFFFF
+_MAX_WINDOW_ID = 0xFFFFFFFF
 MAX_BATCH_STEPS = 10
 MAX_BATCH_STEP_WAIT_MS = 2_000
 MAX_BATCH_TOTAL_WAIT_MS = 3_000
@@ -73,12 +73,12 @@ _BATCH_STEP_ACTION_SET = frozenset(BATCH_STEP_ACTIONS)
 DESKTOP_SEMANTIC_CONTROL_ACTIONS = frozenset(
     action for action, (kind, _) in _GUI_ACTION_SPECS.items() if kind == "semantic"
 )
-DESKTOP_FALLBACK_CONTROL_ACTIONS = frozenset(
+_DESKTOP_FALLBACK_CONTROL_ACTIONS = frozenset(
     action for action, (kind, _) in _GUI_ACTION_SPECS.items() if kind != "semantic"
 )
 DESKTOP_GUI_CONTROL_ACTIONS = frozenset(_GUI_ACTION_SPECS)
 _GUI_BUTTONS = frozenset({"left", "middle", "right"})
-MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+_MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 MAX_SHELL_OUTPUT_BYTES = 10 * 1024 * 1024
 SHELL_OUTPUT_MIME_TYPE = "text/plain"
 # Measured as ASCII-escaped JSON, the form nio encrypts, including the bridge's metrics. Olm framing and
@@ -148,7 +148,7 @@ _MEDIA_MIME_TYPES: dict[DesktopMediaKind, frozenset[str]] = {
     "output_attachment": frozenset({SHELL_OUTPUT_MIME_TYPE}),
 }
 MEDIA_MAX_BYTES: dict[DesktopMediaKind, int] = {
-    "screenshot": MAX_SCREENSHOT_BYTES,
+    "screenshot": _MAX_SCREENSHOT_BYTES,
     "output_attachment": MAX_SHELL_OUTPUT_BYTES,
 }
 
@@ -231,7 +231,7 @@ def desktop_window_id(
             msg = "Desktop window_id must be a positive integer."
             raise DesktopProtocolError(msg)
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_WINDOW_ID:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_WINDOW_ID:
         msg = "Desktop window_id must be a positive integer."
         raise DesktopProtocolError(msg)
     if action not in {"get_app_state", "wait_for", "screenshot"}:
@@ -254,7 +254,7 @@ class DesktopAppStateOptions:
     include_bounds: bool = False
 
     @property
-    def is_filtered(self) -> bool:
+    def _is_filtered(self) -> bool:
         """Return whether the public element list is a filtered subset of the window tree."""
         return self.interactive_only or self.query is not None or self.root_ref is not None
 
@@ -288,7 +288,7 @@ def desktop_app_state_options(
         root_ref=root_ref,
         include_bounds=include_bounds,
     )
-    if mode == "screenshot" and (options.is_filtered or options.include_bounds):
+    if mode == "screenshot" and (options._is_filtered or options.include_bounds):
         msg = "Accessibility tree filters require a tree observation."
         raise DesktopProtocolError(msg)
     return options
@@ -445,7 +445,7 @@ def _validate_batch_wait_for_step(step: dict[str, object], ctx: _GuiParseContext
         default=MAX_BATCH_STEP_WAIT_MS,
     )
     if "window_id" in step:
-        normalized["window_id"] = _gui_int(step, "window_id", ctx, minimum=1, maximum=MAX_WINDOW_ID)
+        normalized["window_id"] = _gui_int(step, "window_id", ctx, minimum=1, maximum=_MAX_WINDOW_ID)
     return normalized
 
 
@@ -745,7 +745,7 @@ class DesktopPairingClaim:
 
     def to_content(self) -> dict[str, object]:
         """Serialize one pairing claim without duplicating device identity fields."""
-        return {"v": DESKTOP_PROTOCOL_VERSION, "token": self.token}
+        return {"v": _DESKTOP_PROTOCOL_VERSION, "token": self.token}
 
     @classmethod
     def from_content(cls, raw: object) -> DesktopPairingClaim:
@@ -763,7 +763,7 @@ class DesktopPairingAccepted:
 
     def to_content(self) -> dict[str, object]:
         """Serialize one acknowledgement without returning the bearer token."""
-        return {"v": DESKTOP_PROTOCOL_VERSION, "verification": self.verification}
+        return {"v": _DESKTOP_PROTOCOL_VERSION, "verification": self.verification}
 
     @classmethod
     def from_content(cls, raw: object) -> DesktopPairingAccepted:
@@ -1053,7 +1053,7 @@ class DesktopCommand:
     def to_content(self) -> dict[str, object]:
         """Serialize this command for Olm delivery."""
         return {
-            "v": DESKTOP_PROTOCOL_VERSION,
+            "v": _DESKTOP_PROTOCOL_VERSION,
             "request_id": self.request_id,
             "session_id": self.session_id,
             "sequence": self.sequence,
@@ -1124,7 +1124,7 @@ class DesktopResponse:
     def to_content(self) -> dict[str, object]:
         """Serialize this response for Olm delivery."""
         content: dict[str, object] = {
-            "v": DESKTOP_PROTOCOL_VERSION,
+            "v": _DESKTOP_PROTOCOL_VERSION,
             "request_id": self.request_id,
             "session_id": self.session_id,
             "ok": self.ok,
@@ -1228,7 +1228,7 @@ def _setup_homeserver(content: dict[str, object]) -> str:
 
 def _require_protocol_version(content: dict[str, object]) -> None:
     version = _required_int(content, "v", "payload")
-    if version != DESKTOP_PROTOCOL_VERSION:
+    if version != _DESKTOP_PROTOCOL_VERSION:
         msg = f"Unsupported desktop protocol version: {version}."
         raise DesktopProtocolError(msg)
 
@@ -1311,14 +1311,12 @@ __all__ = [
     "DESKTOP_CONTROL_ACTIONS",
     "DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE",
     "DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE",
-    "DESKTOP_FALLBACK_CONTROL_ACTIONS",
     "DESKTOP_FILE_ACTIONS",
     "DESKTOP_GUI_CONTROL_ACTIONS",
     "DESKTOP_PAIRING_ACCEPTED_EVENT_TYPE",
     "DESKTOP_PAIRING_CLAIM_EVENT_TYPE",
     "DESKTOP_PAIRING_CONFIRMED_EVENT_TYPE",
     "DESKTOP_PAIRING_CONFIRM_EVENT_TYPE",
-    "DESKTOP_PROTOCOL_VERSION",
     "DESKTOP_RESPONSE_EVENT_TYPE",
     "DESKTOP_SAFE_KEYS",
     "DESKTOP_SEMANTIC_CONTROL_ACTIONS",
@@ -1331,11 +1329,9 @@ __all__ = [
     "MAX_BATCH_TOTAL_WAIT_MS",
     "MAX_COMMAND_TTL_MS",
     "MAX_INLINE_RESPONSE_BYTES",
-    "MAX_SCREENSHOT_BYTES",
     "MAX_SETTLE_MS",
     "MAX_SHELL_OUTPUT_BYTES",
     "MAX_WAIT_FOR_TIMEOUT_MS",
-    "MAX_WINDOW_ID",
     "MEDIA_MAX_BYTES",
     "SHELL_OUTPUT_MIME_TYPE",
     "DesktopAction",

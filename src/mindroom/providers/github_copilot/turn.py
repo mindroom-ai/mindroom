@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from mindroom.providers.assistant_turn import TurnTimer
     from mindroom.providers.github_copilot.session import LiveSession
 
+__all__ = ["read_step"]
+
 _TOOL_USAGE_GRACE = 0.1
 _MAX_UNOFFERED_ROUNDS = 3
 _STOP_REASONS: dict[str, StopReason] = {

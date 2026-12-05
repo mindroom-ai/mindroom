@@ -28,10 +28,10 @@ from mindroom.history.storage import (
 from mindroom.history.summary_fork import build_scope_fork, holds_fold_basis, prepare_fork_request
 from mindroom.history.tool_pruning import (
     PRUNED_TOOL_OUTPUT_VERSION,
+    _render_pruned_tool_output,
     apply_pruned_tool_outputs,
     is_inline_prunable_tool_output,
     is_prunable_tool_output,
-    render_pruned_tool_output,
     select_cold_turn_prune_ids,
     select_mid_turn_tier1_prune_ids,
     select_pre_reply_tier1_prune_ids,
@@ -154,7 +154,7 @@ def test_unknown_projection_version_is_inert() -> None:
     future_version = _VERSION + 1
     assert apply_pruned_tool_outputs([raw], {raw.id: future_version})[0] is raw
     with pytest.raises(ValueError, match="Unsupported tool output pruning version"):
-        render_pruned_tool_output(raw, version=future_version)
+        _render_pruned_tool_output(raw, version=future_version)
 
 
 @pytest.mark.parametrize("serialize", [json.dumps, str], ids=["json", "invocation-repr"])

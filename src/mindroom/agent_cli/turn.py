@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     )
     from mindroom.tool_system.output_files import ToolOutputFilePolicy
 
+__all__ = ["LiveTurnTools"]
 
 # Bound one response's orchestrator-side CLI state against runaway Bash loops.
 # The catalog separately refuses calls past the agent's per-turn tool-call budget.

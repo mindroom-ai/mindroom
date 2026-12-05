@@ -30,6 +30,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.store import ReactiveTriggerStore
 
+__all__ = [
+    "GitHubPRPoller",
+    "check_github_pr_source_access",
+    "find_covering_github_webhook_source",
+    "is_ignored_activity_actor",
+    "missing_github_webhook_coverage_hint",
+    "nudge_github_pr_watches_for_webhook",
+    "seed_github_pr_watch",
+]
+
 logger = get_logger(__name__)
 
 # Excludes "cancelled" so cancel-in-progress workflows on new pushes never wake as CI failures or all-green passes.

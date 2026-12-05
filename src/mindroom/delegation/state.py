@@ -24,6 +24,43 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workers.models import ScriptResourceProfileName
 
+__all__ = [
+    "APPROVAL_TOOLKITS_KEY",
+    "CONTINUE_SUBAGENT",
+    "DELEGATE_TOOLKIT_FUNCTIONS",
+    "DELEGATION_FUNCTIONS",
+    "DELEGATION_STATE_KEY",
+    "RESTART_INTERRUPTION_REASON",
+    "RUN_SUBAGENT",
+    "SPENT_RUNS_KEY",
+    "STEER_SUBAGENT",
+    "TERMINAL_CHILD_STATUSES",
+    "ChildResponseRunner",
+    "DelegationChild",
+    "DelegationExecutor",
+    "DelegationHookState",
+    "DelegationPendingTool",
+    "DelegationState",
+    "DelegationTerminalStatus",
+    "DirectChildResponseRunner",
+    "PersonaSourceKind",
+    "SubagentPersona",
+    "caller_tool_call_id",
+    "child_call_id",
+    "child_card_id",
+    "child_execution_identity",
+    "child_scope",
+    "delegation_card_id",
+    "display_title",
+    "interrupted_by_restart",
+    "is_delegate_toolkit_function",
+    "is_delegation_function",
+    "member_call_id",
+    "member_delegation_card",
+    "member_slot_id",
+    "pending_call_slot",
+]
+
 DELEGATION_STATE_KEY = "mindroom_delegation"
 
 # The functions of the ``delegate`` toolkit, each of which runs one child turn.

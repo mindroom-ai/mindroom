@@ -36,6 +36,17 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolExecutionContext, ToolRuntimeContext
     from mindroom.workflow_runs.engine import WorkflowEngine
 
+__all__ = [
+    "authorize_direct_start",
+    "preflight_source",
+    "require_workflow_placement",
+    "reserve_workflow",
+    "start_workflow_hooks",
+    "validate_max_concurrent",
+    "workflow_jobs_enabled",
+    "workflow_limits",
+]
+
 
 def workflow_jobs_enabled(config: Config, paths: RuntimePaths) -> bool:
     """Whether a top-level workflow call may start background work."""

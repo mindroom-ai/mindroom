@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.bot import AgentBot
     from mindroom.config.main import Config
 
+__all__ = ["StartupMaintenanceController"]
+
 logger = get_logger(__name__)
 
 type _SetupRooms = Callable[[list[AgentBot]], Awaitable[None]]

@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.thread_export.execution import ExportedThreads
     from mindroom.thread_export.models import ThreadExportGroup, ThreadExportStats
 
+__all__ = ["WorkspaceThreadExportDeps", "WorkspaceThreadExportRunner"]
+
 logger = get_logger(__name__)
 
 _WORKSPACE_EXPORT_DIRNAME = "thread_exports"

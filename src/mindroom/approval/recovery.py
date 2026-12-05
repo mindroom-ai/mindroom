@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from mindroom.approval.manager import ApprovalManager
     from mindroom.event_journal import ApprovalContinuation, EventJournalStore
 
+__all__ = ["ApprovalRecovery"]
+
 logger = get_logger(__name__)
 _STARTUP_CLEANUP_INITIAL_RETRY_SECONDS = 1.0
 _STARTUP_CLEANUP_MAX_RETRY_SECONDS = 30.0

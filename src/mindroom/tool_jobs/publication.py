@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.identity import MatrixID
     from mindroom.tool_jobs.runtime import BackgroundJob, JobWaitingOn
 
+__all__ = ["JobStatePublisher"]
+
 logger = get_logger(__name__)
 # Agents meet new rooms without limit, so once the set is full, rooms outside it warn on every refused write.
 _MAX_REFUSED_ROOMS = 4096

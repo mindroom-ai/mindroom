@@ -37,6 +37,17 @@ from mindroom.matrix_identifiers import is_concrete_matrix_user_id
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
 
+__all__ = [
+    "MAX_FILTERED_THREADS_PAGES",
+    "FilteredThreadPage",
+    "enumerate_room_thread_root_ids",
+    "fetch_room_thread_state",
+    "get_filtered_room_threads_page",
+    "get_room_threads_page",
+    "get_room_threads_page_with_state",
+    "recent_thread_reply_sources",
+]
+
 logger = get_logger(__name__)
 
 _MAX_ENUMERATED_THREAD_ROOTS = 2000

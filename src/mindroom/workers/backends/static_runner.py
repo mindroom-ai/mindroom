@@ -37,6 +37,8 @@ from mindroom.workers.models import (
     normalize_sandbox_runner_api_root,
 )
 
+__all__ = ["StaticSandboxRunnerBackend"]
+
 _HEALTH_CHECK_TIMEOUT_SECONDS = 5.0
 _OLDER_RUNNER_HINT = "Restart the runner on this release, pulling its image again when it runs a tag such as ':latest'."
 

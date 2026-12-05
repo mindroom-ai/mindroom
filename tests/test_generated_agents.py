@@ -55,7 +55,7 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-from mindroom.workers.runtime import build_worker_launch_config, idle_worker_cleanup_owner
+from mindroom.workers.runtime import _build_worker_launch_config, idle_worker_cleanup_owner
 from tests.conftest import test_runtime_paths
 from tests.delegation_helpers import turn_tool_context
 from tests.matrix_state_helpers import save_matrix_state
@@ -641,7 +641,7 @@ def test_dedicated_workers_launch_with_the_generated_agents_of_the_applied_confi
     """Docker and Kubernetes workers project created agents from the config the runtime applied, not the file."""
     config = _load(tmp_path, created=[_created()])
 
-    agents = build_worker_launch_config(config, tool_validation_snapshot={}).config_data["agents"]
+    agents = _build_worker_launch_config(config, tool_validation_snapshot={}).config_data["agents"]
 
     assert isinstance(agents, dict)
     assert {"creator", "creator_research"} <= set(agents)

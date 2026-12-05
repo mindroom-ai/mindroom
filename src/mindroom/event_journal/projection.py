@@ -31,6 +31,21 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
     from .models import RefreshRequest
 
+__all__ = [
+    "ProjectedEvent",
+    "decode_content",
+    "discard_delivery_event",
+    "drop_refetched_message",
+    "install_refetched_revision",
+    "is_newer_revision",
+    "is_redacted",
+    "project",
+    "replacement_target",
+    "scrub_redacted_projection",
+    "thread_root",
+    "visible_content",
+]
+
 _RELATES_TO = "m.relates_to"
 _REL_TYPE = "rel_type"
 _REPLACE_REL_TYPE = "m.replace"

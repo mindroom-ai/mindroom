@@ -54,6 +54,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["ThreadMoveTools"]
+
 # Everything else on a message is run, stream, delivery, relation, or relay
 # state that belongs to the original event and would mislead the runtime or
 # clients if it reappeared on a copy.

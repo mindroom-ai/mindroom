@@ -40,6 +40,17 @@ if TYPE_CHECKING:
     from mindroom.reply_presentation import Segment
     from mindroom.tool_system.events import ToolTraceEntry
 
+__all__ = [
+    "absent_mentioned_entities_items",
+    "interrupted_attempt_model_prompt",
+    "matrix_message_target_item",
+    "merge_fork_parent_display_names",
+    "prepare_memory_and_model_context",
+    "thread_fork_item",
+    "with_matrix_message_target",
+    "with_silent_schedule_delivery",
+]
+
 _INTERRUPTED_ATTEMPT_INSTRUCTION = (
     "Your reply to the current message was interrupted by a restart before it finished. The user still sees what "
     "it had shown, which is below, and your reply continues it in the same message after a restart note. Continue "

@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from mindroom import constants
 from mindroom.api import config_lifecycle, main
 from mindroom.workers.backends import docker as docker_backend_module
-from mindroom.workers.backends.docker import DockerWorkerBackend
+from mindroom.workers.backends.docker import _DockerWorkerBackend
 from mindroom.workers.models import WorkerSpec
 from mindroom.workers.runtime import (
     bind_worker_launch_config_source,
@@ -106,7 +106,7 @@ def _docker_worker_api_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> t
     )
     # The in-memory daemon runs no sandbox runner to answer the readiness probe.
     monkeypatch.setattr(
-        DockerWorkerBackend,
+        _DockerWorkerBackend,
         "_wait_for_ready",
         lambda _backend, _container, **_kwargs: None,
     )

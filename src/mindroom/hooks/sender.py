@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.provenance import OutboundProvenance
 
+__all__ = ["build_hook_message_sender", "send_hook_message", "send_matrix_message"]
+
 
 async def send_matrix_message(
     client: nio.AsyncClient,

@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from mindroom.slack.delivery import SlackRuntime
     from mindroom.slack.turns import DeliveryResult
 
+__all__ = ["post_slack_event", "router"]
+
 router = APIRouter(prefix="/api/slack", tags=["slack"])
 _MAX_BODY_BYTES = 1_048_576
 # Slack drops an answer slower than 3 s; a delivery still running by then finishes in the background.

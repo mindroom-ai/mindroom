@@ -330,7 +330,7 @@ async def open_desktop_client(
     )
 
 
-def desktop_transport_binding_path(runtime_paths: RuntimePaths, session: DesktopMatrixSession) -> Path:
+def _desktop_transport_binding_path(runtime_paths: RuntimePaths, session: DesktopMatrixSession) -> Path:
     """Separate durable consumer identity for each exact account and device."""
     identity = json.dumps([session.homeserver, session.user_id, session.device_id]).encode()
     return runtime_paths.storage_root / "desktop_bridge" / "transport" / f"{hashlib.sha256(identity).hexdigest()}.json"
@@ -408,7 +408,7 @@ async def _open_owned_session(
     if not allow_create and not olm_store_exists(session.user_id, session.device_id, runtime_paths):
         msg = "Desktop Matrix encryption store is missing; run 'mindroom desktop login --replace' for a fresh device."
         raise DesktopSessionError(msg)
-    path = desktop_transport_binding_path(runtime_paths, session)
+    path = _desktop_transport_binding_path(runtime_paths, session)
     binding = _transport_binding(path, session)
     store_path = olm_store_dir(session.user_id, runtime_paths)
     database_name, source_store_class = olm_store_database(session.user_id, session.device_id)
@@ -479,7 +479,6 @@ __all__ = [
     "client_ed25519_fingerprint",
     "desktop_http_headers",
     "desktop_session_path",
-    "desktop_transport_binding_path",
     "load_desktop_session",
     "login_desktop_client",
     "open_desktop_client",

@@ -14,6 +14,18 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Coroutine
     from contextvars import Context
 
+__all__ = [
+    "SupervisedLoop",
+    "create_background_task",
+    "drain_tasks",
+    "retry_delay_seconds",
+    "run_blocking_or_compensate",
+    "run_blocking_until_complete",
+    "run_coroutine_until_complete",
+    "wait_for_background_tasks",
+    "wait_for_future_until_complete",
+]
+
 logger = get_logger(__name__)
 _MAX_BACKGROUND_TASK_CANCEL_ROUNDS = 3
 _BACKGROUND_TASK_CANCEL_ROUND_TIMEOUT_SECONDS = 0.1

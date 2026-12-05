@@ -38,7 +38,7 @@ from mindroom.hooks import (
     hook,
     service_bot_ready_emission,
 )
-from mindroom.matrix.durable_ingestion import validate_ingestion_batch
+from mindroom.matrix.durable_ingestion import _validate_ingestion_batch
 from mindroom.matrix.invited_rooms_store import invited_rooms_path, remember_invited_room
 from mindroom.matrix.state import MatrixState
 from mindroom.matrix.users import AgentMatrixUser
@@ -184,7 +184,7 @@ def _validated_timeline_admission(
     room_id: str,
     event: dict[str, object],
 ) -> IngestionRecordAdmission:
-    return validate_ingestion_batch(
+    return _validate_ingestion_batch(
         SyncBatch(
             _STREAM_ID,
             1,
@@ -203,7 +203,7 @@ def _validated_reported_membership_admission(
     previous_epoch: int,
 ) -> IngestionRecordAdmission:
     epoch = previous_epoch + int(previous_membership == "join" and membership != "join")
-    return validate_ingestion_batch(
+    return _validate_ingestion_batch(
         SyncBatch(
             _STREAM_ID,
             1,

@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
     from .upgrades import SchemaInspector
 
+__all__ = ["upgrade_approval_records"]
+
 logger = get_logger(__name__)
 
 # LEGACY_COMPAT: Approval decisions and cards kept in per-kind tables.
