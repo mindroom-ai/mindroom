@@ -32,10 +32,12 @@ from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
     borrow_user_codex_key,
+    borrow_user_codex_login,
     codex_account_id,
     codex_login_owner,
     codex_login_status,
     delete_codex_auth,
+    read_codex_auth,
     user_codex_home,
     write_codex_auth,
 )
@@ -53,6 +55,8 @@ from tests.providers.test_openai_family_wire import _completed, _item_event, _re
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from openai import AsyncOpenAI
 
     from mindroom.constants import RuntimePaths
 
@@ -124,27 +128,37 @@ def test_user_auth_is_private_and_status_does_not_refresh(tmp_path: Path, monkey
     assert not codex_login_status(codex_home=home).signed_in
 
 
-def test_codex_owner_prefers_account_id_then_id_token_subject(tmp_path: Path) -> None:
+@pytest.mark.parametrize("owner_in_tokens", [False, True], ids=["top-level-owner", "token-owner"])
+def test_codex_login_owner_includes_fresh_login_id_and_upstream_owner(tmp_path: Path, *, owner_in_tokens: bool) -> None:
     paths = _encrypted_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
     home = user_codex_home(tmp_path, _ALICE)
-    signed_out = hashlib.sha256(f"{home.resolve()}:".encode()).hexdigest()[:16]
+    signed_out = hashlib.sha256(json.dumps([str(home.resolve()), "", "", "", ""]).encode()).hexdigest()[:16]
     assert codex_login_owner(codex_home=home, credentials_manager=manager) == signed_out
     tokens = {
-        "access_token": unsigned_jwt({"exp": 4102444800, "sub": "access-subject"}),
-        "id_token": unsigned_jwt({"sub": "id-subject"}),
+        "access_token": unsigned_jwt({"exp": 4102444800}),
+        **({"login_owner_id": "token-owner"} if owner_in_tokens else {}),
     }
-    auth = {"auth_mode": "chatgpt", "tokens": tokens}
+    auth = {
+        "auth_mode": "chatgpt",
+        "tokens": tokens,
+        "mindroom_login_id": "incoming-id",
+        "login_owner_id": "top-level-owner",
+    }
     write_codex_auth(home, auth, credentials_manager=manager)
-    subject_owner = hashlib.sha256(f"{home.resolve()}:id-subject".encode()).hexdigest()[:16]
-    assert codex_login_owner(codex_home=home, credentials_manager=manager) == subject_owner
-    tokens["account_id"] = "account"
+    stored, _ = read_codex_auth(home / "auth.json", credentials_manager=manager)
+    login_id = stored["mindroom_login_id"]
+    assert login_id != auth["mindroom_login_id"] == "incoming-id"
+    upstream_owner = "token-owner" if owner_in_tokens else "top-level-owner"
+    owner = hashlib.sha256(json.dumps([str(home.resolve()), login_id, upstream_owner, "", ""]).encode()).hexdigest()[
+        :16
+    ]
+    assert codex_login_owner(codex_home=home, credentials_manager=manager) == owner
+    assert borrow_user_codex_login(str(home), credentials_manager=manager).owner == owner
+
+    # Reconnect with an identical payload: neither a workspace ID nor a JWT subject is needed to invalidate replay.
     write_codex_auth(home, auth, credentials_manager=manager)
-    account_owner = hashlib.sha256(f"{home.resolve()}:account".encode()).hexdigest()[:16]
-    assert codex_login_owner(codex_home=home, credentials_manager=manager) == account_owner
-    stale = unsigned_jwt({"exp": 1, "sub": "previous-owner"})
-    with pytest.raises(ProviderUnavailable, match="Codex sign-in changed"):
-        codex_login_owner(codex_home=home, credentials_manager=manager, access_token=stale)
+    assert codex_login_owner(codex_home=home, credentials_manager=manager) != owner
 
 
 def test_encrypted_login_can_be_read_refreshed_and_conditionally_deleted(
@@ -757,37 +771,48 @@ async def test_codex_uses_new_account_checkpoint_only_after_replaying_full_histo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("account_id", [None, "before"], ids=["adds-account-id", "changes-account-id"])
+@pytest.mark.parametrize(
+    ("account_id", "new_account"),
+    [
+        pytest.param(None, None, id="no-workspace"),
+        pytest.param("before", "before", id="same-workspace"),
+        pytest.param(None, "after", id="adds-workspace"),
+        pytest.param("before", "after", id="changes-workspace"),
+    ],
+)
 async def test_codex_refresh_uses_the_borrowed_account_for_replay_and_stamping(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     account_id: str | None,
+    new_account: str | None,
 ) -> None:
     paths = _encrypted_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
     home = user_codex_home(tmp_path, _ALICE)
     tokens = {
         "access_token": unsigned_jwt({"exp": 4102444800}),
-        "id_token": unsigned_jwt({"sub": "old-subject"}),
+        "id_token": unsigned_jwt({"sub": "same-subject", "iat": 1}),
         "refresh_token": "saved",
         **({"account_id": account_id} if account_id else {}),
     }
-    auth = {"auth_mode": "chatgpt", "tokens": tokens}
-    write_codex_auth(home, auth, credentials_manager=manager)
+    write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens}, credentials_manager=manager)
+    original, _ = read_codex_auth(home / "auth.json", credentials_manager=manager)
     fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
-    refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "account_id": "after"}))
+    refreshed = {"access_token": fresh, "id_token": unsigned_jwt({"sub": "same-subject", "iat": 2})}
+    if new_account:
+        refreshed["account_id"] = new_account
+    refresh = Mock(return_value=httpx.Response(200, json=refreshed))
     monkeypatch.setattr(httpx, "post", refresh)
     sent: list[httpx2.Request] = []
+    checkpoint = {"id": "cmp_old", "type": "compaction", "encrypted_content": "checkpoint-before-refresh"}
+    output = _reasoned_output("old", "Before")
 
     def upstream(request: httpx2.Request) -> httpx.Response:
         sent.append(request)
         if len(sent) == 1:
-            checkpoint = {"id": "cmp_old", "type": "compaction", "encrypted_content": "checkpoint-before-refresh"}
-            return encoded_response(
-                _responses_reply(*_text_events("Before"), _completed([checkpoint, *_reasoned_output("old", "Before")])),
-            )
-        if b"checkpoint-before-refresh" in request.content or b"reasoning-for-old" in request.content:
-            return httpx.Response(400, json={"error": {"code": "invalid_encrypted_content"}})
+            return encoded_response(_responses_reply(*_text_events("Before"), _completed([checkpoint, *output])))
+        if len(sent) == 2:
+            return httpx.Response(401, json={"error": {"message": "Access token expired"}})
         incomplete = {"type": "response.incomplete", "sequence_number": 9, "response": _response("incomplete")}
         return encoded_response(_responses_reply(*_text_events("After"), incomplete))
 
@@ -796,8 +821,6 @@ async def test_codex_refresh_uses_the_borrowed_account_for_replay_and_stamping(
         assert isinstance(adapter, ResponsesAdapter)
         native = _native(adapter)
         previous = await complete(adapter, replace(_REQUEST, native_compaction=native))
-        tokens["access_token"] = unsigned_jwt({"exp": 1})
-        write_codex_auth(home, auth, credentials_manager=manager)
         follow_up = ModelRequest(
             messages=[*_REQUEST.messages, previous.message, Message(role="user", content="Continue")],
             native_compaction=native,
@@ -805,58 +828,121 @@ async def test_codex_refresh_uses_the_borrowed_account_for_replay_and_stamping(
         result = await complete(adapter, follow_up)
         assert result.stop_reason == "incomplete"
         owner = (result.message.provider_data or {})[_OWNER_KEY]
-        assert owner != (previous.message.provider_data or {})[_OWNER_KEY]
-        assert owner == hashlib.sha256(f"{home.resolve()}:after".encode()).hexdigest()[:16]
-        assert _native(adapter).route != native.route
+        assert owner == codex_login_owner(codex_home=home, credentials_manager=manager)
+        same_workspace = new_account == account_id
+        assert (owner == (previous.message.provider_data or {})[_OWNER_KEY]) is same_workspace
+        assert (_native(adapter) == native) is same_workspace
 
+    saved, _ = read_codex_auth(home / "auth.json", credentials_manager=manager)
+    assert saved["mindroom_login_id"] == original["mindroom_login_id"]
     refresh.assert_called_once()
-    assert sent[0].headers.get("chatgpt-account-id") == account_id
-    assert sent[1].headers["chatgpt-account-id"] == "after"
-    assert json.loads(sent[1].content)["input"] == [
-        {"role": "user", "content": "Hello"},
-        {"role": "assistant", "content": "Before"},
-        {"role": "user", "content": "Continue"},
-    ]
+    assert [request.headers.get("chatgpt-account-id") for request in sent] == [account_id, account_id, new_account]
+    assert sent[2].headers["authorization"] == f"Bearer {fresh}"
+    prefix = (
+        [checkpoint, *output]
+        if same_workspace
+        else [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Before"},
+        ]
+    )
+    assert json.loads(sent[2].content)["input"] == [*prefix, {"role": "user", "content": "Continue"}]
 
 
 @pytest.mark.asyncio
-async def test_codex_reconnect_without_account_id_changes_context_and_does_not_chain(tmp_path: Path) -> None:
-    paths = _encrypted_paths(tmp_path)
+@pytest.mark.parametrize("raw", [False, True], ids=["connections", "raw-auth-json"])
+@pytest.mark.parametrize("compact", [False, True], ids=["stored-response", "native-checkpoint"])
+async def test_same_requester_codex_reconnect_rebuilds_history(
+    tmp_path: Path,
+    *,
+    raw: bool,
+    compact: bool,
+) -> None:
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={}) if raw else _encrypted_paths(tmp_path)
     manager = get_runtime_credentials_manager(paths)
     home = user_codex_home(tmp_path, _ALICE)
+    text = "I will check the forecast."
+    call = {
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "weather",
+        "arguments": "{}",
+        "status": "completed",
+    }
+    output = [*_reasoned_output("first", text), call]
+    checkpoint = {"id": "cmp_1", "type": "compaction", "encrypted_content": "checkpoint-for-first"}
     sent: list[httpx2.Request] = []
 
     def connect(subject: str) -> None:
         tokens = {
-            "access_token": unsigned_jwt({"exp": 4102444800, "sub": subject}),
+            # For raw auth.json the subject is the only field that changes.
+            "access_token": unsigned_jwt({"exp": 4102444800}),
             "id_token": unsigned_jwt({"sub": subject}),
+            "account_id": "same-workspace",
         }
-        write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens}, credentials_manager=manager)
+        auth = {"auth_mode": "chatgpt", "tokens": tokens}
+        if raw:
+            home.mkdir(parents=True, exist_ok=True)
+            (home / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+        else:
+            write_codex_auth(home, auth, credentials_manager=manager)
 
     def upstream(request: httpx2.Request) -> httpx.Response:
         sent.append(request)
+        if len(sent) == 1:
+            return encoded_response(
+                _responses_reply(
+                    *_text_events(text),
+                    _item_event("added", call),
+                    _completed([checkpoint, *output] if compact else output),
+                ),
+            )
         return encoded_response(_responses_reply(*_text_events("Sunny."), _completed()))
 
     connect("first")
-    model = _CODEX.model_copy(update={"extra_kwargs": {"auth_scope": "user", "store": True}})
+    model = _CODEX if compact else _CODEX.model_copy(update={"extra_kwargs": {"auth_scope": "user", "store": True}})
     async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
         adapter = build_provider(model, _replay_runtime(paths, client))
-        answer = (await complete(adapter, _REQUEST)).message
-        follow_up = ModelRequest(messages=[*_REQUEST.messages, answer, Message(role="user", content="And tomorrow?")])
-        original_cache, original_context = adapter.cache_route_key, adapter.context_key(follow_up)
-        await complete(adapter, follow_up)
-        connect("second")
-        assert adapter.cache_route_key == original_cache
-        assert adapter.context_key(follow_up) != original_context
-        await complete(adapter, follow_up)
+        assert isinstance(adapter, ResponsesAdapter)
+        first_request = replace(_REQUEST, native_compaction=_native(adapter) if compact else None)
+        answer = (await complete(adapter, first_request)).message
+        follow_up = replace(
+            first_request,
+            messages=[*_REQUEST.messages, answer, Message(role="tool", tool_call_id="call_1", content="sun")],
+        )
+        original_context = adapter.context_key(follow_up)
 
+        def reconnect_after_borrow() -> AsyncOpenAI:
+            borrowed = adapter.clients.factory()
+            connect("second")
+            return borrowed
+
+        # A reconnect after borrowing must not relabel the still-in-flight request with the next login's owner.
+        in_flight = replace(adapter, clients=replace(adapter.clients, factory=reconnect_after_borrow))
+        continued = (await complete(in_flight, follow_up)).message
+        reconnected = (await complete(adapter, follow_up)).message
+        owner = (answer.provider_data or {})[_OWNER_KEY]
+        assert (continued.provider_data or {})[_OWNER_KEY] == owner
+        assert (reconnected.provider_data or {})[_OWNER_KEY] != owner
+        assert adapter.context_key(follow_up) != original_context
+        if compact:
+            assert _native(adapter) != first_request.native_compaction
+
+    assert [request.headers.get("chatgpt-account-id") for request in sent] == ["same-workspace"] * 3
     first_follow_up, after_reconnect = (json.loads(request.content) for request in sent[1:])
-    assert first_follow_up["previous_response_id"] == "resp_1"
+    tool_result = {"type": "function_call_output", "call_id": "call_1", "output": "sun"}
+    if compact:
+        assert first_follow_up["input"] == [checkpoint, *output, tool_result]
+    else:
+        assert first_follow_up["previous_response_id"] == "resp_1"
+        assert first_follow_up["input"] == [tool_result]
     assert "previous_response_id" not in after_reconnect
     assert after_reconnect["input"] == [
         {"role": "user", "content": "Hello"},
-        {"role": "assistant", "content": "Sunny."},
-        {"role": "user", "content": "And tomorrow?"},
+        {"role": "assistant", "content": text},
+        {key: value for key, value in call.items() if key != "id"},
+        tool_result,
     ]
 
 

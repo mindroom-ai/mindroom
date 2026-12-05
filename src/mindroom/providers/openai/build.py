@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
+from weakref import WeakKeyDictionary
 
 from mindroom.constants import PROVIDER_ENV_KEYS
 from mindroom.credentials.environment import get_secret_from_env
@@ -48,7 +49,7 @@ from mindroom.providers.openai.codex_auth import (
     CODEX_BASE_URL,
     CodexAuthError,
     borrow_codex_key,
-    borrow_user_codex_key,
+    borrow_user_codex_login,
     login_required_error,
     user_codex_home,
     without_codex_auth_headers,
@@ -604,13 +605,21 @@ def _codex_clients(
     *,
     provider: str,
     credentials_manager: CredentialsManager | None,
-) -> SDKClients:
-    def codex_client() -> AsyncOpenAI:
-        if settings.auth_scope == "user":
+) -> tuple[SDKClients, Callable[[AsyncOpenAI], str | None] | None]:
+    if settings.auth_scope == "user":
+        owners: WeakKeyDictionary[AsyncOpenAI, str] = WeakKeyDictionary()
+
+        def personal_client() -> AsyncOpenAI:
             if settings.codex_home is None:
                 raise login_required_error()
-            token, account_id = borrow_user_codex_key(settings.codex_home, credentials_manager=credentials_manager)
-            return _personal_codex_client(token, account_id, settings, options, http_client)
+            login = borrow_user_codex_login(settings.codex_home, credentials_manager=credentials_manager)
+            client = _personal_codex_client(login.access_token, login.account_id, settings, options, http_client)
+            owners[client] = login.owner
+            return client
+
+        return SDKClients(personal_client, per_request=True), owners.get
+
+    def shared_client() -> AsyncOpenAI:
         try:
             token, account_id = borrow_codex_key(codex_home=settings.codex_home)
         except CodexAuthError as error:
@@ -618,7 +627,7 @@ def _codex_clients(
         headers = merge_headers(settings.default_headers, {"ChatGPT-Account-ID": account_id} if account_id else {})
         return _openai_client(token, {**options, "default_headers": headers or None}, settings, http_client)
 
-    return SDKClients(codex_client, per_request=True)
+    return SDKClients(shared_client, per_request=True), None
 
 
 def _personal_codex_client(
@@ -703,10 +712,11 @@ def _build_responses(
     http_client = runtime.http_client
     options = _client_options(settings, base_url=base_url)
     codex_credentials_manager = None
+    client_owner = None
     if route_key == "codex":
         if settings.auth_scope == "user":
             codex_credentials_manager = get_runtime_credentials_manager(runtime.runtime_paths)
-        clients = _codex_clients(
+        clients, client_owner = _codex_clients(
             settings,
             options,
             http_client,
@@ -734,6 +744,7 @@ def _build_responses(
         settings=settings,
         clients=clients,
         codex_credentials_manager=codex_credentials_manager,
+        client_owner=client_owner,
     )
 
 

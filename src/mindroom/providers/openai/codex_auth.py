@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import secrets
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,12 +18,7 @@ from mindroom.file_locks import advisory_file_lock
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
 from mindroom.providers.errors import CliLoginError
 from mindroom.providers.names import provider_route
-from mindroom.providers.openai.cli_login import (
-    borrow_under_lock,
-    post_token_refresh,
-    write_private_bytes,
-    write_private_json,
-)
+from mindroom.providers.openai.cli_login import post_token_refresh, write_private_bytes, write_private_json
 
 if TYPE_CHECKING:
     import httpx
@@ -32,10 +28,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CODEX_BASE_URL",
+    "BorrowedCodexLogin",
     "CodexAuthError",
     "CodexLoginStatus",
     "borrow_codex_key",
     "borrow_user_codex_key",
+    "borrow_user_codex_login",
     "codex_account_id",
     "codex_installation_metadata",
     "codex_login_owner",
@@ -126,14 +124,13 @@ def _mkdir_private(path: Path) -> None:
 
 def _write_auth(
     auth_path: Path,
-    auth: Mapping[str, Any],
+    auth: dict[str, Any],
     credentials_manager: CredentialsManager | None,
 ) -> None:
-    payload = dict(auth)
     if credentials_manager is None:
-        write_private_json(auth_path, payload)
+        write_private_json(auth_path, auth)
     else:
-        write_private_bytes(auth_path, credentials_manager.encode_credentials(_CODEX_USER_CREDENTIAL_SERVICE, payload))
+        write_private_bytes(auth_path, credentials_manager.encode_credentials(_CODEX_USER_CREDENTIAL_SERVICE, auth))
 
 
 def write_codex_auth(
@@ -144,9 +141,11 @@ def write_codex_auth(
 ) -> None:
     """Validate and atomically replace the user's OAuth login under the refresh lock."""
     _validated_tokens(auth_payload)
+    payload = dict(auth_payload)
+    payload["mindroom_login_id"] = secrets.token_hex(16)
     _mkdir_private(codex_home)
     with advisory_file_lock(codex_home / "auth.json.lock"):
-        _write_auth(codex_home / "auth.json", auth_payload, credentials_manager)
+        _write_auth(codex_home / "auth.json", payload, credentials_manager)
 
 
 def delete_codex_auth(
@@ -163,7 +162,7 @@ def delete_codex_auth(
         if not auth_path.exists():
             return False
         if rejected_access_token is not None:
-            tokens = _chatgpt_tokens(codex_home=codex_home, credentials_manager=credentials_manager)
+            _, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
             if tokens is None or tokens["access_token"] != rejected_access_token:
                 return False  # A concurrent reconnect or refresh already replaced the rejected token.
         auth_path.unlink()
@@ -185,7 +184,7 @@ def codex_login_status(
     credentials_manager: CredentialsManager | None = None,
 ) -> CodexLoginStatus:
     """Report whether the login is usable or refreshable, and whether ``auth.json`` is still stored."""
-    tokens = _chatgpt_tokens(codex_home=codex_home, credentials_manager=credentials_manager)
+    _, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
     if tokens is not None:
         refresh_token = tokens.get("refresh_token")
         has_refresh = isinstance(refresh_token, str) and bool(refresh_token.strip())
@@ -201,7 +200,7 @@ def codex_account_id(
     credentials_manager: CredentialsManager | None = None,
 ) -> str | None:
     """Read the cache-routing account in the local ChatGPT login without locking or refreshing its credentials."""
-    tokens = _chatgpt_tokens(codex_home=codex_home, credentials_manager=credentials_manager)
+    _, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
     return _account_id(tokens) if tokens is not None else None
 
 
@@ -209,41 +208,62 @@ def codex_login_owner(
     *,
     codex_home: str | Path | None,
     credentials_manager: CredentialsManager | None = None,
-    account_id: str | None = None,
-    access_token: str | None = None,
 ) -> str:
-    """Fingerprint a personal login, preferring the account ID of the client that will send the request."""
-    if not account_id and codex_home:
-        tokens = _chatgpt_tokens(codex_home=codex_home, credentials_manager=credentials_manager) or {}
-        if access_token is not None and tokens.get("access_token") != access_token:
-            # A reconnect replaced the login we borrowed. Do not use its subject for the old client.
-            msg = "Codex sign-in changed while preparing the request. Try again."
-            raise ProviderUnavailable(msg, provider="codex")
-        account_id = _account_id(tokens)
-        if not account_id and isinstance(id_token := tokens.get("id_token"), str):
-            sub = (_jwt_payload(id_token) or {}).get("sub")
-            if isinstance(sub, str):
-                account_id = sub
+    """Fingerprint the stored personal login without refreshing it or falling back to host auth."""
+    if not codex_home:
+        return _login_owner_tag(codex_home, None, None)
+    auth, tokens = _chatgpt_auth(codex_home=codex_home, credentials_manager=credentials_manager)
+    return _login_owner_tag(codex_home, auth, tokens)
+
+
+def _login_owner_tag(
+    codex_home: str | Path | None,
+    auth: Mapping[str, Any] | None,
+    tokens: Mapping[str, Any] | None,
+) -> str:
+    # The account ID names a workspace, not a user. The local login ID changes on reconnect, not token rotation.
     home = Path(codex_home).resolve() if codex_home else ""
-    return hashlib.sha256(f"{home}:{account_id or ''}".encode()).hexdigest()[:16]
+    auth, tokens = auth or {}, tokens or {}
+    login_id = auth.get("mindroom_login_id")
+    upstream_owner = tokens.get("login_owner_id") or auth.get("login_owner_id")
+    id_token = tokens.get("id_token")
+    sub = (_jwt_payload(id_token) or {}).get("sub") if isinstance(id_token, str) else None
+    identity = [
+        str(home),
+        login_id if isinstance(login_id, str) else "",
+        upstream_owner if isinstance(upstream_owner, str) else "",
+        _account_id(tokens) or "",
+        sub if isinstance(sub, str) else "",
+    ]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
 
 
-def _chatgpt_tokens(
+def _chatgpt_auth(
     *,
     codex_home: str | Path | None,
     credentials_manager: CredentialsManager | None,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Read the optional ChatGPT login shared by the static routing and login status probes."""
     auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
     try:
-        return read_codex_auth(auth_path, credentials_manager=credentials_manager)[1]
+        return read_codex_auth(auth_path, credentials_manager=credentials_manager)
     except CodexAuthError:
-        return None
+        return None, None
+
+
+@dataclass(frozen=True, slots=True)
+class BorrowedCodexLogin:
+    """Credentials and, for a personal login, the replay owner from the same snapshot."""
+
+    access_token: str = field(repr=False)
+    account_id: str | None
+    owner: str
 
 
 def borrow_codex_key(*, codex_home: str | Path | None) -> tuple[str, str | None]:
     """Return a valid shared Codex CLI access token and optional account id."""
-    return _borrow_codex_key(codex_home)
+    login = _borrow_codex_key(codex_home)
+    return login.access_token, login.account_id
 
 
 def borrow_user_codex_key(
@@ -252,6 +272,21 @@ def borrow_user_codex_key(
     rejected_access_token: str | None = None,
     credentials_manager: CredentialsManager | None = None,
 ) -> tuple[str, str | None]:
+    """Return the personal login's access token and optional account ID."""
+    login = borrow_user_codex_login(
+        codex_home,
+        rejected_access_token=rejected_access_token,
+        credentials_manager=credentials_manager,
+    )
+    return login.access_token, login.account_id
+
+
+def borrow_user_codex_login(
+    codex_home: str,
+    *,
+    rejected_access_token: str | None = None,
+    credentials_manager: CredentialsManager | None = None,
+) -> BorrowedCodexLogin:
     """Borrow a personal login, refreshing even an unexpired access token if Codex rejected it."""
     try:
         return _borrow_codex_key(
@@ -270,30 +305,44 @@ def _borrow_codex_key(
     user_scoped: bool = False,
     rejected_access_token: str | None = None,
     credentials_manager: CredentialsManager | None = None,
-) -> tuple[str, str | None]:
+) -> BorrowedCodexLogin:
     auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
     if not auth_path.exists():
         msg = f"Codex auth file not found at {auth_path}. Run `codex login` first."
         raise CodexAuthError(msg)
 
-    def usable() -> tuple[str, str | None] | None:
-        token = _usable_access_token(read_codex_auth(auth_path, credentials_manager=credentials_manager)[1])
-        return token if token is not None and token[0] != rejected_access_token else None
+    if not user_scoped:
+        # Keep the shared CLI's unlocked fast path, which also works with a read-only login directory.
+        _, tokens = read_codex_auth(auth_path)
+        if (access_token := _usable_access_token(tokens)) is not None:
+            return BorrowedCodexLogin(access_token, _account_id(tokens), "")
 
-    return borrow_under_lock(
-        auth_path,
-        usable=usable,
-        refresh=lambda: _refresh_codex_auth(auth_path, user_scoped, rejected_access_token, credentials_manager),
-    )
+    with advisory_file_lock(auth_path.with_name("auth.json.lock")):
+        auth, tokens = read_codex_auth(auth_path, credentials_manager=credentials_manager)
+        access_token = _usable_access_token(tokens)
+        if access_token is None or access_token == rejected_access_token:
+            _refresh_codex_auth(
+                auth_path,
+                auth,
+                tokens,
+                user_scoped=user_scoped,
+                rejected_access_token=rejected_access_token,
+                credentials_manager=credentials_manager,
+            )
+            access_token = str(tokens["access_token"])
+        owner = _login_owner_tag(codex_home, auth, tokens) if user_scoped else ""
+        return BorrowedCodexLogin(access_token, _account_id(tokens), owner)
 
 
 def _refresh_codex_auth(
     auth_path: Path,
+    auth: dict[str, Any],
+    tokens: dict[str, Any],
+    *,
     user_scoped: bool,
     rejected_access_token: str | None,
-    credentials_manager: CredentialsManager | None = None,
-) -> tuple[str, str | None]:
-    auth, tokens = read_codex_auth(auth_path, credentials_manager=credentials_manager)
+    credentials_manager: CredentialsManager | None,
+) -> None:
     refresh_token = tokens.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token.strip():
         # Local expiry alone isn't a rejection. Delete only the exact login Codex actually refused.
@@ -321,7 +370,6 @@ def _refresh_codex_auth(
     _update_tokens(tokens, refreshed)
     auth["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
     _write_auth(auth_path, auth, credentials_manager)
-    return str(tokens["access_token"]), _account_id(tokens)
 
 
 def _user_refresh_unavailable() -> ProviderUnavailable:
@@ -361,15 +409,15 @@ def _validated_tokens(auth: object) -> dict[str, Any]:
     return tokens
 
 
-def _usable_access_token(tokens: dict[str, Any]) -> tuple[str, str | None] | None:
+def _usable_access_token(tokens: dict[str, Any]) -> str | None:
     access_token = str(tokens["access_token"])
     expires_at = _jwt_exp(access_token)
     if expires_at is None or time.time() >= expires_at - _CODEX_REFRESH_SKEW_SECONDS:
         return None
-    return access_token, _account_id(tokens)
+    return access_token
 
 
-def _account_id(tokens: dict[str, Any]) -> str | None:
+def _account_id(tokens: Mapping[str, Any]) -> str | None:
     return str(tokens["account_id"]) if tokens.get("account_id") else None
 
 

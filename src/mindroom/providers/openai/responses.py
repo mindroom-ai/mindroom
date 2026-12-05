@@ -57,7 +57,7 @@ from mindroom.tool_system.context_bound_streams import closing_async_stream
 from mindroom.usage.limit_store import normalize_codex_scope_key, record_codex_headers
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from openai import AsyncOpenAI
 
@@ -162,19 +162,18 @@ class ResponsesAdapter:
     settings: ResponsesSettings
     clients: SDKClients
     codex_credentials_manager: CredentialsManager | None = None
+    client_owner: Callable[[AsyncOpenAI], str | None] | None = None
 
     @property
     def _personal_codex(self) -> bool:
         return self.wire.route == "codex" and self.settings.auth_scope == "user"
 
-    def _codex_encrypted_owner(self, *, account_id: str | None = None, access_token: str | None = None) -> str | None:
+    def _planned_encrypted_owner(self) -> str | None:
         if not self._personal_codex:
             return None
         return codex_login_owner(
             codex_home=self.settings.codex_home,
             credentials_manager=self.codex_credentials_manager,
-            account_id=account_id,
-            access_token=access_token,
         )
 
     @property
@@ -270,7 +269,7 @@ class ResponsesAdapter:
             model_id=self.identity.id,
             endpoint=self.identity.endpoint,
             history_generation=history_generation,
-            protocol=self._codex_encrypted_owner(),
+            protocol=self._planned_encrypted_owner(),
         )
         return NativeCompactionReplay(route=route, threshold=threshold)
 
@@ -282,7 +281,7 @@ class ResponsesAdapter:
         that cannot be read is sent as the media fallback's note, so it counts the media allowance instead.
         """
         counter, scope = self.token_counter, self.wire.reset_scope
-        encrypted_owner = self._codex_encrypted_owner()
+        encrypted_owner = self._planned_encrypted_owner()
         media_messages = None
         if self.wire.route == "codex" and request.native_compaction is not None:
             suffix = replace(request, messages=request.messages[start:]) if start else request
@@ -311,7 +310,7 @@ class ResponsesAdapter:
             # The server prepends hidden conversation history even during portable replay.
             return None
         cache_route_key = self.cache_route_key
-        encrypted_owner = self._codex_encrypted_owner()
+        encrypted_owner = self._planned_encrypted_owner()
         if (
             not request.portable_replay
             and self.settings.has_body_overrides(("previous_response_id",))
@@ -449,15 +448,7 @@ class ResponsesAdapter:
         try:
             client = await self.clients.client()
             headers = self._routing_headers(client.default_headers)
-            encrypted_owner = (
-                await asyncio.to_thread(
-                    self._codex_encrypted_owner,
-                    account_id=headers.get("chatgpt-account-id"),
-                    access_token=client.api_key,
-                )
-                if self._personal_codex
-                else None
-            )
+            encrypted_owner = self.client_owner(client) if self.client_owner is not None else None
             routing_injected = without_codex_auth_headers(injected) if self._personal_codex else injected
             headers |= non_secret_routing_headers(routing_injected, dynamic=True, tracked=headers)
             dispatched = self._cache_route_key(headers)

@@ -83,6 +83,16 @@ def _reaped(ready: Path) -> None:
     assert not Path(home).exists()
 
 
+def _check_saved_login(auth_file: Path, original: bytes, *, completed: bool) -> None:
+    if completed:
+        saved = json.loads(auth_file.read_bytes())
+        assert saved.pop("mindroom_login_id") != json.loads(original)["mindroom_login_id"]
+        assert saved == _NEW
+    else:
+        assert auth_file.read_bytes() == original
+    assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["completed", "failed", "canceled", "expired", "shutdown"])
 async def test_login_lifecycle(
@@ -96,6 +106,8 @@ async def test_login_lifecycle(
     paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
     home = user_codex_home(tmp_path, _USER)
     write_codex_auth(home, _ORIGINAL)
+    auth_file = home / "auth.json"
+    original = auth_file.read_bytes()
     alice_key, bob_key = (f"model:codex:user:{user_codex_home(tmp_path, owner).name}" for owner in (_USER, _OTHER))
     monkeypatch.setitem(fallback._COOLDOWN_UNTIL, alice_key, 3.0)
     monkeypatch.setitem(fallback._COOLDOWN_UNTIL, bob_key, 4.0)
@@ -126,9 +138,7 @@ async def test_login_lifecycle(
                 await asyncio.sleep(0.01)
         assert status.signed_in
         _reaped(ready)
-        auth_file = home / "auth.json"
-        assert json.loads(auth_file.read_text(encoding="utf-8")) == (_NEW if outcome == "completed" else _ORIGINAL)
-        assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
+        _check_saved_login(auth_file, original, completed=outcome == "completed")
         if outcome in {"canceled", "shutdown"}:
             assert current is None
         else:
