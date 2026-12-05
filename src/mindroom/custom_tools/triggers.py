@@ -179,6 +179,7 @@ _UPDATABLE_FIELDS: tuple[str, ...] = (
     "max_fires_per_hour",
     "expires_in_hours",
     "reopen_on_fire",
+    "silent",
     "once",
     "enabled",
     "heartbeat_interval_seconds",
@@ -194,6 +195,7 @@ _COMMON_REACTIVE_PARAMS: frozenset[str] = frozenset(
         "new_thread",
         "thread_key",
         "reopen_on_fire",
+        "silent",
         "once",
         "max_fires_per_hour",
         "cooldown_seconds",
@@ -229,6 +231,7 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
             "include_bots",
             "auto_disable_on_close",
             "reopen_on_fire",
+            "silent",
             "poll_interval_seconds",
             "target_agent",
             "target_room_id",
@@ -251,6 +254,7 @@ _WRITE_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
             "target_thread_id",
             "new_thread",
             "reopen_on_fire",
+            "silent",
             "allowed_kinds",
             "replay_window_seconds",
             "max_body_bytes",
@@ -633,6 +637,7 @@ class TriggersTools(Toolkit):
             agent=target_agent or context.agent_name,
             new_thread=new_thread,
             reopen_on_fire=reopen_on_fire,
+            silent=bool(args["silent"]),
         )
 
     @classmethod
@@ -750,6 +755,7 @@ class TriggersTools(Toolkit):
             thread_key=thread_key,
             thread_key_from_event=thread_key_from_event,
             reopen_on_fire=reopen_on_fire,
+            silent=bool(args["silent"]),
             prompt=prompt,
         )
 
@@ -1018,6 +1024,7 @@ class TriggersTools(Toolkit):
             "description": record.description,
             "owner_user_id": record.owner_user_id,
             "target": record.target.model_dump(mode="json"),
+            "silent": record.target.silent,
             "key_id": record.key_id,
             "public_key_fingerprint": record.public_key_fingerprint,
             "allowed_kinds": list(record.allowed_kinds),
@@ -1045,6 +1052,7 @@ class TriggersTools(Toolkit):
             ),
             "enabled": enabled,
             "disabled_reason": disabled_reason,
+            "silent": record.target.silent,
         }
 
     @staticmethod
@@ -1254,6 +1262,7 @@ class TriggersTools(Toolkit):
         new_thread: bool | None = None,
         thread_key: str | None = None,
         reopen_on_fire: bool | None = None,
+        silent: bool | None = None,
         once: bool | None = None,
         max_fires_per_hour: int | None = None,
         cooldown_seconds: int | None = None,
@@ -1279,10 +1288,11 @@ class TriggersTools(Toolkit):
         - `create` (`public_key`, and `trigger_id` outside shared rooms): raw base64/OpenSSH/PEM; `key_id`='default', `allowed_kinds`, `replay_window_seconds`, `max_body_bytes`, `heartbeat_interval_seconds` (30-604800; send `trigger.heartbeat` once per interval, not per poll).
         For polling, prefer `watch_script`; use `create` only for senders that can't run inside MindRoom.
         Before reporting success, have the real watcher process send a test delivery, not your shell.
-        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears).
+        - `update` (`trigger_id`, owner only): patch reactive rule (`enabled` supported; `''` clears `pattern`/`triage_instructions`, `[]` clears `senders`) or direct `heartbeat_interval_seconds` (`0` clears); either can update `silent`.
         - `set_enabled` (`trigger_id`, `enabled`=False), `delete` (`trigger_id`), `rotate_key` (`trigger_id`, `public_key`, optional `key_id`).
 
         Reactive IDs auto-generate; `room_id`, `target_room_id`, and `target_agent` default to current. `target_thread_id` defaults to current thread in current room (same-room `watch_room`: `'origin'`); `'room'` means main timeline. `new_thread=True` starts a thread (group via `thread_key`); `reopen_on_fire` clears `resolved`.
+        `silent=True` wakes without a chat message; `NO_REPLY` suppresses visible output only in this mode. Silent wakes cannot use keyed new threads or reopen a thread until there is visible output.
         Limits: `once`, `max_fires_per_hour` (10), `cooldown_seconds` (0), `expires_in_hours` (<=8760).
         Tool-less triage: `triage_instructions`, `triage_judgment` (alias in `judgments`; omit on create or pass `''` to use `judgments.default`), `triage_threshold` (0..1; default 0.8).
         """
@@ -1780,17 +1790,20 @@ class TriggersTools(Toolkit):
         record = await call.load(resolved_trigger_id, reactive_lookup=True)
         interval = args["heartbeat_interval_seconds"]
         if isinstance(record, ExternalTriggerRecord):
-            if interval is None or any(
-                args[name] is not None for name in _UPDATABLE_FIELDS if name != "heartbeat_interval_seconds"
+            if any(
+                args[name] is not None
+                for name in _UPDATABLE_FIELDS
+                if name not in {"heartbeat_interval_seconds", "silent"}
             ):
-                msg = "Only heartbeat_interval_seconds can be updated on direct triggers."
+                msg = "Only heartbeat_interval_seconds and silent can be updated on direct triggers."
                 raise ValueError(msg)
             interval = _validate_heartbeat_interval(interval, allow_clear=True)
             updated_direct = await run_blocking_until_complete(
                 partial(
-                    ExternalTriggerStore(context.runtime_paths).update_heartbeat,
+                    ExternalTriggerStore(context.runtime_paths).update_settings,
                     resolved_trigger_id,
-                    heartbeat_interval_seconds=None if interval == 0 else interval,
+                    heartbeat_interval_seconds=... if interval is None else None if interval == 0 else interval,
+                    silent=args["silent"],
                     actor_user_id=context.requester_id,
                     config=context.config,
                     authorize=call.store_authorizer,
@@ -2589,7 +2602,7 @@ async def _build_updated_reactive_record(
         _validate_max_fires_per_hour(args["max_fires_per_hour"], policy=policy)
     if args["cooldown_seconds"] is not None:
         _validate_cooldown_seconds(args["cooldown_seconds"])
-    target_updates = {k: args[k] for k in ("prompt", "reopen_on_fire") if args[k] is not None}
+    target_updates = {k: args[k] for k in ("prompt", "reopen_on_fire", "silent") if args[k] is not None}
     new_target = (
         TriggerTargetSpec.model_validate(existing.target.model_dump() | target_updates)
         if target_updates

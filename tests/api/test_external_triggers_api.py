@@ -199,7 +199,12 @@ def _create_record(runtime_paths: constants.RuntimePaths, config: Config, public
     )
 
 
-def _create_new_thread_record(trigger_api: TriggerApiContext, *, trigger_id: str = "campground-threads") -> str:
+def _create_new_thread_record(
+    trigger_api: TriggerApiContext,
+    *,
+    trigger_id: str = "campground-threads",
+    silent: bool = False,
+) -> str:
     """Create a reusable signed trigger that opens a per-fire thread on every delivery."""
     ExternalTriggerStore(trigger_api.runtime_paths).create_record(
         trigger_id=trigger_id,
@@ -207,7 +212,7 @@ def _create_new_thread_record(trigger_api: TriggerApiContext, *, trigger_id: str
         created_by_agent_name="research",
         created_in_room_id="campground",
         created_in_thread_id=None,
-        target=ExternalTriggerTarget(room_id="campground", thread_id=None, agent="research", new_thread=True),
+        target=ExternalTriggerTarget(room_id="campground", agent="research", new_thread=True, silent=silent),
         public_key=_public_key_b64(trigger_api.private_key),
         key_id="campground-main",
         allowed_kinds=["campground.availability"],
@@ -1334,7 +1339,7 @@ def test_heartbeat_monitor_and_signed_deliveries_share_activity(
     monkeypatch.setattr(external_triggers_api, "execute_external_trigger", execute)
 
     store = ExternalTriggerStore(runtime_paths)
-    armed = store.update_heartbeat("campground", heartbeat_interval_seconds=60, actor_user_id=_OWNER, config=config)
+    armed = store.update_settings("campground", heartbeat_interval_seconds=60, actor_user_id=_OWNER, config=config)
     now = armed.updated_at
     clock = SimpleNamespace(time=lambda: now)
     monkeypatch.setattr(external_triggers_api, "time", clock)
@@ -1425,7 +1430,7 @@ async def test_heartbeat_monitor_preserves_deadline_and_alert_across_restarts(
     config, runtime_paths = config_lifecycle.read_app_committed_runtime_config(api_main.app)
     store = ExternalTriggerStore(runtime_paths)
     interval = 7 * 86400
-    armed = store.update_heartbeat(
+    armed = store.update_settings(
         "campground",
         heartbeat_interval_seconds=interval,
         actor_user_id=_OWNER,
@@ -1573,6 +1578,29 @@ def test_thread_key_groups_new_thread_deliveries_into_one_matrix_thread(
         "$reply-a",
         "$root-b",
     ]
+
+
+def test_silent_new_thread_rejects_thread_key_before_claiming_delivery(
+    trigger_api: TriggerApiContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hidden wake cannot become a keyed root; the same authenticated delivery can retry unkeyed."""
+    execute = AsyncMock(return_value="$hidden")
+    monkeypatch.setattr("mindroom.api.external_triggers.execute_external_trigger", execute)
+    trigger_id = _create_new_thread_record(trigger_api, trigger_id="tr_silent_demo", silent=True)
+    rejected = _post_signed(
+        trigger_api,
+        body=_body(event_id="sample", thread_key="chat:C1:42"),
+        nonce="silent-nonce",
+        trigger_id=trigger_id,
+    )
+    assert rejected.status_code == 422
+    assert "thread_key" in rejected.json()["detail"]
+    execute.assert_not_awaited()
+    accepted = _post_signed(trigger_api, body=_body(event_id="sample"), nonce="silent-nonce", trigger_id=trigger_id)
+    assert accepted.status_code == 202
+    assert execute.await_args.kwargs["snapshot"].target.silent is True
+    assert execute.await_args.kwargs["continue_thread_event_id"] is None
 
 
 def test_thread_key_is_ignored_for_fixed_thread_targets(

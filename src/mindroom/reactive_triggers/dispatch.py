@@ -16,6 +16,7 @@ from mindroom.constants import (
     HOOK_SOURCE_KEY,
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     TRIGGER_HEALTH_KEY,
@@ -32,7 +33,7 @@ from mindroom.external_triggers.policy import is_source_subscriber_allowed
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
-from mindroom.matrix.message_builder import build_message_content, markdown_to_html
+from mindroom.matrix.message_builder import build_message_content, markdown_to_html, silent_wake_extra_content
 from mindroom.matrix.room_reconciliation import RoomStateSnapshot, read_room_state
 from mindroom.matrix.source_provenance import TurnSource
 from mindroom.reactive_triggers.external_sources import check_external_event_source_access
@@ -522,9 +523,11 @@ async def dispatch_reactive_trigger(
     thread_event_id, thread_key = resolved_thread
     per_fire_root = rule.target.new_thread and thread_event_id is None
 
-    latest_thread_event_id = await _latest_thread_event_id(target_bot, rule.target.room_id, thread_event_id)
+    latest_thread_event_id = (
+        None if rule.target.silent else await _latest_thread_event_id(target_bot, rule.target.room_id, thread_event_id)
+    )
 
-    if rule.target.reopen_on_fire and thread_event_id is not None:
+    if not rule.target.silent and rule.target.reopen_on_fire and thread_event_id is not None:
         try:
             await reopen_thread_if_resolved(
                 target_bot.client,
@@ -560,6 +563,7 @@ async def dispatch_reactive_trigger(
         content,
         provenance=provenance,
         transaction_id=transaction_id,
+        message_type=SILENT_SCHEDULE_EVENT_TYPE if rule.target.silent else "m.room.message",
     )
     if delivered is None:
         return DispatchResult(status="retry", reason="matrix_send_failed")
@@ -857,14 +861,22 @@ def _build_dispatch_content(
         ):
             denied |= DENY_ALL.denied
         restrictions = TurnRestrictions(denied=denied)
-    if per_fire_root:
+    if rule.target.silent:
+        extra_content.update(
+            silent_wake_extra_content(
+                rule.trigger_id,
+                rule.description.strip() or f"{rule.source.source_type.replace('_', ' ')} trigger",
+                thread_event_id,
+            ),
+        )
+    elif per_fire_root:
         extra_content[PER_FIRE_THREAD_ROOT_KEY] = True
 
     content = build_message_content(
         body=plain_text,
         formatted_body=markdown_to_html(markdown_text),
         mentioned_user_ids=mentioned_user_ids,
-        thread_event_id=thread_event_id,
+        thread_event_id=None if rule.target.silent else thread_event_id,
         latest_thread_event_id=latest_thread_event_id,
         extra_content=extra_content,
     )

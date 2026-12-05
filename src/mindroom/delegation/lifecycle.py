@@ -52,7 +52,6 @@ from mindroom.delegation.state import (
 from mindroom.delegation.steering import format_steering_message
 from mindroom.delegation.storage import delegation_storage_config, freeze_delegation_storage, open_child_storage
 from mindroom.delegation.workers import child_placement
-from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.failure_text import failure_text
 from mindroom.live_frames import subagents as subagent_frames
 from mindroom.llm.events import RunFinished, TextDelta, ToolCompleted, ToolProgress, ToolStarted
@@ -568,7 +567,7 @@ def _subagent_sink(context: ToolRuntimeContext, observation: ChildRunObservation
     if (
         orchestrator is None
         or not context.room_id
-        or context.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+        or context.silent
         or not context.current_config.defaults.streaming.live_frames
     ):
         return None

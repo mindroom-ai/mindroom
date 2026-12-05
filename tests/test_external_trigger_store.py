@@ -1038,10 +1038,10 @@ def test_heartbeat_management_resets_alert(tmp_path: Path) -> None:
     still_enabled = store.set_enabled(trigger_id, enabled=True, actor_user_id=_OWNER, config=config)
     assert still_enabled.heartbeat_alerted_at == alerted_at
     assert still_enabled.version == rotated.version + 1
-    reapplied = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=60, actor_user_id=alias, config=config)
+    reapplied = store.update_settings(trigger_id, heartbeat_interval_seconds=60, actor_user_id=alias, config=config)
     assert reapplied.heartbeat_alerted_at == alerted_at
     assert reapplied.version == still_enabled.version + 1
-    updated = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=120, actor_user_id=alias, config=config)
+    updated = store.update_settings(trigger_id, heartbeat_interval_seconds=120, actor_user_id=alias, config=config)
     assert updated.heartbeat_alerted_at == alerted_at
     assert updated.heartbeat_interval_seconds == 120
     assert updated.version == reapplied.version + 1
@@ -1054,7 +1054,7 @@ def test_heartbeat_management_resets_alert(tmp_path: Path) -> None:
     enabled = store.set_enabled(trigger_id, enabled=True, actor_user_id=_OWNER, config=config)
     assert enabled.heartbeat_alerted_at is None
     mark(enabled)
-    disarmed = store.update_heartbeat(trigger_id, heartbeat_interval_seconds=None, actor_user_id=alias, config=config)
+    disarmed = store.update_settings(trigger_id, heartbeat_interval_seconds=None, actor_user_id=alias, config=config)
     assert disarmed.heartbeat_interval_seconds is None
     assert disarmed.heartbeat_alerted_at is None
     assert store.get_record(trigger_id) == disarmed
@@ -1067,7 +1067,7 @@ def test_store_validates_heartbeat_interval_on_update(tmp_path: Path, interval: 
     config = _config()
     record = _create(store, config)
     with pytest.raises(ValidationError, match="heartbeat_interval_seconds"):
-        store.update_heartbeat(
+        store.update_settings(
             record.trigger_id,
             heartbeat_interval_seconds=interval,
             actor_user_id=_OWNER,

@@ -4764,7 +4764,6 @@ depends_on = [
     "mindroom.matrix.mentions",
     "mindroom.matrix.message_builder",
     "mindroom.matrix.segmented_messages",
-    "mindroom.dispatch_source",
     "mindroom.error_handling",
     "mindroom.final_delivery",
     "mindroom.logging_config",
@@ -5820,7 +5819,6 @@ depends_on = [
     "mindroom.teams.presentation",
     "mindroom.tool_system.events",
     "mindroom.user_turn_time",
-    "mindroom.dispatch_source",
 ]
 visibility = [
     "mindroom.response_runner",
@@ -5875,7 +5873,6 @@ depends_on = [
     "mindroom.mid_turn",
     "mindroom.response_sources",
     "mindroom.authorization",
-    "mindroom.dispatch_source",
 ]
 visibility = [
     "mindroom.turn_rerun",
@@ -6076,7 +6073,6 @@ depends_on = [
     "mindroom.streaming",
     "mindroom.scheduling.scheduled_run_records",
     "mindroom.background_tasks",
-    "mindroom.dispatch_source",
     "mindroom.final_delivery",
     "mindroom.logging_config",
     "mindroom.message_target",
@@ -13712,7 +13708,6 @@ depends_on = [
     "mindroom.authorization",
     "mindroom.background_tasks",
     "mindroom.delegation.workers",
-    "mindroom.dispatch_source",
     "mindroom.logging_config",
     "mindroom.redaction",
     "mindroom.requester_identity",

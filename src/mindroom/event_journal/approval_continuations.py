@@ -212,6 +212,7 @@ def _origin_to_dict(origin: TurnOrigin) -> dict[str, object]:
         "trust": origin.trust.value,
         "acts_for_requester": origin.acts_for_requester,
         "automation_origin": origin.automation_origin,
+        "silent": origin.silent,
         "restrictions": origin.restrictions.to_dict(),
     }
 
@@ -257,6 +258,7 @@ def _origin_from_dict(stored: Mapping[str, object], *, legacy_hook_source: objec
         #   continuation paused before contact turns let another sender's message run for an agent's owner.
         # Coverage: tests/test_event_journal_store.py::TestApprovalContinuations::test_continuation_origin_without_the_acts_for_requester_flag_loads_with_it_unset.
         acts_for_requester=stored.get("acts_for_requester") is True,
+        silent=stored.get("silent") is True,  # TurnOrigin also restores the legacy silent-schedule default.
         automation_origin=automation_origin,
         restrictions=restrictions,
     )

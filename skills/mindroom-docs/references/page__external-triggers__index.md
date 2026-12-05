@@ -16,6 +16,12 @@ Triggers are created and managed by tool calls in a live Matrix conversation, no
 Trigger records are stored in the primary runtime's [control state](https://docs.mindroom.chat/deployment/storage/#data-persistence) (`reactive_triggers.db` for reactive triggers, alongside direct trigger records and replay claims).
 Agent workers and sandbox runners do not receive the control state path.
 
+## Silent Wakes
+
+Pass `silent=True` when creating a reactive or direct signed trigger, or toggle it with `triggers_write(action="update", trigger_id=..., silent=...)`. A silent wake posts no chat message and shows no typing or streaming progress. An exact `NO_REPLY` becomes a collapsed Matrix run record; findings and approval prompts still post normally. Without `silent=True`, `NO_REPLY` does not suppress the reply.
+
+A silent wake can target an existing thread without reopening it until a visible report or approval arrives. An unkeyed `new_thread=True` is allowed, but the hidden wake is not a thread root. Silent new-thread targets cannot use `thread_key` (including signed payloads) or group by an event-derived key.
+
 ## Configuration
 
 The `mindroom config init` starter and new hosted instances give Mind the `triggers` tool with `defer: true`.

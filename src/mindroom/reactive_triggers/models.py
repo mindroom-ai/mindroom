@@ -295,6 +295,7 @@ class TriggerTargetSpec(BaseModel):
     thread_key: str | None = Field(default=None, max_length=256)
     thread_key_from_event: bool = False
     reopen_on_fire: bool = False
+    silent: bool = False
     prompt: str = Field(min_length=1, max_length=4000)
 
     @field_validator("agent", "room_id", "prompt")
@@ -320,6 +321,9 @@ class TriggerTargetSpec(BaseModel):
             raise ValueError(msg)
         if self.thread_key_from_event and not self.new_thread:
             msg = "thread_key_from_event requires new_thread=True"
+            raise ValueError(msg)
+        if self.silent and self.new_thread and (self.thread_key is not None or self.thread_key_from_event):
+            msg = "Silent triggers cannot group new threads by thread_key or thread_key_from_event"
             raise ValueError(msg)
         if self.thread_key_from_event and self.thread_key is not None:
             msg = "thread_key_from_event and thread_key are mutually exclusive"

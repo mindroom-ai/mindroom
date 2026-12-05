@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from mindroom.constants import (
     ORIGINAL_SENDER_KEY,
     PER_FIRE_THREAD_ROOT_KEY,
+    SILENT_SCHEDULE_EVENT_TYPE,
     SKIP_MENTIONS_KEY,
     SOURCE_KIND_KEY,
     TRIGGER_HEALTH_KEY,
@@ -18,7 +19,7 @@ from mindroom.external_triggers.models import HEARTBEAT_TRIGGER_KIND
 from mindroom.hooks.sender import send_matrix_message
 from mindroom.logging_config import get_logger
 from mindroom.matrix.mentions import format_entity_mention
-from mindroom.matrix.message_builder import build_message_content, markdown_to_html
+from mindroom.matrix.message_builder import build_message_content, markdown_to_html, silent_wake_extra_content
 from mindroom.matrix.room_reconciliation import read_room_state
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.requester_identity import equivalent_requester_ids
@@ -81,7 +82,7 @@ async def execute_external_trigger(
     else:
         thread_event_id = None if snapshot.target.new_thread else snapshot.target.thread_id
     latest_thread_event_id = None
-    if thread_event_id is not None:
+    if thread_event_id is not None and not snapshot.target.silent:
         latest_thread_event_id = await conversation_reader.latest_thread_event_id(
             room_id=room_id,
             thread_id=thread_event_id,
@@ -94,19 +95,28 @@ async def execute_external_trigger(
     )
     plain_text = _build_external_trigger_text(plain_target, payload)
     markdown_text = _build_external_trigger_text(markdown_target, payload)
+    extra_content = _external_trigger_content_metadata(
+        snapshot,
+        payload,
+        per_fire_root=not snapshot.target.silent and snapshot.target.new_thread and continue_thread_event_id is None,
+    )
+    if snapshot.target.silent:
+        extra_content.update(
+            silent_wake_extra_content(
+                snapshot.trigger_id,
+                snapshot.description.strip() or payload.title or payload.kind,
+                thread_event_id,
+            ),
+        )
     content = build_message_content(
         body=plain_text,
         formatted_body=markdown_to_html(markdown_text),
         mentioned_user_ids=mentioned_user_ids,
-        thread_event_id=thread_event_id,
+        thread_event_id=None if snapshot.target.silent else thread_event_id,
         latest_thread_event_id=latest_thread_event_id,
-        extra_content=_external_trigger_content_metadata(
-            snapshot,
-            payload,
-            per_fire_root=snapshot.target.new_thread and continue_thread_event_id is None,
-        ),
+        extra_content=extra_content,
     )
-    if snapshot.target.reopen_on_fire and thread_event_id is not None:
+    if not snapshot.target.silent and snapshot.target.reopen_on_fire and thread_event_id is not None:
         try:
             await reopen_thread_if_resolved(
                 client,
@@ -123,7 +133,13 @@ async def execute_external_trigger(
                 exc_info=True,
             )
 
-    delivered = await send_matrix_message(client, room_id, content, provenance=SYSTEM_OUTPUT)
+    delivered = await send_matrix_message(
+        client,
+        room_id,
+        content,
+        provenance=SYSTEM_OUTPUT,
+        message_type=SILENT_SCHEDULE_EVENT_TYPE if snapshot.target.silent else "m.room.message",
+    )
     if delivered is None:
         return None
     return delivered.event_id

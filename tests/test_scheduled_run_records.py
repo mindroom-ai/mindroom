@@ -389,7 +389,7 @@ async def test_silent_job_follow_up_writes_no_scheduled_run_receipts(tmp_path: P
         sender_id="@mindroom_watcher:localhost",
         prompt="Follow up silently.",
     )
-    assert envelope.source_kind == SILENT_SCHEDULE_SOURCE_KIND
+    assert envelope.origin.silent
     await record_silent_schedule_started_if_needed(
         entity_name="watcher",
         agent_names=("watcher",),

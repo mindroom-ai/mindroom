@@ -76,6 +76,12 @@ class TurnOrigin:
     acts_for_requester: bool = False
     automation_origin: str | None = None
     restrictions: TurnRestrictions = field(default_factory=TurnRestrictions)
+    silent: bool = False
+
+    def __post_init__(self) -> None:
+        """Keep silent schedules quiet even in reconstructed origins that predate the flag."""
+        if self.source_kind == SILENT_SCHEDULE_SOURCE_KIND:
+            object.__setattr__(self, "silent", True)
 
     @property
     def may_dispatch_without_mention(self) -> bool:
@@ -151,6 +157,7 @@ def classify_turn_origin(
     routed: bool = False,
     automation_origin: str | None = None,
     restrictions: TurnRestrictions | None = None,
+    silent: bool = False,
 ) -> TurnOrigin:
     """Return the canonical origin policy for one inbound turn; `routed` marks one a room's steward routed."""
     sender_kind = SenderKind.MANAGED_ENTITY if sender_entity_name is not None else SenderKind.USER
@@ -182,6 +189,7 @@ def classify_turn_origin(
             else (source_kind if is_automation_source_kind(source_kind) else None)
         ),
         restrictions=restrictions if restrictions is not None else TurnRestrictions(),
+        silent=silent and sender_kind is SenderKind.MANAGED_ENTITY,
     )
 
 

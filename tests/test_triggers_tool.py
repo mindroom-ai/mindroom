@@ -299,6 +299,7 @@ async def test_watch_room_creates_rule_with_origin_default_cursor_and_notify(tmp
         "thread_key": None,
         "thread_key_from_event": False,
         "reopen_on_fire": False,
+        "silent": False,
         "prompt": "Alert me on urgent deploys.",
     }
     assert trigger["triage"] == {
@@ -896,6 +897,16 @@ async def test_watch_room_new_thread_with_thread_key_and_non_human_rejection(tmp
         ok_key = _payload(
             await tool.triggers_write(action="watch_room", prompt="Watch", new_thread=True, thread_key="grp-1"),
         )
+        keyed_id = ok_key["trigger"]["trigger_id"]
+        bad_update = _payload(await tool.triggers_write(action="update", trigger_id=keyed_id, silent=True))
+        assert bad_update["status"] == "error"
+        assert "thread_key" in bad_update["message"]
+
+        plain = _payload(await tool.triggers_write(action="watch_room", prompt="Watch", new_thread=True))
+        plain_id = plain["trigger"]["trigger_id"]
+        for silent in (True, False):
+            updated = _payload(await tool.triggers_write(action="update", trigger_id=plain_id, silent=silent))
+            assert updated["trigger"]["target"]["silent"] is silent
 
     assert bad_key["status"] == "error"
     assert "thread_key" in bad_key["message"]
@@ -1459,7 +1470,8 @@ async def test_unified_triggers_schema_size_and_required_arg_validation(tmp_path
     )
     assert len(by_name["triggers_read"].parameters["properties"]) == 8
     write = by_name["triggers_write"]
-    assert len(write.parameters["properties"]) == 42
+    assert len(write.parameters["properties"]) == 43
+    assert write.parameters["properties"]["silent"] == {"type": "boolean"}
     assert write.parameters["properties"]["triage_judgment"] == {"type": "string"}
     assert write.parameters["properties"]["heartbeat_interval_seconds"] == {"type": "integer"}
     assert write.description is not None
@@ -1867,8 +1879,13 @@ async def test_direct_heartbeat_interval_create_update_and_clear_are_owner_only(
             trigger_id="sender",
             public_key=_PUBLIC_KEY,
             heartbeat_interval_seconds=30,
+            silent=True,
         )
         trigger = _payload(created)["trigger"]
+        assert trigger["silent"] is True
+        updated = _payload(await tool.triggers_write(action="update", trigger_id="sender", silent=False))["trigger"]
+        assert updated["silent"] is False
+        assert updated["heartbeat_interval_seconds"] == 30
         assert trigger["heartbeat_interval_seconds"] == 30
         assert trigger["last_heartbeat_at"] is None
         assert trigger["heartbeat_alerted_at"] is None
@@ -3527,8 +3544,12 @@ async def test_shared_room_can_watch_pr_for_current_agent(tmp_path: Path) -> Non
             ),
         ),
     ):
-        created = _payload(await TriggersTools().triggers_write(action="watch_pr", repo="org/repo", number=1))
+        created = _payload(
+            await TriggersTools().triggers_write(action="watch_pr", repo="acme/demo", number=42, silent=True),
+        )
     assert created["status"] == "ok", created
+    assert created["trigger"]["silent"] is True
+    assert created["trigger"]["target"]["reopen_on_fire"] is True
     assert (created["trigger"]["target"]["room_id"], created["trigger"]["target"]["agent"]) == (
         "!lobby:example.org",
         "watcher",
