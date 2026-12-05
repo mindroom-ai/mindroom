@@ -187,14 +187,8 @@ export function ModelAccounts() {
     </Alert>
   );
   if (!account) return account === undefined ? alert || null : null;
-  const {
-    connected,
-    has_credentials,
-    plan_type,
-    display_name,
-    cli_available,
-    models,
-  } = account;
+  const { connected, has_credentials, plan_type, display_name, models } =
+    account;
   const configured = models.length > 0;
   const canDisconnect = connected || has_credentials;
   const connectLabel =
@@ -238,7 +232,7 @@ export function ModelAccounts() {
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {(pending || (configured && cli_available)) && (
+              {(pending || configured) && (
                 <Button
                   {...buttonProps}
                   variant={pending ? "ghost" : "outline"}
@@ -254,12 +248,6 @@ export function ModelAccounts() {
               )}
             </div>
           </div>
-          {configured && !cli_available && (
-            <p className="text-sm text-muted-foreground">
-              The Codex CLI is not installed on this server, so it cannot start
-              a sign-in.
-            </p>
-          )}
           {pending && <DeviceCode key={pending.login_id} challenge={pending} />}
         </CardContent>
       </Card>

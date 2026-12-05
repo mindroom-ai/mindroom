@@ -10,7 +10,7 @@ The same model can have different IDs on different providers; check the [OpenAI]
 - `bedrock_claude` - Anthropic Claude models on Amazon Bedrock
 - `azure` - OpenAI models through Azure OpenAI deployments
 - `openai` - GPT models and OpenAI-compatible endpoints
-- `codex` or `openai_codex` - OpenAI models available through a local Codex CLI ChatGPT login
+- `codex` or `openai_codex` - OpenAI models available through a ChatGPT sign-in for Codex
 - `kimi` or `kimi_code` - Kimi models available through a local Kimi Code CLI login
 - `claude_code` - Claude models on your own Claude subscription, through a local Claude Code sign-in
 - `github_copilot` or `copilot` - models available to a GitHub Copilot account
@@ -309,8 +309,9 @@ To keep the key out of YAML, omit `extra_kwargs.api_key` and save the key in thi
 
 ## Codex Models with ChatGPT Login
 
-Use `provider: codex` to call models through an authenticated local Codex CLI session instead of the billed OpenAI API.
-Run `codex login` first so `~/.codex/auth.json` contains ChatGPT OAuth tokens; MindRoom refreshes the access token as needed.
+Use `provider: codex` to call models through a ChatGPT sign-in instead of the billed OpenAI API.
+For [personal sign-ins in Connections](https://docs.mindroom.chat/connections-portal/#model-accounts), set `extra_kwargs.auth_scope: user`; no Codex CLI is required.
+For the default shared sign-in, provide a `~/.codex/auth.json` from `codex login`; MindRoom refreshes the access token as needed.
 Model access and usage limits depend on the logged-in ChatGPT account, so check the [current Codex model catalog](https://developers.openai.com/codex/models).
 
 | Model | Model ID | Best fit |

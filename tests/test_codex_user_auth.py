@@ -36,13 +36,13 @@ from mindroom.providers.openai import cli_login
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
+    _read_codex_auth,
     borrow_user_codex_key,
     borrow_user_codex_login,
     codex_account_id,
     codex_login_owner,
     codex_login_status,
     delete_codex_auth,
-    read_codex_auth,
     user_codex_home,
     write_codex_auth,
 )
@@ -176,7 +176,7 @@ def test_codex_login_owner_includes_fresh_login_id_and_upstream_owner(tmp_path: 
         "login_owner_id": "top-level-owner",
     }
     write_codex_auth(home, auth, credentials_manager=manager)
-    stored, _ = read_codex_auth(home / "auth.json", credentials_manager=manager)
+    stored, _ = _read_codex_auth(home / "auth.json", credentials_manager=manager)
     login_id = stored["mindroom_login_id"]
     assert login_id != auth["mindroom_login_id"] == "incoming-id"
     upstream_owner = "token-owner" if owner_in_tokens else "top-level-owner"
@@ -826,7 +826,7 @@ async def test_codex_refresh_uses_the_borrowed_account_for_replay_and_stamping(
         **({"account_id": account_id} if account_id else {}),
     }
     write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens}, credentials_manager=manager)
-    original, _ = read_codex_auth(home / "auth.json", credentials_manager=manager)
+    original, _ = _read_codex_auth(home / "auth.json", credentials_manager=manager)
     fresh = unsigned_jwt({"exp": 4102444800, "sub": "refreshed"})
     refreshed = {"access_token": fresh, "id_token": unsigned_jwt({"sub": "same-subject", "iat": 2})}
     if new_account:
@@ -863,7 +863,7 @@ async def test_codex_refresh_uses_the_borrowed_account_for_replay_and_stamping(
         assert (owner == (previous.message.provider_data or {})[_OWNER_KEY]) is same_workspace
         assert (_native(adapter) == native) is same_workspace
 
-    saved, _ = read_codex_auth(home / "auth.json", credentials_manager=manager)
+    saved, _ = _read_codex_auth(home / "auth.json", credentials_manager=manager)
     assert saved["mindroom_login_id"] == original["mindroom_login_id"]
     refresh.assert_called_once()
     assert [request.headers.get("chatgpt-account-id") for request in sent] == [account_id, account_id, new_account]

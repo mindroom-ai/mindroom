@@ -32,7 +32,6 @@ class ModelAccountEntry(BaseModel):
     connected: bool
     has_credentials: bool
     plan_type: str | None
-    cli_available: bool
     challenge: CodexLoginChallenge | None
 
 
@@ -85,7 +84,6 @@ async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
                 connected=status.signed_in,
                 has_credentials=status.has_credentials,
                 plan_type=status.plan_type,
-                cli_available=CODEX_LOGINS.cli_available(),
                 challenge=challenge,
             ),
         ],

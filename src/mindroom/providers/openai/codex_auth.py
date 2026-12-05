@@ -1,4 +1,4 @@
-"""Borrow the Codex CLI's ChatGPT OAuth login for the Codex route, refreshing its access token when about to expire."""
+"""Exchange, store, and refresh personal or CLI-provided ChatGPT OAuth logins for Codex."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import secrets
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +28,9 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
 
 __all__ = [
+    "CODEX_AUTH_ISSUER",
     "CODEX_BASE_URL",
+    "CODEX_CLIENT_ID",
     "BorrowedCodexLogin",
     "CodexAuthError",
     "CodexLoginStatus",
@@ -38,11 +41,13 @@ __all__ = [
     "codex_installation_metadata",
     "codex_login_owner",
     "codex_login_status",
+    "codex_oauth_json",
+    "codex_oauth_string",
     "codex_session_headers",
     "delete_codex_auth",
+    "exchange_codex_code",
     "is_user_scoped_codex_model",
     "login_required_error",
-    "read_codex_auth",
     "user_codex_home",
     "user_codex_scope_key",
     "without_codex_auth_headers",
@@ -50,8 +55,9 @@ __all__ = [
 ]
 
 CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
-_CODEX_REFRESH_URL = "https://auth.openai.com/oauth/token"
-_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CODEX_AUTH_ISSUER = "https://auth.openai.com"
+_CODEX_REFRESH_URL = f"{CODEX_AUTH_ISSUER}/oauth/token"
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 _CODEX_REFRESH_SKEW_SECONDS = 30
 _CODEX_INSTALLATION_ID_HEADER = "x-codex-installation-id"
 _CODEX_WINDOW_ID_HEADER = "x-codex-window-id"
@@ -70,7 +76,7 @@ _REJECTED_REFRESH_CODES = frozenset(
 
 
 class CodexAuthError(CliLoginError):
-    """Raised when the local Codex CLI OAuth state cannot provide a usable token."""
+    """Raised when a Codex OAuth login cannot provide usable credentials."""
 
 
 class _CodexRefreshRejectedError(CodexAuthError):
@@ -133,6 +139,45 @@ def _write_auth(
         write_private_bytes(auth_path, credentials_manager.encode_credentials(_CODEX_USER_CREDENTIAL_SERVICE, auth))
 
 
+def codex_oauth_json(response: httpx.Response) -> dict[str, object]:
+    """Require HTTP 200 and a JSON object from the Codex OAuth endpoints."""
+    if response.status_code != 200 or not isinstance(body := response.json(), dict):
+        msg = "Invalid Codex OAuth response."
+        raise CodexAuthError(msg)
+    return body
+
+
+def codex_oauth_string(value: object) -> str:
+    """Validate a required OAuth field without disclosing its contents."""
+    if not isinstance(value, str) or not value.strip():
+        msg = "Missing Codex OAuth response field."
+        raise CodexAuthError(msg)
+    return value
+
+
+async def exchange_codex_code(client: httpx.AsyncClient, code: str, verifier: str) -> dict[str, object]:
+    """Exchange a single-use device authorization code for a new Codex auth payload, without retrying."""
+    response = await client.post(
+        _CODEX_REFRESH_URL,
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": f"{CODEX_AUTH_ISSUER}/deviceauth/callback",
+            "client_id": CODEX_CLIENT_ID,
+            "code_verifier": verifier,
+        },
+    )
+    body = codex_oauth_json(response)
+    tokens = {key: codex_oauth_string(body.get(key)) for key in ("access_token", "refresh_token")}
+    if isinstance(id_token := body.get("id_token"), str):
+        tokens["id_token"] = id_token
+    return {
+        "auth_mode": "chatgpt",
+        "tokens": tokens,
+        "last_refresh": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+    }
+
+
 def write_codex_auth(
     codex_home: Path,
     auth_payload: Mapping[str, Any],
@@ -189,7 +234,8 @@ def codex_login_status(
         refresh_token = tokens.get("refresh_token")
         has_refresh = isinstance(refresh_token, str) and bool(refresh_token.strip())
         if _usable_access_token(tokens) is not None or has_refresh:
-            return CodexLoginStatus(signed_in=True, plan_type=_codex_plan_type(tokens), has_credentials=True)
+            plan_type = _id_token_claim(tokens, "chatgpt_plan_type")
+            return CodexLoginStatus(signed_in=True, plan_type=plan_type, has_credentials=True)
     auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
     return CodexLoginStatus(signed_in=False, has_credentials=auth_path.exists())
 
@@ -246,7 +292,7 @@ def _chatgpt_auth(
     """Read the optional ChatGPT login shared by the static routing and login status probes."""
     auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
     try:
-        return read_codex_auth(auth_path, credentials_manager=credentials_manager)
+        return _read_codex_auth(auth_path, credentials_manager=credentials_manager)
     except CodexAuthError:
         return None, None
 
@@ -313,12 +359,12 @@ def _borrow_codex_key(
 
     if not user_scoped:
         # Keep the shared CLI's unlocked fast path, which also works with a read-only login directory.
-        _, tokens = read_codex_auth(auth_path)
+        _, tokens = _read_codex_auth(auth_path)
         if (access_token := _usable_access_token(tokens)) is not None:
             return BorrowedCodexLogin(access_token, _account_id(tokens), "")
 
     with advisory_file_lock(auth_path.with_name("auth.json.lock")):
-        auth, tokens = read_codex_auth(auth_path, credentials_manager=credentials_manager)
+        auth, tokens = _read_codex_auth(auth_path, credentials_manager=credentials_manager)
         access_token = _usable_access_token(tokens)
         if access_token is None or access_token == rejected_access_token:
             _refresh_codex_auth(
@@ -380,7 +426,7 @@ def _codex_home_path(*, codex_home: str | Path | None) -> Path:
     return Path(codex_home if codex_home is not None else "~/.codex").expanduser()
 
 
-def read_codex_auth(
+def _read_codex_auth(
     auth_path: Path,
     *,
     credentials_manager: CredentialsManager | None = None,
@@ -418,7 +464,7 @@ def _usable_access_token(tokens: dict[str, Any]) -> str | None:
 
 
 def _account_id(tokens: Mapping[str, Any]) -> str | None:
-    return str(tokens["account_id"]) if tokens.get("account_id") else None
+    return str(tokens["account_id"]) if tokens.get("account_id") else _id_token_claim(tokens, "chatgpt_account_id")
 
 
 def _jwt_payload(token: str) -> dict[str, Any] | None:
@@ -440,18 +486,13 @@ def _jwt_exp(token: str) -> int | None:
     return int(exp) if isinstance(exp, int) and not isinstance(exp, bool) else None
 
 
-def _codex_plan_type(tokens: dict[str, Any]) -> str | None:
+def _id_token_claim(tokens: Mapping[str, Any], name: str) -> str | None:
     id_token = tokens.get("id_token")
     if not isinstance(id_token, str) or not id_token:
         return None
-    payload = _jwt_payload(id_token)
-    if payload is None:
-        return None
-    auth_claim = payload.get("https://api.openai.com/auth")
-    if not isinstance(auth_claim, dict):
-        return None
-    plan = auth_claim.get("chatgpt_plan_type")
-    return plan.strip() if isinstance(plan, str) and plan.strip() else None
+    auth_claim = (_jwt_payload(id_token) or {}).get("https://api.openai.com/auth")
+    claim = auth_claim.get(name) if isinstance(auth_claim, dict) else None
+    return claim.strip() if isinstance(claim, str) and claim.strip() else None
 
 
 def _refresh_codex_tokens(refresh_token: str) -> dict[str, Any]:
@@ -460,7 +501,7 @@ def _refresh_codex_tokens(refresh_token: str) -> dict[str, Any]:
         service="Codex",
         error=CodexAuthError,
         refused=_refused_refresh,
-        json_body={"client_id": _CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": refresh_token},
+        json_body={"client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": refresh_token},
     )
 
 
