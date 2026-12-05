@@ -29,6 +29,17 @@ PROTECTED_SECURITY_APP_IDS: frozenset[str] = frozenset(
     },
 )
 _PROTECTED_SECURITY_APP_IDS_LOWER = frozenset(app_id.lower() for app_id in PROTECTED_SECURITY_APP_IDS)
+# Direct targeting only. Seeing one of these apps does not block primary-screen access.
+_PASSWORD_MANAGER_PREFIXES = (
+    "com.1password.",
+    "com.agilebits.onepassword",
+    "com.bitwarden.desktop",
+    "com.bitwarden.beta.desktop",
+    "org.keepassxc.",
+    "com.dashlane.dashlane",
+    "me.proton.pass.",
+    "in.sinew.enpass",
+)
 _PROTECTED_WINDOW_OWNER_NAMES: dict[str, str] = {
     "securityagent": "com.apple.SecurityAgent",
     "localauthenticationuiagent": "com.apple.LocalAuthentication.UIAgent",
@@ -101,7 +112,7 @@ _MESSAGING_APP_HINT = (
 )
 _MAIL_APP_HINT = (
     "Mail hint: verify To, CC, and Subject and focus the message body before typing; "
-    "confirm with the user before clicking Send or pressing send shortcuts (Cmd+Shift+D / Cmd+Return)."
+    "confirm with the user before sending."
 )
 _TERMINAL_APP_HINT = (
     "Terminal hint: prefer the desktop shell tool for running commands and reading full output; "
@@ -109,7 +120,7 @@ _TERMINAL_APP_HINT = (
 )
 _CODE_EDITOR_HINT = (
     "Code editor hint: prefer desktop file/shell tools for reading or editing files; "
-    "in the UI, use Cmd+Shift+P or Cmd+P instead of fragile sidebar tree clicks."
+    "in the UI, use the app menus for commands instead of fragile sidebar tree clicks."
 )
 _SPREADSHEET_APP_HINT = (
     "Spreadsheet hint: select an exact cell or formula bar before typing, commit entries with Return or Tab, "
@@ -124,7 +135,7 @@ _NON_CHROMIUM_BROWSER_HINT = (
     "use Cmd+L to focus the address bar, wait for pages to load, and confirm before form submissions or logins."
 )
 _ELECTRON_WORKSPACE_HINT = (
-    "Workspace hint: custom web views often expose sparse AX trees; prefer command palettes (Cmd+K / Cmd+P), "
+    "Workspace hint: custom web views often expose sparse AX trees; try a command palette (Cmd+K where supported), "
     "focus the target editor before typing, and verify edits via fresh state or screenshot."
 )
 
@@ -204,8 +215,14 @@ def is_protected_system_app(bundle_id: str) -> bool:
     return bundle_id.strip().lower() in _PROTECTED_SECURITY_APP_IDS_LOWER
 
 
+def is_protected_app(bundle_id: str) -> bool:
+    """Return whether an app is blocked from direct targeting, regardless of control scope."""
+    normalized = bundle_id.strip().lower()
+    return normalized in _PROTECTED_SECURITY_APP_IDS_LOWER or normalized.startswith(_PASSWORD_MANAGER_PREFIXES)
+
+
 def protected_security_app_error(bundle_id: str, *, via_primary_screen: bool = False) -> str:
-    """Return a clear fail-closed error for direct or primary-screen access to a protected macOS security app."""
+    """Return a clear refusal for direct app targeting or the primary-screen visibility guard."""
     if bundle_id == _SECURITY_CHECK_UNAVAILABLE:
         return "Primary-screen access is blocked because macOS could not verify whether a protected security app is visible."
     if via_primary_screen:
@@ -213,7 +230,8 @@ def protected_security_app_error(bundle_id: str, *, via_primary_screen: bool = F
             f"Primary-screen access is blocked while protected macOS security app {bundle_id!r} "
             "is frontmost or visible on screen."
         )
-    return f"Desktop application {bundle_id!r} is a protected macOS security app and cannot be observed or controlled."
+    kind = "macOS security app" if is_protected_system_app(bundle_id) else "password manager"
+    return f"Desktop application {bundle_id!r} is a protected {kind} and cannot be observed or controlled."
 
 
 def _resolve_owner_bundle_id(
@@ -656,6 +674,7 @@ __all__ = [
     "find_visible_protected_security_app",
     "is_macos_screen_locked",
     "is_physical_escape_event",
+    "is_protected_app",
     "is_protected_system_app",
     "per_app_guidance_hint",
     "protected_security_app_error",

@@ -8,10 +8,12 @@ import logging
 import os
 import pickle
 import shlex
+import signal
 import socket
 import subprocess
 import sys
 import textwrap
+from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -28,26 +30,34 @@ from mindroom.agent_cli.session import (
     scoped_agent_cli_endpoint,
 )
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
+from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.delegation.targets import minimal_mode_refusal
-from mindroom.headless import HeadlessConfigError, run_turn, validate_config
+from mindroom.headless import HeadlessConfigError, HeadlessSession, run_turn, validate_config
+from mindroom.hooks import hook
+from mindroom.llm.request_context import apply_request_headers, has_bound_request_headers
 from mindroom.mcp.errors import MCPConnectionError
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import require_mcp_server_manager
+from mindroom.providers import model_http_client
 from mindroom.response_turn import detached_turn_context
 from mindroom.tool_system.agent_tool_calls import HeadlessToolAuthority
+from mindroom.tool_system.output_files import current_tool_workdir
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     current_execution_identity,
     detached_requester_context,
 )
-from mindroom.tool_system.worker_routing import ToolExecutionIdentity
+from mindroom.tool_system.worker_routing import ToolExecutionIdentity, durable_conversation_scope
 from tests.conftest import install_model_providers
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.minimal_agent_fixtures import ScriptedProvider, offered_tools
-from tests.test_headless import _header_config, _model_server, _run_headers, _sent_run
+from tests.test_headless import _header_config, _model_server, _run_headers, _sent, _sent_run
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.hooks import ToolBeforeCallContext
     from mindroom.llm.provider import ModelRequest
 
 
@@ -114,7 +124,7 @@ async def test_stdio_mcp_discovery_call_and_shutdown(
     pidfile, unused = tmp_path / "server.pid", tmp_path / "unused.pid"
     config = _config("mcp_echo")
     config["mcp_servers"] = {
-        "echo": _stdio(mcp_script, pidfile, "server"),
+        "echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": 3.0},
         "unused": {**_stdio(mcp_script, unused, "unrelated"), "required": True},
     }
     config["agents"]["other"] = {"display_name": "Other", "tools": ["mcp_unused"]}
@@ -132,6 +142,302 @@ async def test_stdio_mcp_discovery_call_and_shutdown(
     assert "server:hello" in _tool_result(model.requests[1])
     _assert_process_gone(pidfile)
     assert not unused.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX signals")
+async def test_stdio_mcp_reaps_a_server_that_ignores_eof_and_sigterm(tmp_path: Path, mcp_script: Path) -> None:
+    """The close budget leaves enough time to kill and reap a non-cooperative stdio child."""
+    mcp_script.write_text(
+        "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        + mcp_script.read_text()
+        + "\nwhile True:\n    signal.pause()\n",
+    )
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    close_timeout = 0.6
+    config = validate_config_with_runtime(
+        {"mcp_servers": {"echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": close_timeout}}},
+        paths,
+    )
+    manager = MCPServerManager(paths)
+    await manager.sync_servers(config)
+    try:
+        assert manager.get_catalog("echo").tools
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        async with asyncio.timeout(close_timeout + 0.2):
+            await manager.shutdown()
+        assert loop.time() - started < close_timeout + 0.2
+        _assert_process_gone(pidfile)
+    finally:
+        # A failing regression must not leave the test child running.
+        if pidfile.exists():
+            with suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX signals")
+@pytest.mark.parametrize("phase", ["eof", "sigterm"])
+async def test_stdio_mcp_default_timeout_preserves_the_sdk_grace_periods(
+    tmp_path: Path,
+    mcp_script: Path,
+    phase: str,
+) -> None:
+    """Allow slow cooperative exits without escalating past EOF or SIGTERM unnecessarily."""
+    shutdown = textwrap.dedent("""\
+        def finish():
+            time.sleep(1.8)
+            Path(pidfile).with_suffix(".exited").touch()
+            sys.exit(0)
+
+        def handle_sigterm(*_):
+            Path(pidfile).with_suffix(".terminated").touch()
+            if value == "sigterm":
+                finish()
+
+        signal.signal(signal.SIGTERM, handle_sigterm)
+        server.run()
+        if value == "eof":
+            finish()
+        while True:
+            signal.pause()
+        """)
+    mcp_script.write_text("import signal\nimport time\n" + mcp_script.read_text().replace("server.run()", shutdown))
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = validate_config_with_runtime({"mcp_servers": {"echo": _stdio(mcp_script, pidfile, phase)}}, paths)
+    manager = MCPServerManager(paths)
+    try:
+        await manager.sync_servers(config)
+        assert manager.get_catalog("echo").tools
+    finally:
+        await manager.shutdown()
+
+    _assert_process_gone(pidfile)
+    assert pidfile.with_suffix(".exited").exists()
+    assert pidfile.with_suffix(".terminated").exists() == (phase == "sigterm")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pipe and process-group semantics")
+async def test_stdio_mcp_closes_stdout_without_waiting_for_an_inheriting_helper(
+    tmp_path: Path,
+    mcp_script: Path,
+) -> None:
+    """A clean server exit closes the client pipe without terminating its surviving helper."""
+
+    async def wait_for_marker(name: str) -> None:
+        async with asyncio.timeout(3):
+            while not (tmp_path / name).exists():  # noqa: ASYNC110 - marker written by a subprocess
+                await asyncio.sleep(0.01)
+
+    (tmp_path / "helper.py").write_text(
+        textwrap.dedent("""\
+        import os
+        import signal
+        import time
+        from pathlib import Path
+
+        root = Path(__file__).parent
+        signal.signal(signal.SIGTERM, lambda *_: (root / "terminated").touch())
+        (root / "ready").touch()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if (root / "probe").exists():
+                try:
+                    os.write(1, b"probe\\n")
+                except BrokenPipeError:
+                    result = "closed"
+                else:
+                    result = "open"
+                (root / "result.tmp").write_text(result)
+                (root / "result.tmp").replace(root / "result")
+                break
+            time.sleep(0.01)
+        """),
+    )
+    mcp_script.write_text(
+        "import subprocess\nimport time\n"
+        + mcp_script.read_text().replace(
+            "server.run()",
+            'subprocess.Popen([sys.executable, str(Path(pidfile).with_name("helper.py"))], stdin=subprocess.DEVNULL)\n'
+            "server.run()\n"
+            "time.sleep(0.05)\n",  # Make sure the client starts its graceful wait before the server exits.
+        ),
+    )
+    pidfile = tmp_path / "server.pid"
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", storage_path=tmp_path, process_env={})
+    config = validate_config_with_runtime(
+        {"mcp_servers": {"echo": {**_stdio(mcp_script, pidfile, "server"), "close_timeout_seconds": 6.0}}},
+        paths,
+    )
+    manager = MCPServerManager(paths)
+    try:
+        await manager.sync_servers(config)
+        assert manager.get_catalog("echo").tools
+        await wait_for_marker("ready")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await manager.shutdown()
+        elapsed = loop.time() - started
+        _assert_process_gone(pidfile)
+    finally:
+        (tmp_path / "probe").touch()
+        await manager.shutdown()
+
+    await wait_for_marker("result")
+    assert (tmp_path / "result").read_text() == "closed"
+    assert not (tmp_path / "terminated").exists()
+    assert elapsed < 1.5  # Finish before the two-second EOF grace period expires.
+
+
+@pytest.mark.asyncio
+async def test_open_sessions_reuse_mcp_and_hooks_without_leaking_turn_scopes(
+    tmp_path: Path,
+    mcp_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each open session owns its server and hook lifetime, but binds authority only during send."""
+    first_pid, second_pid = tmp_path / "first.pid", tmp_path / "second.pid"
+    first_config, second_config = _config("mcp_echo", model="first"), _config("mcp_echo", model="second")
+    first_config["mcp_servers"] = {"echo": _stdio(mcp_script, first_pid, "first")}
+    second_config["mcp_servers"] = {"echo": _stdio(mcp_script, second_pid, "second")}
+    seen: list[tuple[str, ToolBeforeCallContext, object]] = []
+
+    @hook("tool:before_call")
+    async def record_binding(ctx: ToolBeforeCallContext) -> None:
+        identity = current_execution_identity()
+        manager = require_mcp_server_manager()
+        assert identity is not None
+        assert manager is not None
+        assert ctx.is_active()
+        assert current_tool_workdir() == tmp_path
+        seen.append((durable_conversation_scope(identity), ctx, manager))
+
+    def check_headers(expected: str) -> Await:
+        async def check() -> None:
+            assert apply_request_headers({})[1]["x-session"] == expected
+
+        return Await(check)
+
+    echo = tool_call("echo_echo", "echo", text="hello")
+    first_model = ScriptedModel(
+        [
+            [check_headers("first"), *calls(echo)],
+            answer("first answer"),
+            [check_headers("override"), *calls(echo)],
+            answer("follow-up answer"),
+        ],
+    )
+    second_model = ScriptedModel([[check_headers("second"), *calls(echo)], answer("second answer")])
+    install_model_providers(monkeypatch, {"first": first_model, "second": second_model})
+
+    def assert_unbound() -> None:
+        assert require_mcp_server_manager() is None
+        assert current_execution_identity() is None
+        assert current_tool_workdir() is None
+        assert not has_bound_request_headers()
+
+    async with (
+        HeadlessSession(
+            first_config,
+            agent="coder",
+            storage=tmp_path / "first",
+            workdir=tmp_path,
+            hooks=[record_binding],
+            request_headers=lambda _: {"x-session": "first"},
+        ) as first,
+        HeadlessSession(
+            second_config,
+            agent="coder",
+            storage=tmp_path / "second",
+            workdir=tmp_path,
+            hooks=[record_binding],
+            request_headers=lambda _: {"x-session": "second"},
+        ) as second,
+    ):
+        assert_unbound()
+        first_result, second_result = await asyncio.gather(first.send("First question"), second.send("Other question"))
+        assert (first_result.text, second_result.text) == ("first answer", "second answer")
+        assert "first:hello" in _tool_result(first_model.requests[-1])
+        assert "second:hello" in _tool_result(second_model.requests[-1])
+        assert_unbound()
+        original_pid = first_pid.read_text()
+        follow_up = await first.send("Follow up", request_headers=lambda _: {"x-session": "override"})
+        assert follow_up.text == "follow-up answer"
+        assert first_pid.read_text() == original_pid
+        assert "First question" in _sent(first_model.requests[-1], "user")
+        assert "first answer" in _sent(first_model.requests[-1], "assistant")
+        left, right = ([entry for entry in seen if entry[0] == session.session_id] for session in (first, second))
+        assert (len(left), len(right)) == (2, 1)
+        assert left[0][2] is left[1][2]
+        assert left[0][2] is not right[0][2]
+        assert all(ctx.is_active() for _, ctx, _ in seen)
+        assert_unbound()
+    _assert_process_gone(first_pid)
+    _assert_process_gone(second_pid)
+    assert all(not ctx.is_active() for _, ctx, _ in seen)
+    assert_unbound()
+
+
+@pytest.mark.asyncio
+async def test_context_exit_cancels_active_send_and_preserves_the_body_error(
+    tmp_path: Path,
+    mcp_script: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller exception drains in-flight work before the session releases MCP, hooks, and HTTP."""
+    started, stopped = asyncio.Event(), asyncio.Event()
+    seen: list[ToolBeforeCallContext] = []
+
+    @hook("tool:before_call")
+    async def remember(ctx: ToolBeforeCallContext) -> None:
+        seen.append(ctx)
+
+    async def hold() -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    pidfile = tmp_path / "server.pid"
+    config = _config("mcp_echo")
+    config["mcp_servers"] = {"echo": _stdio(mcp_script, pidfile, "session")}
+    model = ScriptedModel([calls(tool_call("echo_echo", "echo", text="hello")), [Await(hold)]])
+    install_model_providers(monkeypatch, {"default": model})
+    session = HeadlessSession(config, agent="coder", storage=tmp_path, hooks=[remember])
+    task: asyncio.Task | None = None
+    client = model_http_client._loop_client()
+    msg = "caller failed"
+
+    async def send_then_fail() -> None:
+        nonlocal task
+        async with session:
+            task = asyncio.create_task(session.send("Call echo"))
+            await started.wait()
+            assert seen[0].is_active()
+            raise RuntimeError(msg)
+
+    try:
+        with pytest.raises(RuntimeError, match=msg):
+            await send_then_fail()
+        assert task is not None
+        assert stopped.is_set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not seen[0].is_active()
+        assert client.is_closed
+        _assert_process_gone(pidfile)
+        with pytest.raises(RuntimeError, match="not open"):
+            await session.send("Too late")
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await session.__aexit__(None, None, None)
 
 
 def test_import_headless_leaves_the_sdk_sse_opener_untouched() -> None:

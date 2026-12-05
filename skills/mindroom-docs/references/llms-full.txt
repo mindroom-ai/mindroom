@@ -1974,6 +1974,7 @@ agents:
 | `num_history_runs`, `num_history_messages`, `max_tool_calls_from_history` | | | See [History Settings](https://docs.mindroom.chat/configuration/history/#history-settings) |
 | `compaction` | object | `defaults.compaction` | Per-agent compaction overrides; `enabled: false` turns automatic compaction off. See [Agent Compaction Settings](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) |
 | `max_tool_calls_per_turn` | int, >= 1 | `null` | Tool calls one turn may execute. Further calls return a tool error, and after this many plus two model requests the turn ends with the text produced so far, which also stops loops of unknown or malformed tool calls. Separately, a tool whose calls failed in 8 model requests of one turn, with no success in between, is refused for the rest of the turn with its last error, redacted; several failed calls in one request count once, and calls that never ran (unknown tools, undecodable arguments, the call limit) do not count. Only failed calls count: a tool that returns an error as its ordinary output, such as a `shell` command that exits with an error, is never refused. If the model calls the refused tool again, the turn ends with the text so far and a line naming the tool and its last error |
+| `max_model_calls_per_turn` | int, >= 1 | `null` | Logical model requests the agent may start in one turn; `null` inherits `defaults.max_model_calls_per_turn`. The turn keeps its text and settled tool results when a further request would exceed this limit |
 | `created_agents_per_owner` | int, >= 0 | `0` | How many agents each person may create through this agent with `agent_manager_write(action="create", ...)`; `0` turns agent creation off. It applies to this agent only and is not inherited from `defaults`. See [Created Agents and Self-Updates](https://docs.mindroom.chat/personal-agents/#created-agents-and-self-updates) |
 | `show_tool_calls` | bool | `null` | Show tool-call markers and trace metadata in Matrix messages; see [Tool Calls During Streaming](https://docs.mindroom.chat/streaming/#tool-calls-during-streaming) |
 | `show_reasoning` | bool | `null` | Show the model's reasoning on streamed replies to everyone in the room; see [Reasoning](https://docs.mindroom.chat/streaming/#reasoning) |
@@ -1986,6 +1987,8 @@ agents:
 | `dedicated_subagent_workers` | bool | `false` | Let this agent run a subagent in a worker of its own on the Docker or Kubernetes worker backend; see [Dedicated workers](https://docs.mindroom.chat/tools/agent-orchestration/#dedicated-workers) |
 | `named_workers` | int | `0` | How many [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers) this agent's shell commands may have at once for one requester on the Kubernetes worker backend; the agent's workers must be per requester and agent (`worker_scope: user_agent`, or `private.per: user_agent`); `0` turns named workers off |
 | `thread_exports` | bool or object | `null` | Keep YAML exports of the agent's threads under `<workspace>/thread_exports/`; `true` uses the defaults. See [Thread Exports](https://docs.mindroom.chat/thread-exports/#thread-exports) |
+
+The model-call limit counts requests at start, including requests that fail or are interrupted. It spans retries of empty replies, model switches, and approval resumes of the same turn. Provider-level retries and fallbacks, requests to compact history, and requests made by subagents do not spend the caller's limit. Each subagent applies its own configured limit.
 
 Unset fields that appear in the inheritance table under [Defaults](#defaults) take the `defaults` value; a per-agent value overrides it.
 `memory_backend` and `memory_search` inherit from the top-level `memory:` section instead.
@@ -2194,6 +2197,7 @@ See [Judgments & Decisions](https://docs.mindroom.chat/configuration/judgments/#
 defaults:
   tools: [scheduler]
   max_tool_calls_per_turn: 200
+  max_model_calls_per_turn: 30
   worker_tools: [shell, filesystem]
   enable_streaming: true
   max_preload_file_chars: 30000
@@ -2214,6 +2218,7 @@ These defaults apply to each agent that leaves the same field unset:
 | `compaction` | enabled; see [Agent Compaction Settings](https://docs.mindroom.chat/configuration/history/#agent-compaction-settings) |
 | `room_activity` | off, `window_minutes: 120`, `max_threads: 5`; see [Activity in Other Threads](https://docs.mindroom.chat/configuration/threads/#activity-in-other-threads) |
 | `max_tool_calls_per_turn` | `1000` |
+| `max_model_calls_per_turn` | `null` (no model-call cap) |
 | `show_tool_calls` | `true` |
 | `show_reasoning` | `true` |
 | `worker_tools` | `null` (the deployment's execution mode decides) |
@@ -3430,6 +3435,7 @@ teams:
 | `access` | object | `null` | Who may converse with the team: `current_room_members`, `members_of_rooms`, and `users`. When omitted, members of the team's own managed `rooms` have access. See [Responder access](https://docs.mindroom.chat/authorization/#responder-access) |
 | `model` | string | `"default"` | Key under `models:` used for coordination and synthesis |
 | `max_tool_calls_per_turn` | int, >= 1 | `defaults.max_tool_calls_per_turn` | Tool calls the team may execute in one turn, delegations to members included; each member keeps its own budget, and the end-of-budget behavior matches [agents](https://docs.mindroom.chat/configuration/agents/#configuration-options) |
+| `max_model_calls_per_turn` | int, >= 1 | `defaults.max_model_calls_per_turn` | Logical model requests the team leader may start per turn, including after an approval pause. Members and subagents use their own limits. The team keeps the text and tool results it has so far when the limit stops another leader request |
 | `num_history_runs`, `num_history_messages`, `max_tool_calls_from_history`, `compaction` | | | History replay and compaction for the team's shared history; see [Team History and Compaction](https://docs.mindroom.chat/configuration/history/#team-history-and-compaction) |
 
 Team keys follow the agent [naming rules](https://docs.mindroom.chat/configuration/agents/#naming-rules), and a key cannot be used under both `agents:` and `teams:`.
@@ -6983,8 +6989,8 @@ Registered files are limited to 64 MiB.
 Paths, including the targets of symbolic links, follow the agent's [`file_access`](https://docs.mindroom.chat/architecture/security-posture/#file-access) setting:
 
 - With the default `workspace`, paths resolve from the agent workspace and must stay inside it, so pass workspace-relative paths such as `incoming/file.txt`.
-  `~` expands to the MindRoom process home, not the worker workspace, so `~/incoming/file.txt` is rejected.
-- With `unrestricted`, any file the MindRoom process can read is accepted, including absolute paths.
+  Leading `~` is treated literally inside the workspace rather than expanding to the host home directory.
+- With `unrestricted`, any file the MindRoom process can read is accepted, including absolute paths and leading `~` home paths.
 
 ## Retention
 
@@ -9731,6 +9737,7 @@ Without a usable icon, Connections picks one matching the server's name, or a pl
 | `required` | bool | `false` | Keep dependent agents and teams from starting while the server is unavailable |
 | `startup_timeout_seconds` | float | `20.0` | Time allowed to connect, initialize, and list tools; must be greater than 0 |
 | `call_timeout_seconds` | float | `120.0` | Default timeout per tool call; must be greater than 0 |
+| `close_timeout_seconds` | float | `5.0` | Maximum wait for session teardown, including cleanup after failed startup; must be finite and greater than 0 |
 | `max_concurrent_calls` | int | `1` | Maximum concurrent tool calls to the server; at least 1 |
 | `auto_reconnect` | bool | `true` | Reconnect for later calls after a dropped connection or timeout; the failed call is never replayed |
 
@@ -10212,8 +10219,9 @@ The sandbox has a 30-second Python compute limit. Time spent waiting for guest t
 Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
 Use `describe_tool(toolkit, function=None)` to see compact schemas.
 Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
-Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct shell or filesystem access.
-The guest catalog excludes the `shell` and `filesystem` toolkits, approval-gated tools, and tools that wait for human input.
+Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
+The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.
+If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](https://docs.mindroom.chat/architecture/security-posture/#file-access).
 Variables, functions, imports, and the pre-initialized `state` dict carry over between calls within the turn.
 Pass `reset_state=True` to start a call with a fresh namespace.
 Media returned by successful inner tool calls attaches natively to the `code_mode` result.
@@ -11925,12 +11933,12 @@ Leases are never saved or renewed automatically, so a restarted bridge is observ
 
 ### Full Control
 
-**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of every app and the `primary-screen` target with no expiry, until a person turns it off.
+**Full control of this Mac** in the macOS app gives the primary controller's allowed agents control of the `primary-screen` target and all apps except the [exclusions below](#security-model) with no expiry, until a person turns it off.
 Consent is stored in macOS Keychain, bound to the signed and provisioned MindRoom release, not in an app preference or the bridge's setup.
 Unsigned builds and builds without the Keychain entitlement cannot enable Full Control.
 Each time access starts for that pairing, the app grants the running bridge control until revoked over the whole computer, and at launch the app starts access by itself.
-While that grant is live, `list_apps` returns the saved apps, every running app with a Dock icon, and `primary-screen`; any bundle ID except MindRoom's own and protected macOS security apps can be inspected, launched, and controlled, and `status` reports `control_scope` as `computer`.
-A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; the bundle ID of any installed app is valid as `app` even when the list omits it.
+While that grant is live, `list_apps` returns the permitted saved apps, permitted running apps with a Dock icon, and `primary-screen`, and `status` reports `control_scope` as `computer`.
+A list too long for one reply keeps `primary-screen` and the apps that fit, and sets `apps_truncated`; a permitted installed app can be targeted by bundle ID even when the list omits it.
 When the grant ends, the bridge is observe-only for the saved apps again, and an action that was still running returns its receipt without a new observation of an app that is no longer saved.
 **Revoke** in the macOS app or its menu ends it at once and clears consent, **Stop Access** ends it until access starts again, and turning the switch off does both.
 Changing which controller is primary, changing any paired controller or its allowed agents or requesters, or removing `primary-screen` from the saved apps clears consent.
@@ -11968,7 +11976,7 @@ The extension connects to the MindRoom Desktop bridge on the same computer using
    To use `browser_control`, you need an allowed app (saved or passed with `--allow-app`) and a local control lease (granted in the app or with `--allow-control`).
 
 Open the extension's toolbar popup to check that it shows **Connected**.
-Use **Attach Active Tab** to attach the current tab, **Pause** to detach debugger sessions and suspend new attachments, or **Detach** and **Detach all** to release tabs without pausing.
+Use **Attach Active Tab** to attach the current tab, **Pause** to suspend agent tab control, or **Detach** and **Detach all** to release tabs without pausing.
 The extension groups agent-created tabs under a blue **MindRoom** tab group where supported; use **Close agent tabs** to close them.
 If more than one browser is connected, choose **Use This Browser** to switch which one MindRoom uses.
 Restricted pages, such as browser settings and the Chrome Web Store, cannot be attached.
@@ -11991,12 +11999,16 @@ A pre-armed JavaScript dialog answer only runs under the same live control grant
 
 - **Control is local**: Applications are observe-only until a person at the computer grants a control lease in the macOS app's **Computer access** section or the local terminal, or turns on [full control](#full-control) in the macOS app.
 - **Exact identities**: The bridge accepts commands only from the paired cloud agent device, for locally allowed requesters, agents, and apps, and rejects expired or replayed commands.
-- **Local allowlists**: Only applications selected locally can be listed, launched, inspected, captured, or controlled, unless full control is live, which covers every app.
+- **Local allowlists**: Subject to the exclusions below, MindRoom can only list, launch, inspect, capture, or control locally selected apps unless full control is live.
   An allowed app can still open a link or document in another app, which the bridge cannot then inspect or control unless that app is also allowlisted.
   Allowlisting a browser exposes whichever window and tab is selected, not one website.
 - **MindRoom is excluded**: MindRoom's own apps (`chat.mindroom.menubar`, `chat.mindroom.app`) and their helpers (`chat.mindroom.desktophelper`, `chat.mindroom.app.helper*`) can never be allowlisted or targeted under full control, because their windows grant shell auto-approval, control, and app access.
 - **Protected macOS security apps are excluded**: macOS authentication and credential UIs (`com.apple.SecurityAgent`, `com.apple.LocalAuthentication.UIAgent`, `com.apple.LocalAuthenticationRemoteService`, `com.apple.Passwords`, and `com.apple.keychainaccess`) are hard-blocked from listing, observation, and control, even under full control.
   `primary-screen` screenshots and input also fail closed whenever any of those protected security apps is frontmost or visible on screen.
+- **Third-party password managers are excluded from direct targeting**: Agents cannot list, launch, observe, or control supported versions of 1Password (including 1Password 7 and 1Password for Safari), Bitwarden, KeePassXC, Dashlane, Proton Pass, or Enpass by app ID, even under full control.
+  Local app pickers can still list and save password managers, and access can start with only password managers selected.
+  Password-manager extensions in an allowlisted browser remain reachable through that browser.
+  A visible third-party password manager does not block `primary-screen` screenshots or input, so close or hide its windows if you do not want the agent to see or interact with them.
 - **No remote authority**: Cloud configuration, chat messages, and model output cannot enable control or full control, extend a lease, change local allowlists or folders, enable shell commands, or approve one.
 - **Ending or interrupting control**: **Revoke** in the macOS app or its menu, **Stop Access**, or stopping the terminal bridge ends a control lease; the pointer position never does.
   On macOS, when Accessibility event-tap monitoring is available, pressing physical `Esc` during an active desktop control action or batch immediately aborts in-flight control and returns `interrupted_by_user` with `requires_requery` so the agent stops and re-observes before resuming, without revoking idle leases or triggering on MindRoom's own synthetic `Esc` keypresses.
@@ -12006,7 +12018,7 @@ A pre-armed JavaScript dialog answer only runs under the same live control grant
 - **Not exposed**: The bridge offers no clipboard, microphone, webcam, unlock, privilege elevation, or arbitrary local RPC, and it cannot bypass operating-system permission prompts.
 
 !!! warning "Full control, and some allowlisted apps, give an agent your own authority"
-    Full control is the widest form of this: the agent can use Terminal, System Settings, password managers, and every browser and chat app signed in as you, and can click MindRoom's own windows through `primary-screen`.
+    Full control is the widest form of this: the agent can use Terminal, System Settings, and every browser and chat app signed in as you, and can reach MindRoom and third-party password manager windows through `primary-screen`.
 
     Controlling a terminal emulator, a scripting or automation app such as Script Editor, Shortcuts, or Automator, or the `primary-screen` target lets an agent run anything your account can, without any shell approval.
     The agent can type commands into a terminal or script, and `primary-screen` input reaches whatever app is under the pointer or has focus, including MindRoom's own windows while no shell request is pending.
@@ -12017,12 +12029,15 @@ Enabling the browser extension grants access to every attachable tab and the sig
 In extension mode, `tabs` lists open tabs without attaching the debugger, while tab-level reads such as `snapshot` and `screenshot` attach `chrome.debugger` on demand to the tab identified by its `targetId`.
 An agent does not need you to attach an eligible tab first.
 Mutating browser actions (`browser_control`) require an active local control lease.
-**Pause** in the extension toolbar suspends new debugger attachments.
+**Pause** in the extension toolbar detaches debugger sessions and blocks agents from closing or activating tabs, even during disconnect cleanup.
+Agent-owned tabs stay open and can continue running without the debugger request guards, which resume when the debugger reattaches.
+While paused, agents can list tabs only if the helper already has an active browser connection.
 **Disconnect** in the desktop app begins browser-session teardown, but pending browser work can delay detachment.
 A timeout in the desktop app does not confirm that detachment has completed.
 
 MindRoom validates the URLs explicitly passed to `open` and `navigate` regardless of tab ownership. The default policy blocks private-network and loopback destinations. Allowing private networks on the bridge does not enable loopback; `browser.allow_loopback` governs that separately.
 In **Browser extension** and **Local CDP** modes, MindRoom also applies that policy to intercepted HTTP requests and WebSocket connections in agent-owned tabs.
+The first request of a popup in either mode can run before the popup's request checks are active.
 Existing user tabs do not get those request guards and keep the profile's normal network access.
 These checks do not cover all browser traffic and are not a network sandbox.
 
@@ -12044,6 +12059,7 @@ The agent normally acts on an element from that state instead of guessing a coor
 On macOS, app screenshots and routine input run in the background without bringing the selected app to the front or moving the physical cursor, including when the window is covered by other windows or on another Space.
 App-targeted Command shortcuts and paste stay in the background.
 A disabled menu item is not invoked; if the app exposes no matching menu item, a shortcut can use guarded input sent directly to the app. In a separately owned Open or Save panel, Command+A uses guarded keyboard input rather than native Accessibility selection.
+An app that has not been brought to the front may report rich paste, Save, or Undo as disabled; MindRoom will not activate it or replace rich paste with plain text automatically.
 If paste is sent but the bridge cannot verify that it changed the target editor, it reports `action_outcome: unknown` instead of completion. This can happen on the primary screen or in a web area that does not expose an editable value through Accessibility.
 If a receipt reports `refusal_reason: blocking_sheet`, use `get_app_state` to re-observe the window and sheet before retrying an action marked `not_sent`.
 Never automatically repeat an action marked `partial`: some of its input was already sent.
@@ -12057,14 +12073,18 @@ With `return_attachment=true`, `screenshot` also returns an `att_*` handle that 
 - `click_element`, `perform_action`, `scroll_element`, and `set_value` act on an element from the latest state; `set_value` works only on elements that report they are writable.
 - `click`, `double_click`, `hover`, and `drag` use coordinates from `0` to `1000` inside the app window, not raw screen pixels, and `scroll` scrolls a bounded number of pages.
 - `type_text` types up to 2,000 characters; line breaks and tabs need an element target, otherwise send Enter or Tab with `keypress`.
-- `keypress` supports navigation keys, shift plus navigation, command or ctrl plus a, c, x, v, z, or f, and command or ctrl plus shift plus z.
-  App-switching, quit, launch, and address-bar shortcuts are rejected because they could reach apps outside the allowlist.
+- `keypress` supports navigation keys and Shift plus navigation, Tab, Enter, or Return.
+  Use Cmd or Ctrl with A, C, X, V, Z, F, S, L, K, Enter, or Return, or with Shift+Z or Shift+F.
+  Cmd+L and Ctrl+L are subject to the same window, focus, and secure-input checks as other app-targeted chords.
+  App-switching, quit, and launch shortcuts are rejected because they could reach apps outside the allowlist.
 
 Pass `observation="tree"` to skip the screenshot when semantic state is enough, `observation="screenshot"` to omit the element list, or `observation="none"` on intermediate `desktop_control` actions (reusing `state_id`) to skip follow-up capture altogether; `action="screenshot"` defaults to `observation="screenshot"` and other app actions default to `both`. On `desktop_control` actions that capture a follow-up observation, optional `settle_ms` (`0`–`2000`) waits after input before taking the fresh observation. If the paired desktop helper is an older version without `observation="none"` or `settle_ms`, MindRoom transparently downgrades those optimization flags with a non-fatal notice rather than failing the action; `desktop_read(action="status")` reports `bridge.version`, `observation_modes`, and `max_settle_ms`.
 
 Element references expire after 120 seconds or when the app's window or target element changes; when the bridge reports stale state, observe again instead of reusing the old reference or coordinate.
 Coordinate input, typing without an element, `scroll`, and `keypress` need a fresh, complete, stable observation, so let the UI settle and observe again first.
 On macOS, app-targeted background pointer and keyboard input are delivered directly to the validated app window even when occluded, failing if the window disappears or changes geometry mid-action (element-targeted typing also checks element focus inside that app); the `primary-screen` target still posts global pointer and keyboard input to whatever window covers the point or has foreground focus.
+Background multi-click and modifier-click report an unverified effect (`action_outcome: unknown`) and stop a batch at that step.
+Inspect the single action's follow-up observation if available, or call `get_app_state`, rather than repeating the click automatically.
 Windows on secondary displays are supported when the window lies on one display; move a window that spans displays fully onto one.
 
 ## Read-Only Folders
@@ -12802,12 +12822,13 @@ calculate("is_prime", 97)
 ## [`code_mode`]
 
 Add `code_mode` to an agent's `tools` to call its other authorized tools from one Python snippet. No `shell` toolkit is needed.
-Each `code_mode(code, reset_state=False)` call runs in a Monty sandbox with no direct filesystem, network, environment, or subprocess access.
+Each `code_mode(code, reset_state=False)` call runs in a Monty sandbox with no direct OS access, including shell, filesystem, network, environment, or subprocess access.
 Discover callable tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
 `describe_tool(toolkit)` returns a list of descriptors for that toolkit's callable tools; use `describe_tool(toolkit, function)` or `describe_tool("toolkit.function")` for a single descriptor.
 Each descriptor shows compact `parameters` and includes `output_schema` and `returns` when declared, omitting empty or unconstrained object output schemas.
 Approval-gated tools, jobs, run controls, delegation, and recursive Code Mode calls are not available inside the script.
-The guest catalog excludes shell and filesystem tools, sandbox execution tools (but not inspection tools), and tools that wait for human input.
+The guest catalog excludes `shell`, code-execution tools (but not sandbox inspection tools), and tools that wait for human input.
+If the agent has `filesystem`, the snippet can call its ungated functions under the agent's [`file_access` rules](https://docs.mindroom.chat/architecture/security-posture/#file-access).
 Tools may return structured dicts or lists, or JSON strings you can parse with `json.loads(...)` when needed.
 
 ```python
@@ -19988,6 +20009,7 @@ A shared Google service account (`GOOGLE_SERVICE_ACCOUNT_FILE`) is never injecte
 On the shared static runner, including the hosted `static_runner` sidecar, a scoped call's broker token, valid for the token TTL, lives in a process shared with other users' calls, consistent with the static runner not being an isolation boundary; use dedicated `user` or `user_agent` workers on `private` agents when requesters must not be able to use each other's brokered credentials (see [Shared workspaces on non-private agents](https://docs.mindroom.chat/deployment/egress-broker/#shared-workspaces-on-non-private-agents)), because a dedicated `shared` or unscoped worker also runs every requester's commands in one sandbox.
 Only administrators and an agent's credential managers can change the keys, services, account connection, and account opt-in of a shared or unscoped agent.
 Besides the Agent Keys pages, a MindRoom Chat client session can set a key through an agent's secret request card, under the same rule and only for the scope and service the card names.
+An agent can also propose changing a personal user-authored API-key service's `display_name`, `description`, or `restrict_to_rules` on an explicit-confirmation approval card, without reading or replacing its key or rules.
 The credential managers of one key scope, and of all unscoped agents, can change each other's keys and services (see [Egress Broker Design Decisions](https://docs.mindroom.chat/architecture/egress-broker-design/#secrets-and-identity)).
 Users can define egress services of their own, which apply only to their own scope, route only that scope's keys and accounts, never widen the administrator's policy, and cannot take a config service's name or set `oauth_on_shared_workers`, `admin_key`, `agents`, or `github_app`.
 A `github_app` service's tokens are minted in the primary from the App private key named by a stored credential, which the primary reads and workers never see; the tokens cover only the listed repositories, and GitHub enforces that scope.
@@ -20934,6 +20956,11 @@ For structured callers, pass a non-null JSON value as `structured_content` when 
 If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
 Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.48"` in their manifest.
 
+To show the latest progress while a tool runs, call `report_tool_progress(text)` from `mindroom.plugin_api`.
+Each call replaces the previous update and does nothing when no one is listening, such as when calling the tool method directly.
+If your plugin starts its own thread, copy the calling context with `contextvars.copy_context()` before starting it and run the thread's target with the copied context's `run()` method so `report_tool_progress` reaches the active reporter.
+A plugin that uses it states `"mindroom_plugin_api": "1.55"` in its manifest.
+
 Assign the tool to agents like any built-in tool:
 
 ```yaml
@@ -21281,6 +21308,24 @@ To resolve a room reference and enforce requester access inside a tool call, cal
 To list every room the agent has joined where a human effective requester (`context.requester_id`) is proven joined right now and authorized to access (preserving room order), call `await shared_room_ids(context, *, contact_room_ok=False)`; a non-human effective requester receives `[]`, including for the current room, while a trusted relay acting for a human uses that human's membership.
 Passing `contact_room_ok=True` to either helper permits read-only inspection of contact rooms, not unrestricted posts to active or removed contact rooms.
 A plugin that uses `resolve_accessible_room_id` or `shared_room_ids` states `"mindroom_plugin_api": "1.35"` in its manifest.
+
+### Planning provider tool batches
+
+Plugin API 1.54 exports `EVENT_TOOL_BEFORE_BATCH`, `ToolBeforeBatchContext`, and `ToolBatchCall` from `mindroom.plugin_api`.
+Declare `"mindroom_plugin_api": "1.54"` in the manifest if you use them.
+See [Planning tool batches](https://docs.mindroom.chat/hooks/#planning-tool-batches) for the scope and ordering guarantees.
+
+```python
+from mindroom.plugin_api import EVENT_TOOL_BEFORE_BATCH, ToolBeforeBatchContext, hook
+
+
+@hook(EVENT_TOOL_BEFORE_BATCH)
+async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
+    if any(call.tool_name == "read_record" for call in ctx.calls):
+        for call in ctx.calls:
+            if call.tool_name == "summarize_record":
+                call.set_stage(1)
+```
 
 ### Redacting credentials
 
@@ -23162,7 +23207,7 @@ Replace the filter with the scope it stands for.
 
 ## Execution modes
 
-Each event runs its hooks in one of five modes.
+Each event runs its hooks in one of the following modes.
 
 ### Observer
 
@@ -23238,6 +23283,26 @@ async def block_secret_reads(ctx):
         ctx.decline("Sensitive files must stay unread.")
 ```
 
+### Planning tool batches
+
+Use `tool:before_batch` to apply policies that need to see sibling calls or to run some calls before others.
+It runs on provider-issued batches for agents and team leaders, including minimal mode, not on inner Code Mode `batch()` calls, CLI commands inside Bash, or concurrent workflow calls.
+`ctx.calls` lists admitted calls in assistant order, after tool resolution and admission checks.
+A `ToolBatchCall` has a `tool_call_id`, `tool_name`, zero-based original `index`, detached `arguments`, and `paused` flag for a call already gated on a decision.
+You can decline a call with `call.decline(reason)` or raise its `stage` with `call.set_stage(non_negative_integer)`, but you cannot add calls or rewrite their arguments.
+Hooks run in priority order; each sees the earlier hooks' decisions, cannot reverse a decline or change its `decline_reason`, and can only raise a stage.
+If a planner fails, times out, or makes an invalid plan, the remaining calls are declined with a generic reason, and no later planner runs.
+Reaching the hook recursion limit also declines the batch rather than letting it run without planning.
+Declined calls use their tool budget slots, return failed results, and skip per-call hooks and failure-breaker accounting.
+
+Calls default to stage `0`, and calls in the same stage can run concurrently.
+Later stages wait for earlier provider-facing calls to return, not for any detached background jobs they started to finish.
+Stages are numeric waves, not a dependency graph: neither a tool error nor `stop_after_call` skips later stages.
+Results from an uninterrupted batch reach the model in assistant call order.
+Later stages are skipped if the run itself pauses for approval or another decision, including for a delegated team member.
+Returning a managed background job handle does not pause the run.
+After resume, the model must request any skipped calls again.
+
 ### Policy
 
 Used by `contact:before_send`.
@@ -23278,6 +23343,7 @@ async def keep_prices_private(ctx):
 | `room:member_joined` | Observer | `RoomMemberJoinedContext` | Once per join, after a human joins a room | None | 3000 |
 | `room:member_left` | Observer | `RoomMemberLeftContext` | Once per leave, after a human leaves a room | None | 3000 |
 | `config:reloaded` | Observer | `ConfigReloadedContext` | After a new config is applied and affected entities restart or update in place | None | 5000 |
+| `tool:before_batch` | Planner | `ToolBeforeBatchContext` | After admission of a provider-issued batch, before any call dispatch | Per-call `decline()`, `set_stage()` | 200 |
 | `tool:before_call` | Gate | `ToolBeforeCallContext` | Immediately before each tool call | `decline()` | 200 |
 | `tool:environment` | Collector | `ToolEnvironmentContext` | Before each tool call runs, after `tool:before_call` hooks and any approval | `set_env()`, `unset_env()`, `pass_through()`, `prepend_path()`, `decline()` | 200 |
 | `tool:result_transform` | Transformer | `ToolResultTransformContext` | After a tool call returns a result, before the model and `tool:after_call` hooks read it | Return a `str` | 30000 |
@@ -23653,6 +23719,7 @@ All contexts include these fields:
 | `RoomMemberJoinedContext`, `RoomMemberLeftContext` | `agent_name`, `room_id`, `event_id`, `user_id`, `sender_id`, `display_name`, `avatar_url`, `membership`, `prev_membership` |
 | `ConfigReloadedContext` | `changed_entities`, `added_entities`, `removed_entities`, `plugin_changes` |
 | `CustomEventContext` | `payload`, `source_plugin`, `room_id`, `thread_id`, `sender_id` |
+| `ToolBeforeBatchContext` | `calls`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown` |
 | `ToolBeforeCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `declined`, `decline_reason`, `decline(reason)` |
 | `ToolAfterCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `result`, `error`, `blocked`, `duration_ms` |
 | `ToolResultTransformContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `result` (the text the model reads) |
@@ -24839,41 +24906,84 @@ print(result.text)
 
 ## API
 
-`mindroom.headless.run_turn(config, *, agent, prompt, storage, workdir=None, requester_id=None, request_headers=None, minimal=False)` is a coroutine that returns a `HeadlessResult`.
+`mindroom.headless.run_turn(config, *, agent, prompt, storage, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, request_headers=None, minimal=False, max_model_calls=None)` is a coroutine that returns a `HeadlessResult`.
 
 | Argument | Meaning |
 |---|---|
-| `config` | A mapping with what `config.yaml` holds, validated as MindRoom validates `config.yaml`; tools that read or edit the config, such as `self_config`, use a `config.yaml` in `storage` instead. |
+| `config` | A mapping with what `config.yaml` holds, validated as MindRoom validates `config.yaml`. |
 | `agent` | The configured agent that answers. |
 | `prompt` | The message it answers. |
 | `storage` | The directory where MindRoom keeps the run's state: sessions, saved tool outputs, subagent records, and the agent's workspace. |
+| `config_dir` | The directory for relative plugin paths and `.env`, defaulting to `storage`; no `config.yaml` is needed unless a tool reads or edits it. |
+| `toolkits`, `hooks` | In-process [toolkit grants and hook callbacks](#in-process-tools-and-hooks) for this invocation only. |
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
 | `requester_id` | The Matrix user ID the agent answers; it must be in `administrators`, and defaults to the first of them. |
 | `minimal` | Run the lead agent in [minimal mode](https://docs.mindroom.chat/tools/agent-cli/) instead of standard mode. |
+| `max_model_calls` | Cap the lead agent's logical model requests per turn. Use an integer of at least `1` (not a boolean), or `None` to use the agent's configured [`max_model_calls_per_turn`](https://docs.mindroom.chat/configuration/agents/#configuration-options), which is unlimited by default. |
 | `request_headers` | A function that takes a `HeadlessRun` and returns the headers that run's model requests carry; see [Request headers](#request-headers). |
 
-Provider API keys come from the process environment, or from a `.env` file in `storage`.
+Provider API keys come from the process environment, or from `.env` in `config_dir`.
 Give headless runs a storage of their own: `mindroom run` with its default password accounts cannot start on a storage a headless run used.
 [Budgets](https://docs.mindroom.chat/budgets/) do not count a headless run's spend, so only a `monthly_limit_usd` of `0` switches a priced model to the `fallback_model`.
-Each call is a new conversation, so the agent sees no history from earlier calls, and it does not write memories on its own after the turn.
+Each `run_turn()` call starts a new conversation, and the agent does not write memories on its own after the turn.
 
 `HeadlessResult` has these fields:
 
 | Field | Meaning |
 |---|---|
 | `text` | The reply, without tool calls. |
-| `completed` | Whether the turn completed. |
-| `failed` | Whether the turn failed with `text` as its error reply, such as a provider error. |
+| `completed` | Whether the turn ended without an error, including budget stops and interrupts. |
+| `failed` | Whether `stop_reason` is `"error"`, with `text` as the error reply. |
 | `tool_calls` | How many tool calls the agent itself made in the attempt that ended the turn; its subagents' calls are not counted. |
 | `run_metadata` | The run metadata MindRoom stores with a reply, including the model, usage, and cost. |
+| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"interrupted"`, or `"error"`. |
+| `model_calls` | The number of lead model requests started, including requests that were interrupted or failed. Provider retries or fallbacks, subagents, and compaction do not count. |
+| `error` | A `HeadlessError` with a classified `type` and user-facing `message`, or `None`. |
+| `undelivered_steers` | A tuple of steering notes the turn did not send to the model, in enqueue order. |
+
+The model budget applies across retries and continuations of the same turn. A reply that finishes on the last allowed request is still `"completed"`; the reason is `"max_model_calls"` when the budget prevents another request. Budget stops and interrupts preserve settled text and tool calls, even if the turn has no final text. They are completed results, not errors.
 
 Cancelling the call, directly or through `asyncio.timeout`, stops the turn, its subagents, and any shell command still running before the cancellation reaches the caller.
 
-`mindroom.headless.validate_config(config, *, agent, storage, workdir=None, requester_id=None, minimal=False, workflow=False)` returns the validated config without opening a listener, discovering MCP tools, or calling a model. Use `workflow=True` to check workflow requirements. It cannot be combined with `minimal=True`: workflow scripts select the mode of each agent node.
+`mindroom.headless.validate_config(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, minimal=False, workflow=False)` returns the validated config without opening a listener, discovering MCP tools, running hooks, or calling a model.
+Use `workflow=True` to check workflow requirements.
+It cannot be combined with `minimal=True`: workflow scripts select the mode of each agent node.
+
+## Keep a conversation open
+
+`HeadlessSession(config, *, agent, storage, ...)` accepts the same options as `run_turn()` except `prompt`, plus an optional `session_id`.
+It reuses the conversation history, plugins, MCP connections, and model connection lease across sends.
+Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
+
+```python
+from mindroom.headless import HeadlessSession
+
+
+async def converse(config):
+    async with HeadlessSession(config, agent="coder", storage="~/.cache/mindroom-runs", max_model_calls=5) as session:
+        first = await session.send("Suggest three names for this project.")
+        follow_up = await session.send("Explain why you picked the second one.", max_model_calls=2)
+        return first, follow_up
+```
+
+`send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`.
+A non-`None` option overrides the session default for that send only.
+The model-call limit uses the send override first, then the session default, then the agent's configured limit.
+
+To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
+It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an invalid ID raises `ValueError`.
+Reopening restores the saved history, including prompts and settled output from budget-stopped or interrupted turns.
+The next `send()` starts a new turn with a fresh budget.
+Close the original session before reopening it: only one session for a given session database and ID can be open in a process.
+Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
+
+Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
+
+Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
 
 ## Run a Python workflow
 
-`mindroom.headless.run_workflow(config, *, agent, storage, source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](https://docs.mindroom.chat/tools/workflows/) to completion without Matrix.
+`mindroom.headless.run_workflow(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](https://docs.mindroom.chat/tools/workflows/) to completion without Matrix.
 
 Give the owner the `workflow` tool and opt in to local execution (for example, `defaults.allow_shell_without_worker: true`). Workflows need Linux or macOS process supervision, and cannot run in workers or sandboxes. **Run only trusted workflow Python:** the script can access the host just as other local Python programs can. Its private loopback gateway serves only that invocation's script, workflow, and (when needed) agent CLI capabilities.
 
@@ -24950,18 +25060,30 @@ As in the [OpenAI-compatible API](https://docs.mindroom.chat/openai-api/#limitat
 ## MCP servers
 
 Headless turns can use non-OAuth [MCP](https://docs.mindroom.chat/mcp/) servers over `stdio`, `sse`, or `streamable-http`.
-Each turn connects only to enabled servers used by the lead or its reachable subagents and disconnects on exit, including on cancellation.
+MindRoom connects only to enabled servers used by the lead or its reachable subagents. `run_turn()` and `run_workflow()` disconnect on exit, including on cancellation. `HeadlessSession` reuses its MCP connections across `send()` calls and closes them when the session exits.
 If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
 `validate_config` checks the settings without connecting to any server.
 
 ## Plugins
 
 `run_turn` and `run_workflow` load enabled [plugins](https://docs.mindroom.chat/plugins/) for their tools, skills, and tool hooks (`tool:before_call`, `tool:after_call`, `tool:result_transform`, and `tool:environment`), with settings and storage available through `current_plugin_context()`.
+Provider-issued tool batches in `run_turn` also run [`tool:before_batch`](https://docs.mindroom.chat/hooks/#planning-tool-batches); concurrent calls from `run_workflow` do not.
 If a `required: true` plugin fails to load, `validate_config`, `run_turn`, and `run_workflow` raise `PluginValidationError`; optional plugins log a warning and contribute no tools while unavailable.
 Plugin routes (`routes_module`), origins (`origin_module`), lifespans (`lifecycle_module`), OAuth flows, automations, worker services, and Matrix or daemon hooks such as `message:enrich` and `system:enrich` do not run headlessly.
 Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.
 Headless runs with enabled plugins cannot run in a process that already runs MindRoom-managed plugins; run them in a separate process (otherwise `run_turn` and `run_workflow` raise `HeadlessConfigError`).
 `validate_config` checks plugin manifests and tool placement without publishing the plugins.
+
+## In-process tools and hooks
+
+Pass `toolkits=[toolkit]` to grant a [`Toolkit`](https://docs.mindroom.chat/plugins/#tools-module) instance to the lead and its self-copies, or `toolkits={"coder": [toolkit], "reviewer": [other_toolkit]}` to grant instances to named agents.
+The grant does not need a matching config `tools` entry, but an entry can set function filters or defer the toolkit to Code Mode.
+Different agents may have different instances with the same name, but a grant cannot reuse a built-in, plugin, or MCP toolkit's name.
+These functions are available to standard and minimal agents, Code Mode, and workflow `tool()` calls under the usual tool restrictions.
+They run in the calling process with its permissions, and MindRoom does not connect or close them; toolkits with `requires_connect=True` are not supported.
+
+Pass `hooks=[callback]` with async functions decorated with [`@hook`](https://docs.mindroom.chat/hooks/) to add tool hooks without installing a plugin.
+Each callback follows its decorator's priority and filters alongside configured plugin hooks. Its context remains active until the owning `run_turn()`, `run_workflow()`, or `HeadlessSession` exits. For a session, the lifetime spans all `send()` calls even though callbacks run only during a send.
 
 ## Subagents
 
@@ -27565,6 +27687,7 @@ agents:
 - `separate_account: true` marks a service with [its own account](#a-services-own-account), and the note tells the agent to name one of the user's own services with the `X-Agent-Keys-Service` header.
 - `admin_key: true` marks an [administrator key](#administrator-keys), and the note tells the agent to ask an administrator, not the user, when it is not configured.
 - `github_app_repositories` lists the repositories a [GitHub App](#github-app) service covers, each `read` or `read_write`.
+- Personal user-authored API-key services also report `restrict_to_rules`.
 - A service with nothing configured also reports `can_connect_account`.
   When it is `true`, the user can connect an account Agent Keys may use instead of adding a key, and `provider` names the OAuth provider id.
   It is `false` when the account is not allowed, the service has no account provider, the provider's OAuth client is not set up, a shared service account serves the provider, a stored connection needs a reset first, or the provider is GitHub or a requester-scoped Atlassian connection in a [shared sandbox](#personal-accounts-and-shared-sandboxes); `provider` is then `null` unless the account is not allowed.
@@ -27575,6 +27698,14 @@ agents:
 - Without a worker target, the tool returns an empty `services` list and a note saying a worker-scoped agent is required.
 
 ### Asking in chat
+
+For a personal user-authored API-key service, an agent can call `edit_egress_service(service, edit_service={...})` to propose changing `display_name`, `description`, or `restrict_to_rules`.
+Edits to `display_name` and `description` can share one approval card, but changing `restrict_to_rules` requires its own card.
+The approval card shows exactly what changes; the tool saves only after the requester approves and the service is still unchanged.
+It never reads or replaces the key or changes its destinations.
+The tool returns `saved` when it applies the edit, `declined` when the requester denies it or the card times out, and `error` for other refusals or failures.
+Turning off `restrict_to_rules` can let other traffic to the same hosts pass; operator restrictions still apply.
+Use the Agent Keys page for other edits or when the chat call cannot run as a managed conversation job.
 
 For a missing key, the agent calls `request_secret` with a `service` (a name from `list_egress_credentials`) and a `reason`, and waits for the answer.
 It can also give the `url` of the page where the user gets or creates the key and a `placeholder` for the empty field.
@@ -28897,6 +29028,18 @@ Check whether the run was a runaway loop, such as the same tool call repeated or
 Each call to a tool the run does not offer logs a `tool_not_offered` warning, and each call whose arguments cannot be decoded logs an `invalid_tool_arguments` warning with `reason` `decode` or `not_object`; both carry `entity` and `tool_name`, never the arguments.
 For legitimate long work, raise that entity's `max_tool_calls_per_turn`.
 Skill reviews also log this record under the reviewed agent's name, with a fixed `budget` of 16 that `max_tool_calls_per_turn` does not change.
+
+### `model_call_limit_reached`
+
+Logged when an agent or team leader would start another model request but has reached its configured [`max_model_calls_per_turn`](https://docs.mindroom.chat/configuration/agents/#configuration-options) or explicit headless limit.
+The run ends cleanly with the text and settled tool results it already has.
+Finishing on the last permitted request without needing another does not log this event.
+
+| Field | Meaning |
+|-------|---------|
+| `entity` | Agent or team name |
+| `budget` | Maximum logical requests for this turn |
+| `calls` | Logical requests already started, including those started before an approval pause |
 
 ### `failing_tool_call_refused`
 

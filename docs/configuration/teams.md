@@ -54,6 +54,7 @@ teams:
 | `access` | object | `null` | Who may converse with the team: `current_room_members`, `members_of_rooms`, and `users`. When omitted, members of the team's own managed `rooms` have access. See [Responder access](../authorization.md#responder-access) |
 | `model` | string | `"default"` | Key under `models:` used for coordination and synthesis |
 | `max_tool_calls_per_turn` | int, >= 1 | `defaults.max_tool_calls_per_turn` | Tool calls the team may execute in one turn, delegations to members included; each member keeps its own budget, and the end-of-budget behavior matches [agents](agents.md#configuration-options) |
+| `max_model_calls_per_turn` | int, >= 1 | `defaults.max_model_calls_per_turn` | Logical model requests the team leader may start per turn, including after an approval pause. Members and subagents use their own limits. The team keeps the text and tool results it has so far when the limit stops another leader request |
 | `num_history_runs`, `num_history_messages`, `max_tool_calls_from_history`, `compaction` | | | History replay and compaction for the team's shared history; see [Team History and Compaction](history.md#team-history-and-compaction) |
 
 Team keys follow the agent [naming rules](agents.md#naming-rules), and a key cannot be used under both `agents:` and `teams:`.

@@ -440,6 +440,12 @@ class AgentConfig(BaseModel):
         ge=1,
         description="Maximum tool calls one turn may execute (per-agent override)",
     )
+    max_model_calls_per_turn: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description="Maximum logical model requests started per turn (per-agent override)",
+    )
     show_tool_calls: bool | None = Field(
         default=None,
         description="Whether to show tool call details inline in responses (per-agent override)",
@@ -632,6 +638,12 @@ class TeamConfig(BaseModel):
         default=None,
         ge=1,
         description="Maximum tool calls the team coordinator may execute in one turn, delegations included (per-team override)",
+    )
+    max_model_calls_per_turn: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description="Maximum logical model requests started by the team leader per turn (per-team override)",
     )
 
     @field_validator("agents")

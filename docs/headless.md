@@ -31,41 +31,84 @@ print(result.text)
 
 ## API
 
-`mindroom.headless.run_turn(config, *, agent, prompt, storage, workdir=None, requester_id=None, request_headers=None, minimal=False)` is a coroutine that returns a `HeadlessResult`.
+`mindroom.headless.run_turn(config, *, agent, prompt, storage, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, request_headers=None, minimal=False, max_model_calls=None)` is a coroutine that returns a `HeadlessResult`.
 
 | Argument | Meaning |
 |---|---|
-| `config` | A mapping with what `config.yaml` holds, validated as MindRoom validates `config.yaml`; tools that read or edit the config, such as `self_config`, use a `config.yaml` in `storage` instead. |
+| `config` | A mapping with what `config.yaml` holds, validated as MindRoom validates `config.yaml`. |
 | `agent` | The configured agent that answers. |
 | `prompt` | The message it answers. |
 | `storage` | The directory where MindRoom keeps the run's state: sessions, saved tool outputs, subagent records, and the agent's workspace. |
+| `config_dir` | The directory for relative plugin paths and `.env`, defaulting to `storage`; no `config.yaml` is needed unless a tool reads or edits it. |
+| `toolkits`, `hooks` | In-process [toolkit grants and hook callbacks](#in-process-tools-and-hooks) for this invocation only. |
 | `workdir` | The existing directory where `shell` runs and `filesystem` resolves paths, for the agent and its subagents; without it they work in the agent's workspace under `storage`. |
 | `requester_id` | The Matrix user ID the agent answers; it must be in `administrators`, and defaults to the first of them. |
 | `minimal` | Run the lead agent in [minimal mode](tools/agent-cli.md) instead of standard mode. |
+| `max_model_calls` | Cap the lead agent's logical model requests per turn. Use an integer of at least `1` (not a boolean), or `None` to use the agent's configured [`max_model_calls_per_turn`](configuration/agents.md#configuration-options), which is unlimited by default. |
 | `request_headers` | A function that takes a `HeadlessRun` and returns the headers that run's model requests carry; see [Request headers](#request-headers). |
 
-Provider API keys come from the process environment, or from a `.env` file in `storage`.
+Provider API keys come from the process environment, or from `.env` in `config_dir`.
 Give headless runs a storage of their own: `mindroom run` with its default password accounts cannot start on a storage a headless run used.
 [Budgets](budgets.md) do not count a headless run's spend, so only a `monthly_limit_usd` of `0` switches a priced model to the `fallback_model`.
-Each call is a new conversation, so the agent sees no history from earlier calls, and it does not write memories on its own after the turn.
+Each `run_turn()` call starts a new conversation, and the agent does not write memories on its own after the turn.
 
 `HeadlessResult` has these fields:
 
 | Field | Meaning |
 |---|---|
 | `text` | The reply, without tool calls. |
-| `completed` | Whether the turn completed. |
-| `failed` | Whether the turn failed with `text` as its error reply, such as a provider error. |
+| `completed` | Whether the turn ended without an error, including budget stops and interrupts. |
+| `failed` | Whether `stop_reason` is `"error"`, with `text` as the error reply. |
 | `tool_calls` | How many tool calls the agent itself made in the attempt that ended the turn; its subagents' calls are not counted. |
 | `run_metadata` | The run metadata MindRoom stores with a reply, including the model, usage, and cost. |
+| `stop_reason` | `"completed"`, `"max_model_calls"`, `"max_tool_calls"`, `"interrupted"`, or `"error"`. |
+| `model_calls` | The number of lead model requests started, including requests that were interrupted or failed. Provider retries or fallbacks, subagents, and compaction do not count. |
+| `error` | A `HeadlessError` with a classified `type` and user-facing `message`, or `None`. |
+| `undelivered_steers` | A tuple of steering notes the turn did not send to the model, in enqueue order. |
+
+The model budget applies across retries and continuations of the same turn. A reply that finishes on the last allowed request is still `"completed"`; the reason is `"max_model_calls"` when the budget prevents another request. Budget stops and interrupts preserve settled text and tool calls, even if the turn has no final text. They are completed results, not errors.
 
 Cancelling the call, directly or through `asyncio.timeout`, stops the turn, its subagents, and any shell command still running before the cancellation reaches the caller.
 
-`mindroom.headless.validate_config(config, *, agent, storage, workdir=None, requester_id=None, minimal=False, workflow=False)` returns the validated config without opening a listener, discovering MCP tools, or calling a model. Use `workflow=True` to check workflow requirements. It cannot be combined with `minimal=True`: workflow scripts select the mode of each agent node.
+`mindroom.headless.validate_config(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), workdir=None, requester_id=None, minimal=False, workflow=False)` returns the validated config without opening a listener, discovering MCP tools, running hooks, or calling a model.
+Use `workflow=True` to check workflow requirements.
+It cannot be combined with `minimal=True`: workflow scripts select the mode of each agent node.
+
+## Keep a conversation open
+
+`HeadlessSession(config, *, agent, storage, ...)` accepts the same options as `run_turn()` except `prompt`, plus an optional `session_id`.
+It reuses the conversation history, plugins, MCP connections, and model connection lease across sends.
+Each open session has its own `session_id` and only supports one active `send()` at a time, on the event loop that opened it.
+
+```python
+from mindroom.headless import HeadlessSession
+
+
+async def converse(config):
+    async with HeadlessSession(config, agent="coder", storage="~/.cache/mindroom-runs", max_model_calls=5) as session:
+        first = await session.send("Suggest three names for this project.")
+        follow_up = await session.send("Explain why you picked the second one.", max_model_calls=2)
+        return first, follow_up
+```
+
+`send(prompt, *, max_model_calls=None, request_headers=None)` returns a `HeadlessResult`.
+A non-`None` option overrides the session default for that send only.
+The model-call limit uses the send override first, then the session default, then the agent's configured limit.
+
+To reopen a saved conversation, keep `session.session_id` and pass it to `HeadlessSession(..., session_id=saved_id)` with the same storage, agent, and requester.
+It accepts only `headless:` followed by 32 lowercase hexadecimal characters; an invalid ID raises `ValueError`.
+Reopening restores the saved history, including prompts and settled output from budget-stopped or interrupted turns.
+The next `send()` starts a new turn with a fresh budget.
+Close the original session before reopening it: only one session for a given session database and ID can be open in a process.
+Omit `session_id` for a fresh conversation; `run_turn()` always starts one.
+
+Call `session.steer("Focus on short names")` from another task on the same loop **while a send is active**. Steering joins the next request as a user message. If the model is about to finish with text, queued steering can cause another request if the budget permits. Blank notes, notes longer than 4,000 characters after trimming, and notes that exceed the channel limit raise `ValueError`. Notes already included in a started request remain in the persisted conversation if the turn is interrupted. Unread notes are returned in `undelivered_steers` and are not carried into the next send.
+
+Call `session.interrupt()` to stop an active send cleanly. It can stop a stream before output commits. Otherwise the turn keeps committed prose and lets any already-admitted tool batch settle, without starting another batch. It returns `True` if it signalled an active send, or `False` while idle or closed. Await the same `send()` for the `"interrupted"` result before sending again. Exiting the session while a send is active cancels the task awaiting `send()` and waits for the send to finish cleanup before releasing session resources. Unlike cancelling the task, interrupting returns a result and leaves the conversation ready for the next prompt.
 
 ## Run a Python workflow
 
-`mindroom.headless.run_workflow(config, *, agent, storage, source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](tools/workflows.md) to completion without Matrix.
+`mindroom.headless.run_workflow(config, *, agent, storage, config_dir=None, toolkits=(), hooks=(), source=None, name=None, args=None, workdir=None, requester_id=None, request_headers=None, max_concurrent=16, max_cost_usd=None, max_wall_seconds=None)` runs a [workflow](tools/workflows.md) to completion without Matrix.
 
 Give the owner the `workflow` tool and opt in to local execution (for example, `defaults.allow_shell_without_worker: true`). Workflows need Linux or macOS process supervision, and cannot run in workers or sandboxes. **Run only trusted workflow Python:** the script can access the host just as other local Python programs can. Its private loopback gateway serves only that invocation's script, workflow, and (when needed) agent CLI capabilities.
 
@@ -142,18 +185,30 @@ As in the [OpenAI-compatible API](openai-api.md#limitations), tools that need a 
 ## MCP servers
 
 Headless turns can use non-OAuth [MCP](mcp.md) servers over `stdio`, `sse`, or `streamable-http`.
-Each turn connects only to enabled servers used by the lead or its reachable subagents and disconnects on exit, including on cancellation.
+MindRoom connects only to enabled servers used by the lead or its reachable subagents. `run_turn()` and `run_workflow()` disconnect on exit, including on cancellation. `HeadlessSession` reuses its MCP connections across `send()` calls and closes them when the session exits.
 If discovery fails for one of those servers, `required: true` raises an `MCPConnectionError` before the first model request; optional servers contribute no tools while unavailable.
 `validate_config` checks the settings without connecting to any server.
 
 ## Plugins
 
 `run_turn` and `run_workflow` load enabled [plugins](plugins.md) for their tools, skills, and tool hooks (`tool:before_call`, `tool:after_call`, `tool:result_transform`, and `tool:environment`), with settings and storage available through `current_plugin_context()`.
+Provider-issued tool batches in `run_turn` also run [`tool:before_batch`](hooks.md#planning-tool-batches); concurrent calls from `run_workflow` do not.
 If a `required: true` plugin fails to load, `validate_config`, `run_turn`, and `run_workflow` raise `PluginValidationError`; optional plugins log a warning and contribute no tools while unavailable.
 Plugin routes (`routes_module`), origins (`origin_module`), lifespans (`lifecycle_module`), OAuth flows, automations, worker services, and Matrix or daemon hooks such as `message:enrich` and `system:enrich` do not run headlessly.
 Plugins stay loaded in the calling process and reload when an entry module's modification time changes; editing only an imported helper may not trigger a reload.
 Headless runs with enabled plugins cannot run in a process that already runs MindRoom-managed plugins; run them in a separate process (otherwise `run_turn` and `run_workflow` raise `HeadlessConfigError`).
 `validate_config` checks plugin manifests and tool placement without publishing the plugins.
+
+## In-process tools and hooks
+
+Pass `toolkits=[toolkit]` to grant a [`Toolkit`](plugins.md#tools-module) instance to the lead and its self-copies, or `toolkits={"coder": [toolkit], "reviewer": [other_toolkit]}` to grant instances to named agents.
+The grant does not need a matching config `tools` entry, but an entry can set function filters or defer the toolkit to Code Mode.
+Different agents may have different instances with the same name, but a grant cannot reuse a built-in, plugin, or MCP toolkit's name.
+These functions are available to standard and minimal agents, Code Mode, and workflow `tool()` calls under the usual tool restrictions.
+They run in the calling process with its permissions, and MindRoom does not connect or close them; toolkits with `requires_connect=True` are not supported.
+
+Pass `hooks=[callback]` with async functions decorated with [`@hook`](hooks.md) to add tool hooks without installing a plugin.
+Each callback follows its decorator's priority and filters alongside configured plugin hooks. Its context remains active until the owning `run_turn()`, `run_workflow()`, or `HeadlessSession` exits. For a session, the lifetime spans all `send()` calls even though callbacks run only during a send.
 
 ## Subagents
 

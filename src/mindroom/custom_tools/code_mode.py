@@ -22,6 +22,7 @@ from mindroom.agent_cli.shell_contract import SHELL_FUNCTION
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.approval.tool_owners import authorize_prepared_tool_call
 from mindroom.background_tasks import run_coroutine_until_complete
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import DEFAULT_TOOL_OUTPUT_AUTO_SAVE_THRESHOLD_BYTES
 from mindroom.desktop.client import DesktopRequestError
 from mindroom.logging_config import get_logger
@@ -77,7 +78,6 @@ _MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 _UNAVAILABLE = "Code Mode requires an authenticated native agent run with `code_mode` enabled."
 _BLOCKED_TOOLKITS = {
     "dynamic_tools",
-    "filesystem",
     "python_sandbox",  # Both Monty toolkits share a semaphore; the guest already holds a slot.
     "shell",
     "workflow_peers",  # Native workflow waits can yield the agent's workflow slot.
@@ -251,11 +251,15 @@ def _name(value: object) -> str:
     return value
 
 
+def _toolkit_name(value: object) -> str:
+    return canonical_tool_name(_name(value))
+
+
 def _limit(value: object, maximum: int) -> int:
-    if type(value) is not int or not 1 <= value <= maximum:
-        msg = f"Expected an integer between 1 and {maximum}."
+    if type(value) is not int or value < 1:
+        msg = f"Expected limit to be a positive integer (clamped to {maximum})."
         raise RuntimeError(msg)
-    return value
+    return min(value, maximum)
 
 
 def _tool_arguments(arguments: object) -> dict[str, object]:
@@ -355,7 +359,8 @@ def _guest_definition(binding: PreparedAgentToolBinding, *, include_instructions
     return result
 
 
-async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCatalog) -> str | None:
+async def _guest_failure(event: AgentToolCallStep, binding: PreparedAgentToolBinding) -> str | None:
+    catalog = binding.catalog
     outcome = event.structured
     error = outcome.error if outcome is not None else None
     if isinstance(error, MCPToolCallError):
@@ -368,6 +373,15 @@ async def _guest_failure(event: AgentToolCallStep, catalog: PreparedAgentToolCat
     elif error is None and event.call.is_error and event.call.result:
         # Mask before truncation, including when the reported call only holds a preview.
         text, limit = (outcome.failure_text if outcome is not None else event.call.result), 500
+        # Refusals have their own status, and a failed result check replaces the non-counting application error.
+        if (
+            outcome is not None
+            and outcome.status == "failed"
+            and not event.counts_as_tool_failure
+            and (toolkit := binding.function.registered_toolkit) is not None
+            and current_plugins(catalog.config, catalog.runtime_paths).tools.mcp_server_id(toolkit) is not None
+        ):
+            limit = 2000
     else:
         return None
     if not text.strip():
@@ -453,17 +467,23 @@ class _ScriptCalls:
             message = str(exc)
             if match := re.search(r"(?m)^NameError: name '([A-Za-z_][A-Za-z0-9_]*)' is not defined\.?$", message):
                 symbol = match[1]
-                if len(symbol) <= _MAX_NAME_CHARS and await self._available_bindings(symbol):
+                canonical = canonical_tool_name(symbol)
+                if len(symbol) <= _MAX_NAME_CHARS and await self._available_bindings(canonical):
+                    subject = (
+                        f"{symbol!r} is a toolkit"
+                        if canonical == symbol
+                        else f"{symbol!r} is an alias for the {canonical!r} toolkit"
+                    )
                     hint = (
-                        f"Hint: {symbol!r} is a toolkit, not a Python object. "
-                        f"Call tool('{symbol}.<function>', **kwargs) or describe_tool({symbol!r})."
+                        f"Hint: {subject}, not a Python object. "
+                        f"Call tool('{canonical}.<function>', **kwargs) or describe_tool({canonical!r})."
                     )
             elif match := re.search(r"(?m)^ModuleNotFoundError: No module named '([A-Za-z0-9_.]+)'$", message):
                 module = match[1].partition(".")[0]
                 if module in {"concurrent", "threading", "multiprocessing"}:
                     hint = "Hint: Use batch([(toolkit, function, kwargs), ...], max_concurrent=8) for concurrent tool calls."
                 elif module == "pprint":
-                    hint = "Hint: Use print(json.dumps(value, indent=2)) (with import json) instead of pprint."
+                    hint = "Hint: Use print(json.dumps(value, indent=2)) instead of pprint."
         if not hint:
             return exc.bounded_message(_MAX_ERROR_BYTES)
         return f"{exc.bounded_message(_MAX_ERROR_BYTES - len(hint.encode('utf-8')) - 1)}\n{hint}"
@@ -492,11 +512,11 @@ class _ScriptCalls:
                     self.calls[index] = name, "ok"
                     return result, None
                 return None, f"Tool {name} returned data Code Mode cannot use. Call it directly instead."
-        return None, await _guest_failure(event, self.catalog) or ""
+        return None, await _guest_failure(event, binding) or ""
 
     async def _invoke(self, index: int, toolkit: object, function: object, arguments: object) -> object:
         self.calls[index] = "invalid", "failed"
-        key = ToolKey(_name(toolkit), _name(function))
+        key = ToolKey(_toolkit_name(toolkit), _name(function))
         kwargs = _tool_arguments(arguments)
         name = f"{key.toolkit}.{key.function}"
         failure = f"Tool {name} failed or rejected its arguments; check the tool's schema and availability."
@@ -594,7 +614,7 @@ class _ScriptCalls:
         if type(offset) is not int or offset < 0:
             msg = "Expected a non-negative integer offset."
             raise RuntimeError(msg)
-        toolkit = None if toolkit is None else _name(toolkit)
+        toolkit = None if toolkit is None else _toolkit_name(toolkit)
         return await self._search_tools("", toolkit, _limit(limit, 100), offset=offset)
 
     async def search_tools(
@@ -606,7 +626,7 @@ class _ScriptCalls:
         if not isinstance(query, str) or len(query) > 256:
             msg = "Expected a search query of at most 256 characters."
             raise RuntimeError(msg)
-        toolkit = None if toolkit is None else _name(toolkit)
+        toolkit = None if toolkit is None else _toolkit_name(toolkit)
         return await self._search_tools(query, toolkit, _limit(limit, 100))
 
     async def _search_tools(
@@ -622,7 +642,7 @@ class _ScriptCalls:
         if offset >= len(rows):
             return []
         visible = []
-        for row in search_tool_metadata(rows, query, len(rows)):
+        for row in search_tool_metadata(rows, query, len(rows), canonicalize=canonical_tool_name):
             binding = await self.catalog.bind(ToolKey(str(row["toolkit"]), str(row["function"])))
             if await self._available(binding):
                 if offset:
@@ -636,7 +656,7 @@ class _ScriptCalls:
     async def describe_tool(self, toolkit: str, function: str | None = None) -> object:
         if function is None and isinstance(toolkit, str) and "." in toolkit:
             toolkit, _, function = toolkit.rpartition(".")
-        toolkit = _name(toolkit)
+        toolkit = _toolkit_name(toolkit)
         if function is not None:
             binding = await self.catalog.bind(ToolKey(toolkit, _name(function)))
             await self._authorize(binding)
@@ -769,11 +789,7 @@ async def _run_cell(
                 wall_timeout=None,
             ) as session:
                 if prior_snapshot is None:
-                    started = await session.feed_start(
-                        code,
-                        inputs={"state": {}},
-                        print_callback=calls.collect_print,
-                    )
+                    await session.feed_run("import json", inputs={"state": {}})
                 else:
                     try:
                         await session.load_session(prior_snapshot)
@@ -784,7 +800,7 @@ async def _run_cell(
                             "pass reset_state=True to start fresh."
                         )
                         raise monty_runtime.MontyExecutionError(msg, worker_failed=True) from None
-                    started = await session.feed_start(code, print_callback=calls.collect_print)
+                started = await session.feed_start(code, print_callback=calls.collect_print)
                 value = await _drive(started, calls)
                 completed_script = True
                 try:
@@ -845,13 +861,13 @@ class CodeModeTools(Toolkit):
         approval and is never written to disk or storage. Pass reset_state=True to start a call with a fresh namespace.
         Toolkits are not Python objects. Call tool(toolkit, function, **kwargs) or tool('toolkit.function', **kwargs).
         For <toolkit>(action=...) tools, repeat the toolkit as function. Failed calls raise RuntimeError.
-        Tools may return dicts, lists, or JSON strings; json.loads(...) requires import json.
+        Inner calls do not accept `background_after` or `mindroom_output_path`. Tools may return dicts, lists, or JSON strings (`json` is pre-imported).
         Discover tools with list_tools(limit=100, offset=0, toolkit=None), search_tools(query="", toolkit=None, limit=100)
-        (rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).
+        (limit clamped to 100; rows: toolkit, function, description), and describe_tool(toolkit, function=None) (one schema or a toolkit's list).
         batch(calls, max_concurrent=8) runs (toolkit, function, kwargs) triples concurrently, clamping max_concurrent to 8.
         It returns {"ok": True, "result": ...} or {"ok": False, "error": ...} per item in input order without undoing other calls.
         Media from inner tools (images, audio, video, files; up to 8 items / 20 MiB) attaches natively to the result.
-        No direct OS access, shell, or approval-gated tools.
+        Sandbox limits: no direct OS access, shell, approval-gated tools, or `time.sleep()`; generator expressions are not iterators (avoid `next((... for ...))`; use a `for` loop or list comprehension).
         """
         if error := monty_runtime.sandbox_input_error(code, None, label="Code Mode"):
             return ToolOutcome(content=error, is_error=True)

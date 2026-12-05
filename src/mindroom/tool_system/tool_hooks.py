@@ -31,6 +31,7 @@ from mindroom.config.resolution import authored_tool_entries
 from mindroom.egress_broker.env import egress_broker_enabled
 from mindroom.hooks import (
     EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -90,6 +91,7 @@ if TYPE_CHECKING:
     from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks import HookRegistry
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
@@ -265,7 +267,7 @@ class _ResolvedToolContext:
     def channel(self) -> str | None:
         return None if self.execution_identity is None else self.execution_identity.channel
 
-    def hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def hook_context_kwargs(self, event_name: str) -> dict[str, Any]:
         """Return the fields every tool hook context of this call shares."""
         return {
             **self.hooks.context_kwargs(
@@ -276,21 +278,24 @@ class _ResolvedToolContext:
             ),
             "turn_id": self.turn_id,
             "parent_turn_id": self.parent_turn_id,
-            "arguments": arguments,
             "agent_name": self.agent_name or "",
             "room_id": self.room_id,
             "requester_id": self.requester_id,
             "message_received_depth": self.message_received_depth,
         }
 
-    def call_hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Return the fields the before-call and after-call hook contexts of this call share."""
+    def turn_hook_context_kwargs(self, event_name: str) -> dict[str, Any]:
+        """Return the identity and bindings for hooks on tool calls and batches."""
         return {
-            **self.hook_context_kwargs(event_name, arguments),
+            **self.hook_context_kwargs(event_name),
             "thread_id": self.thread_id,
             "session_id": self.session_id,
             "shown": self.shown,
         }
+
+    def call_hook_context_kwargs(self, event_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return the fields the before-call and after-call hook contexts of this call share."""
+        return {**self.turn_hook_context_kwargs(event_name), "arguments": arguments}
 
     def record_kwargs(self) -> dict[str, Any]:
         return {
@@ -333,7 +338,7 @@ def _resolve_tool_context(
     """Return what the hooks of a call for ``identity`` receive.
 
     A call in a Matrix conversation uses its context's hook bindings, config, and runtime paths together; a call
-    without one uses ``detached_hooks()``, ``config``, and ``runtime_paths``, which its runner passed.
+    without one uses any detached requester bindings or falls back to ``detached_hooks()`` from its runner.
     """
     context = get_tool_runtime_context()
     if context is not None:
@@ -353,15 +358,37 @@ def _resolve_tool_context(
         )
     reply_to_event_id = current_llm_request_log_context().get("reply_to_event_id")
     detached = get_detached_requester_context()
+    bindings = detached.hooks if detached is not None else None
     return _ResolvedToolContext(
         execution_identity=identity,
         reply_to_event_id=reply_to_event_id if isinstance(reply_to_event_id, str) else None,
-        hooks=detached_hooks(),
+        hooks=bindings or detached_hooks(),
         config=config,
         runtime_paths=runtime_paths,
         correlation_id=_correlation_id_for_runtime_context(None, origin),
         origin=origin,
         turn_restrictions=detached.turn_restrictions if detached else TurnRestrictions(),
+    )
+
+
+def resolve_tool_batch_hooks(
+    config: Config,
+    runtime_paths: RuntimePaths,
+    *,
+    identity: ToolExecutionIdentity | None,
+    detached_registry: HookRegistry | None,
+) -> _ResolvedToolContext | None:
+    """Resolve batch hooks from the conversation or the registry already captured at tool assembly."""
+    context = get_tool_runtime_context()
+    registry = context.hooks.registry if context is not None else detached_registry
+    if registry is None or not registry.has_hooks(EVENT_TOOL_BEFORE_BATCH):
+        return None
+    return _resolve_tool_context(
+        current_execution_identity() or identity,
+        detached_hooks=lambda: HookBindings(registry=registry),
+        config=config,
+        runtime_paths=runtime_paths,
+        origin=None,
     )
 
 
@@ -558,7 +585,8 @@ async def _collect_environment(
     """
     started_at = time.perf_counter()
     context = ToolEnvironmentContext(
-        **resolved_context.hook_context_kwargs(EVENT_TOOL_ENVIRONMENT, arguments),
+        **resolved_context.hook_context_kwargs(EVENT_TOOL_ENVIRONMENT),
+        arguments=arguments,
         function_name=tool_name,
         registered_toolkit=registered_toolkit,
     )

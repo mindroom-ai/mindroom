@@ -112,7 +112,7 @@ from mindroom.tool_system.worker_routing import (
     resolve_agent_owned_path,
 )
 from mindroom.tools.filesystem import with_view_file_hint
-from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind
+from mindroom.workers.backend_kinds import WorkerBackendKind, worker_backend_kind, worker_mounts_agent_workspace
 from mindroom.workers.models import SANDBOX_ALLOWED_TOOLKITS
 from mindroom.workers.named import named_workers_refusal
 from mindroom.workspaces import MIND_TEMPLATE_CONTEXT_FILES, MIND_WORKSPACE_TEMPLATE, ensure_workspace_template
@@ -1161,6 +1161,11 @@ def _prompt_tool_capabilities(
 ) -> _PromptToolCapabilities:
     """Return the optional prompt capabilities of the final offered surface."""
 
+    def writes_agent_workspace(toolkit_name: str | None) -> bool:
+        return toolkit_name is not None and (
+            not agent_tools.runs_in_worker(toolkit_name, placement) or worker_mounts_agent_workspace(runtime_paths)
+        )
+
     def deferred_entry_offers(entry: EffectiveToolConfig, *, function_name: str | None = None) -> bool:
         """Return whether a CLI-deferred entry offers ``function_name``, or any workspace writer when omitted."""
         metadata = agent_tools.tools.get(entry.name)
@@ -1198,13 +1203,25 @@ def _prompt_tool_capabilities(
 
     discoverable = _discoverable_functions(offered, portable_deferred_tools=portable_deferred_tools)
     function_keys = {(function.registered_toolkit, function.name) for function in discoverable}
-    has_skill_manage = ("skill_manage", "skill_manage") in function_keys or (
+    has_code_mode = ("code_mode", "code_mode") in function_keys
+    nested_reachable = tuple(
+        function
+        for entry in offered
+        for function in entry.adapted.functions
+        if _standard_cli_reaches(function, cli_shell=cli_shell)
+        or (has_code_mode and code_mode_callable(function, tools=agent_tools.tools))
+    )
+    skill_functions = (*discoverable, *nested_reachable)
+    has_skill_manage = any(
+        function.name == function.registered_toolkit == "skill_manage" for function in skill_functions
+    ) or (
         (skill_manage_entry := deferred_configs.get("skill_manage")) is not None
         and deferred_entry_offers(skill_manage_entry, function_name="skill_manage")
     )
     has_workspace_skill_writer = any(
-        _is_workspace_writer(function, agent_tools.tools) for function in discoverable
-    ) or any(deferred_entry_offers(entry) for entry in deferred_configs.values())
+        _is_workspace_writer(function, agent_tools.tools) and writes_agent_workspace(function.registered_toolkit)
+        for function in skill_functions
+    ) or any(writes_agent_workspace(entry.name) and deferred_entry_offers(entry) for entry in deferred_configs.values())
     supports_output_redirect = any(_function_accepts_output_path(function) for function in discoverable) or any(
         name not in _NO_OUTPUT_REDIRECT_TOOLKITS for name in deferred_configs
     )
@@ -2158,6 +2175,7 @@ def _create_sandbox_agent(
         system_messages=(),
         toolkits=tool_assembly.toolkits,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
+        max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
     subagent_context = _subagent_context(config, agent_name, delegation_depth, ())
     prompt = PromptSpec(
@@ -2232,7 +2250,44 @@ def _create_sandbox_agent(
         tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
         tool_jobs=tool_jobs,
         surface=surface,
+        tool_hook_registry=plugins.hooks,
     )
+
+
+_MAX_PROMPT_TOOLKIT_FUNCTIONS = 8
+_MAX_PROMPT_ACTION_ENUM = 6
+_MAX_PROMPT_ACTION_CHARS = 48
+
+
+def _format_nested_function_summary(functions: Sequence[ToolFunction]) -> str:
+    """Summarize reachable registered function names (and concise action enums) for nested-only toolkits."""
+    unique: list[ToolFunction] = []
+    seen: set[str] = set()
+    for function in functions:
+        if function.name not in seen:
+            seen.add(function.name)
+            unique.append(function)
+    if not unique:
+        return ""
+    if len(unique) > _MAX_PROMPT_TOOLKIT_FUNCTIONS:
+        return f"{len(unique)} functions"
+    show_actions = len(unique) <= 2
+    parts: list[str] = []
+    for function in unique:
+        action_spec = ""
+        if show_actions and isinstance(properties := function.parameters.get("properties"), Mapping):
+            action_schema = properties.get("action")
+            enum = action_schema.get("enum") if isinstance(action_schema, Mapping) else None
+            if (
+                isinstance(enum, list)
+                and 1 <= len(enum) <= _MAX_PROMPT_ACTION_ENUM
+                and all(isinstance(item, str) for item in enum)
+            ):
+                joined = "|".join(enum)
+                if len(joined) <= _MAX_PROMPT_ACTION_CHARS:
+                    action_spec = f"(action={joined})"
+        parts.append(f"{function.name}{action_spec}")
+    return ", ".join(parts)
 
 
 def _append_tool_access_instructions(
@@ -2248,25 +2303,33 @@ def _append_tool_access_instructions(
         instructions.append(STANDARD_CLI_NOTE)
     code_mode = spec.model_functions.get("code_mode")
     has_code_mode = code_mode is not None and code_mode.registered_toolkit == "code_mode"
-    routes = partial(_nested_routes, tools=tools, monty=has_code_mode, cli=cli_shell)
     monty_route = "`code_mode` (use `search_tools()` and `describe_tool()`)"
+    route_names = {
+        (True, True): f"{monty_route} or `mindroom-agent python` in the shell",
+        (True, False): monty_route,
+        (False, True): "`mindroom-agent` in the shell",
+    }
     by_route: dict[str, list[str]] = {}
     unreachable = []
     for toolkit, functions in code_mode_only_functions.items():
-        monty_reachable, cli_reachable = routes(functions)
-        if monty_reachable and cli_reachable:
-            route = f"{monty_route} or `mindroom-agent python` in the shell"
-        elif monty_reachable:
-            route = monty_route
-        elif cli_reachable:
-            route = "`mindroom-agent` in the shell"
-        else:
+        grouped: dict[str, list[ToolFunction]] = {}
+        for fn in functions:
+            route = route_names.get(
+                (has_code_mode and code_mode_callable(fn, tools=tools), _standard_cli_reaches(fn, cli_shell=cli_shell)),
+            )
+            if route is not None:
+                grouped.setdefault(route, []).append(fn)
+        if not grouped:
             unreachable.append(toolkit)
             continue
         metadata = tools.get(toolkit)
         description = " ".join(metadata.description.split()) if metadata is not None else ""
-        row = f"- {toolkit} - {description}" if description else f"- {toolkit}"
-        by_route.setdefault(route, []).append(row)
+        for route, route_functions in grouped.items():
+            fn_summary = _format_nested_function_summary(route_functions)
+            label = f"{toolkit} [{fn_summary}]" if fn_summary else toolkit
+            row_description = description if len(route_functions) == len(functions) else ""
+            row = f"- {label} - {row_description}" if row_description else f"- {label}"
+            by_route.setdefault(route, []).append(row)
     instructions.extend(
         "\n".join((f"Discover and call these toolkits only through {route}:", *rows))
         for route, rows in by_route.items()
@@ -2530,6 +2593,7 @@ def create_agent(
         system_messages=(),
         toolkits=tool_assembly.toolkits,
         max_tool_calls_per_turn=agent.max_tool_calls_per_turn,
+        max_model_calls_per_turn=agent.max_model_calls_per_turn,
     )
     unreachable_toolkits = _append_tool_access_instructions(
         instructions,
@@ -2665,6 +2729,7 @@ def create_agent(
         ),
         tool_jobs=tool_jobs,
         surface=surface,
+        tool_hook_registry=plugins.hooks,
     )
 
 

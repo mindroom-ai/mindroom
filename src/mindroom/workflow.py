@@ -97,6 +97,10 @@ _MAX_NAMED_FAILURES = 5
 _NOT_FUNCTIONS = (
     "parallel() takes functions. Write parallel([lambda: agent(a), lambda: agent(b)]) or use foreach(items, fn)."
 )
+_NOT_FUNCTIONS_INLINE = (
+    "parallel() takes a list of zero-arg callables. "
+    "Write parallel([lambda: tool('a.x'), lambda: tool('b.y')]) or use foreach(items, fn)."
+)
 _SAME_LOOP_VARIABLE = (
     "These functions capture the same loop variable, so each would see its last value. "
     "Use foreach(prompts, lambda p: agent(p))."
@@ -544,20 +548,27 @@ def foreach(
 
 def parallel(
     fns: Iterable[Callable[[], object]],
-    *,
+    *extra: object,
     max_concurrent: int | None = None,
     name: str | None = None,
 ) -> list[object]:
-    """Call each function in parallel; return results in order or raise PartialFailure like foreach.
+    """Call each zero-arg function in parallel; return results in order or raise PartialFailure like foreach.
 
     `name` labels the group in the run view.
     """
     durable = _durable_mode()
     if durable:
         _current_lane()
-    calls = list(fns)
+    not_functions = _NOT_FUNCTIONS if durable else _NOT_FUNCTIONS_INLINE
+    if extra or isinstance(fns, (str, bytes, bytearray)):
+        raise WorkflowError(not_functions)
+    try:
+        iterator = iter(fns)
+    except TypeError:
+        raise WorkflowError(not_functions) from None
+    calls = list(iterator)
     if not all(callable(call) for call in calls):
-        raise WorkflowError(_NOT_FUNCTIONS)
+        raise WorkflowError(not_functions)
     captured: dict[tuple[object, ...], object] = {}
     for call in calls:
         # Two functions with one body, the very same variables and no value bound to either differ in nothing.
@@ -928,7 +939,7 @@ def list_tools(*, limit: int = 100) -> list[dict[str, object]]:
 
 
 def search_tools(query: str, *, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
-    """Search the inline/CLI catalog by name or description."""
+    """Search the inline/CLI catalog by name or description (limit clamped to 100)."""
     return _inline_backend(discovery=True).search_tools(query, toolkit=toolkit, limit=limit)
 
 

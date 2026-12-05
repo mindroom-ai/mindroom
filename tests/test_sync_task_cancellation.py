@@ -41,7 +41,7 @@ from mindroom.config.matrix import MatrixSyncConfig
 from mindroom.config.models import BackgroundToolJobsConfig, ModelConfig
 from mindroom.constants import ROUTER_AGENT_NAME, RuntimePaths
 from mindroom.email_invites import store as email_invite_store
-from mindroom.event_journal.matrix_delivery import RecoveryOutcome
+from mindroom.event_journal.matrix_delivery import DeliveryStage, RecoveryOutcome, StuckDelivery
 from mindroom.hooks import HookRegistry, HookRegistryState
 from mindroom.integrations import bind_integrations
 from mindroom.journal_dispatch import JournalDispatcher
@@ -1858,15 +1858,19 @@ async def test_delivery_recovery_asks_the_outbox_on_every_sync_response(
     """
     bot = _durable_response_bot(tmp_path)
     bot._first_sync_done = False
+    busy = StuckDelivery("busy", "$live", DeliveryStage.FINAL, "!room:localhost")
+    stuck = StuckDelivery("recovery_exception", "$answer", DeliveryStage.FINAL, "!room:localhost")
     outcomes = [
         RuntimeError("the first pass never reported"),
-        RecoveryOutcome(recovered=0, failed=1),
-        RecoveryOutcome(recovered=1, failed=0),
-        RecoveryOutcome(recovered=0, failed=0),
+        RecoveryOutcome(recovered=0, unsent=(busy,)),
+        RecoveryOutcome(recovered=0, unsent=(busy, stuck)),
+        RecoveryOutcome(recovered=1),
+        RecoveryOutcome(recovered=0),
     ]
     recover = AsyncMock(side_effect=outcomes)
 
     with (
+        capture_logs() as logs,
         patch.object(bot, "_delivery_gateway", new=SimpleNamespace(recover_deliveries=recover)),
         patch("mindroom.bot._DELIVERY_RECOVERY_RETRY_INITIAL_DELAY_SECONDS", 0.0),
         patch("mindroom.bot._DELIVERY_RECOVERY_RETRY_MAX_DELAY_SECONDS", 0.0),
@@ -1881,6 +1885,12 @@ async def test_delivery_recovery_asks_the_outbox_on_every_sync_response(
         assert await wait_for_background_tasks(timeout=SETTLE_TIMEOUT_SECONDS, owner=bot._runtime_view)
 
     assert recover.await_count == len(outcomes)
+    (warning,) = [log for log in logs if log["event"] == "Deliveries still unsent after recovery"]
+    assert warning["log_level"] == "warning"
+    assert warning["deliveries"] == 1
+    assert warning["stuck"] == [
+        {"delivery_id": "$answer", "stage": "final", "room_id": "!room:localhost", "reason": "recovery_exception"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -1918,7 +1928,7 @@ async def test_delivery_recovery_drops_sync_request_context_before_transport(tmp
 
     async def recover_deliveries() -> RecoveryOutcome:
         observed.append(receive_generation.get())
-        return RecoveryOutcome(recovered=0, failed=0)
+        return RecoveryOutcome(recovered=0)
 
     token = receive_generation.set("retired-receive-generation")
     try:
@@ -1944,7 +1954,7 @@ async def test_sync_response_returns_while_delivery_recovery_waits_for_the_next_
     async def recover_deliveries() -> RecoveryOutcome:
         recovery_started.set()
         await next_response_started.wait()
-        return RecoveryOutcome(recovered=0, failed=0)
+        return RecoveryOutcome(recovered=0)
 
     async def drive_responses() -> None:
         await _complete_frame(bot)
@@ -1992,7 +2002,7 @@ async def test_delivery_recovery_coalesces_sync_wakes_without_overlapping_passes
                 await allow_first_pass_finish.wait()
             else:
                 second_pass_started.set()
-            return RecoveryOutcome(recovered=0, failed=0)
+            return RecoveryOutcome(recovered=0)
         finally:
             active_count -= 1
 

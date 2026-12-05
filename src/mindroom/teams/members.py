@@ -42,11 +42,13 @@ if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
     from mindroom.agent_loop.build import AgentBuild
-    from mindroom.agent_loop.model_loop import LoopHooks
+    from mindroom.agent_loop.model_loop import LoopHooks, LoopState
+    from mindroom.agent_loop.tools import ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.history.types import ResolvedHistorySettings
+    from mindroom.hooks import HookRegistry
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
     from mindroom.knowledge.search import AgentKnowledge
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
@@ -257,10 +259,10 @@ def _member_build(
     """Build one member as the team runs it: this turn's system messages, its loop hooks, and its toolkit owners.
 
     A member runs under the agent hook policy: its own tool-call policy, output-limit policy, portable tool search,
-    mid-turn compaction, and the approval receipt hook; its tool-call policy and tools run under its own identity. It
-    replays no history, so its compaction stays within the run, and the leader owns the queued-message notices of the
-    turn. The member runs on its configured model for this turn (``members.model_names``), whose window its compaction
-    sizes against.
+    mid-turn compaction, and the approval receipt hook. Batch planning, tool-call policy, and tools use the member's
+    identity. The member replays no history, so its compaction stays within the run, and the leader owns the turn's
+    queued-message notices. The member runs on its configured model for this turn (``members.model_names``), whose
+    window its compaction sizes against.
     """
     model_name = members.model_names[agent_name]
     build = members.build(agent_name, model_name)
@@ -276,6 +278,14 @@ def _member_build(
 
     def new_hooks() -> LoopHooks:
         hooks = agent_loop_hooks(build, turn, queued_notices=False)
+        plan = hooks.plan_tool_batch
+        if plan is not None:
+
+            async def plan_as_member(state: LoopState, batch: ToolBatch) -> ToolBatch:
+                with member_tool_scope(build.spec.id, model_name):
+                    return await plan(state, batch)
+
+            hooks = replace(hooks, plan_tool_batch=plan_as_member)
         # Outermost, so job admission and the managed job a call becomes, which inherits its context, act as the member.
         return replace(hooks, tool_middleware=(as_member, *hooks.tool_middleware))
 
@@ -315,6 +325,7 @@ class BuiltTeam:
     timezone: str
     leader_middleware: tuple[ToolMiddleware, ...]
     leader_jobs: JobActor | None
+    tool_hook_registry: HookRegistry | None = None
     configured_team_name: str | None = None
 
     def ai_policy_scope(self, config: Config) -> AbstractContextManager[None]:
@@ -412,6 +423,7 @@ def build_team_spec(
         system_messages=(),
         toolkits=offered_toolkits(toolkits, agent=label),
         max_tool_calls_per_turn=team_scope.max_tool_calls_per_turn,
+        max_model_calls_per_turn=team_scope.max_model_calls_per_turn,
     )
     turn_context = appended_context(
         appended_context(render_session_context(config, timezone), system_enrichment),
@@ -438,6 +450,7 @@ def build_team_spec(
         timezone=timezone,
         leader_middleware=() if jobs is None else jobs.middleware,
         leader_jobs=None if jobs is None else jobs.actor,
+        tool_hook_registry=members.plugins.hooks,
         configured_team_name=configured_team_name,
     )
 

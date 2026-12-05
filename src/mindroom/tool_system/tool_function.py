@@ -115,6 +115,9 @@ class ToolFunction:
     may_stop_run: bool = False
     # A direct model tool, never callable through Bash CLI or Code Mode.
     direct_only: bool = False
+    # Keep the operator-policy gate in the reply: two cards in the same job would collide at
+    # script-approval:{run}:{call_id}. The job owns only the review of the proposed effect.
+    reviews_in_job: bool = False
     owner_run_option: str | None = None
     offer_background_after: bool = True
     offer_output_path: bool = True
@@ -245,7 +248,7 @@ class ToolOutcome(ToolValue):
     tool-failure circuit breaker (``False`` when the tool itself worked, such as a shell command exiting non-zero or
     timing out). ``refused_by`` is set only by the tool-call policy, for a call it refused before the body ran: a
     plugin hook declined it, or approval or turn restrictions denied it; a failed outcome a tool answers with leaves it
-    unset.
+    unset. ``keep_output_inline`` bypasses file redirects and autosave for diagnostics that must remain in the result.
     """
 
     stop_after_call: bool = False
@@ -253,6 +256,7 @@ class ToolOutcome(ToolValue):
     counts_as_tool_failure: bool = True
     refused_by: Literal["plugin_hook", "approval", "turn_restrictions"] | None = None
     saved_output: dict[str, object] | None = None
+    keep_output_inline: bool = False
 
 
 def check_turn_restrictions(

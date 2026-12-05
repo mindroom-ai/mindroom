@@ -129,7 +129,7 @@ Replace the filter with the scope it stands for.
 
 ## Execution modes
 
-Each event runs its hooks in one of five modes.
+Each event runs its hooks in one of the following modes.
 
 ### Observer
 
@@ -205,6 +205,26 @@ async def block_secret_reads(ctx):
         ctx.decline("Sensitive files must stay unread.")
 ```
 
+### Planning tool batches
+
+Use `tool:before_batch` to apply policies that need to see sibling calls or to run some calls before others.
+It runs on provider-issued batches for agents and team leaders, including minimal mode, not on inner Code Mode `batch()` calls, CLI commands inside Bash, or concurrent workflow calls.
+`ctx.calls` lists admitted calls in assistant order, after tool resolution and admission checks.
+A `ToolBatchCall` has a `tool_call_id`, `tool_name`, zero-based original `index`, detached `arguments`, and `paused` flag for a call already gated on a decision.
+You can decline a call with `call.decline(reason)` or raise its `stage` with `call.set_stage(non_negative_integer)`, but you cannot add calls or rewrite their arguments.
+Hooks run in priority order; each sees the earlier hooks' decisions, cannot reverse a decline or change its `decline_reason`, and can only raise a stage.
+If a planner fails, times out, or makes an invalid plan, the remaining calls are declined with a generic reason, and no later planner runs.
+Reaching the hook recursion limit also declines the batch rather than letting it run without planning.
+Declined calls use their tool budget slots, return failed results, and skip per-call hooks and failure-breaker accounting.
+
+Calls default to stage `0`, and calls in the same stage can run concurrently.
+Later stages wait for earlier provider-facing calls to return, not for any detached background jobs they started to finish.
+Stages are numeric waves, not a dependency graph: neither a tool error nor `stop_after_call` skips later stages.
+Results from an uninterrupted batch reach the model in assistant call order.
+Later stages are skipped if the run itself pauses for approval or another decision, including for a delegated team member.
+Returning a managed background job handle does not pause the run.
+After resume, the model must request any skipped calls again.
+
 ### Policy
 
 Used by `contact:before_send`.
@@ -245,6 +265,7 @@ async def keep_prices_private(ctx):
 | `room:member_joined` | Observer | `RoomMemberJoinedContext` | Once per join, after a human joins a room | None | 3000 |
 | `room:member_left` | Observer | `RoomMemberLeftContext` | Once per leave, after a human leaves a room | None | 3000 |
 | `config:reloaded` | Observer | `ConfigReloadedContext` | After a new config is applied and affected entities restart or update in place | None | 5000 |
+| `tool:before_batch` | Planner | `ToolBeforeBatchContext` | After admission of a provider-issued batch, before any call dispatch | Per-call `decline()`, `set_stage()` | 200 |
 | `tool:before_call` | Gate | `ToolBeforeCallContext` | Immediately before each tool call | `decline()` | 200 |
 | `tool:environment` | Collector | `ToolEnvironmentContext` | Before each tool call runs, after `tool:before_call` hooks and any approval | `set_env()`, `unset_env()`, `pass_through()`, `prepend_path()`, `decline()` | 200 |
 | `tool:result_transform` | Transformer | `ToolResultTransformContext` | After a tool call returns a result, before the model and `tool:after_call` hooks read it | Return a `str` | 30000 |
@@ -620,6 +641,7 @@ All contexts include these fields:
 | `RoomMemberJoinedContext`, `RoomMemberLeftContext` | `agent_name`, `room_id`, `event_id`, `user_id`, `sender_id`, `display_name`, `avatar_url`, `membership`, `prev_membership` |
 | `ConfigReloadedContext` | `changed_entities`, `added_entities`, `removed_entities`, `plugin_changes` |
 | `CustomEventContext` | `payload`, `source_plugin`, `room_id`, `thread_id`, `sender_id` |
+| `ToolBeforeBatchContext` | `calls`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown` |
 | `ToolBeforeCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `declined`, `decline_reason`, `decline(reason)` |
 | `ToolAfterCallContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `chat_preview()`, `result`, `error`, `blocked`, `duration_ms` |
 | `ToolResultTransformContext` | `tool_name`, `arguments`, `agent_name`, `room_id`, `thread_id`, `requester_id`, `session_id`, `shown`, `result` (the text the model reads) |

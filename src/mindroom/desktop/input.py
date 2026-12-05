@@ -20,6 +20,8 @@ MINDROOM_APP_IDS = frozenset(
     },
 )
 
+_MINDROOM_APP_IDS_LOWER = frozenset(app_id.lower() for app_id in MINDROOM_APP_IDS)
+
 DESKTOP_SAFE_KEYS = frozenset(
     {
         "backspace",
@@ -58,6 +60,11 @@ _CLICK_MODIFIER_ALIASES = {
     "ctrl": "ctrl",
     "control": "ctrl",
 }
+
+
+def is_mindroom_app(app_id: str) -> bool:
+    """Match reserved MindRoom bundle IDs without requiring canonical capitalization."""
+    return app_id.lower() in _MINDROOM_APP_IDS_LOWER
 
 
 def normalize_key_chord(keys: list[str]) -> tuple[str, ...]:
@@ -109,6 +116,7 @@ __all__ = [
     "DESKTOP_SCROLL_DIRECTIONS",
     "MINDROOM_APP_IDS",
     "PASTE_FORMATS",
+    "is_mindroom_app",
     "normalize_click_modifiers",
     "normalize_key_chord",
 ]

@@ -225,8 +225,9 @@ def _invitee_room_lifecycle(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("refusals", "members"), [(1, {"@alice:localhost"}), (3, None)])
+@pytest.mark.parametrize(("refusals", "members"), [(1, {"@alice:localhost"}), (4, None)])
 async def test_member_lookup_raced_by_a_membership_change_is_read_again_then_counts_as_a_failed_fetch(
+    monkeypatch: pytest.MonkeyPatch,
     refusals: int,
     members: set[str] | None,
 ) -> None:
@@ -234,6 +235,7 @@ async def test_member_lookup_raced_by_a_membership_change_is_read_again_then_cou
 
     A config reload's room setup then skips the room instead of aborting.
     """
+    monkeypatch.setattr("mindroom.matrix.joined_members._RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
     client = MagicMock(spec=nio.AsyncClient)
     client.joined_members = AsyncMock(
         side_effect=[
@@ -243,7 +245,7 @@ async def test_member_lookup_raced_by_a_membership_change_is_read_again_then_cou
     )
 
     assert await client_room_admin.get_room_members(client, "!room:localhost") == members
-    assert client.joined_members.await_count == min(refusals + 1, 3)
+    assert client.joined_members.await_count == min(refusals + 1, 4)
 
 
 @pytest.mark.parametrize(

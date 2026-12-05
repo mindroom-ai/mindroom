@@ -352,6 +352,11 @@ For structured callers, pass a non-null JSON value as `structured_content` when 
 If a `tool:result_transform` hook checks the text, callers get the checked text and any media, not the separate JSON value.
 Plugins using `returns` or `structured_content` declare `"mindroom_plugin_api": "1.48"` in their manifest.
 
+To show the latest progress while a tool runs, call `report_tool_progress(text)` from `mindroom.plugin_api`.
+Each call replaces the previous update and does nothing when no one is listening, such as when calling the tool method directly.
+If your plugin starts its own thread, copy the calling context with `contextvars.copy_context()` before starting it and run the thread's target with the copied context's `run()` method so `report_tool_progress` reaches the active reporter.
+A plugin that uses it states `"mindroom_plugin_api": "1.55"` in its manifest.
+
 Assign the tool to agents like any built-in tool:
 
 ```yaml
@@ -699,6 +704,24 @@ To resolve a room reference and enforce requester access inside a tool call, cal
 To list every room the agent has joined where a human effective requester (`context.requester_id`) is proven joined right now and authorized to access (preserving room order), call `await shared_room_ids(context, *, contact_room_ok=False)`; a non-human effective requester receives `[]`, including for the current room, while a trusted relay acting for a human uses that human's membership.
 Passing `contact_room_ok=True` to either helper permits read-only inspection of contact rooms, not unrestricted posts to active or removed contact rooms.
 A plugin that uses `resolve_accessible_room_id` or `shared_room_ids` states `"mindroom_plugin_api": "1.35"` in its manifest.
+
+### Planning provider tool batches
+
+Plugin API 1.54 exports `EVENT_TOOL_BEFORE_BATCH`, `ToolBeforeBatchContext`, and `ToolBatchCall` from `mindroom.plugin_api`.
+Declare `"mindroom_plugin_api": "1.54"` in the manifest if you use them.
+See [Planning tool batches](hooks.md#planning-tool-batches) for the scope and ordering guarantees.
+
+```python
+from mindroom.plugin_api import EVENT_TOOL_BEFORE_BATCH, ToolBeforeBatchContext, hook
+
+
+@hook(EVENT_TOOL_BEFORE_BATCH)
+async def run_reads_first(ctx: ToolBeforeBatchContext) -> None:
+    if any(call.tool_name == "read_record" for call in ctx.calls):
+        for call in ctx.calls:
+            if call.tool_name == "summarize_record":
+                call.set_stage(1)
+```
 
 ### Redacting credentials
 

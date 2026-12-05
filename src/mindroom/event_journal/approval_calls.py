@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -95,6 +95,8 @@ class BackgroundApprovalDecision:
 
     status: DecisionStatus
     reason: str | None
+    # Distinguish an authenticated denial from publication or job failure.
+    answered_by_user: bool = field(default=False, compare=False)
 
 
 def tool_job_run_id(job_id: str) -> str:
@@ -269,14 +271,18 @@ def detached_decision(transaction: Transaction, principal_id: str, call: CallKey
     """Return one detached call's decision, if it has one."""
     row = transaction.fetchone(
         """
-        SELECT decision, reason FROM approval_calls
+        SELECT decision, reason, resolved_by FROM approval_calls
         WHERE principal_id = ? AND owner_id = ? AND generation = ? AND tool_call_id = ?
         """,
         (principal_id, call.owner_id, call.generation, call.tool_call_id),
     )
     if row is None or row["decision"] is None:
         return None
-    return BackgroundApprovalDecision(status=cast("DecisionStatus", str(row["decision"])), reason=row["reason"])
+    return BackgroundApprovalDecision(
+        status=cast("DecisionStatus", str(row["decision"])),
+        reason=row["reason"],
+        answered_by_user=row["resolved_by"] is not None,
+    )
 
 
 def deny_pending(transaction: Transaction, *, owner_id: str, reason: str) -> tuple[RecordedApprovalDecision, ...]:

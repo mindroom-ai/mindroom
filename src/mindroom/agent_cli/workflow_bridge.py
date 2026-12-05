@@ -178,9 +178,11 @@ class CliBackend:
                 return items
 
     def search_tools(self, query: str, *, toolkit: str | None = None, limit: int = 20) -> list[dict[str, object]]:
-        """Search the inline/CLI catalog by name or description."""
+        """Search the inline/CLI catalog by name or description (limit clamped to 100)."""
         self._check_limit(limit)
-        page = self._operation({"operation": "tools.search", "query": query, "toolkit": toolkit, "limit": limit})
+        page = self._operation(
+            {"operation": "tools.search", "query": query, "toolkit": toolkit, "limit": min(limit, 100)},
+        )
         return cast("list[dict[str, object]]", page["items"])
 
     def describe_tool(self, toolkit: str, function: str | None = None) -> dict[str, object]:

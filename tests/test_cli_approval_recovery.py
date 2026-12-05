@@ -1479,7 +1479,9 @@ async def test_minimal_recovery_keeps_mode_media_and_uses_fresh_shell_grant(  # 
             shell_tokens.append(token)
         if nested == "reload":
             # The config reloads while the recovered command runs, before its CLI call.
-            reloaded.append(runtime.config.model_copy(update={"timezone": "Europe/Amsterdam"}))
+            updated = runtime.config.model_copy(deep=True)
+            updated.defaults.file_access = "unrestricted"
+            reloaded.append(updated)
         if nested:
             owner = shell_cli_owner(registry)
             queued = await owner.operation(

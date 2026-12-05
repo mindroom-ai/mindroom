@@ -14,6 +14,7 @@ from mindroom.mcp.errors import MCPToolCallError, MCPToolUnavailableError
 from mindroom.oauth.providers import OAuthConnectionRequired, oauth_connection_required_payload
 from mindroom.tool_system.authoring import Toolkit, passthrough_tool
 from mindroom.tool_system.filters import tool_name_allowed
+from mindroom.tool_system.tool_function import ToolOutcome
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -264,10 +265,7 @@ class MindRoomMCPToolkit(Toolkit):
         tool_name: str,
         arguments: dict[str, object],
     ) -> ToolValue | str:
-        """Call one manager-owned tool and preserve structured reconnect/catalog errors.
-
-        A failed call's error ends with ``_argument_hint`` when it has one.
-        """
+        """Return MCP application errors with argument hints; let transport and protocol failures raise."""
         if self.manager is None:
             msg = f"MCP server '{self.server_id}' is not connected"
             raise RuntimeError(msg)
@@ -292,10 +290,9 @@ class MindRoomMCPToolkit(Toolkit):
                 },
             )
         except MCPToolCallError as exc:
-            if (hint := self._argument_hint(exc, tool_name, arguments)) is None:
-                raise
-            msg = f"{exc}\n\n{hint}"
-            raise MCPToolCallError(self.server_id, msg) from exc
+            hint = self._argument_hint(exc, tool_name, arguments)
+            msg = f"{exc}\n\n{hint}" if hint is not None else str(exc)
+            return ToolOutcome(content=msg, is_error=True, counts_as_tool_failure=False, keep_output_inline=True)
 
     def _build_function(self, tool: MCPDiscoveredTool) -> Callable[..., Awaitable[ToolValue | str]]:
         async def _call_tool(**kwargs: object) -> ToolValue | str:

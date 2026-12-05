@@ -17,7 +17,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.legacy_run_content import legacy_failure_text
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_own_model_message
 from mindroom.llm.usage import ProviderCall, RunMetrics
 
 if TYPE_CHECKING:
@@ -299,8 +299,8 @@ class _RunRecordCommon:
     model_name: str | None = None
     messages: list[Message] = field(default_factory=list)
     tools: list[ToolExecution] | None = None
-    # How many of ``tools`` are refused calls that do not count toward the run's tool-call limit: a call naming no
-    # offered function, one whose arguments do not decode, and one of a cut-off response. A resume counts the rest.
+    # How many of ``tools`` do not count toward the run's tool-call limit: e.g. calls naming no offered function,
+    # calls from a cut-off response, or calls skipped because an earlier stage paused. A resume counts the rest.
     uncounted_tool_calls: int = 0
     # Nested calls count against the turn budget but have no individual tool message.
     nested_tool_calls: int = 0
@@ -310,11 +310,25 @@ class _RunRecordCommon:
     metrics: RunMetrics | None = None
     # Observational detail owned by this run, independent of which messages it keeps for replay.
     provider_calls: list[ProviderCall] = field(default_factory=list)
+    # Logical requests started by this turn's lead (or by this member), including earlier attempts of the same turn.
+    model_calls: int | None = None
     metadata: dict[str, Any] | None = None
     created_at: int = field(default_factory=_now)
     # The content a resumed run carried from its pause, set by the resume (``resumed_record``); the loop joins what the
     # model writes since to it. Never stored, so a loaded record has none.
     carried_content: str | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def model_calls_before_resume(self) -> int:
+        """Recover the exact count, or conservatively account for calls from a legacy paused record."""
+        if self.model_calls is not None:
+            return self.model_calls
+        # LEGACY_COMPAT: Paused run without an exact request count.
+        # Legacy format: Run records omit model_calls, even when they have already sent requests.
+        # Last legacy release: v2026.12.151 (stable base); the unreleased writer stores the logical count.
+        # Handling: Conservatively recover spent requests from provider calls and the run's own answers.
+        # Coverage: tests/agent_loop/test_run.py::test_an_approved_call_resumes_into_a_completed_run_with_its_result.
+        return max(len(self.provider_calls), sum(is_own_model_message(message) for message in self.messages))
 
     @property
     def counted_tool_calls(self) -> int:
@@ -374,6 +388,8 @@ class _RunRecordCommon:
     # ``metrics`` at all.
     def _metrics_dict(self) -> dict[str, Any]:
         usage: dict[str, Any] = {} if self.metrics is None else {"metrics": self.metrics.to_dict()}
+        if self.model_calls is not None:
+            usage["model_calls"] = self.model_calls
         if self.provider_calls:
             usage["provider_calls"] = [call.to_dict() for call in self.provider_calls]
         return usage
@@ -433,6 +449,7 @@ def _common_from_dict(data: Mapping[str, Any]) -> dict[str, Any]:
         },
         "metrics": None if metrics is None else RunMetrics.from_dict(metrics),
         "provider_calls": list(provider_calls_from_dicts(data.get("provider_calls")) or ()),
+        "model_calls": data.get("model_calls"),
         "metadata": data.get("metadata"),
     }
     if "created_at" in data:

@@ -29,6 +29,8 @@ _PRETTY_BYTES = 1024
 _HELP = """usage: mindroom-agent python [--max-output BYTES] [-c CODE | - | FILE] [ARG ...]
 
 Pre-imported helpers: tool, shell, foreach, parallel, list_tools, search_tools, describe_tool, shape.
+Concurrency: foreach(items, fn, *, max_concurrent=None) and parallel([fn1, fn2], *, max_concurrent=None)
+(parallel takes zero-arg callables, e.g. parallel([lambda: tool("a.x"), lambda: tool("b.y")]), not tuples).
 Example: mindroom-agent python -c 'foreach([2,3,4], lambda n: tool("calculator.calculate", action="multiply", a=n, b=n))'
 With no source argument, read stdin. In -c and stdin modes, print a non-None final expression as JSON
 (pretty when small, compact otherwise) or repr.

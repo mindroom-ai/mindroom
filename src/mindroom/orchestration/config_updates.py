@@ -81,6 +81,7 @@ _AGENT_LIVE_FIELDS = frozenset(
         "markdown",
         "max_tool_calls_from_history",
         "max_tool_calls_per_turn",
+        "max_model_calls_per_turn",
         "mcp_gateway_shared_credentials",
         "memory_backend",
         "memory_search",
@@ -116,6 +117,7 @@ _TEAM_LIVE_FIELDS = frozenset(
         "compaction",
         "max_tool_calls_from_history",
         "max_tool_calls_per_turn",
+        "max_model_calls_per_turn",
         "mode",
         "model",
         "num_history_messages",
@@ -176,8 +178,8 @@ def configured_entity_names(config: Config) -> list[str]:
 
 def plugin_change_paths(current_config: Config, new_config: Config) -> tuple[str, ...]:
     """Return plugin paths whose entry config changed across a reload."""
-    old_entries = {entry.path: entry.model_dump(mode="python") for entry in current_config.plugins}
-    new_entries = {entry.path: entry.model_dump(mode="python") for entry in new_config.plugins}
+    old_entries = {entry.path: entry.reload_state() for entry in current_config.plugins}
+    new_entries = {entry.path: entry.reload_state() for entry in new_config.plugins}
     changed_paths = {
         path for path in set(old_entries) | set(new_entries) if old_entries.get(path) != new_entries.get(path)
     }

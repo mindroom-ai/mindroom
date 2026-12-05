@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -64,6 +65,7 @@ _STABLE_EVENTS = {
     },
     "matrix_sync_stall_diagnostics": {"agent", "no_progress_seconds", "sync_age", "generation", "snapshots"},
     "tool_call_limit_reached": {"entity", "budget", "model_requests"},
+    "model_call_limit_reached": {"entity", "budget", "calls"},
     "failing_tool_call_refused": {"entity", "tool_name"},
     "failing_tool_ended_run": {"entity", "tool_name"},
     "tool_call_failed": {
@@ -134,6 +136,7 @@ _STABLE_EVENT_LEVELS = {
     "event_loop_scheduler_lag_summary": "info",
     "matrix_sync_stall_diagnostics": "warning",
     "tool_call_limit_reached": "warning",
+    "model_call_limit_reached": "warning",
     "failing_tool_call_refused": "warning",
     "failing_tool_ended_run": "warning",
     "tool_call_failed": "warning",
@@ -231,6 +234,31 @@ async def test_tool_call_limit_reached_keeps_its_name_and_fields() -> None:
 
     assert len(model.requests) == 2
     _assert_logged(logs, "tool_call_limit_reached")
+
+
+@pytest.mark.asyncio
+async def test_model_call_limit_reached_keeps_its_name_and_fields() -> None:
+    """The model request refused after one request logs its limit and count once."""
+
+    def probe() -> str:
+        """Record one call."""
+        return "probed"
+
+    model = ScriptedModel([calls(tool_call("probe", "probe_1"))])
+    with capture_logs() as logs:
+        await collect(
+            run_agent(
+                replace(spec(model, toolkit(probe)), max_model_calls_per_turn=1),
+                [],
+                ctx=context(),
+                persist=None,
+                request_template=EMPTY_REQUEST,
+            ),
+        )
+
+    assert len(model.requests) == 1
+    warning = _assert_logged(logs, "model_call_limit_reached")
+    assert (warning["entity"], warning["budget"], warning["calls"]) == ("code", 1, 1)
 
 
 @pytest.mark.asyncio

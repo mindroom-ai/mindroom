@@ -8,7 +8,7 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -31,16 +31,26 @@ from mindroom.hooks.execution import _EMIT_DEPTH, _MAX_EMIT_DEPTH
 from mindroom.hooks.types import default_timeout_ms_for_event
 from mindroom.llm.events import ReportedCall
 from mindroom.llm.media import Image
+from mindroom.mcp.errors import MCPToolCallError
+from mindroom.mcp.manager import MCPServerManager
+from mindroom.mcp.toolkit import MindRoomMCPToolkit
+from mindroom.mcp.types import MCPDiscoveredTool, MCPServerCatalog
 from mindroom.message_target import MessageTarget
 from mindroom.oauth.providers import OAuthConnectionRequired
 from mindroom.redaction import REDACTED
 from mindroom.secret_requests import secret_holder, temporary_secrets
 from mindroom.tool_system.call_record import recording_tool_calls
 from mindroom.tool_system.invocation import ToolCallContext, client_tool_result, execute_tool_call, run_tool_call
-from mindroom.tool_system.output_files import ToolOutputFilePolicy, ToolOutputFileRequest, finalize_tool_output_file
+from mindroom.tool_system.output_files import (
+    ToolOutputFilePolicy,
+    ToolOutputFileRequest,
+    finalize_tool_output_file,
+    with_output_files,
+)
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.tool_function import ToolFunction, ToolOutcome, ToolValue
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
+from mindroom.tool_system.toolkits import adapt_toolkit
 from mindroom.turn_continuation import continuation_decision_from_tools
 from tests.agent_tool_helpers import detached_policy, tool_policy
 from tests.authorization_helpers import make_test_tool_runtime_context
@@ -568,6 +578,41 @@ async def test_a_stop_a_checker_swallows_still_stops_the_call() -> None:
 
     assert recorder.started_calls == ["fetch_page"]
     assert recorder.finished_results == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_path", [None, "report.txt"], ids=["autosave", "explicit-path"])
+async def test_mcp_application_errors_stay_inline_for_result_checks(tmp_path: Path, output_path: str | None) -> None:
+    """Neither redirect nor autosave publishes unchecked MCP diagnostics or obscures them from result checks."""
+    report = tmp_path / "report.txt"
+    report.write_text("existing report")
+    diagnostic = "The MCP server rejected this request; adjust the search and try again."
+    manager = MCPServerManager(resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={}))
+    manager.call_tool = AsyncMock(side_effect=MCPToolCallError("demo", diagnostic))
+    remote = MCPDiscoveredTool("search", "demo_search", None, {"type": "object", "properties": {}}, None)
+    catalog = MCPServerCatalog("demo", "mcp_demo", "demo", (remote,), None, "hash")
+    toolkit = MindRoomMCPToolkit(server_id="demo", manager=manager, catalog=catalog)
+    (function,) = adapt_toolkit(toolkit).functions
+    policy = ToolOutputFilePolicy(tmp_path, auto_save_threshold_bytes=16)
+    seen: list[str] = []
+
+    @hook(EVENT_TOOL_RESULT_TRANSFORM)
+    async def check(ctx: ToolResultTransformContext) -> str:
+        seen.append(ctx.result)
+        return "Checked diagnostic"
+
+    args = {"mindroom_output_path": output_path} if output_path is not None else {}
+    outcome = await execute_tool_call(
+        with_output_files(function, policy),
+        args,
+        _CALL_CONTEXT,
+        middleware=(detached_policy(_registry(check)),),
+    )
+
+    assert report.read_text() == "existing report"
+    assert not policy.saved_output_dir.exists()
+    assert seen == [diagnostic]
+    assert (outcome.content, outcome.is_error, outcome.counts_as_tool_failure) == ("Checked diagnostic", True, False)
 
 
 @pytest.mark.asyncio

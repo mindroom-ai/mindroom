@@ -65,6 +65,11 @@ class ToolExecutionIdentity:
         return self.transport_agent_name or self.agent_name
 
 
+def is_headless_session_id(value: object) -> bool:
+    """Whether this is a durable headless conversation identifier."""
+    return isinstance(value, str) and re.fullmatch(r"headless:[0-9a-f]{32}", value) is not None
+
+
 def durable_conversation_scope(identity: ToolExecutionIdentity) -> str:
     """Key for the legacy durable owner column, never a room capability for a detached owner."""
     if identity.room_id is not None:
@@ -75,7 +80,7 @@ def durable_conversation_scope(identity: ToolExecutionIdentity) -> str:
         and identity.thread_id is None
         and identity.resolved_thread_id is None
         and identity.session_id is not None
-        and re.fullmatch(r"headless:[0-9a-f]{32}", identity.session_id)
+        and is_headless_session_id(identity.session_id)
     ):
         return identity.session_id
     msg = "Durable execution requires a conversation or a verified headless session."

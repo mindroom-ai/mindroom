@@ -26,6 +26,7 @@ from mindroom import plugin_api, plugin_http, plugin_testing
 from mindroom.history.types import HistoryScope
 from mindroom.message_target import MessageTarget
 from mindroom.tool_system import plugin_imports
+from mindroom.tool_system.progress import tool_progress_reporter
 from tests.access_schema_support import membership_config, membership_index
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.conftest import make_conversation_reader_mock, make_relation_lookup, runtime_paths_for
@@ -61,6 +62,7 @@ _EXPORTS = [
     "EVENT_SESSION_STARTED",
     "EVENT_SYSTEM_ENRICH",
     "EVENT_TOOL_AFTER_CALL",
+    "EVENT_TOOL_BEFORE_BATCH",
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
@@ -151,6 +153,8 @@ _EXPORTS = [
     "ToolApprovalDecisionRefusedError",
     "ToolApprovalDecisionResult",
     "ToolApprovalDecisionStatus",
+    "ToolBatchCall",
+    "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
@@ -215,6 +219,7 @@ _EXPORTS = [
     "register_atlassian_connection_tools",
     "register_google_workspace_tools",
     "register_tool_with_metadata",
+    "report_tool_progress",
     "resolve_accessible_room_id",
     "resolve_agent_file",
     "resolve_config_relative_path",
@@ -380,6 +385,10 @@ _SIGNATURES = {
         "error, blocked, duration_ms, message_received_depth, shown)"
     ),
     "ToolApprovalDecisionResult": "(status)",
+    "ToolBatchCall": "(*, tool_call_id, tool_name, index, arguments, paused)",
+    "ToolBeforeBatchContext": (
+        f"({_TOOL_HOOK}, calls, agent_name, room_id, thread_id, requester_id, session_id, message_received_depth, shown)"
+    ),
     "ToolBeforeCallContext": (
         f"({_TOOL_HOOK}, tool_name, arguments, agent_name, room_id, thread_id, requester_id, session_id, "
         "message_received_depth, shown, declined, decline_reason)"
@@ -469,6 +478,7 @@ _SIGNATURES = {
         "approval_aliases, action_scoped_grants, retired_functions, worker_inert_agent_functions, "
         "managed_init_args, supports_toolkit_filters)"
     ),
+    "report_tool_progress": "(text)",
     "resolve_accessible_room_id": "(context, room_id, *, contact_room_ok)",
     "resolve_agent_file": "(raw_path, *, workspace_root, file_access, field_name)",
     "resolve_config_relative_path": "(raw_path, runtime_paths)",
@@ -563,6 +573,7 @@ _MEMBERS = {
     "mindroom.plugin_api.ScheduleFiredContext": {"send_message": _SEND_MESSAGE},
     "mindroom.plugin_api.MessageEnrichContext": {"add_metadata": "(self, key, text, *, cache_policy, persist)"},
     "mindroom.plugin_api.SystemEnrichContext": {"add_instruction": "(self, key, text, *, cache_policy)"},
+    "mindroom.plugin_api.ToolBatchCall": {"decline": "(self, reason)", "set_stage": "(self, stage)"},
     "mindroom.plugin_api.ToolBeforeCallContext": {"chat_preview": "(self)", "decline": "(self, reason)"},
     "mindroom.plugin_api.ToolAfterCallContext": {"chat_preview": "(self)"},
     "mindroom.plugin_api.ToolEnvironmentContext": {
@@ -717,6 +728,7 @@ _CONSTANTS = {
     "EVENT_SESSION_STARTED": "session:started",
     "EVENT_SYSTEM_ENRICH": "system:enrich",
     "EVENT_TOOL_AFTER_CALL": "tool:after_call",
+    "EVENT_TOOL_BEFORE_BATCH": "tool:before_batch",
     "EVENT_TOOL_BEFORE_CALL": "tool:before_call",
     "EVENT_TOOL_ENVIRONMENT": "tool:environment",
     "EVENT_TOOL_RESULT_TRANSFORM": "tool:result_transform",
@@ -813,7 +825,7 @@ _ELSEWHERE_SIGNATURES = {
 }
 
 # The plugin API version these pins describe, and their digest.
-_PINNED_VERSION = ((1, 53), "496f464554941b9db27690fb95820c5f12f004fafe586268ea807fd3b94bf860")
+_PINNED_VERSION = ((1, 55), "9adb936282f6060c84f46e46c90f079c64881cbe40544ea9c533853d255957a2")
 
 
 def _is_enum(obj: object) -> bool:
@@ -838,6 +850,18 @@ def test_plugin_api_exports_exactly_the_supported_names() -> None:
     """Adding or removing a supported name is a deliberate change to this list."""
     assert plugin_api.__all__ == _EXPORTS
     assert all(hasattr(plugin_api, name) for name in plugin_api.__all__)
+
+
+def test_report_tool_progress_only_forwards_to_an_active_reporter() -> None:
+    """A plugin can report progress during a tool call or call the same code without a listener."""
+    reports: list[str] = []
+
+    plugin_api.report_tool_progress("Before the call")
+    with tool_progress_reporter(reports.append):
+        plugin_api.report_tool_progress("Processed 3 of 10 files")
+    plugin_api.report_tool_progress("After the call")
+
+    assert reports == ["Processed 3 of 10 files"]
 
 
 def test_observability_fields_preserve_positional_hook_construction() -> None:

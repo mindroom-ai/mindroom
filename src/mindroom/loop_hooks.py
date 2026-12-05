@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 from mindroom import ai_runtime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
 from mindroom.agent_loop.output_limit import output_limit_policy
-from mindroom.agent_loop.tools import failed_answer
+from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
@@ -41,6 +41,7 @@ from mindroom.history.native_compaction_hook import native_compaction_after_turn
 from mindroom.history.run_checkpoint import checkpoint_hooks
 from mindroom.history.tool_pruning import PRUNED_TOOL_OUTPUT_VERSION
 from mindroom.history.types import HistoryScope
+from mindroom.hooks import EVENT_TOOL_BEFORE_BATCH, ToolBatchCall, ToolBeforeBatchContext, emit_tool_before_batch
 from mindroom.llm.provider import DeferredTools
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.memory import stamp_entrypoint_snapshot
@@ -50,6 +51,7 @@ from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
 from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
+from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
 
 if TYPE_CHECKING:
@@ -62,9 +64,13 @@ if TYPE_CHECKING:
         BeforeRequestHook,
         ContinueAfterTextHook,
         LoopState,
+        ModelCallBudget,
+        PlanToolBatchHook,
+        TurnLoopControl,
         TurnProgressHook,
     )
     from mindroom.agent_loop.spec import AgentSpec
+    from mindroom.agent_loop.tools import RefusedCall, ToolBatch
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.history.turn_recorder import TurnRecorder
@@ -74,6 +80,7 @@ if TYPE_CHECKING:
         ResolvedHistorySettings,
         ResolvedReplayPlan,
     )
+    from mindroom.hooks import HookRegistry
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelProvider, ModelRequest, StopReason
     from mindroom.participation import ParticipationGate
@@ -116,6 +123,8 @@ class HookTurn:
     pruned_tool_output_version: int = PRUNED_TOOL_OUTPUT_VERSION
     execution_identity: ToolExecutionIdentity | None = None
     continue_after_text: tuple[ContinueAfterTextHook, ...] = ()
+    model_call_budget: ModelCallBudget | None = None
+    loop_control: TurnLoopControl | None = None
 
 
 def offered_tool_output_version(spec: AgentSpec) -> int:
@@ -164,6 +173,7 @@ def agent_loop_hooks(
             else _offers_compact_context(build.spec)
         ),
         tool_middleware=agent_tool_middleware(build),
+        tool_hook_registry=build.tool_hook_registry,
         participation=participation,
         job_definitions=jobs,
         # A delegated child cannot collect jobs; its caller hears when they end. A team member hears of its
@@ -215,6 +225,9 @@ def leader_loop_hooks(
         deferred_tools=DeferredTools(),
         compact_context_available=_offers_compact_context(built.spec.leader),
         tool_middleware=built.leader_middleware,
+        tool_hook_registry=built.tool_hook_registry,
+        # Hook filters name the configured team, not the channel-specific routing identity.
+        batch_hook_agent_name=built.configured_team_name,
         participation=None,
         job_definitions=None,
         job_notices_for=jobs.name if jobs is not None else None,
@@ -239,6 +252,8 @@ def _loop_hooks(
     queued_notices: bool,
     steering: bool,
     skill_review_capture: SkillReviewCapture | None,
+    tool_hook_registry: HookRegistry | None = None,
+    batch_hook_agent_name: str | None = None,
     before_compaction: tuple[BeforeRequestHook, ...] = (),
     continue_after_text: tuple[ContinueAfterTextHook, ...] = (),
 ) -> LoopHooks:
@@ -284,6 +299,9 @@ def _loop_hooks(
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
     before_request.extend(before_compaction)
+    control = turn.loop_control
+    if control is not None:
+        before_request.append(control.before_compaction)
     before_request.append(
         mid_turn_compaction_hook(
             config=turn.config,
@@ -309,17 +327,19 @@ def _loop_hooks(
         before_request.append(checkpoint.before_request)
     storage = turn.storage
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
+    text_hooks = (*continue_after_text, *turn.continue_after_text)
+    if queued_notices:
+        text_hooks = tuple(
+            ai_runtime.queued_notice_on_text_continuation(hook, notice_text, steering=steering) for hook in text_hooks
+        )
+    if control is not None:
+        text_hooks = (control.continue_after_text, *text_hooks)
     return LoopHooks(
         before_request=tuple(before_request),
         stream_steer=_stream_steer if queued_notices and steering else None,
-        continue_after_text=(
-            tuple(
-                ai_runtime.queued_notice_on_text_continuation(hook, notice_text, steering=steering)
-                for hook in (*continue_after_text, *turn.continue_after_text)
-            )
-            if queued_notices
-            else (*continue_after_text, *turn.continue_after_text)
-        ),
+        continue_after_text=text_hooks,
+        model_call_budget=turn.model_call_budget,
+        turn_control=control,
         after_turn=(
             native_compaction_after_turn_hook(
                 config=turn.config,
@@ -331,6 +351,7 @@ def _loop_hooks(
         ),
         answer_tool_calls=_answer_tool_calls(),
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
+        plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=batch_hook_agent_name),
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
         tool_middleware=tool_middleware,
         after_tool_batch=(
@@ -347,6 +368,54 @@ def _loop_hooks(
             else None
         ),
     )
+
+
+def _tool_batch_planner(
+    turn: HookTurn,
+    entity: str,
+    registry: HookRegistry | None,
+    *,
+    agent_name: str | None,
+) -> PlanToolBatchHook:
+    async def plan(state: LoopState, batch: ToolBatch) -> ToolBatch:
+        resolved = resolve_tool_batch_hooks(
+            turn.config,
+            turn.runtime_paths,
+            identity=turn.execution_identity,
+            detached_registry=registry,
+        )
+        if resolved is None:
+            return batch
+        calls = tuple(
+            ToolBatchCall(
+                tool_call_id=call.execution.tool_call_id,
+                tool_name=call.execution.tool_name,
+                index=call.index,
+                arguments=call.execution.tool_args or {},
+                paused=call.execution.is_paused,
+            )
+            for call in batch.planned
+        )
+        kwargs = resolved.turn_hook_context_kwargs(EVENT_TOOL_BEFORE_BATCH)
+        kwargs.update(
+            agent_name=agent_name or resolved.agent_name or entity,
+            requester_id=resolved.requester_id or state.run.user_id,
+            session_id=resolved.session_id or state.run.session_id,
+        )
+        await emit_tool_before_batch(resolved.hooks.registry, ToolBeforeBatchContext(**kwargs, calls=calls))
+        decisions = iter(calls)
+        updated: list[PlannedCall | RefusedCall] = []
+        for call in batch.calls:
+            if isinstance(call, PlannedCall):
+                decision = next(decisions)
+                if decision.declined:
+                    updated.append(decline_planned_call(call, decision.decline_reason))
+                    continue
+                call.stage = decision.stage
+            updated.append(call)
+        return replace(batch, calls=tuple(updated))
+
+    return plan
 
 
 def _stream_steer() -> StreamSteerHook | None:

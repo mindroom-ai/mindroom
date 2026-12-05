@@ -56,6 +56,7 @@ from mindroom.hooks import (
     EVENT_SESSION_STARTED,
     EVENT_SYSTEM_ENRICH,
     EVENT_TOOL_AFTER_CALL,
+    EVENT_TOOL_BEFORE_BATCH,
     EVENT_TOOL_BEFORE_CALL,
     EVENT_TOOL_ENVIRONMENT,
     EVENT_TOOL_RESULT_TRANSFORM,
@@ -105,6 +106,8 @@ from mindroom.hooks import (
     SystemEnrichContext,
     TokenCounts,
     ToolAfterCallContext,
+    ToolBatchCall,
+    ToolBeforeBatchContext,
     ToolBeforeCallContext,
     ToolEnvironmentContext,
     ToolResultTransformContext,
@@ -178,6 +181,7 @@ from mindroom.tool_system.metadata import get_tool_by_name
 from mindroom.tool_system.plugin_imports import PLUGIN_API_VERSION
 from mindroom.tool_system.plugin_room_access import resolve_accessible_room_id, shared_room_ids
 from mindroom.tool_system.plugins import config_plugins
+from mindroom.tool_system.progress import report_tool_progress
 from mindroom.tool_system.registration import register_tool_with_metadata
 from mindroom.tool_system.runtime_context import (
     ToolRuntimeContext,
@@ -215,6 +219,7 @@ __all__ = [
     "EVENT_SESSION_STARTED",
     "EVENT_SYSTEM_ENRICH",
     "EVENT_TOOL_AFTER_CALL",
+    "EVENT_TOOL_BEFORE_BATCH",
     "EVENT_TOOL_BEFORE_CALL",
     "EVENT_TOOL_ENVIRONMENT",
     "EVENT_TOOL_RESULT_TRANSFORM",
@@ -305,6 +310,8 @@ __all__ = [
     "ToolApprovalDecisionRefusedError",
     "ToolApprovalDecisionResult",
     "ToolApprovalDecisionStatus",
+    "ToolBatchCall",
+    "ToolBeforeBatchContext",
     "ToolBeforeCallContext",
     "ToolCategory",
     "ToolEnvironmentContext",
@@ -369,6 +376,7 @@ __all__ = [
     "register_atlassian_connection_tools",
     "register_google_workspace_tools",
     "register_tool_with_metadata",
+    "report_tool_progress",
     "resolve_accessible_room_id",
     "resolve_agent_file",
     "resolve_config_relative_path",
