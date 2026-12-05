@@ -276,7 +276,7 @@ def _loop_hooks(
         before_request.append(job_definitions_hook(job_definitions))
     if participation is not None:
 
-        async def judgment_model() -> ModelProvider:
+        async def judgment_model() -> tuple[ModelProvider, bool]:
             config = live_runtime_config() or turn.config
             with refresh_active_ai_policy_scope(config):
                 if turn.model_name not in config.models:
@@ -287,11 +287,11 @@ def _loop_hooks(
                         destination=f"models.{turn.model_name}",
                         tags=(),
                     )
-                    return model
+                    return model, False
                 if config is turn.config and not config.ai_policy and restricted_ai_policy_scope() is None:
-                    return model
+                    return model, False
                 # Even an unchanged primary can reference models whose definitions changed on reload.
-                return await asyncio.to_thread(
+                rebuilt = await asyncio.to_thread(
                     provider_registry.build_model_provider,
                     config,
                     turn.runtime_paths,
@@ -299,6 +299,13 @@ def _loop_hooks(
                     execution_identity=turn.execution_identity,
                     purpose="judgment",
                 )
+            previous = turn.config.models.get(turn.model_name)
+            route_changed = config is not turn.config and (
+                previous is None
+                or config.models[turn.model_name].model_copy(update={"tags": [], "fallbacks": []})
+                != previous.model_copy(update={"tags": [], "fallbacks": []})
+            )
+            return rebuilt, route_changed
 
         before_request.append(participation_hook(participation, model, judgment_model=judgment_model))
     before_request.append(approval_receipt_hook)

@@ -195,7 +195,7 @@ async def _request_decision(
     model: ModelProvider,
     gate: ParticipationGate,
     state: LoopState,
-    judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
+    judgment_model: Callable[[], Awaitable[tuple[ModelProvider, bool]]] | None,
 ) -> ParticipationDecision:
     if gate.is_enabled is not None and not gate.is_enabled():
         return ParticipationDecision(action="error", reason="participation_disabled")
@@ -215,7 +215,7 @@ async def _reply_model_decision(
     model: ModelProvider,
     gate: ParticipationGate,
     state: LoopState,
-    judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
+    judgment_model: Callable[[], Awaitable[tuple[ModelProvider, bool]]] | None,
 ) -> ParticipationDecision:
     prompt = _DECISION_INSTRUCTION
     if gate.instructions:
@@ -225,9 +225,8 @@ async def _reply_model_decision(
     try:
         request = replace(state.request(decision_messages), tool_choice="none")
         if judgment_model is not None:
-            resolved_model = await judgment_model()
-            if resolved_model is not model:
-                model = resolved_model
+            model, route_changed = await judgment_model()
+            if route_changed:
                 request = replace(
                     request,
                     native_compaction=None,
@@ -255,12 +254,13 @@ def participation_hook(
     gate: ParticipationGate,
     model: ModelProvider,
     *,
-    judgment_model: Callable[[], Awaitable[ModelProvider]] | None = None,
+    judgment_model: Callable[[], Awaitable[tuple[ModelProvider, bool]]] | None = None,
 ) -> BeforeRequestHook:
     """Return the pre-request hook that ends the run before its first request when the gate decides to stay silent.
 
     The gate decides once per reply, so the hook sends every later request unchecked. A cancelled decision keeps its
     cancellation: the run is stopped, not silenced. A live opt-out silences an undecided gate without asking a model.
+    ``judgment_model`` supplies a provider and whether its primary route changed, making the old replay state unusable.
     """
 
     async def hook(state: LoopState) -> RequestDecision:

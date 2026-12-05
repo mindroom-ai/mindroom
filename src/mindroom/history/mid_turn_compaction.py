@@ -497,6 +497,7 @@ async def _finish_fold(
         )
         compaction.stopped_config = policy.config
     else:
+        # A manual fold that brings the request under budget re-enables automatic compaction.
         compaction.stopped_config = None
 
 

@@ -259,6 +259,7 @@ class ChatAdapter:
             wire=self.wire,
             provider=self.identity.provider,
             fallback_model=request.fallback_model,
+            strip_encrypted_replay=request.strip_encrypted_replay,
         )
 
     def _request_kwargs(self, request: ModelRequest, *, for_dispatch: bool = False) -> dict[str, Any]:

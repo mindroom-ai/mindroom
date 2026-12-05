@@ -21,6 +21,7 @@ from mindroom.ai_runtime import (
 )
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
+from mindroom.config.models import ModelConfig
 from mindroom.config.participation import ParticipationConfig
 from mindroom.final_delivery import Suppressed, Suppression
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
@@ -41,13 +42,15 @@ from mindroom.hooks import (
 from mindroom.hooks.enrichment import continuation_notice_message
 from mindroom.llm.events import ToolCompleted, ToolStarted
 from mindroom.llm.messages import Message, is_continuation_notice, is_queued_notice_message
-from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay
+from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
 from mindroom.llm.runs import FailingTool, RunRecord
 from mindroom.llm.tool_search import resolve_call_tool_calls
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.providers import registry as provider_registry
+from mindroom.providers.openai.build import build_provider
+from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.reply_turn.locked_turn import participation_silence
 from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
@@ -67,6 +70,7 @@ from tests.authorization_helpers import isolated_membership_index
 from tests.conftest import bind_runtime_paths, publish_hook_plugin, request_envelope, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
+from tests.providers.openai_family_support import provider_runtime
 from tests.teams.squad import team_spec
 
 if TYPE_CHECKING:
@@ -74,7 +78,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mindroom.agent_loop.model_loop import BeforeRequestHook, LoopState, TextContinuation
-    from mindroom.config.models import ModelConfig
     from mindroom.constants import RuntimePaths
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.provider import TurnCompleted
@@ -404,21 +407,33 @@ async def test_participation_builds_judgment_model_from_live_config(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload", [False, True], ids=["same-provider", "reloaded-provider"])
-async def test_participation_judgment_replays_portably_only_on_a_rebuilt_provider(
+@pytest.mark.parametrize("change", ["unchanged", "policy-rebuild", "metadata-only", "new-route"])
+async def test_participation_judgment_resets_replay_only_when_primary_route_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    reload: bool,
+    change: str,
 ) -> None:
-    """Only a judgment on the pinned provider can keep the reply route's replay state."""
-    config = Config.model_validate({"models": {"default": {"provider": "synthetic", "id": "old"}}})
-    live = config.model_copy(deep=True) if reload else config
-    if reload:
+    """Rebuilding a provider for policy, tags, or fallbacks does not invalidate the primary route's state."""
+    config = Config.model_validate(
+        {
+            "models": {
+                "default": {"provider": "synthetic", "id": "old", "tags": ["approved"]},
+                "backup": {"provider": "synthetic", "id": "backup"},
+            },
+        },
+    )
+    if change == "policy-rebuild":
+        config.ai_policy = AIPolicyConfig(default=["approved"])
+    live = config.model_copy(deep=True) if change in {"metadata-only", "new-route"} else config
+    if change == "metadata-only":
+        live.models["default"].tags = ["local"]
+        live.models["default"].fallbacks = ["backup"]
+    if change == "new-route":
         live.models["default"].id = "replacement"
     decision = answer('{"action":"respond","reason":"Can help"}')
     reply = answer("Pinned reply")
-    model = ScriptedModel([reply] if reload else [decision, reply])
+    rebuilt = change != "unchanged"
+    model = ScriptedModel([reply] if rebuilt else [decision, reply])
     judge = ScriptedModel([decision])
     monkeypatch.setattr(provider_registry, "build_model_provider", Mock(return_value=judge))
     gate = ParticipationGate()
@@ -444,16 +459,58 @@ async def test_participation_judgment_replays_portably_only_on_a_rebuilt_provide
 
     assert gate.approved
     assert record.content == "Pinned reply"
-    request = (judge if reload else model).requests[0]
+    request = (judge if rebuilt else model).requests[0]
+    route_changed = change == "new-route"
     assert request.tool_choice == "none"
-    assert request.native_compaction == (None if reload else template.native_compaction)
-    assert request.compact_on_demand is not reload
-    assert request.portable_replay is reload
-    assert request.strip_encrypted_replay is reload
-    assert request.retry_budget is (None if reload else template.retry_budget)
-    assert request.prompt_hold == (None if reload else template.prompt_hold)
-    assert request.prompt_hold_pin is (None if reload else template.prompt_hold_pin)
+    assert request.native_compaction == (None if route_changed else template.native_compaction)
+    assert request.compact_on_demand is not route_changed
+    assert request.portable_replay is route_changed
+    assert request.strip_encrypted_replay is route_changed
+    assert request.retry_budget is (None if route_changed else template.retry_budget)
+    assert request.prompt_hold == (None if route_changed else template.prompt_hold)
+    assert request.prompt_hold_pin is (None if route_changed else template.prompt_hold_pin)
     assert model.requests[-1].native_compaction == template.native_compaction
+
+
+def test_openrouter_chat_replays_a_primary_route_change_without_signed_or_encrypted_details(tmp_path: Path) -> None:
+    """A reloaded primary has no fallback marker, so the replay flag must sanitize the actual Chat body."""
+    adapter = build_provider(
+        ModelConfig(provider="openrouter", id="anthropic/claude-sonnet-5.5", api_key="test-key"),
+        provider_runtime(test_runtime_paths(tmp_path)),
+    )
+    assert isinstance(adapter, ChatAdapter)
+    unsigned = {"type": "reasoning.text", "text": "Look up the weather.", "index": 2}
+    details = [
+        {"type": "reasoning.text", "text": "Signed thought", "signature": "signed-on-old-route", "index": 0},
+        {"type": "reasoning.encrypted", "data": "sealed-on-old-route", "index": 1},
+        unsigned,
+    ]
+    call = tool_call("lookup", "call-1")
+    request = ModelRequest(
+        messages=[
+            Message(
+                role="assistant",
+                content="Checking the weather.",
+                tool_calls=[call],
+                provider_data={"reasoning_details": details},
+            ),
+            Message(role="tool", tool_call_id="call-1", content="Rain."),
+        ],
+        overrides=RequestOverrides(prompt_cache=False),
+        portable_replay=True,
+        strip_encrypted_replay=True,
+    )
+
+    replay, tool_reply = adapter._request_kwargs(request)["messages"]
+
+    assert replay["content"] == "Checking the weather."
+    assert replay["reasoning_details"] == [unsigned]
+    [replayed_call] = replay["tool_calls"]
+    assert replayed_call["type"] == call["type"]
+    assert replayed_call["function"] == call["function"]
+    assert tool_reply["tool_call_id"] == replayed_call["id"]
+    same_route = adapter._request_kwargs(replace(request, strip_encrypted_replay=False))["messages"][0]
+    assert same_route["reasoning_details"] == details
 
 
 @pytest.mark.asyncio
