@@ -274,7 +274,12 @@ def caller_toolkit_names(
         return {}
     agent_tools = resolve_agent_tools(config, agent_name, tools)
     names = agent_tools.toolkit_names(agent_tools.candidates(depth=delegation_depth))
-    return {name: declared_function_names(name, tools) for name in names}
+    return {
+        name: tuple(toolkit.functions)
+        if (toolkit := agent_tools.local_toolkits.get(name)) is not None
+        else declared_function_names(name, tools)
+        for name in names
+    }
 
 
 def caller_skill_names(

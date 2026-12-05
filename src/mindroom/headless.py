@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import re
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -26,9 +29,11 @@ from mindroom.ai import ai_response
 from mindroom.background_tasks import run_coroutine_until_complete
 from mindroom.config.resolution import agent_knowledge_base_ids, memory_backend, memory_search, uses_knowledge_graph
 from mindroom.config.runtime import validate_config_with_runtime_tools
+from mindroom.config.tool_aliases import canonical_tool_name
 from mindroom.constants import AI_RUN_METADATA_KEY, resolve_runtime_paths
 from mindroom.delegation.lifecycle import detached_child_run_scope, running_child_run
 from mindroom.entity_resolution import persist_offline_entity_accounts
+from mindroom.hooks import HookBindings, HookRegistryState, get_hook_metadata
 from mindroom.llm.request_context import bind_request_headers
 from mindroom.logging_config import use_library_logging
 from mindroom.matrix.state import matrix_state_for_runtime
@@ -39,6 +44,7 @@ from mindroom.response_turn import detached_turn_context
 from mindroom.script_runs.manager import ScriptRunManagerError
 from mindroom.tool_jobs.instances import background_runtime_scope
 from mindroom.tool_system.agent_tools import resolve_agent_tools
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.output_files import tool_workdir
 from mindroom.tool_system.placement import tool_placement
 from mindroom.tool_system.plugins import (
@@ -46,17 +52,20 @@ from mindroom.tool_system.plugins import (
     load_headless_plugins,
     mask_runtime_unavailable_tools,
     raise_if_required_plugin_skipped,
+    with_toolkit_grants,
 )
+from mindroom.tool_system.registry import ToolMetadataValidationError
 from mindroom.tool_system.runtime_context import (
     DetachedRequesterContext,
     detached_authority_scope,
 )
+from mindroom.tool_system.toolkits import toolkit_worker_stand_ins
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from mindroom.turn_model import ModelScope, TurnBudget, resolve_turn_model
 from mindroom.workflow_runs.store import WorkflowRunStoreError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable
     from contextlib import AbstractContextManager
     from pathlib import Path
 
@@ -64,9 +73,10 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
+    from mindroom.hooks import HookCallback
     from mindroom.mcp.manager import MCPServerManager
     from mindroom.tool_system.plugins import ConfigPlugins
-    from mindroom.tool_system.registry import ToolRegistry
+    from mindroom.tool_system.registry import ToolkitGrants, ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
 
@@ -260,6 +270,7 @@ def _problems(
         problems.append(f"no agent named {agent!r} is configured")
     else:
         problems.extend(_agent_problems(config, runtime_paths, agent, tools=tools))
+    problems.extend(_local_toolkit_problems(config, runtime_paths, tools))
     if requester_id is None:
         problems.append("administrators is empty; add the requester to it")
     elif requester_id not in config.administrators:
@@ -274,6 +285,32 @@ def _problems(
         )
     if workdir is not None and not workdir.is_dir():
         problems.append(f"workdir {workdir} is not an existing directory")
+    return problems
+
+
+def _local_toolkit_problems(config: Config, paths: RuntimePaths, tools: ToolRegistry) -> list[str]:
+    """Check explicit grants and effective filters without constructing any borrowed toolkit."""
+    local_names = tools.local_tool_names
+    if not local_names:
+        return []
+    problems = []
+    for name, agent in config.agents.items():
+        grant = tools.local_toolkits.get(name, {})
+        problems.extend(
+            f"agents.{name}.tools: in-process toolkit {entry.name!r} is not granted to this agent"
+            for entry in agent.tools
+            if entry.name in local_names and entry.name not in grant
+        )
+        if not grant:
+            continue
+        agent_tools = resolve_agent_tools(config, name, tools)
+        for entry in agent_tools.facts.authored:
+            if entry.name not in grant:
+                continue
+            try:
+                agent_tools.functions_for(entry, paths, None, validate_filters=True)
+            except ValueError as exc:
+                problems.append(f"agent {name!r}, in-process toolkit {entry.name!r}: {exc}")
     return problems
 
 
@@ -295,21 +332,80 @@ def _check_mode(
         raise HeadlessConfigError(problems)
 
 
+@dataclass(frozen=True)
+class _LocalExtensions:
+    toolkits: ToolkitGrants
+    hooks: tuple[HookCallback, ...]
+
+    def overlay(self, config: Config, tools: ToolRegistry) -> ToolRegistry:
+        try:
+            return with_toolkit_grants(tools, self.toolkits, config.mcp_servers)
+        except ToolMetadataValidationError as exc:
+            raise HeadlessConfigError([str(exc)]) from exc
+
+
+def _toolkit_grant(agent: str, values: Sequence[Toolkit]) -> Mapping[str, Toolkit]:
+    if not isinstance(values, Sequence) or isinstance(values, str | bytes):
+        raise HeadlessConfigError([f"In-process toolkits for agent {agent!r} must be a sequence of Toolkit instances"])
+    grant: dict[str, Toolkit] = {}
+    for toolkit in values:
+        if not isinstance(toolkit, Toolkit):
+            raise HeadlessConfigError([f"In-process toolkits for agent {agent!r} must be Toolkit instances"])
+        name = toolkit.name
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+            raise HeadlessConfigError([f"In-process toolkit for agent {agent!r} must have a valid tool name"])
+        canonical = canonical_tool_name(name)
+        if name != canonical:
+            raise HeadlessConfigError([f"In-process toolkit {name!r} is an alias for {canonical!r}"])
+        if name in grant:
+            raise HeadlessConfigError([f"Duplicate in-process toolkit {name!r} for agent {agent!r}"])
+        if toolkit.requires_connect:
+            raise HeadlessConfigError([f"In-process toolkit {name!r} cannot use requires_connect"])
+        if toolkit_worker_stand_ins(toolkit) is not None:
+            raise HeadlessConfigError([f"In-process toolkit {name!r} cannot run in a worker"])
+        grant[name] = toolkit
+    return grant
+
+
+def _local_extensions(
+    agent: str,
+    toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]],
+    hooks: Sequence[HookCallback],
+) -> _LocalExtensions:
+    # The empty flat sequence is the default, not an explicit grant.
+    assignments = toolkits if isinstance(toolkits, Mapping) else ({agent: toolkits} if toolkits else {})
+    grants = {name: _toolkit_grant(name, values) for name, values in assignments.items()}
+    hook_names: set[str] = set()
+    callbacks = tuple(hooks)
+    for callback in callbacks:
+        metadata = get_hook_metadata(callback)
+        if metadata is None or not inspect.iscoroutinefunction(callback):
+            raise HeadlessConfigError(["In-process hooks must be async callbacks decorated with @hook"])
+        if metadata.hook_name in hook_names:
+            raise HeadlessConfigError([f"Duplicate in-process hook {metadata.hook_name!r}"])
+        hook_names.add(metadata.hook_name)
+    return _LocalExtensions(grants, callbacks)
+
+
 def _load_and_check_plugins(
     config: Config,
     paths: RuntimePaths,
     identity: ToolExecutionIdentity,
+    local: _LocalExtensions,
     *,
     minimal: bool = False,
     workflow: bool = False,
 ) -> ConfigPlugins:
     try:
         plugins = load_headless_plugins(config, paths)
-    except HeadlessPluginOwnershipError as exc:
+        if local.toolkits or local.hooks:
+            plugins = replace(plugins, local_toolkits=local.toolkits, local_hooks=local.hooks)
+        tools = plugins.tools
+    except (HeadlessPluginOwnershipError, ToolMetadataValidationError) as exc:
         raise HeadlessConfigError([str(exc)]) from exc
-    if problems := _agent_problems(config, paths, identity.agent_name, tools=plugins.tools):
+    if problems := _agent_problems(config, paths, identity.agent_name, tools=tools):
         raise HeadlessConfigError(problems)
-    _check_mode(config, paths, identity, plugins.tools, minimal=minimal, workflow=workflow)
+    _check_mode(config, paths, identity, tools, minimal=minimal, workflow=workflow)
     return plugins
 
 
@@ -318,11 +414,14 @@ def _validated(
     *,
     agent: str,
     storage: Path,
+    config_dir: Path | None,
+    toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]],
+    hooks: Sequence[HookCallback],
     workdir: Path | None,
     requester_id: str | None,
     minimal: bool,
     workflow: bool = False,
-) -> tuple[Config, RuntimePaths, Path | None, ToolExecutionIdentity]:
+) -> tuple[Config, RuntimePaths, Path | None, ToolExecutionIdentity, _LocalExtensions]:
     """Return the validated config, paths, and turn identity, or raise ``HeadlessConfigError``.
 
     The path tools open their base directory without following a link, so the workdir is the directory itself.
@@ -332,13 +431,25 @@ def _validated(
     # The calling program owns the process's output, so MindRoom logs through its logging setup instead of stdout.
     use_library_logging()
     storage = storage.expanduser().resolve()
-    runtime_paths = resolve_runtime_paths(config_path=storage / "config.yaml", storage_path=storage)
+    runtime_paths = resolve_runtime_paths(
+        config_path=(storage if config_dir is None else config_dir) / "config.yaml",
+        config_dir=config_dir,
+        storage_path=storage,
+    )
+    local = _local_extensions(agent, toolkits, hooks)
     validated, tools, skipped = validate_config_with_runtime_tools(
         dict(config),
         runtime_paths,
         tolerate_plugin_load_errors=True,
+        tool_registry_overlay=local.overlay if any(local.toolkits.values()) else None,
     )
     raise_if_required_plugin_skipped(validated, skipped)
+    if problems := [
+        f"In-process toolkit grant names unknown agent or team {name!r}"
+        for name in local.toolkits
+        if name not in validated.agents or name in validated.teams
+    ]:
+        raise HeadlessConfigError(problems)
     tools = mask_runtime_unavailable_tools(tools, runtime_paths)
     workdir = workdir.expanduser().resolve() if workdir is not None else None
     requester = requester_id if requester_id is not None else next(iter(validated.administrators), None)
@@ -356,7 +467,7 @@ def _validated(
         session_id=f"headless:{uuid4().hex}",
     )
     _check_mode(validated, runtime_paths, identity, tools, minimal=minimal, workflow=workflow)
-    return validated, runtime_paths, workdir, identity
+    return validated, runtime_paths, workdir, identity, local
 
 
 def validate_config(
@@ -364,6 +475,9 @@ def validate_config(
     *,
     agent: str,
     storage: Path,
+    config_dir: Path | None = None,
+    toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
+    hooks: Sequence[HookCallback] = (),
     workdir: Path | None = None,
     requester_id: str | None = None,
     minimal: bool = False,
@@ -374,6 +488,9 @@ def validate_config(
         config,
         agent=agent,
         storage=storage,
+        config_dir=config_dir,
+        toolkits=toolkits,
+        hooks=hooks,
         workdir=workdir,
         requester_id=requester_id,
         minimal=minimal,
@@ -381,16 +498,18 @@ def validate_config(
     )[0]
 
 
-def _requester_context(
+@asynccontextmanager
+async def _requester_context(
     validated: Config,
     runtime_paths: RuntimePaths,
     identity: ToolExecutionIdentity,
     *,
     plugins: ConfigPlugins,
-) -> DetachedRequesterContext:
+) -> AsyncIterator[DetachedRequesterContext]:
     requester = identity.requester_id
     assert requester is not None
-    return DetachedRequesterContext(
+    lifetime = HookRegistryState(plugins.hooks).lifetime()
+    authority = DetachedRequesterContext(
         requester_id=requester,
         config=validated,
         runtime_paths=runtime_paths,
@@ -398,7 +517,12 @@ def _requester_context(
         config_provider=lambda: validated,
         budget_monitor=None,
         plugins=plugins,
+        hooks=HookBindings(registry=lifetime.registry, registry_state=lifetime),
     )
+    try:
+        yield authority
+    finally:
+        lifetime.end()
 
 
 def _headers_scope(
@@ -431,6 +555,9 @@ async def run_turn(
     agent: str,
     prompt: str,
     storage: Path,
+    config_dir: Path | None = None,
+    toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
+    hooks: Sequence[HookCallback] = (),
     workdir: Path | None = None,
     requester_id: str | None = None,
     request_headers: Callable[[HeadlessRun], Mapping[str, str]] | None = None,
@@ -444,19 +571,25 @@ async def run_turn(
     With ``minimal=True``, the lead agent reaches its tools through Bash.
     Cancelling the call cancels the turn and its running tool calls.
     """
-    validated, runtime_paths, workdir, identity = _validated(
+    validated, runtime_paths, workdir, identity, local = _validated(
         config,
         agent=agent,
         storage=storage,
+        config_dir=config_dir,
+        toolkits=toolkits,
+        hooks=hooks,
         workdir=workdir,
         requester_id=requester_id,
         minimal=minimal,
     )
-    plugins = _load_and_check_plugins(validated, runtime_paths, identity, minimal=minimal)
+    plugins = _load_and_check_plugins(validated, runtime_paths, identity, local, minimal=minimal)
     persist_offline_entity_accounts(validated, runtime_paths)
-    authority = _requester_context(validated, runtime_paths, identity, plugins=plugins)
-    requester = authority.requester_id
-    model = resolve_turn_model(validated, runtime_paths, ModelScope(entity=agent), TurnBudget(None, requester))
+    model = resolve_turn_model(
+        validated,
+        runtime_paths,
+        ModelScope(entity=agent),
+        TurnBudget(None, identity.requester_id),
+    )
     turn = detached_turn_context(
         agent,
         session_id=identity.session_id,
@@ -465,6 +598,7 @@ async def run_turn(
         prompt=prompt,
     )
     async with (
+        _requester_context(validated, runtime_paths, identity, plugins=plugins) as authority,
         _headless_mcp_scope(validated, runtime_paths, agent, plugins.tools),
         agent_cli_scope(validated, runtime_paths, identity, minimal=minimal, tools=plugins.tools),
         _headless_model_connections(),
@@ -496,6 +630,9 @@ async def run_workflow(
     *,
     agent: str,
     storage: Path,
+    config_dir: Path | None = None,
+    toolkits: Sequence[Toolkit] | Mapping[str, Sequence[Toolkit]] = (),
+    hooks: Sequence[HookCallback] = (),
     source: str | None = None,
     name: str | None = None,
     args: Mapping[str, JsonValue] | None = None,
@@ -516,24 +653,28 @@ async def run_workflow(
     try:
         arguments = workflow_arguments(source, name, args, max_concurrent, max_cost_usd, max_wall_seconds)
         wall_deadline = None if max_wall_seconds is None else started + max_wall_seconds
-        validated, paths, workdir, identity = _validated(
+        validated, paths, workdir, identity, local = _validated(
             config,
             agent=agent,
             storage=storage,
+            config_dir=config_dir,
+            toolkits=toolkits,
+            hooks=hooks,
             workdir=workdir,
             requester_id=requester_id,
             minimal=False,
             workflow=True,
         )
-        plugins = _load_and_check_plugins(validated, paths, identity, workflow=True)
+        plugins = _load_and_check_plugins(validated, paths, identity, local, workflow=True)
         persist_offline_entity_accounts(validated, paths)
         with detached_child_run_scope():
             async with (
+                _requester_context(validated, paths, identity, plugins=plugins) as authority,
                 _headless_model_connections(),
                 _headless_mcp_scope(validated, paths, agent, plugins.tools) as mcp,
             ):
                 return await execute_workflow(
-                    _requester_context(validated, paths, identity, plugins=plugins),
+                    authority,
                     identity,
                     arguments,
                     workdir=workdir,

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from mindroom.agent_loop.spec import AgentSpec
     from mindroom.agent_modes import AgentMode
     from mindroom.history.types import ResolvedHistorySettings
+    from mindroom.hooks import HookRegistry
     from mindroom.knowledge.search import KnowledgeSourceDescription
     from mindroom.llm.messages import Message
     from mindroom.llm.provider import ModelRequest
@@ -86,6 +87,8 @@ class AgentBuild:
     surface: AgentSurface
     tool_policy: tuple[ToolMiddleware, ...]
     tool_jobs: JobActor | None
+    # Batch planning uses the same snapshot the build bound into its per-call policy.
+    tool_hook_registry: HookRegistry | None = None
     # The configured model name that supplied spec.model, independent of the provider's model ID.
     model_name: str | None = None
 

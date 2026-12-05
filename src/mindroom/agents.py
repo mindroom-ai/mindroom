@@ -2232,6 +2232,7 @@ def _create_sandbox_agent(
         tool_policy=bind_live_tools(spec.model_functions, tool_assembly.tool_middleware),
         tool_jobs=tool_jobs,
         surface=surface,
+        tool_hook_registry=plugins.hooks,
     )
 
 
@@ -2665,6 +2666,7 @@ def create_agent(
         ),
         tool_jobs=tool_jobs,
         surface=surface,
+        tool_hook_registry=plugins.hooks,
     )
 
 

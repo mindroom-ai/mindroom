@@ -524,7 +524,8 @@ async def test_startup_rechecks_a_busy_terminal_delivery(
         ) -> RecoveryOutcome:
             async with worker._delivery_lock("card-1"):
                 outcome = await recover(scanning_worker, worker_for)
-            assert outcome.failed_deliveries == {("card-1", DeliveryStage.FINAL)}
+            (pending,) = outcome.unsent
+            assert (pending.delivery_id, pending.stage, pending.reason) == ("card-1", DeliveryStage.FINAL, "busy")
             # Finish the live flush before the sweep reads pending cards.
             assert (await manager._flush_card_delivery("card-1", card_event_id)) is retire
             return outcome

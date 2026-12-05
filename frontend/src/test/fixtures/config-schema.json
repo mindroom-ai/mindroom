@@ -4366,6 +4366,13 @@
           "title": "Call Timeout Seconds",
           "type": "number"
         },
+        "close_timeout_seconds": {
+          "default": 5.0,
+          "description": "Close timeout",
+          "exclusiveMinimum": 0,
+          "title": "Close Timeout Seconds",
+          "type": "number"
+        },
         "max_concurrent_calls": {
           "default": 1,
           "description": "Maximum concurrent calls",
