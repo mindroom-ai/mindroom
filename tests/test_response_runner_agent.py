@@ -3692,6 +3692,8 @@ class TestAdaptiveResponse(AgentBotTestBase):
         backend: str,
     ) -> ResponseRequest:
         """Return one reply request whose participation the model or a judgment backend decides."""
+        participation = ParticipationConfig(decline_reaction=reaction, judgment=backend if backend != "model" else None)
+        bot.config.agents[bot.agent_name].participation = participation
         return ResponseRequest(
             prompt="Any thoughts?",
             sources=ResponseSources(
@@ -3708,10 +3710,7 @@ class TestAdaptiveResponse(AgentBotTestBase):
                 user_id="@alice:localhost",
                 agent_name=bot.agent_name,
             ),
-            participation=ParticipationConfig(
-                decline_reaction=reaction,
-                judgment=backend if backend != "model" else None,
-            ),
+            participation=participation,
         )
 
     @staticmethod

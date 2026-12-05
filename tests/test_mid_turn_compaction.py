@@ -3576,59 +3576,21 @@ async def test_compact_context_tool_when_unavailable_returns_error_without_compa
 
 
 @pytest.mark.asyncio
-async def test_scoped_mid_turn_sizing_failure_aborts_before_commit_and_leaves_state_untouched(
+@pytest.mark.parametrize(
+    ("rewritten_tokens", "failure_reason"),
+    [
+        pytest.param(None, "rewritten sizing failed", id="sizing-error"),
+        pytest.param(4_000, "exceeds the available history budget", id="over-fit-limit"),
+    ],
+)
+async def test_scoped_mid_turn_rewrite_failure_aborts_before_commit_and_leaves_state_untouched(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     summary_calls: SummaryCalls,
+    rewritten_tokens: int | None,
+    failure_reason: str,
 ) -> None:
-    """A sizing failure on the rewritten request aborts before append_fold, leaving SQLite and live state untouched."""
-    config, paths = _config(tmp_path)
-    storage = seeded_storage(config, paths)
-    lifecycle = RecordingCompactionLifecycle()
-    recorder = TurnRecorder()
-    append_calls = 0
-
-    def spy_append(*_args: object, **_kwargs: object) -> bool:
-        nonlocal append_calls
-        append_calls += 1
-        return False
-
-    monkeypatch.setattr("mindroom.history.compaction.append_fold", spy_append)
-    model = ToolLoopModel(tool_rounds=5)
-    real_request_tokens = model.request_tokens
-
-    def fail_on_rewritten(request: ModelRequest, *, start: int = 0) -> int:
-        if any(is_compaction_summary(m) for m in request.messages) and len(request.messages) > 1:
-            msg = "rewritten sizing failed"
-            raise RuntimeError(msg)
-        return real_request_tokens(request, start=start)
-
-    monkeypatch.setattr(model, "request_tokens", fail_on_rewritten)
-
-    output = await _run(
-        _scoped_agent(model, config, paths, storage, lifecycle=lifecycle, turn_recorder=recorder),
-        "Do the task",
-    )
-
-    assert summary_calls.inputs
-    assert append_calls == 0
-    assert summary_rows_of(storage, TEST_AGENT_SCOPE.key) == []
-    assert recorder.folded_tool_call_ids == set()
-    assert COMPACTED_REQUESTS_METADATA_KEY not in (output.metadata or {})
-    assert not any(is_compaction_summary(m) for req in model.requests for m in req.messages)
-    assert not any(summary_follows(m) for req in model.requests for m in req.messages)
-    failures = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
-    assert len(failures) == 1
-    assert "rewritten sizing failed" in failures[0].failure_reason
-
-
-@pytest.mark.asyncio
-async def test_scoped_mid_turn_rewritten_fit_failure_aborts_before_commit_and_leaves_state_untouched(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    summary_calls: SummaryCalls,
-) -> None:
-    """When exact rewritten request exceeds fit_limit, scoped fold aborts before hooks, SQLite commit, mutation, or success notice."""
+    """A failed or oversize rewrite aborts the scoped fold before hooks, SQLite commit, mutation, or success notice."""
     config, paths = _config(tmp_path)
     storage = seeded_storage(config, paths)
     lifecycle = RecordingCompactionLifecycle()
@@ -3645,13 +3607,15 @@ async def test_scoped_mid_turn_rewritten_fit_failure_aborts_before_commit_and_le
     model = ToolLoopModel(tool_rounds=5)
     real_request_tokens = model.request_tokens
 
-    def oversize_rewritten_request(request: ModelRequest, *, start: int = 0) -> int:
-        # Standalone summary estimate passes summarize_runs, while the full rewritten request exceeds fit_limit (3500).
+    def size_rewritten_request(request: ModelRequest, *, start: int = 0) -> int:
+        # The standalone summary fits; fail only when checking the whole rewritten request against fit_limit (3500).
         if any(is_compaction_summary(m) for m in request.messages) and len(request.messages) > 1:
-            return 4_000
+            if rewritten_tokens is None:
+                raise RuntimeError(failure_reason)
+            return rewritten_tokens
         return real_request_tokens(request, start=start)
 
-    monkeypatch.setattr(model, "request_tokens", oversize_rewritten_request)
+    monkeypatch.setattr(model, "request_tokens", size_rewritten_request)
 
     with tool_runtime_context(hook_context):
         output = await _run(
@@ -3670,7 +3634,7 @@ async def test_scoped_mid_turn_rewritten_fit_failure_aborts_before_commit_and_le
     assert not any(isinstance(event, CompactionOutcome) for event in lifecycle.events)
     failures = [event for event in lifecycle.events if isinstance(event, CompactionLifecycleFailure)]
     assert len(failures) == 1
-    assert "exceeds the available history budget" in failures[0].failure_reason
+    assert failure_reason in failures[0].failure_reason
 
 
 @pytest.mark.asyncio

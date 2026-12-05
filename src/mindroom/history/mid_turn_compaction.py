@@ -136,34 +136,39 @@ class _MidTurnCompaction:
     # Set when compaction failed or cannot bring the request under the limit; this run is not compacted again. An
     # approval resume builds a new hook, so it may try once more.
     stopped: bool = False
-    _initial_policy: _Policy | None = field(init=False)
-    _cached_config: Config = field(init=False)
-    _cached_policy: _Policy | None = field(init=False)
+    _live: tuple[Config, _Policy | None] = field(init=False)
 
     def __post_init__(self) -> None:
-        self._initial_policy = self._policy_for(self.initial_inputs)
-        self._cached_config = self.config
-        self._cached_policy = self._initial_policy
+        self._live = self.config, self._policy_for(self.initial_inputs, self.config)
 
     @cached_property
     def _sizer(self) -> RequestSizer:
         # Usage anchoring must match the provider that sent the turn's requests, not a reloaded model route.
         return request_sizer(self.model, self.config, self.model_name)
 
-    def _policy_for(self, inputs: HistoryPreparationInputs) -> _Policy | None:
+    def _policy_for(self, inputs: HistoryPreparationInputs, config: Config) -> _Policy | None:
         plan = inputs.execution_plan
         if not plan.text_compaction_available:
             return None
-        return _Policy(inputs=inputs, limit=plan.limit_tokens, fit_limit=plan.fit_limit_tokens, sizer=self._sizer)
+        return _Policy(
+            inputs=inputs,
+            config=config,
+            reloaded=config is not self.config,
+            limit=plan.limit_tokens,
+            fit_limit=plan.fit_limit_tokens,
+            sizer=self._sizer,
+        )
 
-    def resolve_live_policy(self) -> tuple[Config, _Policy | None]:
+    def resolve_live_policy(self) -> _Policy | None:
         """Keep the helper's model and policy together for one request, resolving again only on reload."""
         config = live_runtime_config() or self.config
-        if config is self._cached_config:
-            return config, self._cached_policy
+        cached_config, cached_policy = self._live
+        if config is cached_config:
+            return cached_policy
 
-        policy = self._initial_policy
-        if config is not self.config:
+        if config is self.config:
+            policy = self._policy_for(self.initial_inputs, config)
+        else:
             scope_id = self.scope.scope_id
             settings = self.initial_inputs.history_settings
             if self.scope.kind == "team":
@@ -178,17 +183,14 @@ class _MidTurnCompaction:
                 active_context_window=self.initial_inputs.execution_plan.active_context_window,
                 pin_active_context_window=True,
             )
-            plan = inputs.execution_plan
-            policy = None
+            name = inputs.execution_plan.compaction_model_name
             # A removed model cannot summarize, and a replacement cannot inherit the pinned provider's window.
-            if plan.compaction_model_name in config.models and (
-                plan.explicit_compaction_model
-                or config.get_model_context_window(plan.compaction_model_name) is not None
-                or config.models.get(self.model_name) == self.config.models.get(self.model_name)
-            ):
-                policy = self._policy_for(inputs)
-        self._cached_config, self._cached_policy = config, policy
-        return config, policy
+            has_summary_window = name in config.models and (
+                config.get_model_context_window(name) is not None or config.models[name] == self.config.models.get(name)
+            )
+            policy = self._policy_for(inputs, config) if has_summary_window else None
+        self._live = config, policy
+        return policy
 
     def load_summarizer(
         self,
@@ -358,6 +360,8 @@ class _Policy:
     """The resolved compaction plan and request limit for one model request."""
 
     inputs: HistoryPreparationInputs
+    config: Config
+    reloaded: bool
     limit: int | None
     # The model's own window minus the reserve; a rewritten request over it would fail at the provider.
     fit_limit: int | None
@@ -416,7 +420,7 @@ async def _size_request_if_compaction_due(
 
 
 async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> None:
-    active_config, policy = compaction.resolve_live_policy()
+    policy = compaction.resolve_live_policy()
     messages = state.messages
     live_request = state.request()
     scope_fold = compaction.scope_fold
@@ -451,7 +455,6 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
             lambda rewritten: compaction.model.request_tokens(
                 replace(state.request(rewritten), native_compaction=None),
             ),
-            active_config=active_config,
             hook_mode=hook_mode,
             focus=focus,
         )
@@ -581,7 +584,8 @@ def _disable_native_compaction(state: LoopState, *, requested: bool, client_trig
 
 def _mid_turn_fork(policy: _Policy, live_request: ModelRequest, *, prompt_kept: bool) -> SummaryFork | None:
     plan = policy.inputs.execution_plan
-    if plan.compaction_context_window is None:
+    # A warm fork would send on the turn-start provider, even if the live model has the same identity.
+    if policy.reloaded or plan.compaction_context_window is None:
         return None
     return SummaryFork(
         sizer=policy.sizer,
@@ -604,7 +608,6 @@ async def _summarize(
     live_request: ModelRequest,
     size_request: Callable[[list[Message]], int],
     *,
-    active_config: Config,
     hook_mode: CompactionMode = "auto",
     focus: str | None = None,
 ) -> _Fold | None:
@@ -631,7 +634,7 @@ async def _summarize(
             summary, summary_model = await summarize_runs(
                 compaction.load_summarizer(
                     inputs,
-                    config=active_config,
+                    config=policy.config,
                     session_id=record.session_id or "",
                     scope=compaction.scope,
                     on_usage=_summary_usage_recorder(compaction, record),
@@ -639,12 +642,7 @@ async def _summarize(
                 ),
                 layout.previous_run_local_summary,
                 snapshots,
-                # A warm fork would send on the turn-start provider, even if the live model has the same identity.
-                fork=(
-                    _mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains)
-                    if active_config is compaction.config
-                    else None
-                ),
+                fork=_mid_turn_fork(policy, live_request, prompt_kept=layout.prompt_remains),
                 max_summary_tokens=None if budget_limit is None else max(0, budget_limit - kept_tokens),
                 model=compaction.model,
             )
@@ -712,7 +710,6 @@ async def _summarize(
             request_tokens,
             live_request,
             size_request,
-            active_config=active_config,
             store=store,
             session=session,
             max_summary_tokens=None if policy.limit is None else policy.limit - kept_tokens,
@@ -737,6 +734,8 @@ async def _select_scope_fold_fork(
     run_id: str,
 ) -> SummaryFork | None:
     """Return the warm summary fork when the live history still matches ``basis``, else log the fallback."""
+    if policy.reloaded:
+        return None
     basis_matches = await asyncio.to_thread(
         holds_fold_basis,
         layout.history,
@@ -769,7 +768,6 @@ async def _compact_scope(
     live_request: ModelRequest,
     size_request: Callable[[list[Message]], int],
     *,
-    active_config: Config,
     store: ConversationStore,
     session: ConversationSession,
     max_summary_tokens: int | None,
@@ -787,18 +785,14 @@ async def _compact_scope(
         logger.warning("Mid-turn compaction skipped because the conversation changed", run_id=record.run_id)
         raise ConversationChangedError
     scope = owner_scope(session)
-    fork = (
-        await _select_scope_fold_fork(
-            policy,
-            live_request,
-            layout=layout,
-            basis=basis,
-            scope=scope,
-            session_id=session.session_id,
-            run_id=record.run_id,
-        )
-        if active_config is compaction.config
-        else None
+    fork = await _select_scope_fold_fork(
+        policy,
+        live_request,
+        layout=layout,
+        basis=basis,
+        scope=scope,
+        session_id=session.session_id,
+        run_id=record.run_id,
     )
     fold = _fold(record, layout)
     folded_calls = _folded_calls(fold)
@@ -846,7 +840,7 @@ async def _compact_scope(
                 snapshots=snapshots,
                 summarizer=compaction.load_summarizer(
                     inputs,
-                    config=active_config,
+                    config=policy.config,
                     session_id=session.session_id,
                     scope=scope,
                     focus=focus,

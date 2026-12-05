@@ -50,6 +50,7 @@ class ParticipationGate:
 
     instructions: str = ""
     decider: ParticipationDecider | None = field(default=None, repr=False)
+    is_enabled: Callable[[], bool] | None = field(default=None, repr=False)
     # Runs once a decision approves the reply, before anything that waits on the decision may show it.
     on_approved: Callable[[], Awaitable[None]] | None = field(default=None, repr=False)
     # Whether ``on_approved`` raised: the turn then answers nothing, and its sources stay pending for a retry.

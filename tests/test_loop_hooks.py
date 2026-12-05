@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -22,6 +22,7 @@ from mindroom.ai_runtime import (
 from mindroom.config.ai_policy import AIPolicyConfig
 from mindroom.config.main import Config
 from mindroom.config.participation import ParticipationConfig
+from mindroom.final_delivery import Suppressed, Suppression
 from mindroom.history.mid_turn_compaction import mid_turn_compaction_hook
 from mindroom.history.native_compaction_hook import native_compaction_after_turn_hook
 from mindroom.history.types import HistoryScope
@@ -47,8 +48,11 @@ from mindroom.loop_hooks import HookTurn, agent_loop_hooks, leader_loop_hooks
 from mindroom.mid_turn import MidTurnGate, MidTurnMode
 from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.providers import registry as provider_registry
-from mindroom.reply_turn.locked_turn import DECLINED, participation_silence
+from mindroom.reply_turn.locked_turn import participation_silence
+from mindroom.reply_turn.request import ResponseRequest
 from mindroom.response_lifecycle import QueuedHumanNoticeReservation, _Conversation
+from mindroom.response_runner import _participation_for_request
+from mindroom.response_sources import ResponseSources
 from mindroom.run_storage import RunStorage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning.capture import SkillReviewCapture
@@ -60,7 +64,7 @@ from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from tests.agent_loop.helpers import add, boom, echo, gated, run_loop, run_record, spec, toolkit
 from tests.authorization_helpers import isolated_membership_index
-from tests.conftest import bind_runtime_paths, publish_hook_plugin, test_runtime_paths
+from tests.conftest import bind_runtime_paths, publish_hook_plugin, request_envelope, test_runtime_paths
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.history_helpers import replay_settings
 from tests.teams.squad import team_spec
@@ -119,6 +123,17 @@ def _built_team(model: ScriptedModel) -> BuiltTeam:
     )
 
 
+def _hook_turn(config: Config, paths: RuntimePaths, *, storage: RunStorage | None = None) -> HookTurn:
+    return HookTurn(
+        config=config,
+        runtime_paths=paths,
+        model_name="default",
+        storage=storage,
+        replay_plan=None,
+        prompt_id=None,
+    )
+
+
 def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> None:
     """Both runs share one policy; the leader has no gate, job definitions, tool search, or skill capture.
 
@@ -133,14 +148,7 @@ def test_agent_and_leader_runs_install_their_hooks_in_order(tmp_path: Path) -> N
     )
     model = ScriptedModel([])
     build = _agent_build(model)
-    turn = HookTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, runtime_paths)
 
     agent = agent_loop_hooks(
         build,
@@ -231,14 +239,7 @@ async def test_headless_leader_batch_policy_runs_before_per_call_hooks(tmp_path:
             answer("finished"),
         ],
     )
-    turn = HookTurn(
-        config=config,
-        runtime_paths=paths,
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, paths)
     record = run_record()
     record.failing_tools = {"boom": FailingTool(failures=2), "add": FailingTool(failures=3)}
     messages = [Message(role="user", content="Work on this.")]
@@ -321,14 +322,7 @@ def test_each_run_compacts_as_its_history_scope(tmp_path: Path, monkeypatch: pyt
         session=ConversationSession(session_id="s1", kind="agent", owner_id="general", runs=[stored_run]),
         scope=HistoryScope(kind="agent", scope_id="general"),
     )
-    turn = HookTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        model_name="default",
-        storage=storage,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, runtime_paths, storage=storage)
     team = _built_team(model)
 
     agent_loop_hooks(_agent_build(model), turn)
@@ -364,14 +358,7 @@ async def test_participation_builds_judgment_model_from_live_config(
     )
     model = ScriptedModel([answer("old reply model")])
     build = _agent_build(model)
-    turn = HookTurn(
-        config=config,
-        runtime_paths=paths,
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, paths)
     gate = ParticipationGate()
     live = config.model_copy(deep=True)
     if change == "fallback-id":
@@ -417,12 +404,68 @@ async def test_participation_builds_judgment_model_from_live_config(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", ["none", "principal", "instance"])
+async def test_participation_judges_with_pinned_model_when_live_alias_is_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restriction: str,
+) -> None:
+    """A removed reply alias can still judge under the live principal and instance policy restrictions."""
+    config = Config.model_validate(
+        {
+            "agents": {"general": {"display_name": "General", "participation": {}}},
+            "models": {"default": {"provider": "synthetic", "id": "old", "tags": ["cloud"]}},
+            "ai_policy": {"default": ["cloud"]},
+        },
+    )
+    live = config.model_copy(deep=True)
+    del live.models["default"]
+    if restriction == "principal":
+        live.agents["general"].allow_ai_tags = ["local"]
+    elif restriction == "instance":
+        live.ai_policy = AIPolicyConfig(default=["cloud"], purposes={"judgment": []})
+    judge = ScriptedModel([answer('{"action":"respond","reason":"Can help"}')])
+    adapter = Mock(return_value=judge)
+    monkeypatch.setattr(provider_registry, "_build_adapter", adapter)
+    gate = ParticipationGate()
+    model = ScriptedModel([answer("Pinned reply")])
+    build = _agent_build(model)
+    turn = _hook_turn(config, test_runtime_paths(tmp_path))
+    hooks = agent_loop_hooks(build, turn, participation=gate)
+    with agent_ai_policy_scope(config, "general"), live_config_context(lambda: live):
+        _, record = await run_loop(build.spec, [Message(role="user", content="Need a hand")], hooks=hooks)
+
+    if restriction == "none":
+        [call] = adapter.call_args_list
+        assert call.args[1] is config
+        assert len(judge.requests) == 1
+        assert gate.approved
+        assert record.content == "Pinned reply"
+    else:
+        assert gate.decision == ParticipationDecision(action="error", reason="policy_blocked")
+        adapter.assert_not_called()
+        assert not judge.requests
+        assert not model.requests
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("has_judge", "content"),
+    ("has_judge", "content", "reload_before_hooks"),
     [
-        pytest.param(False, "Need a hand", id="no-judge"),
-        pytest.param(True, "Need a hand", id="configured-judge"),
-        pytest.param(True, "Please check [Inline file attachment omitted] audit.csv", id="unreadable-reference"),
+        pytest.param(False, "Need a hand", False, id="no-judge"),
+        pytest.param(True, "Need a hand", False, id="configured-judge"),
+        pytest.param(
+            True,
+            "Please check [Inline file attachment omitted] audit.csv",
+            False,
+            id="unreadable-reference",
+        ),
+        pytest.param(
+            True,
+            "Please check [Inline file attachment omitted] audit.csv",
+            True,
+            id="reload-before-hooks",
+        ),
     ],
 )
 async def test_reloading_disabled_participation_ends_an_admitted_turn(
@@ -430,33 +473,41 @@ async def test_reloading_disabled_participation_ends_an_admitted_turn(
     *,
     has_judge: bool,
     content: str,
+    reload_before_hooks: bool,
 ) -> None:
     """Opting out stops a pending adaptive turn before either the dedicated or fallback judge runs."""
     config = Config.model_validate({"agents": {"general": {"display_name": "General", "participation": {}}}})
     model = ScriptedModel([answer('{"action":"respond","reason":"Can help"}'), answer("Unsolicited reply")])
     build = _agent_build(model)
-    turn = HookTurn(
-        config=config,
-        runtime_paths=test_runtime_paths(tmp_path),
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
+    current = config
+    paths = test_runtime_paths(tmp_path)
+    envelope = request_envelope(agent_name="general", prompt=content)
+    request = ResponseRequest(
+        thread_history=[],
+        prompt=content,
+        response_envelope=envelope,
+        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+        participation=ParticipationConfig(decline_reaction="👍"),
     )
+    gate = _participation_for_request(request, config, paths, config_provider=lambda: current)
+    assert gate is not None
     judge = AsyncMock(return_value=ParticipationDecision(action="respond", reason="Can help"))
-    gate = ParticipationGate(decider=judge if has_judge else None)
-    hooks = agent_loop_hooks(build, turn, participation=gate)
+    gate.decider = judge if has_judge else None
     reloaded = config.model_copy(deep=True)
     reloaded.agents["general"].participation = ParticipationConfig(enabled=False)
+    if reload_before_hooks:
+        current = reloaded
+    hooks = agent_loop_hooks(build, _hook_turn(current, paths), participation=gate)
+    current = reloaded
 
-    with live_config_context(lambda: reloaded):
+    with live_config_context(lambda: current):
         events, _ = await run_loop(build.spec, [Message(role="user", content=content)], hooks=hooks)
 
     assert events == [LoopEnded(paused=False)]
     assert gate.decision == ParticipationDecision(action="error", reason="participation_disabled")
     assert gate.is_silent
     assert not gate.is_declined
-    assert participation_silence(gate) != DECLINED
+    assert participation_silence(gate).ending == Suppressed(Suppression.PARTICIPATION_FAILED)
     judge.assert_not_awaited()
     assert not model.requests
 
@@ -484,14 +535,7 @@ async def test_delegated_child_keeps_owner_steer_for_parent_batch(tmp_path: Path
         runtime_paths,
     )
     model = ScriptedModel([])
-    turn = HookTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, runtime_paths)
     build = _agent_build(model)
     child_build = replace(build, tool_jobs=JobActor(name="general", team=False, depth=1, tools={}))
     parent = agent_loop_hooks(build, turn, steering=True)
@@ -545,14 +589,7 @@ async def test_a_childs_pause_notice_leaves_the_owner_its_cannot_wait(tmp_path: 
         runtime_paths,
     )
     model = ScriptedModel([])
-    turn = HookTurn(
-        config=config,
-        runtime_paths=runtime_paths,
-        model_name="default",
-        storage=None,
-        replay_plan=None,
-        prompt_id=None,
-    )
+    turn = _hook_turn(config, runtime_paths)
     build = _agent_build(model)
     parent = agent_loop_hooks(build, turn, steering=True)
     child = agent_loop_hooks(replace(build, tool_jobs=JobActor(name="general", team=False, depth=1, tools={})), turn)

@@ -23,20 +23,16 @@ if TYPE_CHECKING:
     from mindroom.judgment.answers import JudgmentResult
     from mindroom.judgment.state import JudgmentRequest
 
-__all__ = ["create_participation_decider"]
+__all__ = ["create_participation_decider", "live_participation_settings"]
 
 
-def _participation_result(
-    backend: JudgmentConfig,
-    request: JudgmentRequest,
-    result: JudgmentResult[bool],
-) -> ParticipationDecision | str:
-    if result.decision is None:
-        return request.incomplete_reason or result.failure or "abstained"
-    return ParticipationDecision(
-        action="respond" if result.decision else "stay_silent",
-        reason=f"judgment_backend={backend.provider};decision={result.decision}",
-    )
+def live_participation_settings(
+    participation: ParticipationConfig,
+    config: Config,
+    agent_name: str,
+) -> ParticipationConfig | None:
+    """Resolve an admitted turn's adaptive settings, preserving synthetic agents' explicit settings."""
+    return live_participation(config, agent_name) if agent_name in config.agents else participation
 
 
 def create_participation_decider(
@@ -65,11 +61,9 @@ def create_participation_decider(
                 question_id=PARTICIPATION_QUESTION.id,
                 threshold=settings.threshold,
             )
-        if evaluate is None:
-            return None
         # The judge knows the agent's name, so a message naming it reads as addressed to it.
         instructions = f"The assistant is {current_config.entity_display_name(agent_name)}. {settings.instructions}"
-        return backend, evaluate, instructions.strip()
+        return (backend, evaluate, instructions.strip()) if evaluate is not None else None
 
     initial = bind(config, participation) if config_provider is None else None
     if config_provider is None and initial is None:
@@ -82,9 +76,7 @@ def create_participation_decider(
         judge = initial
         if config_provider is not None:
             current_config = config_provider()
-            settings = (
-                live_participation(current_config, agent_name) if agent_name in current_config.agents else participation
-            )
+            settings = live_participation_settings(participation, current_config, agent_name)
             if settings is None:
                 return ParticipationDecision(action="error", reason="participation_disabled")
             judge = bind(current_config, settings)
@@ -102,10 +94,16 @@ def create_participation_decider(
             max_context_messages=len(messages) - 1,
             agent_ids=agents,
         )
+        if request is None:
+            return "essential_input_redacted"
+        result = await evaluate(request)
         return (
-            "essential_input_redacted"
-            if request is None
-            else _participation_result(backend, request, await evaluate(request))
+            ParticipationDecision(
+                action="respond" if result.decision else "stay_silent",
+                reason=f"judgment_backend={backend.provider};decision={result.decision}",
+            )
+            if result.decision is not None
+            else request.incomplete_reason or result.failure or "abstained"
         )
 
     return decide

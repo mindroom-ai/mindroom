@@ -236,6 +236,9 @@ def _run_local_hook(
 
 def _reloaded_compaction_config(config: Config, change: str) -> Config:
     reloaded = config.model_copy(deep=True)
+    if change == "remove-alias":
+        del reloaded.models["local"]
+        return reloaded
     if change in {"replace-without-window", "inherit-runtime-window"}:
         reloaded.models["local"].context_window = None
     else:
@@ -245,9 +248,7 @@ def _reloaded_compaction_config(config: Config, change: str) -> Config:
     if change not in {"explicit-window", "inherit-runtime-window"}:
         reloaded.models["local"].id = "new-primary"
     reloaded.models["backup"].id = "new-backup"
-    if change == "remove-alias":
-        del reloaded.models["local"]
-    if change in {"disable", "remove-alias"}:
+    if change == "disable":
         reloaded.defaults.compaction = CompactionConfig(enabled=False, reserve_tokens=500)
     if change == "ad-hoc-team":
         reloaded.models["emergency"] = ModelConfig(provider="openai", id="team-backup", context_window=48_000)
@@ -411,10 +412,10 @@ def test_mid_turn_reload_preserves_unknown_reply_window(tmp_path: Path) -> None:
     reloaded.models["summary"].context_window = 16_000
 
     with live_config_context(lambda: reloaded):
-        active, policy = compaction.resolve_live_policy()
+        policy = compaction.resolve_live_policy()
 
-    assert active is reloaded
     assert policy is not None
+    assert policy.config is reloaded
     plan = policy.inputs.execution_plan
     assert plan.active_context_window is None
     assert plan.replay_window_tokens == 32_000

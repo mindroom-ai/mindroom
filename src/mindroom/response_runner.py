@@ -78,7 +78,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.mid_turn_judgment import create_mid_turn_gate
 from mindroom.orchestration.runtime import log_cancelled_response
 from mindroom.participation import ParticipationGate
-from mindroom.participation_judgment import create_participation_decider
+from mindroom.participation_judgment import create_participation_decider, live_participation_settings
 from mindroom.post_response_effects import ResponseOutcome
 from mindroom.providers import registry as provider_registry
 from mindroom.reply_presentation import AGENT_PLACEHOLDER, TEAM_PLACEHOLDER, Presentation, Segment
@@ -316,20 +316,26 @@ def _participation_for_request(
     config_provider: Callable[[], Config] | None = None,
 ) -> ParticipationGate | None:
     """Own one participation decision from locked preparation through delivery."""
-    if request.participation is None:
+    initial_participation = request.participation
+    if initial_participation is None:
         return None
+    agent_name = request.response_envelope.agent_name
     gate = ParticipationGate(
-        instructions=request.participation.instructions,
+        instructions=initial_participation.instructions,
         on_approved=request.on_participation_approved,
     )
+    if config_provider is not None:
+        gate.is_enabled = lambda: (
+            live_participation_settings(initial_participation, config_provider(), agent_name) is not None
+        )
     if request.existing_event_id is not None:
         gate.approve_existing_response()
     else:
         gate.decider = create_participation_decider(
-            request.participation,
+            initial_participation,
             config,
             runtime_paths,
-            agent_name=request.response_envelope.agent_name,
+            agent_name=agent_name,
             config_provider=config_provider,
         )
     return gate

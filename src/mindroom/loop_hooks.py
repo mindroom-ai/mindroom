@@ -27,9 +27,14 @@ from mindroom import ai_runtime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
 from mindroom.agent_loop.output_limit import output_limit_policy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
-from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
+from mindroom.ai_policy import (
+    AIPolicyScope,
+    allowed_tags,
+    rebind_ai_policy_scope,
+    refresh_active_ai_policy_scope,
+    restricted_ai_policy_scope,
+)
 from mindroom.approval.receipt import approval_receipt_hook
-from mindroom.config.judgment_resolution import participation as live_participation
 from mindroom.custom_tools.read_tool_output import READ_TOOL_OUTPUT_NAME
 from mindroom.delegation.lifecycle import (
     child_steering_before_request_hook,
@@ -276,34 +281,32 @@ def _loop_hooks(
     if job_definitions is not None:
         before_request.append(job_definitions_hook(job_definitions))
     if participation is not None:
-        # The decider covers reloads before loop construction; this check also stops fallback-only decisions.
-        def participation_enabled() -> bool:
-            config = live_runtime_config() or turn.config
-            return (
-                config is turn.config
-                or scope.scope_id not in config.agents
-                or live_participation(config, scope.scope_id) is not None
-            )
 
         async def judgment_model() -> ModelProvider:
             config = live_runtime_config() or turn.config
+            has_live_model = turn.model_name in config.models
             # An unchanged primary can still reference fallback models whose definitions changed.
-            reloaded = config is not turn.config and turn.model_name in config.models
+            reloaded = config is not turn.config and has_live_model
             with refresh_active_ai_policy_scope(config):
                 if not reloaded and not config.ai_policy and restricted_ai_policy_scope() is None:
                     return model
-                return await asyncio.to_thread(
-                    provider_registry.build_model_provider,
-                    config,
-                    turn.runtime_paths,
-                    turn.model_name,
-                    execution_identity=turn.execution_identity,
-                    purpose="judgment",
+                # A removed alias needs its saved route, but that config must not bypass live instance policy.
+                live_scope = (
+                    AIPolicyScope(allowed_tags(config.ai_policy, "judgment"), label="live judgment policy")
+                    if not has_live_model and config.ai_policy
+                    else None
                 )
+                with rebind_ai_policy_scope(live_scope):
+                    return await asyncio.to_thread(
+                        provider_registry.build_model_provider,
+                        config if has_live_model else turn.config,
+                        turn.runtime_paths,
+                        turn.model_name,
+                        execution_identity=turn.execution_identity,
+                        purpose="judgment",
+                    )
 
-        before_request.append(
-            participation_hook(participation, model, judgment_model=judgment_model, is_enabled=participation_enabled),
-        )
+        before_request.append(participation_hook(participation, model, judgment_model=judgment_model))
     before_request.append(approval_receipt_hook)
     before_request.append(_prune_in_turn_tool_images_hook(model))
     before_request.extend(before_compaction)
