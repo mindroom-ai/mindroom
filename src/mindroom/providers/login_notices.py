@@ -15,9 +15,10 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FallbackLoginNotice",
-    "claim_disconnected_notice",
     "connections_model_accounts_url",
+    "disconnected_notice_sent",
     "format_fallback_login_notice",
+    "mark_disconnected_notice_sent",
     "reset_disconnected_notice",
 ]
 
@@ -38,13 +39,14 @@ class FallbackLoginNotice:
         return cls(provider, selected.model_name) if provider is not None else None
 
 
-def claim_disconnected_notice(storage_root: Path, user_id: str, provider: str) -> bool:
-    """Claim this account's first notice for the current disconnected episode."""
-    key = (storage_root, user_id, provider)
-    if key in _notified:
-        return False
-    _notified.add(key)
-    return True
+def disconnected_notice_sent(storage_root: Path, user_id: str, provider: str) -> bool:
+    """Check whether this account has been notified in the current disconnected episode."""
+    return (storage_root, user_id, provider) in _notified
+
+
+def mark_disconnected_notice_sent(storage_root: Path, user_id: str, provider: str) -> None:
+    """Suppress more notices for this account after a successful send."""
+    _notified.add((storage_root, user_id, provider))
 
 
 def reset_disconnected_notice(storage_root: Path, user_id: str, provider: str) -> None:

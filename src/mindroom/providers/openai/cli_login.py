@@ -39,14 +39,14 @@ def post_token_refresh(
     *,
     service: str,
     error: type[CliLoginError],
-    refused: Callable[[httpx.Response], str],
+    refused: Callable[[httpx.Response], CliLoginError],
     json_body: Mapping[str, str] | None = None,
     form_body: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Post a refresh to ``url``, as JSON or as a form, and return the refreshed token fields it answers with.
 
-    Raises ``error``, naming ``service``, when the request fails or its answer is no JSON object, and with the
-    message ``refused`` writes when the login server refuses the refresh.
+    Raises ``error``, naming ``service``, when the request fails or its answer is no JSON object, and raises the
+    error ``refused`` builds from an unsuccessful HTTP response.
     """
     try:
         response = httpx.post(url, json=json_body, data=form_body, timeout=10)
@@ -55,7 +55,7 @@ def post_token_refresh(
         raise error(msg) from exc
 
     if not response.is_success:
-        raise error(refused(response), status_code=response.status_code) from None
+        raise refused(response) from None
 
     try:
         refreshed = response.json()

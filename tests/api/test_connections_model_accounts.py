@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import httpx
 import jwt
@@ -13,9 +14,10 @@ from mindroom.api import main
 from mindroom.config.main import Config
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides, complete
-from mindroom.providers.login_notices import claim_disconnected_notice
+from mindroom.providers.login_notices import disconnected_notice_sent, mark_disconnected_notice_sent
 from mindroom.providers.openai.codex_auth import user_codex_home, write_codex_auth
 from mindroom.providers.openai.codex_login import CODEX_LOGINS
+from mindroom.providers.pipeline import fallback
 from mindroom.providers.registry import build_model_provider
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from tests.api.conftest import (
@@ -107,8 +109,8 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
     write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens})
     auth_file = home / "auth.json"
     original = auth_file.read_bytes()
-    assert claim_disconnected_notice(root, _ALICE, "codex")
-    assert claim_disconnected_notice(root, _BOB, "codex")
+    mark_disconnected_notice_sent(root, _ALICE, "codex")
+    mark_disconnected_notice_sent(root, _BOB, "codex")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
 
         async def read(user: str) -> dict[str, object]:
@@ -143,24 +145,35 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
             assert (bob["connected"], bob["challenge"]) == (False, None)
             assert (await mutate("disconnect", "bob")).status_code == 204
             assert (await read("alice"))["challenge"] == challenge
-            assert not claim_disconnected_notice(root, _ALICE, "codex")
+            assert disconnected_notice_sent(root, _ALICE, "codex")
             assert (await mutate("cancel", "alice")).status_code == 204
             preserved = await read("alice")
             assert (preserved["connected"], preserved["challenge"]) == (True, None)
             assert auth_file.read_bytes() == original
             assert (await mutate("disconnect", "alicealias")).status_code == 204
             assert not (home / "auth.json").exists()
-            assert claim_disconnected_notice(root, _ALICE, "codex")
+            assert not disconnected_notice_sent(root, _ALICE, "codex")
         finally:
             await CODEX_LOGINS.close_all()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [400, 401, 503, httpx.ReadTimeout, httpx.ConnectError])
+@pytest.mark.parametrize(
+    ("failure", "rejected"),
+    [
+        pytest.param(httpx.Response(400, json={"error": "invalid_grant"}), True, id="invalid-grant"),
+        pytest.param(httpx.Response(400, json={"error": "invalid_request"}), False, id="invalid-request"),
+        pytest.param(httpx.Response(401), True, id="unauthorized"),
+        pytest.param(httpx.Response(503), False, id="unavailable"),
+        pytest.param(httpx.ReadTimeout, False, id="timeout"),
+        pytest.param(httpx.ConnectError, False, id="connect-error"),
+    ],
+)
 async def test_portal_distinguishes_rejected_login_from_refresh_outage(
     portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
     monkeypatch: pytest.MonkeyPatch,
-    failure: int | type[httpx.HTTPError],
+    failure: httpx.Response | type[httpx.HTTPError],
+    rejected: bool,
 ) -> None:
     paths, headers = portal
     config = Config.model_validate(
@@ -185,12 +198,13 @@ async def test_portal_distinguishes_rejected_login_from_refresh_outage(
     auth_file = home / "auth.json"
     original = auth_file.read_bytes()
 
-    def refresh(*_args: object, **_kwargs: object) -> httpx.Response:
-        if isinstance(failure, int):
-            return httpx.Response(failure, json={"error": "refresh failure"})
-        msg = "refresh transport error"
-        raise failure(msg)
-
+    # Every case must attempt the primary, even if another case left this account on cooldown.
+    monkeypatch.setattr(fallback, "_COOLDOWN_UNTIL", {})
+    refresh = (
+        Mock(return_value=failure)
+        if isinstance(failure, httpx.Response)
+        else Mock(side_effect=failure("refresh transport error"))
+    )
     monkeypatch.setattr(httpx, "post", refresh)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
 
@@ -210,7 +224,8 @@ async def test_portal_distinguishes_rejected_login_from_refresh_outage(
             ),
         )
         assert turn.message.meta.fallback_model == "backup"
-        if failure in (400, 401):
+        refresh.assert_called_once()
+        if rejected:
             assert not await connected()
             assert not auth_file.exists()
         else:

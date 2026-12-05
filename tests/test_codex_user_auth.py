@@ -17,13 +17,14 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
-from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed
+from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.providers import registry
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
+    borrow_user_codex_key,
     codex_login_status,
     delete_codex_auth,
     user_codex_home,
@@ -95,6 +96,45 @@ def test_user_auth_is_private_and_status_does_not_refresh(tmp_path: Path, monkey
     assert delete_codex_auth(home)
     assert not delete_codex_auth(home)
     assert not codex_login_status(codex_home=home).signed_in
+
+
+@pytest.mark.parametrize(
+    ("response", "rejected"),
+    [
+        pytest.param(httpx.Response(400, json={"error": "invalid_request"}), False, id="invalid-request"),
+        pytest.param(httpx.Response(400, text="invalid_grant"), False, id="non-json"),
+        pytest.param(httpx.Response(400, json={"error": "invalid_grant"}), True, id="invalid-grant"),
+        pytest.param(httpx.Response(400, json={"error": {"code": "refresh_token_reused"}}), True, id="nested-code"),
+        pytest.param(httpx.Response(400, json={"error_code": "refresh_token_expired"}), True, id="error-code"),
+        pytest.param(httpx.Response(400, json={"code": "token_revoked"}), True, id="code"),
+        pytest.param(httpx.Response(401), True, id="unauthorized"),
+        pytest.param(httpx.Response(503, json={"error": "invalid_grant"}), False, id="unavailable"),
+    ],
+)
+def test_user_refresh_only_forgets_a_definitively_rejected_login(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    response: httpx.Response,
+    rejected: bool,
+) -> None:
+    home = user_codex_home(tmp_path, _ALICE)
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 1}), "refresh_token": "saved"}},
+    )
+    auth_path = home / "auth.json"
+    saved = auth_path.read_bytes()
+    monkeypatch.setattr(httpx, "post", Mock(return_value=response))
+
+    with pytest.raises(AuthenticationFailed if rejected else ProviderUnavailable) as error:
+        borrow_user_codex_key(str(home))
+
+    if rejected:
+        assert error.value.code == PROVIDER_LOGIN_REQUIRED
+        assert not auth_path.exists()
+    else:
+        assert error.value.code != PROVIDER_LOGIN_REQUIRED
+        assert auth_path.read_bytes() == saved
 
 
 @pytest.mark.asyncio

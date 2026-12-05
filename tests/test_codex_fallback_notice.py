@@ -24,12 +24,17 @@ from mindroom.llm.errors import ProviderError, RateLimited
 from mindroom.llm.provider import ModelRequest, ModelSelected
 from mindroom.message_target import MessageTarget
 from mindroom.participation import ParticipationDecision
-from mindroom.providers.login_notices import claim_disconnected_notice, reset_disconnected_notice
+from mindroom.providers.login_notices import (
+    disconnected_notice_sent,
+    mark_disconnected_notice_sent,
+    reset_disconnected_notice,
+)
 from mindroom.providers.openai.codex_auth import login_required_error
 from mindroom.providers.pipeline.fallback import ChainModel, fallback_stream
 from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_lifecycle import SpanOutcome
 from mindroom.response_sources import Owned
+from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ShutdownBudget
 from mindroom.turn_origin import TurnIntent
 from tests.bot_helpers import (
     _configured_team_test_config,
@@ -89,11 +94,12 @@ async def test_pipeline_marks_login_failover_only(login_required: bool) -> None:
 
 def test_disconnected_episode_and_terminal_copy(tmp_path: Path) -> None:
     for user in ("@alice:localhost", "@bob:localhost"):
-        assert claim_disconnected_notice(tmp_path, user, "codex")
-        assert not claim_disconnected_notice(tmp_path, user, "codex")
+        assert not disconnected_notice_sent(tmp_path, user, "codex")
+        mark_disconnected_notice_sent(tmp_path, user, "codex")
+        assert disconnected_notice_sent(tmp_path, user, "codex")
     reset_disconnected_notice(tmp_path, "@alice:localhost", "codex")
-    assert claim_disconnected_notice(tmp_path, "@alice:localhost", "codex")
-    assert not claim_disconnected_notice(tmp_path, "@bob:localhost", "codex")
+    assert not disconnected_notice_sent(tmp_path, "@alice:localhost", "codex")
+    assert disconnected_notice_sent(tmp_path, "@bob:localhost", "codex")
     error = login_required_error()
     info = describe_reply_error(error)
     assert (info.title, info.summary) == (
@@ -171,6 +177,7 @@ async def test_notice_is_detached_from_reply_settlement(
     assert bot.client is not None
     target = _target()
     started, stopped = asyncio.Event(), asyncio.Event()
+    blocked: asyncio.Future[None] = asyncio.Future()
     event_ids = count()
 
     async def room_send(**kwargs: Any) -> nio.RoomSendResponse:  # noqa: ANN401
@@ -180,12 +187,17 @@ async def test_notice_is_detached_from_reply_settlement(
                 if fail:
                     msg = "notice transport failed"
                     raise OSError(msg)
-                await asyncio.Future()
+                await blocked
             finally:
                 stopped.set()
         return nio.RoomSendResponse(event_id=f"$response-{next(event_ids)}", room_id=kwargs["room_id"])
 
     bot.client.room_send.side_effect = room_send
+
+    async def close_client() -> None:
+        assert stopped.is_set(), "the notice must stop before its Matrix client closes"
+
+    bot.client.close.side_effect = close_client
     install_model_providers(monkeypatch, {"default": _model(login_required_error())})
     with (
         patch.object(
@@ -203,12 +215,20 @@ async def test_notice_is_detached_from_reply_settlement(
             await started.wait()
         after.assert_awaited_once()
         assert not runner.lifecycle_coordinator.is_conversation_busy(target.room_id, target.resolved_thread_id)
-        if not fail:
-            assert await wait_for_background_tasks(0, owner=runner.deps.runtime)
-            assert not await wait_for_background_tasks(0)
-        else:
-            assert await wait_for_background_tasks(2)
-        assert stopped.is_set()
+        try:
+            if fail:
+                assert await wait_for_background_tasks(2, owner=runner.deps.runtime)
+            else:
+                bot._sync_shutdown_budget = ShutdownBudget.start(0)
+                await bot.stop(shutdown_intent=CONFIG_RELOAD_SHUTDOWN)
+                bot.client.close.assert_awaited_once()
+            assert stopped.is_set()
+        finally:
+            if not stopped.is_set():
+                blocked.cancel()
+                await wait_for_background_tasks(2)
+
+    assert not disconnected_notice_sent(runner.deps.runtime_paths.storage_root, "@user:localhost", "codex")
 
     store = runner.deps.replies.store
     reply = await store.replies.for_sources(("$event",))

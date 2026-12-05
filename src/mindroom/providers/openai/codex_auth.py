@@ -47,10 +47,24 @@ _CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 _CODEX_REFRESH_SKEW_SECONDS = 30
 _CODEX_INSTALLATION_ID_HEADER = "x-codex-installation-id"
 _CODEX_WINDOW_ID_HEADER = "x-codex-window-id"
+_REJECTED_REFRESH_CODES = frozenset(
+    {
+        "invalid_grant",
+        "invalid_refresh_token",
+        "refresh_token_expired",
+        "refresh_token_reused",
+        "refresh_token_invalidated",
+        "token_revoked",
+    },
+)
 
 
 class CodexAuthError(CliLoginError):
     """Raised when the local Codex CLI OAuth state cannot provide a usable token."""
+
+
+class _CodexRefreshRejectedError(CodexAuthError):
+    """The token endpoint definitively rejected the saved refresh grant."""
 
 
 def user_codex_scope_key(user_id: str) -> str:
@@ -191,7 +205,7 @@ def _refresh_codex_auth(auth_path: Path, user_scoped: bool) -> tuple[str, str | 
         if not user_scoped:
             raise
         # The refresh lock still owns this exact login. An outage must never delete it.
-        if error.status_code in {400, 401}:
+        if isinstance(error, _CodexRefreshRejectedError):
             auth_path.unlink()
             raise login_required_error() from None
         raise _user_refresh_unavailable() from None
@@ -296,25 +310,35 @@ def _refresh_codex_tokens(refresh_token: str) -> dict[str, Any]:
         _CODEX_REFRESH_URL,
         service="Codex",
         error=CodexAuthError,
-        refused=_refused_refresh_message,
+        refused=_refused_refresh,
         json_body={"client_id": _CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": refresh_token},
     )
 
 
-def _refused_refresh_message(response: httpx.Response) -> str:
-    error_code = _refresh_error_code(response.text)
-    if error_code in {"refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated"}:
-        return f"Codex refresh token is no longer valid ({error_code}). Run `codex login` again."
-    return f"Codex token refresh failed (HTTP {response.status_code}): {response.text}"
+def _refused_refresh(response: httpx.Response) -> CodexAuthError:
+    status = response.status_code
+    if status in {400, 401} and (code := _rejected_refresh_code(response.text)) is not None:
+        message = f"Codex refresh token is no longer valid ({code}). Run `codex login` again."
+        return _CodexRefreshRejectedError(message, status_code=status)
+    error = _CodexRefreshRejectedError if status == 401 else CodexAuthError
+    return error(f"Codex token refresh failed (HTTP {status}): {response.text}", status_code=status)
 
 
-def _refresh_error_code(error_body: str) -> str | None:
+def _rejected_refresh_code(error_body: str) -> str | None:
+    """Recognize a rejected grant in either a flat OAuth or a nested Codex error."""
     try:
-        error = json.loads(error_body)
-    except json.JSONDecodeError:
+        body = json.loads(error_body)
+    except (ValueError, RecursionError):
         return None
-    code = error.get("error") if isinstance(error, dict) else None
-    return code if isinstance(code, str) else None
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    if isinstance(error, dict):
+        error = error.get("code")
+    for value in (error, body.get("error_code"), body.get("code")):
+        if isinstance(value, str) and (code := value.casefold()) in _REJECTED_REFRESH_CODES:
+            return code
+    return None
 
 
 def _update_tokens(tokens: dict[str, Any], refreshed: dict[str, Any]) -> None:

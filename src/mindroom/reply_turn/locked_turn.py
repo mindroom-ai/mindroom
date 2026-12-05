@@ -45,9 +45,10 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.memory import store_conversation_memory
 from mindroom.orchestration.runtime import classify_cancel_source, current_task_is_process_shutdown
 from mindroom.providers.login_notices import (
-    claim_disconnected_notice,
     connections_model_accounts_url,
+    disconnected_notice_sent,
     format_fallback_login_notice,
+    mark_disconnected_notice_sent,
 )
 from mindroom.reply_scope import current_span, release_decision, suppress_decision
 from mindroom.reply_turn.request import (
@@ -588,7 +589,7 @@ class LockedTurns:
         target: MessageTarget,
         outcome: FinalDeliveryOutcome,
     ) -> None:
-        """After settlement, send at most one best-effort notice for an interactive foreground reply."""
+        """After settlement, send a best-effort notice if this foreground user hasn't been notified."""
         notice = outcome.login_fallback
         if (
             notice is None
@@ -601,12 +602,12 @@ class LockedTurns:
 
         async def send() -> None:
             config, paths = self.deps.runtime.config, self.deps.runtime_paths
-            owner = canonical_human_requester_id(request.user_id, config, paths)
-            if owner is None or not claim_disconnected_notice(paths.storage_root, owner, notice.provider):
+            requester = canonical_human_requester_id(request.user_id, config, paths)
+            if requester is None or disconnected_notice_sent(paths.storage_root, requester, notice.provider):
                 return
             label, _ = model_error_labels(model_payload(config, notice.fallback_model))
             async with asyncio.timeout(5):
-                await self.deps.delivery_gateway.send_text(
+                event_id = await self.deps.delivery_gateway.send_text(
                     SendTextRequest(
                         target,
                         format_fallback_login_notice(
@@ -619,9 +620,18 @@ class LockedTurns:
                         extra_content={"msgtype": "m.notice"},
                     ),
                 )
+            # Concurrent first replies can race, but a failed or cancelled send must not suppress the next notice.
+            if event_id is not None:
+                mark_disconnected_notice_sent(paths.storage_root, requester, notice.provider)
 
-        # Neither a reply nor the bot's reload drain waits for this optional send. It owns no reply context.
-        create_background_task(send(), name="fallback_login_notice", context=Context(), log_exceptions=False)
+        # Detached from the reply, but the bot still drains this send before closing its Matrix client.
+        create_background_task(
+            send(),
+            name="fallback_login_notice",
+            owner=self.deps.runtime,
+            context=Context(),
+            log_exceptions=False,
+        )
 
     @asynccontextmanager
     async def _live_turn(self, turn_id: str) -> AsyncIterator[None]:
