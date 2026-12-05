@@ -819,6 +819,7 @@ def ax_receipt_bridge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[DesktopBridge, MacAccessibilityBackend, _BatchedMacServices]]:
     """Run bridge actions against fake AX and inert OS guards."""
+    monkeypatch.setattr("mindroom.desktop.bridge.missing_macos_desktop_permissions", lambda: ())
     monkeypatch.setattr("mindroom.desktop.os_safety.is_macos_screen_locked", lambda: False)
     monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace(screenshot=Mock()))
     backend, services, _ = _batched_backend()

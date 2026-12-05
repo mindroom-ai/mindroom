@@ -887,6 +887,7 @@ async def test_escape_stops_background_pointer_input_at_safe_boundaries(
 @pytest.mark.asyncio
 async def test_escape_releases_fallback_click_modifier(monkeypatch: pytest.MonkeyPatch) -> None:
     """The next click is skipped but a synthetic modifier cannot stay held."""
+    monkeypatch.setattr("mindroom.desktop.provider.sys.platform", "linux")
     provider, mouse, _ = _provider()
     monkeypatch.setattr(mouse, "keyDown", lambda key: mouse.calls.append(("held", key)), raising=False)
     monkeypatch.setattr(mouse, "keyUp", lambda key: mouse.calls.append(("released", key)), raising=False)
@@ -951,10 +952,14 @@ def test_macos_background_pointer_input_succeeds_when_occluded_and_stops_when_wi
     # Disappearing mid-drag raises AccessibilityActionOutcomeUnknownError and releases LeftMouseUp.
     if action == "drag":
         state.pid_posted.clear()
-        state.checks, state.drop_after = 0, 5
+        state.checks, state.drop_after = 0, 6
         with pytest.raises(AccessibilityActionOutcomeUnknownError, match="outcome may be partial"):
             act()
-        assert state.pid_posted[-1][1]["kind"] == quartz.kCGEventLeftMouseUp
+        assert [event["kind"] for _, event in state.pid_posted[-2:]] == [
+            quartz.kCGEventLeftMouseDown,
+            quartz.kCGEventLeftMouseUp,
+        ]
+        assert state.pid_posted[-1][1]["point"] == _normalized_point(accessibility.window, x=0, y=0)
 
 
 def test_macos_keypress_routes_app_to_background_and_primary_screen_to_pyautogui(
