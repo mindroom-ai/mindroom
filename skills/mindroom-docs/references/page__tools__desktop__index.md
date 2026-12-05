@@ -347,14 +347,16 @@ With `return_attachment=true`, `screenshot` also returns an `att_*` handle that 
 - `click`, `double_click`, `hover`, and `drag` use coordinates from `0` to `1000` inside the app window, not raw screen pixels, and `scroll` scrolls a bounded number of pages.
 - `type_text` types up to 2,000 characters; line breaks and tabs need an element target, otherwise send Enter or Tab with `keypress`.
 - `keypress` supports navigation keys, shift plus navigation, command or ctrl plus a, c, x, v, z, or f, command or ctrl plus shift plus z, and Cmd+S.
-  App-switching, quit, launch, and address-bar shortcuts are rejected because they could reach apps outside the allowlist.
+  Cmd+L is allowed subject to the same window, focus, and secure-input checks as other app-targeted chords.
+  App-switching, quit, and launch shortcuts are rejected because they could reach apps outside the allowlist.
 
 Pass `observation="tree"` to skip the screenshot when semantic state is enough, `observation="screenshot"` to omit the element list, or `observation="none"` on intermediate `desktop_control` actions (reusing `state_id`) to skip follow-up capture altogether; `action="screenshot"` defaults to `observation="screenshot"` and other app actions default to `both`. On `desktop_control` actions that capture a follow-up observation, optional `settle_ms` (`0`–`2000`) waits after input before taking the fresh observation. If the paired desktop helper is an older version without `observation="none"` or `settle_ms`, MindRoom transparently downgrades those optimization flags with a non-fatal notice rather than failing the action; `desktop_read(action="status")` reports `bridge.version`, `observation_modes`, and `max_settle_ms`.
 
 Element references expire after 120 seconds or when the app's window or target element changes; when the bridge reports stale state, observe again instead of reusing the old reference or coordinate.
 Coordinate input, typing without an element, `scroll`, and `keypress` need a fresh, complete, stable observation, so let the UI settle and observe again first.
 On macOS, app-targeted background pointer and keyboard input are delivered directly to the validated app window even when occluded, failing if the window disappears or changes geometry mid-action (element-targeted typing also checks element focus inside that app); the `primary-screen` target still posts global pointer and keyboard input to whatever window covers the point or has foreground focus.
-Background multi-click and modifier-click report an unverified effect (`action_outcome: unknown`) and stop a batch at that step. Inspect the single action's follow-up observation if available, or call `get_app_state`, rather than repeating the click automatically.
+Background multi-click and modifier-click report an unverified effect (`action_outcome: unknown`) and stop a batch at that step.
+Inspect the single action's follow-up observation if available, or call `get_app_state`, rather than repeating the click automatically.
 Windows on secondary displays are supported when the window lies on one display; move a window that spans displays fully onto one.
 
 ## Read-Only Folders
