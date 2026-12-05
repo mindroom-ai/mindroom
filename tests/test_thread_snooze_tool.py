@@ -268,7 +268,7 @@ async def test_unsnooze_thread_keeps_a_snooze_set_again_meanwhile(tmp_path: Path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content", [None, {"until": "malformed"}])
 async def test_unsnooze_thread_on_a_thread_that_is_not_snoozed(tmp_path: Path, content: dict[str, str] | None) -> None:
-    """An absent or malformed snooze needs no state write, but a stale wake entry is dropped."""
+    """An absent or malformed snooze needs no write and must not clear a concurrent wake entry."""
     orchestrator = MagicMock()
     context = _context(tmp_path, orchestrator=orchestrator)
 
@@ -283,7 +283,7 @@ async def test_unsnooze_thread_on_a_thread_that_is_not_snoozed(tmp_path: Path, c
     assert payload["snoozed"] is False
     assert payload["already_unsnoozed"] is True
     mock_remove.assert_not_awaited()
-    orchestrator.thread_snooze.unsnoozed.assert_called_once_with(ROOM_ID, THREAD_ID)
+    orchestrator.thread_snooze.unsnoozed.assert_not_called()
 
 
 @pytest.mark.asyncio

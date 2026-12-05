@@ -141,8 +141,6 @@ class ThreadSnoozeTools(Toolkit):
             content = await get_thread_tag_content(context.client, context.room_id, thread_id, SNOOZED_THREAD_TAG)
             record = parse_thread_tag_record(SNOOZED_THREAD_TAG, content) if content is not None else None
             if record is None:
-                if context.orchestrator is not None:
-                    context.orchestrator.thread_snooze.unsnoozed(context.room_id, thread_id)
                 return self._payload(
                     "ok",
                     action="unsnooze",
