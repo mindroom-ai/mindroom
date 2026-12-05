@@ -28,11 +28,14 @@ def test_call_accepts_json_object() -> None:
     assert _read_call_arguments(args) == {"a": 1, "b": 2}
 
 
-@pytest.mark.parametrize("selector", [["serper"], ["--toolkit", "serper"], ["serper", "--toolkit", "serper"]])
-def test_list_sends_one_toolkit_filter(selector, capsys, monkeypatch) -> None:
+@pytest.mark.parametrize("selector", [[], ["serper"], ["--toolkit", "serper"], ["serper", "--toolkit", "serper"]])
+def test_list_omits_toolkit_unless_requested(selector, capsys, monkeypatch) -> None:
     class Client:
         def operation(self, payload: dict[str, object]) -> dict[str, object]:
-            assert payload == {"operation": "tools.list", "toolkit": "serper", "cursor": "1", "limit": 2}
+            expected = {"operation": "tools.list", "cursor": "1", "limit": 2}
+            if selector:
+                expected["toolkit"] = "serper"
+            assert payload == expected
             return {"items": [], "next_cursor": None}
 
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
@@ -43,6 +46,16 @@ def test_list_sends_one_toolkit_filter(selector, capsys, monkeypatch) -> None:
 def test_list_refuses_conflicting_toolkit_filters(capsys) -> None:
     assert main(["tools", "list", "desktop", "--toolkit", "serper"]) == 2
     assert "positional TOOLKIT and --toolkit must match" in capsys.readouterr().err
+
+
+def test_describe_sends_no_singleton_requirement(monkeypatch) -> None:
+    class Client:
+        def operation(self, payload: dict[str, object]) -> dict[str, object]:
+            assert payload == {"operation": "tools.describe", "toolkit": "serper"}
+            return {"toolkit": "serper", "functions": []}
+
+    monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
+    assert main(["tools", "describe", "serper"]) == 0
 
 
 def test_dotted_name_selects_toolkit_and_function() -> None:

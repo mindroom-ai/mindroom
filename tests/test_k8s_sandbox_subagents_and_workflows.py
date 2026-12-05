@@ -990,7 +990,7 @@ def test_sandbox_create_agent_uses_allowlist_prompt_and_strips_ambient_context(
     assert build.surface.cli_shell is False
     assert build.surface.named_workers is False
     assert build.surface.deferred == ()
-    assert build.surface.skill_toolkit is None
+    assert build.surface.skills == ()
     assert build.surface.knowledge_sources == ()
     assert build.surface.context_documents == ()
     assert build.surface.memory_root is None

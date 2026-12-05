@@ -5393,6 +5393,10 @@ Agents see the name and description of each available skill in the system prompt
 - `skill(action="reference", name=..., path=...)` reads a listed reference document, and lists the skill's references when called without `path`
 - `skill(action="script", name=..., path=...)` reads a listed script, and lists the skill's scripts when called without `path`
 
+For `path`, use the listed filename, optionally prefixed with `references/` for a reference or `scripts/` for a script.
+In minimal mode, `mindroom-agent context read skill:<name>` shows the loaded instructions and lists the support files.
+Use [`mindroom-agent tools call agent.skill`](https://docs.mindroom.chat/tools/agent-cli/#prompt-and-minimal_instructions) to read a listed file when the tool is available.
+
 `skill(action="script", ...)` never runs a script, whichever skill it comes from.
 Agents with a shell tool run scripts with it, where their shell commands run.
 
@@ -5508,7 +5512,7 @@ Move a directory back to `skills/<skill>/` to restore it.
 Archiving a skill forgets its ownership record, and a deleted skill's record is forgotten at the next review, so a skill restored or recreated after that starts a new inactivity period.
 A restored learned skill still carries `learned: true` and stays learner-owned; add `pinned: true` to keep the learner from editing or archiving it.
 Loading a workspace skill or one of its files through the skill tools counts as a use, also for agents without skill learning.
-In minimal mode, `mindroom-agent context read skill:<name>/<file>` counts as a use when it reads a workspace reference or script, but reading `skill:<name>` alone does not.
+In minimal mode, only reads through the skill tool count as uses; reading the already-loaded `skill:<name>` context document does not.
 Archival is logged rather than announced, because other conversations may share the workspace.
 
 With `notify: true`, a review that changed skills posts an `m.notice` in the conversation naming those skills, such as ``💾 Skill review: created `deploy-checks` ``.
@@ -10281,7 +10285,13 @@ If shell permissions or deployment settings change after minimal mode was select
 
 When CLI access is available, the minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
 When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which gives its directory and lists its references and scripts.
-Read a listed file with `mindroom-agent context read skill:<name>/references/<file>` or `skill:<name>/scripts/<file>`; use `skill:<name>/<file>` if the filename occurs in only one list.
+When `agent.skill` is available, the document shows how to call it to read a listed file:
+
+```bash
+mindroom-agent tools call agent.skill --json '{"action": "reference", "name": "<name>", "path": "<file>"}'
+```
+
+Use `"action": "script"` to read a listed script without running it.
 With file memory, it also names the workspace-relative `MEMORY.md` and `memory/` locations.
 When the agent may run [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
 File contents, the role, ordinary instructions, and tool guidance are not in the prompt; the agent reads them through `mindroom-agent context` when it needs them.
@@ -10360,7 +10370,7 @@ Use `--call-id UUID` to fix the call ID before submission; reusing an ID with th
 | `context list` | `--cursor`, `--limit` (default 100) |
 | `context read NAME` | `--offset` (default 0), `--limit` (default 8000) |
 
-`context read` accepts named context documents and listed skill files, not arbitrary filesystem paths.
+`context read` accepts only names returned by `context list` or by other commands, not filesystem paths.
 Large schemas return a context name for paged reading.
 Large tool results return a preview and a workspace file path holding the full output.
 Images, audio, and files are handled like ordinary response attachments.
@@ -13782,7 +13792,7 @@ WebRTC cannot send UDP from these browsers.
 ### [`website`]
 
 `website` exposes `website_read_url(url)` and returns JSON page documents from MindRoom's WebsiteReader variant, which drops search UI, navigation, headers, footers, sidebars, hidden content, and modals before choosing the page text.
-Pages larger than 10 MiB fail.
+Pages larger than 2 MiB fail.
 
 ```yaml
 agents:

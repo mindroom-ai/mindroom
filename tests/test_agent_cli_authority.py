@@ -586,14 +586,11 @@ async def test_toolkit_typo_suggestions_follow_live_membership(tmp_path: Path) -
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but_refuses_deferred(
+async def test_unrelated_approval_reload_allows_prepared_descriptions_but_refuses_deferred(
     tmp_path: Path,
 ) -> None:
     runtime = _runtime_context(tmp_path)
-    current = runtime.config.model_copy(deep=True)
-    current.tool_approval.rules = [
-        ApprovalRuleConfig(match="google_drive_*", agents="other_agent", action="require_approval"),
-    ]
+    current = runtime.config
     runtime = replace(
         runtime,
         orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),
@@ -604,7 +601,21 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
     def attachment() -> str:
         return "ok"
 
-    await catalog.prepare([adapt_toolkit(Toolkit(name="attachments", tools=[attachment]), key="attachments")])
+    def google_drive_read() -> str:
+        return "contents"
+
+    def google_drive_list() -> str:
+        return "items"
+
+    await catalog.prepare(
+        [
+            adapt_toolkit(Toolkit(name="attachments", tools=[attachment]), key="attachments"),
+            adapt_toolkit(
+                Toolkit(name="google_drive", tools=[google_drive_read, google_drive_list]),
+                key="google_drive",
+            ),
+        ],
+    )
 
     factory_calls = 0
 
@@ -617,6 +628,10 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
     async with response_cli_lifetime() as lifetime:
         owner = _bound_owner(catalog, lifetime, tmp_path, reload_ends_run=True)
         async with owner._window("bash") as window:
+            current = runtime.config.model_copy(deep=True)
+            current.tool_approval.rules = [
+                ApprovalRuleConfig(match="google_drive_*", agents="other_agent", action="require_approval"),
+            ]
             explicit = await owner.operation(
                 window=window,
                 operation=ToolDescribeOperation(
@@ -631,6 +646,15 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
             )
             assert (explicit["toolkit"], explicit["function"]) == ("attachments", "attachment")
             assert (shorthand["toolkit"], shorthand["function"]) == ("attachments", "attachment")
+
+            grouped = await owner.operation(
+                window=window,
+                operation=ToolDescribeOperation(operation="tools.describe", toolkit="google_drive"),
+            )
+            assert grouped["toolkit"] == "google_drive"
+            functions = grouped["functions"]
+            assert isinstance(functions, list)
+            assert [function["function"] for function in functions] == ["google_drive_list", "google_drive_read"]
             assert owner.control_calls == []
 
             with pytest.raises(CliCatalogReloadedError, match="configuration was reloaded"):

@@ -237,7 +237,6 @@ class LiveTurnTools(TurnToolBridge):
         delegation_depth: int,
         refresh_scheduler: KnowledgeRefreshScheduler | None,
         sandbox_only: bool = False,
-        read_skill_file: Callable[[str], str | None] | None = None,
         run_child: ChildResponseRunner | None = None,
     ) -> None:
         if owner.execution_identity != catalog.effective_execution_identity:
@@ -253,7 +252,6 @@ class LiveTurnTools(TurnToolBridge):
         # the turn's whole tool catalog until the cyclic garbage collector runs.
         self._authorize = authorize
         self._context = dict(context)
-        self._read_skill_file = read_skill_file
         self._output_file_policy = output_file_policy
         # Media from admitted calls, kept per owning Bash window until that window's result is built.
         self._media: dict[str, list[ToolValue]] = {}
@@ -334,7 +332,7 @@ class LiveTurnTools(TurnToolBridge):
                 operation.limit,
             )
         if isinstance(operation, ContextReadOperation):
-            return await self._read_context(operation, window)
+            return self._read_context(operation)
         if operation.operation == "calls.result.ack":
             call = self._owned_call(str(operation.call_id), window, usable=lambda entry: entry.receipt.result_ref)
             self._release_raw_result(call)
@@ -427,31 +425,8 @@ class LiveTurnTools(TurnToolBridge):
             msg = f"At most {_MAX_ACTIVE_OPERATIONS} CLI operations may run at once; wait for some to finish"
             raise CliOperationError(msg)
 
-    async def _read_skill_context(self, selector: str, window: str | None) -> str | None:
-        reader = self._read_skill_file
-        if reader is None or self._sandbox_only:
-            return None
-        # A support file is fresh I/O, not part of the materialized instruction snapshot.
-        catalog = self.catalog
-        try:
-            await self._authorize(self, ToolKey("agent", "skill"), {})
-        except (PermissionError, UnknownToolError) as exc:
-            msg = "Skill file reader is unavailable"
-            raise CliOperationError(msg) from exc
-        self._check_live()
-        self._require_bash_window(window)
-        if self._binding_retired or self.catalog is not catalog:
-            msg = "Skill file reader is unavailable"
-            raise CliOperationError(msg)
-        try:
-            return reader(selector)
-        except ValueError as exc:
-            raise CliOperationError(str(exc)) from exc
-
-    async def _read_context(self, operation: ContextReadOperation, window: str | None) -> dict[str, object]:
+    def _read_context(self, operation: ContextReadOperation) -> dict[str, object]:
         value = self._context.get(operation.name)
-        if value is None and operation.name.startswith("skill:"):
-            value = await self._read_skill_context(operation.name.removeprefix("skill:"), window)
         if value is None:
             msg = "Context document is unavailable"
             raise CliOperationError(msg)
@@ -1109,23 +1084,35 @@ class LiveTurnTools(TurnToolBridge):
             result["returns"] = function.returns
         return result
 
+    async def _describe_toolkit(self, toolkit: str, *, require_single: bool) -> dict[str, object]:
+        self._check_dispatch()
+        keys = self.catalog.prepared_keys(toolkit)
+        if not keys:
+            try:
+                # A deferred toolkit has no exact keys to authorize until it materializes.
+                return await self._describe_function(toolkit)
+            except AmbiguousToolkitError as exc:
+                keys = exc.keys
+        if len(keys) == 1:
+            return await self._describe_function(keys[0])
+        if require_single:
+            raise AmbiguousToolkitError(toolkit, keys)
+        functions = []
+        for key in sorted(keys, key=lambda key: key.function):
+            with suppress(PermissionError):
+                functions.append(await self._describe_function(key))
+        if not functions:
+            msg = "Tool is unavailable"
+            raise CliOperationError(msg)
+        return {"toolkit": toolkit, "functions": functions}
+
     async def _describe_selector(self, operation: ToolDescribeOperation) -> dict[str, object]:
         toolkit = operation.toolkit
-        selector = toolkit if operation.function is None else ToolKey(toolkit, operation.function)
-        result: dict[str, object]
-        try:
-            result = await self._describe_function(selector)
-        except AmbiguousToolkitError as exc:
-            if operation.require_single:
-                raise
-            functions = []
-            for key in exc.keys:
-                with suppress(PermissionError):
-                    functions.append(await self._describe_function(key))
-            if not functions:
-                msg = "Tool is unavailable"
-                raise CliOperationError(msg) from None
-            result = {"toolkit": toolkit, "functions": functions}
+        result = (
+            await self._describe_toolkit(toolkit, require_single=operation.require_single)
+            if operation.function is None
+            else await self._describe_function(ToolKey(toolkit, operation.function))
+        )
         document = schema_context_document(result)
         if len(document.encode()) > 32 * 1024:
             function = result.get("function")
@@ -1343,13 +1330,7 @@ class LiveTurnTools(TurnToolBridge):
         else:
             await self.catalog.close()
 
-    def bind_catalog(
-        self,
-        catalog: PreparedAgentToolCatalog,
-        *,
-        context: Mapping[str, str] | None = None,
-        read_skill_file: Callable[[str], str | None] | None = None,
-    ) -> None:
+    def bind_catalog(self, catalog: PreparedAgentToolCatalog, *, context: Mapping[str, str] | None = None) -> None:
         """Install the next attempt only after retiring the previous catalog."""
         if not self._binding_retired:
             msg = "Previous CLI catalog must retire before replacement"
@@ -1360,7 +1341,6 @@ class LiveTurnTools(TurnToolBridge):
         self.catalog = catalog
         if context is not None:
             self._context = dict(context)
-            self._read_skill_file = read_skill_file
         self.checkpoint = BatchCheckpoint(catalog)
         self.control_calls = []
         self._binding_retired = False

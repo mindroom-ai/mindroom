@@ -19,6 +19,7 @@ from mindroom.config.main import ConfigRuntimeValidationError
 from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.website import (
+    _MAX_PAGE_BYTES,
     WebsiteTools,
     _MindRoomWebsiteReader,
     _safe_url_for_log,
@@ -669,8 +670,8 @@ def test_website_docs_describe_mindroom_reader() -> None:
             "content_encoding",
             id="compressed",
         ),
-        pytest.param({}, b"a" * (10 * 1024 * 1024 + 1), "too_large", id="oversized"),
-        pytest.param({}, b"<main>Docs</main><!--".ljust(10 * 1024 * 1024 - 3, b"a") + b"-->", None, id="at-the-limit"),
+        pytest.param({}, b"a" * (_MAX_PAGE_BYTES + 1), "too_large", id="oversized"),
+        pytest.param({}, b"a" * _MAX_PAGE_BYTES, None, id="at-the-limit"),
     ],
 )
 def test_website_reader_reads_only_uncompressed_pages_within_the_limit(
@@ -679,12 +680,12 @@ def test_website_reader_reads_only_uncompressed_pages_within_the_limit(
     body: bytes,
     code: str | None,
 ) -> None:
-    """A 10 MiB HTML page is read, while a larger or compressed one is refused."""
+    """A 2 MiB page is read, while a larger or compressed one fails instead of being inflated or buffered whole."""
     _serve(monkeypatch, lambda _url: _page(body, headers))
 
     if code is None:
         documents = _MindRoomWebsiteReader().read("https://example.com/")
-        assert [document.content for document in documents] == ["Docs"]
+        assert sum(len(document.content) for document in documents) == _MAX_PAGE_BYTES
         return
     with pytest.raises(PublicFetchError) as exc_info:
         _MindRoomWebsiteReader().read("https://example.com/")

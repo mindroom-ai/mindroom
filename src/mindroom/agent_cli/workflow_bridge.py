@@ -164,16 +164,12 @@ class CliBackend:
         """List up to limit tools in the inline/CLI catalog, optionally from just one toolkit."""
         self._check_limit(limit)
         items: list[dict[str, object]] = []
+        payload: dict[str, object] = {"operation": "tools.list"}
+        if toolkit is not None:
+            payload["toolkit"] = toolkit
         cursor: object = None
         while True:
-            page = self._operation(
-                {
-                    "operation": "tools.list",
-                    "toolkit": toolkit,
-                    "limit": min(1000, limit - len(items)),
-                    "cursor": cursor,
-                },
-            )
+            page = self._operation(payload | {"limit": min(1000, limit - len(items)), "cursor": cursor})
             items.extend(cast("list[dict[str, object]]", page["items"]))
             cursor = page.get("next_cursor")
             if cursor is None or len(items) >= limit:

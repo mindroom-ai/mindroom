@@ -78,6 +78,15 @@ def _cli_client(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return client
 
 
+def test_inline_discovery_omits_unused_wire_fields(cli_client: Mock) -> None:
+    """Only filtered lists and shorthand calls send the discovery opt-ins."""
+    cli_client.operation.side_effect = [{"items": []}, {"toolkit": "serper", "functions": []}]
+    assert workflow.list_tools() == []
+    cli_client.operation.assert_called_once_with({"operation": "tools.list", "limit": 100, "cursor": None})
+    assert workflow.describe_tool("serper") == []
+    cli_client.operation.assert_called_with({"operation": "tools.describe", "toolkit": "serper"})
+
+
 def _turn(runtime: ToolRuntimeContext, mode: AgentMode) -> ResponseTurnContext:
     return replace(
         _turn_context(),

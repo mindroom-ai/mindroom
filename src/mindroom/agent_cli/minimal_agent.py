@@ -6,6 +6,8 @@ can also project tools directly beside Bash; sandboxed Bash has no CLI.
 
 from __future__ import annotations
 
+import json
+import shlex
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NoReturn
 
@@ -56,6 +58,9 @@ __all__ = [
 ]
 
 
+_SKILL_TOOL = ToolKey("agent", "skill")
+
+
 @dataclass(frozen=True)
 class MinimalTurn:
     """One minimal turn's prompt: the system messages, the transient context, and the documents Bash can read."""
@@ -80,11 +85,18 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     }
     for index, document in enumerate(surface.context_documents):
         documents[f"context-{index + 1}"] = document
-    if surface.skill_toolkit is not None:
-        reader = build.spec.functions.get("skill")
-        can_read = reader is not None and reader.registered_toolkit is None and not reader.direct_only
-        for skill in surface.skill_toolkit.skills:
-            documents[f"skill:{skill.name}"] = _skill_document(skill, surface.output_file_policy, can_read=can_read)
+    reader = build.spec.functions.get(_SKILL_TOOL.function)
+    has_skill_reader = (
+        reader is not None
+        and not reader.direct_only
+        and ToolKey(reader.registered_toolkit or "agent", reader.name) == _SKILL_TOOL
+    )
+    for skill in surface.skills:
+        documents[f"skill:{skill.name}"] = _skill_document(
+            skill,
+            surface.output_file_policy,
+            has_skill_reader=has_skill_reader,
+        )
     for index, toolkit in enumerate(build.spec.toolkits):
         if toolkit.guidance:
             documents[f"toolkit-{index + 1}"] = toolkit.guidance
@@ -92,7 +104,7 @@ def minimal_context_documents(build: AgentBuild) -> dict[str, str]:
     return documents
 
 
-def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None, *, can_read: bool) -> str:
+def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None, *, has_skill_reader: bool) -> str:
     """Name a skill and the directory its files live in, then give its instructions.
 
     A skill in the workspace is named relative to it, where Bash starts, because a worker mounts the workspace at
@@ -102,12 +114,14 @@ def _skill_document(skill: Skill, policy: ToolOutputFilePolicy | None, *, can_re
     if policy is not None and not policy.tools_use_workdir and directory.is_relative_to(policy.workspace_root):
         directory = directory.relative_to(policy.workspace_root)
     lines = [skill.name, f"Directory: {directory.as_posix()}"]
-    for kind, filenames in (("references", skill.references), ("scripts", skill.scripts)):
-        if filenames:
-            listing = ", ".join(map(repr, filenames))
-            lines.append(f"{kind.capitalize()}: {listing}")
-            if can_read:
-                lines.append(f"Read with `mindroom-agent context read skill:{skill.name}/{kind}/<file>`.")
+    for action, filenames in (("reference", skill.references), ("script", skill.scripts)):
+        if not filenames:
+            continue
+        listing = ", ".join(map(repr, filenames))
+        lines.append(f"{action.capitalize()}s: {listing}")
+        if has_skill_reader:
+            arguments = json.dumps({"action": action, "name": skill.name, "path": "<file>"})
+            lines.append(f"Read with `mindroom-agent tools call agent.skill --json {shlex.quote(arguments)}`.")
     return "\n".join([*lines, "", skill.instructions])
 
 
@@ -162,7 +176,7 @@ def minimal_turn(
         toolkit_names=surface.toolkit_names,
         instructions=surface.minimal_instructions,
         context_files=surface.context_files,
-        skill_names=[] if surface.skill_toolkit is None else [skill.name for skill in surface.skill_toolkit.skills],
+        skill_names=[skill.name for skill in surface.skills],
         memory_root=surface.memory_root,
         runtime_context=surface.runtime_context,
         named_workers=surface.named_workers,
@@ -301,7 +315,6 @@ def bind_minimal_owner(
         refresh_scheduler=refresh_scheduler,
         reload_ends_run=True,
         sandbox_only=sandbox_only,
-        skills=build.surface.skill_toolkit,
         run_child=run_child,
     )
 

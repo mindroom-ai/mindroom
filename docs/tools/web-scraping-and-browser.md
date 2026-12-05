@@ -59,7 +59,7 @@ WebRTC cannot send UDP from these browsers.
 ### [`website`]
 
 `website` exposes `website_read_url(url)` and returns JSON page documents from MindRoom's WebsiteReader variant, which drops search UI, navigation, headers, footers, sidebars, hidden content, and modals before choosing the page text.
-Pages larger than 10 MiB fail.
+Pages larger than 2 MiB fail.
 
 ```yaml
 agents:

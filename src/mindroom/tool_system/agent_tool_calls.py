@@ -169,7 +169,7 @@ class UnknownToolkitError(UnknownToolError):
 class AmbiguousToolkitError(UnknownToolError):
     """A toolkit-only selector cannot resolve to a single function."""
 
-    def __init__(self, toolkit: str, keys: list[ToolKey]) -> None:
+    def __init__(self, toolkit: str, keys: tuple[ToolKey, ...]) -> None:
         self.keys = tuple(sorted(keys, key=lambda key: key.function))
         functions = ", ".join(key.function for key in self.keys)
         super().__init__(f"Toolkit {toolkit!r} has multiple functions: {functions}; specify TOOLKIT.FUNCTION")
@@ -418,22 +418,24 @@ class PreparedAgentToolCatalog:
         )
         return records
 
-    def prepared_single_key(self, toolkit: str) -> ToolKey | None:
-        """Return the sole already-prepared key for ``toolkit``, or None if deferred, missing, or multi-function."""
+    def prepared_keys(self, toolkit: str) -> tuple[ToolKey, ...]:
+        """Return the already-prepared function keys for this toolkit without loading it."""
         self._check_open()
-        if toolkit in self._deferred:
-            return None
-        matches = [known for known in self._bindings if known.toolkit == toolkit]
-        return matches[0] if len(matches) == 1 else None
+        return tuple(key for key in self._bindings if key.toolkit == toolkit)
+
+    def is_deferred(self, toolkit: str) -> bool:
+        """Check whether a toolkit still needs materialization."""
+        self._check_open()
+        return toolkit in self._deferred
 
     def _lookup_binding(self, key: ToolKey | str) -> PreparedAgentToolBinding:
         if isinstance(key, str):
-            matches = [binding for known, binding in self._bindings.items() if known.toolkit == key]
+            matches = self.prepared_keys(key)
             if len(matches) == 1:
-                return matches[0]
+                return self._bindings[matches[0]]
             if not matches:
                 raise UnknownToolkitError(key)
-            raise AmbiguousToolkitError(key, [binding.key for binding in matches])
+            raise AmbiguousToolkitError(key, matches)
         binding = self._bindings.get(key)
         if binding is None:
             functions = sorted(known.function for known in self._bindings if known.toolkit == key.toolkit)

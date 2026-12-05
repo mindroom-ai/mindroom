@@ -128,7 +128,7 @@ class ContextReadOperation(_Operation):
     """Read one bounded context-resource range."""
 
     operation: Literal["context.read"]
-    name: str = Field(min_length=1, max_length=1024)
+    name: _SELECTOR
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=8000, ge=1, le=65536)
 

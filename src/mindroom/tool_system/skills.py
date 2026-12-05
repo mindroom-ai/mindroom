@@ -270,44 +270,20 @@ class SkillsToolkit(Toolkit):
                 filename = normalized
         if not filename or not filename.strip() or filename not in listed:
             return json.dumps(_unlisted_file_error(skill_name, kind, filename, listed))
-        content = self._read_listed_skill_file(skill, kind, filename)
-        return json.dumps({"skill_name": skill_name, kind.path_key: filename, **content})
-
-    def read_context_file(self, selector: str) -> str | None:
-        """Read a listed support file after the longest matching skill name in the selector."""
-        name = max((name for name in self._skills if selector.startswith(f"{name}/")), key=len, default=None)
-        if name is None:
-            return None
-        skill = self._skills[name]
-        file_ref = selector[len(name) + 1 :]
-        directory, separator, path = file_ref.partition("/")
-        filename = path if separator else file_ref
-        kinds = [
-            kind
-            for kind in (_REFERENCES, _SCRIPTS)
-            if (not separator or directory == kind.dirname) and filename in kind.listed(skill)
-        ]
-        if len(kinds) == 2:
-            msg = f"Skill file {filename!r} is ambiguous; specify references/{filename} or scripts/{filename}"
-            raise ValueError(msg)
-        if not kinds:
-            msg = f"Skill {name!r} has no listed reference or script {file_ref!r}"
-            raise ValueError(msg)
-        result = self._read_listed_skill_file(skill, kinds[0], filename)
-        if "error" in result:
-            raise ValueError(result["error"])
-        return result["content"]
-
-    def _read_listed_skill_file(self, skill: Skill, kind: _SkillFileKind, filename: str) -> dict[str, str]:
-        if (workspace_root := self._workspace_roots.get(skill.name)) is not None:
-            return self._read_workspace_skill_file(workspace_root, skill, kind.dirname, filename)
+        workspace_root = self._workspace_roots.get(skill_name)
+        if workspace_root is not None:
+            content = self._read_workspace_skill_file(workspace_root, skill, kind.dirname, filename)
+            return json.dumps({"skill_name": skill_name, kind.path_key: filename, **content})
         path = _configured_skill_file(skill.source_path / kind.dirname, filename)
         if path is None:
-            return {"error": f"Invalid {kind.noun} path: '{filename}'"}
+            return json.dumps({"error": f"Invalid {kind.noun} path: '{filename}'", "skill_name": skill_name})
         try:
-            return {"content": path.read_text(encoding="utf-8")}
-        except (OSError, ValueError) as exc:
-            return {"error": f"Error reading {kind.noun} file: {exc}"}
+            content = path.read_text(encoding="utf-8")
+        except Exception as exc:
+            return json.dumps(
+                {"error": f"Error reading {kind.noun} file: {exc}", "skill_name": skill_name, kind.path_key: filename},
+            )
+        return json.dumps({"skill_name": skill_name, kind.path_key: filename, "content": content})
 
     def _read_workspace_skill_file(
         self,

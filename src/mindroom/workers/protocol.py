@@ -61,9 +61,10 @@ __all__ = [
 # 14: sandbox requests confine runner-side filesystem tools to file_access="workspace" with no shared directory roots.
 # 15: shell execution requests use `kill_after` instead of `timeout` in tool kwargs.
 # 16: ExecuteRequest config_snapshot may carry ai_policy for worker-side AI-service tool enforcement.
+# 17: agent CLI tools list accepts toolkit filtering and tools describe supports multi-function toolkits.
 # A wire model change bumps this, except an opt-in field declared with ``exclude_if``;
 # `tests/test_worker_protocol_schema.py` pins each version's schema.
-WORKER_PROTOCOL_VERSION = 16
+WORKER_PROTOCOL_VERSION = 17
 
 FailureKind = Literal["tool", "worker"]
 

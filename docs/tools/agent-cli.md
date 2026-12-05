@@ -44,7 +44,13 @@ If shell permissions or deployment settings change after minimal mode was select
 
 When CLI access is available, the minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
 When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which gives its directory and lists its references and scripts.
-Read a listed file with `mindroom-agent context read skill:<name>/references/<file>` or `skill:<name>/scripts/<file>`; use `skill:<name>/<file>` if the filename occurs in only one list.
+When `agent.skill` is available, the document shows how to call it to read a listed file:
+
+```bash
+mindroom-agent tools call agent.skill --json '{"action": "reference", "name": "<name>", "path": "<file>"}'
+```
+
+Use `"action": "script"` to read a listed script without running it.
 With file memory, it also names the workspace-relative `MEMORY.md` and `memory/` locations.
 When the agent may run [named workers](execution-and-coding.md#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
 File contents, the role, ordinary instructions, and tool guidance are not in the prompt; the agent reads them through `mindroom-agent context` when it needs them.
@@ -123,7 +129,7 @@ Use `--call-id UUID` to fix the call ID before submission; reusing an ID with th
 | `context list` | `--cursor`, `--limit` (default 100) |
 | `context read NAME` | `--offset` (default 0), `--limit` (default 8000) |
 
-`context read` accepts named context documents and listed skill files, not arbitrary filesystem paths.
+`context read` accepts only names returned by `context list` or by other commands, not filesystem paths.
 Large schemas return a context name for paged reading.
 Large tool results return a preview and a workspace file path holding the full output.
 Images, audio, and files are handled like ordinary response attachments.

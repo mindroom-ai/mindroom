@@ -2227,6 +2227,7 @@ def _create_sandbox_agent(
         named_workers=False,
         minimal_instructions=(),
         interactive_prompt="",
+        skills=(),
         output_file_policy=None,
         worker_sandbox=worker_sandbox,
     )
@@ -2698,7 +2699,7 @@ def create_agent(
             interactive_prompt=config.get_prompt("INTERACTIVE_QUESTION_PROMPT")
             if include_interactive_questions
             else "",
-            skill_toolkit=offered_skills,
+            skills=() if offered_skills is None else offered_skills.skills,
         )
 
     logger.info(
