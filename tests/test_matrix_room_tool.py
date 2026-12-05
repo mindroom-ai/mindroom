@@ -288,10 +288,9 @@ async def test_joined_room_name_filters_access_before_disambiguating(
     current_name: str,
     expected: str,
 ) -> None:
-    """Ignore denied or unverifiable rooms, then prefer exact case among the rooms left."""
-    ctx = _all_rooms_context(failed=ClientError("lookup failed"))
+    """Ignore denied rooms, then prefer exact case among the rooms left."""
+    ctx = _all_rooms_context()
     ctx.client.rooms["!private:localhost"].display_name = "Neon-Dev"
-    ctx.client.rooms["!failed:localhost"].display_name = "Neon-Dev"
     ctx.client.rooms["!shared:localhost"].name = shared_name
     current_room = ctx.client.rooms.pop(ctx.room_id)
     current_room.name = current_name
@@ -307,6 +306,25 @@ async def test_joined_room_name_filters_access_before_disambiguating(
         ),
     }
     assert await resolve_requested_room_id(ctx, "Neon-Dev") == outcomes[expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
+@pytest.mark.parametrize(
+    ("unverified_name", "shared_name"),
+    [("Neon-Dev", "NEON-DEV"), ("Neon-Dev", "Neon-Dev"), ("neon-dev", "NEON-DEV")],
+    ids=["no-folded-fallback", "no-exact-sibling", "no-folded-sibling"],
+)
+async def test_joined_room_name_fails_closed_on_unverified_matches(unverified_name: str, shared_name: str) -> None:
+    """A failed access check invalidates the lookup rather than redirecting it to another room."""
+    ctx = _all_rooms_context(failed=TimeoutError("lookup failed"))
+    ctx.client.rooms["!shared:localhost"].name = shared_name
+    ctx.client.rooms["!failed:localhost"].display_name = unverified_name
+
+    assert await resolve_requested_room_id(ctx, "Neon-Dev") == (
+        None,
+        "Unknown room 'Neon-Dev'; pass a room ID, alias, or configured room name.",
+    )
 
 
 @pytest.mark.asyncio
@@ -363,6 +381,33 @@ async def test_contact_display_name_is_scoped_to_tools_that_allow_it() -> None:
 
     assert (room["status"], room["room_id"]) == ("ok", contact_id)
     assert (messages["status"], messages["room_id"]) == ("ok", contact_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_membership")
+@pytest.mark.parametrize("multiple_matches", [False, True])
+async def test_contact_turn_cannot_resolve_another_room_by_display_name(multiple_matches: bool) -> None:
+    """A contact turn must not use the owner's access to discover any other room IDs."""
+    ctx = _all_rooms_context(extra=_joined("@user:localhost", _AGENT_ID))
+    ctx.client.rooms["!shared:localhost"].name = "Neon-Dev"
+    if multiple_matches:
+        ctx.client.rooms["!extra:localhost"].name = "Neon-Dev"
+    record = MagicMock()
+    record.party.return_value.owner = ctx.requester_id
+
+    with (
+        patch(
+            "mindroom.custom_tools.attachment_helpers.contact_room",
+            side_effect=lambda _config, _paths, room_id, _agent: (record, "a") if room_id == ctx.room_id else None,
+        ),
+        tool_runtime_context(ctx),
+    ):
+        error = "Unknown room 'Neon-Dev'; pass a room ID, alias, or configured room name."
+        assert await resolve_requested_room_id(ctx, "Neon-Dev", contact_room_ok=True) == (None, error)
+        payload = json.loads(await MatrixMessageTools().matrix_message(action="read", room_id="Neon-Dev"))
+
+    assert payload == {"status": "error", "tool": "matrix_message", "message": error}
+    ctx.client.joined_members.assert_not_awaited()
 
 
 # --- Rate limiting ---

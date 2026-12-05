@@ -105,6 +105,13 @@ async def room_access_allowed(
 
 async def _joined_room_name_matches(context: ToolRuntimeContext, name: str, *, contact_room_ok: bool) -> list[str]:
     """Return accessible exact matches, falling back to case-insensitive matches."""
+    # A contact turn borrows the owner's identity but must not discover their rooms.
+    try:
+        if contact_room(context.current_config, context.runtime_paths, context.room_id, context.agent_name) is not None:
+            return []
+    except (OSError, ValueError):
+        return []
+
     rooms = getattr(context.client, "rooms", None)
     if not isinstance(rooms, Mapping):
         return []
@@ -123,13 +130,14 @@ async def _joined_room_name_matches(context: ToolRuntimeContext, name: str, *, c
             (exact if name in names else folded).append(candidate_id)
 
     for candidates in (exact, folded):
-        matches = []
-        for candidate_id in candidates:
-            try:
-                if await room_access_allowed(context, candidate_id, contact_room_ok=contact_room_ok):
-                    matches.append(candidate_id)
-            except (OSError, ValueError, ClientError, TimeoutError):
-                continue  # Unverifiable rooms must not be disclosed.
+        try:
+            matches = [
+                candidate_id
+                for candidate_id in candidates
+                if await room_access_allowed(context, candidate_id, contact_room_ok=contact_room_ok)
+            ]
+        except (OSError, ValueError, ClientError, TimeoutError):
+            return []  # The failed check could hide the intended target or a name collision.
         if matches:
             return matches
     return []
@@ -144,7 +152,8 @@ async def resolve_requested_room_id(
     """Resolve the requested room target or return a validation error.
 
     Room IDs, aliases, and configured room keys take precedence. Otherwise match joined-room names the requester
-    may access, preferring exact case. Callers must still authorize access to the resolved room before acting.
+    may access, preferring exact case. Contact turns cannot use name lookup. Callers must still authorize access to
+    the resolved room before acting.
     """
     if room_id is None:
         return context.room_id, None
