@@ -150,7 +150,7 @@ def _collaborate_result_text(
     """Return the collaborate result: one piece per member in member order, a blank line between pieces.
 
     Member order keeps the result deterministic whatever order the members finish in. A piece is the member's result
-    (``member_result_text``) labeled with the member's name. A paused member contributes its pause notice, labeled the
+    (``_member_result_text``) labeled with the member's name. A paused member contributes its pause notice, labeled the
     same way, and the team run waits on its paused calls.
     """
     pieces: list[str] = []
@@ -177,7 +177,7 @@ def answer_delegation(
 
     The call still holds the pause notice it gave, under the display name ``run`` stored when it started, so a member
     renamed since is still found. A coordinate call names the member's run and reads its result as a call whose
-    member never paused reads it (``member_result_text``). A collaborate call holds one piece per member: the member's
+    member never paused reads it (``_member_result_text``). A collaborate call holds one piece per member: the member's
     pause notice becomes its result under the same label, and every other piece stays as it was, so the leader keeps
     the result of a member that finished before the pause or in an earlier resume. Return the answered call, or None
     when no call waits on the run.

@@ -53,7 +53,7 @@ class PromptSpec:
     ``persona`` is an authored prompt that leads the stable part in place of the agent's identity.
     ``role`` fills ``<your_role>``: an agent's identity, runtime facts, preloaded files, and authored role (only the
     runtime facts under a persona), or a team's identity.
-    ``markdown`` states ``markdown_format`` right after the role (``MATRIX_MARKDOWN_OUTPUT_FORMAT`` for Matrix turns,
+    ``markdown`` states ``markdown_format`` right after the role (``_MATRIX_MARKDOWN_OUTPUT_FORMAT`` for Matrix turns,
     ``MARKDOWN_OUTPUT_FORMAT`` outside Matrix): an agent and a team leader set ``markdown`` from the ``markdown``
     setting, and a voice call, realtime or cascaded, turns it off (``matrix_rtc.call_tools._spoken``), since a call
     speaks its replies.

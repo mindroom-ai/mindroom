@@ -175,7 +175,7 @@ def with_offered_instructions(
 ) -> AdaptedToolkit:
     """Return ``adapted``, the functions an agent offers of ``toolkit``, with the instructions ``toolkit`` gives for them.
 
-    A toolkit whose instructions describe its functions (``FunctionScopedInstructions``) gives the ones for those
+    A toolkit whose instructions describe its functions (``_FunctionScopedInstructions``) gives the ones for those
     functions. Instructions set in a tool's settings or returned by any other toolkit stay intact.
     """
     if isinstance(toolkit, _FunctionScopedInstructions):

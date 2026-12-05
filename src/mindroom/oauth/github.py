@@ -31,7 +31,7 @@ def _github_account_claims(token_data: Mapping[str, Any]) -> dict[str, Any]:
     GitHub's token response names no account, so the connection would show as just "Connected". The provider runs
     this in a worker thread and is the one error boundary: a GitHub failure or an unsafe login raises here, the
     provider logs only the error type, never the token, and the account still connects without a label.
-    Each phase of the request is bounded by `LOGIN_LOOKUP_TIMEOUT_SECONDS`.
+    Each phase of the request is bounded by `_LOGIN_LOOKUP_TIMEOUT_SECONDS`.
     """
     token = token_data.get("token")
     if not isinstance(token, str) or not token:

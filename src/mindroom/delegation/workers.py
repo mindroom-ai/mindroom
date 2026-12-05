@@ -314,7 +314,7 @@ def child_placement(
 
     Non-sandboxed dedicated children recheck caller permission and backend and fall back to their normal worker when
     no longer eligible. Sandboxed children NEVER fall back: any missing requirement raises
-    ``SandboxedSubagentUnavailableError``.
+    ``_SandboxedSubagentUnavailableError``.
     """
     if child.worker_sandbox is not None:
         if (refusal := validate_sandbox_child(child, config, runtime_paths)) is not None:

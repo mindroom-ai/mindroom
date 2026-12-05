@@ -236,7 +236,7 @@ def request_replay(
     *,
     cache_route_key: str | None = None,
 ) -> ResponsesReplay:
-    """Return how ``request`` continues its history on ``wire`` (``responses_replay``)."""
+    """Return how ``request`` continues its history on ``wire`` (``_responses_replay``)."""
     return _responses_replay(
         request.messages,
         store=request_store(wire, request),

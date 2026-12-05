@@ -197,7 +197,7 @@ def build_model_provider(
     ``execution_identity`` scopes Codex and Kimi prompt-cache and session keys, and Claude Code and GitHub Copilot
     processes.
     Raises ``ValueError`` for an unknown model name, an unsupported provider, or ``extra_kwargs`` its route
-    does not accept. A model with ``fallbacks`` answers through its fallback chain (``fallback_chain``), whose
+    does not accept. A model with ``fallbacks`` answers through its fallback chain (``_fallback_chain``), whose
     providers are built on first use.
     """
     bound_scope = current_ai_policy_scope()

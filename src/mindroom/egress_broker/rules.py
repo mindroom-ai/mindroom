@@ -289,7 +289,7 @@ def _match_rule(
 ) -> RuleMatch | None:
     """Find the best matching rule for the given request of the routing agent `agent_name`.
 
-    Paths match by segment (see `path_matches`). This does not refuse ambiguous paths;
+    Paths match by segment (see `_path_matches`). This does not refuse ambiguous paths;
     request handling goes through `route_request`, which does.
 
     Matching priority:
@@ -318,7 +318,7 @@ def _best_match(
     preferred: Collection[str] = (),
     agent_name: str | None = None,
 ) -> RuleMatch | None:
-    """Return the best rule of `services` for a lowercase host and `agent_name`, in `match_rule`'s priority order."""
+    """Return the best rule of `services` for a lowercase host and `agent_name`, in `_match_rule`'s priority order."""
     candidates = [
         (service_name, rule)
         for service_name, service in services.items()
@@ -396,11 +396,11 @@ def route_request(  # noqa: PLR0911 - one return per row of the table
     | Row | Condition                                                         | Route                                 |
     |-----|-------------------------------------------------------------------|---------------------------------------|
     | 1   | No applicable rule names the host and port.                       | `host_has_rules=False`                |
-    | 2   | The path is ambiguous (`is_ambiguous_path`).                      | `refusal="bad_request"` (400)         |
+    | 2   | The path is ambiguous (`_is_ambiguous_path`).                     | `refusal="bad_request"` (400)         |
     | 3   | An operator service restricts the host; no operator rule matches. | `refusal="path_not_allowed"` (403)    |
     | 4   | A user service restricts the host; no user rule matches.          | `refusal="path_not_allowed"` (403)    |
     | 5   | The request names a user service; no rule of it matches.          | `refusal="service_not_matched"` (403) |
-    | 6   | Otherwise.                                                        | `match=match_rule(...)`, or None      |
+    | 6   | Otherwise.                                                        | `match=_match_rule(...)`, or None     |
 
     Row 1 leaves the request to the caller's `unmatched_hosts`, whatever the path. `EgressRules.intercepts` decides
     whether rules apply: under `deny` a user rule applies only on a host and port that an operator rule names.
@@ -415,7 +415,7 @@ def route_request(  # noqa: PLR0911 - one return per row of the table
     does not have matches nothing. So a request picks a user service that ties with an operator service on purpose
     only, and never changes which operator credential the most specific operator rule picks.
     Without a name, row 6 chooses the credential: the most specific applicable rule, operator's or user's, outside `restrict_only`
-    services, of a service that serves `agent_name` if one matches (`match_rule`); an operator rule wins a tie with a
+    services, of a service that serves `agent_name` if one matches (`_match_rule`); an operator rule wins a tie with a
     user rule. So a user's limit in place keeps the operator's service, with the user's connection or key, for the
     paths it allows. With no matching rule the request goes out without credentials; `unmatched_hosts` does not apply,
     since the host has rules.

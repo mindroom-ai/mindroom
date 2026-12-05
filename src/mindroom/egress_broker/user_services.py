@@ -387,7 +387,7 @@ def _user_service_hosts_not_allowed(config: EgressBrokerConfig, service: EgressS
 
 
 def user_service_hosts_error(config: EgressBrokerConfig, service: EgressService) -> str | None:
-    """Return why a save refuses `service`'s hosts (`user_service_hosts_not_allowed`), or None when it does not."""
+    """Return why a save refuses `service`'s hosts (`_user_service_hosts_not_allowed`), or None when it does not."""
     hosts = _user_service_hosts_not_allowed(config, service)
     if not hosts:
         return None

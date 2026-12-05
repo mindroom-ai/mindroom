@@ -1,4 +1,4 @@
-"""Page and tab action dispatch helpers for ``LocalPlaywrightDesktopBrowser``."""
+"""Page and tab action dispatch helpers for ``_LocalPlaywrightDesktopBrowser``."""
 
 from __future__ import annotations
 

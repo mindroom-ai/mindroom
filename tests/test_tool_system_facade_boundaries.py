@@ -287,7 +287,7 @@ def test_builtin_tools_depend_only_on_declaration_and_registration_leaves() -> N
 
 
 def test_builtin_tool_manifest_imports_every_registration_module_once() -> None:
-    """The package imports each registration module once, itself or through its factory, and exports no list of names."""
+    """Import every registration module once, directly or through its factory, and declare an empty export list once."""
     tree = ast.parse((SOURCE_ROOT / "tools" / "__init__.py").read_text())
     manifest = [
         f"mindroom.tools.{alias.name}" if node.module == "mindroom.tools" else node.module
@@ -296,7 +296,22 @@ def test_builtin_tool_manifest_imports_every_registration_module_once() -> None:
         for alias in node.names
     ]
     assert sorted(manifest) == _builtin_registration_modules()
-    assert "__all__" not in {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+
+    export_targets = []
+    for statement in tree.body:
+        match statement:
+            case ast.Assign(targets=[ast.Name(id="__all__") as target], value=ast.List(elts=[])):
+                export_targets.append(target)
+    assert len(export_targets) == 1, "Expected one top-level `__all__ = []` assignment"
+
+    export_references = []
+    for node in ast.walk(tree):
+        match node:
+            case ast.Name(id="__all__") | ast.Attribute(attr="__all__") | ast.Constant(value="__all__"):
+                export_references.append(node)
+            case ast.alias(name="__all__") | ast.alias(asname="__all__"):
+                export_references.append(node)
+    assert export_references == export_targets, "The export list must not be referenced or changed elsewhere"
 
 
 def test_tach_does_not_expose_catalog_private_registry_helpers() -> None:

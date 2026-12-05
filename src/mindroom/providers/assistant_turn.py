@@ -1,8 +1,8 @@
 """What adapters share to build a turn: its timings and stream progress, the events that end it, and inline reasoning.
 
 Every assistant message a model answered is stored with its provenance (``MessageMeta.model``),
-which usage accounting and a run's own model messages read; ``stamp_model`` is how an adapter records it on the turn
-it finishes.
+which usage accounting and a run's own model messages read; ``stamp_finished_turn`` records it on the turn an adapter
+finishes.
 """
 
 from __future__ import annotations
