@@ -18,8 +18,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     UNRESTRICTED,
     GitHubPRScope,
@@ -1247,7 +1247,7 @@ def test_migration_preserves_run_turn_restrictions(open_store: OpenStore, tmp_pa
             (_RUN_A,),
         ).fetchone() == (None,)
         connection.execute("UPDATE workflow_runs SET turn_restrictions_json = '{'")
-    assert migrated.get_run(_RUN_A).turn_restrictions == MALFORMED_TURN_RESTRICTIONS
+    assert migrated.get_run(_RUN_A).turn_restrictions == _MALFORMED_TURN_RESTRICTIONS
 
 
 def test_usage_summary_scopes_by_node_to_current_generations_while_keeping_totals(
@@ -1373,4 +1373,4 @@ def test_workflow_run_authority(open_store: OpenStore, tmp_path: Path) -> None:
     assert reopened.update_run(run.run_id, run.epoch, turn_restrictions=UNRESTRICTED) == tightened
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("UPDATE workflow_runs SET turn_restrictions_json = 'null'")
-    assert reopened.get_run(run.run_id).turn_restrictions == MALFORMED_TURN_RESTRICTIONS
+    assert reopened.get_run(run.run_id).turn_restrictions == _MALFORMED_TURN_RESTRICTIONS

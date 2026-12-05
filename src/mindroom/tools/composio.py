@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+__all__ = ["composio_tools"]
 
 _MAX_ACTION_NAME_LENGTH = 64
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from urllib.parse import urlparse, urlunparse
 
+__all__ = ["credential_free_repo_url"]
+
 
 def _strip_path_params(path: str) -> str:
     return path.split(";", 1)[0]

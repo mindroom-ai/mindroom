@@ -26,19 +26,19 @@ from mindroom.config.runtime import load_config
 from mindroom.constants import resolve_primary_runtime_paths
 from mindroom.event_journal import EventJournalStore
 from mindroom.event_journal.opening import (
-    EventJournalBinding,
     EventJournalBindingError,
+    _event_journal_binding_path,
+    _event_journal_sqlite_path,
+    _EventJournalBinding,
+    _read_event_journal_binding,
+    _record_opened_event_journal,
+    _write_event_journal_binding,
     adopt_event_journal,
     bind_event_journal,
     current_binding_description,
     describe_event_journal,
-    event_journal_binding_path,
-    event_journal_sqlite_path,
     open_event_journal,
     pending_event_journal_restart,
-    read_event_journal_binding,
-    record_opened_event_journal,
-    write_event_journal_binding,
 )
 from tests.conftest import postgres_journal_schema_url
 
@@ -126,11 +126,11 @@ class TestBindingRefusal:
     ) -> None:
         """An unbound install adopts what it is configured with, and remembers it."""
         runtime_paths = _runtime_paths(tmp_path)
-        assert read_event_journal_binding(runtime_paths.storage_root) is None
+        assert _read_event_journal_binding(runtime_paths.storage_root) is None
 
         generation = await _open_and_bind(runtime_paths)
 
-        binding = read_event_journal_binding(runtime_paths.storage_root)
+        binding = _read_event_journal_binding(runtime_paths.storage_root)
         assert binding is not None
         assert binding.generation == generation
         assert binding.database == "sqlite tracking/event_journal.db"
@@ -194,7 +194,7 @@ class TestBindingRefusal:
         """Treating a corrupt binding as absent would adopt whatever is configured."""
         runtime_paths = _runtime_paths(tmp_path)
         await _open_and_bind(runtime_paths)
-        event_journal_binding_path(runtime_paths.storage_root).write_text("{not json", encoding="utf-8")
+        _event_journal_binding_path(runtime_paths.storage_root).write_text("{not json", encoding="utf-8")
 
         with pytest.raises(EventJournalBindingError):
             await _open_and_bind(runtime_paths)
@@ -203,7 +203,7 @@ class TestBindingRefusal:
         """A binding that names no generation cannot certify anything."""
         runtime_paths = _runtime_paths(tmp_path)
         await _open_and_bind(runtime_paths)
-        event_journal_binding_path(runtime_paths.storage_root).write_text(
+        _event_journal_binding_path(runtime_paths.storage_root).write_text(
             '{"database": "sqlite tracking/event_journal.db"}',
             encoding="utf-8",
         )
@@ -228,7 +228,7 @@ class TestPublishingABindingIsOneStep:
         del attempt
         storage_path = tmp_path / "storage"
         published = [
-            EventJournalBinding(generation=f"generation-{index}" * 20, database=f"database-{index}" * 20)
+            _EventJournalBinding(generation=f"generation-{index}" * 20, database=f"database-{index}" * 20)
             for index in range(6)
         ]
         failures: list[Exception] = []
@@ -236,10 +236,10 @@ class TestPublishingABindingIsOneStep:
         # tested does not depend on how the scheduler feels about this machine.
         ready = threading.Barrier(len(published))
 
-        def publish(binding: EventJournalBinding) -> None:
+        def publish(binding: _EventJournalBinding) -> None:
             ready.wait()
             try:
-                write_event_journal_binding(storage_path, binding)
+                _write_event_journal_binding(storage_path, binding)
             except Exception as exc:
                 failures.append(exc)
 
@@ -250,7 +250,7 @@ class TestPublishingABindingIsOneStep:
             writer.join()
 
         assert failures == [], "a publisher must not be tripped by another publisher's temporary file"
-        assert read_event_journal_binding(storage_path) in published
+        assert _read_event_journal_binding(storage_path) in published
 
     @pytest.mark.asyncio
     async def test_two_first_binds_racing_cannot_both_come_back_bound(self, tmp_path: Path) -> None:
@@ -285,7 +285,7 @@ class TestPublishingABindingIsOneStep:
         refused = [outcome for outcome in outcomes if isinstance(outcome, EventJournalBindingError)]
         assert len(bound) == 1, f"exactly one of two racing first binds may succeed, got {outcomes}"
         assert len(refused) == 1, f"the loser has to hear about it, got {outcomes}"
-        binding = read_event_journal_binding(runtime_paths.storage_root)
+        binding = _read_event_journal_binding(runtime_paths.storage_root)
         assert binding is not None
         assert binding.generation == bound[0], "the published binding must be the one the winner returned"
 
@@ -351,7 +351,7 @@ class TestRefusalLeavesTheCandidateAlone:
         runtime_paths = _runtime_paths(tmp_path)
         await _open_and_bind(runtime_paths)
 
-        journal_file = event_journal_sqlite_path(runtime_paths.storage_root)
+        journal_file = _event_journal_sqlite_path(runtime_paths.storage_root)
         journal_file.unlink()
         _identity_only_sqlite(journal_file, "another-install")
         before = journal_file.read_bytes()
@@ -368,7 +368,7 @@ class TestRefusalLeavesTheCandidateAlone:
         runtime_paths = _runtime_paths(tmp_path)
         await _open_and_bind(runtime_paths)
 
-        journal_file = event_journal_sqlite_path(runtime_paths.storage_root)
+        journal_file = _event_journal_sqlite_path(runtime_paths.storage_root)
         journal_file.unlink()
         journal_file.touch()
 
@@ -425,7 +425,7 @@ class TestAdoptCommand:
         assert "Bound" in result.output
         # The refusal is gone, and the newly adopted database is now the bound one.
         adopted = await _open_and_bind(runtime_paths)
-        binding = read_event_journal_binding(runtime_paths.storage_root)
+        binding = _read_event_journal_binding(runtime_paths.storage_root)
         assert binding is not None
         assert binding.generation == adopted
 
@@ -439,7 +439,7 @@ class TestAdoptCommand:
         """
         runtime_paths = _runtime_paths(tmp_path)
         await _open_and_bind(runtime_paths)
-        before = event_journal_binding_path(runtime_paths.storage_root).read_bytes()
+        before = _event_journal_binding_path(runtime_paths.storage_root).read_bytes()
 
         with (
             mock.patch(
@@ -454,7 +454,7 @@ class TestAdoptCommand:
                 storage_path=runtime_paths.storage_root,
             )
 
-        assert event_journal_binding_path(runtime_paths.storage_root).read_bytes() == before
+        assert _event_journal_binding_path(runtime_paths.storage_root).read_bytes() == before
         # Still usable: the install starts against the journal it was bound to.
         await _open_and_bind(runtime_paths)
 
@@ -562,7 +562,7 @@ class TestAnUnreadableBindingIsStillABinding:
         del corruption
         runtime_paths = _runtime_paths(tmp_path)
         await _open_and_bind(runtime_paths)
-        event_journal_binding_path(runtime_paths.storage_root).write_bytes(written)
+        _event_journal_binding_path(runtime_paths.storage_root).write_bytes(written)
 
         with pytest.raises(EventJournalBindingError) as exc_info:
             await _open_and_bind(runtime_paths)
@@ -579,7 +579,7 @@ class TestAnUnreadableBindingIsStillABinding:
         """
         runtime_paths = _runtime_paths(tmp_path)
         await _open_and_bind(runtime_paths)
-        event_journal_binding_path(runtime_paths.storage_root).write_bytes(b"\xff\xfe{")
+        _event_journal_binding_path(runtime_paths.storage_root).write_bytes(b"\xff\xfe{")
 
         assert current_binding_description(runtime_paths.storage_root) is not None
 
@@ -641,12 +641,12 @@ class TestNonSecretDescription:
     def test_a_written_binding_round_trips(self, tmp_path: Path) -> None:
         """The binding file is read back by the next process, so it has to survive the trip."""
         storage_path = tmp_path / "storage"
-        binding = EventJournalBinding(generation="abc123", database="postgres host=db.example dbname=journal")
+        binding = _EventJournalBinding(generation="abc123", database="postgres host=db.example dbname=journal")
 
-        write_event_journal_binding(storage_path, binding)
+        _write_event_journal_binding(storage_path, binding)
 
-        assert read_event_journal_binding(storage_path) == binding
-        assert "db.example" in event_journal_binding_path(storage_path).read_text(encoding="utf-8")
+        assert _read_event_journal_binding(storage_path) == binding
+        assert "db.example" in _event_journal_binding_path(storage_path).read_text(encoding="utf-8")
 
 
 class TestNoSecretReachesDiskOrAMessage:
@@ -676,10 +676,10 @@ class TestNoSecretReachesDiskOrAMessage:
 
         await _open_and_bind(runtime_paths)
 
-        written = event_journal_binding_path(runtime_paths.storage_root).read_bytes()
+        written = _event_journal_binding_path(runtime_paths.storage_root).read_bytes()
         assert QUERY_PASSWORD.encode() not in written
         assert b"sslpassword" not in written
-        binding = read_event_journal_binding(runtime_paths.storage_root)
+        binding = _read_event_journal_binding(runtime_paths.storage_root)
         assert binding is not None
         assert binding.database.startswith("postgres host=")
         assert "dbname=" in binding.database
@@ -719,7 +719,7 @@ class TestPendingRestart:
     def test_a_backend_change_is_pending_once_a_journal_is_open(self, tmp_path: Path) -> None:
         """The store was opened at startup and every bot shares it, so this waits for a restart."""
         runtime_paths = _runtime_paths(tmp_path)
-        record_opened_event_journal(load_config(runtime_paths).event_journal, runtime_paths=runtime_paths)
+        _record_opened_event_journal(load_config(runtime_paths).event_journal, runtime_paths=runtime_paths)
 
         moved = dict(BASE_CONFIG)
         moved["event_journal"] = {"backend": "postgres", "database_url": "postgresql://journal.invalid/moved"}
@@ -734,7 +734,7 @@ class TestPendingRestart:
         operator to ignore the notice.
         """
         runtime_paths = _runtime_paths(tmp_path)
-        record_opened_event_journal(load_config(runtime_paths).event_journal, runtime_paths=runtime_paths)
+        _record_opened_event_journal(load_config(runtime_paths).event_journal, runtime_paths=runtime_paths)
 
         same_store = dict(BASE_CONFIG)
         same_store["event_journal"] = {

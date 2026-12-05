@@ -33,6 +33,14 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "GeneratedSummary",
+    "generate_summary",
+    "resolve_thread_summary_model_name",
+    "room_title_settings",
+    "title_error",
+]
+
 _MAX_INITIAL_TAGS = 3
 _MAX_MESSAGES_BEFORE_TRUNCATION = 50
 _TRUNCATION_EDGE_COUNT = 5

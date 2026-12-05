@@ -32,6 +32,8 @@ from mindroom.workspaces import resolve_workspace_relative_path
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["ReportPublishingTools"]
+
 _WORKFLOW_RUN_SOURCE_KEYS = frozenset({"run_id", "title"})
 _STATIC_SITE_SOURCE_KEYS = frozenset({"path", "title"})
 

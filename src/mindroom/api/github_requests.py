@@ -45,6 +45,16 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.oauth.credential_lifecycle import OAuthCredentialContext
 
+__all__ = [
+    "GitHubRequest",
+    "GitHubToken",
+    "delete_github_token",
+    "github_request",
+    "github_status",
+    "router",
+    "save_github_token",
+]
+
 logger = get_logger(__name__)
 
 

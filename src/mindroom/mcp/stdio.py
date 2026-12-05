@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from mcp.client.stdio import StdioServerParameters
     from mcp.os.win32.utilities import ServerProcess
 
+__all__ = ["open_stdio"]
+
 # As in the MCP SDK, cap the EOF and TERM waits even when the overall budget is large.
 _MAX_GRACE_SECONDS = 2.0
 _MAX_REAP_RESERVE_SECONDS = 0.5

@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     from mindroom.config.models import BackgroundToolJobsConfig
     from mindroom.constants import RuntimePaths
 
+__all__ = ["background_tool_jobs_enabled", "pending_background_tool_jobs_restart", "toolkit_is_background_excluded"]
+
 
 def background_tool_jobs_enabled(config: Config, runtime_paths: RuntimePaths) -> bool:
     """Use the startup setting, or the authored setting outside a managed instance."""

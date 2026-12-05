@@ -19,7 +19,6 @@ __all__ = (
     "CLAUDE_NATIVE_COMPACTION_MODEL_PREFIXES",
     "CLAUDE_NO_FORCED_TOOL_MODEL_PREFIXES",
     "CLAUDE_PREFIX_CHECKED_THINKING_MODELS",
-    "CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS",
     "CODEX_GPT_ALIAS",
     "CODEX_GPT_ENDPOINT",
     "CONFIG_INIT_ADDITIONAL_MODELS",
@@ -39,8 +38,6 @@ __all__ = (
     "LLAMA_CPP_GEMMA",
     "LLAMA_CPP_QWEN",
     "LOCAL_OPENAI_API_KEY_DEFAULT",
-    "LOCAL_QWEN_CONTEXT_WINDOW",
-    "LOCAL_QWEN_PRESET_NAME",
     "MEMORY_OLLAMA_LLM",
     "OLLAMA_GEMMA",
     "OLLAMA_HOST_DEFAULT",
@@ -50,10 +47,7 @@ __all__ = (
     "OPENAI_BASE_URL_DEFAULT",
     "OPENAI_DECISIONS_MODEL",
     "OPENAI_EMBEDDING_DIMENSIONS",
-    "OPENAI_EMBEDDING_LARGE",
     "OPENAI_EMBEDDING_SMALL",
-    "OPENAI_GPT_LUNA",
-    "OPENAI_GPT_SOL",
     "OPENAI_IMAGE",
     "OPENAI_IMAGE_ORIGINAL_NO_PATCH_BUDGET_PREFIXES",
     "OPENAI_IMAGE_PATCH_MODEL_PREFIXES",
@@ -61,12 +55,8 @@ __all__ = (
     "OPENAI_TRANSCRIPTION",
     "OPENAI_TTS",
     "OPENROUTER_BASE_URL_DEFAULT",
-    "OPENROUTER_OPENAI_EMBEDDING_SMALL",
-    "OPENROUTER_OPENAI_LUNA",
-    "OPENROUTER_OPENAI_TRANSCRIPTION",
     "OPENROUTER_SYSTEM_UPDATE_MODELS",
     "REPLICATE_VIDEO",
-    "SAAS_MODEL_PRESETS",
     "SENTENCE_TRANSFORMERS_DEFAULT",
     "TOOL_SEARCH_UNSUPPORTED_MODEL_ID_PREFIXES",
     "ZAI_BASE_URL_DEFAULT",
@@ -160,8 +150,8 @@ CODEX_GPT_ENDPOINT = "gpt-5.6-sol"
 _CODEX_CONTEXT_WINDOW = 258_000
 _KIMI = "k3.1-pro"
 _OPENAI_GPT = "gpt-6.2-astra"
-OPENAI_GPT_SOL = "gpt-6.2-sol"
-OPENAI_GPT_LUNA = "gpt-6-luna"
+_OPENAI_GPT_SOL = "gpt-6.2-sol"
+_OPENAI_GPT_LUNA = "gpt-6-luna"
 # The Decisions API serves only this model, so it does not follow the Luna default.
 OPENAI_DECISIONS_MODEL = "gpt-6-luna"
 # OpenAI model families whose models mostly reject sampling values other than their defaults, as gpt-5-mini, gpt-5.5,
@@ -197,7 +187,7 @@ GOOGLE_PROVIDER_DEFAULT_SAMPLING_MODEL_SUFFIXES = (
 # Mythos Preview (https://platform.claude.com/docs/en/build-with-claude/thinking#sampling-parameters), by the start of
 # their hyphenated and dotted ids; newer generations join them. Literal ids, because a model keeps the rule after the
 # preferred defaults move on from it.
-CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS = (
+_CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS = (
     "claude-fable-5",
     "claude-mythos-5",
     "claude-mythos-preview",
@@ -236,7 +226,7 @@ def claude_rejects_sampling_controls(model_id: str) -> bool:
     version, and gateway path or prefix.
     """
     folded = model_id.casefold()
-    return any(name in folded for name in CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS)
+    return any(name in folded for name in _CLAUDE_PROVIDER_DEFAULT_SAMPLING_MODELS)
 
 
 def openai_rejects_sampling_controls(model_id: str) -> bool:
@@ -257,8 +247,8 @@ OPENROUTER_SYSTEM_UPDATE_MODELS = frozenset({"anthropic/claude-opus-5.5"})
 _OPENROUTER_CLAUDE_HAIKU = "anthropic/claude-haiku-5.5"
 _OPENROUTER_GEMINI_HYDROGEN = f"google/{_GOOGLE_GEMINI_HYDROGEN}"
 _OPENROUTER_OPENAI_GPT = f"openai/{_OPENAI_GPT}"
-_OPENROUTER_OPENAI_SOL = f"openai/{OPENAI_GPT_SOL}"
-OPENROUTER_OPENAI_LUNA = f"openai/{OPENAI_GPT_LUNA}"
+_OPENROUTER_OPENAI_SOL = f"openai/{_OPENAI_GPT_SOL}"
+_OPENROUTER_OPENAI_LUNA = f"openai/{_OPENAI_GPT_LUNA}"
 # Not the ":free" variant: guardrail/data-policy restricted keys (such as
 # platform-provisioned hosted keys) have no endpoints for free models.
 _OPENROUTER_NEMOTRON = "nvidia/nemotron-3.5-super-vl"
@@ -292,17 +282,17 @@ LLAMA_CPP_GEMMA = "unsloth/gemma-4-26B-A4B-it-GGUF:UD-Q4_K_M"
 LLAMA_CPP_QWEN = "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"
 LLAMA_CPP_BASE_URL_DEFAULT = "http://localhost:8080/v1"
 LOCAL_OPENAI_API_KEY_DEFAULT = "sk-no-key-required"
-LOCAL_QWEN_PRESET_NAME = "qwen3_8_27b"
-LOCAL_QWEN_CONTEXT_WINDOW = 256_000
+_LOCAL_QWEN_PRESET_NAME = "qwen3_8_27b"
+_LOCAL_QWEN_CONTEXT_WINDOW = 256_000
 MEMORY_OLLAMA_LLM = OLLAMA_GEMMA
 
 OPENAI_EMBEDDING_SMALL = "text-embedding-3-small"
-OPENAI_EMBEDDING_LARGE = "text-embedding-3-large"
-OPENROUTER_OPENAI_EMBEDDING_SMALL = f"openai/{OPENAI_EMBEDDING_SMALL}"
+_OPENAI_EMBEDDING_LARGE = "text-embedding-3-large"
+_OPENROUTER_OPENAI_EMBEDDING_SMALL = f"openai/{OPENAI_EMBEDDING_SMALL}"
 SENTENCE_TRANSFORMERS_DEFAULT = "sentence-transformers/all-MiniLM-L6-v2"
 
 OPENAI_TRANSCRIPTION = "gpt-transcribe"
-OPENROUTER_OPENAI_TRANSCRIPTION = f"openai/{OPENAI_TRANSCRIPTION}"
+_OPENROUTER_OPENAI_TRANSCRIPTION = f"openai/{OPENAI_TRANSCRIPTION}"
 OPENAI_TTS = "gpt-realtime-2.1-mini"
 OPENAI_IMAGE = "gpt-image-2.6-sunburst"
 OPENAI_AVATAR_IMAGE = OPENAI_IMAGE
@@ -350,13 +340,13 @@ CONFIG_INIT_MODEL_ALTERNATIVES: Mapping[str, tuple[tuple[str, ModelPreset], ...]
             ("haiku", ModelPreset("bedrock_claude", _AWS_BEDROCK_CLAUDE_HAIKU, 1_000_000)),
         ),
         "openai": (
-            ("openai_sol", ModelPreset("openai", OPENAI_GPT_SOL, 1_050_000)),
-            ("openai_luna", ModelPreset("openai", OPENAI_GPT_LUNA, 1_050_000)),
+            ("openai_sol", ModelPreset("openai", _OPENAI_GPT_SOL, 1_050_000)),
+            ("openai_luna", ModelPreset("openai", _OPENAI_GPT_LUNA, 1_050_000)),
         ),
         "openrouter": (
             ("astra", ModelPreset("openrouter", _OPENROUTER_OPENAI_GPT, 1_050_000)),
             ("sol", ModelPreset("openrouter", _OPENROUTER_OPENAI_SOL, 1_050_000)),
-            ("luna", ModelPreset("openrouter", OPENROUTER_OPENAI_LUNA, 1_050_000)),
+            ("luna", ModelPreset("openrouter", _OPENROUTER_OPENAI_LUNA, 1_050_000)),
             ("fable", ModelPreset("openrouter", _OPENROUTER_CLAUDE_FABLE, 1_000_000)),
             ("opus", ModelPreset("openrouter", _OPENROUTER_CLAUDE_OPUS, 1_000_000)),
             ("haiku", ModelPreset("openrouter", _OPENROUTER_CLAUDE_HAIKU, 1_000_000)),
@@ -413,22 +403,22 @@ CONFIG_INIT_ADDITIONAL_MODELS: Mapping[str, tuple[tuple[str, ModelPreset], ...]]
                 "luna",
                 ModelPreset(
                     "codex",
-                    OPENAI_GPT_LUNA,
+                    _OPENAI_GPT_LUNA,
                     _CODEX_CONTEXT_WINDOW,
                     reasoning_effort="low",
                     display_name="Luna",
                 ),
             ),
         ),
-        "llama_cpp": ((LOCAL_QWEN_PRESET_NAME, ModelPreset("llama_cpp", LLAMA_CPP_QWEN, LOCAL_QWEN_CONTEXT_WINDOW)),),
-        "ollama": ((LOCAL_QWEN_PRESET_NAME, ModelPreset("ollama", OLLAMA_QWEN, _OLLAMA_CONTEXT_WINDOW)),),
+        "llama_cpp": ((_LOCAL_QWEN_PRESET_NAME, ModelPreset("llama_cpp", LLAMA_CPP_QWEN, _LOCAL_QWEN_CONTEXT_WINDOW)),),
+        "ollama": ((_LOCAL_QWEN_PRESET_NAME, ModelPreset("ollama", OLLAMA_QWEN, _OLLAMA_CONTEXT_WINDOW)),),
     },
 )
 
 # Additional model that config init assigns to the router and thread summaries (with their one-shot tags).
 CONFIG_INIT_HELPER_MODELS: Mapping[str, str] = MappingProxyType({"claude_code": "haiku", "codex": "luna"})
 
-SAAS_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
+_SAAS_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
     {
         "default": ModelPreset(
             "openrouter",
@@ -439,7 +429,7 @@ SAAS_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
         ),
         "astra": ModelPreset("openrouter", _OPENROUTER_OPENAI_GPT, 1_050_000),
         "sol": ModelPreset("openrouter", _OPENROUTER_OPENAI_SOL, 1_050_000),
-        "luna": ModelPreset("openrouter", OPENROUTER_OPENAI_LUNA, 1_050_000),
+        "luna": ModelPreset("openrouter", _OPENROUTER_OPENAI_LUNA, 1_050_000),
         "fable": ModelPreset("openrouter", _OPENROUTER_CLAUDE_FABLE, 1_000_000),
         "opus": ModelPreset("openrouter", _OPENROUTER_CLAUDE_OPUS, 1_000_000),
         "sonnet": ModelPreset("openrouter", _OPENROUTER_CLAUDE_SONNET, 1_000_000),
@@ -455,7 +445,7 @@ SAAS_MODEL_PRESETS: Mapping[str, ModelPreset] = MappingProxyType(
 
 OPENAI_EMBEDDING_DIMENSIONS: Mapping[str, int] = MappingProxyType(
     {
-        OPENAI_EMBEDDING_LARGE: 3072,
+        _OPENAI_EMBEDDING_LARGE: 3072,
         OPENAI_EMBEDDING_SMALL: 1536,
     },
 )

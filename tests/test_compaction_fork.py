@@ -39,8 +39,8 @@ from mindroom.history.summary_call import (
 )
 from mindroom.history.summary_fork import (
     SummaryFork,
+    _clear_fork_frames,
     build_scope_fork,
-    clear_fork_frames,
     has_fork_frame,
     holds_fold_basis,
     lookup_fork_frame,
@@ -137,9 +137,9 @@ class _StructuredAnswer(BaseModel):
 
 @pytest.fixture(autouse=True)
 def _reset_fork_frames() -> Iterator[None]:
-    clear_fork_frames()
+    _clear_fork_frames()
     yield
-    clear_fork_frames()
+    _clear_fork_frames()
 
 
 def _msg(role: str, content: str | None) -> Message:
@@ -1346,7 +1346,7 @@ async def test_live_compact_scope_now_warm_hit_and_cold_or_drifted_fallback(
         xml_calls: SummaryCalls,
         remembered: tuple[Message, ...] | None,
     ) -> bool:
-        clear_fork_frames()
+        _clear_fork_frames()
         monkeypatch.setattr("mindroom.history.summarizer.generate_compaction_summary", xml_calls)
         _install_default(monkeypatch, model)
         seed_session(storage, _session(sid, runs=[_warm_run(model, template, 4_000, run_id=f"r-{sid}")]))

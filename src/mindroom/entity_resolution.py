@@ -28,6 +28,30 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.state import MatrixState
 
+__all__ = [
+    "DuplicateManagedEntityIdentityError",
+    "EntityIdentityRegistry",
+    "MissingManagedEntityAccountError",
+    "configured_bot_user_ids_for_room",
+    "configured_call_agent_name_for_room",
+    "configured_routable_entity_ids_for_room",
+    "configured_routable_entity_names_for_room",
+    "current_entity_id",
+    "current_internal_sender_ids",
+    "entity_identity_registry",
+    "is_configured_room",
+    "managed_entity_power_user_ids_for_room",
+    "names_room",
+    "owner_matrix_id",
+    "persist_offline_entity_accounts",
+    "persisted_bot_user_ids",
+    "persisted_owner_matrix_id",
+    "prepared_entity_names_by_user_id",
+    "resolve_agent_thread_mode",
+    "resolve_room_scoped_value",
+    "router_agents_for_room",
+]
+
 
 class MissingManagedEntityAccountError(RuntimeError):
     """Raised when runtime entity identity is requested before account preparation."""

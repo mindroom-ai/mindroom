@@ -24,10 +24,10 @@ _ACTIONABLE_NOTICE_CARD_STATUSES = (
 )
 _QUALIFYING_MESSAGE_TYPES = frozenset({"m.text", "m.emote", "m.image", "m.audio", "m.video", "m.file", "m.location"})
 
-__all__ = ["event_origin_server_ts", "extract_auto_reopen_reply"]
+__all__ = ["extract_auto_reopen_reply"]
 
 
-def event_origin_server_ts(source: Mapping[str, object]) -> int | None:
+def _event_origin_server_ts(source: Mapping[str, object]) -> int | None:
     """Return an event's integer ``origin_server_ts`` in ms, rejecting booleans and non-integers."""
     ts = source.get("origin_server_ts")
     return ts if type(ts) is int else None
@@ -58,7 +58,7 @@ def extract_auto_reopen_reply(
 ) -> tuple[str, str, int] | None:
     """Return ``(thread_root_id, event_id, origin_server_ts)`` when cleartext ``source`` is a qualifying new reply."""
     event_id, sender, raw_content = source.get("event_id"), source.get("sender"), source.get("content")
-    origin_server_ts = event_origin_server_ts(source)
+    origin_server_ts = _event_origin_server_ts(source)
     if (
         "state_key" in source
         or not isinstance(event_id, str)

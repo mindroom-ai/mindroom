@@ -96,6 +96,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.turn_model import TurnModel
 
+__all__ = ["AgentApprovalExecution", "continuation_model", "note_reply_model"]
+
 
 @dataclass(frozen=True)
 class _CollectedAgentContinuation:

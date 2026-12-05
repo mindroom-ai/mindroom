@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["GmailTools"]
+
 logger = get_logger(__name__)
 
 _EMAIL_PATTERN = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")

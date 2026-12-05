@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
     from mindroom.bot import AgentBot
 
+__all__ = ["joined_bot", "membership_observers", "room_poster", "room_steward"]
+
 
 def _pick_steward(candidates: Iterable[tuple[str, float]]) -> str | None:
     """Return the Matrix ID with the highest power among ``(matrix_user_id, power)`` pairs, ties to the lowest ID."""

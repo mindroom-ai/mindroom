@@ -485,7 +485,7 @@ class ClaudeProvider:
             owner["thinking"] = thinking
         return params
 
-    def has_strict_thinking_prefix(self, request: ModelRequest) -> bool:
+    def _has_strict_thinking_prefix(self, request: ModelRequest) -> bool:
         """Return whether rewriting earlier in-turn messages would invalidate active signed thinking blocks."""
         sent_model_id = self.settings.sent_model_id(self.identity.id)
         if not checks_thinking_prefix(sent_model_id, self.route):
@@ -1142,7 +1142,7 @@ def build_provider(model_config: ModelConfig, runtime_paths: RuntimePaths) -> Cl
         return provider
     return replace(
         provider,
-        capabilities=replace(provider.capabilities, strict_thinking_prefix=provider.has_strict_thinking_prefix),
+        capabilities=replace(provider.capabilities, strict_thinking_prefix=provider._has_strict_thinking_prefix),
     )
 
 

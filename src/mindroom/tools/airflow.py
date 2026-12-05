@@ -24,6 +24,8 @@ from mindroom.tools.native_helpers import UNSET, UnsetType, resolve_toggle
 if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
 
+__all__ = ["airflow_tools"]
+
 logger = get_logger(__name__)
 
 

@@ -81,6 +81,8 @@ if TYPE_CHECKING:
 
     type _OwnedRun = ScriptRunRecord | WorkflowRun
 
+__all__ = ["ScriptRuntimeLifecycle", "build_script_runtime", "optional_script_gateway_url"]
+
 logger = get_logger(__name__)
 
 _SCRIPT_RETENTION_SECONDS_ENV = "MINDROOM_SCRIPT_RETENTION_SECONDS"

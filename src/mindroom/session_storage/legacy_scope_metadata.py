@@ -14,6 +14,14 @@ if TYPE_CHECKING:
 
     from mindroom.session_storage.schema import TableNames
 
+__all__ = [
+    "LEGACY_COMPACTION_METADATA_KEY",
+    "LEGACY_MATRIX_HISTORY_METADATA_KEY",
+    "flatten_history_metadata",
+    "legacy_seen_event_ids",
+    "scope_states",
+]
+
 # The session metadata keys that held each scope's history state, and the versions their readers accepted.
 LEGACY_COMPACTION_METADATA_KEY = "mindroom_compaction"
 LEGACY_MATRIX_HISTORY_METADATA_KEY = "mindroom_matrix_history"

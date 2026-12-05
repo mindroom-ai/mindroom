@@ -52,6 +52,15 @@ from mindroom.workers.models import (
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "LocalWorkerStatePaths",
+    "ensure_local_script_worker_state_locked",
+    "ensure_local_worker_state_locked",
+    "get_local_worker_manager",
+    "local_worker_state_paths_for_root",
+    "local_worker_state_paths_from_handle",
+]
+
 _WORKER_INITIALIZATION_LOCKS = WorkerLocks()
 
 

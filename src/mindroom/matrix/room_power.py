@@ -14,6 +14,16 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "ROOM_ADMIN_POWER_LEVEL",
+    "create_content_room_version",
+    "has_privileged_creators",
+    "invite_power_level",
+    "privileged_creators",
+    "send_power_level",
+    "user_power_level",
+]
+
 _PRIVILEGED_CREATOR_PREVIEW_VERSION = "org.matrix.hydra.11"
 _FIRST_PRIVILEGED_CREATOR_VERSION = 12
 _DEFAULT_USER_POWER_LEVEL = 0

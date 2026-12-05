@@ -13,6 +13,15 @@ from mindroom.tool_jobs.control import job_owns_execution
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "default_run_timeout_seconds",
+    "normalize_shell_args",
+    "shell_args_to_command",
+    "shell_call_timeout",
+    "shell_job_wait_seconds",
+    "shell_request_budget_seconds",
+]
+
 _DESKTOP_SHELL_FUNCTION = "run_desktop_shell"
 _DEFAULT_RUN_TIMEOUT_SECONDS = 120
 _SHELL_ARGS_ERROR = (

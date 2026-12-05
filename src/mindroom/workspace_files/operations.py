@@ -35,6 +35,22 @@ from mindroom.path_safety import resolve_base_dir_path, resolve_tool_base_dir, w
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+__all__ = [
+    "ENTRY_KINDS",
+    "FileContent",
+    "Folder",
+    "Saved",
+    "StaleEtagError",
+    "create_file",
+    "delete",
+    "is_hidden",
+    "list_folder",
+    "make_folder",
+    "move",
+    "read_file",
+    "save_file",
+]
+
 _MAX_FILE_BYTES = 5 << 20
 _MAX_FOLDER_ENTRIES = 5000
 

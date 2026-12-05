@@ -35,6 +35,20 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "AvatarGenerationError",
+    "AvatarSyncError",
+    "MinimalModeUnavailableError",
+    "StructuredReplyError",
+    "describe_reply_error",
+    "empty_response_error_info",
+    "log_reply_error",
+    "minimal_mode_failure_message",
+    "model_error_labels",
+    "needs_provider_key",
+    "with_error_fallback",
+]
+
 logger = get_logger(__name__)
 
 _STALL_DURATION_RE = re.compile(r"\bfor\s+(\d+(?:\.\d+)?)s\b")

@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.models import FileAccess
 
+__all__ = ["MindRoomE2BTools"]
+
 _E2BRunAction = Literal["python", "command", "stream_command", "background_command", "kill_background", "server"]
 _E2BInspectAction = Literal["list_files", "read_file", "watch_directory", "status", "list_sandboxes", "public_url"]
 _E2BFilesAction = Literal["write", "upload", "download", "download_png", "download_chart"]

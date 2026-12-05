@@ -36,7 +36,7 @@ from nio.store import SqliteMemoryStore
 
 from mindroom.desktop.client import DesktopResponseRouter
 from mindroom.desktop.pairing import confirm_desktop_pairing, create_desktop_pairing
-from mindroom.desktop.pairing_receiver import DesktopPairingReceiver
+from mindroom.desktop.pairing_receiver import _DesktopPairingReceiver
 from mindroom.desktop.protocol import DesktopCommand, DesktopResponse, desktop_pairing_verification
 from mindroom.desktop.session import load_desktop_session
 from mindroom.matrix.client_session import MindRoomAsyncClient, matrix_client_config
@@ -285,7 +285,7 @@ def _cloud_side(tmp_path: Path, access_token: str) -> Iterator[_CloudSide]:
         )
         controller.restore_login(CONTROLLER, CONTROLLER_DEVICE, "controller-access-token")
         await controller.keys_upload()
-        receiver = DesktopPairingReceiver(client=controller, agent_name=AGENT, runtime_paths=runtime_paths)
+        receiver = _DesktopPairingReceiver(client=controller, agent_name=AGENT, runtime_paths=runtime_paths)
         controller.add_to_device_callback(receiver.on_event, nio.AuthenticatedToDeviceEvent)  # type: ignore[arg-type]
         task = asyncio.create_task(_serve_controller(homeserver, controller, stop))
         return app_runner, url, controller, task

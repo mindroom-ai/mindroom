@@ -22,6 +22,15 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = [
+    "InteractiveMetadata",
+    "add_reaction_buttons",
+    "build_prompt_content",
+    "build_selection_prompt",
+    "hide_unfinished_interactive",
+    "parse_and_format_interactive",
+]
+
 logger = get_logger(__name__)
 
 _MAX_PROMPT_METADATA_BYTES = 8_000

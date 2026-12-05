@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["reconcile_room_accounts", "reconcile_room_router_binding"]
+
 logger = get_logger(__name__)
 _LOCKS: WeakValueDictionary[tuple[Path, str], asyncio.Lock] = WeakValueDictionary()
 

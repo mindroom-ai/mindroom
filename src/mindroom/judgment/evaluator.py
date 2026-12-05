@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from mindroom.judgment.state import JudgmentRequest
     from mindroom.llm.usage import ProviderCall
 
+__all__ = ["BatchEvaluator", "create_batch_evaluator", "create_choice_evaluator", "create_judgment_evaluator"]
+
 logger = get_logger(__name__)
 
 type _JudgmentEvaluator[T] = Callable[[JudgmentRequest], Awaitable[JudgmentResult[T]]]

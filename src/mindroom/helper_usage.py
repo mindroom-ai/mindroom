@@ -25,6 +25,16 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
     from mindroom.usage.storage import IndependentUsageKind
 
+__all__ = [
+    "HelperUsageOwner",
+    "get_helper_usage_owner",
+    "helper_usage_context",
+    "helper_usage_owner_context",
+    "record_helper_usage",
+    "record_run_usage",
+    "record_system_usage",
+]
+
 
 @dataclass(frozen=True)
 class HelperUsageOwner:

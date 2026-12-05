@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
     from mindroom.knowledge.indexing_config import IndexingSettings
 
+__all__ = ["collection_lifetime_lock", "read_collection"]
+
 
 @contextmanager
 def collection_lifetime_lock(storage_path: Path, *, exclusive: bool) -> Iterator[None]:

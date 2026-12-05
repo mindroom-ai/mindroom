@@ -10,10 +10,10 @@ from pydantic import ValidationError
 
 from mindroom.ai_policy import (
     AIPolicyError,
+    _narrow_ai_policy_scope,
     allowed_tags,
     current_ai_policy_scope,
     intersect_allowlists,
-    narrow_ai_policy_scope,
     narrowed_ai_policy,
     rebind_ai_policy_scope,
     require_tags_allowed,
@@ -60,11 +60,11 @@ def test_nested_scope_meets_global_and_captured_caps_and_unwinds() -> None:
     """Neither an inner scope nor a retained callback can widen restrictions; worker snapshots preserve the meet."""
     policy = AIPolicyConfig(default=["local", "remote"], purposes={"embedding": "any", "summary": []})
     assert intersect_allowlists(None, "any") is None
-    with narrow_ai_policy_scope(["local", "internal"], label="caller"):
+    with _narrow_ai_policy_scope(["local", "internal"], label="caller"):
         captured = restricted_ai_policy_scope()
     assert captured is not None
-    with narrow_ai_policy_scope(["remote", "local"], label="team"), rebind_ai_policy_scope(captured):
-        with narrow_ai_policy_scope("any", label="child"):
+    with _narrow_ai_policy_scope(["remote", "local"], label="team"), rebind_ai_policy_scope(captured):
+        with _narrow_ai_policy_scope("any", label="child"):
             assert allowed_tags(policy, "chat") == {"local"}
             assert allowed_tags(policy, "embedding") == {"local"}
             assert allowed_tags(policy, "summary") == set()
@@ -78,7 +78,7 @@ def test_nested_scope_meets_global_and_captured_caps_and_unwinds() -> None:
 
 def test_deny_all_applies_even_without_global_policy() -> None:
     """An explicit empty zone is distinct from inheritance, including on the denial reporting path."""
-    with narrow_ai_policy_scope([], label="agents.locked"), pytest.raises(AIPolicyError) as caught:
+    with _narrow_ai_policy_scope([], label="agents.locked"), pytest.raises(AIPolicyError) as caught:
         require_tags_allowed(None, purpose="chat", destination="models.local", tags=["local"])
     assert caught.value.scope == "agents.locked"
     assert caught.value.allowed_tags == ()
@@ -87,7 +87,7 @@ def test_deny_all_applies_even_without_global_policy() -> None:
 @pytest.mark.asyncio
 async def test_scope_decorator_binds_defaults_and_rejects_streaming_operations() -> None:
     """An awaited call is scoped, but a generator must explicitly bind during iteration."""
-    decorate = with_ai_policy_scope(lambda tags: narrow_ai_policy_scope(tags, label="default"))
+    decorate = with_ai_policy_scope(lambda tags: _narrow_ai_policy_scope(tags, label="default"))
 
     @decorate
     async def read(tags: tuple[str, ...] = ("local",)) -> frozenset[str] | None:  # noqa: ARG001

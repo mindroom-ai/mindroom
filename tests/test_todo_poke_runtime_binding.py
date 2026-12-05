@@ -36,7 +36,7 @@ from mindroom.custom_tools.todo_poke import (
     TodoPokePolicy,
     TodoPokeRequesterKind,
     TodoPokeWorker,
-    scan_todo_pokes,
+    _scan_todo_pokes,
 )
 from mindroom.custom_tools.todo_state import state_root as todo_state_root
 from mindroom.custom_tools.todo_state import todo_item, todos_path
@@ -57,8 +57,8 @@ from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_policy import TurnPolicy
 from mindroom.turn_record import TurnRecord
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -455,7 +455,7 @@ async def test_scan_waits_for_pending_membership_without_pruning_human_record(tm
         clock=lambda: datetime.now(UTC),
     )
 
-    assert await scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 0
+    assert await _scan_todo_pokes(TodoPokePolicy(quiet_seconds=0), deps) == 0
 
     sender.assert_not_awaited()
     assert json.loads(poke_state_path.read_text(encoding="utf-8")) == seeded_state
@@ -515,7 +515,7 @@ async def test_todo_poke_relays_file_denials(tmp_path: Path, mode: str) -> None:
     if mode in {"null", "malformed"}:
         data["turn_restrictions"] = None if mode == "null" else {"denied": "invalid"}
         path.write_text(json.dumps(data), encoding="utf-8")
-        expected = MALFORMED_TURN_RESTRICTIONS.to_dict()
+        expected = _MALFORMED_TURN_RESTRICTIONS.to_dict()
 
     send = AsyncMock(return_value=DeliveredMatrixEvent("$poke", {}))
     deps = TodoPokeDeps(
@@ -528,7 +528,7 @@ async def test_todo_poke_relays_file_denials(tmp_path: Path, mode: str) -> None:
         clock=lambda: datetime.now(UTC) + timedelta(minutes=10),
     )
     with patch("mindroom.hooks.sender.send_matrix_message", send):
-        assert await scan_todo_pokes(TodoPokePolicy(), deps) == 1
+        assert await _scan_todo_pokes(TodoPokePolicy(), deps) == 1
     wire = stamped(send.await_args.args[2], send.await_args.kwargs["provenance"])
     assert wire.get(TURN_RESTRICTIONS_KEY) == expected
     assert "Final draft" in wire["body"]
@@ -1027,13 +1027,13 @@ async def test_first_poke_waits_for_human_reply_behind_bot_messages(tmp_path: Pa
     )
     policy = TodoPokePolicy(quiet_seconds=60)
 
-    assert await scan_todo_pokes(policy, deps) == 0
+    assert await _scan_todo_pokes(policy, deps) == 0
     assert reader.read.await_args_list == [
         call(room_id=room_id, thread_id=thread_id, limit=50, before=cursor) for cursor in (None, before)
     ]
     sender.assert_not_awaited()
     now = human_at + timedelta(seconds=policy.quiet_seconds)
-    assert await scan_todo_pokes(policy, deps) == 1
+    assert await _scan_todo_pokes(policy, deps) == 1
     sender.assert_awaited_once()
 
 

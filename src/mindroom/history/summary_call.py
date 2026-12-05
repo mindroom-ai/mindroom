@@ -45,6 +45,21 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ModelProvider
     from mindroom.llm.usage import ProviderCall
 
+__all__ = [
+    "DEFAULT_SUMMARY_RETRY_POLICY",
+    "CompactionForkToolCallError",
+    "CompactionSummaryIncompleteError",
+    "CompactionSummaryOutputLimitError",
+    "SummaryBudgetExceededError",
+    "SummaryRetryPolicy",
+    "SummaryUsageRecorder",
+    "build_summary_request_messages",
+    "generate_compaction_summary",
+    "is_summary_timeout",
+    "request_compaction_summary",
+    "request_native_compaction",
+]
+
 logger = get_logger(__name__)
 
 _COMPACTION_CANCEL_DRAIN_TIMEOUT_SECONDS = 1.0

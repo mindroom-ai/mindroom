@@ -1,4 +1,4 @@
-"""Page and tab action dispatch helpers for ``LocalPlaywrightDesktopBrowser``."""
+"""Page and tab action dispatch helpers for ``_LocalPlaywrightDesktopBrowser``."""
 
 from __future__ import annotations
 
@@ -663,4 +663,8 @@ ACTION_HANDLERS: dict[str, Callable[[LocalBrowserActionHost, dict[str, object]],
     "upload": _run_upload,
 }
 
-__all__ = ["ACTION_HANDLERS", "LocalBrowserActionHost", "run_tab_state"]
+__all__ = [
+    "ACTION_HANDLERS",
+    "LocalBrowserActionHost",
+    "run_tab_state",
+]

@@ -83,6 +83,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.reactive_triggers.models import TriggerEvent
 
+__all__ = [
+    "ExternalEventSourceAcceptedResponse",
+    "event_sources_router",
+    "post_external_event_source",
+    "post_external_trigger",
+    "router",
+]
+
 router = APIRouter(prefix="/api/triggers", tags=["external-triggers"])
 event_sources_router = APIRouter(prefix="/api/event-sources", tags=["external-triggers"])
 logger = get_logger(__name__)

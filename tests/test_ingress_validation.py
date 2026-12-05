@@ -49,8 +49,8 @@ from mindroom.journal_dispatch import _route_as_message
 from mindroom.matrix.state import MatrixState
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -287,7 +287,7 @@ def test_only_trusted_ingress_reads_policy_and_binds_a_per_fire_scope_once(tmp_p
     # The same untrusted field is ignored, whereas a trusted corrupt value fails closed.
     assert not validator.classify_source("@user:localhost", source, room_id=room_id).restrictions.is_restricted
     assert validator.classify_source(sender, source, room_id=room_id).restrictions == TurnRestrictions(
-        MALFORMED_TURN_RESTRICTIONS.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
+        _MALFORMED_TURN_RESTRICTIONS.denied | {SCRIPT_CHECK_WRITE_CAPABILITY},
     )
 
 

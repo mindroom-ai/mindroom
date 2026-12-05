@@ -11,6 +11,12 @@ from mindroom.tool_system.dependencies import ensure_optional_deps
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "effective_knowledge_embedder_signature",
+    "effective_mem0_embedder_signature",
+    "ensure_sentence_transformers_dependencies",
+]
+
 # EmbeddingGemma 2 loads its video processor, which needs torchvision, even for text.
 _SENTENCE_TRANSFORMERS_DEPENDENCIES = ["sentence-transformers", "torchvision"]
 _SENTENCE_TRANSFORMERS_EXTRA = "sentence_transformers"

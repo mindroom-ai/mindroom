@@ -9,6 +9,8 @@ from mindroom.desktop.protocol import DesktopResponse
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = ["parse_legacy_records"]
+
 # These bounds belong to the retired JSON format, independently of SQLite capacity.
 _MAX_ENTRIES = 1024
 _MAX_SESSIONS = 128

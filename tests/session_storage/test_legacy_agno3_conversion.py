@@ -30,7 +30,7 @@ from mindroom.session_storage import legacy_agno3_conversion
 from mindroom.session_storage import store as store_module
 from mindroom.session_storage.agent_storage import prepare_conversation_database
 from mindroom.session_storage.legacy_agno3_conversion import (
-    BACKUP_SUFFIX,
+    _BACKUP_SUFFIX,
     convert_conversation_database,
     migrate_conversation_storage,
 )
@@ -1505,7 +1505,7 @@ def test_every_input_converts_once_and_the_same_way_twice(tmp_path: Path, name: 
     for copy in ("first", "second"):
         database, names = _restore(_DUMPS[name], tmp_path / copy)
         original = database.read_bytes()
-        backup = database.with_name(f"{database.name}{BACKUP_SUFFIX}")
+        backup = database.with_name(f"{database.name}{_BACKUP_SUFFIX}")
         with deterministic():
             prepare_conversation_database(database, names, recorded_owner(database))
             converted = _dump(database)
@@ -1534,7 +1534,7 @@ def test_a_failed_conversion_leaves_the_database_as_it_was(tmp_path: Path, monke
             prepare_conversation_database(database, names, named_owner(names))
     assert database.read_bytes() == original
     assert not _is_converted(database)
-    backup = database.with_name(f"{database.name}{BACKUP_SUFFIX}")
+    backup = database.with_name(f"{database.name}{_BACKUP_SUFFIX}")
     backup.write_bytes(b"stale")
 
     prepare_conversation_database(database, names, named_owner(names))
@@ -1586,7 +1586,7 @@ def test_the_marker_is_read_again_under_the_write_lock(tmp_path: Path, monkeypat
     prepare_conversation_database(database, names, named_owner(names))
 
     assert len(converts) == 1
-    assert database.with_name(f"{database.name}{BACKUP_SUFFIX}").read_bytes() == original
+    assert database.with_name(f"{database.name}{_BACKUP_SUFFIX}").read_bytes() == original
 
 
 def test_no_other_process_writes_between_the_backup_and_the_commit(
@@ -1637,7 +1637,7 @@ def test_a_write_ahead_log_database_is_checkpointed_and_converted(tmp_path: Path
             '{"only": "in the log"}',
         }
     restored = tmp_path / "restored.db"
-    shutil.copyfile(database.with_name(f"{database.name}{BACKUP_SUFFIX}"), restored)
+    shutil.copyfile(database.with_name(f"{database.name}{_BACKUP_SUFFIX}"), restored)
     with closing(sqlite3.connect(restored)) as connection:
         assert {row[0] for row in connection.execute(f'SELECT metadata FROM "{names.sessions}"')} == {  # noqa: S608
             '{"only": "in the log"}',
@@ -1671,7 +1671,7 @@ def test_a_hot_journal_is_rolled_back_before_the_backup(tmp_path: Path) -> None:
 
     prepare_conversation_database(database, names, named_owner(names))
 
-    assert database.with_name(f"{database.name}{BACKUP_SUFFIX}").read_bytes() == committed
+    assert database.with_name(f"{database.name}{_BACKUP_SUFFIX}").read_bytes() == committed
     assert "filler" not in _tables(database)
 
 
@@ -1690,7 +1690,7 @@ def test_a_database_without_a_sessions_table_only_gets_the_v2_tables(tmp_path: P
             prepare_conversation_database(database, _NAMES, named_owner(_NAMES))
 
         assert {_NAMES.log_meta, _NAMES.log_runs, _NAMES.usage} <= _tables(database)
-        assert database.with_name(f"{database.name}{BACKUP_SUFFIX}").exists() == (name == "other")
+        assert database.with_name(f"{database.name}{_BACKUP_SUFFIX}").exists() == (name == "other")
         assert _skipped(logs, "conversation_converted") == ([str(database)] if name == "other" else [])
 
 
@@ -1777,7 +1777,7 @@ def test_an_interrupted_conversion_converts_on_retry_with_the_free_space_of_the_
     """An attempt that fails after its backup rolls back, and its backup does not count against the retry's space."""
     database = _database_of_large_runs(tmp_path, 4)
     original = database.read_bytes()
-    backup = database.with_name(f"{database.name}{BACKUP_SUFFIX}")
+    backup = database.with_name(f"{database.name}{_BACKUP_SUFFIX}")
     needed = 5 * len(original) // 2
     statvfs = os.statvfs
 

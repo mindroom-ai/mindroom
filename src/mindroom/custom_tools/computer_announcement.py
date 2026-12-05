@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.invocation import ToolCall, ToolMiddleware, ToolNext
 
+__all__ = ["computer_announcement_middleware"]
+
 logger = get_logger(__name__)
 
 

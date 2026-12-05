@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from mindroom.agent_loop.tools import RefusedCall, plan_tool_batch
 from mindroom.agent_reply_membership import AgentReplyMembershipIndex
-from mindroom.agents import apply_tool_approval_capability, create_agent
+from mindroom.agents import _apply_tool_approval_capability, create_agent
 from mindroom.api import room_triggers
 from mindroom.api.app_state import ExternalTriggerRuntime, ensure_app_state
 from mindroom.config.approval import ApprovalRuleConfig, ToolApprovalConfig
@@ -72,8 +72,8 @@ from mindroom.tools.triggers import _NON_CODE_TRIGGER_ACTIONS
 from mindroom.turn_model import ModelScope, resolve_turn_model
 from mindroom.turn_origin import SenderKind, TurnIntent, TurnOrigin, TurnTrust
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     TurnRestrictions,
     default_capability_denial_message,
@@ -260,7 +260,7 @@ async def _call(tool: TriggersTools, ctx: ToolRuntimeContext, **kwargs: object) 
             TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY, SCRIPT_CHECK_WRITE_CAPABILITY})),
             id="both",
         ),
-        pytest.param(MALFORMED_TURN_RESTRICTIONS, id="wildcard"),
+        pytest.param(_MALFORMED_TURN_RESTRICTIONS, id="wildcard"),
     ],
 )
 def test_watch_script_is_refused_before_approval(tmp_path: Path, restrictions: TurnRestrictions) -> None:
@@ -660,7 +660,7 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
     )
 
     toolkit = TriggersTools()
-    offered = apply_tool_approval_capability(
+    offered = _apply_tool_approval_capability(
         adapt_toolkit(toolkit, key="triggers", registered="triggers"),
         toolkit,
         ctx.config,
@@ -700,7 +700,7 @@ async def test_approval_alias_grants_non_resumable_and_voice_responder(tmp_path:
             ctx.runtime_paths,
         )
 
-    desk_offered = apply_tool_approval_capability(
+    desk_offered = _apply_tool_approval_capability(
         adapt_toolkit(DesktopTools(), key="desktop", registered="desktop"),
         DesktopTools(),
         _cfg_with("desktop", "desktop_read", "desktop_control"),

@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.store import WorkflowRunStore
 
+__all__ = ["stream_workflow_reply"]
+
 
 @contextmanager
 def _observing(run_id: str, status: RunStatus, phase: str) -> Iterator[None]:

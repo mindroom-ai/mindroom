@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["CallTranscript"]
+
 logger = get_logger(__name__)
 
 _TRANSCRIPT_DIRNAME = "calls"

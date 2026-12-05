@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.embeddings.base import Embedder
 
+__all__ = ["MindRoomEmbedder", "MindRoomFalkorDriver", "MindRoomLLMClient", "UnusedCrossEncoder"]
+
 # Requests in flight at once for an embedder that embeds one text per request.
 _EMBED_CONCURRENCY = 8
 

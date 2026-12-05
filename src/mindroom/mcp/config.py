@@ -10,6 +10,17 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.validation import OptionalNonBlankStr  # noqa: TC001
 
+__all__ = [
+    "MCPOAuthConfig",
+    "MCPServerConfig",
+    "MCPTransport",
+    "mcp_oauth_bridge_function_names",
+    "normalize_mcp_server_id",
+    "resolved_mcp_tool_prefix",
+    "validate_mcp_agent_overrides",
+    "validate_mcp_function_name",
+]
+
 MCPTransport = Literal["stdio", "sse", "streamable-http"]
 _MCPOAuthDiscoveryMode = Literal["auto", "manual"]
 _MCPOAuthTokenEndpointAuthMethod = Literal["none", "client_secret_post", "client_secret_basic"]

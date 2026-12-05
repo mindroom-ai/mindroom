@@ -11,6 +11,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["check_rate_limit"]
+
 
 def check_rate_limit(
     *,

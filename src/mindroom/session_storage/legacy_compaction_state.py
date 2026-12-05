@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
     from mindroom.session_storage.legacy_agno3_schema import AgnoTableNames
 
+__all__ = ["adopt_summary_rows", "adoption_copy_bytes"]
+
 # LEGACY_COMPAT: Destructive compaction state without an archive.
 # Legacy format: A v2 ``mindroom_compaction`` scope state holding ``compacted_run_ids``
 # tombstones and ``last_compacted_at``/``last_summary_model``/``last_compacted_run_count``

@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 
 type UnreadableLayout = Literal["session table unavailable", "session schema unsupported", "usage schema unsupported"]
 
-SESSION_CHUNK_SIZE = 500
-USAGE_CHUNK_SIZE = 200
+_SESSION_CHUNK_SIZE = 500
+_USAGE_CHUNK_SIZE = 200
 
 _SESSION_COLUMNS = frozenset({"session_id", "user_id"})
 _META_COLUMNS = frozenset({"version", "owner_kind", "owner_id"})
@@ -85,7 +85,7 @@ def _has_supported_columns(connection: sqlite3.Connection, table: str, required:
     )
 
 
-def unreadable_layout(connection: sqlite3.Connection, names: TableNames) -> UnreadableLayout | None:
+def _unreadable_layout(connection: sqlite3.Connection, names: TableNames) -> UnreadableLayout | None:
     """Return why the database lacks a table or column these reads need, or None when it has them all.
 
     The sessions table is required; the usage ledger only when the database has one. Tables that shadow SQLite's
@@ -101,7 +101,7 @@ def unreadable_layout(connection: sqlite3.Connection, names: TableNames) -> Unre
     return None
 
 
-def recorded_meta(connection: sqlite3.Connection, names: TableNames) -> RecordedMeta | None:
+def _recorded_meta(connection: sqlite3.Connection, names: TableNames) -> RecordedMeta | None:
     """Return what the meta row records, or None when the database records no owner."""
     meta = names.log_meta
     if meta not in table_names(connection) or not _META_COLUMNS.issubset(table_columns(connection, meta)):
@@ -183,7 +183,7 @@ def _read_all_sessions(
             connection,
             session_sql,
             max_rowid=max_session_rowid,
-            chunk_size=SESSION_CHUNK_SIZE,
+            chunk_size=_SESSION_CHUNK_SIZE,
         )
         for _rowid, session_id, user_id in batch
     ]
@@ -195,8 +195,8 @@ def _read_sessions_by_ids(
     session_ids: Sequence[object],
 ) -> list[StoredSession]:
     matched_rows: list[tuple[int, StoredSession]] = []
-    for offset in range(0, len(session_ids), SESSION_CHUNK_SIZE):
-        id_batch = session_ids[offset : offset + SESSION_CHUNK_SIZE]
+    for offset in range(0, len(session_ids), _SESSION_CHUNK_SIZE):
+        id_batch = session_ids[offset : offset + _SESSION_CHUNK_SIZE]
         placeholders = ", ".join("?" for _ in id_batch)
         query = (
             f"SELECT rowid, session_id, user_id FROM {sessions_table} "  # noqa: S608
@@ -207,7 +207,7 @@ def _read_sessions_by_ids(
                 msg = "unexpected non-integer rowid cursor"
                 raise sqlite3.DatabaseError(msg)
             matched_rows.append((rowid, StoredSession(session_id, user_id)))
-    if len(session_ids) > SESSION_CHUNK_SIZE:
+    if len(session_ids) > _SESSION_CHUNK_SIZE:
         matched_rows.sort(key=lambda item: item[0])
     return [session for _rowid, session in matched_rows]
 
@@ -225,7 +225,7 @@ def _read_usage_by_session(
         connection,
         usage_sql,
         max_rowid=max_usage_rowid,
-        chunk_size=USAGE_CHUNK_SIZE,
+        chunk_size=_USAGE_CHUNK_SIZE,
         prefix_params=prefix_params,
     ):
         for _rowid, session_id, payload, matched in batch:
@@ -252,11 +252,11 @@ def read_stored_usage(
     with closing(sqlite3.connect(uri, uri=True, timeout=1.0, isolation_level=None)) as connection:
         connection.execute("PRAGMA query_only = ON")
         with begun(connection, write=False):
-            problem = unreadable_layout(connection, names)
+            problem = _unreadable_layout(connection, names)
             if problem is not None:
                 return problem
             has_usage = names.usage in table_names(connection)
-            meta = recorded_meta(connection, names)
+            meta = _recorded_meta(connection, names)
             (max_session_rowid,) = connection.execute(f"SELECT MAX(rowid) FROM {sessions_table}").fetchone()  # noqa: S608
             max_usage_rowid = (
                 connection.execute(f"SELECT MAX(rowid) FROM {usage_table}").fetchone()[0]  # noqa: S608
@@ -287,7 +287,7 @@ def read_stored_usage(
     return StoredUsageRead(meta=meta, has_usage=has_usage, sessions=sessions, usage_by_session=usage_by_session)
 
 
-def stored_usage(
+def _stored_usage(
     connection: sqlite3.Connection,
     names: TableNames,
     session_id: str,
@@ -308,14 +308,9 @@ def stored_usage(
 
 
 __all__ = [
-    "SESSION_CHUNK_SIZE",
-    "USAGE_CHUNK_SIZE",
     "RecordedMeta",
     "StoredSession",
     "StoredUsageRead",
     "UnreadableLayout",
     "read_stored_usage",
-    "recorded_meta",
-    "stored_usage",
-    "unreadable_layout",
 ]

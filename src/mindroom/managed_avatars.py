@@ -29,6 +29,14 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "clear_failed_stock_downloads",
+    "ensure_entity_avatar",
+    "normalized_avatar_png",
+    "room_avatar_path",
+    "root_space_avatar_path",
+]
+
 logger = get_logger(__name__)
 
 # Pinning one commit of the assets repository keeps every stock image immutable and reproducible.

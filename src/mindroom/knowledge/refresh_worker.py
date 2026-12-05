@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from mindroom.knowledge.registry import PublishedIndexKey
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["main", "publish_file_mode_source_metadata_for_base"]
+
 logger = get_logger(__name__)
 
 

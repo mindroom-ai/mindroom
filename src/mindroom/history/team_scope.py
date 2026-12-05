@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 
     from mindroom.config.agent import AgentConfig
 
+__all__ = ["ad_hoc_team_scope_id"]
+
 
 def _ad_hoc_team_has_private_member(
     member_names: Iterable[str],

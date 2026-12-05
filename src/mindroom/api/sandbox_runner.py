@@ -168,6 +168,36 @@ if TYPE_CHECKING:
     from mindroom.worker_computer.protocol import BrowserSession
     from mindroom.workers.backends.local import LocalWorkerStatePaths
 
+__all__ = [
+    "PreparedSandboxRunnerExecuteRequest",
+    "app_runner_token",
+    "app_runtime_config",
+    "app_runtime_paths",
+    "app_sandbox_mount",
+    "cancel_tool_call",
+    "cleanup_idle_workers",
+    "close_inprocess_shell_scopes",
+    "create_credential_lease",
+    "execute_tool_call",
+    "initialize_sandbox_runner_app",
+    "kill_shell_scope",
+    "list_workers",
+    "load_config_from_startup_runtime",
+    "prepare_route",
+    "prepare_terminal_launch",
+    "request_runtime_config",
+    "require_non_root_dedicated_worker",
+    "resolve_script_state_workspace",
+    "router",
+    "save_attachment_to_worker",
+    "start_eager_worker_setup",
+    "startup_runner_token_from_env",
+    "startup_sandbox_mount_from_env",
+    "validate_runner_token",
+    "view_file_in_worker",
+    "write_command_stdin",
+]
+
 logger = get_logger(__name__)
 
 _SUBPROCESS_WORKER_ARG = "--sandbox-subprocess-worker"

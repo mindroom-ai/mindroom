@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.room_settings import RoomThreadMode
 
+__all__ = ["handle_thread_mode_command"]
+
 _LIST_ARGUMENTS = frozenset({"list", "show", "status"})
 _RESET_ARGUMENTS = frozenset({"reset", "clear"})
 _USAGE = "Usage: `/thread_mode [room|thread|reset|show]`"

@@ -18,7 +18,7 @@ from mindroom.matrix.client_delivery import DeliveredMatrixEvent
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.users import AgentMatrixUser
 from mindroom.message_target import MessageTarget
-from mindroom.streaming import StreamingResponse, send_streaming_response
+from mindroom.streaming import _StreamingResponse, send_streaming_response
 from mindroom.tool_system.runtime_context import WorkerProgressEvent, get_worker_progress_pump
 from mindroom.workers.models import WorkerReadyProgress
 from tests.bot_helpers import make_test_agent_bot, owned_matrix_login
@@ -67,7 +67,7 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
     deliveries: list[tuple[str, str]] = []
     delivered = asyncio.Event()
 
-    class FastProgressStreamingResponse(StreamingResponse):
+    class FastProgressStreamingResponse(_StreamingResponse):
         def __init__(self, **kwargs: object) -> None:
             super().__init__(**kwargs)
             self.update_interval = 0.01
@@ -155,7 +155,7 @@ async def test_streaming_e2e_worker_warmup_edit_sequence(tmp_path: Path) -> None
         yield "x" * 300
 
     with (
-        patch("mindroom.streaming.StreamingResponse", new=FastProgressStreamingResponse),
+        patch("mindroom.streaming._StreamingResponse", new=FastProgressStreamingResponse),
         patch("mindroom.streaming.edit_message_result", new=AsyncMock(side_effect=record_edit)),
     ):
         await send_streaming_response(

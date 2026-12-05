@@ -23,6 +23,8 @@ if sys.platform != "win32":
 if TYPE_CHECKING:
     from os import stat_result
 
+__all__ = ["borrow_listening_sockets"]
+
 _MAX_LISTENERS = 16
 
 

@@ -12,6 +12,17 @@ from mindroom.oauth.providers import OAuthProvider
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = [
+    "ATLASSIAN_PRODUCTS",
+    "CONFLUENCE_UPLOAD_SCOPE",
+    "AtlassianProduct",
+    "atlassian_function_names",
+    "atlassian_oauth_provider",
+    "atlassian_product_scopes",
+    "normalize_cloud_id",
+    "normalize_site_url",
+]
+
 AtlassianProduct = Literal["jira", "confluence"]
 ATLASSIAN_PRODUCTS: tuple[AtlassianProduct, ...] = ("jira", "confluence")
 CONFLUENCE_UPLOAD_SCOPE = "write:confluence-file"

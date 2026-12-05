@@ -19,6 +19,8 @@ from mindroom.matrix.state_failures import StateFailure, state_failure
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 
+__all__ = ["ActiveRunPublisher", "pause_current_active_run"]
+
 logger = get_logger(__name__)
 _VERSION = 1
 _TTL_MS = 180_000

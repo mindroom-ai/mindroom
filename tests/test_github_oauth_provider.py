@@ -24,7 +24,7 @@ from mindroom.oauth.credential_lifecycle import (
     oauth_account_label,
     refresh_oauth_credentials,
 )
-from mindroom.oauth.github import GITHUB_USER_API_URL, LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
+from mindroom.oauth.github import _GITHUB_USER_API_URL, _LOGIN_LOOKUP_TIMEOUT_SECONDS, github_oauth_provider
 from mindroom.oauth.providers import OAuthRefreshRejectedError
 from tests.oauth_test_utils import oauth_authorization_url, publish_oauth_credentials
 
@@ -58,7 +58,7 @@ def _answer_login_lookup(
     monkeypatch.setattr(
         github_oauth,
         "_login_lookup_client",
-        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=LOGIN_LOOKUP_TIMEOUT_SECONDS),
+        lambda: httpx.Client(transport=httpx.MockTransport(record), timeout=_LOGIN_LOOKUP_TIMEOUT_SECONDS),
     )
 
 
@@ -281,8 +281,8 @@ def _exchange(runtime_paths: RuntimePaths) -> object:
 
 
 def test_github_login_lookup_targets_the_user_api_with_a_five_second_timeout() -> None:
-    assert GITHUB_USER_API_URL == "https://api.github.com/user"
-    assert LOGIN_LOOKUP_TIMEOUT_SECONDS == 5.0
+    assert _GITHUB_USER_API_URL == "https://api.github.com/user"
+    assert _LOGIN_LOOKUP_TIMEOUT_SECONDS == 5.0
     client = _REAL_LOGIN_LOOKUP_CLIENT()
     try:
         assert isinstance(client, httpx.Client)

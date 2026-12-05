@@ -84,7 +84,6 @@ __all__ = [
     "CredentialsManager",
     "CredentialsUnreadableError",
     "StoredCredentialsUpdate",
-    "WorkerCredentialPathError",
     "credential_layers",
     "delete_scoped_credentials",
     "get_runtime_credentials_manager",
@@ -117,7 +116,7 @@ _credentials_managers: dict[_CredentialsManagerKey, CredentialsManager] = {}
 _credentials_manager_lock = threading.Lock()
 
 
-class WorkerCredentialPathError(RuntimeError):
+class _WorkerCredentialPathError(RuntimeError):
     """Raised when a worker credential directory is not a real directory."""
 
 
@@ -335,7 +334,7 @@ def _validate_worker_credential_directories(worker_root: Path, credential_paths:
     root_mode = _lstat_mode(worker_root)
     if root_mode is not None and not stat.S_ISDIR(root_mode):
         msg = f"Worker root '{worker_root}' is not a directory"
-        raise WorkerCredentialPathError(msg)
+        raise _WorkerCredentialPathError(msg)
     for path in credential_paths:
         _drop_planted_entry(path)
 
@@ -347,7 +346,7 @@ def _lstat_mode(path: Path) -> int | None:
         return None
     except OSError as exc:
         msg = f"Cannot inspect worker credential path '{path}'"
-        raise WorkerCredentialPathError(msg) from exc
+        raise _WorkerCredentialPathError(msg) from exc
 
 
 def _drop_planted_entry(path: Path) -> None:
@@ -363,7 +362,7 @@ def _drop_planted_entry(path: Path) -> None:
         return
     except OSError as exc:
         msg = f"Cannot remove the entry at worker credential path '{path}'"
-        raise WorkerCredentialPathError(msg) from exc
+        raise _WorkerCredentialPathError(msg) from exc
 
 
 @dataclass(frozen=True, slots=True)

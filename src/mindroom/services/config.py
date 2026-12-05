@@ -15,6 +15,19 @@ from packaging.version import Version
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = [
+    "SERVICE_NAME",
+    "SERVICE_NOT_INSTALLED_MESSAGE",
+    "InstallResult",
+    "ServiceActionResult",
+    "ServiceManager",
+    "ServiceStatus",
+    "UninstallResult",
+    "build_service_command",
+    "find_uv",
+    "install_service_runtime",
+    "install_uv",
+]
 
 SERVICE_NAME = "mindroom"
 SERVICE_NOT_INSTALLED_MESSAGE = "Service is not installed. Run `mindroom service install` first."

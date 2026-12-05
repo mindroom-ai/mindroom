@@ -20,7 +20,7 @@ from mindroom.workers.backends.kubernetes_config import (
     kubernetes_backend_config_signature,
 )
 from mindroom.workers.backends.kubernetes_resources import KubernetesResourceManager
-from mindroom.workers.runtime import build_worker_launch_config
+from mindroom.workers.runtime import _build_worker_launch_config
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -101,7 +101,7 @@ def _pod_template(
         worker_id="mindroom-worker-test",
         state_subpath="workers/test",
         startup_manifest_hash="startup-hash",
-        launch=build_worker_launch_config(Config(), tool_validation_snapshot={}),
+        launch=_build_worker_launch_config(Config(), tool_validation_snapshot={}),
         private_agent_names=None,
     )
 

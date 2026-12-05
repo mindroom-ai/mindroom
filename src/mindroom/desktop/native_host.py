@@ -106,7 +106,7 @@ type _RuntimeFactory = Callable[[RuntimePaths, NativeDesktopConfig], NativeBridg
 
 
 @dataclass(frozen=True, slots=True)
-class NativeHostDependencies:
+class _NativeHostDependencies:
     """Replaceable effects used by portable lifecycle tests."""
 
     runtime_factory: _RuntimeFactory | None = None
@@ -115,7 +115,7 @@ class NativeHostDependencies:
     extension_hub: BrowserExtensionHub | None = None
 
 
-class NativeDesktopHost:
+class _NativeDesktopHost:
     """Coordinate account setup and independent local bridge runtimes."""
 
     def __init__(
@@ -123,11 +123,11 @@ class NativeDesktopHost:
         runtime_paths: RuntimePaths,
         *,
         helper_version: str,
-        dependencies: NativeHostDependencies | None = None,
+        dependencies: _NativeHostDependencies | None = None,
     ) -> None:
         self._runtime_paths = runtime_paths
         self._helper_version = helper_version
-        self._dependencies = dependencies or NativeHostDependencies()
+        self._dependencies = dependencies or _NativeHostDependencies()
         self._setup_lock = asyncio.Lock()
         self._extension_start_lock = asyncio.Lock()
         self._slots = DesktopAccountSlots(runtime_paths)
@@ -147,19 +147,14 @@ class NativeDesktopHost:
             )
             self._owns_extension_hub = True
 
-    @property
-    def extension_hub(self) -> BrowserExtensionHub:
-        """Return the process-lifetime browser extension hub owned by this host."""
-        return self._extension_hub
-
-    async def start_extension_hub(self) -> None:
+    async def _start_extension_hub(self) -> None:
         """Start the browser extension Unix socket hub so live status reflects connected browsers immediately."""
         async with self._extension_start_lock:
             if not self._extension_hub.running:
                 with suppress(OSError, RuntimeError):
                     await self._extension_hub.start()
 
-    def add_status_change_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+    def _add_status_change_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Subscribe to live status changes such as browser extension peer connect/disconnect/pause updates."""
         return self._extension_hub.add_status_listener(callback)
 
@@ -719,7 +714,7 @@ class NativeDesktopHost:
                     recovery=recovery,
                 )
             if config.browser.mode == "extension":
-                await self.start_extension_hub()
+                await self._start_extension_hub()
             runtime = slot.require_runtime()
             try:
                 await runtime.connect_browser()
@@ -817,12 +812,12 @@ class NativeDesktopHost:
         async def start() -> None:
             try:
                 if config.browser.enabled and config.browser.mode == "extension":
-                    await self.start_extension_hub()
+                    await self._start_extension_hub()
                 slot.require_matching_session()
                 runtime = (
                     self._dependencies.runtime_factory(slot.runtime_paths, config)
                     if self._dependencies.runtime_factory is not None
-                    else NativeBridgeRuntime(
+                    else _NativeBridgeRuntime(
                         slot.runtime_paths,
                         config,
                         extension_hub=self._extension_hub,
@@ -963,7 +958,7 @@ def _save_slot_config(slot: DesktopAccountSlot, config: NativeDesktopConfig, rev
     return slot.config
 
 
-class NativeBridgeRuntime:
+class _NativeBridgeRuntime:
     """Run one Desktop bridge session for the app, recording a worker failure for its status."""
 
     def __init__(
@@ -1122,7 +1117,8 @@ class NativeBridgeRuntime:
         self._config = config
         return session.update_controllers(config)
 
-    async def pair_controller(self, controller: PinnedMatrixDevice, *, code: str) -> dict[str, str]:
+    # The coordinator calls these methods through NativeBridgeRuntimeProtocol.
+    async def pair_controller(self, controller: PinnedMatrixDevice, *, code: str) -> dict[str, str]:  # privata: ignore
         """Claim one pairing against a pinned controller using this live bridge's Matrix client."""
         from mindroom.desktop.pairing_client import send_desktop_pairing_claim_on_client
         from mindroom.desktop.session import client_ed25519_fingerprint
@@ -1135,11 +1131,11 @@ class NativeBridgeRuntime:
             "device_ed25519": client_ed25519_fingerprint(client),
         }
 
-    async def connect_browser(self) -> None:
+    async def connect_browser(self) -> None:  # privata: ignore
         """Connect the configured installed-profile extension."""
         await self._required_browser().execute("start", {})
 
-    async def disconnect_browser(self) -> None:
+    async def disconnect_browser(self) -> None:  # privata: ignore
         """Disconnect the installed-profile extension without stopping Matrix."""
         await self._required_browser().execute("stop", {})
 
@@ -1322,8 +1318,8 @@ async def _pair(
         await owner.close()
 
 
-async def serve_native_stream(
-    host: NativeDesktopHost,
+async def _serve_native_stream(
+    host: _NativeDesktopHost,
     *,
     input_stream: BinaryIO,
     output_stream: BinaryIO,
@@ -1349,7 +1345,7 @@ async def serve_native_stream(
         await emit({"v": NATIVE_PROTOCOL_VERSION, "type": "status", "sequence": sequence, "status": status})
 
     status_changed = asyncio.Event()
-    unsubscribe_status = host.add_status_change_listener(status_changed.set)
+    unsubscribe_status = host._add_status_change_listener(status_changed.set)
 
     async def watch_status() -> None:
         while True:
@@ -1358,7 +1354,7 @@ async def serve_native_stream(
             status_changed.clear()
             await emit_status_if_changed()
 
-    await host.start_extension_hub()
+    await host._start_extension_hub()
     await emit(host.hello())
     await emit_status_if_changed()
     watcher = asyncio.create_task(watch_status(), name="native_desktop_status")
@@ -1452,8 +1448,8 @@ async def run_native_stdio(runtime_paths: RuntimePaths, *, helper_version: str) 
     """Run the packaged helper over inherited standard streams."""
     protocol_output = sys.stdout.buffer
     sys.stdout = sys.stderr
-    await serve_native_stream(
-        NativeDesktopHost(runtime_paths, helper_version=helper_version),
+    await _serve_native_stream(
+        _NativeDesktopHost(runtime_paths, helper_version=helper_version),
         input_stream=sys.stdin.buffer,
         output_stream=protocol_output,
     )
@@ -1873,10 +1869,6 @@ def desktop_host_lock(storage_root: Path) -> Iterator[None]:
 
 
 __all__ = [
-    "NativeBridgeRuntime",
-    "NativeDesktopHost",
-    "NativeHostDependencies",
     "desktop_host_lock",
     "run_native_stdio",
-    "serve_native_stream",
 ]

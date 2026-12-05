@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.response_activity import DetailedResponseActivity, ResponseActivity
 
+__all__ = ["check_active_responses"]
+
 _WAIT_POLL_INTERVAL_SECONDS = 5.0
 
 

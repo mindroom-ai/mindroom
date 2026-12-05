@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.event_journal.approval_signals import ApprovalSignals, ShownCard
     from mindroom.runtime_protocols import OrchestratorRuntime
 
+__all__ = ["ApprovalHookEvents"]
+
 logger = get_logger(__name__)
 
 _MAX_PENDING_EMISSIONS = 256

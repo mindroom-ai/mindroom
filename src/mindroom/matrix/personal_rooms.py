@@ -63,6 +63,13 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.runtime_protocols import SupportsClientConfigMemberships
 
+__all__ = [
+    "PersonalRoomRosterMismatchError",
+    "PersonalRoomService",
+    "PersonalRoomValidationError",
+    "is_onboarding_room_member",
+]
+
 logger = get_logger(__name__)
 
 _OWNERSHIP_EVENT = "org.mindroom.personal_room"

@@ -34,7 +34,7 @@ from mindroom.egress_broker import user_services
 from mindroom.egress_broker.rules import EgressRules, Route, route_request
 from mindroom.egress_broker.secrets import egress_key_path, load_egress_document, save_secret
 from mindroom.egress_broker.user_services import (
-    USER_SERVICES_CREDENTIAL_SERVICE,
+    _USER_SERVICES_CREDENTIAL_SERVICE,
     effective_config,
     load_user_services,
     save_user_service,
@@ -1912,7 +1912,7 @@ async def test_personal_service_edit_requires_an_exact_job_approval(  # noqa: C9
     should_save = decision in {"approved", "labels", "restrict"}
 
     def stored_entry() -> dict[str, object]:
-        document = load_egress_document(manager, target, USER_SERVICES_CREDENTIAL_SERVICE)
+        document = load_egress_document(manager, target, _USER_SERVICES_CREDENTIAL_SERVICE)
         assert document is not None
         return document["services"]["github-acme"]
 

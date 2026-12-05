@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
 
 __all__ = [
-    "normalize_sandbox_mount_dir",
     "parse_sandbox_config",
     "resolve_sandbox_mount_target",
     "resolve_worker_sandbox_mount",
@@ -38,7 +37,7 @@ def sandbox_mount_dir_runtime_class_refusal(runtime_class_name: str) -> str:
     )
 
 
-def normalize_sandbox_mount_dir(mount_dir: str) -> str:
+def _normalize_sandbox_mount_dir(mount_dir: str) -> str:
     """Validate and normalize one workspace-relative sandbox ``mount_dir``."""
     if "\x00" in mount_dir:
         msg = "mount_dir must not contain NUL bytes."
@@ -79,7 +78,7 @@ def parse_sandbox_config(
     normalized_mount_dir: str | None = None
     if mount_dir is not None:
         try:
-            normalized_mount_dir = normalize_sandbox_mount_dir(mount_dir)
+            normalized_mount_dir = _normalize_sandbox_mount_dir(mount_dir)
         except ValueError as exc:
             msg = f"Invalid mount_dir: {exc}"
             raise ValueError(msg) from exc
@@ -105,7 +104,7 @@ def resolve_sandbox_mount_target(
     if len(workspaces) != 1:
         msg = "Sandbox mount_dir requires a single agent workspace."
         raise ValueError(msg)
-    normalized = normalize_sandbox_mount_dir(mount_dir)
+    normalized = _normalize_sandbox_mount_dir(mount_dir)
     workspace_rel = workspaces[0].relative_to(storage_root)
     target_rel = workspace_rel / normalized
     if not validate:

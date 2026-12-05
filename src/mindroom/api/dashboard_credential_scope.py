@@ -23,6 +23,18 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "AgentNotConnectableError",
+    "build_dashboard_execution_identity",
+    "dashboard_scope_label",
+    "reject_unbound_private_dashboard_requester",
+    "require_agent_credential_management_authorized",
+    "require_agent_oauth_connection_authorized",
+    "require_platform_administrator_authorized",
+    "resolve_dashboard_agent_execution_scope_request",
+    "resolve_dashboard_execution_scope_override",
+]
+
 
 class AgentNotConnectableError(HTTPException):
     """The request names an agent that is unknown or the requester may not connect accounts for.

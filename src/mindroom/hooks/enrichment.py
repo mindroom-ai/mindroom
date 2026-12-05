@@ -12,6 +12,16 @@ from .types import EnrichmentItem
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+__all__ = [
+    "continuation_notice_message",
+    "is_transient_context",
+    "render_enrichment_block",
+    "render_system_enrichment_block",
+    "render_transient_context",
+    "runtime_enrichment_message",
+    "strip_enrichment_blocks",
+]
+
 _TRANSIENT_CONTEXT_OPEN = "<mindroom_transient_context>"
 _TRANSIENT_CONTEXT_CLOSE = "</mindroom_transient_context>"
 _MESSAGE_CONTEXT_OPEN = "<mindroom_message_context>"

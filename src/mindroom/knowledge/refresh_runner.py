@@ -78,6 +78,16 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.knowledge.availability import KnowledgeAvailability
 
+__all__ = [
+    "KnowledgeRefreshResult",
+    "RefreshChildResult",
+    "SubprocessGitHubAppToken",
+    "SubprocessRefreshRequest",
+    "child_result_adapter",
+    "github_app_refresh_binding",
+    "knowledge_binding_mutation_lock",
+    "refresh_knowledge_binding_in_subprocess",
+]
 
 logger = get_logger(__name__)
 

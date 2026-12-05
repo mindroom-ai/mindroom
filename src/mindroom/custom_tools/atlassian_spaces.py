@@ -14,6 +14,14 @@ if TYPE_CHECKING:
 
     from mindroom.oauth.atlassian import AtlassianProduct
 
+__all__ = [
+    "CONFLUENCE_SPACE_KEY_PATTERN",
+    "JIRA_PROJECT_KEY_PATTERN",
+    "AtlassianSpaces",
+    "UnconfinableQueryError",
+    "space_limit_sentence",
+]
+
 JIRA_PROJECT_KEY_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,254}")
 CONFLUENCE_SPACE_KEY_PATTERN = re.compile(r"~?[A-Za-z0-9_-]{1,255}")
 _KEY_PATTERNS = {"jira": JIRA_PROJECT_KEY_PATTERN, "confluence": CONFLUENCE_SPACE_KEY_PATTERN}

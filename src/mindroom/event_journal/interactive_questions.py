@@ -24,6 +24,17 @@ if TYPE_CHECKING:
     from .backend import Row, Transaction
     from .models import InboundEvent
 
+__all__ = [
+    "claim_reaction",
+    "claim_text",
+    "has_open_text_prompt",
+    "oldest_open_text_prompt",
+    "prompt_is_current",
+    "record_projected_prompt",
+    "snapshot_source_candidate",
+    "source_candidate",
+]
+
 
 @dataclass(frozen=True, slots=True)
 class _StoredSelection:

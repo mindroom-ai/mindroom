@@ -63,7 +63,7 @@ from mindroom.message_target import MessageTarget
 from mindroom.response_admission import ResponseAdmissionRefusedError
 from mindroom.runtime_shutdown import ENTITY_REMOVED_SHUTDOWN, SYNC_RESTART_SHUTDOWN
 from mindroom.session_storage import summary_rows
-from mindroom.session_storage.usage_reader import stored_usage
+from mindroom.session_storage.usage_reader import _stored_usage
 from mindroom.tool_system.worker_routing import build_tool_execution_identity
 from tests import response_runner_helpers
 from tests.access_schema_support import refresh_memberships
@@ -650,7 +650,7 @@ async def test_pending_compaction_folds_only_after_target_sync(
     assert _summaries(config, paths, entity, requester=requester) == ["short summary"]
     storage = _storage(config, paths, entity, requester_id=requester)
     with storage.transaction(write=False) as connection:
-        [row] = stored_usage(connection, storage.names, _target().session_id, since=None)
+        [row] = _stored_usage(connection, storage.names, _target().session_id, since=None)
     assert isinstance(row, str)
     snapshot = json.loads(row)
     assert snapshot["kind"] == "compaction_summary"

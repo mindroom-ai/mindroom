@@ -6,6 +6,15 @@ from dataclasses import replace
 
 from mindroom.llm.messages import Message, MessageMeta
 
+__all__ = [
+    "compaction_summary_message",
+    "compaction_summary_text",
+    "is_compaction_summary",
+    "is_scope_summary",
+    "mark_summary_follows",
+    "summary_follows",
+]
+
 
 def compaction_summary_message(summary: str, *, run_local: bool) -> Message:
     """Render one compaction summary as the user message that replaces the history it covers.

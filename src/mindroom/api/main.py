@@ -110,6 +110,27 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.workers.backend import WorkerBackend
 
+__all__ = [
+    "AgentPoliciesRequest",
+    "DraftAgentPolicyDefaultsRequest",
+    "PersonalAgentResponse",
+    "RawConfigSourceRequest",
+    "app",
+    "bind_embedded_runtime",
+    "bind_external_trigger_runtime",
+    "get_agent_policies",
+    "get_personal_agents",
+    "get_raw_config_source",
+    "health_check",
+    "initialize_api_app",
+    "load_config",
+    "readiness_check",
+    "save_config",
+    "save_raw_config_source",
+    "unbind_embedded_runtime",
+    "unbind_external_trigger_runtime",
+]
+
 logger = get_logger(__name__)
 _NATIVE_SIGN_IN_PATH = f"{connections_native_router.prefix}/"
 # Paths a Matrix web client calls from its own origin with a bearer token and no cookies, and the paths under them.

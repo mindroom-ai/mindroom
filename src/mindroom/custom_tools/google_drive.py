@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["GoogleDriveTools"]
+
 logger = get_logger(__name__)
 
 _WORKSPACE_PREFIX = "application/vnd.google-apps."

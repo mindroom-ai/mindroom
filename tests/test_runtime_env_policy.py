@@ -472,7 +472,7 @@ def test_worker_backend_config_names_are_classified_and_filter_public_startup() 
     }
     env = dict.fromkeys(backend_names, "value")
 
-    assert all(runtime_env_policy.is_worker_backend_config_env_name(name) for name in backend_names)
+    assert all(runtime_env_policy._is_worker_backend_config_env_name(name) for name in backend_names)
     inode_flag = "MINDROOM_KUBERNETES_WORKER_RUNTIME_CLASS_PRESERVES_INODES"
     assert inode_flag in backend_names
     assert runtime_env_policy.worker_extra_env({inode_flag: "true"}) == {}
@@ -549,8 +549,8 @@ def test_worker_runtime_state_can_reintroduce_storage_subpath_after_backend_filt
         "MINDROOM_KUBERNETES_WORKER_IMAGE": "ghcr.io/mindroom-ai/mindroom:latest",
     }
 
-    assert runtime_env_policy.is_worker_backend_config_env_name("MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX")
-    assert runtime_env_policy.is_isolated_worker_runtime_env_name(
+    assert runtime_env_policy._is_worker_backend_config_env_name("MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX")
+    assert runtime_env_policy._is_isolated_worker_runtime_env_name(
         "MINDROOM_KUBERNETES_WORKER_STORAGE_SUBPATH_PREFIX",
     )
     assert runtime_env_policy.isolated_worker_runtime_env(env) == {
@@ -592,7 +592,7 @@ def test_dashboard_credentials_stay_out_of_tool_env(name: str) -> None:
     assert not runtime_env_policy.is_shell_passthrough_allowed_env_name(name)
     assert not runtime_env_policy.is_trusted_tool_runtime_process_env_name(name)
     assert not runtime_env_policy.is_trusted_tool_runtime_env_file_name(name)
-    assert not runtime_env_policy.is_isolated_worker_runtime_env_name(name)
+    assert not runtime_env_policy._is_isolated_worker_runtime_env_name(name)
 
 
 def test_runtime_control_env_literals_stay_in_policy_module() -> None:
@@ -668,7 +668,7 @@ def test_smtp_url_is_secret_env() -> None:
     assert runtime_env_policy.public_worker_startup_env({"MINDROOM_SMTP_URL": "x"}) == {}
     assert runtime_env_policy.isolated_worker_runtime_env({"MINDROOM_SMTP_URL": "x"}) == {}
     assert not runtime_env_policy.is_shell_passthrough_allowed_env_name("MINDROOM_SMTP_URL")
-    assert not runtime_env_policy.is_worker_extra_env_name("MINDROOM_SMTP_URL")
+    assert not runtime_env_policy._is_worker_extra_env_name("MINDROOM_SMTP_URL")
 
 
 @pytest.mark.parametrize(
@@ -693,7 +693,7 @@ def test_smtp_url_is_secret_env() -> None:
 )
 def test_is_credential_free_proxy_url(url: str, expected: bool) -> None:
     """Proxy URL allowlist accepts only credential-free http/https/socks5/socks5h origin URLs."""
-    assert runtime_env_policy.is_credential_free_proxy_url(url) is expected
+    assert runtime_env_policy._is_credential_free_proxy_url(url) is expected
 
 
 def test_sandbox_proxy_env_filters_reject_query_path_fragment_and_unsupported_schemes() -> None:

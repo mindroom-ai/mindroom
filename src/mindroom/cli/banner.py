@@ -10,6 +10,8 @@ from rich.panel import Panel
 from rich.style import Style
 from rich.text import Text
 
+__all__ = ["make_banner"]
+
 _LOGO = """\
 ┌┬┐┬┌┐┌┌┬┐┬─┐┌─┐┌─┐┌┬┐
 │││││││ ││├┬┘│ ││ ││││

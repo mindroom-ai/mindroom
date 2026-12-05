@@ -1,5 +1,13 @@
 """Dependency-free serialization of Matrix encrypted-file metadata."""
 
+__all__ = [
+    "ENCRYPTED_FILE_KEY_ALGORITHM",
+    "ENCRYPTED_FILE_KEY_TYPE",
+    "ENCRYPTED_FILE_VERSION",
+    "encrypted_file_content",
+    "encrypted_file_content_from_values",
+]
+
 ENCRYPTED_FILE_VERSION = "v2"
 ENCRYPTED_FILE_KEY_ALGORITHM = "A256CTR"
 ENCRYPTED_FILE_KEY_TYPE = "oct"

@@ -187,6 +187,9 @@ if TYPE_CHECKING:
     from .orchestration.config_updates import ConfigUpdatePlan
     from .orchestration.services import RuntimeService
     from .workflow_runs.engine import WorkflowEngine
+
+__all__ = ["main"]
+
 logger = get_logger(__name__)
 
 

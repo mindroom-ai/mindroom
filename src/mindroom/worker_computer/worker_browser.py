@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
     from mindroom.custom_tools.browser import BrowserTools
 
+__all__ = ["WorkerBrowserRuntime"]
+
 
 class WorkerBrowserRuntime:
     """Retain browser resources while every call uses its freshly prepared toolkit."""

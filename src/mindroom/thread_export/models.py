@@ -13,6 +13,17 @@ if TYPE_CHECKING:
     from mindroom.thread_export.execution import ExportedThreads
     from mindroom.thread_export.projected_history import ProjectedThreadReader
 
+__all__ = [
+    "ThreadExportAccumulator",
+    "ThreadExportGroup",
+    "ThreadExportRoom",
+    "ThreadExportSource",
+    "ThreadExportStats",
+    "ThreadExportTarget",
+    "failure_for_room",
+    "failure_for_target",
+]
+
 
 @dataclass(frozen=True)
 class ThreadExportRoom:

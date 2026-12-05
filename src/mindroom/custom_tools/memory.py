@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from mindroom.memory import MemoryResult, MemorySearchOutcome
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["MemoryTools"]
+
 logger = get_logger(__name__)
 
 _SIMILAR_MEMORY_LIMIT = 3

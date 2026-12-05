@@ -50,6 +50,16 @@ if TYPE_CHECKING:
     from mindroom.llm.media import Image
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
 
+__all__ = [
+    "BatchMediaAttachmentRequest",
+    "DispatchPayload",
+    "DispatchPayloadWithAttachmentsRequest",
+    "InboundTurnNormalizer",
+    "InboundTurnNormalizerDeps",
+    "TextNormalizationRequest",
+    "VoiceNormalizationRequest",
+]
+
 
 @dataclass(frozen=True)
 class TextNormalizationRequest:

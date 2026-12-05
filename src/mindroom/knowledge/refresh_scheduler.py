@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from mindroom.knowledge.refresh_runner import KnowledgeRefreshResult
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["KnowledgeRefreshScheduler", "runtime_refresh_scheduler"]
 
 logger = get_logger(__name__)
 _DEFAULT_MAX_CONCURRENT_REFRESHES = 1

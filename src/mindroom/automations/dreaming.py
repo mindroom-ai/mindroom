@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["check_dreaming"]
+
 logger = get_logger(__name__)
 
 _RUNS_DIR = ".mindroom/dreaming/runs"

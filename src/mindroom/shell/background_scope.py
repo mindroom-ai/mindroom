@@ -17,6 +17,13 @@ from mindroom.shell.registry import ProcessRegistry
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
 
+__all__ = [
+    "ShellBackgroundScope",
+    "bind_shell_background_scope",
+    "current_shell_background_scope",
+    "shell_background_scope",
+]
+
 _logger = logging.getLogger(__name__)
 
 

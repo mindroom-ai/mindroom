@@ -19,6 +19,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.groq_media import GroqTools
 
+__all__ = ["groq_tools"]
+
 
 @register_tool_with_metadata(
     name="groq",

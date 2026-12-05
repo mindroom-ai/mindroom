@@ -34,7 +34,7 @@ from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.matrix.source_provenance import SYSTEM_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.streaming import (
-    StreamingResponse,
+    _StreamingResponse,
     send_streaming_response,
 )
 from mindroom.tool_system.events import (
@@ -97,9 +97,9 @@ def _runtime_paths() -> RuntimePaths:
     return resolve_runtime_paths(config_path=Path("config.yaml"), process_env={})
 
 
-def _streaming_response(target: MessageTarget | None = None) -> StreamingResponse:
+def _streaming_response(target: MessageTarget | None = None) -> _StreamingResponse:
     """Build a streaming response with fresh configuration and reply hooks."""
-    return StreamingResponse(
+    return _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=target or MessageTarget.resolve("!test:room", None, None),
         config=MockConfig(),

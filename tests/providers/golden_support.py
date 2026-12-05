@@ -31,7 +31,7 @@ from mindroom.llm.provider import DeferredTools, ModelRequest, ToolSpec, TurnCom
 from mindroom.prompts import INLINE_MEDIA_FALLBACK_PROMPT
 from mindroom.providers.pipeline.compose import wrap_provider
 from mindroom.providers.pipeline.request_log import RequestLog
-from mindroom.tool_jobs.execution import project_definitions
+from mindroom.tool_jobs.execution import _project_definitions
 from tests.agno_parity.golden_files import STORAGE_ONLY_MESSAGE_KEYS, sorted_keys, turn_message
 
 if TYPE_CHECKING:
@@ -496,7 +496,7 @@ def golden_request(case_input: dict[str, Any], *, native: NativeHistoryRoute | N
     assert not unhandled, f"the harness does not know how to send golden input {sorted(unhandled)}"
     tools = [ToolSpec(**tool) for tool in case_input["tools"]]
     if (tool_jobs := case_input.get("tool_jobs")) is not None:
-        tools = list(project_definitions(tools, dict.fromkeys(tool_jobs["managed"])))
+        tools = list(_project_definitions(tools, dict.fromkeys(tool_jobs["managed"])))
     native_compaction = None
     if (asked := case_input.get("native_compaction")) is not None:
         assert native is not None, "the golden's route has no native compaction"

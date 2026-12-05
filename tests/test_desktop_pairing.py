@@ -41,7 +41,7 @@ from mindroom.desktop.pairing import (
     create_desktop_pairing,
 )
 from mindroom.desktop.pairing_client import send_desktop_pairing_claim
-from mindroom.desktop.pairing_receiver import DesktopPairingReceiver, register_desktop_pairing_receiver
+from mindroom.desktop.pairing_receiver import _DesktopPairingReceiver, register_desktop_pairing_receiver
 from mindroom.desktop.protocol import (
     DESKTOP_DISCONNECT_CONFIRMED_EVENT_TYPE,
     DESKTOP_DISCONNECT_REQUEST_EVENT_TYPE,
@@ -210,7 +210,7 @@ async def test_pairing_claim_uses_authenticated_device_store_identity(
     send_ack = AsyncMock()
     monkeypatch.setattr("mindroom.desktop.pairing_receiver.send_encrypted_to_device", send_ack)
 
-    await DesktopPairingReceiver(
+    await _DesktopPairingReceiver(
         client=client,  # type: ignore[arg-type]
         agent_name="computer",
         runtime_paths=runtime_paths,
@@ -363,7 +363,7 @@ async def test_pairing_claim_contains_database_errors(
         authenticated_sender=AuthenticatedDevice("@desktop:example.org", "SIGNED", "curve-key", "signed-fingerprint"),
     )
 
-    await DesktopPairingReceiver(
+    await _DesktopPairingReceiver(
         client=client,  # type: ignore[arg-type]
         agent_name="computer",
         runtime_paths=test_runtime_paths(tmp_path),
@@ -832,7 +832,7 @@ def _olm_receiver(
     config: Config | None = None,
     rooms: dict[str, object] | None = None,
     membership_index: AgentReplyMembershipIndex | None = None,
-) -> tuple[DesktopPairingReceiver, list[tuple[PinnedMatrixDevice, str, dict[str, object]]]]:
+) -> tuple[_DesktopPairingReceiver, list[tuple[PinnedMatrixDevice, str, dict[str, object]]]]:
     sent: list[tuple[PinnedMatrixDevice, str, dict[str, object]]] = []
 
     async def capture_send(
@@ -846,7 +846,7 @@ def _olm_receiver(
 
     monkeypatch.setattr("mindroom.desktop.pairing_receiver.send_encrypted_to_device", capture_send)
     client = SimpleNamespace(olm=SimpleNamespace(device_store=devices), rooms=rooms or {})
-    receiver = DesktopPairingReceiver(
+    receiver = _DesktopPairingReceiver(
         client=client,  # type: ignore[arg-type]
         agent_name=agent_name,
         runtime_paths=runtime_paths,  # type: ignore[arg-type]
@@ -857,7 +857,7 @@ def _olm_receiver(
 
 
 async def _start_and_claim_olm_pairing(
-    receiver: DesktopPairingReceiver,
+    receiver: _DesktopPairingReceiver,
     sent: list[tuple[PinnedMatrixDevice, str, dict[str, object]]],
 ) -> tuple[DesktopSetupOffer, str]:
     await receiver.on_event(

@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from pathlib import Path
 
+__all__ = ["ListeningMarkers"]
+
 logger = get_logger(__name__)
 
 # Each agent's markers by room ID.

@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["export_threads_once", "export_threads_to_sources", "export_threads_to_targets_once"]
+
 type _UnreadableRooms = Sequence[tuple[Sequence[ThreadExportRoom], str]]
 
 

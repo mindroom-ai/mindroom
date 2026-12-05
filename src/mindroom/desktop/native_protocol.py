@@ -15,8 +15,8 @@ if TYPE_CHECKING:
 
 NATIVE_PROTOCOL_VERSION = 1
 MAX_NATIVE_INPUT_BYTES = 65_536
-MAX_NATIVE_OUTPUT_BYTES = 262_144
-NATIVE_ACTIONS = frozenset(
+_MAX_NATIVE_OUTPUT_BYTES = 262_144
+_NATIVE_ACTIONS = frozenset(
     {
         "status",
         "dashboard_configuration",
@@ -110,7 +110,7 @@ def parse_native_request(line: bytes) -> NativeRequest:
     except ValueError as exc:
         raise NativeProtocolError("invalid_request", "Native desktop request_id must be a UUID.") from exc
     action = payload.get("action")
-    if not isinstance(action, str) or action not in NATIVE_ACTIONS:
+    if not isinstance(action, str) or action not in _NATIVE_ACTIONS:
         raise NativeProtocolError("invalid_request", "Native desktop action is unsupported.")
     parameters = payload.get("parameters")
     if not isinstance(parameters, dict) or any(not isinstance(key, str) for key in parameters):
@@ -124,15 +124,13 @@ def encode_native_message(payload: Mapping[str, object]) -> bytes:
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
     except (TypeError, ValueError) as exc:
         raise NativeProtocolError("internal_error", "Native desktop response could not be encoded.") from exc
-    if len(encoded) > MAX_NATIVE_OUTPUT_BYTES:
+    if len(encoded) > _MAX_NATIVE_OUTPUT_BYTES:
         raise NativeProtocolError("internal_error", "Native desktop response exceeded its output limit.")
     return encoded
 
 
 __all__ = [
     "MAX_NATIVE_INPUT_BYTES",
-    "MAX_NATIVE_OUTPUT_BYTES",
-    "NATIVE_ACTIONS",
     "NATIVE_PROTOCOL_VERSION",
     "NativeProtocolError",
     "NativeRequest",

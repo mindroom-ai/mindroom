@@ -7,6 +7,14 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .backend import Transaction
 
+__all__ = [
+    "claim_active_membership_epoch",
+    "claim_membership_epoch",
+    "current_active_membership_epoch",
+    "current_membership_epoch",
+    "projection_generation",
+]
+
 
 def claim_active_membership_epoch(
     transaction: Transaction,

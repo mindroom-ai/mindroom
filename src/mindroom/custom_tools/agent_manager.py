@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["AgentManagerTools"]
+
 _WRITE_ACTION_FIELDS: dict[str, str] = {
     "create": "name display_name role instructions tools",
     "update": "changes",

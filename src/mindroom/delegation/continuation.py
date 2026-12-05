@@ -47,6 +47,8 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob, JobSpec, ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["continued_subagent_job"]
+
 # How many of a job's continuations its saved adapter counts, so the count survives further restarts.
 _CONTINUATIONS_KEY = "restart_continuations"
 # What the job's latest continuation was sent in place of its task, saved with the job and nowhere a room reads.

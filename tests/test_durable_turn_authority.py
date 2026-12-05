@@ -43,9 +43,9 @@ from mindroom.tool_system.runtime_context import (
 from mindroom.tool_system.tool_function import check_turn_restrictions
 from mindroom.tool_system.worker_routing import serialize_tool_execution_identity
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     UNRESTRICTED,
     GitHubPRScope,
@@ -143,7 +143,7 @@ async def test_follow_up_journal_authority(
         "derived": _DENIALS,
         "null": UNRESTRICTED,
         "legacy": TurnRestrictions(frozenset({AUTOMATION_WRITE_CAPABILITY})),
-        "malformed": MALFORMED_TURN_RESTRICTIONS,
+        "malformed": _MALFORMED_TURN_RESTRICTIONS,
     }[codec]
     expected = TurnRestrictions.combine((persisted, _SCRIPT_CHECK))
     assert await principal.record_follow_up_turn_restrictions(event_id, envelope.origin.restrictions) == expected
@@ -235,7 +235,7 @@ def test_script_run_authority(context: ToolRuntimeContext) -> None:
         connection.execute("UPDATE script_runs SET turn_restrictions_json = 'null'")
     assert (
         resolver.resolve(store.get_run(run.run_id), correlation_id="test").turn_restrictions
-        == MALFORMED_TURN_RESTRICTIONS
+        == _MALFORMED_TURN_RESTRICTIONS
     )
 
 

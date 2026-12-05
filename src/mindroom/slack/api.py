@@ -10,6 +10,21 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+__all__ = [
+    "SLACK_CHANNEL_ID_RE",
+    "SLACK_TS_RE",
+    "SLACK_UNREACHABLE",
+    "SlackApiError",
+    "SlackTarget",
+    "neutralize_broadcasts",
+    "parse_conversation_target",
+    "parse_slack_target",
+    "reply_root",
+    "slack_call",
+    "slack_http_client",
+    "slack_permalink",
+]
+
 _SLACK_API_BASE = "https://slack.com/api/"
 _TIMEOUT_SECONDS = 10.0
 _DEFAULT_RETRY_AFTER_SECONDS = 1

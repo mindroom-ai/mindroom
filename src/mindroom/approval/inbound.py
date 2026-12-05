@@ -28,16 +28,14 @@ if TYPE_CHECKING:
     from mindroom.runtime_protocols import OrchestratorRuntime, SupportsConfigOrchestrator
 
 __all__ = [
-    "ApprovalResponsePayload",
     "handle_tool_approval_action",
     "handle_tool_approval_response_event",
     "maybe_handle_tool_approval_reply",
-    "parse_approval_response_event",
 ]
 
 
 @dataclass(frozen=True, slots=True)
-class ApprovalResponsePayload:
+class _ApprovalResponsePayload:
     """Decoded fields from one custom Matrix approval response event."""
 
     card_event_id: str | None
@@ -49,11 +47,11 @@ class ApprovalResponsePayload:
     scheduled_scope: str | None = None
 
 
-def parse_approval_response_event(event: nio.UnknownEvent) -> ApprovalResponsePayload:
+def _parse_approval_response_event(event: nio.UnknownEvent) -> _ApprovalResponsePayload:
     """Parse one custom approval response event into a structured payload."""
     content = event.source.get("content", {})
     if not isinstance(content, dict):
-        return ApprovalResponsePayload(card_event_id=None, status=None, reason=None)
+        return _ApprovalResponsePayload(card_event_id=None, status=None, reason=None)
 
     card_event_id = EventInfo.from_event(event.source).reply_to_event_id
 
@@ -74,8 +72,8 @@ def parse_approval_response_event(event: nio.UnknownEvent) -> ApprovalResponsePa
             and "auto_approve_seconds" not in content
             and "scheduled_scope" not in content
         ):
-            return ApprovalResponsePayload(card_event_id, None, None, action="revoke_auto_approval", grant_id=grant_id)
-        return ApprovalResponsePayload(card_event_id, None, None)
+            return _ApprovalResponsePayload(card_event_id, None, None, action="revoke_auto_approval", grant_id=grant_id)
+        return _ApprovalResponsePayload(card_event_id, None, None)
     raw_scope = content.get("scheduled_scope")
     if (
         "grant_id" in content
@@ -85,12 +83,12 @@ def parse_approval_response_event(event: nio.UnknownEvent) -> ApprovalResponsePa
             and (status != "approved" or raw_scope not in SCHEDULED_SCOPE_OPTIONS or "auto_approve_seconds" in content)
         )
     ):
-        return ApprovalResponsePayload(card_event_id, None, None)
+        return _ApprovalResponsePayload(card_event_id, None, None)
     raw_reason = content.get("reason")
     if not isinstance(raw_reason, str) or not raw_reason.strip():
         raw_reason = content.get("denial_reason")
     reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
-    return ApprovalResponsePayload(
+    return _ApprovalResponsePayload(
         card_event_id=card_event_id,
         status=status,
         reason=reason,
@@ -181,7 +179,7 @@ async def handle_tool_approval_response_event(
     if not isinstance(raw_sender_id, str) or not raw_sender_id:
         logger.debug("ignoring_tool_approval_response_without_sender")
         return
-    payload = parse_approval_response_event(event)
+    payload = _parse_approval_response_event(event)
     if payload.status is None and payload.action is None:
         return
     await handle_tool_approval_action(

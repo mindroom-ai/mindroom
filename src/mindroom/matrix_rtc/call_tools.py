@@ -107,6 +107,13 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolkitClose
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "CallAgentTooling",
+    "build_call_tools",
+    "call_helper_usage",
+    "record_call_token_usage",
+    "record_call_voice_usage",
+]
 
 type _CallAuthorizationGuard = Callable[[], AbstractAsyncContextManager[bool]]
 

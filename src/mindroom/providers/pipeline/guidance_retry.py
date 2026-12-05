@@ -22,12 +22,12 @@ if TYPE_CHECKING:
     from mindroom.llm.errors import ProviderError
     from mindroom.llm.provider import ModelProvider, ModelRequest, StreamEvent
 
-__all__ = ["MALFORMED_FUNCTION_CALL_GUIDANCE", "guidance_retry_stream"]
+__all__ = ["guidance_retry_stream"]
 
 logger = get_logger(__name__)
 
 # The user message a resent request ends with after a malformed function call; the model reads it.
-MALFORMED_FUNCTION_CALL_GUIDANCE = """The previous function call was malformed. Please try again with a valid function call.
+_MALFORMED_FUNCTION_CALL_GUIDANCE = """The previous function call was malformed. Please try again with a valid function call.
 
 Guidelines:
 - Generate the function call JSON directly, do not generate code
@@ -53,7 +53,7 @@ def guidance_retry_stream(inner: ModelProvider, request: ModelRequest) -> AsyncI
             provider=identity.provider,
             model_id=identity.id,
         )
-        guidance = Message(role="user", content=MALFORMED_FUNCTION_CALL_GUIDANCE)
+        guidance = Message(role="user", content=_MALFORMED_FUNCTION_CALL_GUIDANCE)
         return Retry(replace(request, messages=(*request.messages, guidance)))
 
     return attempts(inner, request, with_guidance)

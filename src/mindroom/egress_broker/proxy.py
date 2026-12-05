@@ -39,7 +39,12 @@ if TYPE_CHECKING:
     from mindroom.egress_broker.secrets import SecretRequest, SecretResult
     from mindroom.egress_broker.tokens import TokenSigner, WorkerClaims
 
-__all__ = ["EgressBroker", "RulesProvider", "ScopeInfoProvider", "SecretResolver"]
+__all__ = [
+    "EgressBroker",
+    "RulesProvider",
+    "ScopeInfoProvider",
+    "SecretResolver",
+]
 
 # Called in a thread with the verified requester's claims; returns the rules that requester's traffic matches.
 type RulesProvider = Callable[[WorkerClaims], EgressRules]

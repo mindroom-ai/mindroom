@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
     from mindroom.scheduling.tasks import ScheduledWorkflow
 
+__all__ = ["legacy_router_task_owner", "room_from_state"]
+
 
 def room_from_state(room_id: str, own_user_id: str, events: Iterable[dict[str, object]]) -> nio.MatrixRoom:
     """Build the membership and power view of a room from its full state, as Matrix sync would."""

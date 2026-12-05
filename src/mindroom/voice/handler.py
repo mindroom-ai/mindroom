@@ -63,6 +63,15 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "prepare_raw_voice_fallback_message",
+    "prepare_voice_message",
+    "require_voice_message_stt_allowed",
+    "resolve_stt_connection",
+    "room_voice_ai_policy_scope",
+    "transcribe_speech",
+]
+
 logger = get_logger(__name__)
 # Allow slow transcription without giving an unavailable service a second attempt.
 # The overall deadline also bounds upload time and responses that keep trickling data.

@@ -23,7 +23,7 @@ from mindroom.agent_loop.model_loop import (
     SendRequest,
     StreamSteerHook,
 )
-from mindroom.agent_loop.output_limit import CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
+from mindroom.agent_loop.output_limit import _CUT_OFF_TOOL_CALL_RESULT, output_limit_policy
 from mindroom.agent_loop.run import resume_agent, resumed_record, run_agent
 from mindroom.agent_loop.tools import MAX_CONSECUTIVE_TOOL_FAILURES
 from mindroom.config.agent import AgentConfig
@@ -567,13 +567,13 @@ async def test_a_cut_off_response_records_and_announces_its_calls_without_runnin
 
     tool_messages = [message for message in messages if message.role == "tool"]
     assert [(m.tool_call_id, m.content, m.tool_call_error) for m in tool_messages] == [
-        ("c1", CUT_OFF_TOOL_CALL_RESULT, True),
-        ("c2", CUT_OFF_TOOL_CALL_RESULT, True),
+        ("c1", _CUT_OFF_TOOL_CALL_RESULT, True),
+        ("c2", _CUT_OFF_TOOL_CALL_RESULT, True),
     ]
     assert record.tools is not None
     assert [(tool.tool_call_id, tool.tool_name, tool.is_error, tool.result) for tool in record.tools] == [
-        ("c1", "add", True, CUT_OFF_TOOL_CALL_RESULT),
-        ("c2", "echo", True, CUT_OFF_TOOL_CALL_RESULT),
+        ("c1", "add", True, _CUT_OFF_TOOL_CALL_RESULT),
+        ("c2", "echo", True, _CUT_OFF_TOOL_CALL_RESULT),
     ]
     tool_events = [
         (type(event).__name__, event.call.tool_call_id)
@@ -644,7 +644,7 @@ async def test_final_text_at_the_tool_request_cap_completes_without_a_limit_warn
     notice = Message(role="user", content="Please continue.")
 
     async def continue_after_text(state: LoopState, _turn: TurnCompleted) -> ContinueText:
-        assert state.request_limit == "max_tool_calls"
+        assert state._request_limit == "max_tool_calls"
         return ContinueText(notice)
 
     with capture_logs() as logs:

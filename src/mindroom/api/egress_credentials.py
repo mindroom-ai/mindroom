@@ -91,6 +91,27 @@ if TYPE_CHECKING:
     from mindroom.oauth import OAuthProvider
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = [
+    "EgressCredentialAgent",
+    "EgressCredentialService",
+    "EgressCredentialsResponse",
+    "OAuthLogin",
+    "allow_egress_account_reuse",
+    "connect_egress_account",
+    "delete_egress_secret",
+    "delete_user_service_route",
+    "disconnect_egress_account",
+    "egress_services_for_agent",
+    "get_personal_logs",
+    "get_presets",
+    "get_user_service",
+    "list_egress_credentials",
+    "put_egress_secret",
+    "put_user_service",
+    "router",
+    "stop_egress_account_reuse",
+]
+
 router = APIRouter(
     prefix="/api/connections/egress",
     tags=["egress-credentials"],

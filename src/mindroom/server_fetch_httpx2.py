@@ -19,6 +19,8 @@ from httpx2._types import CertTypes  # noqa: TC002
 
 from mindroom.server_fetch_url import connect_validated_async, validate_server_fetch_url, validated_connect_addresses
 
+__all__ = ["ServerFetchAsyncHTTPX2Transport"]
+
 # A runtime alias, so get_type_hints resolves the public constructor's annotations.
 _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 

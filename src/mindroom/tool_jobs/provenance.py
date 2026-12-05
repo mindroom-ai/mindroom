@@ -12,6 +12,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_jobs.execution_authority import JobTool
 
+__all__ = ["function_provenance"]
+
 
 def function_provenance(tool: JobTool, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Read exact MCP bridge identity or action provenance without importing or warming tools."""

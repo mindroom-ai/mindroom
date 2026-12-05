@@ -13,6 +13,8 @@ from mindroom.tools.native_helpers import require_non_empty
 if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["postgres_tools"]
+
 
 class _PostgresTools(SqlCursorToolkit):
     """Read-only PostgreSQL inspection, querying, and CSV table export."""

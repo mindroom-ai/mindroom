@@ -53,6 +53,16 @@ from mindroom.config.validation import (
 )
 from mindroom.tool_system.worker_routing import WorkerScope, agent_workspace_relative_path
 
+__all__ = [
+    "AgentConfig",
+    "AgentPrivateConfig",
+    "AgentPrivateKnowledgeConfig",
+    "AgentThreadExportConfig",
+    "RoomConfig",
+    "RoomReplyMode",
+    "TeamConfig",
+]
+
 _PrivateWorkerScope = Literal["user", "user_agent"]
 # `auto` lets the best-fitting or a room's only responder answer a message that mentions no one; `mentions` does not.
 RoomReplyMode = Literal["auto", "mentions"]

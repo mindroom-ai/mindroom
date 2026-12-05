@@ -40,6 +40,19 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.services.config import InstallResult, ServiceActionResult, ServiceManager, UninstallResult
 
+__all__ = [
+    "install_service",
+    "require_login_service",
+    "restart_service",
+    "service_app",
+    "service_logs",
+    "service_status",
+    "start_login_service",
+    "start_service",
+    "stop_service",
+    "uninstall_service",
+]
+
 _console = Console()
 _err_console = Console(stderr=True)
 

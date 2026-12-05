@@ -19,6 +19,7 @@ from mindroom.tool_system.plugins import config_plugins
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["CONTACT_STATUS_UNAVAILABLE", "available_room_agents"]
 
 CONTACT_STATUS_UNAVAILABLE = "Error: contact status is unavailable"
 

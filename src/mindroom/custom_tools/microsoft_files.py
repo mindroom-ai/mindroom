@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from mindroom.file_access import AuthorizedFile
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MicrosoftFilesTools"]
+
 # Downloads land on the primary's storage volume, so one file must not fill it.
 _MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 # Graph's single-request upload limit.

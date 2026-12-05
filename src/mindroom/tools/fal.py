@@ -18,6 +18,8 @@ from mindroom.tool_system.registration import register_tool_with_metadata
 if TYPE_CHECKING:
     from mindroom.custom_tools.fal import FalTools
 
+__all__ = ["fal_tools"]
+
 
 @register_tool_with_metadata(
     name="fal",

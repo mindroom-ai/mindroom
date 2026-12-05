@@ -72,8 +72,8 @@ from mindroom.workers.backends import kubernetes_config as kubernetes_config_mod
 from mindroom.workers.backends import kubernetes_resources as kubernetes_resources_module
 from mindroom.workers.backends import legacy_state_root_mounts
 from mindroom.workers.backends.kubernetes import (
-    KubernetesWorkerBackend,
     KubernetesWorkerBackendConfig,
+    _KubernetesWorkerBackend,
     configure_kubernetes_worker_backend,
 )
 from mindroom.workers.backends.kubernetes_resources import (
@@ -97,7 +97,7 @@ from mindroom.workers.models import (
     WorkerSshEndpoint,
 )
 from mindroom.workers.protocol import WORKER_PROTOCOL_VERSION
-from mindroom.workers.runtime import build_worker_launch_config, configured_primary_worker_manager_identity
+from mindroom.workers.runtime import _build_worker_launch_config, configured_primary_worker_manager_identity
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -184,7 +184,7 @@ class _ControlledCondition:
 
 
 def _load_startup_manifest(
-    backend: KubernetesWorkerBackend,
+    backend: _KubernetesWorkerBackend,
     *,
     worker_key: str,
 ) -> dict[str, object]:
@@ -692,7 +692,7 @@ def test_script_recovery_resources_track_only_the_selected_profile() -> None:
 
 
 # The applied launch each test backend reads, standing in for its runtime's applied config; None means none yet.
-_BACKEND_LAUNCHES: weakref.WeakKeyDictionary[KubernetesWorkerBackend, WorkerLaunchConfig | None] = (
+_BACKEND_LAUNCHES: weakref.WeakKeyDictionary[_KubernetesWorkerBackend, WorkerLaunchConfig | None] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -716,13 +716,13 @@ def _launch(
                 ),
             },
         )
-    return build_worker_launch_config(
+    return _build_worker_launch_config(
         config,
         tool_validation_snapshot=deepcopy(tool_validation_snapshot or _TEST_TOOL_VALIDATION_SNAPSHOT),
     )
 
 
-def _launch_of(backend: KubernetesWorkerBackend) -> WorkerLaunchConfig:
+def _launch_of(backend: _KubernetesWorkerBackend) -> WorkerLaunchConfig:
     launch = _BACKEND_LAUNCHES[backend]
     if launch is None:
         msg = "Dedicated workers need the applied config, and none is available yet."
@@ -789,7 +789,7 @@ def _backend(
     extra_containers: tuple[dict[str, object], ...] = (),
     extra_volumes: tuple[dict[str, object], ...] = (),
     tailnet_ssh_release_id: str | None = None,
-) -> tuple[KubernetesWorkerBackend, _FakeAppsApi, _FakeCoreApi]:
+) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, _FakeCoreApi]:
     profile_config: dict[str, object] = {}
     if script_resource_profiles is not None:
         profile_config = {
@@ -836,7 +836,7 @@ def _backend(
         config_path=Path("config.yaml"),
         storage_path=_default_storage_root(),
     )
-    backend = KubernetesWorkerBackend(
+    backend = _KubernetesWorkerBackend(
         runtime_paths=resolved_runtime_paths,
         config=config,
         auth_token=_TEST_AUTH_TOKEN,
@@ -882,7 +882,7 @@ def _backend(
     return backend, apps_api, core_api
 
 
-def _answer_worker_health(backend: KubernetesWorkerBackend, protocol: Callable[[], object]) -> list[str]:
+def _answer_worker_health(backend: _KubernetesWorkerBackend, protocol: Callable[[], object]) -> list[str]:
     """Answer each health read through a worker Service with ``protocol()``, recording the workers read."""
     reads: list[str] = []
 
@@ -899,7 +899,7 @@ def _answer_worker_health(backend: KubernetesWorkerBackend, protocol: Callable[[
 
 
 def _install_real_elapsed_wait_for_ready(
-    backend: KubernetesWorkerBackend,
+    backend: _KubernetesWorkerBackend,
     *,
     ready_after_seconds: float,
     ready_gate: threading.Event | None = None,
@@ -1496,7 +1496,7 @@ _INSTALLED_CLIENT_HOST = "https://kubernetes.invalid"
 
 @contextmanager
 def _installed_kubernetes_client(
-    backend: KubernetesWorkerBackend,
+    backend: _KubernetesWorkerBackend,
     objects: dict[str, dict[str, object]] | None = None,
 ) -> Iterator[SimpleNamespace]:
     """Point ``backend`` at the installed client, answered at urllib3 by a tiny API server over ``objects``.
@@ -1612,7 +1612,7 @@ _SECRETS_PATH = "/api/v1/namespaces/chat/secrets"
 def _full_featured_backend(
     monkeypatch: pytest.MonkeyPatch,
     **sidecars: tuple[dict[str, object], ...],
-) -> tuple[KubernetesWorkerBackend, dict[str, dict[str, object]]]:
+) -> tuple[_KubernetesWorkerBackend, dict[str, dict[str, object]]]:
     """Return a backend using every optional manifest feature, with the cluster objects it reads."""
     backend, _apps_api, _core_api = _backend(
         owner_deployment_name="mindroom-demo",
@@ -4564,7 +4564,7 @@ def _named_backend(
     *,
     process_started_at: float = 0.0,
     **settings: float,
-) -> tuple[KubernetesWorkerBackend, _FakeAppsApi, _FakeCoreApi]:
+) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, _FakeCoreApi]:
     """Return a backend, storing below ``tmp_path``, whose named workers expire as ``settings`` say.
 
     Its process counts as started at ``process_started_at``, so the workers a test starts at small timestamps are its
@@ -5355,7 +5355,7 @@ def test_kubernetes_backend_cleanup_idle_deletes_service_but_keeps_deployment() 
     assert handle.worker_id not in core_api.secrets
 
 
-def _wire_fake_apis(backend: KubernetesWorkerBackend, apps_api: _FakeAppsApi, core_api: _FakeCoreApi) -> None:
+def _wire_fake_apis(backend: _KubernetesWorkerBackend, apps_api: _FakeAppsApi, core_api: _FakeCoreApi) -> None:
     backend._resources.apps_api = apps_api
     backend._resources.core_api = core_api
     backend._resources.api_exception_cls = _FakeApiError
@@ -6690,7 +6690,7 @@ def test_kubernetes_worker_health_read_fails_when_its_budget_ends(monkeypatch: p
     assert clock.monotonic() == pytest.approx(6.0)
 
 
-def _answer_worker_setup(backend: KubernetesWorkerBackend, setup: Callable[[], str | None]) -> None:
+def _answer_worker_setup(backend: _KubernetesWorkerBackend, setup: Callable[[], str | None]) -> None:
     """Answer each health read with a ready worker whose eager setup is in the state ``setup()`` returns."""
 
     def _read(_self: object, _worker_id: str, *, timeout_seconds: float) -> httpx.Response:
@@ -7169,7 +7169,7 @@ def test_kubernetes_backend_reads_the_setup_timeout() -> None:
     assert config({"MINDROOM_KUBERNETES_WORKER_SETUP_TIMEOUT_SECONDS": "45"}).setup_timeout_seconds == 45.0
 
 
-def _manifest_and_template_hash(backend: KubernetesWorkerBackend, apps_api: _FakeAppsApi) -> tuple[dict, str]:
+def _manifest_and_template_hash(backend: _KubernetesWorkerBackend, apps_api: _FakeAppsApi) -> tuple[dict, str]:
     handle = backend.ensure_worker(_spec(_TEST_SCOPED_WORKER_KEY_A), now=10.0)
     state_root = backend.storage_root / str(handle.debug_metadata["state_subpath"])
     manifest = json.loads(sandbox_startup_manifest_path(state_root).read_text(encoding="utf-8"))
@@ -7181,7 +7181,7 @@ def test_kubernetes_startup_manifest_and_template_ignore_plugins_that_do_not_opt
     """Adding or disabling a plugin that is imported per call changes no worker's template, as before."""
     storage_root = _default_storage_root()
 
-    def backend_with(plugins: list[dict[str, object]]) -> tuple[KubernetesWorkerBackend, _FakeAppsApi]:
+    def backend_with(plugins: list[dict[str, object]]) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi]:
         runtime_paths = resolve_primary_runtime_paths(config_path=Path("config.yaml"), storage_path=storage_root)
         backend, apps_api, _core_api = _backend(runtime_paths=runtime_paths, applied_config=Config(plugins=plugins))
         return backend, apps_api
@@ -8118,7 +8118,7 @@ def test_kubernetes_startup_stops_workers_whose_template_mounts_state_roots(
         legacy_state_root_mounts._stop_kubernetes_workers_mounting_state_roots(backend._resources)
 
 
-def _shared_directory_backend(tmp_path: Path) -> tuple[KubernetesWorkerBackend, _FakeAppsApi, RuntimePaths]:
+def _shared_directory_backend(tmp_path: Path) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, RuntimePaths]:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         """
@@ -8209,7 +8209,7 @@ def _ssh_backend(
     *,
     include_alias: bool = False,
     tailnet_ssh_release_id: str | None = None,
-) -> tuple[KubernetesWorkerBackend, _FakeAppsApi, _FakeCoreApi, RuntimePaths]:
+) -> tuple[_KubernetesWorkerBackend, _FakeAppsApi, _FakeCoreApi, RuntimePaths]:
     alias = _SSH_AGENT.replace("tailnet_ssh: true", "tailnet_ssh: false")
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
@@ -8418,7 +8418,7 @@ def test_kubernetes_ready_cache_rechecks_the_ssh_mark(tmp_path: Path) -> None:
     marked_launch = _launch_of(backend)
     opted_out = marked_launch.config.model_copy(deep=True)
     opted_out.agents["mine"].tailnet_ssh = False
-    plain_launch = build_worker_launch_config(
+    plain_launch = _build_worker_launch_config(
         opted_out,
         tool_validation_snapshot=deepcopy(_TEST_TOOL_VALIDATION_SNAPSHOT),
     )

@@ -263,7 +263,7 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord
     from mindroom.orchestrator import _MultiAgentOrchestrator
     from mindroom.session_storage.types import ConversationSession
-    from mindroom.streaming import StreamingResponse
+    from mindroom.streaming import _StreamingResponse
     from mindroom.tool_system.agent_tool_calls import PreparedAgentToolCatalog
     from mindroom.tool_system.tool_access import ToolKey
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
@@ -1544,7 +1544,7 @@ def _outcome(
     )
 
 
-async def push_stream_chunk(streaming: "StreamingResponse", chunk: str, client: object) -> None:
+async def push_stream_chunk(streaming: "_StreamingResponse", chunk: str, client: object) -> None:
     """Apply one visible chunk to a stream and let its throttle decide whether to deliver it."""
     prior_delta_at = streaming.last_delta_at
     streaming.apply_chunk(chunk)

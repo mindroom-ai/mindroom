@@ -6,6 +6,8 @@ from typing import Annotated
 
 from pydantic import AfterValidator
 
+__all__ = ["TOOL_ALIASES", "ToolNames", "canonical_tool_name", "canonical_tool_names"]
+
 TOOL_ALIASES: dict[str, str] = {
     "file": "filesystem",
     "coding": "filesystem",

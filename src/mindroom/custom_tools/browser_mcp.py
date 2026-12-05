@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.worker_computer.mcp_provider import WorkerBrowserMCP
 
+__all__ = ["BrowserMCPTools"]
+
 
 class BrowserMCPTools(Toolkit):
     """Expose immutable native schemas without starting a primary-side process."""

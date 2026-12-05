@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "RESERVED_EXTRA_CONTAINER_NAMES",
+    "RESERVED_EXTRA_VOLUME_NAMES",
+    "SANDBOX_RUNNER_CONTAINER_NAME",
+    "WORKER_STORAGE_VOLUME_NAME",
+    "WORKER_TMP_VOLUME_NAME",
+]
+
 SANDBOX_RUNNER_CONTAINER_NAME = "sandbox-runner"
 
 WORKER_STORAGE_VOLUME_NAME = "worker-storage"

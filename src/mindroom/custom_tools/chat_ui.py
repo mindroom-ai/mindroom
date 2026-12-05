@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.turn_restrictions import TurnRestrictions
 
+__all__ = ["ChatUITools", "show_computer_once"]
+
 _SettingsSection = Literal[
     "general",
     "account",

@@ -10,6 +10,8 @@ from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tools.native_helpers import reject_unexpected_args
 
+__all__ = ["CalculatorTools"]
+
 logger = get_logger(__name__)
 
 # The largest n whose factorial fits Python's default 4300-digit integer-to-string limit.

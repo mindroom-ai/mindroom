@@ -19,6 +19,19 @@ if TYPE_CHECKING:
     from mindroom.config.voice import SpeechServiceConfig
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "canonical_provider_service",
+    "get_api_key_for_provider",
+    "get_api_key_for_service",
+    "get_embedder_api_key",
+    "get_ollama_api_key",
+    "get_ollama_host",
+    "get_openai_base_url",
+    "provider_key_with_source",
+    "resolve_provider_service_api_key",
+    "resolve_speech_api_key",
+]
+
 # Provider API-key services that also accept a dashboard credential saved under
 # the env var name (for example ``OPENROUTER_API_KEY`` for ``openrouter``).
 _PROVIDER_SERVICE_ENV_ALIASES = {k: v for k, v in PROVIDER_ENV_KEYS.items() if k != "ollama"}

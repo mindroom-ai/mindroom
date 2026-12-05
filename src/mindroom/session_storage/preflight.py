@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from mindroom.session_storage.schema import TableNames
 
+__all__ = ["session_storage_preflight"]
+
 logger = get_logger(__name__)
 
 _RECOVERY_LOCK = ".sessions-recovery.lock"

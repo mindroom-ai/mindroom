@@ -36,6 +36,21 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.scheduling.tasks import ScheduledTaskRecord
 
+__all__ = [
+    "CancelRoomId",
+    "CancelScheduleResponse",
+    "IncludeCancelled",
+    "ListSchedulesResponse",
+    "RoomFilter",
+    "ScheduledTaskResponse",
+    "UnreadableScheduleRoom",
+    "UpdateScheduleRequest",
+    "cancel_schedule",
+    "list_schedules",
+    "router",
+    "update_schedule",
+]
+
 router = APIRouter(prefix="/api/schedules", tags=["schedules"])
 
 

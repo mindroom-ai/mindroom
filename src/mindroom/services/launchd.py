@@ -23,6 +23,8 @@ from mindroom.services.config import (
 )
 from mindroom.services.runtime import ServiceConfigMissingError, resolve_service_environment
 
+__all__ = ["manager"]
+
 _MACOS_UV_PATHS = [Path("/opt/homebrew/bin/uv")]
 _LABEL = "chat.mindroom.local"
 

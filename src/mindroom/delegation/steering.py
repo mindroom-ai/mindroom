@@ -19,6 +19,20 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "MAX_PENDING_STEERS",
+    "MAX_STEERING_CHARS",
+    "MAX_TOTAL_STEERS_PER_TURN",
+    "STEERING_UNAVAILABLE",
+    "SteeringChannel",
+    "SteeringMailbox",
+    "SteeringNote",
+    "SteeringReceipt",
+    "find_owned_steering_channel",
+    "format_steering_message",
+    "steering_channel",
+]
+
 MAX_STEERING_CHARS = 4_000
 MAX_PENDING_STEERS = 5
 MAX_TOTAL_STEERS_PER_TURN = 20

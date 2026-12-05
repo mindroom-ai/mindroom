@@ -12,6 +12,8 @@ if TYPE_CHECKING:
 
     from mindroom.knowledge.utils import KnowledgeAvailabilityDetail
 
+__all__ = ["append_knowledge_availability_enrichment", "prepend_knowledge_availability_notice"]
+
 
 def append_knowledge_availability_enrichment(
     enrichment_items: Sequence[EnrichmentItem],

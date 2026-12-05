@@ -25,7 +25,7 @@ from mindroom.desktop.native_config import (
     native_config_path,
     save_native_config,
 )
-from mindroom.desktop.native_host import NativeDesktopHost
+from mindroom.desktop.native_host import _NativeDesktopHost
 from mindroom.desktop.session import DesktopMatrixSession, load_desktop_session, save_desktop_session
 from mindroom.matrix.device_identity import PinnedMatrixDevice
 
@@ -92,7 +92,7 @@ def test_cli_setup_stays_outside_native_account_storage(
 ) -> None:
     """Terminal setup does not publish an account to the native host."""
     root = shared_setup.storage_root
-    host = NativeDesktopHost(RuntimePaths(root / "config.yaml", root, root / ".env", root), helper_version="test")
+    host = _NativeDesktopHost(RuntimePaths(root / "config.yaml", root, root / ".env", root), helper_version="test")
     monkeypatch.setattr(desktop_cli, "_pair_desktop", AsyncMock(return_value="verification"))
     assert host.status()["accounts"] == {}
 
@@ -322,7 +322,7 @@ def test_idle_host_refreshes_external_changes_and_removal(tmp_path: Path) -> Non
     path = native_config_path(tmp_path / "accounts" / key)
     first = save_native_config(path, _config(), expected_revision=0)
     paths = RuntimePaths(tmp_path / "config.yaml", tmp_path, tmp_path / ".env", tmp_path)
-    host = NativeDesktopHost(paths, helper_version="test")
+    host = _NativeDesktopHost(paths, helper_version="test")
     save_native_config(path, replace(first, allowed_app_ids=("com.example.New",)), expected_revision=first.revision)
     assert host.status()["accounts"][key]["config"]["allowed_app_ids"] == ["com.example.New"]
     path.unlink()

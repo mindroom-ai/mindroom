@@ -35,6 +35,23 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = [
+    "ToolConfigOverrideError",
+    "ToolInitOverrideError",
+    "coerce_optional_finite_number",
+    "deserialize_tool_validation_snapshot",
+    "export_tools_metadata",
+    "load_toolkit_class",
+    "offered_function_names",
+    "offered_functions",
+    "pop_implicit_toolkit_filters",
+    "resolve_tool_settings",
+    "safe_tool_init_override_fields",
+    "sanitize_tool_init_overrides",
+    "serialize_tool_validation_snapshot",
+    "validate_authored_tool_entry_overrides",
+]
+
 # These verified media defaults supersede older provider SDK constructor defaults.
 # Keep unrelated optional settings under their existing SDK/default semantics.
 _MEDIA_MODEL_DEFAULT_FIELDS = {

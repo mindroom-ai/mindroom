@@ -24,7 +24,7 @@ from mindroom.config.egress_broker import EgressAuth, EgressBrokerConfig, Egress
 from mindroom.egress_broker import dial
 from mindroom.egress_broker.mitm import _host_header_name
 from mindroom.egress_broker.proxy import _token_from
-from mindroom.egress_broker.rules import is_ambiguous_path, route_request
+from mindroom.egress_broker.rules import _is_ambiguous_path, route_request
 from mindroom.egress_broker.tokens import TokenSigner
 from tests.egress_broker.conftest import (
     DEFAULT_CLAIMS,
@@ -278,7 +278,7 @@ def test_routed_paths_stay_under_their_prefix_after_server_normalization(
 )
 def test_nfkc_dot_segments_are_ambiguous(path: str, *, ambiguous: bool) -> None:
     """Dots and slashes that NFKC folds to ASCII count as dot segments; other non-ASCII paths stay allowed."""
-    assert is_ambiguous_path(path) is ambiguous
+    assert _is_ambiguous_path(path) is ambiguous
 
 
 def _had_dot_segment_at_d64dbefb7(path: str) -> bool:
@@ -312,7 +312,7 @@ def _refused_at_d64dbefb7(path: str) -> bool:
 def test_every_path_refused_before_nfkc_folding_is_still_refused(path: str) -> None:
     """Folding look-alikes only adds refusals: whatever the d64dbefb7 check refused, the current one refuses too."""
     if _refused_at_d64dbefb7(path):
-        assert is_ambiguous_path(path), path
+        assert _is_ambiguous_path(path), path
 
 
 # Short pieces whose combinations reach escapes split by combining marks, such as ``..%5C`` + U+0301.
@@ -325,7 +325,7 @@ def test_every_short_escape_combination_refused_before_nfkc_folding_is_still_ref
         path
         for length in range(1, 5)
         for atoms in itertools.product(_ESCAPE_ATOMS, repeat=length)
-        if _refused_at_d64dbefb7(path := "/private/" + "".join(atoms)) and not is_ambiguous_path(path)
+        if _refused_at_d64dbefb7(path := "/private/" + "".join(atoms)) and not _is_ambiguous_path(path)
     ]
 
     assert lost == []

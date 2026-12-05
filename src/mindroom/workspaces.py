@@ -27,6 +27,24 @@ if TYPE_CHECKING:
 
     from mindroom.config.main import Config
 
+__all__ = [
+    "MIND_TEMPLATE_CONTEXT_FILES",
+    "MIND_WORKSPACE_TEMPLATE",
+    "ResolvedAgentWorkspace",
+    "control_plane_owns_private_templates",
+    "ensure_workspace_knowledge_links",
+    "ensure_workspace_template",
+    "iter_local_copy_source_entries",
+    "resolve_agent_workspace_from_state_path",
+    "resolve_relative_path_within_root",
+    "resolve_relative_path_within_root_preserving_leaf",
+    "resolve_workspace_relative_path",
+    "runs_in_dedicated_worker",
+    "validate_local_copy_source_dir",
+    "validate_local_copy_source_path",
+    "validate_workspace_template_dir",
+]
+
 _MIND_TEMPLATE_DIR = Path(__file__).resolve().parent / "cli" / "templates" / "mind_data"
 MIND_WORKSPACE_TEMPLATE = "mind"
 # The built-in starter files an agent loads as context, in prompt order; MEMORY.md is file memory's own.

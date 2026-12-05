@@ -48,11 +48,11 @@ from mindroom.delegation.lifecycle import (
 from mindroom.delegation.state import DelegationChild, SubagentPersona
 from mindroom.delegation.targets import DelegationTarget, resolve_delegation_target, resolve_fresh_target
 from mindroom.delegation.workers import (
-    SandboxedSubagentUnavailableError,
+    _SandboxedSubagentUnavailableError,
+    _validate_sandbox_execution,
     child_placement,
     parse_delegation_sandbox,
     subagent_sandbox_worker_key,
-    validate_sandbox_execution,
 )
 from mindroom.history.types import HistoryScope
 from mindroom.llm.messages import system_text
@@ -99,7 +99,7 @@ from mindroom.tool_system.worker_routing import (
 )
 from mindroom.turn_model import TurnModel
 from mindroom.workers.backend import WorkerBackendError
-from mindroom.workers.backends.docker import DockerWorkerBackend
+from mindroom.workers.backends.docker import _DockerWorkerBackend
 from mindroom.workers.backends.local import _LocalWorkerBackend
 from mindroom.workers.backends.static_runner import StaticSandboxRunnerBackend
 from mindroom.workers.models import WorkerSandboxConfig, WorkerSpec
@@ -297,7 +297,7 @@ def test_non_kubernetes_backends_fail_closed_for_sandboxed_specs(tmp_path: Path)
             auth_token="tok",  # noqa: S106
         ).ensure_worker(sandbox_spec)
     with pytest.raises(WorkerBackendError, match="kubernetes"):
-        object.__new__(DockerWorkerBackend).ensure_worker(sandbox_spec)
+        object.__new__(_DockerWorkerBackend).ensure_worker(sandbox_spec)
 
     for env, needle in (
         (_DOCKER_ENV, "kubernetes"),
@@ -438,7 +438,7 @@ def test_sandbox_persona_and_profile_tool_skill_knowledge_enforcement(tmp_path: 
     assert "skills are not available" in str(resolve({"profile": "with_skill"}))
     assert "not allowed in sandbox mode" in str(resolve({"profile": "min_fs"}))
 
-    no_tools_err = validate_sandbox_execution(
+    no_tools_err = _validate_sandbox_execution(
         caller_name="leader",
         child_name="no_tools",
         config=cfg,
@@ -468,7 +468,7 @@ def test_sandbox_preflight_requires_a_visible_persona_tool(tmp_path: Path, *, hi
     cfg = _config(paths)
     cfg.agents["leader"].tools = ["shell", ToolConfigEntry(name="filesystem", defer="code_mode" if hidden else False)]
 
-    refusal = validate_sandbox_execution(
+    refusal = _validate_sandbox_execution(
         caller_name="leader",
         child_name="leader",
         config=cfg,
@@ -702,7 +702,7 @@ async def test_child_placement_reserve_scope_and_continuation_fail_closed_on_san
     assert child_placement(child, cfg, paths) == DedicatedWorkerPlacement(child.subagent_id, "small", ro_sandbox)
 
     disabled_paths = _paths(tmp_path, {**_K8S_ENV, "MINDROOM_KUBERNETES_NAMED_WORKERS_MAX": "0"})
-    with pytest.raises(SandboxedSubagentUnavailableError, match="named_workers_max is 0"):
+    with pytest.raises(_SandboxedSubagentUnavailableError, match="named_workers_max is 0"):
         child_placement(child, cfg, disabled_paths)
 
     await reserve_child_turn(child, owner=owner, runtime_paths=paths)

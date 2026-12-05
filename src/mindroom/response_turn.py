@@ -323,7 +323,7 @@ class TurnContinuationRunState:
     def advance(self, *, continuation_prompt: str, active_model_name: str | None) -> TurnContinuationRunState:
         """Return a fresh same-turn attempt with a new prompt and the model it should use."""
         return replace(
-            self.next_attempt(),
+            self._next_attempt(),
             active_prompt=continuation_prompt,
             active_model_prompt=self.continuation_model_prompt_tail or None,
             active_current_timestamp_ms=None,
@@ -332,7 +332,7 @@ class TurnContinuationRunState:
             active_model_name=active_model_name,
         )
 
-    def after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
+    def _after_wake_fold(self, *, prompt_folded: bool) -> TurnContinuationRunState:
         """Use a neutral retry prompt without changing the attempt's history boundary."""
         if not prompt_folded or self.active_prompt != self.original_prompt:
             return self
@@ -344,7 +344,7 @@ class TurnContinuationRunState:
             active_model_prompt=self.continuation_model_prompt_tail or None,
         )
 
-    def next_attempt(self) -> TurnContinuationRunState:
+    def _next_attempt(self) -> TurnContinuationRunState:
         """Return the state for one more attempt at the active prompt, which runs under a run id of its own.
 
         A save under a stored run's id replaces that run's record and usage, which only the run itself may do, as when
@@ -593,7 +593,7 @@ class TurnRunState:
     prior_login_fallback: FallbackLoginNotice | None = None
 
     @property
-    def can_retry_empty_reply(self) -> bool:
+    def _can_retry_empty_reply(self) -> bool:
         """Whether the driver can spend another attempt on an empty reply."""
         return not self.empty_response_retried and self.continuation_count < TURN_CONTINUATION_LIMIT
 
@@ -602,7 +602,7 @@ class TurnRunState:
         messages, self.retry_messages = self.retry_messages, ()
         return messages
 
-    def partial_snapshot(self) -> TurnPartialSnapshot:
+    def _partial_snapshot(self) -> TurnPartialSnapshot:
         """Return the running attempt's partial output, empty while no attempt runs."""
         return self.attempt.partial_snapshot() if self.attempt is not None else TurnPartialSnapshot()
 
@@ -908,7 +908,7 @@ async def _record_interrupted(
     """
     if run.record.outcome != "pending" or current_task_is_process_shutdown():
         return
-    snapshot = run.partial_snapshot()
+    snapshot = run._partial_snapshot()
     run.record.record_interrupted(
         # Between two attempts, such as a continuation's or an empty run's retry, the attempt about to start names the
         # turn, so the record does not replace a run an earlier attempt stored.
@@ -1202,7 +1202,7 @@ def completed_attempt_followup(
         quiet = ctx.allow_no_report_response or ai_runtime.reply_ended_for_follow_up()
         retry = (
             not quiet
-            and run.can_retry_empty_reply
+            and run._can_retry_empty_reply
             and (budget is None or not budget.stop_if_exhausted(entity=ctx.entity_label))
         )
         return _CompletedAttemptFollowup(retry_empty=retry, quiet_empty=quiet)
@@ -1248,7 +1248,7 @@ def _settle_completed_attempt(
             return _CompletionSettle(keep_going=False, continuation=continuation)
         _settle_empty_run(ctx, run, resolution, retry=followup.retry_empty)
         if followup.retry_empty:
-            return _CompletionSettle(keep_going=True, continuation=continuation.next_attempt())
+            return _CompletionSettle(keep_going=True, continuation=continuation._next_attempt())
         # The notice falls through: run metadata and recorder completion
         # still apply to this notice-only turn.
         return _CompletionSettle(
@@ -1366,7 +1366,7 @@ async def _stream_response_turn[ChunkT](  # noqa: C901, PLR0912, PLR0915
                     resolution = resumed_attempt
                     resumed_attempt = None
                 else:
-                    active = continuation.after_wake_fold(prompt_folded=run.record.prompt_folded)
+                    active = continuation._after_wake_fold(prompt_folded=run.record.prompt_folded)
                     attempt_stream = context_bound_async_stream(
                         context_factory=lambda: helper_usage_context(scope_context),
                         stream_factory=partial(adapter.run_attempt, run, active),

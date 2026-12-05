@@ -11,6 +11,8 @@ from mindroom.matrix.media import ImageMessageEvent, download_media_bytes, media
 if TYPE_CHECKING:
     import nio
 
+__all__ = ["download_image"]
+
 logger = get_logger(__name__)
 
 

@@ -13,7 +13,7 @@ import nio
 import pytest
 from nio.durable import DurableSync, SyncBatch, open_durable_sync
 
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from tests.durable_sync_helpers import skip_crypto_maintenance
 
 if TYPE_CHECKING:
@@ -98,7 +98,7 @@ async def test_real_owned_batch_replays_after_admission_before_nio_ack(  # noqa:
         with pytest.raises(RuntimeError, match="crash before ack"):  # noqa: PT012 - drive source to failure
             async with asyncio.timeout(3):
                 while True:
-                    result = await consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
+                    result = await _consume_one_ingestion_batch(session, principal, account_id=ACCOUNT)
                     if result is None:
                         await session.wait_for_work()
         assert await principal.load_event("$durable") is not None
@@ -116,7 +116,7 @@ async def test_real_owned_batch_replays_after_admission_before_nio_ack(  # noqa:
         assert batch == crashed_batch
         callbacks = []
         client.add_event_callback(lambda _room, event: callbacks.append(event), nio.RoomMessageText)
-        result = await consume_one_ingestion_batch(reopened, principal, account_id=ACCOUNT)
+        result = await _consume_one_ingestion_batch(reopened, principal, account_id=ACCOUNT)
         assert result is not None
         assert not result.receipt_new
         assert not result.semantic_event_new

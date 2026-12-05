@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = ["build_agent_status_message", "is_user_online", "set_presence_status", "should_use_streaming"]
+
 logger = get_logger(__name__)
 
 _VOICE_CALLS_STATUS = "📞 Voice calls"

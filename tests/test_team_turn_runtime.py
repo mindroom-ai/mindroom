@@ -28,7 +28,7 @@ from structlog.testing import capture_logs
 from mindroom import ai_runtime, loop_hooks, response_turn
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.approval.manager import get_approval_store
-from mindroom.approval.receipt import build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.approval.tool_approval import shutdown_approval_runtime
 from mindroom.coalescing.batch import CoalescingKey, RequesterCoalescingOwner, build_prepared_turn
@@ -1412,7 +1412,7 @@ async def test_an_approval_resume_sends_the_receipt_to_the_member_and_the_leader
     team.models["writer-model"] = ScriptedModel([answer("Polished.")])
     call = member_approval("call-touch", "dangerous")
     decided = (replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),)
-    receipt = build_approval_receipt(decided)
+    receipt = _build_approval_receipt(decided)
 
     with approval_receipt_context(decided, run_id=raised.paused.run_id):
         await team.resume(raised.paused, approved=True, approvals=(call,))
@@ -1499,7 +1499,7 @@ async def test_an_approval_resume_repeats_the_request_the_leader_and_the_member_
             "tool",
             "user",
         ], model
-        assert receipts(resumed) == [build_approval_receipt(decided)], model
+        assert receipts(resumed) == [_build_approval_receipt(decided)], model
     assert [len(receipts(request)) for request in team.models["default"].requests] == [1, 1]
 
 
@@ -1537,7 +1537,7 @@ async def test_a_member_continued_after_its_own_delegation_in_an_approval_resume
     team.models["helper-model"] = ScriptedModel([answer("Helper found it.")])
     call = member_approval("call-touch", "dangerous")
     decided = (replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),)
-    receipt = build_approval_receipt(decided)
+    receipt = _build_approval_receipt(decided)
 
     with approval_receipt_context(decided, run_id=paused.run_id):
         result = await team.resume(paused, approved=True, approvals=(call,))
@@ -1571,7 +1571,7 @@ async def test_each_approval_of_a_chained_team_approval_reaches_the_runs_it_resu
     )
     approvals = (member_approval("call-touch", "dangerous"), member_approval("call-touch-2", "again"))
     receipts = tuple(
-        build_approval_receipt((replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),))
+        _build_approval_receipt((replace(call, decision=ApprovalDecision.APPROVED, human_approval_required=True),))
         for call in approvals
     )
 

@@ -53,7 +53,6 @@ __all__ = [
     "subagent_worker_expired",
     "tailnet_ssh_marked",
     "validate_dedicated_worker_extra_env",
-    "validate_private_user_agent_visibility",
     "validate_unique_worker_visible_paths",
 ]
 
@@ -117,7 +116,7 @@ def retire_pinned_worker(retire_locked: Callable[[str], None], worker_key: str) 
     return True
 
 
-def validate_private_user_agent_visibility(
+def _validate_private_user_agent_visibility(
     *,
     worker_key: str,
     private_agent_names: frozenset[str] | None,
@@ -196,7 +195,7 @@ def _scoped_workspaces(
     if scope == "user_agent" and private_agent_names is None:
         msg = f"user_agent workers require explicit private-agent visibility: {worker_log_id(worker_key)}"
         raise WorkerBackendError(msg)
-    validate_private_user_agent_visibility(
+    _validate_private_user_agent_visibility(
         worker_key=worker_key,
         private_agent_names=private_agent_names,
         resolved_agent_policies=resolved_agent_policies,

@@ -30,7 +30,6 @@ __all__ = [
     "PROVIDER_CHOICES",
     "PROVIDER_PRESETS",
     "PresetInfo",
-    "ProviderMenuChoice",
     "ProviderPreset",
     "SetupHints",
     "StarterModelSelection",
@@ -39,7 +38,6 @@ __all__ = [
     "normalize_provider_preset",
     "preset_api_key_env",
     "print_setup_summary",
-    "prompt_provider_choice",
     "prompt_provider_preset",
     "resolve_interactive_setup",
 ]
@@ -58,7 +56,7 @@ ProviderPreset = Literal[
     "openrouter",
     "vertexai_claude",
 ]
-ProviderMenuChoice = ProviderPreset | Literal["claude_code+codex"]
+_ProviderMenuChoice = ProviderPreset | Literal["claude_code+codex"]
 _CombinedDefaultChoice = Literal["sonnet", "sol", "opus"]
 
 _YAML_RESERVED_KEYS = frozenset({"true", "false", "yes", "no", "on", "off", "null", "y", "n"})
@@ -349,13 +347,13 @@ def prompt_provider_preset(*, select_fn: _SelectFn = select) -> ProviderPreset:
     )
 
 
-def prompt_provider_choice(snapshot: DetectionSnapshot, *, select_fn: _SelectFn = select) -> ProviderMenuChoice:
+def _prompt_provider_choice(snapshot: DetectionSnapshot, *, select_fn: _SelectFn = select) -> _ProviderMenuChoice:
     """Show the starter provider menu, ordering detected ready/installed providers first."""
     if not snapshot.providers:
         return prompt_provider_preset(select_fn=select_fn)
 
     width = max(len("Claude + Codex"), *(len(info.label) for info in PROVIDER_PRESETS.values())) + 2
-    choices: list[tuple[ProviderMenuChoice, str] | Separator] = []
+    choices: list[tuple[_ProviderMenuChoice, str] | Separator] = []
     listed: set[ProviderPreset] = set()
 
     if snapshot.both_claude_and_codex_ready():
@@ -536,7 +534,7 @@ def resolve_interactive_setup(
             snapshot = detect_available_providers(runtime_paths)
         if summary := snapshot.summary_line():
             io.console.print(f"[dim]{escape(summary)}[/dim]")
-        choice = prompt_provider_choice(snapshot, select_fn=io.select)
+        choice = _prompt_provider_choice(snapshot, select_fn=io.select)
     else:
         single = detect_single_provider(explicit_preset, runtime_paths)
         snapshot = DetectionSnapshot(providers={explicit_preset: single} if single is not None else {})
@@ -546,7 +544,7 @@ def resolve_interactive_setup(
 
 
 def _finalize_interactive_choice(
-    choice: ProviderMenuChoice,
+    choice: _ProviderMenuChoice,
     snapshot: DetectionSnapshot,
     runtime_paths: RuntimePaths,
     *,

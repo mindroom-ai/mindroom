@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 
     from mindroom.matrix_rtc.events import CallMember, ReceivedFrameKey
 
+__all__ = ["ToDeviceFrameKeyTransport"]
+
 logger = get_logger(__name__)
 
 

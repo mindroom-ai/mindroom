@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.relation_lookup import RelationLookup
 
+__all__ = ["event_thread_membership_known", "redaction_thread_membership_known"]
+
 logger = get_logger(__name__)
 
 

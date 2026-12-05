@@ -39,7 +39,7 @@ from mindroom.thread_export import ThreadExportSource, ThreadExportTarget, expor
 from mindroom.thread_export.models import ThreadExportRoom
 from mindroom.thread_export.projected_history import (
     ProjectedThreadReader,
-    ThreadExportIncompleteError,
+    _ThreadExportIncompleteError,
     export_conversation_reader,
     fetch_projected_thread_history,
 )
@@ -802,7 +802,7 @@ async def test_a_thread_fails_as_too_large_once_it_holds_twice_the_read_cap(
     monkeypatch.setattr(projected_history, "MAX_READ_BYTES", held * 2 // 3)
     assert len(await export(reader, page_messages=3)) == 12
     monkeypatch.setattr(projected_history, "MAX_READ_BYTES", held // 3)
-    with pytest.raises(ThreadExportIncompleteError, match="too large to export"):
+    with pytest.raises(_ThreadExportIncompleteError, match="too large to export"):
         await export(reader, page_messages=3)
 
 
@@ -1069,7 +1069,7 @@ async def test_a_thread_hydration_could_not_finish_fails_rather_than_exporting_a
     # The bound the prompt path carries, set low enough that this thread trips it.
     projection.reader.hydrator.prompt_window_messages = 2
 
-    with pytest.raises(ThreadExportIncompleteError, match="rather than to its start"):
+    with pytest.raises(_ThreadExportIncompleteError, match="rather than to its start"):
         await export(projection)
 
 

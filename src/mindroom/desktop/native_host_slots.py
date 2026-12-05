@@ -23,6 +23,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.device_identity import PinnedMatrixDevice
 
+__all__ = [
+    "DesktopAccountSlot",
+    "DesktopAccountSlots",
+    "NativeBridgeRuntimeProtocol",
+    "saved_session_identity",
+    "session_conflict",
+]
+
 
 class NativeBridgeRuntimeProtocol(Protocol):
     """Bridge operations exposed to the local coordinator."""

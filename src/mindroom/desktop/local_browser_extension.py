@@ -61,7 +61,7 @@ class ExtensionBrowserController:
         """Return the active browser extension hub, if configured or started."""
         return self._hub
 
-    def has_connected_peer(self) -> bool:
+    def _has_connected_peer(self) -> bool:
         """Return whether an extension peer is currently connected to the hub."""
         return self._hub is not None and self._hub.active_peer is not None
 
@@ -75,7 +75,7 @@ class ExtensionBrowserController:
 
     def should_auto_connect(self) -> bool:
         """Return whether an action should auto-connect the zero-attach relay."""
-        return not self.user_disconnected and self.has_connected_peer()
+        return not self.user_disconnected and self._has_connected_peer()
 
     async def start_relay(self, *, on_relay_invalidated: Callable[[ExtensionCDPRelay], None]) -> str:
         """Start an authenticated loopback ``ExtensionCDPRelay`` bound to the active extension peer."""

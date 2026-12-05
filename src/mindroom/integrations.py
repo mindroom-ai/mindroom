@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.hooks import MessageEnvelope
     from mindroom.reactive_triggers.service import ReactiveTriggerService
 
+__all__ = ["bind_integrations", "integration_routers", "reply_mirror_for", "unbind_integrations"]
+
 
 @dataclass(frozen=True)
 class _Integration:

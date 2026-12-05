@@ -32,6 +32,16 @@ if TYPE_CHECKING:
     from mindroom.workers.models import WorkerHandle
     from mindroom.workers.protocol import WorkerRoute
 
+__all__ = [
+    "SERVICE_NAME_PATTERN",
+    "WorkerService",
+    "WorkerServiceError",
+    "WorkerServiceState",
+    "ensure_worker_service",
+    "stop_started_worker_services",
+    "stop_worker_service",
+]
+
 logger = get_logger(__name__)
 
 SERVICE_NAME_PATTERN = "[a-z0-9][a-z0-9_-]{0,63}"

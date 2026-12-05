@@ -11,6 +11,8 @@ from mindroom.turn_origin import TurnIntent
 if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import BackgroundJob
 
+__all__ = ["legacy_source_turn"]
+
 
 # LEGACY_COMPAT: Continuable jobs saved without a source-turn payload.
 # Legacy format: the adapter has no `source_turn`; origin may be inferred from a synthetic `source_event_id` and

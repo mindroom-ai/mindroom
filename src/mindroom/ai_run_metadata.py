@@ -36,6 +36,27 @@ if TYPE_CHECKING:
     from mindroom.llm.runs import AnyRunRecord, RunStatus
     from mindroom.llm.usage import TokenCounts
 
+__all__ = [
+    "PROVISIONAL_METRIC_KEYS",
+    "ReplyUsage",
+    "ai_run_error_from_metadata",
+    "ai_run_extra_content_from_metadata",
+    "ai_run_metrics_fields",
+    "build_ai_run_metadata_content",
+    "build_prepared_history_metadata_content",
+    "build_streaming_ai_run_metadata_content",
+    "build_terminal_note_ai_run_metadata_content",
+    "merge_usage",
+    "model_payload",
+    "prepared_context_tokens_from_metadata",
+    "prior_usage_by_run",
+    "prompt_input_tokens",
+    "reply_cost_usd",
+    "streaming_ai_run_content",
+    "turn_usage",
+    "with_prior_usage",
+]
+
 # The ``usage`` object lists the counters first, in this order; a counter it omits follows them. It equals the stored
 # order (``llm/usage.py``) today but is its own tuple: the published event and the stored row are separate contracts.
 _PUBLISHED_COUNTERS = (

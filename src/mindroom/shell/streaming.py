@@ -12,6 +12,8 @@ from mindroom.shell.process import ManagedProcess, classify_launch_failure
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+__all__ = ["CommandStdin", "stream_command"]
+
 # The most bytes of a streamed command's output handed on at once.
 _STREAM_CHUNK_BYTES = 32 * 1024
 # Once a streamed command's process group was killed, only what its pipes still held is read. More bytes than pipes

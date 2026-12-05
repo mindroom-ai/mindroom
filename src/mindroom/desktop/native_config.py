@@ -53,7 +53,7 @@ _MAX_ROOT_LENGTH = 4_096
 MIN_JPEG_QUALITY = 20
 MAX_JPEG_QUALITY = 95
 type NativeBrowserMode = Literal["extension", "profile", "cdp"]
-NATIVE_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
+_NATIVE_BROWSER_MODES = frozenset({"extension", "profile", "cdp"})
 _BROWSER_REQUIRED_KEYS = frozenset({"enabled", "executable_path", "user_data_dir", "timeout_seconds"})
 _BROWSER_OPTIONAL_KEYS = frozenset({"mode", "cdp_url", "profile_dir", "allow_private_networks", "allow_loopback"})
 _BROWSER_ALLOWED_KEYS = _BROWSER_REQUIRED_KEYS | _BROWSER_OPTIONAL_KEYS
@@ -131,7 +131,7 @@ class NativeBrowserConfig:
 
     def __post_init__(self) -> None:
         """Validate browser mode, optional local CDP endpoint, and network access flags."""
-        if self.mode not in NATIVE_BROWSER_MODES:
+        if self.mode not in _NATIVE_BROWSER_MODES:
             raise NativeConfigError(
                 "invalid_request",
                 "Native desktop browser mode must be extension, profile, or cdp.",
@@ -798,7 +798,7 @@ def _browser_from_payload(raw: object, *, validate_browser_paths: bool) -> Nativ
     if not isinstance(browser_enabled, bool):
         raise NativeConfigError("invalid_request", "Native desktop browser enabled must be a boolean.")
     raw_mode = browser_raw.get("mode", "extension")
-    if not isinstance(raw_mode, str) or raw_mode not in NATIVE_BROWSER_MODES:
+    if not isinstance(raw_mode, str) or raw_mode not in _NATIVE_BROWSER_MODES:
         raise NativeConfigError(
             "invalid_request",
             "Native desktop browser mode must be extension, profile, or cdp.",
@@ -861,7 +861,6 @@ def _browser_to_payload(browser: NativeBrowserConfig) -> dict[str, object]:
 __all__ = [
     "MAX_JPEG_QUALITY",
     "MIN_JPEG_QUALITY",
-    "NATIVE_BROWSER_MODES",
     "NativeBrowserConfig",
     "NativeBrowserMode",
     "NativeCaptureConfig",

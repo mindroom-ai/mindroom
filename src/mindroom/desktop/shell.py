@@ -26,6 +26,15 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Mapping
     from contextlib import AbstractContextManager
 
+__all__ = [
+    "INVISIBLE_CHARACTER",
+    "DesktopApprovalInterlock",
+    "DesktopShell",
+    "DesktopShellError",
+    "DesktopShellRequest",
+    "DesktopShellResult",
+]
+
 _INLINE_WAIT_SAFETY_SECONDS = 10.0
 _MAX_COMMAND = 8_192
 # Default-ignorable letters, marks, and symbols, plus two blank symbols. The padding check also counts

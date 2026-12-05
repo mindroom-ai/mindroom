@@ -18,6 +18,16 @@ from mindroom.requester_identity import (
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = [
+    "explicit_thread_root",
+    "requester_joined_target_room",
+    "resolve_canonical_tool_thread_target",
+    "resolve_context_thread_id",
+    "resolve_current_room_thread_root",
+    "resolve_requested_room_id",
+    "room_access_allowed",
+]
+
 
 async def requester_joined_target_room(context: ToolRuntimeContext, room_id: str, *, strict: bool = False) -> bool:
     """Return whether the requester currently belongs to one requested room.

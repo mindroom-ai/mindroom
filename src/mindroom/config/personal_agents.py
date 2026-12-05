@@ -24,6 +24,23 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "CreatedAgentEntry",
+    "GeneratedAgentEdits",
+    "PersonalAgentInstance",
+    "PersonalAgentRoster",
+    "PersonalAgentRosterEntry",
+    "PersonalAgentTemplateConfig",
+    "expand_personal_agents",
+    "personal_agent_data",
+    "personal_agent_display_name",
+    "personal_agent_roster_lock_path",
+    "personal_agent_roster_path",
+    "personal_agent_username",
+    "read_personal_agent_roster",
+    "read_personal_agent_roster_file",
+]
+
 _USERNAME_PLACEHOLDER = "{username}"
 _PLACEHOLDER_PATTERN = re.compile(r"\{(user|username|user_display_name|user_first_name)\}")
 _MAX_USERNAME_LENGTH = 40

@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = ["ColdCacheConfig"]
+
 
 class ColdCacheConfig(BaseModel):
     """Let a judge move a thread to the agent's cheap model once its prompt cache went cold."""

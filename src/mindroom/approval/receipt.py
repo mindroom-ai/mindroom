@@ -36,7 +36,7 @@ def _receipt_call_label(call: ApprovalCall) -> str:
     return f"{name} ({call_id})"
 
 
-def build_approval_receipt(calls: tuple[ApprovalCall, ...]) -> str:
+def _build_approval_receipt(calls: tuple[ApprovalCall, ...]) -> str:
     """Render trusted model context for decided ``calls``, as one reader sees what ``approval_receipt_context`` binds."""
     lines = [_APPROVAL_RECEIPT_HEADER]
     for call in calls:
@@ -90,7 +90,7 @@ async def approval_receipt_hook(state: LoopState) -> RequestDecision:
         state.messages.append(
             Message(
                 role="user",
-                content=build_approval_receipt(calls),
+                content=_build_approval_receipt(calls),
                 is_turn_context=True,
                 meta=MessageMeta(runtime_event="notice"),
             ),
@@ -100,5 +100,4 @@ async def approval_receipt_hook(state: LoopState) -> RequestDecision:
 
 __all__ = [
     "approval_receipt_hook",
-    "build_approval_receipt",
 ]

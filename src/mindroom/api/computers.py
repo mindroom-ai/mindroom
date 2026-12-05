@@ -36,6 +36,19 @@ if TYPE_CHECKING:
     from mindroom.worker_computer.protocol import ComputerStatus
     from mindroom.workers.models import WorkerHandle
 
+__all__ = [
+    "ComputerRuntime",
+    "active_computer_worker_keys",
+    "control",
+    "create_session",
+    "delete_session",
+    "router",
+    "session_status",
+    "stream",
+    "stream_ticket",
+    "withdraw_computer_runtime",
+]
+
 # Busy runtimes can take several seconds to finish one authorization/manager/status
 # check. Starting checks every 15 seconds and allowing each 15 seconds keeps an
 # overdue check revoking the viewer within 30 seconds of the previous check start.

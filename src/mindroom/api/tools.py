@@ -48,6 +48,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["ToolsResponse", "get_registered_tools", "router"]
+
 router = APIRouter(prefix="/api/tools", tags=["tools"])
 
 

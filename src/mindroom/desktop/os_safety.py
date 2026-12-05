@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-PROTECTED_SECURITY_APP_IDS: frozenset[str] = frozenset(
+_PROTECTED_SECURITY_APP_IDS: frozenset[str] = frozenset(
     {
         "com.apple.SecurityAgent",
         "com.apple.LocalAuthentication.UIAgent",
@@ -28,7 +28,7 @@ PROTECTED_SECURITY_APP_IDS: frozenset[str] = frozenset(
         "com.apple.keychainaccess",
     },
 )
-_PROTECTED_SECURITY_APP_IDS_LOWER = frozenset(app_id.lower() for app_id in PROTECTED_SECURITY_APP_IDS)
+_PROTECTED_SECURITY_APP_IDS_LOWER = frozenset(app_id.lower() for app_id in _PROTECTED_SECURITY_APP_IDS)
 # Direct targeting only. Seeing one of these apps does not block primary-screen access.
 _PASSWORD_MANAGER_PREFIXES = (
     "com.1password.",
@@ -51,7 +51,7 @@ _SECURITY_CHECK_UNAVAILABLE = "<unverified>"
 
 SCREEN_LOCKED_ERROR = "Screen is locked. Unlock the Mac before running desktop GUI actions."
 USER_INTERRUPTED_ERROR = "Control interrupted by user pressing Esc — re-observe before asking to resume"
-MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on MindRoom synthetic CGEvents.
+_MINDROOM_SYNTHETIC_EVENT_USER_DATA = 0x4D524454  # ASCII "MRDT" tag stamped on MindRoom synthetic CGEvents.
 
 
 class UserInterruptedError(RuntimeError):
@@ -497,10 +497,10 @@ def _cg_int(quartz: Any, event: object, attr: str, default_field: int) -> int:  
 def tag_macos_synthetic_event(quartz: Any, event: object) -> None:  # noqa: ANN401 - Dynamic PyObjC module.
     """Stamp a synthetic macOS CGEvent so the Esc kill-switch ignores MindRoom input."""
     if callable(set_field := getattr(quartz, "CGEventSetIntegerValueField", None)):
-        set_field(event, int(getattr(quartz, "kCGEventSourceUserData", 42)), MINDROOM_SYNTHETIC_EVENT_USER_DATA)
+        set_field(event, int(getattr(quartz, "kCGEventSourceUserData", 42)), _MINDROOM_SYNTHETIC_EVENT_USER_DATA)
 
 
-def is_physical_escape_event(
+def _is_physical_escape_event(
     quartz: Any,  # noqa: ANN401 - Dynamic PyObjC module.
     event_type: int,
     event: object,
@@ -513,7 +513,7 @@ def is_physical_escape_event(
     return (
         event_type == quartz.kCGEventKeyDown
         and _cg_int(quartz, event, "kCGKeyboardEventKeycode", 9) == 53
-        and _cg_int(quartz, event, "kCGEventSourceUserData", 42) != MINDROOM_SYNTHETIC_EVENT_USER_DATA
+        and _cg_int(quartz, event, "kCGEventSourceUserData", 42) != _MINDROOM_SYNTHETIC_EVENT_USER_DATA
         and _cg_int(quartz, event, "kCGEventSourceUnixProcessID", 41) != pid
         and _cg_int(quartz, event, "kCGEventSourceStateID", 45) != private_state
     )
@@ -597,7 +597,7 @@ class EscapeInterruptMonitor:
                 if active_tap is not None:
                     quartz.CGEventTapEnable(active_tap, True)
                 return event
-            if is_physical_escape_event(quartz, event_type, event):
+            if _is_physical_escape_event(quartz, event_type, event):
                 with self._lock:
                     now = self._monotonic_clock()
                     is_current = self._active and (generation is None or self._generation == generation)
@@ -664,8 +664,6 @@ def per_app_guidance_hint(app_id: str) -> str | None:
 
 
 __all__ = [
-    "MINDROOM_SYNTHETIC_EVENT_USER_DATA",
-    "PROTECTED_SECURITY_APP_IDS",
     "SCREEN_LOCKED_ERROR",
     "USER_INTERRUPTED_ERROR",
     "DisplaySleepAssertion",
@@ -673,7 +671,6 @@ __all__ = [
     "UserInterruptedError",
     "find_visible_protected_security_app",
     "is_macos_screen_locked",
-    "is_physical_escape_event",
     "is_protected_app",
     "is_protected_system_app",
     "per_app_guidance_hint",

@@ -11,7 +11,7 @@ from openai._models import FinalRequestOptions
 from openai._utils._json import openapi_dumps
 
 from mindroom.providers.openai.adapter_common import with_large_fields_untyped
-from mindroom.providers.openai.sdk_client import AsyncOpenAI, encoded_body
+from mindroom.providers.openai.sdk_client import AsyncOpenAI, _encoded_body
 
 
 def test_an_encoded_body_is_the_one_the_sdk_encodes() -> None:
@@ -31,8 +31,8 @@ def test_an_encoded_body_is_the_one_the_sdk_encodes() -> None:
         1: "a key that is not a string",
     }
 
-    assert encoded_body(body) == openapi_dumps(body)
-    assert encoded_body({}) == openapi_dumps({})
+    assert _encoded_body(body) == openapi_dumps(body)
+    assert _encoded_body({}) == openapi_dumps({})
 
 
 def _client(

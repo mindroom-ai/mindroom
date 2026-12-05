@@ -36,6 +36,19 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from pathlib import Path
 
+__all__ = [
+    "OpenWorkspace",
+    "delete",
+    "follow_changes",
+    "list_folder",
+    "list_workspaces",
+    "make_folder",
+    "move",
+    "read_file",
+    "router",
+    "save_file",
+]
+
 router = APIRouter(prefix="/api/rooms/{room_id}", tags=["workspace-files"])
 
 _Room = Annotated[RoomReader, Depends(require_room_reader)]

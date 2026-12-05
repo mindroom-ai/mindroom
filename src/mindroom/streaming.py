@@ -119,7 +119,6 @@ __all__ = [
     "StreamingDeliveryError",
     "StreamingLifecycleSuspensionError",
     "StreamingPresentation",
-    "StreamingResponse",
     "build_restart_interrupted_body",
     "clean_partial_reply_text",
     "current_task_is_process_shutdown",
@@ -427,7 +426,7 @@ class ProgressStream:
 
 
 @dataclass
-class StreamingResponse:
+class _StreamingResponse:
     """Manages a streaming response with incremental message updates."""
 
     target: MessageTarget
@@ -1469,7 +1468,7 @@ def _queue_delivery_request(
 
 
 async def _flush_phase_boundary_if_needed(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Flush any buffered visible text before mutating the next phase."""
@@ -1490,7 +1489,7 @@ async def _flush_phase_boundary_if_needed(
 
 async def _consume_streaming_chunks(  # noqa: C901
     response_stream: AsyncIterator[StreamInputChunk],
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Reduce stream chunks and schedule the resulting progress updates."""
@@ -1547,7 +1546,7 @@ async def _consume_streaming_chunks(  # noqa: C901
 
 
 async def _drain_worker_progress_events(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     queue: asyncio.Queue[WorkerProgressEvent],
     pump: WorkerProgressPump,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
@@ -1579,7 +1578,7 @@ async def _drain_worker_progress_events(
 
 async def _drive_stream_delivery(  # noqa: C901, PLR0912
     client: nio.AsyncClient,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Own all non-terminal stream sends and edits from one supervised task."""
@@ -1833,7 +1832,7 @@ async def _handle_auxiliary_task_completion(
 
 def _start_live_frames(
     client: nio.AsyncClient,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> asyncio.Task[None] | None:
     """Start the reply's live frames, unless the operator switched them off."""
@@ -1844,7 +1843,7 @@ def _start_live_frames(
 
 async def _run_live_frames(
     client: nio.AsyncClient,
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
     """Publish the reply's live frames and schedule its durable checkpoints while they run."""
@@ -1888,7 +1887,7 @@ async def _run_live_frames(
 
 
 async def _show_placeholder_when_ready(
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     placeholder_ready: Callable[[], Awaitable[bool]],
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
 ) -> None:
@@ -1899,7 +1898,7 @@ async def _show_placeholder_when_ready(
 
 async def _consume_stream_with_progress_supervision(
     response_stream: AsyncIterator[StreamInputChunk],
-    streaming: StreamingResponse,
+    streaming: _StreamingResponse,
     progress_task: asyncio.Task[None] | None,
     delivery_task: asyncio.Task[None] | None,
     delivery_queue: asyncio.Queue[_DeliveryRequest | None],
@@ -1987,7 +1986,7 @@ async def send_streaming_response(  # noqa: C901, PLR0912, PLR0915
     ``compactions`` records the reply's automatic compactions, which every write and frame of the stream shows.
     """
     sc = config.defaults.streaming
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         target=target,
         config=config,
         runtime_paths=runtime_paths,
@@ -2149,7 +2148,7 @@ async def stream_progress_edits(  # noqa: C901 - Keep the publisher in the scope
     terminal update can never race one.
     """
     stream_config = config.defaults.streaming
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         target=target,
         config=config,
         runtime_paths=runtime_paths,

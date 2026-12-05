@@ -17,7 +17,7 @@ from mindroom.llm.events import ToolStarted
 from mindroom.llm.messages import Message, MessageMeta
 from mindroom.llm.provider import DeferredTools, ModelRequest, NativeCompactionReplay, RequestOverrides
 from mindroom.participation import ParticipationDecision, ParticipationGate
-from mindroom.participation_hook import parse_decision, participation_hook
+from mindroom.participation_hook import _parse_decision, participation_hook
 from mindroom.providers.tool_policy import disables_tools
 from tests.agent_loop.helpers import collect, context, spec, toolkit
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call, usage
@@ -176,7 +176,7 @@ async def test_the_decision_request_disables_provider_managed_tools() -> None:
 def test_single_decision_allows_surrounding_text(action: str, prefix: str, suffix: str) -> None:
     """Prose and fences must not hide a single valid verdict."""
     reason = 'An unanswered question about {"key": "value"} needs help.'
-    decision = parse_decision(prefix + json.dumps({"action": action, "reason": reason}) + suffix)
+    decision = _parse_decision(prefix + json.dumps({"action": action, "reason": reason}) + suffix)
     assert (decision.action, decision.reason) == (action, reason)
 
 
@@ -205,7 +205,7 @@ def test_single_decision_allows_surrounding_text(action: str, prefix: str, suffi
 def test_ambiguous_invalid_or_duplicate_key_decisions_are_rejected(content: str) -> None:
     """Extraction never picks a verdict from several objects, bypasses the schema, or accepts duplicate keys."""
     with pytest.raises(ValueError):  # noqa: PT011 - JSON, schema, and duplicate-key failures each word it differently
-        parse_decision(content)
+        _parse_decision(content)
 
 
 @pytest.mark.asyncio

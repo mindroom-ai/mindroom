@@ -34,6 +34,18 @@ if TYPE_CHECKING:
     from .projection import ProjectedEvent
     from .replies import Decide, PostCommitEffect, PreparedReplyRow, ReplyRowRequest
 
+__all__ = [
+    "ReplyRowRefusedError",
+    "acknowledge_delivery",
+    "enqueue_delivery",
+    "enqueue_final_answer",
+    "enqueue_reply_row",
+    "record_permanent_failure",
+    "retire_delivery",
+    "settle_silent_run",
+    "turn_membership_is_current",
+]
+
 
 class ReplyRowRefusedError(Exception):
     """The outbox refused a reply row the lifecycle had already decided; roll both back."""

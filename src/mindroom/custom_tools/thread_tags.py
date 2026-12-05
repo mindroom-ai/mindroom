@@ -38,6 +38,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["ThreadTagsTools"]
+
 
 def _serialized_tags(tags: Mapping[str, ThreadTagRecord]) -> dict[str, dict[str, object]]:
     """Serialize thread-tag records for tool payloads."""

@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_runs import RedactedEventIds
 
+__all__ = ["KnowledgeGraphRuntime"]
+
 
 @dataclass
 class KnowledgeGraphRuntime:

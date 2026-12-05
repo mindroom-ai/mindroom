@@ -16,6 +16,21 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "agent_party",
+    "owner_contact_agents",
+    "party_label",
+    "party_matrix_ids",
+    "party_name",
+    "party_reference",
+    "person_party",
+    "personal_room_agent",
+    "personal_room_of",
+    "remote_party",
+    "remote_target",
+    "resolve_target",
+]
+
 
 def agent_party(config: Config, agent_name: str) -> ContactParty | None:
     """Return the party of a personal agent that has contacts, or None for any other agent."""

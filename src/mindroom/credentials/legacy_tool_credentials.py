@@ -26,6 +26,8 @@ from mindroom.tool_system.catalog import builtin_tool_registry
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["migrate_tool_credential_defaults"]
+
 _RECEIPT_NAME = ".daytona-verify-ssl-default-dropped.json"
 _WORKER_COPIES_RECEIPT_NAME = ".primary-tool-settings-removed-from-workers.json"
 logger = get_logger(__name__)

@@ -60,7 +60,7 @@ def test_started_and_pending_response_survive_independent_restarts(tmp_path: Pat
 
     delivery = DesktopCommandJournal.load(path)
     assert delivery.started() == []
-    pending = delivery.pending_responses()
+    pending = delivery._pending_responses()
     assert len(pending) == 1
     delivery_id, response = pending[0]
     assert response == RESPONSE
@@ -68,10 +68,10 @@ def test_started_and_pending_response_survive_independent_restarts(tmp_path: Pat
     delivery.close()
 
     finished = DesktopCommandJournal.load(path)
-    assert finished.pending_responses() == []
+    assert finished._pending_responses() == []
     assert finished.get("request-1").response == RESPONSE
     finished.queue_response(RESPONSE)
-    assert finished.pending_responses() == [(delivery_id, RESPONSE)]
+    assert finished._pending_responses() == [(delivery_id, RESPONSE)]
     finished.close()
 
 
@@ -96,7 +96,7 @@ def test_pending_work_applies_backpressure_instead_of_eviction(tmp_path: Path) -
         journal.admit(replace(COMMAND, request_id="request-3", sequence=3), "c" * 64)
     assert journal.get("request-1").response == RESPONSE
     assert journal.get("request-2").state == "queued"
-    journal.mark_delivered(journal.pending_responses()[0][0])
+    journal.mark_delivered(journal._pending_responses()[0][0])
     journal.admit(replace(COMMAND, request_id="request-3", sequence=3), "c" * 64)
     assert journal.get("request-2").state == "queued"
     journal.close()
@@ -195,7 +195,7 @@ def test_second_controller_can_open_journal_without_seeing_first_controllers_wor
 
     journal_b = DesktopCommandJournal.load(path, controller_key="controller-b")
     assert journal_b.queued() == []
-    assert journal_b.pending_responses() == []
+    assert journal_b._pending_responses() == []
     assert journal_b.get(COMMAND.request_id) is None
     assert journal_b.sequence_error(COMMAND) is None
     assert journal_b.queued("controller-a")[0].command == COMMAND
@@ -208,7 +208,7 @@ def test_delivered_rejections_do_not_accumulate_without_commands(tmp_path: Path)
     journal = DesktopCommandJournal.load(path, max_entries=2)
     for index in range(5):
         journal.queue_response(replace(RESPONSE, request_id=f"rejected-{index}"))
-        journal.mark_delivered(journal.pending_responses()[0][0])
+        journal.mark_delivered(journal._pending_responses()[0][0])
     journal.close()
 
     with sqlite3.connect(path) as database:
@@ -232,14 +232,14 @@ def test_legacy_completed_receipts_wait_for_explicit_replay(tmp_path: Path) -> N
     legacy.chmod(0o600)
     path = tmp_path / "commands.sqlite3"
     journal = DesktopCommandJournal.load(path, legacy_path=legacy, controller_key="new-controller")
-    assert journal.pending_responses() == []
+    assert journal._pending_responses() == []
     assert journal.get(COMMAND.request_id).response == RESPONSE
     journal.close()
 
     restored = DesktopCommandJournal.load(path, legacy_path=legacy, controller_key="new-controller")
-    assert restored.pending_responses() == []
+    assert restored._pending_responses() == []
     restored.queue_response(RESPONSE)
-    assert [response for _, response in restored.pending_responses()] == [RESPONSE]
+    assert [response for _, response in restored._pending_responses()] == [RESPONSE]
     restored.close()
 
 
@@ -253,7 +253,7 @@ def test_terminal_wire_outcome_cannot_change_type(tmp_path: Path, replacement_va
     with pytest.raises(DesktopCommandJournalError, match="different outcome"):
         journal.remember_response(COMMAND, FINGERPRINT, replace(RESPONSE, result={"ready": replacement_value}))
     assert journal.get(COMMAND.request_id).response.result["ready"] is True
-    assert len(journal.pending_responses()) == 1
+    assert len(journal._pending_responses()) == 1
     journal.close()
 
 
@@ -282,7 +282,7 @@ def test_sequence_eviction_keeps_recently_used_sessions(tmp_path: Path) -> None:
             FINGERPRINT,
             replace(RESPONSE, request_id=command.request_id, session_id=command.session_id),
         )
-        journal.mark_delivered(journal.pending_responses()[0][0])
+        journal.mark_delivered(journal._pending_responses()[0][0])
     recent = replace(COMMAND, request_id="recent", session_id="session-0", sequence=2)
     journal.admit(recent, FINGERPRINT)
     journal.remember_response(
@@ -290,7 +290,7 @@ def test_sequence_eviction_keeps_recently_used_sessions(tmp_path: Path) -> None:
         FINGERPRINT,
         replace(RESPONSE, request_id=recent.request_id, session_id=recent.session_id),
     )
-    journal.mark_delivered(journal.pending_responses()[0][0])
+    journal.mark_delivered(journal._pending_responses()[0][0])
 
     journal.admit(replace(COMMAND, request_id="new-request", session_id="new-session"), FINGERPRINT)
 
@@ -331,12 +331,12 @@ def test_pending_response_bound_includes_replayed_delivered_receipts(tmp_path: P
     journal = DesktopCommandJournal.load(tmp_path / "commands.sqlite3", max_entries=1)
     journal.admit(COMMAND, FINGERPRINT)
     journal.remember_response(COMMAND, FINGERPRINT, RESPONSE)
-    journal.mark_delivered(journal.pending_responses()[0][0])
+    journal.mark_delivered(journal._pending_responses()[0][0])
     journal.queue_response(replace(RESPONSE, request_id="rejected"))
 
     with pytest.raises(DesktopCommandJournalError, match="capacity"):
         journal.queue_response(RESPONSE)
-    assert len(journal.pending_responses()) == 1
+    assert len(journal._pending_responses()) == 1
     journal.close()
 
 
@@ -481,8 +481,8 @@ def test_two_controllers_isolated_replay_and_sequences(tmp_path: Path) -> None:
     assert delivery_a != delivery_b
 
     journal.mark_delivered(delivery_a)
-    assert journal.pending_responses(key_a) == []
-    assert journal.pending_responses(key_b) == [(delivery_b, RESPONSE)]
+    assert journal._pending_responses(key_a) == []
+    assert journal._pending_responses(key_b) == [(delivery_b, RESPONSE)]
     assert journal.pending_responses_with_controller() == [(delivery_b, key_b, RESPONSE)]
     journal.close()
 

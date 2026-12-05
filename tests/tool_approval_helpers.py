@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
-from mindroom.agents import apply_tool_approval_capability
+from mindroom.agents import _apply_tool_approval_capability
 from mindroom.approval import manager as approval_manager
 from mindroom.tool_system.declarations import ApprovalAlias
 from mindroom.tool_system.registry import builtin_tool_registry
@@ -43,7 +43,7 @@ def gated_functions(
     The built-in tool registered under that name declares the toolkit's approval aliases.
     """
     registered = registered_tool_name or toolkit.name
-    adapted = apply_tool_approval_capability(
+    adapted = _apply_tool_approval_capability(
         adapt_toolkit(toolkit, key=authored_as or registered),
         toolkit,
         config,

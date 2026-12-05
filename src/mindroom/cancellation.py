@@ -16,7 +16,6 @@ __all__ = [
     "CancelSource",
     "TaskCancelSource",
     "cancel_failure_reason",
-    "cancel_message_for_source",
     "classify_cancel_source",
     "current_task_is_process_shutdown",
     "request_task_cancel",
@@ -27,7 +26,7 @@ __all__ = [
 _PROCESS_SHUTDOWN_TASKS: set[asyncio.Task[Any]] = set()
 
 
-def cancel_message_for_source(cancel_source: TaskCancelSource | None) -> str | None:
+def _cancel_message_for_source(cancel_source: TaskCancelSource | None) -> str | None:
     """Return asyncio task-cancel message for one typed source."""
     if cancel_source == "user_stop":
         return USER_STOP_CANCEL_MSG
@@ -58,7 +57,7 @@ def request_task_cancel(
     if process_shutdown and task not in _PROCESS_SHUTDOWN_TASKS:
         _PROCESS_SHUTDOWN_TASKS.add(task)
         task.add_done_callback(_PROCESS_SHUTDOWN_TASKS.discard)
-    task.cancel(msg=cancel_message_for_source(cancel_source))
+    task.cancel(msg=_cancel_message_for_source(cancel_source))
 
 
 def current_task_is_process_shutdown() -> bool:

@@ -16,6 +16,15 @@ if TYPE_CHECKING:
     from mindroom.matrix.source_provenance import TurnSource
     from mindroom.turn_restrictions import TurnRestrictions
 
+__all__ = [
+    "PROVENANCE_CONTENT_KEYS",
+    "UNRESTRICTED_OUTPUT",
+    "FrozenContent",
+    "OutboundProvenance",
+    "TurnOutput",
+    "stamped",
+]
+
 PROVENANCE_CONTENT_KEYS = frozenset({ACTING_REQUESTER_KEY, TURN_RESTRICTIONS_KEY})
 
 

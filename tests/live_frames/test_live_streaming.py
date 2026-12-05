@@ -43,7 +43,7 @@ from mindroom.streaming import (
     PROGRESS_PLACEHOLDER,
     StreamCompletion,
     StreamingLifecycleSuspensionError,
-    StreamingResponse,
+    _StreamingResponse,
     send_streaming_response,
     stream_progress_edits,
 )
@@ -708,7 +708,7 @@ def test_a_compaction_change_is_never_uncommitted_presentation(tmp_path: Path) -
     """Compaction entries ride on durable writes; a change alone owes none, so no pause or checkpoint waits on it."""
     recorder = ReplyCompactions()
     config = _config(tmp_path)
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
         config=config,
@@ -1777,7 +1777,7 @@ def test_sync_live_tools_cache_key_tracks_started_at(tmp_path: Path) -> None:
     """Changing `started_at` on a running trace entry invalidates `_live_tool_cache`."""
     config = _config(tmp_path)
     records = _records()
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
         config=config,
@@ -1801,7 +1801,7 @@ def test_sync_live_tools_cache_key_tracks_started_at(tmp_path: Path) -> None:
 def test_sync_live_tools_guards_reused_call_id_progress_to_running_entry(tmp_path: Path) -> None:
     """A running call's progress never attaches to an earlier completed trace row with the same call ID."""
     config = _config(tmp_path)
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
         config=config,
@@ -1831,7 +1831,7 @@ async def test_structured_started_at_update_reaches_live_frames_without_durable_
 ) -> None:
     """Adding `started_at` to a tracked running entry updates live frames without triggering a durable edit."""
     config = _config(tmp_path)
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(_ROOM_ID, None, "$question"),
         config=config,

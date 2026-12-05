@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["MatrixApiTools"]
+
 logger = get_logger(__name__)
 
 

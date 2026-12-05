@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter
 from mindroom.agent_loop.model_loop import LoopHooks
 from mindroom.agent_loop.run import resume_agent, run_agent
 from mindroom.agent_loop.spec import AgentSpec
-from mindroom.approval.receipt import approval_receipt_hook, build_approval_receipt
+from mindroom.approval.receipt import _build_approval_receipt, approval_receipt_hook
 from mindroom.approval.receipt_readers import approval_receipt_context
 from mindroom.attachments.media import attachment_records_to_media
 from mindroom.attachments.storage import AttachmentRecord
@@ -42,9 +42,9 @@ from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
 from mindroom.providers.openai.responses_wire import (
     ResponsesStream,
+    _responses_input,
+    _responses_replay,
     conversation_digest,
-    responses_input,
-    responses_replay,
     responses_request_kwargs,
 )
 from mindroom.providers.openai.schema import strict_response_schema
@@ -171,8 +171,8 @@ def _parsed(adapter: ResponsesAdapter, output: list[dict[str, Any]], **message: 
 
 
 def _input(messages: list[Message], *, store: bool | None = False, portable: bool = False, **kwargs: Any) -> list[Any]:  # noqa: ANN401
-    return responses_input(
-        responses_replay(
+    return _responses_input(
+        _responses_replay(
             messages,
             store=store,
             portable_replay=portable,
@@ -1125,7 +1125,7 @@ async def test_a_turn_after_an_approved_run_finished_continues_the_chain_it_left
     assert resumed["input"] == [
         {"type": "function_call_output", "call_id": "call_lookup", "output": "Found it"},
         # The receipt names the call by the ``call_id`` its result references.
-        {"role": "user", "content": build_approval_receipt((replace(approval, tool_call_id="call_lookup"),))},
+        {"role": "user", "content": _build_approval_receipt((replace(approval, tool_call_id="call_lookup"),))},
     ]
     assert later["previous_response_id"] == "resp_2"
     assert later["input"] == [{"role": "user", "content": "And the next one?"}]

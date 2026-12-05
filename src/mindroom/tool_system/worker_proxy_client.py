@@ -63,6 +63,19 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.backend import WorkerBackend
 
+__all__ = [
+    "EXECUTE_KEEPALIVE_SECONDS",
+    "STOP_CONFIRMATION_SECONDS",
+    "WorkerCallCancellation",
+    "WorkerProxyClientConfig",
+    "execute_worker_proxy_request",
+    "post_worker_proxy_request",
+    "record_proxy_response_failure_for_worker",
+    "strip_primary_shell_settings",
+    "to_json_compatible",
+    "worker_request_headers",
+]
+
 _SANDBOX_PROXY_TOKEN_HEADER = "x-mindroom-sandbox-token"  # noqa: S105
 _EXECUTE_CANCEL_TIMEOUT_SECONDS = 10.0
 _SHELL_SCOPE_KILL_TIMEOUT_SECONDS = 5.0

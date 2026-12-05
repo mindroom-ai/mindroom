@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from mindroom.providers.errors import CliLoginError
 
+__all__ = ["borrow_under_lock", "post_token_refresh", "write_private_bytes", "write_private_json"]
+
 
 def borrow_under_lock[T](credentials_path: Path, *, usable: Callable[[], T | None], refresh: Callable[[], T]) -> T:
     """Return the stored token ``usable`` reads when it is still valid, else ``refresh`` it under the CLI's lock.

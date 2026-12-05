@@ -50,6 +50,16 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.refresh_scheduler import KnowledgeRefreshScheduler
 
+__all__ = [
+    "delete_knowledge_file",
+    "knowledge_status",
+    "list_knowledge_bases",
+    "list_knowledge_files",
+    "reindex_knowledge",
+    "router",
+    "upload_knowledge_files",
+]
+
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 logger = get_logger(__name__)
 

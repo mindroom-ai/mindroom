@@ -6,6 +6,8 @@ session IDs without dragging in ``nio`` (#1436).
 
 from __future__ import annotations
 
+__all__ = ["create_session_id", "session_in_room"]
+
 
 def create_session_id(room_id: str, thread_id: str | None) -> str:
     """Create a session ID with thread awareness."""

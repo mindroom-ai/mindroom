@@ -44,6 +44,18 @@ if TYPE_CHECKING:
     from mindroom.knowledge_graph.scope import GraphScope
     from mindroom.knowledge_graph.usage import UsageTarget
 
+__all__ = [
+    "EpisodeInput",
+    "EpisodeKind",
+    "GraphFact",
+    "GraphStore",
+    "GraphitiStore",
+    "knowledge_graph_failure",
+    "knowledge_graph_store",
+    "record_knowledge_graph_failure",
+    "set_knowledge_graph_store",
+]
+
 type EpisodeKind = Literal["conversation", "tool_results"]
 
 _DOTENV_DISABLED = "PYTHON_DOTENV_DISABLED"

@@ -24,6 +24,20 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore, LoggedRun
     from mindroom.session_storage.summary_rows import RedactionBasis
 
+__all__ = [
+    "DELEGATION_SESSION_PREFIX",
+    "Cursor",
+    "DueConversation",
+    "RedactedEventIds",
+    "back_off",
+    "caught_up",
+    "due_conversations",
+    "matrix_turns",
+    "start_seq",
+    "unredacted",
+    "updated_sessions",
+]
+
 # Which of a room's events an agent saw redacted, or None until that agent's running bot has finished its first sync.
 type RedactedEventIds = Callable[[str, str, tuple[str, ...]], Awaitable[frozenset[str] | None]]
 

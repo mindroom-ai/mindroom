@@ -1954,7 +1954,7 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_composer_metadata(
         new_content=edited,
         for_another_participant=None,
     )
-    (pending,) = gate.queued_pending_events(key)
+    (pending,) = gate._queued_pending_events(key)
     assert pending.event.body == "hello"
     assert pending.event.source["content"].get(key_name) == (original_value if has_original else None)
     await gate.drain_all()
@@ -1985,7 +1985,7 @@ async def test_edit_cannot_give_an_opening_model_pick_a_replacement_relation() -
         },
         for_another_participant=None,
     )
-    batch = build_prepared_turn(key, list(gate.queued_pending_events(key)), queues_other_run=nothing_else_queued)
+    batch = build_prepared_turn(key, list(gate._queued_pending_events(key)), queues_other_run=nothing_else_queued)
     assert batch.thread_model_choice is not None
     assert batch.thread_model_choice.model == "large"
     await gate.drain_all()
@@ -3812,7 +3812,7 @@ async def test_an_edit_of_a_queued_message_keeps_its_original_mid_turn_mode(
         new_content=edited,
         for_another_participant=None,
     )
-    (pending,) = gate.queued_pending_events(key)
+    (pending,) = gate._queued_pending_events(key)
     content = pending.event.source["content"]
     assert content["body"] == "what is 3+3?"
     assert content.get(MID_TURN_MODE_KEY) == original_mode
@@ -3971,7 +3971,7 @@ async def test_queued_message_edited_into_a_command(queued: int) -> None:
         new_content={"msgtype": "m.text", "body": "!help"},
         for_another_participant=None,
     )
-    queued_events = list(gate.queued_pending_events(key))
+    queued_events = list(gate._queued_pending_events(key))
     assert [pending.event.event_id for pending in queued_events] == [event.event_id for event in events]
     turn = build_prepared_turn(key, queued_events, queues_other_run=nothing_else_queued)
     await gate.drain_all()

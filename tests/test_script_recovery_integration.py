@@ -36,7 +36,7 @@ from mindroom.script_runs.store import ScriptRunStore, mint_script_capability
 from mindroom.script_runs.supervised import signal_supervised_script, supervised_script_status, worker_script_namespace
 from mindroom.shell.supervisor import _ShellSupervisorManager, run_command_via_supervisor
 from mindroom.workers.backends._dedicated_worker_common import stable_json_digest
-from mindroom.workers.backends.kubernetes import KubernetesWorkerBackend, KubernetesWorkerBackendConfig
+from mindroom.workers.backends.kubernetes import KubernetesWorkerBackendConfig, _KubernetesWorkerBackend
 from mindroom.workers.models import WorkerHandle, WorkerSpec
 from tests.process_helpers import assert_linux_pid_not_running
 
@@ -232,7 +232,7 @@ async def test_reconstructed_primary_adopts_same_process_and_durable_receipt(  #
         created_at=1.0,
         debug_metadata={"image": "worker-image-v1"},
     )
-    kubernetes = KubernetesWorkerBackend(
+    kubernetes = _KubernetesWorkerBackend(
         runtime_paths=runtime_paths,
         config=KubernetesWorkerBackendConfig.from_runtime(runtime_paths),
         auth_token=None,

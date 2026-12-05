@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+__all__ = ["broker_relay", "command", "probe"]
+
 _SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt", "/nix/store")
 _SYSTEM_LINKS = ("/run/current-system", "/run/booted-system", "/run/opengl-driver")
 

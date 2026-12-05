@@ -22,6 +22,8 @@ from mindroom.tool_system.runtime_context import (
 )
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY
 
+__all__ = ["SchedulerTools"]
+
 
 def _scheduling_context(*, needs_room: bool = True) -> ToolRuntimeContext:
     """Return this call's runtime context, or fail the call where scheduling cannot run.

@@ -19,6 +19,8 @@ from mindroom.providers.names import ROUTE_PROVIDERS
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+__all__ = ["counted_mem0_usage", "install_mem0_usage_capture", "mem0_usage"]
+
 # The usage of each extraction call of the memory write in progress, so each call is its own request in usage
 # reports; Mem0 runs its prompts in worker threads, which inherit this context.
 _calls: ContextVar[list[RequestUsage] | None] = ContextVar("mem0_usage_calls", default=None)

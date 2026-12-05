@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ToolSpec
 
+__all__ = ["tool_names", "wire_name"]
+
 _NAME_LIMIT = 64
 _HASH_LENGTH = 10
 _INVALID = re.compile(r"[^a-zA-Z0-9_-]")

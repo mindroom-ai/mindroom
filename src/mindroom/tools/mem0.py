@@ -30,6 +30,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["mem0_tools"]
+
 _ReadAction = Literal["search", "get_all"]
 
 

@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestServer
 from mindroom.desktop.cloudflare_access import (
     CloudflareAccessError,
     CloudflareAccessHeaders,
-    CloudflareAccessTokenProvider,
+    _CloudflareAccessTokenProvider,
     cloudflare_access_headers,
 )
 from mindroom.desktop.session import DesktopMatrixSession, _open_owned_session
@@ -75,7 +75,7 @@ async def test_request_headers_cache_current_token_and_reauthenticate_after_expi
         return next(results)
 
     monkeypatch.setattr("mindroom.desktop.cloudflare_access.subprocess.run", run)
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
         clock=lambda: now[0],
@@ -223,7 +223,7 @@ def test_failed_token_read_never_exposes_stdout(monkeypatch: pytest.MonkeyPatch)
         "mindroom.desktop.cloudflare_access.subprocess.run",
         lambda *_args, **_kwargs: next(results),
     )
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
     )
@@ -254,7 +254,7 @@ def test_cloudflare_access_rejects_invalid_token_after_login(
         "mindroom.desktop.cloudflare_access.subprocess.run",
         lambda *_args, **_kwargs: next(results),
     )
-    provider = CloudflareAccessTokenProvider(
+    provider = _CloudflareAccessTokenProvider(
         app_url="https://matrix.example.org",
         executable="/usr/bin/cloudflared",
         clock=lambda: 100.0,

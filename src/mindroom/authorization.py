@@ -38,6 +38,25 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.matrix.identity import MatrixID
 
+__all__ = [
+    "ReplyMembershipPendingError",
+    "ResponderCandidatePermissions",
+    "accessed_entities",
+    "addressable_responder_names",
+    "administrators_pass_access",
+    "classify_responder_candidates_from_cached_room",
+    "configured_responder_entities_for_room",
+    "filter_responders_by_sender_permissions",
+    "get_available_responders_in_room",
+    "is_requester_joined_to_room",
+    "is_sender_allowed_for_agent_credential_management",
+    "is_sender_allowed_for_agent_oauth_connection",
+    "is_sender_allowed_for_agent_reply_in_room",
+    "is_sender_allowed_for_entity_replies_in_room",
+    "is_sender_allowed_for_responder",
+    "responder_candidate_entities_from_cached_room",
+    "responder_candidate_entities_with_membership_refresh",
+]
 
 logger = get_logger(__name__)
 

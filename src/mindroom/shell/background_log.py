@@ -17,6 +17,15 @@ if TYPE_CHECKING:
 
     from mindroom.shell.output import ShellOutputBuffer
 
+__all__ = [
+    "BackgroundLogFile",
+    "BackgroundLogPolicy",
+    "StopReason",
+    "format_log_trailer",
+    "open_background_log",
+    "seed_background_log",
+]
+
 _LOG_MAX_BYTES = 4 * 1024 * 1024
 _BACKGROUND_LOG_NAME_RE = re.compile(r"^\d+-(?:[0-9a-f]{8}|[0-9a-f]{32})\.log$")
 

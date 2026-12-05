@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["prepare_runtime_storage"]
+
 logger = get_logger(__name__)
 
 

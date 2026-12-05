@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["SpendSnapshot", "collect_monthly_spend", "month_bounds"]
+
 
 @dataclass(frozen=True, slots=True)
 class _UnpricedModelUsage:

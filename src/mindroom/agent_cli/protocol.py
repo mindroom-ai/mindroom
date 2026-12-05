@@ -20,6 +20,19 @@ from mindroom.agent_cli.json_io import MAX_LONG_POLL_SECONDS
 from mindroom.agent_cli.json_io import canonical_json as _canonical_json
 from mindroom.config.tool_aliases import canonical_tool_name
 
+__all__ = [
+    "AgentCliOperation",
+    "CallResultAckOperation",
+    "ContextListOperation",
+    "ContextReadOperation",
+    "ToolCallOperation",
+    "ToolCallReceipt",
+    "ToolDescribeOperation",
+    "ToolListOperation",
+    "ToolSearchOperation",
+    "parse_operation",
+]
+
 _SELECTOR = Annotated[str, Field(min_length=1, max_length=128)]
 # A toolkit's other names select the one toolkit the turn's catalog offers.
 _TOOLKIT = Annotated[_SELECTOR, AfterValidator(canonical_tool_name)]

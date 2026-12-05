@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["agent_cli_scope", "cli_reachable", "headless_listener", "include_agent_cli"]
+
 
 def headless_listener(app: ASGIApp, name: str) -> AbstractAsyncContextManager[int]:
     """Serve an invocation on a private loopback port without changing library logging."""

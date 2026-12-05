@@ -18,6 +18,8 @@ import httpx
 
 from mindroom.plugin_check import check_plugin
 
+__all__ = ["InstallResult", "find_locked_plugin_dirs", "install_plugin", "parse_plugin_spec", "update_plugin"]
+
 _PLUGIN_LOCK_FILENAME = ".mindroom-plugin.lock.json"
 _DEFAULT_OWNER = "mindroom-ai"
 _DEFAULT_REF = "HEAD"

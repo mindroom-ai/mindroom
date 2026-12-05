@@ -23,7 +23,7 @@ from mindroom.oauth.credential_lifecycle import (
     resolve_oauth_credential_context,
 )
 from mindroom.oauth.registry import _builtin_oauth_providers
-from mindroom.oauth.spotify import SPOTIFY_SCOPES, migrate_legacy_spotify_credentials, spotify_oauth_provider
+from mindroom.oauth.spotify import _SPOTIFY_SCOPES, migrate_legacy_spotify_credentials, spotify_oauth_provider
 from mindroom.tool_system.worker_routing import (
     build_agent_toolkit_worker_target,
     build_requester_execution_identity,
@@ -46,7 +46,7 @@ _ADOPTED = {
     "refresh_token": "AQB-recorded-refresh-token",
     "expires_at": 1761782400,
     "client_id": "spotify-client",
-    "scopes": list(SPOTIFY_SCOPES),
+    "scopes": list(_SPOTIFY_SCOPES),
     "token_uri": "https://accounts.spotify.com/api/token",
     "_source": "oauth",
     "_oauth_provider": "spotify",

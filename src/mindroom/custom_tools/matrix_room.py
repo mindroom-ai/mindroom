@@ -23,6 +23,8 @@ from mindroom.tool_system.authoring import Toolkit
 if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["MatrixRoomTools"]
+
 
 class MatrixRoomTools(Toolkit):
     """Native Matrix room introspection actions."""

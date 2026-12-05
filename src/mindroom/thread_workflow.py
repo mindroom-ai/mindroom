@@ -45,6 +45,15 @@ if TYPE_CHECKING:
     from mindroom.reactive_triggers.management import TriggerRecord
     from mindroom.thread_tags import ThreadTagRecord
 
+__all__ = [
+    "QUESTION_WAITS_MS",
+    "active_room_thread_trigger_counts",
+    "latest_reply_question_ts",
+    "room_thread_facts",
+    "suppressed_lifecycle_thread_ids",
+    "thread_workflow",
+]
+
 logger = get_logger(__name__)
 
 # The client's QUESTION_WAITS_MS: an unanswered question stops counting after seven days.

@@ -28,6 +28,16 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "ScopeSessionContext",
+    "create_scope_session_storage",
+    "load_bound_scope_session",
+    "load_scope_session",
+    "load_scope_session_from_storage",
+    "load_scrubbed_scope_session",
+    "resolve_bound_team_scope",
+    "scope_session_database_path",
+]
 
 _TEAM_STATE_ROOT_DIRNAME = "teams"
 

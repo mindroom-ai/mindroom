@@ -112,7 +112,7 @@ class AutomationCatalog:
         """Return the plugin definition for ``name``, or None when no loaded plugin provides it."""
         return self.plugin_definitions.get(name)
 
-    def is_provided(self, name: str) -> bool:
+    def _is_provided(self, name: str) -> bool:
         """Return whether ``name`` is a built-in automation or provided by a loaded plugin."""
         return name in BUILTIN_AUTOMATION_NAMES or name in self.plugin_definitions
 
@@ -146,7 +146,7 @@ def automation_reference_errors(config: Config, catalog: AutomationCatalog) -> l
     errors = [
         f"{where}: {name!r} is not provided by any loaded plugin"
         for where, name in listed
-        if not catalog.is_provided(name)
+        if not catalog._is_provided(name)
     ]
     errors += [f"automation {name!r} is registered more than once" for name in catalog.collisions]
     return errors

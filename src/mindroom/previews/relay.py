@@ -15,6 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 if TYPE_CHECKING:
     from starlette.websockets import WebSocket
 
+__all__ = ["HandshakeRedirected", "no_redirects", "relay_websocket"]
 
 # The statuses aiohttp follows a redirect on.
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})

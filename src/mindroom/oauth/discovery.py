@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["OAuthDiscoveryConfig", "client_id_metadata_document", "oauth_runtime_bootstrapper"]
+
 logger = get_logger(__name__)
 
 _DISCOVERY_TIMEOUT_SECONDS = 5.0

@@ -40,6 +40,27 @@ from .models import DeliveryStage, MatrixDelivery, ReplyRowFacts, UnreadableMatr
 if TYPE_CHECKING:
     from .backend import Row, Transaction
 
+__all__ = [
+    "acknowledge",
+    "claim",
+    "claim_active_delivery_ownership",
+    "delivery_ownership",
+    "enqueue",
+    "event_belongs_to_membership",
+    "has_attempted_unacknowledged_prompt_delivery",
+    "is_attempted",
+    "load",
+    "materialize_intent",
+    "matrix_delivery_payload",
+    "record_matrix_delivery_device",
+    "record_permanent_failure",
+    "retire",
+    "retire_unattempted_intent",
+    "turn_ownership",
+    "unacknowledged",
+    "unresolved_reply_rows",
+]
+
 _OUTBOX_COLUMNS = """
     delivery_id, stage, event_type, room_id, membership_epoch, thread_id, transaction_id,
     payload_json, response_intent_json, result_json, edits_event_id, edit_target_pending, acknowledged_event_id,

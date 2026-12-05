@@ -18,6 +18,15 @@ from mindroom.constants import (
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "local_client_headers",
+    "local_pairing_required",
+    "local_provisioning_client_credentials_from_env",
+    "provisioning_url_from_env",
+    "registration_shared_secret_from_env",
+    "registration_token_from_env",
+]
+
 
 def _permanent_startup_error(message: str) -> ValueError:
     """Return the permanent Matrix startup error without importing the Matrix client at module load."""

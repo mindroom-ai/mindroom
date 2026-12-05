@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mindroom.automations import Ask, AutomationContext, automation
-from mindroom.automations.builtins import BUILTIN_AUTOMATION_DEFINITIONS, resolve_automation_definition
+from mindroom.automations.builtins import _BUILTIN_AUTOMATION_DEFINITIONS, resolve_automation_definition
 from mindroom.automations.registry import (
     AutomationCatalog,
     automation_reference_errors,
@@ -81,7 +81,7 @@ def test_plugin_automations_compile_with_their_plugin_settings() -> None:
     definition = catalog.get("weekly_digest")
     assert definition is not None
     assert definition.settings == {"key": "value"}
-    assert catalog.is_provided("weekly_digest")
+    assert catalog._is_provided("weekly_digest")
     assert resolve_automation_definition("weekly_digest", catalog) is definition
     assert catalog.collisions == ("dreaming", "weekly_digest")
 
@@ -90,10 +90,10 @@ def test_built_ins_resolve_without_any_plugin() -> None:
     """Built-in definitions stay outside the plugin catalog but are always available to run."""
     catalog = compile_automations([])
 
-    assert frozenset(BUILTIN_AUTOMATION_DEFINITIONS) == frozenset(BUILTIN_AUTOMATION_NAMES)
+    assert frozenset(_BUILTIN_AUTOMATION_DEFINITIONS) == frozenset(BUILTIN_AUTOMATION_NAMES)
     assert catalog.get("dreaming") is None
-    assert catalog.is_provided("dreaming")
-    assert not catalog.is_provided("weekly_digest")
+    assert catalog._is_provided("dreaming")
+    assert not catalog._is_provided("weekly_digest")
     for name in ("prompt_curation", "dreaming", "exploration"):
         definition = resolve_automation_definition(name, catalog)
         assert definition is not None

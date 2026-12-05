@@ -56,6 +56,32 @@ if TYPE_CHECKING:
     from mindroom.tool_system.declarations import ToolMetadata
     from mindroom.tool_system.registry import ToolkitGrants
 
+__all__ = [
+    "PLUGIN_NAME_SCOPE_KEY",
+    "ConfigPlugins",
+    "HeadlessPluginOwnershipError",
+    "PluginGeneration",
+    "PluginInactiveError",
+    "PluginReloadResult",
+    "PluginRoutesApp",
+    "candidate_tool_registry",
+    "config_plugins",
+    "dispose_plugins",
+    "get_configured_plugin_roots",
+    "load_headless_plugins",
+    "mask_runtime_unavailable_tools",
+    "plugin_process_state",
+    "preload_plugins",
+    "prepare_plugins",
+    "publish_plugins",
+    "raise_if_required_plugin_skipped",
+    "refresh_plugins",
+    "release_plugins",
+    "staged_plugins",
+    "with_toolkit_grants",
+    "worker_preload_plugin_paths",
+]
+
 logger = get_logger(__name__)
 
 _CONFIGURED_PLUGIN_ROOT_CACHE_MAX_SIZE = 128
@@ -143,7 +169,7 @@ class PluginGeneration:
     )
     _hooks_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def hooks(self, configured: Sequence[_ConfiguredPlugin]) -> HookRegistry:
+    def _hook_registry(self, configured: Sequence[_ConfiguredPlugin]) -> HookRegistry:
         """Share hook snapshots while live views hold them, by resolved roots and compilation inputs.
 
         Hook contexts tell whether their registry is still live by identity.
@@ -294,7 +320,7 @@ class ConfigPlugins:
     @cached_property
     def hooks(self) -> HookRegistry:
         """Return the hooks of the configured plugins, with the config's plugin settings and hook overrides."""
-        return self.generation.hooks(self._configured).with_callbacks(self.local_hooks)
+        return self.generation._hook_registry(self._configured).with_callbacks(self.local_hooks)
 
     @cached_property
     def skill_roots(self) -> tuple[Path, ...]:

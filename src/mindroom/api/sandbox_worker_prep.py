@@ -38,6 +38,17 @@ if TYPE_CHECKING:
     from mindroom.agent_policy import ResolvedAgentPolicy
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "PreparedWorkerRequest",
+    "WorkerRequestPreparationError",
+    "consume_credential_lease",
+    "create_credential_lease",
+    "normalize_request_worker_key",
+    "prepare_script_worker",
+    "prepare_worker_request",
+    "record_worker_failure",
+]
+
 logger = get_logger(__name__)
 
 _MAX_LEASE_TTL_SECONDS = 3600

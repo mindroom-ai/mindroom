@@ -71,6 +71,8 @@ if TYPE_CHECKING:
     from mindroom.turn_policy import TurnPolicy
     from mindroom.turn_store import TurnStore
 
+__all__ = ["IngressValidator", "IngressValidatorDeps"]
+
 logger = get_logger(__name__)
 
 # Every bot syncs on its own, so this bot can deliver a newcomer's first message just before the room

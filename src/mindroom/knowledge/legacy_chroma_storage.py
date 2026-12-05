@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.knowledge.indexing_config import IndexingSettings
 
+__all__ = [
+    "chroma_era_publication",
+    "chroma_era_shared_base_ids",
+    "legacy_chroma_rows",
+    "legacy_chroma_store_exists",
+    "remove_legacy_chroma_storage",
+]
+
 logger = get_logger(__name__)
 
 

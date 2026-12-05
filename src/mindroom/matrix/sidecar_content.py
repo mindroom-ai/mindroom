@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+__all__ = ["holds_unresolved_sidecar", "sidecar_content_to_resolve", "sidecar_mxc_url", "without_sidecar_reference"]
+
 _LONG_TEXT_METADATA_KEY = "io.mindroom.long_text"
 # What ties a sidecar preview, an ``m.file`` or a notice's ``m.notice``, to its sidecar: the marker and its file.
 # A visible layer has no edit wrapper of its own, so a nested ``m.new_content`` is dropped too.

@@ -19,7 +19,7 @@ from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
 from graphiti_core.search.search_config_recipes import NODE_HYBRID_SEARCH_RRF
 from redis.asyncio import Redis
 
-from mindroom.ai_policy import AIPolicyError, narrow_ai_policy_scope
+from mindroom.ai_policy import AIPolicyError, _narrow_ai_policy_scope
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
@@ -496,7 +496,7 @@ async def test_deleting_a_fact_removes_only_that_fact(store: GraphitiStore) -> N
     wrong = await _seed_edge(store, ALPHA, alice, atlas, "Alice waters the Atlas office plant")
     await _seed_edge(store, ALPHA, alice, atlas, "Alice leads Project Atlas")
 
-    with narrow_ai_policy_scope([], label="agents.mind"):
+    with _narrow_ai_policy_scope([], label="agents.mind"):
         with pytest.raises(AIPolicyError, match=r"memory\.embedder is blocked"):
             await store.search_facts(ALPHA, "Alice", limit=1)
         assert await store.delete_fact(BETA, wrong) is None
@@ -622,7 +622,7 @@ async def test_an_entity_summary_can_be_rewritten(store: GraphitiStore) -> None:
     """A summary that still states a deleted fact can be rewritten, and a lookup reads the new one."""
     alice = await _seed_entity(store, ALPHA, "Alice", summary="Alice leads Project Atlas and waters the office plant.")
 
-    with narrow_ai_policy_scope([], label="agents.mind"):
+    with _narrow_ai_policy_scope([], label="agents.mind"):
         assert await store.update_entity_summary(BETA, alice, "Alice leads Project Atlas.") is None
         assert await store.update_entity_summary(ALPHA, alice, "Alice leads Project Atlas.") == "Alice"
 

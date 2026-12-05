@@ -54,15 +54,15 @@ from mindroom.logging_config import configure_default_logging, uses_default_logg
 from mindroom.matrix.health import MSC4186_UNSTABLE_FEATURE
 from mindroom.matrix.state import MatrixAccount, MatrixState
 from mindroom.model_defaults import (
+    _LOCAL_QWEN_CONTEXT_WINDOW,
+    _LOCAL_QWEN_PRESET_NAME,
+    _OPENAI_GPT_LUNA,
+    _OPENAI_GPT_SOL,
     CONFIG_INIT_MODEL_PRESETS,
     LLAMA_CPP_GEMMA,
     LLAMA_CPP_QWEN,
-    LOCAL_QWEN_CONTEXT_WINDOW,
-    LOCAL_QWEN_PRESET_NAME,
     OLLAMA_GEMMA,
     OLLAMA_QWEN,
-    OPENAI_GPT_LUNA,
-    OPENAI_GPT_SOL,
     llama_cpp_server_command,
 )
 from mindroom.providers import credentials as provider_credentials
@@ -1346,7 +1346,7 @@ class TestConfigInit:
                 "context_window": 32_768,
                 "extra_kwargs": {"options": {"num_ctx": 32_768}},
             },
-            LOCAL_QWEN_PRESET_NAME: {
+            _LOCAL_QWEN_PRESET_NAME: {
                 "provider": "ollama",
                 "id": OLLAMA_QWEN,
                 "context_window": 32_768,
@@ -1389,7 +1389,7 @@ class TestConfigInit:
         endpoints = {
             name: build_ollama_provider(model, runtime_paths).identity.endpoint for name, model in config.models.items()
         }
-        assert endpoints == {"default": "http://gpu.example:11434", LOCAL_QWEN_PRESET_NAME: "http://gpu.example:11434"}
+        assert endpoints == {"default": "http://gpu.example:11434", _LOCAL_QWEN_PRESET_NAME: "http://gpu.example:11434"}
 
     @pytest.mark.parametrize("provider_name", ["llama.cpp", "llama-cpp", "llama_cpp"])
     def test_init_mindroom_chat_llama_cpp_writes_hosted_openai_compatible_defaults(
@@ -1414,10 +1414,10 @@ class TestConfigInit:
             "api_key": "sk-no-key-required",
             "base_url": "http://localhost:8080/v1",
         }
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["provider"] == "llama_cpp"
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["id"] == LLAMA_CPP_QWEN
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["context_window"] == LOCAL_QWEN_CONTEXT_WINDOW
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["extra_kwargs"] == {
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["provider"] == "llama_cpp"
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["id"] == LLAMA_CPP_QWEN
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["context_window"] == _LOCAL_QWEN_CONTEXT_WINDOW
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["extra_kwargs"] == {
             "api_key": "sk-no-key-required",
             "base_url": "http://localhost:8080/v1",
         }
@@ -1485,7 +1485,7 @@ class TestConfigInit:
         config = yaml.safe_load(result.output)
         assert config["models"]["default"]["provider"] == "ollama"
         assert config["models"]["default"]["id"] == OLLAMA_GEMMA
-        assert config["models"][LOCAL_QWEN_PRESET_NAME]["id"] == OLLAMA_QWEN
+        assert config["models"][_LOCAL_QWEN_PRESET_NAME]["id"] == OLLAMA_QWEN
         assert not target.exists()
         assert not (tmp_path / ".env").exists()
         assert not (tmp_path / "mindroom_data").exists()
@@ -1907,9 +1907,9 @@ class TestConfigInit:
 
         config_text = target.read_text(encoding="utf-8")
         assert "# openai_sol:" in config_text
-        assert f"#   id: {OPENAI_GPT_SOL}" in config_text
+        assert f"#   id: {_OPENAI_GPT_SOL}" in config_text
         assert "# openai_luna:" in config_text
-        assert f"#   id: {OPENAI_GPT_LUNA}" in config_text
+        assert f"#   id: {_OPENAI_GPT_LUNA}" in config_text
         assert "access_model" not in config
         assert config["administrators"] == [OWNER_MATRIX_USER_ID_PLACEHOLDER]
         assert config["room_defaults"] == {
@@ -5766,8 +5766,8 @@ app(["connect", "--path", sys.argv[1], "--force", "--graceful-cancel",
                 cancel()
             return responses.pop(0)
 
-        persist = cli_connect.persist_local_provisioning_env
-        replace = cli_connect.replace_owner_placeholders_in_config
+        persist = cli_connect._persist_local_provisioning_env
+        replace = cli_connect._replace_owner_placeholders_in_config
 
         def save(**_kwargs: object) -> object:
             if cancel_at in {"saving", "save_error"}:
@@ -5785,10 +5785,10 @@ app(["connect", "--path", sys.argv[1], "--force", "--graceful-cancel",
         monkeypatch.setattr(signal, "signal", install_handler)
         monkeypatch.setattr(cli_connect, "_httpx_post", post)
         monkeypatch.setattr(cli_connect.time, "sleep", lambda _seconds: cancel() if cancel_at == "waiting" else None)
-        monkeypatch.setattr(cli_connect, "persist_local_provisioning_env", Mock(wraps=persist, side_effect=save))
+        monkeypatch.setattr(cli_connect, "_persist_local_provisioning_env", Mock(wraps=persist, side_effect=save))
         monkeypatch.setattr(
             cli_connect,
-            "replace_owner_placeholders_in_config",
+            "_replace_owner_placeholders_in_config",
             Mock(wraps=replace, side_effect=replace_owner),
         )
         result = _invoke_with_runtime(

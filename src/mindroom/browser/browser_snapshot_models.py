@@ -15,10 +15,10 @@ if TYPE_CHECKING:
     from mindroom.browser.browser_dom_snapshot import DomNodeInfo
 
 REDACTED_VALUE = "[REDACTED]"
-MAX_SNAPSHOT_NAME_CHARS = 140
-MAX_SNAPSHOT_VALUE_CHARS = 200
+_MAX_SNAPSHOT_NAME_CHARS = 140
+_MAX_SNAPSHOT_VALUE_CHARS = 200
 
-INTERACTIVE_AX_ROLES = frozenset(
+_INTERACTIVE_AX_ROLES = frozenset(
     {
         "button",
         "checkbox",
@@ -51,7 +51,7 @@ INTERACTIVE_AX_ROLES = frozenset(
         "treeitem",
     },
 )
-SKIPPED_CONTENT_ROLES = frozenset(
+_SKIPPED_CONTENT_ROLES = frozenset(
     {
         "generic",
         "iframe",
@@ -63,7 +63,7 @@ SKIPPED_CONTENT_ROLES = frozenset(
         "webarea",
     },
 )
-IGNORED_DEPTH_ROLES = frozenset({"generic", "none", "presentation", "rootwebarea", "webarea"})
+_IGNORED_DEPTH_ROLES = frozenset({"generic", "none", "presentation", "rootwebarea", "webarea"})
 
 _SENSITIVE_AUTOCOMPLETE_TOKENS = frozenset(
     {"current-password", "new-password", "one-time-code", "cc-number", "cc-csc"},
@@ -195,7 +195,7 @@ def redact_secrets(text: str) -> str:
 
 def bounded_snapshot_name(text: str) -> str:
     """Redact a normalized name before clipping and again at the new token boundary."""
-    name = redact_secrets(" ".join(text.split()))[:MAX_SNAPSHOT_NAME_CHARS]
+    name = redact_secrets(" ".join(text.split()))[:_MAX_SNAPSHOT_NAME_CHARS]
     return redact_secrets(name)
 
 
@@ -349,7 +349,7 @@ def _build_ax_tree_index(
 
 
 def _ax_depth_step(node: Mapping[str, Any]) -> int:
-    return 0 if node.get("ignored") or _ax_str(node.get("role")).lower() in IGNORED_DEPTH_ROLES else 1
+    return 0 if node.get("ignored") or _ax_str(node.get("role")).lower() in _IGNORED_DEPTH_ROLES else 1
 
 
 def _walk_ax_preorder_from(
@@ -440,10 +440,10 @@ def _build_snapshot_element(
     if role_lower == "generic" and (is_editable_host or is_clickable_generic):
         role = "textbox" if is_editable_host else "button"
         role_lower = role
-    elif role_lower in SKIPPED_CONTENT_ROLES:
+    elif role_lower in _SKIPPED_CONTENT_ROLES:
         return None
 
-    is_interactive = role_lower in INTERACTIVE_AX_ROLES or is_editable_host or is_clickable_generic
+    is_interactive = role_lower in _INTERACTIVE_AX_ROLES or is_editable_host or is_clickable_generic
     if (interactive_only and not is_interactive) or (is_interactive and bid is None):
         return None
     if (ctx.allowed_bids is not None and (bid is None or bid not in ctx.allowed_bids)) or (
@@ -469,7 +469,7 @@ def _build_snapshot_element(
     value = (
         REDACTED_VALUE
         if raw_val and sensitive
-        else (redact_secrets(" ".join(raw_val.split()))[:MAX_SNAPSHOT_VALUE_CHARS] if raw_val else None)
+        else (redact_secrets(" ".join(raw_val.split()))[:_MAX_SNAPSHOT_VALUE_CHARS] if raw_val else None)
     )
     return SnapshotElement(
         ref="",
@@ -538,12 +538,7 @@ def extract_ax_elements(
 
 
 __all__ = [
-    "IGNORED_DEPTH_ROLES",
-    "INTERACTIVE_AX_ROLES",
-    "MAX_SNAPSHOT_NAME_CHARS",
-    "MAX_SNAPSHOT_VALUE_CHARS",
     "REDACTED_VALUE",
-    "SKIPPED_CONTENT_ROLES",
     "CapturedAXSnapshot",
     "DialogActionKind",
     "FrameAXContext",

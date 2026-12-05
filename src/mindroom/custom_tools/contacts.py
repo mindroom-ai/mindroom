@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.contacts.store import ContactRecord
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["ContactsTools"]
+
 _WRITE_ALLOWED: dict[str, str] = {
     "request": "target reason rules tools party",
     "accept": "contact_id rules tools",

@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from signal import Signals
 
+__all__ = ["ManagedProcess", "classify_launch_failure"]
+
 _PROCESS_EXIT_POLL_INTERVAL_SECONDS = 0.05
 _SHELL_SYSTEMD_SLICE_ENV = "MINDROOM_SHELL_SYSTEMD_SLICE"
 _SYSTEMD_SCOPE_DESCRIPTION = "MindRoom shell"

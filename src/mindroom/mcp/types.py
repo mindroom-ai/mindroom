@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.mcp.errors import MCPError
     from mindroom.tool_system.worker_routing import ResolvedWorkerKeyScope
 
+__all__ = ["MCPDiscoveredTool", "MCPOAuthCredentialScope", "MCPOAuthLeaseVersion", "MCPServerCatalog", "MCPServerState"]
+
 
 class _AsyncReadWriteLock:
     """Coordinate concurrent tool calls against exclusive catalog refreshes."""

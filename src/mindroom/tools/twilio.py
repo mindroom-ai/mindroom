@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["twilio_tools"]
+
 _ReadAction = Literal["get_call_details", "list_messages"]
 _PHONE = re.compile(r"\+[1-9]\d{1,14}", re.ASCII)
 

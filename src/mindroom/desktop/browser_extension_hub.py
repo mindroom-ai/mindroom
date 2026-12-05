@@ -53,7 +53,7 @@ class ExtensionRPCError(RuntimeError):
         self.rpc_message = message
 
 
-class ExtensionPeerDisconnectedError(ExtensionRPCError):
+class _ExtensionPeerDisconnectedError(ExtensionRPCError):
     """The connected browser extension peer disconnected before answering."""
 
     def __init__(self, message: str = "Browser extension peer disconnected.") -> None:
@@ -111,10 +111,10 @@ class ExtensionPeer:
     ) -> None:
         """Encode and send one JSON message over the Unix socket with transparent chunking."""
         if not self.connected:
-            raise ExtensionPeerDisconnectedError
+            raise _ExtensionPeerDisconnectedError
         async with self._write_lock:
             if not self.connected:
-                raise ExtensionPeerDisconnectedError
+                raise _ExtensionPeerDisconnectedError
             raw = json.dumps(self._apply_pause(payload), separators=(",", ":")).encode("utf-8")
             if len(raw) > MAX_FRAME_BYTES:
                 msg = f"Outbound extension payload exceeds {MAX_FRAME_BYTES} bytes."
@@ -137,7 +137,7 @@ class ExtensionPeer:
     ) -> Any:  # noqa: ANN401 - JSON RPC result varies by method
         """Send one correlated RPC request and await the extension response."""
         if not self.connected:
-            raise ExtensionPeerDisconnectedError
+            raise _ExtensionPeerDisconnectedError
         if len(self._pending) >= _MAX_PENDING_REQUESTS_PER_PEER:
             msg = "Too many in-flight requests to browser extension."
             raise ExtensionRPCError(msg)
@@ -160,7 +160,7 @@ class ExtensionPeer:
             self._pending.pop(request_id, None)
             self._pending_hooks.pop(request_id, None)
 
-    def resolve_response(self, request_id: str, message: dict[str, Any]) -> None:
+    def _resolve_response(self, request_id: str, message: dict[str, Any]) -> None:
         """Complete a pending RPC future from an incoming ``res`` frame."""
         future = self._pending.get(request_id)
         hook = self._pending_hooks.pop(request_id, None)
@@ -183,13 +183,13 @@ class ExtensionPeer:
                 hook(result, exc)
         future.set_exception(exc) if exc is not None else future.set_result(result)
 
-    def mark_disconnected(self) -> None:
+    def _mark_disconnected(self) -> None:
         """Fail all in-flight RPC futures and mark the peer closed."""
         self._disconnected = True
         self._pending_hooks.clear()
         for future in list(self._pending.values()):
             if not future.done():
-                future.set_exception(ExtensionPeerDisconnectedError())
+                future.set_exception(_ExtensionPeerDisconnectedError())
         self._pending.clear()
 
 
@@ -298,7 +298,7 @@ class BrowserExtensionHub:
 
         return retire
 
-    def set_active_peer(self, peer_id: str) -> bool:
+    def _set_active_peer(self, peer_id: str) -> bool:
         """Select ``peer_id`` as the active browser peer if connected."""
         if (peer := self._peers.get(peer_id)) is None:
             return False
@@ -368,7 +368,7 @@ class BrowserExtensionHub:
                 if (st.st_dev, st.st_ino) == bound_inode:
                     bound_path.unlink()
         for peer in self._peers.values():
-            peer.mark_disconnected()
+            peer._mark_disconnected()
         tasks = tuple(self._client_tasks)
         for task in tasks:
             task.cancel()
@@ -406,7 +406,7 @@ class BrowserExtensionHub:
                 parsed = json.loads((await _read_async_frame(reader)).decode("utf-8"))
                 if isinstance(parsed, dict) and (message := reassembler.feed(parsed)) is not None:
                     peer = await self._handle_peer_message(peer, writer, message)
-        except (asyncio.CancelledError, EOFError, ConnectionError, ExtensionPeerDisconnectedError):
+        except (asyncio.CancelledError, EOFError, ConnectionError, _ExtensionPeerDisconnectedError):
             pass
         except (OSError, TypeError, ValueError) as exc:
             logger.warning("browser_extension_peer_read_error", error=str(exc))
@@ -438,7 +438,7 @@ class BrowserExtensionHub:
             return self._register_or_update_peer(peer, writer, message)
         if peer is not None:
             if msg_type == "res" and isinstance(request_id := message.get("id"), str):
-                peer.resolve_response(request_id, message)
+                peer._resolve_response(request_id, message)
             elif msg_type == "event" and isinstance(method := message.get("method"), str):
                 raw_params = message.get("params")
                 self._handle_peer_event(peer, method, raw_params if isinstance(raw_params, list) else [])
@@ -490,7 +490,7 @@ class BrowserExtensionHub:
         return peer
 
     def _unregister_peer(self, peer: ExtensionPeer, *, replaced: bool = False) -> None:
-        peer.mark_disconnected()
+        peer._mark_disconnected()
         if self._peers.pop(peer.peer_id, None) is None:
             return
         active_changed = self._active_peer_id == peer.peer_id
@@ -511,7 +511,7 @@ class BrowserExtensionHub:
                 self._spawn_client_task(self._send_hub_info(peer), name="browser_extension_hub_info")
 
     async def _send_hub_info(self, peer: ExtensionPeer) -> None:
-        with suppress(ExtensionPeerDisconnectedError, OSError):
+        with suppress(_ExtensionPeerDisconnectedError, OSError):
             await peer.send_message(
                 {
                     "t": "hub_info",
@@ -524,7 +524,7 @@ class BrowserExtensionHub:
     def _handle_peer_event(self, peer: ExtensionPeer, method: str, params: list[Any]) -> None:
         first = params[0] if params else None
         if method == "extension.activatePeer":
-            self.set_active_peer(peer.peer_id)
+            self._set_active_peer(peer.peer_id)
         elif method == "extension.stateChanged" and isinstance(first, dict):
             if isinstance(first.get("paused"), bool):
                 peer.paused = first["paused"]
@@ -548,4 +548,4 @@ class BrowserExtensionHub:
                 logger.exception("browser_extension_hub_status_callback_failed")
 
 
-__all__ = ["BrowserExtensionHub", "ExtensionPeer", "ExtensionPeerDisconnectedError", "ExtensionRPCError"]
+__all__ = ["BrowserExtensionHub", "ExtensionPeer", "ExtensionRPCError"]

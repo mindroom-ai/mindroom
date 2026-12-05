@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from mindroom.orchestration.config_lifecycle import ConfigReloadLifecycle
     from mindroom.runtime_protocols import SupportsClientConfig
 
+__all__ = ["PersonalRoomLifecycle", "PersonalRoomTarget"]
 
 logger = get_logger(__name__)
 _RECONCILIATION_RETRY_SECONDS = 30.0

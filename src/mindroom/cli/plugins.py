@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.plugin_check import OutsideImport
     from mindroom.plugin_install import InstallResult
 
+__all__ = ["plugin_check", "plugin_install", "plugin_update", "plugins_app"]
+
 plugins_app = typer.Typer(help="Check, install, and update MindRoom plugins.")
 
 _OUTSIDE_IMPORTS = "imports from outside the plugin API can break in any MindRoom release"

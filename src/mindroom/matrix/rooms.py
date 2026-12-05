@@ -52,6 +52,17 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "ensure_all_rooms_exist",
+    "ensure_root_space",
+    "ensure_server_emoji_room",
+    "ensure_user_in_rooms",
+    "filter_non_dm_rooms",
+    "is_dm_room",
+    "leave_non_dm_rooms",
+    "reconcile_managed_rooms",
+]
+
 logger = get_logger(__name__)
 _ROOT_SPACE_TOPIC = "Your MindRoom AI workspace"
 _DENIED_ROOM_STATE_ERROR_CODES = frozenset({"M_FORBIDDEN", "M_NOT_FOUND"})

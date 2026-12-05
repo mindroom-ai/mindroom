@@ -21,7 +21,7 @@ from mindroom.delegation.background import delegation_child
 from mindroom.delegation.recovery import read_child_run
 from mindroom.delegation.state import child_card_id
 from mindroom.event_journal import ApprovalDecisionMetadata, CallKey, tool_job_run_id
-from mindroom.event_journal.opening import event_journal_sqlite_path
+from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
 from mindroom.workflow_runs import engine as engine_module
 from mindroom.workflow_runs.models import WorkflowNodeState
@@ -98,7 +98,7 @@ class _Cards:
 
     def saved(self) -> dict[str, tuple[int, str | None]]:
         """Return every card the journal holds, by the child's call: when it expires and how it was decided."""
-        path = event_journal_sqlite_path(self.stack.context.runtime_paths.storage_root)
+        path = _event_journal_sqlite_path(self.stack.context.runtime_paths.storage_root)
         with closing(sqlite3.connect(path)) as journal:
             rows = journal.execute("SELECT tool_call_id, expires_at_ns, decision FROM approval_calls").fetchall()
         return {str(call_id).rpartition(":")[2]: (expires, decision) for call_id, expires, decision in rows}

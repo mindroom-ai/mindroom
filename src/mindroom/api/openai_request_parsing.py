@@ -25,6 +25,20 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.tool_system.worker_routing import WorkerScope
 
+__all__ = [
+    "AUTO_MODEL_NAME",
+    "RESERVED_MODEL_NAMES",
+    "TEAM_MODEL_PREFIX",
+    "ChatCompletionRequest",
+    "ChatMessage",
+    "convert_messages",
+    "derive_session_id",
+    "openai_compatible_agent_names",
+    "openai_incompatible_agents",
+    "parse_chat_completion_body",
+    "validate_chat_request",
+]
+
 AUTO_MODEL_NAME = "auto"
 TEAM_MODEL_PREFIX = "team/"
 RESERVED_MODEL_NAMES = {AUTO_MODEL_NAME}

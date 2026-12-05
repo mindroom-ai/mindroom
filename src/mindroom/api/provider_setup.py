@@ -25,6 +25,16 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "ConnectProviderRequest",
+    "ConnectProviderResponse",
+    "MissingProviderKey",
+    "ProviderSetupStatus",
+    "connect_provider",
+    "get_provider_setup_status",
+    "router",
+]
+
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/provider-setup", tags=["provider-setup"])

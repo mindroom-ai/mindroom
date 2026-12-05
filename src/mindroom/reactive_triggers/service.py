@@ -77,6 +77,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.reactive_triggers.models import TriggerHealthNoticeRecord
 
+__all__ = ["ReactiveTriggerService"]
+
 logger = get_logger(__name__)
 
 _POLL_INTERVAL_SECONDS = 5.0

@@ -21,6 +21,18 @@ if TYPE_CHECKING:
 
     _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
+__all__ = [
+    "PROXIED_WEBRTC_ONLY_ARG",
+    "RELAY_ONLY_PROXY_BYPASS",
+    "BrowserDestinationProxy",
+    "BrowserEgress",
+    "UpstreamTunnelRefusedError",
+    "browser_egress",
+    "is_loopback",
+    "open_upstream_tunnel",
+    "proxy_env_setting",
+]
+
 _SETUP_DEADLINE = 10.0
 # Chromium hands the relay names, so the relay falls back between addresses: an address that silently drops
 # connections is abandoned after this and the next one is dialed, while the last attempt keeps the setup deadline.

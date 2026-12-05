@@ -45,7 +45,7 @@ from mindroom.room_settings import MODEL, THREAD_MODE, refresh_room_setting, res
 from mindroom.router.relay import execute_router_relay
 from mindroom.routing_judgment import ResponderSelection
 from mindroom.session_ids import create_session_id
-from mindroom.streaming import StreamingResponse, send_streaming_response
+from mindroom.streaming import _StreamingResponse, send_streaming_response
 from mindroom.thread_utils import RoomMentionAnalysis
 from mindroom.tool_jobs.conversation_key import ConversationKey
 from mindroom.tool_jobs.follow_ups import follow_up_event
@@ -169,9 +169,9 @@ def _streaming_response(
     room_mode: bool = False,
     latest_thread_event_id: str | None = None,
     records: FakeReplyRecords | None = None,
-) -> StreamingResponse:
+) -> _StreamingResponse:
     """Construct a streaming response with the explicit runtime bound to the test config."""
-    return StreamingResponse(
+    return _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=MessageTarget.resolve(room_id, thread_id, reply_to_event_id, room_mode=room_mode),
         config=config,

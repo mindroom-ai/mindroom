@@ -40,6 +40,15 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.delegation.state import DelegationTerminalStatus, SubagentPersona
 
+__all__ = [
+    "DelegationEvent",
+    "DelegationMetadata",
+    "DelegationRecordHandle",
+    "DelegationRecordLimitError",
+    "DelegationRecordLocator",
+    "DelegationRecordOwner",
+]
+
 logger = get_logger(__name__)
 
 type _DelegationActiveStatus = Literal["running", "paused"]

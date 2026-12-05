@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     type _Identities = tuple[int, frozenset[str], set[str]]
     type _ThreadRows = list[tuple[dict[str, object], ThreadRootEvent]]
 
+__all__ = ["list_all_rooms_threads", "list_room_threads"]
+
 logger = get_logger(__name__)
 _payload = partial(custom_tool_payload, "matrix_room", action="threads")
 

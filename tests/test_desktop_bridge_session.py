@@ -593,8 +593,11 @@ async def test_shell_first_start_succeeds_without_gui_permissions(
                 ),
             )
             await bridge.on_to_device_event(event)
-            await asyncio.gather(bridge.execute_pending(shell_starts=False), bridge.execute_pending(shell_starts=True))
-            await bridge.deliver_pending()
+            await asyncio.gather(
+                bridge._execute_pending(shell_starts=False),
+                bridge._execute_pending(shell_starts=True),
+            )
+            await bridge._deliver_pending()
             return DesktopResponse.from_content(sent.await_args.kwargs["content"])
 
         shell_resp = await run_command(

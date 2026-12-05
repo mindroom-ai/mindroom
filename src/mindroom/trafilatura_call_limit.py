@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+__all__ = ["CALL_SECONDS", "trafilatura_request_budget_seconds"]
+
 CALL_SECONDS = 180.0
 # Time for a call stopped at its limit to extract what it gathered and for the worker's answer to reach the relaying process.
 _RELAY_GRACE_SECONDS = 30.0

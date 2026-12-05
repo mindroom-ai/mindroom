@@ -60,6 +60,20 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.thread_export import ThreadExportStats
 
+__all__ = [
+    "app",
+    "avatars_app",
+    "avatars_generate",
+    "avatars_sync",
+    "connect",
+    "doctor",
+    "journal_app",
+    "main",
+    "run",
+    "threads_app",
+    "version",
+]
+
 _HELP = """\
 AI agents that live in Matrix and work everywhere via bridges.
 

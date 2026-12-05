@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from mindroom.tool_jobs.runtime import ToolJobRuntime
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["request_child_approvals"]
+
 
 async def request_child_approvals(
     child: DelegationChild,

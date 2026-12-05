@@ -28,6 +28,29 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.credentials.manager import CredentialLayers, CredentialsManager
 
+__all__ = [
+    "GITHUB_API_BASE",
+    "GITHUB_API_VERSION",
+    "GITHUB_DEFAULT_ACCEPT",
+    "GITHUB_LOGIN_SHAPE",
+    "GITHUB_TOKEN_SHAPE",
+    "GITHUB_USER_TOKEN_SERVICE",
+    "GitHubAuthMode",
+    "GitHubClientError",
+    "GitHubGetResult",
+    "build_user_github_oauth_context",
+    "github_get_json",
+    "github_redirect_next",
+    "github_user_token_store",
+    "is_github_rate_limited",
+    "load_usable_github_oauth_credentials",
+    "matches_github_shape",
+    "read_bounded_body",
+    "read_saved_github_token",
+    "refresh_github_oauth_access_token",
+    "resolve_owner_github_token",
+]
+
 logger = get_logger(__name__)
 GITHUB_API_BASE: Final = "https://api.github.com"
 GITHUB_API_VERSION: Final = "2022-11-28"

@@ -16,6 +16,16 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "STANDALONE_USER_ID",
+    "AuthSource",
+    "AuthUser",
+    "SignedMatrixUser",
+    "bind_request_auth_user",
+    "request_auth_user",
+    "require_request_auth_user",
+]
+
 _AUTH_USER_SCOPE_KEY = "auth_user"
 # A standalone login (API key or open access) names no one; its `user_id` is this sentinel.
 STANDALONE_USER_ID = "standalone"

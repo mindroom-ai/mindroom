@@ -55,8 +55,8 @@ def test_dedicated_launch_config_is_independent_of_ai_policy() -> None:
     assert edited.ai_policy is not None
     edited.ai_policy.purposes["summary"] = []
 
-    before = workers_runtime_module.build_worker_launch_config(config, tool_validation_snapshot={})
-    after = workers_runtime_module.build_worker_launch_config(edited, tool_validation_snapshot={})
+    before = workers_runtime_module._build_worker_launch_config(config, tool_validation_snapshot={})
+    after = workers_runtime_module._build_worker_launch_config(edited, tool_validation_snapshot={})
 
     assert before.digest == after.digest
     assert before.config_data == after.config_data
@@ -117,7 +117,7 @@ def test_dedicated_worker_validation_snapshot_is_the_applied_config_s_registry(t
     runtime_paths = _runtime_paths(tmp_path)
     runtime_config = Config(mcp_servers={"alpha": {"transport": "stdio", "command": "alpha-server"}})
 
-    snapshot = workers_runtime_module.serialized_dedicated_worker_validation_snapshot(
+    snapshot = workers_runtime_module._serialized_dedicated_worker_validation_snapshot(
         runtime_paths,
         runtime_config=runtime_config,
     )
@@ -134,7 +134,7 @@ def test_dedicated_worker_validation_snapshot_tolerates_a_plugin_that_does_not_l
     runtime_paths = _runtime_paths(tmp_path)
     runtime_config = Config(plugins=[{"path": "plugins/broken"}])
 
-    snapshot = workers_runtime_module.serialized_dedicated_worker_validation_snapshot(
+    snapshot = workers_runtime_module._serialized_dedicated_worker_validation_snapshot(
         runtime_paths,
         runtime_config=runtime_config,
     )
@@ -309,7 +309,7 @@ def _count_validation_snapshots(monkeypatch: pytest.MonkeyPatch) -> list[Config]
         built_for.append(runtime_config)
         return {"shell": {"name": "shell", "call": len(built_for)}}
 
-    monkeypatch.setattr(workers_runtime_module, "serialized_dedicated_worker_validation_snapshot", fake_snapshot)
+    monkeypatch.setattr(workers_runtime_module, "_serialized_dedicated_worker_validation_snapshot", fake_snapshot)
     return built_for
 
 

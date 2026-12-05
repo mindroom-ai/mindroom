@@ -24,6 +24,16 @@ if TYPE_CHECKING:
 
     from .batch import CoalescingKey, CoalescingOwner
 
+__all__ = [
+    "IngressAdmissionClosedError",
+    "IngressLanes",
+    "IngressRetryError",
+    "LaneDelivery",
+    "LaneSlot",
+    "ReceiptLaneKey",
+    "drop_readiness",
+]
+
 logger = get_logger(__name__)
 
 

@@ -59,6 +59,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["MatrixMessageOperationResult", "MatrixMessageOperations"]
+
 logger = get_logger(__name__)
 
 _DIRECT_INTERACTIVE_ERROR = "Interactive prompts are only supported in normal agent responses."

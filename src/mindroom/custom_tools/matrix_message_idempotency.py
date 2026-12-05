@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.provenance import TurnOutput
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["MatrixMessageIdempotencyError", "MatrixMessageSendClaim", "claim_matrix_message_send"]
+
 _RETENTION_SECONDS = 8 * 86400
 _CLAIM_TIMEOUT_SECONDS = 60.0
 _MAX_RETAINED_RECORDS = 10_000

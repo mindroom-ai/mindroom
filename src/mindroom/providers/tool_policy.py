@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
     from mindroom.llm.provider import ToolChoice
 
+__all__ = ["disable_tool_selection", "disables_tools"]
+
 
 def disables_tools(tool_choice: ToolChoice | None) -> bool:
     """Return whether a request with ``tool_choice`` must prevent tool selection and provider-managed execution."""

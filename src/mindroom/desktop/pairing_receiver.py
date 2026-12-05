@@ -82,7 +82,7 @@ _HANDLED_EVENT_TYPES = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class DesktopPairingReceiver:
+class _DesktopPairingReceiver:
     """Receive Olm Desktop pairing lifecycle events for one configured agent Matrix identity."""
 
     client: nio.AsyncClient
@@ -456,7 +456,7 @@ def register_desktop_pairing_receiver(
     """Register a pairing receiver for any concrete agent and check policy dynamically."""
     if agent_name not in config.agents:
         return
-    receiver = DesktopPairingReceiver(
+    receiver = _DesktopPairingReceiver(
         client=client,
         agent_name=agent_name,
         runtime_paths=runtime_paths,
@@ -470,4 +470,4 @@ def register_desktop_pairing_receiver(
     )
 
 
-__all__ = ["DesktopPairingReceiver", "register_desktop_pairing_receiver"]
+__all__ = ["register_desktop_pairing_receiver"]

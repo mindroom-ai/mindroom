@@ -173,6 +173,17 @@ if TYPE_CHECKING:
     from mindroom.tool_system.events import StreamInputChunk, ToolTraceEntry
     from mindroom.turn_restrictions import TurnRestrictions
 
+__all__ = [
+    "DeliveryGateway",
+    "DeliveryGatewayDeps",
+    "EditTextRequest",
+    "FinalDeliveryRequest",
+    "MatrixCompactionLifecycle",
+    "ResponseIdentity",
+    "SendTextRequest",
+    "StreamingDeliveryRequest",
+]
+
 logger = get_logger(__name__)
 
 _BEFORE_RESPONSE_HOOK_FAILURE_TEXT = "Response failed. Please retry."

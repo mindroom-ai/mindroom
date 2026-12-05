@@ -19,7 +19,7 @@ from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.egress_broker import oauth_source
 from mindroom.egress_broker.oauth_reuse import (
-    OAUTH_REUSE_CREDENTIAL_SERVICE,
+    _OAUTH_REUSE_CREDENTIAL_SERVICE,
     oauth_reuse_access,
     set_oauth_reuse,
 )
@@ -975,7 +975,7 @@ def test_a_requester_scoped_opt_in_lives_in_the_requesters_store_and_covers_thei
     connect_account(manager, account_store("@alice:example.org"), "alice-access")
     allow_oauth_reuse(manager, runtime_paths, worker_target(agent_name="code"))
 
-    stored = load_egress_document(manager, account_store("@alice:example.org"), OAUTH_REUSE_CREDENTIAL_SERVICE)
+    stored = load_egress_document(manager, account_store("@alice:example.org"), _OAUTH_REUSE_CREDENTIAL_SERVICE)
     other_agent = WorkerClaims.from_worker_target(worker_target(agent_name="docs"))
     assert other_agent is not None
     on_other_agent = _resolve(opted_in_config, runtime_paths, manager, other_agent.to_worker_target())
@@ -1009,7 +1009,7 @@ def test_status_says_whether_agent_keys_may_use_the_connection_and_revoking_stop
     assert (allowed[0].connected, allowed[0].reuse_enabled) == (True, True)
     assert allowed[1] == Secret("alice-access")
     assert revoked == SecretMissing(provider="github", reuse_off=True, requester_owned=True)
-    assert load_egress_document(manager, account_store("@alice:example.org"), OAUTH_REUSE_CREDENTIAL_SERVICE) is None
+    assert load_egress_document(manager, account_store("@alice:example.org"), _OAUTH_REUSE_CREDENTIAL_SERVICE) is None
 
 
 def _alice_reuse_context(
@@ -1040,7 +1040,7 @@ def test_entry_without_access_reads_read_write(
     save_egress_document(
         manager,
         account_store("@alice:example.org"),
-        OAUTH_REUSE_CREDENTIAL_SERVICE,
+        _OAUTH_REUSE_CREDENTIAL_SERVICE,
         {"services": {"github": entry, "gists": {**entry, "access": "write"}}},
     )
     context = _alice_reuse_context(config, runtime_paths, manager)
@@ -1061,7 +1061,7 @@ def test_set_oauth_reuse_stores_access(
 
     set_oauth_reuse(context, "github", "github", enabled=True, by="@alice:example.org", access="read")
     read = oauth_reuse_access(context, "github", "github", separate_account=False)
-    stored = load_egress_document(manager, account_store("@alice:example.org"), OAUTH_REUSE_CREDENTIAL_SERVICE)
+    stored = load_egress_document(manager, account_store("@alice:example.org"), _OAUTH_REUSE_CREDENTIAL_SERVICE)
     set_oauth_reuse(context, "github", "github", enabled=True, by="@alice:example.org")
     default = oauth_reuse_access(context, "github", "github", separate_account=False)
     set_oauth_reuse(context, "github", "github", enabled=False, by="@alice:example.org")
@@ -1093,14 +1093,14 @@ def test_changing_access_keeps_other_entries(
     save_egress_document(
         manager,
         store,
-        OAUTH_REUSE_CREDENTIAL_SERVICE,
+        _OAUTH_REUSE_CREDENTIAL_SERVICE,
         {"services": {**others, "github": original}},
     )
     context = _alice_reuse_context(config, runtime_paths, manager)
 
     set_oauth_reuse(context, "github", "github", enabled=True, by="@alice:example.org", access="read")
 
-    stored = load_egress_document(manager, store, OAUTH_REUSE_CREDENTIAL_SERVICE)
+    stored = load_egress_document(manager, store, _OAUTH_REUSE_CREDENTIAL_SERVICE)
     assert stored is not None
     assert {name: entry for name, entry in stored["services"].items() if name != "github"} == others
     assert stored["services"]["github"]["access"] == "read"
@@ -1269,7 +1269,7 @@ def test_an_opt_in_without_a_credential_service_counts_for_the_tools_connection_
     save_egress_document(
         manager,
         _broker_target("@alice:example.org"),
-        OAUTH_REUSE_CREDENTIAL_SERVICE,
+        _OAUTH_REUSE_CREDENTIAL_SERVICE,
         {"services": {"mine": entry}},
     )
 

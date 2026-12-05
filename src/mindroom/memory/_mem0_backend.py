@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["Mem0MemoryBackend"]
+
 _MemoryFactory = Callable[..., Awaitable[ScopedMemoryCrud]]
 
 logger = get_logger(__name__)

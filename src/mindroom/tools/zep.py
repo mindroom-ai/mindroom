@@ -30,6 +30,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["zep_tools"]
+
 _ReadAction = Literal["context", "messages", "search"]
 _SearchScope = Literal["edges", "nodes"]
 _MessageRole = Literal["user", "assistant", "system", "function", "tool"]

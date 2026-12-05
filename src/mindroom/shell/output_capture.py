@@ -19,6 +19,14 @@ if TYPE_CHECKING:
 
     from mindroom.shell.output import SpoolStream
 
+__all__ = [
+    "ShellOutputCapture",
+    "ShellOutputDestination",
+    "ShellOutputSpill",
+    "ShellSpillPolicy",
+    "publish_launch_failure",
+]
+
 _AUTO_SAVE_MAX_LINES = 2_000
 _SPILL_STDERR_HEADER = b"Stderr:\n"
 

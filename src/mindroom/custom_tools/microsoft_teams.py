@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.microsoft_graph import GraphSession
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["MicrosoftTeamsTools"]
+
 # Graph pages channel and chat messages, and chats, at most 50 at a time.
 _MAX_LIMIT = 50
 # Message bodies come back into the conversation, so one message stays short.

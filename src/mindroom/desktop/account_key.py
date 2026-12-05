@@ -11,6 +11,8 @@ from urllib.parse import quote, unquote, urlsplit
 
 import idna
 
+__all__ = ["desktop_account_key", "is_desktop_account_key", "normalize_homeserver_url"]
+
 _ACCOUNT_KEY = re.compile(r"[0-9a-f]{64}")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Match the WHATWG path encode set; existing percent escapes keep their exact spelling.

@@ -11,6 +11,15 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = [
+    "SlackMessageEvent",
+    "is_direct_message",
+    "mentioned_user_ids",
+    "parse_message_event",
+    "project_thread_key",
+    "verify_slack_signature",
+]
+
 _SIGNATURE_WINDOW_SECONDS = 300
 _TIMESTAMP = re.compile(r"[0-9]{1,15}")
 # Tuples, not sets: a list or object in the payload must compare unequal, not raise `TypeError` as an unhashable key.

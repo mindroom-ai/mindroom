@@ -10,6 +10,8 @@ from mindroom.path_confinement import open_directory_within_root
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = ["WorkspaceOnlyRecord", "read_workspace_only_record"]
+
 
 @dataclass(frozen=True)
 class WorkspaceOnlyRecord:

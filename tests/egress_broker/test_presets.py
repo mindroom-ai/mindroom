@@ -8,7 +8,7 @@ import pytest
 
 from mindroom.config.egress_broker import EgressBrokerConfig, EgressService
 from mindroom.config.egress_presets import EGRESS_PRESETS
-from mindroom.egress_broker.rules import inject_credentials, match_rule
+from mindroom.egress_broker.rules import _match_rule, inject_credentials
 
 _BROKERED = "mindroom-brokered"
 
@@ -136,7 +136,7 @@ def test_googleapis_presets_share_host_and_match_by_longest_path() -> None:
     )
 
     def service_for(path: str) -> str | None:
-        match = match_rule(config, "www.googleapis.com", 443, path)
+        match = _match_rule(config, "www.googleapis.com", 443, path)
         return match.service if match else None
 
     assert service_for("/drive/v3/files") == "drive"
@@ -146,18 +146,18 @@ def test_googleapis_presets_share_host_and_match_by_longest_path() -> None:
     assert service_for("/tasks/v1/lists") == "tasks"
     assert service_for("/youtube/v3/videos") is None
     assert service_for("/") is None
-    assert match_rule(config, "gmail.googleapis.com", 443, "/gmail/v1/users/me").service == "gmail"  # type: ignore[union-attr]
-    assert match_rule(config, "tasks.googleapis.com", 443, "/tasks/v1/lists").service == "tasks"  # type: ignore[union-attr]
+    assert _match_rule(config, "gmail.googleapis.com", 443, "/gmail/v1/users/me").service == "gmail"  # type: ignore[union-attr]
+    assert _match_rule(config, "tasks.googleapis.com", 443, "/tasks/v1/lists").service == "tasks"  # type: ignore[union-attr]
 
 
 def test_overleaf_preset_sends_the_git_token_as_basic_auth_for_user_git() -> None:
     """Overleaf's Git bridge takes the token as the password of user `git`, on git.overleaf.com only."""
     config = EgressBrokerConfig(services={"overleaf": EgressService(preset="overleaf")})
 
-    match = match_rule(config, "git.overleaf.com", 443, "/0123456789abcdef01234567/git-upload-pack")
+    match = _match_rule(config, "git.overleaf.com", 443, "/0123456789abcdef01234567/git-upload-pack")
     assert match is not None
     assert match.service == "overleaf"
-    assert match_rule(config, "www.overleaf.com", 443, "/project") is None
+    assert _match_rule(config, "www.overleaf.com", 443, "/project") is None
 
     headers, _ = inject_credentials([], b"/0123456789abcdef01234567/info/refs", match.rule.auth, "olp_token")
     assert headers == [(b"authorization", b"Basic " + base64.b64encode(b"git:olp_token"))]

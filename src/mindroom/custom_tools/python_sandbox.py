@@ -8,6 +8,8 @@ from mindroom import monty_runtime
 from mindroom.tool_system.authoring import Toolkit, tool
 from mindroom.tool_system.tool_function import ToolOutcome
 
+__all__ = ["PythonSandboxTools"]
+
 _MISSING_BINARY_ERROR = "Python Sandbox could not find the Monty executable; reinstall the python_sandbox extra."
 
 

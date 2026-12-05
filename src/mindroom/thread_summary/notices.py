@@ -29,6 +29,17 @@ if TYPE_CHECKING:
     from mindroom.matrix.conversation_reads import ConversationReader
     from mindroom.matrix.provenance import OutboundProvenance
 
+__all__ = [
+    "ThreadSummaryWriteError",
+    "normalize_thread_summary_text",
+    "send_thread_summary_notice",
+    "send_welcome_thread_summary",
+    "set_initial_thread_summary",
+    "set_manual_thread_summary",
+    "summary_generated_at",
+    "validate_thread_summary_text",
+]
+
 logger = get_logger(__name__)
 _MARKDOWN_LINK_RE = re.compile(r"!\[([^\]]*)\]\([^)]+\)|\[([^\]]+)\]\([^)]+\)")
 _MARKDOWN_CODE_BLOCK_RE = re.compile(r"```(?:[^\n`]*)\n?(.*?)```", re.DOTALL)

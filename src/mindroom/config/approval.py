@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["ApprovalRuleConfig", "ToolApprovalConfig"]
+
 _ApprovalAction = Literal["auto_approve", "require_approval"]
 _MAX_TIMEOUT_DAYS = 36500.0
 _TimeoutDays = Annotated[float, Field(gt=0, le=_MAX_TIMEOUT_DAYS, allow_inf_nan=False)]

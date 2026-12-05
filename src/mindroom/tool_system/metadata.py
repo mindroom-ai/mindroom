@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
     from mindroom.workers.models import WorkerSandboxConfig
 
+__all__ = ["get_tool_by_name"]
+
 logger = get_logger(__name__)
 
 

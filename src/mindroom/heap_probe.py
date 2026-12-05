@@ -63,6 +63,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["freeze_startup_heap", "start_heap_tasks"]
+
 logger = get_logger(__name__)
 
 _HEAP_PROBE_INTERVAL_ENV = "MINDROOM_HEAP_PROBE_INTERVAL_SECONDS"

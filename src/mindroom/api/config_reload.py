@@ -12,6 +12,8 @@ from mindroom.api.auth import require_operator_key
 from mindroom.config.reload_status import ConfigReloadStatus
 from mindroom.runtime_state import get_runtime_state
 
+__all__ = ["config_reload_status", "router"]
+
 router = APIRouter(prefix="/api/config", tags=["config"])
 
 

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+__all__ = ["ExecutionLease", "execution_scope", "retain_execution_task", "run_gateway_sync"]
+
 
 class ExecutionLease:
     """Hold one server-owned slot until dispatch and all retained work finish."""

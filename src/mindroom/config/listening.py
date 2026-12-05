@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.config.schema_hints import dashboard_hint
 from mindroom.config.tool_aliases import ToolNames
 
+__all__ = ["ListenConfig"]
+
 
 class ListenConfig(BaseModel):
     """Rooms an agent listens in, when it runs a silent turn over what it heard, and what that turn may do."""

@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.turn_store import TurnStore
 
+__all__ = ["VoiceReadiness"]
+
 
 def _text_only_fallback(event: AudioMessageEvent, *, thread_id: str | None) -> PreparedIngress:
     """Return a dispatchable fallback when voice normalization itself fails.

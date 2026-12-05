@@ -15,6 +15,23 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = [
+    "ANY_ARGUMENTS",
+    "AUTO_APPROVE_OPTIONS",
+    "EXACT_ARGUMENTS",
+    "SCHEDULED_SCOPE_OPTIONS",
+    "ApprovalGrant",
+    "ApprovalGrantRevocation",
+    "ApprovalGrantScope",
+    "ApprovalOperation",
+    "ScheduledCallBinding",
+    "approval_binding",
+    "approval_timestamp",
+    "canonical_arguments",
+    "grant_operation",
+    "valid_auto_approve_seconds",
+]
+
 AUTO_APPROVE_OPTIONS = (300, 600, 1800)
 # How much of a scheduled tool call a requester approves while scheduling it.
 EXACT_ARGUMENTS = "exact_arguments"

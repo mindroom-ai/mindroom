@@ -4686,7 +4686,7 @@ dev = [
     { name = "markdown-gfm-admonition" },
     { name = "pre-commit", specifier = ">=4.2" },
     { name = "pre-commit-uv", specifier = ">=4.1.4" },
-    { name = "privata", specifier = ">=0.8" },
+    { name = "privata", specifier = ">=0.9.2" },
     { name = "pytest", specifier = ">=8.4.1" },
     { name = "pytest-asyncio", specifier = ">=1.1" },
     { name = "pytest-cov", specifier = ">=6.2.1" },
@@ -4697,7 +4697,7 @@ dev = [
     { name = "requests", specifier = ">=2.32.4" },
     { name = "ruff", specifier = ">=0.12.5" },
     { name = "tach", specifier = ">=0.34.1" },
-    { name = "ty", specifier = ">=1.0.0" },
+    { name = "ty", specifier = ">=1" },
     { name = "vulture", specifier = ">=2.16" },
     { name = "zensical" },
 ]
@@ -6471,11 +6471,11 @@ wheels = [
 
 [[package]]
 name = "privata"
-version = "0.8.0"
+version = "0.9.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/66/3b/f6e6a5309f448548f215f0c3000ffd1113eb0c2c4c72292d47940b77e202/privata-0.8.0.tar.gz", hash = "sha256:55b4736441757c2c7ead185782265e47b17b0ccafeec4b3f96bf66599d260081", size = 100790, upload-time = "2026-07-25T20:49:04.873Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0a/8f/b7e0fc971e3ba6b53c7524d668f32b6d693b68a32e61901c913dca80c692/privata-0.9.2.tar.gz", hash = "sha256:dbd82e055e136bb06650bd3fbdf350d75876ec0073f24020c417bca180272c8c", size = 114598, upload-time = "2026-12-05T05:42:47.336Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/73/17/3f45184d52f4e52d5e17d323b93a2a044ef4b8b4fd8eedd844a49ad9201e/privata-0.8.0-py3-none-any.whl", hash = "sha256:b1a488bcd066c80967ea2ca0947e854a1639a0c3aae1319499e52e242b722825", size = 30058, upload-time = "2026-07-25T20:49:03.442Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/a2/6cbae2a4d9e11bf8f4b34d426378aca662eafd6f4497e3317432ccc58691/privata-0.9.2-py3-none-any.whl", hash = "sha256:c3efe9ec0ec2507c43f00aff4fb7c8723ac2054a23e1e5ef6b670359ec66ca72", size = 37222, upload-time = "2026-12-05T05:42:46.176Z" },
 ]
 
 [[package]]

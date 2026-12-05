@@ -32,6 +32,15 @@ if TYPE_CHECKING:
     from mindroom.config.models import FileAccess
     from mindroom.file_access import AuthorizedFile
 
+__all__ = [
+    "MAX_DECODED_PIXELS",
+    "MAX_SOURCE_BYTES",
+    "SUPPORTED_IMAGE_FORMATS",
+    "image_result",
+    "media_error",
+    "view_agent_image",
+]
+
 MAX_SOURCE_BYTES = MAX_IMAGE_SOURCE_BYTES
 _MAX_IMAGE_BYTES = MAX_INLINE_IMAGE_BYTES
 # Untrusted images decode only in these formats, so Pillow never hands them to an external renderer such as Ghostscript.

@@ -22,6 +22,19 @@ from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = [
+    "ShellOutputBuffer",
+    "ShellOutputProgress",
+    "SpoolCapture",
+    "SpoolStream",
+    "drain_text_stream",
+    "format_auto_background_message",
+    "format_shell_completion",
+    "format_shell_output",
+    "format_shell_success",
+    "format_shell_timeout",
+]
+
 _MAX_OUTPUT_LINES = 10_000
 _MAX_OUTPUT_BYTES = 50 * 1024
 _STREAM_READ_CHUNK_BYTES = 65536

@@ -47,8 +47,8 @@ from mindroom.providers.ollama.adapter import OllamaProvider
 from mindroom.providers.openai.build import OPENAI_FAMILY_PROVIDERS, accepted_extra_kwargs, build_provider
 from mindroom.providers.openai.chat import ChatAdapter
 from mindroom.providers.openai.responses import ResponsesAdapter
-from mindroom.providers.pipeline.guidance_retry import MALFORMED_FUNCTION_CALL_GUIDANCE
-from mindroom.providers.registry import build_model_provider, check_extra_kwargs, stream_idle_timeout_seconds
+from mindroom.providers.pipeline.guidance_retry import _MALFORMED_FUNCTION_CALL_GUIDANCE
+from mindroom.providers.registry import _stream_idle_timeout_seconds, build_model_provider, check_extra_kwargs
 from mindroom.providers.synthetic_adapter import SyntheticProvider
 from tests.agno_parity.golden_files import render
 from tests.providers.bare_adapter import bare_adapter, drain_into
@@ -496,20 +496,20 @@ def test_stream_idle_limit_policy(tmp_path: Path) -> None:
         process_env={"ANTHROPIC_VERTEX_BASE_URL": "https://vertex.proxy.example/v1"},
     )
     hosted = ModelConfig(provider="openai", id="gpt-6-astra")
-    assert stream_idle_timeout_seconds(hosted, with_vertex_base_url) == 300.0
+    assert _stream_idle_timeout_seconds(hosted, with_vertex_base_url) == 300.0
     vertex = ModelConfig(provider="vertexai_claude", id="claude-sonnet-5-5")
-    assert stream_idle_timeout_seconds(vertex, with_base_url) == 300.0
-    assert stream_idle_timeout_seconds(ModelConfig(provider="llama_cpp", id="m"), paths) is None
+    assert _stream_idle_timeout_seconds(vertex, with_base_url) == 300.0
+    assert _stream_idle_timeout_seconds(ModelConfig(provider="llama_cpp", id="m"), paths) is None
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="zai", id="m", extra_kwargs={"base_url": "http://x"}), paths)
+        _stream_idle_timeout_seconds(ModelConfig(provider="zai", id="m", extra_kwargs={"base_url": "http://x"}), paths)
         is None
     )
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="openai", id="m", stream_idle_timeout_seconds=0), paths)
+        _stream_idle_timeout_seconds(ModelConfig(provider="openai", id="m", stream_idle_timeout_seconds=0), paths)
         is None
     )
     assert (
-        stream_idle_timeout_seconds(ModelConfig(provider="groq", id="m", stream_idle_timeout_seconds=12), paths) == 12
+        _stream_idle_timeout_seconds(ModelConfig(provider="groq", id="m", stream_idle_timeout_seconds=12), paths) == 12
     )
 
 
@@ -572,8 +572,8 @@ async def test_an_endpoint_the_runtime_env_sets_has_no_idle_limit_by_default(
         await complete(provider, ModelRequest(messages=[_user()]))
 
     assert str(wire.requests[0].url).startswith(endpoint)
-    assert stream_idle_timeout_seconds(model_config, hosted) == 300.0
-    assert stream_idle_timeout_seconds(model_config, proxied) is None
+    assert _stream_idle_timeout_seconds(model_config, hosted) == 300.0
+    assert _stream_idle_timeout_seconds(model_config, proxied) is None
 
 
 # --- Credentials --------------------------------------------------------------------------------------------
@@ -1257,8 +1257,8 @@ async def test_a_malformed_tool_call_is_answered_once_with_guidance_that_is_not_
 
     assert turn.content == "Sunny."
     assert len(wire.requests) == 2
-    assert MALFORMED_FUNCTION_CALL_GUIDANCE not in _texts(wire.body(0))
-    assert _texts(wire.body(1)) == [*_texts(wire.body(0)), MALFORMED_FUNCTION_CALL_GUIDANCE]
+    assert _MALFORMED_FUNCTION_CALL_GUIDANCE not in _texts(wire.body(0))
+    assert _texts(wire.body(1)) == [*_texts(wire.body(0)), _MALFORMED_FUNCTION_CALL_GUIDANCE]
     assert [message.content for message in messages] == ["Weather in Paris?"]
 
 
@@ -1336,7 +1336,7 @@ async def test_a_second_malformed_tool_call_fails_the_request(runtime_paths: Run
         await complete(provider, ModelRequest(messages=[_user("Weather in Paris?")]))
 
     assert raised.value.code == MALFORMED_TOOL_CALL
-    assert [_texts(wire.body(index)).count(MALFORMED_FUNCTION_CALL_GUIDANCE) for index in range(2)] == [0, 1]
+    assert [_texts(wire.body(index)).count(_MALFORMED_FUNCTION_CALL_GUIDANCE) for index in range(2)] == [0, 1]
     assert len(wire.requests) == 2
 
 

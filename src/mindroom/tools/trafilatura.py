@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["trafilatura_tools"]
+
 logger = get_logger(__name__)
 
 # Crawled pages are downloaded again to extract them after the crawl, so the crawler stops visiting pages at this

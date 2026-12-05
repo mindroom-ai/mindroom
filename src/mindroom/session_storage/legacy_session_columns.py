@@ -51,7 +51,7 @@ _SNAPSHOTS_VERSION = 5
 # The version the paused-run rewrite brings a database to (``legacy_paused_runs``).
 _PAUSED_RUNS_VERSION = 6
 # The suffix of the backup a database below layout version 4 gets before its conversion.
-BACKUP_SUFFIX = ".pre-storage-v4"
+_BACKUP_SUFFIX = ".pre-storage-v4"
 
 
 # LEGACY_COMPAT: Conversation databases below layout version 4, whose meta row names no owner.
@@ -93,7 +93,7 @@ def upgrade_layout(
         meta = quote_identifier(names.log_meta)
         if version < OWNER_VERSION:
             # The copy takes the file's size, and the conversion's rollback journal at most as much again.
-            write_conversion_backup(path, descriptors, suffix=BACKUP_SUFFIX, size_factor=2, copied_bytes=0)
+            write_conversion_backup(path, descriptors, suffix=_BACKUP_SUFFIX, size_factor=2, copied_bytes=0)
             if version < _AGENT_OWNERS_VERSION and owner.kind == "agent":
                 adopt_agent_session_owners(connection, names, owner.scope_id)
             convert_session_columns(connection, names)
@@ -218,7 +218,6 @@ def team_owner(connection: sqlite3.Connection, names: TableNames) -> HistoryScop
 
 
 __all__ = [
-    "BACKUP_SUFFIX",
     "convert_session_columns",
     "finish_layout",
     "stored_counts",

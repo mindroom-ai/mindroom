@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+__all__ = [
+    "RETIRED_CONSOLIDATED_FUNCTIONS",
+    "RETIRED_SPLIT_FUNCTIONS",
+    "SINGLE_VERB_RENAMED_TARGETS",
+    "SPLIT_APPROVAL_ONLY_FUNCTIONS",
+    "STRICT_WILDCARD_SCRIPT_RENAMES",
+    "STRICT_WILDCARD_SCRIPT_TOOLKITS",
+]
+
 # LEGACY_COMPAT: Retired individual functions of consolidated toolkits.
 # Legacy format: scheduler, searxng, memory, todo, Wave 2 native toolkits (calculator, duckduckgo, googlesearch,
 #   serper, youtube), Wave 3b native toolkits (gmail, google_calendar, github, google_drive, google_sheets,

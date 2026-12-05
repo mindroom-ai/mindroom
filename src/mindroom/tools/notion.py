@@ -31,6 +31,8 @@ from mindroom.tools.native_helpers import (
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["notion_tools"]
+
 _WriteAction = Literal["create_page", "update_page"]
 _NOTION_API_VERSION = "2022-06-28"
 

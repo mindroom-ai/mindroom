@@ -56,6 +56,8 @@ if TYPE_CHECKING:
     from mindroom.shared_directories.tool_roots import SharedDirectoryRoot
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["FilesystemTools", "image_read_error"]
+
 _MAX_LINES = 2000
 _MAX_BYTES = 50 * 1024  # 50KB
 _MAX_LINE_CHARS = 500  # Per-line truncation for grep output

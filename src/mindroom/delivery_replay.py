@@ -19,6 +19,14 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
     from pathlib import Path
 
+__all__ = [
+    "DeliveryEventClaim",
+    "DeliveryReplayScopeFullError",
+    "DeliveryReplayStore",
+    "DeliveryReplayStoreError",
+    "DeliveryThreadKeyClaim",
+]
+
 # Every claim rewrites its scope's replay file, so one scope must not grow it without bound;
 # the limit applies separately to its nonces, event ids, and thread keys.
 _MAX_LIVE_CLAIMS_PER_SCOPE = 10_000

@@ -37,6 +37,16 @@ from mindroom.workers.protocol import WorkerFailure, WorkerRoute
 if TYPE_CHECKING:
     from collections.abc import Collection
 
+__all__ = [
+    "RunningService",
+    "close_worker_services",
+    "ensure_service",
+    "router",
+    "running_service",
+    "stop_service",
+    "worker_services",
+]
+
 logger = get_logger(__name__)
 router = APIRouter(
     prefix="/api/sandbox-runner/plugin-services",

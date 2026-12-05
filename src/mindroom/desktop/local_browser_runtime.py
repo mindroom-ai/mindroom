@@ -68,7 +68,7 @@ def is_playwright_installed() -> bool:
         return False
 
 
-def cached_playwright_chromium_executable() -> Path | None:
+def _cached_playwright_chromium_executable() -> Path | None:
     """Find an installed Playwright Chromium executable in the standard cache without starting a driver."""
     cache_roots: list[Path] = []
     if configured := os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
@@ -96,12 +96,12 @@ def cached_playwright_chromium_executable() -> Path | None:
     return None
 
 
-def resolve_local_chromium_executable(executable_path: Path | None = None) -> Path | None:
+def _resolve_local_chromium_executable(executable_path: Path | None = None) -> Path | None:
     """Resolve an available Chromium/Chrome executable for profile mode, or None if unavailable."""
     if executable_path is not None:
         resolved = executable_path.expanduser()
         return resolved if resolved.is_file() else None
-    if cached := cached_playwright_chromium_executable():
+    if cached := _cached_playwright_chromium_executable():
         return cached
     for binary in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave-browser"):
         if found := shutil.which(binary):
@@ -124,7 +124,7 @@ def resolve_profile_chromium_executable(
     pinned_executable = getattr(chromium, "executable_path", None)
     if isinstance(pinned_executable, str | Path) and str(pinned_executable) and Path(pinned_executable).is_file():
         return None
-    return resolve_local_chromium_executable(None)
+    return _resolve_local_chromium_executable(None)
 
 
 def local_browser_runtime_available(browser_config: NativeBrowserConfig) -> bool:
@@ -133,7 +133,7 @@ def local_browser_runtime_available(browser_config: NativeBrowserConfig) -> bool
         return False
     if browser_config.mode in {"extension", "cdp"}:
         return True
-    return resolve_local_chromium_executable(browser_config.executable_path) is not None
+    return _resolve_local_chromium_executable(browser_config.executable_path) is not None
 
 
 def load_async_playwright(*, override: Callable[[], Any] | None = None) -> Callable[[], Any]:
@@ -370,13 +370,11 @@ __all__ = [
     "bound_json_value",
     "bound_list_entries",
     "browser_is_connected",
-    "cached_playwright_chromium_executable",
     "install_browser_page_guards",
     "is_playwright_installed",
     "load_async_playwright",
     "local_browser_runtime_available",
     "resolve_local_cdp_ws_url",
-    "resolve_local_chromium_executable",
     "resolve_profile_chromium_executable",
     "start_local_playwright",
     "validate_local_browser_url",

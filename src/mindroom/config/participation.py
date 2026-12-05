@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindroom.config.judgment import JudgmentAlias, JudgmentThreshold
 from mindroom.config.schema_hints import dashboard_hint
 
+__all__ = ["ParticipationConfig"]
+
 
 class ParticipationConfig(BaseModel):
     """Pause and judgment settings for an agent's existing threads in any room."""

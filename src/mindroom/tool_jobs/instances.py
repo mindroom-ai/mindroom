@@ -16,6 +16,15 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.tool_jobs.runtime import ToolJobRuntime
 
+__all__ = [
+    "ToolJobInstance",
+    "background_runtime_scope",
+    "get_background_runtime",
+    "pin_background_tool_jobs",
+    "release_background_tool_jobs",
+    "tool_job_instance",
+]
+
 
 @dataclass
 class ToolJobInstance:

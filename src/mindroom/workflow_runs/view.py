@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from mindroom.workflow_runs.engine import WorkflowEngine
     from mindroom.workflow_runs.models import WorkflowNode, WorkflowRun
 
+__all__ = ["RunViews"]
+
 logger = get_logger(__name__)
 
 # How often a card is edited at most while only the run's numbers change; the frames carry those.

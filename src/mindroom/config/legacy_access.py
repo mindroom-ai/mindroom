@@ -43,6 +43,14 @@ from pydantic import TypeAdapter, ValidationError
 from mindroom import yaml_io
 from mindroom.matrix_identifiers import is_managed_room_key, split_concrete_matrix_user_ids
 
+__all__ = [
+    "AccessMigrationError",
+    "access_config_needs_migration",
+    "migrate_access_config_data",
+    "persist_access_migration",
+    "validate_access_migration_source",
+]
+
 _RETIRED_AUTHORIZATION_FIELDS = frozenset(
     {
         "agent_reply_permissions",

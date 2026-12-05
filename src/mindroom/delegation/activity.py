@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from mindroom.delegation.state import DelegationChild
     from mindroom.llm.events import ToolCompleted, ToolStarted
 
+__all__ = ["ActivityFeed", "SubagentSink", "SubagentSnapshot"]
+
 logger = get_logger(__name__)
 
 _FLUSH_INTERVAL_SECONDS = 0.25

@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.config.matrix import MindRoomUserConfig
 
+__all__ = ["prepare_managed_accounts", "prepare_owner_account", "validate_entity_accounts"]
+
 logger = get_logger(__name__)
 
 

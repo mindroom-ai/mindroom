@@ -88,6 +88,8 @@ if TYPE_CHECKING:
     from mindroom.turn_restrictions import TurnRestrictions
     from mindroom.workflow_runs.engine import WorkflowEngine
 
+__all__ = ["ToolJobRuntimeCoordinator"]
+
 logger = get_logger(__name__)
 # How long the worker sleeps between passes without a change, which also sets how soon a running job past its grace is listed.
 _RETRY_SECONDS = 5.0

@@ -17,6 +17,8 @@ from pypdf import PdfReader
 from mindroom.logging_config import get_logger
 from mindroom.tool_system.authoring import Toolkit, tool
 
+__all__ = ["ArxivTools"]
+
 logger = get_logger(__name__)
 
 _PDF_DOWNLOAD_TIMEOUT_SECONDS = 60

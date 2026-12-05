@@ -17,7 +17,7 @@ from mindroom.desktop.media import (
     upload_encrypted_media,
 )
 from mindroom.desktop.protocol import (
-    MAX_SCREENSHOT_BYTES,
+    _MAX_SCREENSHOT_BYTES,
     MAX_SHELL_OUTPUT_BYTES,
     MEDIA_MAX_BYTES,
     SHELL_OUTPUT_MIME_TYPE,
@@ -361,7 +361,7 @@ async def test_download_error_response_is_reported() -> None:
 
 @pytest.mark.parametrize(
     ("mime_type", "limit"),
-    [("image/jpeg", MAX_SCREENSHOT_BYTES), (SHELL_OUTPUT_MIME_TYPE, MAX_SHELL_OUTPUT_BYTES)],
+    [("image/jpeg", _MAX_SCREENSHOT_BYTES), (SHELL_OUTPUT_MIME_TYPE, MAX_SHELL_OUTPUT_BYTES)],
 )
 @pytest.mark.asyncio
 async def test_download_rejects_oversized_ciphertext_before_decrypting(

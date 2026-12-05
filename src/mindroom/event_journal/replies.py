@@ -30,13 +30,46 @@ from .membership_state import claim_membership_epoch
 from .models import EventKind
 from .principal_rows import PrincipalRows
 
-logger = get_logger(__name__)
-
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from .backend import Transaction
     from .models import MatrixDelivery
+
+__all__ = [
+    "AppliedTransition",
+    "ApprovalEnded",
+    "Decide",
+    "PostCommitEffect",
+    "PreparedReplyRow",
+    "ReplyCreation",
+    "ReplyRowEnqueue",
+    "ReplyRowRequest",
+    "ReplyStopped",
+    "ReplyStore",
+    "SourcesSettled",
+    "WakeApproval",
+    "acknowledge_row",
+    "apply",
+    "approval_finished",
+    "approval_released",
+    "claim",
+    "decide_on_span",
+    "drop_replays",
+    "edit_delivery_id",
+    "end_entity_replies",
+    "end_replies_of_deleted_source",
+    "fail_row",
+    "has_open_delivery",
+    "has_unresolved_rows",
+    "lock_paused_reply",
+    "lock_reply_and_span",
+    "retired",
+    "settled_event_ids",
+    "with_ended_span",
+]
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)

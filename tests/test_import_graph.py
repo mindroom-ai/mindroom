@@ -418,13 +418,10 @@ print(json.dumps({"exports": module.__all__, "loaded": loaded}))
     assert json.loads(result.stdout) == {
         "exports": [
             "open_worker_state_root",
-            "open_workers_root",
             "read_worker_identity",
-            "read_worker_marker",
             "remove_directory_tree_at",
             "require_worker_identity",
             "worker_state_directories",
-            "write_worker_marker",
         ],
         "loaded": ["mindroom.workers.worker_retirement"],
     }

@@ -28,6 +28,8 @@ from mindroom.background_tasks import drain_tasks
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["ThreadOffload", "settled"]
+
 
 async def settled[T](work: asyncio.Future[T]) -> T:
     """Await ``work``, never returning while it is still running.

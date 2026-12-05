@@ -22,8 +22,8 @@ from mindroom.api.credentials_target import (
 )
 from mindroom.credentials.manager import (
     CredentialsManager,
-    WorkerCredentialPathError,
     _reset_credentials_manager_cache,
+    _WorkerCredentialPathError,
     delete_scoped_credentials,
     get_runtime_credentials_manager,
     load_scoped_credentials,
@@ -1209,7 +1209,7 @@ class TestCredentialsManager:
         worker_root.parent.mkdir(parents=True)
         worker_root.write_text("not a directory", encoding="utf-8")
 
-        with pytest.raises(WorkerCredentialPathError, match=str(worker_root)):
+        with pytest.raises(_WorkerCredentialPathError, match=str(worker_root)):
             sync_shared_credentials_to_worker(
                 "worker-a",
                 allowed_services=frozenset(),

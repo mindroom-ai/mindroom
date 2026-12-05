@@ -47,6 +47,8 @@ if TYPE_CHECKING:
     from mindroom.skill_learning.capture import CapturedRequest
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["SkillReviewRunner"]
+
 logger = get_logger(__name__)
 # Diff characters a notice carries per file and in total, so the event stays far below Matrix's 64 KiB limit.
 _NOTICE_FILE_DIFF_CHARS = 4_000

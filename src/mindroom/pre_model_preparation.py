@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from mindroom.timing import DispatchPipelineTiming
     from mindroom.turn_model import TurnModel
 
+__all__ = ["build_agent_off_loop", "prepare_prompt_branches"]
+
 # Agent preparation logs under the logger of the agent turns it serves.
 logger = get_logger("mindroom.ai")
 

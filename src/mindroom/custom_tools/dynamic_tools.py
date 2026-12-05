@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from mindroom.tool_system.dynamic_toolkits import DeferredToolkit
 
+__all__ = ["DynamicToolsToolkit"]
 
 _NAME_WEIGHT = 3.0
 _DOMAIN_WEIGHT = 1.5

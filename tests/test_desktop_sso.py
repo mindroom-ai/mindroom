@@ -11,7 +11,7 @@ from urllib.request import urlopen
 import pytest
 
 import mindroom.desktop.sso as desktop_sso
-from mindroom.desktop.sso import DesktopSsoError, matrix_sso_login_url, receive_sso_login_token
+from mindroom.desktop.sso import DesktopSsoError, _matrix_sso_login_url, receive_sso_login_token
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -40,7 +40,7 @@ def test_matrix_sso_login_url_encodes_exact_loopback_redirect() -> None:
     """Homeserver receives the complete callback URL as one redirectUrl value."""
     callback = "http://127.0.0.1:54321/_mindroom/matrix-sso/random/path"
 
-    login_url = matrix_sso_login_url("https://matrix.example.org/", redirect_url=callback)
+    login_url = _matrix_sso_login_url("https://matrix.example.org/", redirect_url=callback)
 
     parsed = urlsplit(login_url)
     assert parsed.scheme == "https"
@@ -51,7 +51,7 @@ def test_matrix_sso_login_url_encodes_exact_loopback_redirect() -> None:
 
 def test_matrix_sso_login_url_encodes_identity_provider_in_path() -> None:
     """An explicit provider uses the Matrix IdP-specific SSO endpoint."""
-    login_url = matrix_sso_login_url(
+    login_url = _matrix_sso_login_url(
         "https://matrix.example.org",
         redirect_url="http://127.0.0.1:54321/callback",
         idp_id="work account/primary",

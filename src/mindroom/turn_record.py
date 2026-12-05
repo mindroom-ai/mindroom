@@ -17,6 +17,20 @@ from mindroom.timestamp_formatting import normalize_timestamp_ms
 if typing.TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
+__all__ = [
+    "FixedReply",
+    "PreparedVoiceSource",
+    "RevisionReplay",
+    "RevisionSnapshotChangedError",
+    "SourceDisposition",
+    "SourceEventMetadata",
+    "SourceEventRevision",
+    "TurnRecord",
+    "canonical_optional_string",
+    "canonical_source_event_ids",
+    "canonicalize_turn_record",
+]
+
 
 @dataclass(frozen=True)
 class PreparedVoiceSource:

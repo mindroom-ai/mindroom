@@ -22,6 +22,8 @@ from mindroom.providers.openai.settings import ChatSettings, ResponsesSettings
 if TYPE_CHECKING:
     from mindroom.config.models import ModelConfig
 
+__all__ = ["configured_prompt_cache_policy"]
+
 _CLAUDE_ROUTES = frozenset({"anthropic", "bedrock_claude", "vertexai_claude"})
 _DURATION_PART = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|[uµμ]s|ms|s|m|h)")
 _SECONDS_PER_UNIT = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}

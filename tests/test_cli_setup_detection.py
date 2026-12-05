@@ -747,7 +747,7 @@ class TestCombinedClaudeCodexSetup:
             captured.append(list(choices))
             return next(c[0] for c in choices if not isinstance(c, Separator))
 
-        setup_wizard.prompt_provider_choice(DetectionSnapshot(), select_fn=fake_select)
+        setup_wizard._prompt_provider_choice(DetectionSnapshot(), select_fn=fake_select)
         assert [c[0] for c in captured[0]] == list(setup_wizard.PROVIDER_PRESETS)
         assert not any(isinstance(c, Separator) for c in captured[0])
 
@@ -758,7 +758,7 @@ class TestCombinedClaudeCodexSetup:
             DetectedProvider("openai", True, "OPENAI_API_KEY set"),
             DetectedProvider("ollama", True, "gemma4:latest"),
         )
-        setup_wizard.prompt_provider_choice(snapshot, select_fn=fake_select)
+        setup_wizard._prompt_provider_choice(snapshot, select_fn=fake_select)
         entries = captured[1]
         sep_idx = next(i for i, c in enumerate(entries) if isinstance(c, Separator))
         assert entries[sep_idx] == Separator("Other providers")

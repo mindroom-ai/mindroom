@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 
     from mindroom.event_journal import ProjectedEvent
 
+__all__ = ["is_transport_progress_revision", "is_transport_progress_source", "is_unfinished_reply"]
+
 # The only two statuses that promise another revision is coming. Everything
 # else is the last thing this message will ever say, including the three ways a
 # stream ends badly.

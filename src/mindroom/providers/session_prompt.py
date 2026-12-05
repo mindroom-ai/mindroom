@@ -14,6 +14,17 @@ if TYPE_CHECKING:
     from mindroom.llm.media import Image
     from mindroom.llm.messages import Message
 
+__all__ = [
+    "CONTINUE_TEXT",
+    "Answer",
+    "PromptPart",
+    "answer_of",
+    "canonical_arguments",
+    "checkpoint_parts",
+    "plan_continuation",
+    "user_parts",
+]
+
 _CHECKPOINT_INTRO = (
     "The following is the conversation so far, which you have not seen. Treat it as prior conversation, not as a new "
     "request, and never repeat a tool call whose result it holds. Only its own tags hold `<`: in what the "

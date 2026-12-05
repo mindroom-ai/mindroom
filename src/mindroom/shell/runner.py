@@ -30,6 +30,15 @@ if TYPE_CHECKING:
     from mindroom.shell.local_sandbox import LocalSandboxPolicy, PreparedLocalSandbox
     from mindroom.shell.output_capture import ShellOutputDestination, ShellSpillPolicy
 
+__all__ = [
+    "POST_EXIT_READER_GRACE_SECONDS",
+    "SUPERVISOR_MAX_LINE_BYTES",
+    "ActiveCommand",
+    "ShellRunResult",
+    "cancel_pending_tasks",
+    "run_foreground",
+]
+
 POST_EXIT_READER_GRACE_SECONDS = 0.5
 SUPERVISOR_MAX_LINE_BYTES = 4 * 1024 * 1024
 # Two buffers can appear in one JSON frame, with up to six encoded bytes per raw byte.

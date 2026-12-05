@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["ThreadModelTools"]
+
 _Action = Literal["list", "get", "switch", "reset"]
 _SwitchWhen = Literal["after-toolcall", "next-turn"]
 _ALLOWED_PARAMS: dict[str, frozenset[str]] = {

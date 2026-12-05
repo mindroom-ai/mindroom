@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from mindroom.slack.delivery import SlackRuntime
     from mindroom.slack.event_source import SlackEventSource
 
+__all__ = ["bind_slack", "bound_slack_runtime", "mirror_slack_reply", "unbind_slack"]
+
 _NAME = "slack"
 logger = get_logger(__name__)
 

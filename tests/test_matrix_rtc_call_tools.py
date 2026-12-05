@@ -21,7 +21,7 @@ import nio
 import pytest
 
 from mindroom.agent_loop.build import AgentBuild, AgentSurface, prompt_for_turn
-from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, MATRIX_MARKDOWN_OUTPUT_FORMAT, PromptSpec
+from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_OUTPUT_FORMAT, PromptSpec
 from mindroom.agent_loop.spec import AgentSpec
 from mindroom.agent_loop.tools import offered_toolkits
 from mindroom.agents import create_agent
@@ -262,15 +262,15 @@ def test_a_call_s_build_leaves_out_the_chat_s_markdown_format() -> None:
         prompt=replace(
             build.prompt,
             markdown=True,
-            markdown_format=MATRIX_MARKDOWN_OUTPUT_FORMAT,
+            markdown_format=_MATRIX_MARKDOWN_OUTPUT_FORMAT,
             turn_context="Today.",
         ),
     )
 
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat))
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat))
     instructions = _call_instructions(_spoken(chat))
     assert MARKDOWN_OUTPUT_FORMAT not in instructions
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT not in instructions
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT not in instructions
     assert instructions == "<your_role>\nTHE CHAT ROLE\n</your_role>\n\nToday."
 
 
@@ -431,8 +431,8 @@ async def test_call_agent_keeps_chat_tool_surface_and_refuses_text_chat_function
     chat_functions = _functions(chat_build)
 
     assert list(chat_functions) == [*call_functions, "read_tool_output"]
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat_build))
-    assert MATRIX_MARKDOWN_OUTPUT_FORMAT not in system_text(prompt_for_turn(call_build))
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT in system_text(prompt_for_turn(chat_build))
+    assert _MATRIX_MARKDOWN_OUTPUT_FORMAT not in system_text(prompt_for_turn(call_build))
     assert system_text(prompt_for_turn(call_build)) == system_text(
         prompt_for_turn(replace(chat_build, prompt=replace(chat_build.prompt, markdown=False))),
     )

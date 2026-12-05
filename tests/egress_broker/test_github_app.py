@@ -15,7 +15,7 @@ from structlog.testing import capture_logs
 
 from mindroom.config.egress_broker import EgressGitHubApp
 from mindroom.credentials.manager import CredentialsManager
-from mindroom.egress_broker.github_app import GITHUB_APP_PERMISSIONS, github_app_secret, request_repository
+from mindroom.egress_broker.github_app import _GITHUB_APP_PERMISSIONS, _request_repository, github_app_secret
 from mindroom.egress_broker.secrets import (
     Secret,
     SecretGitHubAppUnavailable,
@@ -61,12 +61,12 @@ _MIXED = EgressGitHubApp(
 )
 def test_request_repository_reads_github_repository_paths(host: str, path: str, repository: str | None) -> None:
     """API paths name `/repos/<owner>/<repository>`, git paths `/<owner>/<repository>[.git]`; others name none."""
-    assert request_repository(host, path) == repository
+    assert _request_repository(host, path) == repository
 
 
 def test_read_write_permissions_can_push_and_write_pull_requests() -> None:
     """The documented mapping: reads for `read`, writes for `read_write`, and metadata and CI results read for both."""
-    assert GITHUB_APP_PERMISSIONS["read"] == {
+    assert _GITHUB_APP_PERMISSIONS["read"] == {
         "contents": "read",
         "metadata": "read",
         "issues": "read",
@@ -75,7 +75,7 @@ def test_read_write_permissions_can_push_and_write_pull_requests() -> None:
         "statuses": "read",
         "actions": "read",
     }
-    assert GITHUB_APP_PERMISSIONS["read_write"] == {
+    assert _GITHUB_APP_PERMISSIONS["read_write"] == {
         "contents": "write",
         "metadata": "read",
         "issues": "write",
@@ -175,8 +175,8 @@ async def test_each_repository_gets_the_token_of_its_access_level(
     assert read == Secret("app-token-2")
     assert cloned == Secret("app-token-2")
     assert fake.mints == [
-        {"repositories": ["api", "web"], "permissions": dict(GITHUB_APP_PERMISSIONS["read_write"])},
-        {"repositories": ["api", "web", "docs"], "permissions": dict(GITHUB_APP_PERMISSIONS["read"])},
+        {"repositories": ["api", "web"], "permissions": dict(_GITHUB_APP_PERMISSIONS["read_write"])},
+        {"repositories": ["api", "web", "docs"], "permissions": dict(_GITHUB_APP_PERMISSIONS["read"])},
     ]
 
 
@@ -192,8 +192,8 @@ async def test_a_request_naming_no_repository_gets_the_read_token_unless_every_r
     assert await _resolver(manager, tokens)("api.github.com", "/graphql", "POST") == Secret("app-token-1")
     assert await _resolver(manager, tokens, writable)("api.github.com", "/graphql", "POST") == Secret("app-token-2")
     assert [mint["permissions"] for mint in fake.mints] == [
-        dict(GITHUB_APP_PERMISSIONS["read"]),
-        dict(GITHUB_APP_PERMISSIONS["read_write"]),
+        dict(_GITHUB_APP_PERMISSIONS["read"]),
+        dict(_GITHUB_APP_PERMISSIONS["read_write"]),
     ]
     assert fake.mints[0]["repositories"] == ["api", "web", "docs"]
     assert fake.mints[1]["repositories"] == ["api"]

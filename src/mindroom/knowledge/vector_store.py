@@ -39,6 +39,15 @@ if TYPE_CHECKING:
 
     from mindroom.knowledge.corpus_signature import FileSignature
 
+__all__ = [
+    "SCHEMA_VERSION",
+    "CollectionMeta",
+    "KnowledgeCollection",
+    "StoredRow",
+    "install_state_tables",
+    "list_collection_names",
+]
+
 #: The file's table layout. A layout change migrates existing files in place (``legacy_index_state``); a change to what
 #: the vectors mean bumps ``indexing_config._VECTOR_STORE_FORMAT`` instead, which rebuilds every semantic index.
 SCHEMA_VERSION = 2

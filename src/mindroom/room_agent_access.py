@@ -44,6 +44,16 @@ if TYPE_CHECKING:
     from mindroom.tool_system.agent_tools import AgentTools
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = [
+    "AgentWorkspace",
+    "admission_room_members",
+    "admit_room_agent",
+    "admitted_room_agents",
+    "joined_room_members",
+    "room_agent_workspaces",
+    "room_execution_identity",
+]
+
 logger = get_logger(__name__)
 
 # As long as plugin routes wait for a room read, and the Computer for its whole check.

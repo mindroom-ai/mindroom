@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.thread_tags import ThreadTagRecord
 
+__all__ = ["ThreadAutoReopenCoordinator"]
+
 logger = get_logger(__name__)
 
 _MAX_SEEN_EVENTS = 2048

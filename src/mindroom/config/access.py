@@ -11,6 +11,15 @@ from mindroom.config.validation import validate_unique_entries
 from mindroom.constants import OWNER_MATRIX_USER_ID_PLACEHOLDER
 from mindroom.matrix_identifiers import split_concrete_matrix_user_ids
 
+__all__ = [
+    "InviteAcceptancePolicy",
+    "OwnerPlaceholderUserIds",
+    "ResponderAccessConfig",
+    "RoomDefaultsConfig",
+    "RoomJoinPolicy",
+    "validate_concrete_matrix_user_ids",
+]
+
 RoomJoinPolicy = Literal["invite", "knock", "public"]
 
 

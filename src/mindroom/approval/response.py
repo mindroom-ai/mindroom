@@ -41,6 +41,17 @@ if TYPE_CHECKING:
     from mindroom.tool_approval_grants import ApprovalOperation
     from mindroom.tool_system.registry import ToolRegistry
 
+__all__ = [
+    "ApprovalPausePlan",
+    "continuation_response_kind",
+    "continuation_target",
+    "identify_approval_tools",
+    "plan_approval_calls",
+    "publish_generation",
+    "require_ordered_pause_presentation",
+    "timed_grant_operation",
+]
+
 
 @dataclass(frozen=True)
 class ApprovalPausePlan:

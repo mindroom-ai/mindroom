@@ -71,7 +71,7 @@ def test_prunes_expired_files_before_compressing_closed_days(
         copy(source, target, length)
 
     monkeypatch.setattr(retention.shutil, "copyfileobj", check_pruned)
-    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=days)
+    retention._maintain_request_logs(tmp_path, today=_TODAY, retention_days=days)
     assert copied == [str(_log(tmp_path, age).resolve()) for age in sorted(kept, reverse=True)]
     for age in kept:
         assert zstd.decompress(_log(tmp_path, age).with_suffix(".jsonl.zst").read_bytes()) == _DATA
@@ -97,7 +97,7 @@ def test_empty_closed_log_archives_as_a_real_frame(tmp_path: Path) -> None:
     """Even a zero-byte closed file produces a complete, readable Zstandard frame."""
     log = _log(tmp_path, 1)
     log.touch()
-    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    retention._maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
     assert not log.exists()
     frame = log.with_suffix(".jsonl.zst").read_bytes()
     assert zstd.get_frame_size(frame) == len(frame)
@@ -124,7 +124,7 @@ def test_maintenance_skips_unrelated_entries_and_never_overwrites_an_archive(tmp
     dangling.symlink_to(tmp_path / "missing")
     _log(tmp_path, 2).write_bytes(_DATA)
 
-    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    retention._maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
     assert live.read_bytes() == b"late append\n"
     assert zstd.decompress(archived.read_bytes()) == _DATA
     assert unrelated.read_bytes() == _DATA
@@ -158,7 +158,7 @@ def test_failed_compression_discards_temp_and_continues(
                 handle.write(b"late append\n")
 
     monkeypatch.setattr(retention.shutil, "copyfileobj", interrupt)
-    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    retention._maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
     assert first.read_bytes() == _DATA + (b"late append\n" if error_type is None else b"")
     assert not first.with_suffix(".jsonl.zst").exists()
     assert not list(tmp_path.glob(".*.tmp"))
@@ -173,13 +173,13 @@ def test_lock_contention_does_not_retry_on_every_request(tmp_path: Path) -> None
     past.write_bytes(_DATA)
     with advisory_file_lock(tmp_path / ".maintenance.lock"):
         retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
-        assert retention.wait_for_request_log_maintenance(tmp_path)
+        assert retention._wait_for_request_log_maintenance(tmp_path)
         assert past.is_file()
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
-    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert retention._wait_for_request_log_maintenance(tmp_path)
     assert past.is_file()
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY + timedelta(days=1), retention_days=7)
-    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert retention._wait_for_request_log_maintenance(tmp_path)
     assert not past.exists()
 
 
@@ -191,7 +191,7 @@ def test_no_work_creates_no_lock_and_caches_the_scan(tmp_path: Path, monkeypatch
     _log(tmp_path, 1).with_suffix(".jsonl.zst").write_bytes(zstd.compress(_DATA))
 
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
-    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert retention._wait_for_request_log_maintenance(tmp_path)
     assert not (tmp_path / ".maintenance.lock").exists()
 
     def unexpected(*_args: object, **_kwargs: object) -> NoReturn:
@@ -199,7 +199,7 @@ def test_no_work_creates_no_lock_and_caches_the_scan(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(retention, "_has_maintenance_work", unexpected)
     retention.schedule_request_log_maintenance(tmp_path, today=_TODAY, retention_days=7)
-    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert retention._wait_for_request_log_maintenance(tmp_path)
 
 
 def test_archive_is_owner_only_even_when_source_is_group_readable(tmp_path: Path) -> None:
@@ -207,7 +207,7 @@ def test_archive_is_owner_only_even_when_source_is_group_readable(tmp_path: Path
     log = _log(tmp_path, 1)
     log.write_bytes(_DATA)
     log.chmod(0o640)
-    retention.maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
+    retention._maintain_request_logs(tmp_path, today=_TODAY, retention_days=7)
     assert stat.S_IMODE(log.with_suffix(".jsonl.zst").stat().st_mode) == 0o600
 
 
@@ -217,9 +217,9 @@ def test_release_without_work_does_not_create_a_lock(tmp_path: Path) -> None:
     yesterday = _TODAY - timedelta(days=1)
     path = retention.acquire_active_log_path(_log(tmp_path, 1))
     retention.schedule_request_log_maintenance(tmp_path, today=yesterday, retention_days=7)
-    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert retention._wait_for_request_log_maintenance(tmp_path)
     retention.release_active_log_path(path, today=_TODAY)
-    assert retention.wait_for_request_log_maintenance(tmp_path)
+    assert retention._wait_for_request_log_maintenance(tmp_path)
     assert not (tmp_path / ".maintenance.lock").exists()
 
 
@@ -255,7 +255,7 @@ async def test_request_write_schedules_maintenance_and_coalesces_a_config_change
     closed = _log(tmp_path, 3)
     closed.write_bytes(_DATA)
     entered, resume = threading.Event(), threading.Event()
-    maintain = retention.maintain_request_logs
+    maintain = retention._maintain_request_logs
     passes: list[int] = []
 
     def paused(log_dir: Path, *, today: date, retention_days: int) -> None:
@@ -266,7 +266,7 @@ async def test_request_write_schedules_maintenance_and_coalesces_a_config_change
             assert resume.wait(10)
         maintain(log_dir, today=today, retention_days=retention_days)
 
-    monkeypatch.setattr(retention, "maintain_request_logs", paused)
+    monkeypatch.setattr(retention, "_maintain_request_logs", paused)
     inner = ScriptedModel([[TextDelta("dispatched")], [TextDelta("dispatched again")]])
     try:
         assert [event async for event in _stream(inner, tmp_path)] == [TextDelta("dispatched")]
@@ -275,7 +275,7 @@ async def test_request_write_schedules_maintenance_and_coalesces_a_config_change
         assert closed.exists()
     finally:
         resume.set()
-        assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+        assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
     assert passes == [7, 1]
     assert not closed.exists()
     assert not closed.with_suffix(".jsonl.zst").exists()
@@ -316,12 +316,12 @@ async def test_midnight_release_preserves_logs_under_the_reloaded_policy(
         assert oct_3.exists()
         now += timedelta(minutes=2)
         assert [event async for event in _stream(inner, tmp_path, days=0)] == [TextDelta("new policy")]
-        assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+        assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
         assert oct_2_archive.is_file()
         assert oct_3.exists()
         assert not oct_3_archive.exists()
 
-    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
     assert zstd.decompress(oct_2_archive.read_bytes()) == _DATA
     assert not oct_3.exists()
     request, response = (json.loads(line) for line in zstd.decompress(oct_3_archive.read_bytes()).splitlines())
@@ -347,7 +347,7 @@ async def test_lazy_fallback_cannot_reinstate_its_retention_policy(
     now += timedelta(minutes=2)
     provider_b = ScriptedModel([[TextDelta("B, new policy")]])
     assert [event async for event in _stream(provider_b, tmp_path, days=0)] == [TextDelta("B, new policy")]
-    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
     assert oct_2_archive.is_file()
 
     # The provider registry gives a lazily built fallback the original Config's debug snapshot.
@@ -360,7 +360,7 @@ async def test_lazy_fallback_cannot_reinstate_its_retention_policy(
     )
     events = [event async for event in logged_stream(fallback, _request(), log=fallback_log)]
     assert events == [TextDelta("A, fallback")]
-    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
     assert zstd.decompress(oct_2_archive.read_bytes()) == _DATA
 
 
@@ -446,7 +446,7 @@ async def test_full_disk_does_not_stop_expired_log_pruning(tmp_path: Path, monke
     assert [event async for event in _stream(ScriptedModel([[TextDelta("response")]]), tmp_path)] == [
         TextDelta("response"),
     ]
-    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
     assert not past.exists()
     assert not past.with_suffix(".jsonl.zst").exists()
 
@@ -466,7 +466,7 @@ async def test_symlinked_daily_file_cannot_redirect_retention(tmp_path: Path, mo
     assert [event async for event in _stream(ScriptedModel([[TextDelta("response")]]), log_dir)] == [
         TextDelta("response"),
     ]
-    assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+    assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
     assert expired.exists()
     assert target.read_bytes() == _DATA
 
@@ -507,12 +507,12 @@ async def test_cancelled_request_keeps_its_claim_until_the_thread_write_finishes
             today=now.date(),
             retention_days=7,
         )
-        assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+        assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
         assert path.exists()
     finally:
         resume.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert await asyncio.to_thread(retention.wait_for_request_log_maintenance, tmp_path)
+        assert await asyncio.to_thread(retention._wait_for_request_log_maintenance, tmp_path)
     assert not path.exists()
     assert path.with_suffix(".jsonl.zst").is_file()

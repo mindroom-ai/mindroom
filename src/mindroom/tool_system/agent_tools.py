@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.registry import ToolRegistry
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget, ToolExecutionIdentity
 
+__all__ = ["AgentTools", "offered_without_room", "resolve_agent_tools", "room_turn_offers", "turn_keeps_room_tools"]
+
 # The functions of a toolkit that needs a room which work without one, all a turn without a room offers of it.
 _ROOMLESS_FUNCTIONS = {"attachments": frozenset({"view_file"})}
 

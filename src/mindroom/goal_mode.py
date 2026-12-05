@@ -4,6 +4,8 @@ from mindroom.tool_system.owner_tools import OwnerToolOffer
 from mindroom.tool_system.tool_function import AdaptedToolkit, ToolFunction
 from mindroom.tool_system.tool_schema import closed_parameters
 
+__all__ = ["GOAL_CONTINUATION_NOTICE_TEXT", "GOAL_INSTRUCTIONS", "GOAL_TOOL_OFFER"]
+
 _COMPLETE_GOAL_TOOL_NAME = "complete_goal"
 GOAL_INSTRUCTIONS = (
     "Goal mode is active. Keep working until you achieve the goal. Call `complete_goal` before your final response. "

@@ -43,6 +43,9 @@ if TYPE_CHECKING:
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 
+__all__ = ["HeadlessConfigError", "load_and_check_plugins", "validate_config", "validated_config"]
+
+
 class HeadlessConfigError(ValueError):
     """A config, storage, workdir, or requester that a headless run cannot serve; ``problems`` names each reason."""
 
@@ -179,7 +182,7 @@ class _LocalExtensions:
     toolkits: ToolkitGrants
     hooks: tuple[HookCallback, ...]
 
-    def overlay(self, config: Config, tools: ToolRegistry) -> ToolRegistry:
+    def _overlay(self, config: Config, tools: ToolRegistry) -> ToolRegistry:
         try:
             return with_toolkit_grants(tools, self.toolkits, config.mcp_servers)
         except ToolMetadataValidationError as exc:
@@ -284,7 +287,7 @@ def validated_config(
         dict(config),
         runtime_paths,
         tolerate_plugin_load_errors=True,
-        tool_registry_overlay=local.overlay if any(local.toolkits.values()) else None,
+        tool_registry_overlay=local._overlay if any(local.toolkits.values()) else None,
     )
     raise_if_required_plugin_skipped(validated, skipped)
     if problems := [

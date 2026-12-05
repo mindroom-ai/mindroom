@@ -21,12 +21,12 @@ from mindroom.desktop.native_config import (
     save_native_config,
 )
 from mindroom.desktop.native_host import (
-    NativeBridgeRuntime,
-    NativeDesktopHost,
-    NativeHostDependencies,
+    _NativeBridgeRuntime,
+    _NativeDesktopHost,
+    _NativeHostDependencies,
     desktop_host_lock,
 )
-from mindroom.desktop.native_protocol import NATIVE_ACTIONS, NativeProtocolError, NativeRequest
+from mindroom.desktop.native_protocol import _NATIVE_ACTIONS, NativeProtocolError, NativeRequest
 from mindroom.desktop.session import (
     DesktopMatrixSession,
     desktop_session_path,
@@ -65,7 +65,7 @@ def _slot_paths(root: Path, key: str) -> RuntimePaths:
     return _paths(root / "accounts" / key)
 
 
-def _accounts(host: NativeDesktopHost) -> dict[str, Any]:
+def _accounts(host: _NativeDesktopHost) -> dict[str, Any]:
     return cast("dict[str, Any]", host.status()["accounts"])
 
 
@@ -171,8 +171,8 @@ def test_invalid_account_identity(homeserver: str, user_id: str) -> None:
 
 
 async def _assert_scoped_shell_approval(
-    host: NativeDesktopHost,
-    runtime: NativeBridgeRuntime,
+    host: _NativeDesktopHost,
+    runtime: _NativeBridgeRuntime,
     owner: str,
     sibling: str,
     cwd: Path,
@@ -212,20 +212,20 @@ async def test_two_live_accounts_isolate_authority_and_keep_root_lock_until_last
     permissions = _mock_macos_permissions(monkeypatch)
     permissions["ax"] = permissions["sr"] = True
     paths = _paths(tmp_path)
-    runtimes: dict[str, NativeBridgeRuntime] = {}
+    runtimes: dict[str, _NativeBridgeRuntime] = {}
 
-    def make_runtime(slot_paths: RuntimePaths, config: NativeDesktopConfig) -> NativeBridgeRuntime:
+    def make_runtime(slot_paths: RuntimePaths, config: NativeDesktopConfig) -> _NativeBridgeRuntime:
         assert slot_paths.config_path == paths.config_path
         assert slot_paths.env_path == paths.env_path
         assert slot_paths.process_env == paths.process_env
-        runtime = NativeBridgeRuntime(slot_paths, config, offline_session_deps(FakeMatrixOwner()))
+        runtime = _NativeBridgeRuntime(slot_paths, config, offline_session_deps(FakeMatrixOwner()))
         runtimes[slot_paths.storage_root.name] = runtime
         return runtime
 
-    host = NativeDesktopHost(
+    host = _NativeDesktopHost(
         paths,
         helper_version="1",
-        dependencies=NativeHostDependencies(runtime_factory=make_runtime),
+        dependencies=_NativeHostDependencies(runtime_factory=make_runtime),
     )
     alice, bob = desktop_account_key(_HOME, _ALICE), desktop_account_key(_HOME, _BOB)
     try:
@@ -303,7 +303,7 @@ async def test_two_live_accounts_isolate_authority_and_keep_root_lock_until_last
         assert bob_status == status[bob]
         await host.handle(_request("stop", all=True))
         with desktop_host_lock(tmp_path):
-            reopened = NativeDesktopHost(paths, helper_version="1")
+            reopened = _NativeDesktopHost(paths, helper_version="1")
             assert {key: value["pairing"]["user_id"] for key, value in _accounts(reopened).items()} == {
                 alice: _ALICE,
                 bob: _BOB,
@@ -331,7 +331,7 @@ async def test_first_account_setup_keeps_legacy_browser_and_capture_settings(tmp
         ),
         expected_revision=0,
     )
-    host = NativeDesktopHost(paths, helper_version="1")
+    host = _NativeDesktopHost(paths, helper_version="1")
     params = {field: payload[field] for field in ("controller", "allowed_requester_ids", "allowed_agent_names")}
     alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
     for key, user in ((alice, _ALICE), (bob, _BOB)):
@@ -349,7 +349,7 @@ async def test_first_account_setup_keeps_legacy_browser_and_capture_settings(tmp
     await host.handle(
         _request("set_browser_config", account_key=alice, expected_revision=saved.revision, browser={"enabled": False}),
     )
-    reopened = NativeDesktopHost(paths, helper_version="1")
+    reopened = _NativeDesktopHost(paths, helper_version="1")
     revision = _accounts(reopened)[alice]["config"]["revision"]
     await reopened.handle(_request("upsert_controller", account_key=alice, expected_revision=revision, **params))
     assert _accounts(reopened)[alice]["browser"]["configured"] is False
@@ -387,7 +387,7 @@ async def test_first_account_setup_ignores_invalid_legacy_browser_settings(
     }
     legacy_path.write_text(json.dumps(raw_config), encoding="utf-8")
     legacy_path.chmod(0o600)
-    host = NativeDesktopHost(paths, helper_version="1")
+    host = _NativeDesktopHost(paths, helper_version="1")
     params = {field: payload[field] for field in ("controller", "allowed_requester_ids", "allowed_agent_names")}
     await host.handle(_request("upsert_controller", account_key=key, expected_revision=0, **params))
     saved = load_native_config(native_config_path(slot.storage_root))
@@ -412,7 +412,7 @@ async def test_first_account_setup_ignores_legacy_browser_settings_for_mismatche
     }
     save_native_config(native_config_path(tmp_path), NativeDesktopConfig.from_payload(payload), expected_revision=0)
 
-    host = NativeDesktopHost(paths, helper_version="1")
+    host = _NativeDesktopHost(paths, helper_version="1")
     replacement_key = "different-key"
     await host.handle(
         _request(
@@ -432,7 +432,7 @@ async def test_first_account_setup_ignores_legacy_browser_settings_for_mismatche
 @pytest.mark.asyncio
 async def test_stop_already_stopped_account_returns_current_status(tmp_path: Path) -> None:
     """Stopping a known account is safe to repeat without changing its saved setup."""
-    host = NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     key = desktop_account_key(_HOME, _ALICE)
     configured = await host.handle(
         _request("configure", account_key=key, expected_revision=0, config=_config_payload()),
@@ -470,10 +470,10 @@ async def test_stop_all_fences_every_slot_before_draining_any(tmp_path: Path, *,
         runtimes.append(runtime)
         return runtime
 
-    host = NativeDesktopHost(
+    host = _NativeDesktopHost(
         _paths(tmp_path),
         helper_version="1",
-        dependencies=NativeHostDependencies(runtime_factory=make_runtime),
+        dependencies=_NativeHostDependencies(runtime_factory=make_runtime),
     )
     accounts = [desktop_account_key(_HOME, user) for user in (_ALICE, _BOB)]
     for account in accounts:
@@ -499,7 +499,7 @@ async def test_stop_all_fences_every_slot_before_draining_any(tmp_path: Path, *,
 @pytest.mark.asyncio
 async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path: Path) -> None:
     """Only device actions and identity-discovering login can omit account_key."""
-    host = NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     key = desktop_account_key(_HOME, _ALICE)
     device_actions = {"status", "dashboard_configuration", "request_permission", "install_browser_extension"}
     assert set(host.status()) == {"device", "accounts"}
@@ -508,7 +508,7 @@ async def test_account_scope_rejects_malformed_missing_and_device_keys(tmp_path:
         with pytest.raises(NativeProtocolError) as invalid:
             await host.handle(_request(action, account_key=key))
         assert invalid.value.code == "invalid_request"
-    for action in NATIVE_ACTIONS - device_actions - {"login"}:
+    for action in _NATIVE_ACTIONS - device_actions - {"login"}:
         with pytest.raises(NativeProtocolError) as missing:
             await host.handle(_request(action))
         assert missing.value.code == "account_key_required", action
@@ -533,7 +533,7 @@ async def test_install_browser_extension_is_device_wide(tmp_path: Path, monkeypa
     """Install the bundled extension without selecting or creating an account."""
     install = Mock()
     monkeypatch.setattr("mindroom.desktop.browser_extension_install.install_browser_extension", install)
-    host = NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     assert await host.handle(_request("install_browser_extension")) == {"status": host.status()}
     install.assert_called_once_with()
     assert _accounts(host) == {}
@@ -552,10 +552,10 @@ async def test_sso_selects_the_account_before_opening_crypto_and_logs_out_reject
     monkeypatch.setattr(nio.AsyncClient, "login", login)
     monkeypatch.setattr(nio.AsyncClient, "keys_upload", AsyncMock())
     monkeypatch.setattr(nio.AsyncClient, "logout", logout)
-    host = NativeDesktopHost(
+    host = _NativeDesktopHost(
         _paths(tmp_path),
         helper_version="1",
-        dependencies=NativeHostDependencies(runtime_factory=lambda *_: FakeRuntime()),
+        dependencies=_NativeHostDependencies(runtime_factory=lambda *_: FakeRuntime()),
     )
     credentials = {"homeserver": _HOME, "method": "sso", "login_token": "fixture-sso-code"}
     with pytest.raises(NativeProtocolError, match="different desktop account") as mismatch:
@@ -608,10 +608,10 @@ async def test_stop_all_fences_startup_without_serializing_network_io(tmp_path: 
         constructed.append(key)
         return SlowStart() if key == alice else FakeRuntime()
 
-    host = NativeDesktopHost(
+    host = _NativeDesktopHost(
         _paths(tmp_path),
         helper_version="1",
-        dependencies=NativeHostDependencies(runtime_factory=make_runtime),
+        dependencies=_NativeHostDependencies(runtime_factory=make_runtime),
     )
     for key in (alice, bob):
         await host.handle(_request("configure", account_key=key, expected_revision=0, config=_config_payload()))
@@ -647,15 +647,15 @@ async def test_shell_approval_blocks_input_on_a_gui_only_sibling(
 ) -> None:
     """A GUI-only runtime participates in the same interlock but has no shell authority."""
     _enable_primary_screen_offline(monkeypatch)
-    runtimes: dict[str, NativeBridgeRuntime] = {}
+    runtimes: dict[str, _NativeBridgeRuntime] = {}
 
-    def build_runtime(paths: RuntimePaths, config: NativeDesktopConfig, **kwargs: Any) -> NativeBridgeRuntime:  # noqa: ANN401
-        runtime = NativeBridgeRuntime(paths, config, offline_session_deps(FakeMatrixOwner()), **kwargs)
+    def build_runtime(paths: RuntimePaths, config: NativeDesktopConfig, **kwargs: Any) -> _NativeBridgeRuntime:  # noqa: ANN401
+        runtime = _NativeBridgeRuntime(paths, config, offline_session_deps(FakeMatrixOwner()), **kwargs)
         runtimes[paths.storage_root.name] = runtime
         return runtime
 
-    monkeypatch.setattr("mindroom.desktop.native_host.NativeBridgeRuntime", build_runtime)
-    host = NativeDesktopHost(_paths(tmp_path), helper_version="1")
+    monkeypatch.setattr("mindroom.desktop.native_host._NativeBridgeRuntime", build_runtime)
+    host = _NativeDesktopHost(_paths(tmp_path), helper_version="1")
     alice, bob = (desktop_account_key(_HOME, user) for user in (_ALICE, _BOB))
     try:
         for key, user in ((alice, _ALICE), (bob, _BOB)):

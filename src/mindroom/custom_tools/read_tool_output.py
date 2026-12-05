@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from mindroom.history.tool_output_lookup import PrunedToolOutputLookupResult, ToolOutputMatch
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["READ_TOOL_OUTPUT_NAME", "ReadToolOutputTools"]
+
 READ_TOOL_OUTPUT_NAME = "read_tool_output"
 _MAX_BYTES = 14_000
 _MAX_LIMIT = 16_000

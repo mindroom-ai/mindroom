@@ -49,7 +49,7 @@ from mindroom.reply_scope import SpanHandle, pause_decision
 from mindroom.response_sources import Owned, ResponseSources
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
-from mindroom.streaming import StreamingResponse
+from mindroom.streaming import _StreamingResponse
 from mindroom.teams.leader import seed_team_resume_ai_run
 from mindroom.tool_system.authoring import Toolkit
 from tests.approval_continuation_helpers import approval_continuation, dispatch_approval
@@ -1408,7 +1408,7 @@ async def test_failed_progress_edit_does_not_mark_ai_run_delivered_and_live_chec
     )
 
     # Without an existing visible event, has_uncommitted_ai_run stays False so usage never creates a hidden message.
-    hidden = StreamingResponse(
+    hidden = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=_target(),
         config=config,
@@ -1421,7 +1421,7 @@ async def test_failed_progress_edit_does_not_mark_ai_run_delivered_and_live_chec
 
     # Adopted placeholder with live frames active and show_tool_calls=False.
     client = make_matrix_client_mock(user_id="@mindroom_general:localhost")
-    streaming = StreamingResponse(
+    streaming = _StreamingResponse(
         provenance=UNRESTRICTED_OUTPUT,
         target=_target(),
         config=config,

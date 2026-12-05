@@ -16,7 +16,7 @@ import pytest
 
 from mindroom.constants import resolve_runtime_paths
 from mindroom.debug_report import _session_databases
-from mindroom.session_storage.legacy_agno3_conversion import BACKUP_SUFFIX, migrate_conversation_storage
+from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX, migrate_conversation_storage
 from mindroom.session_storage.legacy_conversion_backup import (
     ConversionSpaceError,
     write_conversion_backup,
@@ -46,11 +46,11 @@ def _database(tmp_path: Path) -> Path:
 
 
 def _backup_name(database: Path) -> Path:
-    return database.with_name(f"{database.name}{BACKUP_SUFFIX}")
+    return database.with_name(f"{database.name}{_BACKUP_SUFFIX}")
 
 
 def _temporary_name(database: Path) -> Path:
-    return database.with_name(f"{database.name}{BACKUP_SUFFIX}.tmp")
+    return database.with_name(f"{database.name}{_BACKUP_SUFFIX}.tmp")
 
 
 def _write_backup(database: Path) -> Path:
@@ -58,7 +58,7 @@ def _write_backup(database: Path) -> Path:
     with ExitStack() as descriptors, closing(connect_conversation_database(database)) as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-        write_conversion_backup(database, descriptors, suffix=BACKUP_SUFFIX, size_factor=2.5, copied_bytes=0)
+        write_conversion_backup(database, descriptors, suffix=_BACKUP_SUFFIX, size_factor=2.5, copied_bytes=0)
         connection.rollback()
     return _backup_name(database)
 
@@ -308,7 +308,7 @@ def test_the_write_lock_outlives_the_backup(tmp_path: Path) -> None:
     with ExitStack() as descriptors:
         with closing(connect_conversation_database(database)) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            write_conversion_backup(database, descriptors, suffix=BACKUP_SUFFIX, size_factor=2.5, copied_bytes=0)
+            write_conversion_backup(database, descriptors, suffix=_BACKUP_SUFFIX, size_factor=2.5, copied_bytes=0)
 
             assert _other_process_takes_write_lock(database) == "database is locked"
 

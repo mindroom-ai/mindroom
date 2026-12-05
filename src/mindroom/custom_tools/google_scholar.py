@@ -13,6 +13,8 @@ from scholarly import MaxTriesExceededException, scholarly
 
 from mindroom.tool_system.authoring import Toolkit
 
+__all__ = ["GoogleScholarTools"]
+
 _RATE_LIMIT_MESSAGE = "Google Scholar is currently blocking automated requests. Try again later."
 
 

@@ -63,6 +63,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.invocation import ToolCall, ToolNext
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = ["review_conversation"]
+
 logger = get_logger(__name__)
 _NO_DEFERRED_TOOLS = DeferredTools()
 

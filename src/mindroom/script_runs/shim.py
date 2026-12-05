@@ -24,6 +24,8 @@ from mindroom.script_runs.launch_contract import (
 )
 from mindroom.workflow import run_workflow
 
+__all__ = []
+
 
 def _validated_file(
     raw_path: str,

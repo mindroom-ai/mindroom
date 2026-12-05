@@ -60,6 +60,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["AutomationRunner"]
+
 # One agent's state that automations maintain: the agent and, for a private agent, the requester whose instance it is.
 type _Instance = tuple[str, str | None]
 

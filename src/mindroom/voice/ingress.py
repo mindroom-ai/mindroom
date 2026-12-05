@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from mindroom.turns.facts import IngressFacts
     from mindroom.voice.readiness import VoiceReadiness
 
+__all__ = ["VoiceIngress", "VoiceIngressDeps"]
 
 _VOICE_HANDOFF_GRACE_SECONDS = 3.0
 

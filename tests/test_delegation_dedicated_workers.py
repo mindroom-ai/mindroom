@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from mindroom.ai_policy import allowed_tags, narrow_ai_policy_scope
+from mindroom.ai_policy import _narrow_ai_policy_scope, allowed_tags
 from mindroom.config.agent import AgentConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.custom_tools.delegate import DelegateTools
@@ -394,7 +394,7 @@ async def test_child_execution_uses_live_caller_and_target_zones(tmp_path: Path)
     with tool_runtime_context(runtime):
         async with child_run_context(child, config=snapshot, runtime_paths=paths):
             assert allowed_tags(None, "chat") == {"local"}
-        with narrow_ai_policy_scope(["remote"], label="outer delegation"):
+        with _narrow_ai_policy_scope(["remote"], label="outer delegation"):
             async with child_run_context(child, config=snapshot, runtime_paths=paths):
                 assert allowed_tags(None, "chat") == set()
         live.agents["leader"].allow_ai_tags = "any"

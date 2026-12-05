@@ -7,6 +7,8 @@ own graph, which it resolves from agent context in ``build_agent_toolkit()``, so
 from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata
 from mindroom.tool_system.registration import register_builtin_tool_metadata
 
+__all__ = []
+
 register_builtin_tool_metadata(
     ToolMetadata(
         name="knowledge_graph",

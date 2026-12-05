@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["GoogleCalendarTools"]
+
 logger = get_logger(__name__)
 
 _CALENDAR_FUNCTION_NAMES = ("google_calendar_read", "google_calendar_write")

@@ -23,7 +23,7 @@ CHROMIUM_APP_IDS = frozenset(
         "com.operasoftware.Opera",
     },
 )
-ELECTRON_FRAMEWORK_NAMES = (
+_ELECTRON_FRAMEWORK_NAMES = (
     "Electron Framework.framework",
     "Chromium Embedded Framework.framework",
 )
@@ -44,7 +44,7 @@ def _application_pid(application: object) -> int:
     return int(getter())
 
 
-def bundle_path_for_application(application: object) -> str | None:
+def _bundle_path_for_application(application: object) -> str | None:
     """Resolve the local filesystem ``.app`` bundle path for an ``NSRunningApplication``."""
     getter = getattr(application, "bundleURL", None)
     if not callable(getter):
@@ -68,7 +68,7 @@ def bundle_path_for_application(application: object) -> str | None:
 def _bundle_has_electron_or_cef(bundle_path: str) -> bool:
     frameworks_dir = Path(bundle_path) / "Contents" / "Frameworks"
     try:
-        return any((frameworks_dir / framework).exists() for framework in ELECTRON_FRAMEWORK_NAMES)
+        return any((frameworks_dir / framework).exists() for framework in _ELECTRON_FRAMEWORK_NAMES)
     except OSError:
         return False
 
@@ -108,7 +108,7 @@ class AXEnablementTracker:
             return cached
         detected = app_id in CHROMIUM_APP_IDS or app_id.startswith("com.electron.")
         if not detected:
-            bundle_path = bundle_path_for_application(application)
+            bundle_path = _bundle_path_for_application(application)
             if bundle_path is not None:
                 bundle_cached = self._bundle_framework_cache.get(bundle_path)
                 if bundle_cached is None:
@@ -213,8 +213,6 @@ class AXEnablementTracker:
 
 __all__ = [
     "CHROMIUM_APP_IDS",
-    "ELECTRON_FRAMEWORK_NAMES",
     "SPARSE_TREE_INTERACTIVE_THRESHOLD",
     "AXEnablementTracker",
-    "bundle_path_for_application",
 ]

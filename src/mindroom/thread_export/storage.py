@@ -28,6 +28,23 @@ if TYPE_CHECKING:
     from mindroom.matrix.client_visible_messages import ResolvedVisibleMessage
     from mindroom.thread_export.models import ThreadExportRoom
 
+__all__ = [
+    "FileIdentity",
+    "WrittenIndexEntry",
+    "canonicalize_output_dir",
+    "clear_thread_export_root",
+    "exported_content",
+    "prepare_export_root",
+    "reconcile_room_directories",
+    "remove_room_export",
+    "remove_stale_thread_exports",
+    "room_has_thread_exports",
+    "thread_file_identities",
+    "thread_payload",
+    "write_room_index",
+    "write_thread_payload",
+]
+
 _EXPORT_SCHEMA_VERSION = 1
 _ROOM_INDEX_FILENAME = "index.json"
 _ROOT_MARKER_FILENAME = ".mindroom-thread-exports"

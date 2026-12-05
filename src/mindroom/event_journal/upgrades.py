@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from .backend import Transaction
     from .schema import SchemaDialect
 
+__all__ = ["SchemaInspector", "upgrade_schema"]
+
 
 class SchemaInspector(Protocol):
     """What one backend's schema transaction currently holds."""

@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from mindroom import agents, ai
 from mindroom.agent_loop.build import prompt_for_turn
-from mindroom.agent_loop.prompt import MARKDOWN_OUTPUT_FORMAT, MATRIX_MARKDOWN_OUTPUT_FORMAT
+from mindroom.agent_loop.prompt import _MATRIX_MARKDOWN_OUTPUT_FORMAT, MARKDOWN_OUTPUT_FORMAT
 from mindroom.agent_loop.run import run_agent
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.ai import ai_response
@@ -251,7 +251,7 @@ def system_prompts(model: ScriptedModel) -> list[str]:
 
 _RUNTIME_SECTION_MARKERS = (
     "\n\n<your_role>",
-    f"\n\n{MATRIX_MARKDOWN_OUTPUT_FORMAT}",
+    f"\n\n{_MATRIX_MARKDOWN_OUTPUT_FORMAT}",
     f"\n\n{MARKDOWN_OUTPUT_FORMAT}",
     "\n\nYou are inside a workflow run.",
     "\n<mindroom_session_context>",

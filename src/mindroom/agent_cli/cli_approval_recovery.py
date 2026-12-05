@@ -65,6 +65,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolValue
 
+__all__ = ["CliFollowUpTurn", "continue_cli_approval"]
+
 
 @dataclass(frozen=True)
 class CliFollowUpTurn:

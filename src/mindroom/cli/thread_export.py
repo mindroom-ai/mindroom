@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["request_thread_export"]
+
 
 async def request_thread_export(
     *,

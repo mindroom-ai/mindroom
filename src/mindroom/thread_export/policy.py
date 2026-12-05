@@ -11,6 +11,8 @@ whose resolved directories overlap by equality or nesting are all skipped before
 
 from mindroom.thread_export.models import ThreadExportRoom, ThreadExportTarget
 
+__all__ = ["target_accepts_room"]
+
 
 def target_accepts_room(target: ThreadExportTarget, room: ThreadExportRoom) -> bool:
     """Return whether one target includes the room's source category."""

@@ -21,7 +21,7 @@ from mindroom.session_storage.agent_storage import (
     create_session_storage,
     prepare_conversation_database,
 )
-from mindroom.session_storage.legacy_agno3_conversion import BACKUP_SUFFIX
+from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX
 from mindroom.session_storage.schema import TableNames, table_names
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
@@ -138,7 +138,7 @@ def test_an_agno_2_database_is_migrated_once_and_then_keeps_its_log_order(tmp_pa
     assert stored_run_ids(_open(tmp_path), "session-1") == ["run-1", "run-3", "run-4"]
     # No reopen archived the converted file, and its backup keeps the original.
     assert not list(tmp_path.glob("sessions.incompatible-*"))
-    assert db_file.with_name(f"code.db{BACKUP_SUFFIX}").read_bytes() == original
+    assert db_file.with_name(f"code.db{_BACKUP_SUFFIX}").read_bytes() == original
 
 
 def test_a_process_prepares_each_database_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

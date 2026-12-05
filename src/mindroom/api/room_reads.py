@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     import nio
     from fastapi import FastAPI
 
+__all__ = ["read_in_room"]
+
 # A client can tell the condition that lasts until a bot joins the room from a failure worth retrying.
 _NO_BOT_IN_ROOM = "No running MindRoom bot is in this room."
 # As long as the computers API waits for the same membership check.

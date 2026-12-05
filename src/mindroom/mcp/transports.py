@@ -21,10 +21,6 @@ from mindroom.mcp.stdio import open_stdio
 from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
 from mindroom.server_fetch_url import validate_server_fetch_url
 
-_ENV_REFERENCE_PATTERN = re.compile(r"\$\{([^}]+)\}")
-_UNBOUNDED_SSE_EVENTS: ContextVar[bool] = ContextVar("mindroom_unbounded_sse_events", default=False)
-_installed_sse_opener: Callable[..., AbstractAsyncContextManager[httpx2.EventSource]] | None = None
-
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Mapping
     from contextlib import AbstractAsyncContextManager
@@ -37,6 +33,12 @@ if TYPE_CHECKING:
 
     _RemoteTransportClient = Callable[..., AbstractAsyncContextManager[_TransportStreams]]
     _IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+__all__ = ["build_transport_handle"]
+
+_ENV_REFERENCE_PATTERN = re.compile(r"\$\{([^}]+)\}")
+_UNBOUNDED_SSE_EVENTS: ContextVar[bool] = ContextVar("mindroom_unbounded_sse_events", default=False)
+_installed_sse_opener: Callable[..., AbstractAsyncContextManager[httpx2.EventSource]] | None = None
 
 # The private networks a server with `allow_private_network` may reach: RFC 1918 and IPv6 unique-local addresses.
 # Server-fetch validation never opens loopback, link-local or cloud metadata addresses through them.

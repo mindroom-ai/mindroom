@@ -54,7 +54,7 @@ _DECISION_INSTRUCTION = (
 )
 
 
-def parse_decision(content: str) -> ParticipationDecision:
+def _parse_decision(content: str) -> ParticipationDecision:
     """Accept one decision object with prose or fences, rejecting ambiguous output."""
     decoder = json.JSONDecoder(object_pairs_hook=object_with_unique_keys)
     values = []
@@ -231,7 +231,7 @@ async def _reply_model_decision(
         count_turn_usage(state.record.metrics, turn, model.identity)
         if turn.tool_calls or not isinstance(turn.message.content, str):
             return ParticipationDecision(action="error", reason="invalid_decision")
-        return parse_decision(turn.message.content)
+        return _parse_decision(turn.message.content)
     except AIPolicyError:
         return ParticipationDecision(action="error", reason="policy_blocked")
     except Exception as error:
@@ -259,4 +259,4 @@ def participation_hook(
     return hook
 
 
-__all__ = ["parse_decision", "participation_hook"]
+__all__ = ["participation_hook"]

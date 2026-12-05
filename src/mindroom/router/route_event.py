@@ -42,6 +42,15 @@ if TYPE_CHECKING:
 
     from mindroom.matrix.provenance import OutboundProvenance
 
+__all__ = [
+    "ROUTE_CONTENT_FORBIDDEN_KEYS",
+    "ROUTE_SOURCE_MARKS",
+    "ParsedRoute",
+    "build_route_content",
+    "parse_route_payload",
+    "route_context_extra_content",
+]
+
 # Relay context fields that survive normalization without additional validation.
 _ROUTE_CONTEXT_KEYS = (
     SOURCE_KIND_KEY,

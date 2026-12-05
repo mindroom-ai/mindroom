@@ -16,7 +16,7 @@ from mindroom.background_tasks import wait_for_background_tasks
 from mindroom.event_journal import EventClass, EventKind, InboundEvent
 from mindroom.matrix import client_delivery, decrypt_failure
 from mindroom.matrix.decrypt_failure import handle_decrypt_failure
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from tests.access_schema_support import with_responder_access
 from tests.conftest import SETTLE_TIMEOUT_SECONDS
 from tests.journal_membership_helpers import admit_room_membership
@@ -74,7 +74,7 @@ async def test_waiting_diagnostic_cannot_settle_a_decrypted_request(
         batch = SyncBatch(consumer.stream_id, int(cursor["next_sequence"]), (record,))
         async with asyncio.timeout(1):
             for _ in range(2):
-                await consume_one_ingestion_batch(
+                await _consume_one_ingestion_batch(
                     Session(batch),
                     principal,
                     account_id=bot.agent_user.user_id,

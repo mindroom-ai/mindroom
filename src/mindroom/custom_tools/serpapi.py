@@ -14,6 +14,8 @@ from mindroom.tool_system.authoring import Toolkit, tool
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+__all__ = ["SerpApiTools"]
+
 logger = get_logger(__name__)
 
 _GOOGLE_RESULT_KEYS: tuple[tuple[str, str], ...] = (

@@ -45,6 +45,29 @@ if TYPE_CHECKING:
     from mindroom.runtime_resolution import ResolvedKnowledgeBinding
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
+__all__ = [
+    "KnowledgeRefreshState",
+    "KnowledgeRefreshTarget",
+    "KnowledgeSourceRoot",
+    "PublishedIndexKey",
+    "PublishedIndexResolution",
+    "get_published_index",
+    "index_availability",
+    "index_refresh_state",
+    "mark_knowledge_source_changed_async",
+    "mark_published_index_stale",
+    "published_index_storage_path",
+    "record_refresh_failed",
+    "record_refresh_succeeded",
+    "refresh_reason_generation",
+    "refresh_target_for_published_index_key",
+    "reported_refresh_status",
+    "resolve_published_index_key",
+    "resolve_refresh_target",
+    "source_root_for_published_index_key",
+    "source_root_for_refresh_target",
+]
+
 logger = get_logger(__name__)
 # Identity levels:
 # - KnowledgeSourceRoot: one physical source root. It gates source mutation locks and alias fanout.

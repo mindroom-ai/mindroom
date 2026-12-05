@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.tool_function import ToolValue
 
+__all__ = ["drain_gateway_tool_cleanup", "run_toolkit_operation"]
+
 _CLEANUPS = RetainedToolkitCleanups(failure_event="mcp_gateway_tool_cleanup_failed", adopt=retain_execution_task)
 # Toolkit construction, connect, and close, synchronous tool bodies, and the worker proxy requests of
 # async ones hold their thread until they return, even after a timeout or cancel. A separate pool keeps

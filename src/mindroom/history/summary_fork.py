@@ -107,7 +107,7 @@ def lookup_fork_frame(key: WarmFrameKey) -> tuple[ModelRequest, tuple[Message, .
         return entry
 
 
-def clear_fork_frames() -> None:
+def _clear_fork_frames() -> None:
     """Drop all remembered fork frames."""
     with _WARM_FRAMES_LOCK:
         _WARM_FRAMES.clear()
@@ -182,7 +182,7 @@ def holds_fold_basis(
     )
 
 
-def build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt_kept: bool = True) -> str:
+def _build_fork_compaction_prompt(summary_prompt: str, *, mid_turn: bool, prompt_kept: bool = True) -> str:
     """Wrap ``summary_prompt`` verbatim with no-tool-call, no-reply fork compaction framing."""
     if mid_turn and not prompt_kept:
         scope_note = (
@@ -258,7 +258,7 @@ def prepare_fork_request(
     prompt_message = Message(
         role="user",
         content=render_transient_context(
-            [build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn, prompt_kept=fork.prompt_kept)],
+            [_build_fork_compaction_prompt(summary_prompt, mid_turn=fork.mid_turn, prompt_kept=fork.prompt_kept)],
         ),
     )
     fork_request = compaction_fork_request(
@@ -369,9 +369,7 @@ def _cache_skip_reason(fork: SummaryFork, reason: PromptCacheReason) -> str:
 __all__ = [
     "SummaryFork",
     "WarmFrameKey",
-    "build_fork_compaction_prompt",
     "build_scope_fork",
-    "clear_fork_frames",
     "compaction_fork_request",
     "has_fork_frame",
     "holds_fold_basis",

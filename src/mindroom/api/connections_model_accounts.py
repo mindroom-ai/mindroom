@@ -18,6 +18,8 @@ from mindroom.requester_identity import canonical_human_requester_id
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
 
+__all__ = ["ModelAccountEntry", "ModelAccountsResponse", "cancel", "connect", "disconnect", "model_accounts", "router"]
+
 router = APIRouter(prefix="/api/connections/model-accounts", tags=["connections"])
 
 

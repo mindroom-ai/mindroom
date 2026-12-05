@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["UpdateAwarenessTools"]
+
 logger = get_logger(__name__)
 
 _PYPI_PROJECT_URL = "https://pypi.org/project/mindroom/"

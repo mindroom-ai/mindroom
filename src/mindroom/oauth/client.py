@@ -60,6 +60,8 @@ if TYPE_CHECKING:
     from mindroom.credentials.manager import CredentialsManager
     from mindroom.tool_system.worker_routing import ResolvedWorkerTarget
 
+__all__ = ["ScopedOAuthClientMixin", "active_oauth_credential_context"]
+
 _GOOGLE_REFRESH_TIMEOUT_SECONDS = 20.0
 _SANITIZED_GOOGLE_REFRESH_ERROR_MESSAGE = "OAuth credential refresh failed"
 

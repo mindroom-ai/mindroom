@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.workers.backends.kubernetes_resources import KubernetesResourceManager
 
+__all__ = ["retire_state_root_worker_mounts"]
+
 logger = get_logger(__name__)
 
 # Bounds each Kubernetes call, so an unreachable API server fails startup instead of stalling it.

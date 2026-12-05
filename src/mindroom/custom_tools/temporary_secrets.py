@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from mindroom.secret_requests import PendingSecretRequest
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["TemporarySecretsTools"]
+
 # A name every shell takes as a variable.
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _PROVIDED_NOTE = (

@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from mindroom.config.voice import SpeechServiceConfig
     from mindroom.tool_system.declarations import ToolMetadata
 
+__all__ = ["AIPolicyAuditReport", "audit_ai_policy", "has_ai_policy"]
+
 
 class _Target(NamedTuple):
     destination: str

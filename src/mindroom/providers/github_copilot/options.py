@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from mindroom.llm.provider import ToolSpec
     from mindroom.providers.github_copilot.settings import GitHubCopilotEffort
 
+__all__ = ["isolated_options", "verify_isolation"]
+
 _OTHER_TOOLS = "GitHub Copilot did not expose exactly MindRoom's tools, so it got no request."
 
 

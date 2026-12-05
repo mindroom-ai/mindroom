@@ -22,6 +22,15 @@ if TYPE_CHECKING:
 
     from mindroom.matrix_rtc.voice_agent import CallVoiceAgentOptions
 
+__all__ = [
+    "WS_AUDIO_CHANNELS",
+    "WS_AUDIO_FRAME_MS",
+    "WS_AUDIO_SAMPLE_RATE",
+    "WS_MAX_INPUT_AUDIO_BYTES",
+    "WS_MAX_OUTPUT_AHEAD_FRAMES",
+    "WebSocketVoiceBridge",
+]
+
 WS_AUDIO_SAMPLE_RATE = 16_000
 WS_AUDIO_CHANNELS = 1
 WS_AUDIO_FRAME_MS = 20

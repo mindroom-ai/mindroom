@@ -107,6 +107,28 @@ if TYPE_CHECKING:
     from mindroom.oauth.credential_lifecycle import OAuthGroupConnectResult, OAuthGroupSkipReason
     from mindroom.tool_system.worker_routing import WorkerScope
 
+__all__ = [
+    "OAuthConnectResponse",
+    "OAuthStatusResponse",
+    "PersonalConnectionView",
+    "authorize",
+    "callback",
+    "client_metadata",
+    "confirm_reset",
+    "connect",
+    "connection_status",
+    "dashboard_oauth_context",
+    "disconnect",
+    "personal_connection_view",
+    "reset_and_authorize",
+    "reset_connection",
+    "router",
+    "start_connect",
+    "start_group_connect",
+    "status",
+    "success",
+]
+
 router = APIRouter(prefix="/api/oauth", tags=["oauth"])
 logger = get_logger(__name__)
 # What a popup's OAuth page posts to the page that opened it, which then stops waiting.

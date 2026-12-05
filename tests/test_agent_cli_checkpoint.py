@@ -20,7 +20,7 @@ from mindroom.agent_cli.checkpoint import BatchCheckpoint
 from mindroom.agent_cli.protocol import ToolCallOperation
 from mindroom.agent_cli.session import CliTurnOwner
 from mindroom.agent_cli.shell_contract import AgentCliShellEnv
-from mindroom.agent_loop.tools import NO_OUTPUT_TEXT, PlannedCall
+from mindroom.agent_loop.tools import _NO_OUTPUT_TEXT, PlannedCall
 from mindroom.constants import SUBAGENT_COST_RUN_METADATA_KEY
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.history.run_checkpoint import INTERRUPTED_CALL_RESULT, recover_interrupted_run
@@ -301,7 +301,7 @@ async def test_approval_checkpoint_keeps_completed_sibling_result(
     saved = catalog.store.get_run("run")
     assert saved is not None
     assert saved.messages[-1].tool_call_id == "done"
-    assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (text or NO_OUTPUT_TEXT, failed)
+    assert (saved.messages[-1].content, saved.messages[-1].tool_call_error) == (text or _NO_OUTPUT_TEXT, failed)
     assert [(tool.tool_call_id, tool.result, tool.is_error) for tool in saved.tools or ()] == [
         ("done", text, failed),
         ("waiting", None, None),
@@ -321,7 +321,7 @@ async def test_a_call_id_an_earlier_batch_answered_is_pending_until_this_batch_f
     first = [Message(role="user", content="do work"), _assistant("c1")]
     await _capture(checkpoint, _record(), first)
     checkpoint.complete("c1", ToolOutcome(content=""))
-    answered = Message(role="tool", tool_call_id="c1", tool_name="bash", content=NO_OUTPUT_TEXT)
+    answered = Message(role="tool", tool_call_id="c1", tool_name="bash", content=_NO_OUTPUT_TEXT)
     # The loop records each batch's calls before it runs them, so the record holds both calls under the id.
     record = replace(
         _record(),

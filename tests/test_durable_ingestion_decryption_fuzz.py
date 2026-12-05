@@ -14,7 +14,7 @@ from nio.durable import RecordKind, SyncBatch, SyncRecord
 from nio.durable.model import CryptoEvidence
 
 from mindroom.event_journal import EventKind
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from tests.test_durable_ingestion_admission import Session
 
 if TYPE_CHECKING:
@@ -227,7 +227,7 @@ async def test_generated_opaque_clear_sequences_preserve_exactly_one_durable_ide
                 )
                 session = Session(batch)
 
-                await consume_one_ingestion_batch(
+                await _consume_one_ingestion_batch(
                     session,
                     principals[action.principal],
                     account_id=principal_ids[action.principal],

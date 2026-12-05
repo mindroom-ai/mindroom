@@ -89,6 +89,17 @@ if TYPE_CHECKING:
         TriggerHealthNoticeRecord,
     )
 
+__all__ = [
+    "DispatchResult",
+    "build_reactive_trigger_body",
+    "build_reactive_trigger_transaction_id",
+    "check_reactive_source_access",
+    "check_reactive_target_access",
+    "check_room_source_owner_authorization",
+    "dispatch_reactive_trigger",
+    "dispatch_reactive_trigger_health_notice",
+]
+
 logger = get_logger(__name__)
 
 _MAX_DISPATCH_TEXT_CHARS = 8_000

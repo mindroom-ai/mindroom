@@ -30,6 +30,14 @@ if TYPE_CHECKING:
     from mindroom.tool_system.authoring import Toolkit
     from mindroom.tool_system.tool_function import ToolkitClose, ToolkitConnect
 
+__all__ = [
+    "RetainedToolkitCleanups",
+    "close_connected_toolkit",
+    "run_connection",
+    "run_toolkit_lifecycle",
+    "toolkit_call_lifetime",
+]
+
 logger = get_logger(__name__)
 
 

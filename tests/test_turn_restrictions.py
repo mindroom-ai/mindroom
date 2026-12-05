@@ -21,9 +21,9 @@ from mindroom.tool_system.tool_function import ToolGate, ToolOutcome, check_turn
 from mindroom.tool_system.tool_hooks import build_tool_hook_middleware
 from mindroom.tool_system.toolkits import adapt_callable
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     ALL_CAPABILITIES,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
     TurnRestrictions,
@@ -71,12 +71,12 @@ def test_meet_and_bound_scope() -> None:
     assert TurnRestrictions.combine([policy, policy.derived()]) == TurnRestrictions(_AUTOMATION)
     assert TurnRestrictions.combine([policy, replace(policy, github_pr_scope=scope)]) == TurnRestrictions(_AUTOMATION)
     assert parse_turn_restrictions(json.loads(json.dumps(policy.to_dict()))) == policy
-    assert TurnRestrictions.combine([policy, MALFORMED_TURN_RESTRICTIONS]).github_pr_scope is None
+    assert TurnRestrictions.combine([policy, _MALFORMED_TURN_RESTRICTIONS]).github_pr_scope is None
     for denied in (policy.denied | {ALL_CAPABILITIES}, frozenset()):
         with pytest.raises(ValueError, match="GitHub PR exception"):
             replace(policy, denied=denied)
     malformed = (policy.to_dict() or {}) | {"denied": [ALL_CAPABILITIES, AUTOMATION_WRITE_CAPABILITY]}
-    assert parse_turn_restrictions(malformed) == MALFORMED_TURN_RESTRICTIONS
+    assert parse_turn_restrictions(malformed) == _MALFORMED_TURN_RESTRICTIONS
     assert stamped({}, TurnOutput(policy)) == {TURN_RESTRICTIONS_KEY: policy.derived().to_dict()}
 
 
@@ -86,7 +86,7 @@ def test_meet_and_bound_scope() -> None:
 )
 def test_bad_wire_metadata_fails_closed(value: object) -> None:
     """Malformed policies grant neither write capability."""
-    assert parse_turn_restrictions(value) == MALFORMED_TURN_RESTRICTIONS
+    assert parse_turn_restrictions(value) == _MALFORMED_TURN_RESTRICTIONS
 
 
 def test_legacy_is_read_only_without_typed_metadata() -> None:

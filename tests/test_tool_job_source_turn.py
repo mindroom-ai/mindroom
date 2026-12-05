@@ -25,8 +25,8 @@ from mindroom.tool_jobs.runtime import saved_jobs as readable_saved_jobs
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.turn_origin import TurnIntent
 from mindroom.turn_restrictions import (
+    _MALFORMED_TURN_RESTRICTIONS,
     AUTOMATION_WRITE_CAPABILITY,
-    MALFORMED_TURN_RESTRICTIONS,
     SCRIPT_CHECK_WRITE_CAPABILITY,
     SLACK_WRITE_CAPABILITY,
     GitHubPRScope,
@@ -180,7 +180,7 @@ def test_restore_source_turn(
             id="ignores-unreleased-nested-field",
         ),
         pytest.param({JOB_TURN_RESTRICTIONS_KEY: _SCOPED.to_dict()}, _AUTOMATION, id="canonical-derived"),
-        pytest.param({JOB_TURN_RESTRICTIONS_KEY: []}, MALFORMED_TURN_RESTRICTIONS, id="canonical-malformed"),
+        pytest.param({JOB_TURN_RESTRICTIONS_KEY: []}, _MALFORMED_TURN_RESTRICTIONS, id="canonical-malformed"),
         pytest.param(
             {
                 SOURCE_TURN_KEY: _LEGACY_WATCH_SOURCE,

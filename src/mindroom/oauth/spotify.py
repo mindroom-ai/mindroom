@@ -14,10 +14,10 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
-__all__ = ["SPOTIFY_SCOPES", "migrate_legacy_spotify_credentials", "spotify_oauth_provider"]
+__all__ = ["migrate_legacy_spotify_credentials", "spotify_oauth_provider"]
 
 # What the Spotify toolkit reads and changes: the profile, playback, top items, and playlists.
-SPOTIFY_SCOPES = (
+_SPOTIFY_SCOPES = (
     "user-read-private",
     "user-read-email",
     "user-read-playback-state",
@@ -37,7 +37,7 @@ def spotify_oauth_provider() -> OAuthProvider:
         display_name="Spotify",
         authorization_url="https://accounts.spotify.com/authorize",
         token_url="https://accounts.spotify.com/api/token",  # noqa: S106
-        scopes=SPOTIFY_SCOPES,
+        scopes=_SPOTIFY_SCOPES,
         credential_service="spotify_oauth",
         tool_config_service="spotify",
         client_config_services=("spotify_oauth_client",),

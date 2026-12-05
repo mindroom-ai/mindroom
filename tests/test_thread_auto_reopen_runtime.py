@@ -25,14 +25,14 @@ from mindroom.custom_tools.thread_resolution import ThreadResolutionTools
 from mindroom.event_journal import AdmissionFacts, IngestionBatchAdmission
 from mindroom.final_delivery import Completed, FinalDeliveryOutcome
 from mindroom.history.reply_compactions import ReplyCompactions
-from mindroom.matrix.durable_ingestion import consume_one_ingestion_batch
+from mindroom.matrix.durable_ingestion import _consume_one_ingestion_batch
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
 from mindroom.message_target import MessageTarget
 from mindroom.orchestration.thread_auto_reopen_runtime import ThreadAutoReopenCoordinator
 from mindroom.orchestrator import _MultiAgentOrchestrator
 from mindroom.response_runner import ResponseRunner
 from mindroom.response_turn import CompletedApprovalRun
-from mindroom.streaming import StreamingResponse
+from mindroom.streaming import _StreamingResponse
 from mindroom.thread_tags import (
     RESOLVED_THREAD_TAG,
     THREAD_TAGS_EVENT_TYPE,
@@ -382,7 +382,7 @@ async def test_ingestion_batch_forwards_live_cleartext_and_skips_history_replay_
                 tuple(AdmissionFacts(receipt_new, receipt_new) for _ in c.records),
             )
 
-        await consume_one_ingestion_batch(
+        await _consume_one_ingestion_batch(
             session,
             MagicMock(admit_ingestion_batch=AsyncMock(side_effect=admit)),
             account_id=uid,
@@ -421,7 +421,7 @@ async def test_thread_resolution_move_and_streaming_stamping(tmp_path: Path) -> 
         with tool_runtime_model_context("default"):
             assert json.loads(await ThreadResolutionTools().thread_resolution(action="resolve"))["status"] == "ok"
         assert ROOT in ctx.resolved_thread_ids
-        streaming = StreamingResponse(
+        streaming = _StreamingResponse(
             provenance=UNRESTRICTED_OUTPUT,
             target=ctx.target,
             config=config,

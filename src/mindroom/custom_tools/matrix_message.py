@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from mindroom.custom_tools.matrix_message_idempotency import MatrixMessageSendClaim
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
 
+__all__ = ["MatrixMessageTools"]
 
 _CONTACT_ROOM_KEY_ERROR = "Error: idempotency_key cannot be used in a contact room"
 _CONTACT_ROOM_TITLE_ERROR = "Error: title cannot be used in a contact room"

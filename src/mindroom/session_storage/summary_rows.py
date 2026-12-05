@@ -53,6 +53,27 @@ if TYPE_CHECKING:
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
 
+__all__ = [
+    "Fold",
+    "FoldBasis",
+    "RedactionBasis",
+    "StoredPrefixProof",
+    "append_summary",
+    "attach_native_after_checkpoint",
+    "cut_at_event",
+    "cut_at_legacy_row",
+    "folded_tool_call_ids",
+    "has_folded_wake",
+    "history_event_ids",
+    "latest_row",
+    "legacy_event_ids",
+    "read_fold_basis",
+    "read_prefix_proof",
+    "read_redaction_basis",
+    "retire",
+    "summarized_tool_call_ids",
+]
+
 type _Key = tuple[int, int]
 # An element of a scope's log a cut can start at, with the event ids it answered and read.
 type _Holder = tuple[_Key, frozenset[str], frozenset[str]]

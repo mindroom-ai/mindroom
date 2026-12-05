@@ -10,6 +10,13 @@ if TYPE_CHECKING:
 
     from .types import HookRoomStatePutter, HookRoomStateQuerier
 
+__all__ = [
+    "build_hook_room_state_putter",
+    "build_hook_room_state_querier",
+    "chain_hook_room_state_putters",
+    "chain_hook_room_state_queriers",
+]
+
 
 async def _query_hook_room_state(
     client: nio.AsyncClient,

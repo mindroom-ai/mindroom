@@ -32,6 +32,12 @@ from mindroom.tool_system.worker_routing import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+__all__ = [
+    "historical_private_instance_worker_key",
+    "is_verified_private_instance_alias",
+    "load_private_instance_legacy_alias",
+]
+
 
 def historical_private_instance_worker_key(worker_key: str, requester_id: str) -> str:
     """Reconstruct the historical key after validating the exact private scope shape."""

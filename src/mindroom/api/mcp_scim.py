@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
     from mindroom.mcp_gateway.accounts import GatewayAccounts
 
+__all__ = ["scim_routes"]
+
 logger = get_logger(__name__)
 _BASE = "/mcp/scim/v2"
 _CORE = "urn:ietf:params:scim:schemas:core:2.0:"

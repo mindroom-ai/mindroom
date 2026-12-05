@@ -19,7 +19,7 @@ import pytest
 from mindroom.constants import resolve_runtime_paths
 from mindroom.providers.openai import codex_login
 from mindroom.providers.openai.codex_auth import CodexLoginStatus, codex_login_status, user_codex_home, write_codex_auth
-from mindroom.providers.openai.codex_login import CodexLoginManager, CodexLoginUnavailableError
+from mindroom.providers.openai.codex_login import CodexLoginUnavailableError, _CodexLoginManager
 from mindroom.providers.pipeline import fallback
 
 if TYPE_CHECKING:
@@ -104,7 +104,7 @@ async def test_login_lifecycle(
     outcome: Literal["completed", "failed", "canceled", "expired", "shutdown"],
 ) -> None:
     ready, finish = fake_cli
-    manager = CodexLoginManager()
+    manager = _CodexLoginManager()
     paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
     home = user_codex_home(tmp_path, _USER)
     write_codex_auth(home, _ORIGINAL)
@@ -177,7 +177,7 @@ async def test_login_capacity_missing_cli_and_disconnect_pending(
     fake_cli: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = CodexLoginManager()
+    manager = _CodexLoginManager()
     paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
     monkeypatch.setattr(codex_login, "_MAX_ACTIVE_LOGINS", 1)
     try:
@@ -200,7 +200,7 @@ async def test_snapshot_never_pairs_completion_with_a_prepublication_credential_
     fake_cli: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = CodexLoginManager()
+    manager = _CodexLoginManager()
     paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
     started, release = Event(), Event()
     clock = Mock(return_value=1000.0)

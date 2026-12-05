@@ -38,6 +38,18 @@ if TYPE_CHECKING:
     from mindroom.session_storage.types import ConversationSession
     from mindroom.tool_system.events import ToolTracePreviewLimits
 
+__all__ = [
+    "NO_TURN_INPUT",
+    "InterruptedReplaySnapshot",
+    "TurnInput",
+    "build_interrupted_replay_snapshot",
+    "is_interrupted_replay_run",
+    "persist_interrupted_replay_snapshot",
+    "render_stopped_attempt",
+    "split_interrupted_tool_trace",
+    "stored_turn_input",
+]
+
 _INTERRUPTED_REPLAY_STATE_KEY = "mindroom_replay_state"
 _ORIGINAL_STATUS_KEY = "mindroom_original_status"
 _INTERRUPTED_REPLAY_STATE = "interrupted"

@@ -40,7 +40,7 @@ from mindroom.llm.messages import EMPTY_META, Message, MessageMeta, ModelProvena
 from mindroom.llm.provider import ModelRequest, NativeCompactionReplay
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.openai.replay_estimate import responses_replay_uses_visual_tokens
-from mindroom.providers.openai.responses_wire import conversation_digest, responses_input, responses_replay
+from mindroom.providers.openai.responses_wire import _responses_input, _responses_replay, conversation_digest
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import count, opaque_tokens
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
@@ -60,8 +60,8 @@ _SCOPE = HistoryScope(kind="agent", scope_id="test_agent")
 
 def _replayed_input(adapter: ResponsesAdapter, messages: list[Message]) -> list[Any]:
     """Return the ``input`` an explicitly replayed request on ``adapter`` sends for ``messages``."""
-    return responses_input(
-        responses_replay(messages, store=False, portable_replay=True, native_compaction=None),
+    return _responses_input(
+        _responses_replay(messages, store=False, portable_replay=True, native_compaction=None),
         cache_system_prompt=adapter.settings.cache_system_prompt,
         explicit_breakpoint=adapter.wire.explicit_breakpoint,
         provider=adapter.identity.provider,
@@ -480,7 +480,7 @@ def test_a_chained_request_charges_the_reasoning_of_the_runs_own_answers(
     )
     follow_up = Message(role="user", content="Book it.")
     request = ModelRequest(messages=(question, answer, follow_up))
-    assert responses_replay(
+    assert _responses_replay(
         request.messages,
         store=True,
         portable_replay=False,

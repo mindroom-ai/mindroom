@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = ["publish_server_state", "server_state_content"]
+
 logger = get_logger(__name__)
 
 # nio retries a homeserver it cannot reach without limit, and the join or reload that triggers a write waits for it.

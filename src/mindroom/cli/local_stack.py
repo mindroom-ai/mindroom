@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
     from mindroom.constants import RuntimePaths
 
+__all__ = ["local_stack_setup"]
+
 _CHAT_DEFAULT_IMAGE = "ghcr.io/mindroom-ai/mindroom-chat:latest"
 _CHAT_DEFAULT_CONTAINER = "mindroom-chat-local"
 

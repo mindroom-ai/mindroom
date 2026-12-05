@@ -9,6 +9,23 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+__all__ = [
+    "ApprovalAlias",
+    "ConfigField",
+    "SetupType",
+    "SupportsPrimaryCallPlacement",
+    "ToolAuthoredOverrideValidator",
+    "ToolCategory",
+    "ToolExecutionTarget",
+    "ToolFileAccess",
+    "ToolManagedInitArg",
+    "ToolMetadata",
+    "ToolStatus",
+    "ToolValidationInfo",
+    "bool_config_field",
+    "is_ai_service_tool",
+    "unconfined_by_file_access",
+]
 
 _BUILTIN_AI_SERVICE_TOOLS: frozenset[str] = frozenset(
     {

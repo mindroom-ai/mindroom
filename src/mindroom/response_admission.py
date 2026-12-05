@@ -44,6 +44,8 @@ if TYPE_CHECKING:
 
     from mindroom.response_activity import ActiveResponseIdentity
 
+__all__ = ["ResponseAdmissionGate", "ResponseAdmissionRefusedError", "admitted_response_decision"]
+
 
 class ResponseAdmissionRefusedError(Exception):
     """Raised when a response waiting through replacement loses its runtime.

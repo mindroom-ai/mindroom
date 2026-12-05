@@ -19,6 +19,17 @@ from mindroom.timestamp_formatting import normalize_timestamp_ms
 if TYPE_CHECKING:
     from .batch import PendingEvent
 
+__all__ = [
+    "QueueKind",
+    "SubmissionMarker",
+    "pending_event_is_text",
+    "pending_events_sent_together",
+    "queue_kind",
+    "source_or_event_allows_room_scope_batching",
+    "submission_marker",
+    "submission_marker_from_source",
+]
+
 
 class QueueKind(enum.Enum):
     """Dispatch behavior for one queued event."""

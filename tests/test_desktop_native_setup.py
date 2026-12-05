@@ -25,7 +25,7 @@ from mindroom.desktop.native_config import (
     native_config_path,
     save_native_config,
 )
-from mindroom.desktop.native_host import NativeDesktopHost
+from mindroom.desktop.native_host import _NativeDesktopHost
 from mindroom.desktop.native_protocol import NativeProtocolError, NativeRequest
 from mindroom.desktop.session import DesktopMatrixSession, load_desktop_session, save_desktop_session
 from mindroom.matrix.olm_to_device import PinnedMatrixDevice
@@ -45,7 +45,7 @@ def _pair_request(**parameters: object) -> NativeRequest:
     return NativeRequest("pair", "pair", {"account_key": _ACCOUNT_KEY, **parameters})
 
 
-def _host(tmp_path: Path, *, origin: str | None = "https://example.org") -> NativeDesktopHost:
+def _host(tmp_path: Path, *, origin: str | None = "https://example.org") -> _NativeDesktopHost:
     headers_path = tmp_path / "headers.json"
     headers_path.write_text(json.dumps({"x-static-header": "static-value"}))
     headers_path.chmod(0o600)
@@ -53,7 +53,7 @@ def _host(tmp_path: Path, *, origin: str | None = "https://example.org") -> Nati
     if origin is not None:
         process_env["MINDROOM_DESKTOP_MATRIX_HTTP_HEADERS_ORIGIN"] = origin
     paths = RuntimePaths(tmp_path / "config.yaml", tmp_path, tmp_path / ".env", tmp_path, process_env=process_env)
-    return NativeDesktopHost(paths, helper_version="1")
+    return _NativeDesktopHost(paths, helper_version="1")
 
 
 def _save_pairing_setup(tmp_path: Path, *, cloudflare_access: bool = False) -> NativeDesktopConfig:
@@ -92,7 +92,7 @@ def _fake_access(monkeypatch: pytest.MonkeyPatch) -> None:
             return self.value
 
     monkeypatch.setattr(
-        "mindroom.desktop.cloudflare_access.CloudflareAccessTokenProvider.create",
+        "mindroom.desktop.cloudflare_access._CloudflareAccessTokenProvider.create",
         lambda _url: TokenProvider(),
     )
 

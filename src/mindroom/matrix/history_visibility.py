@@ -10,6 +10,8 @@ import nio
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+__all__ = ["RoomHistory", "read_room_history"]
+
 # Matrix's history visibilities from the least strict; a value Matrix does not define counts as `joined`.
 _STRICTNESS = {"world_readable": 0, "shared": 1, "invited": 2, "joined": 3}
 # Reads of earlier member events the walk back to a join makes, over profile changes and repeated invites, before the

@@ -21,6 +21,21 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "forget_invited_room",
+    "invited_room_entity_names",
+    "invited_rooms_path",
+    "is_inviter_allowed",
+    "load_invited_rooms",
+    "load_pending_room_invites",
+    "pending_room_invites_path",
+    "read_invited_rooms",
+    "remember_invited_room",
+    "should_accept_invites",
+    "should_persist_invited_rooms",
+    "update_pending_room_invites",
+]
+
 logger = get_logger(__name__)
 
 # These files are the only record of their state. Rewrites run in worker threads and in plugin code, so one lock keeps

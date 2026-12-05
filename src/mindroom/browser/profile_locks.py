@@ -6,6 +6,8 @@ from pathlib import Path
 
 from mindroom.logging_config import get_logger
 
+__all__ = ["clear_stale_singleton_locks"]
+
 logger = get_logger(__name__)
 
 

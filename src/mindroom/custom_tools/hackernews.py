@@ -15,6 +15,8 @@ from mindroom.tools.native_helpers import reject_unexpected_args, require_enable
 if TYPE_CHECKING:
     from mindroom.tool_system.tool_function import ToolFunction
 
+__all__ = ["HackerNewsTools"]
+
 logger = get_logger(__name__)
 
 _HN_API_BASE = "https://hacker-news.firebaseio.com/v0"

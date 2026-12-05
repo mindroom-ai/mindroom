@@ -30,7 +30,7 @@ from mindroom.debug_report import (
     build_debug_report,
     collect_ids,
 )
-from mindroom.event_journal.opening import event_journal_sqlite_path
+from mindroom.event_journal.opening import _event_journal_sqlite_path
 from mindroom.event_journal.schema import POSTGRES_DIALECT, SQLITE_DIALECT, schema_statements
 from mindroom.history.session_context import _team_scope_state_root
 from mindroom.history.types import HistoryScope
@@ -40,7 +40,7 @@ from mindroom.providers.pipeline import request_log as request_log_stage
 from mindroom.session_ids import create_session_id
 from mindroom.session_storage import summary_rows
 from mindroom.session_storage.agent_storage import create_agent_state_storage, prepare_conversation_database
-from mindroom.session_storage.legacy_agno3_conversion import BACKUP_SUFFIX
+from mindroom.session_storage.legacy_agno3_conversion import _BACKUP_SUFFIX
 from mindroom.session_storage.store import ConversationStore
 from mindroom.session_storage.types import ConversationSession
 from mindroom.tool_system import tool_calls
@@ -156,7 +156,7 @@ def test_runtime_names_and_paths_copied_by_the_reader_match_the_runtime(tmp_path
     assert document["sources"]["tool_calls"]["paths"] == [str(tool_call_log)]
     assert document["sources"]["llm_requests"]["paths"] == [str(request_log)]
     # No journal exists yet, so the missing source names where the reader looked.
-    assert document["sources"]["turns"]["paths"] == [str(event_journal_sqlite_path(runtime_paths.storage_root))]
+    assert document["sources"]["turns"]["paths"] == [str(_event_journal_sqlite_path(runtime_paths.storage_root))]
 
 
 def _seed_turn(db: sqlite3.Connection, source: str, *, aliases: Sequence[str] = ()) -> None:
@@ -431,7 +431,7 @@ def test_read_runs_reads_converted_goldens_and_names_unconverted_databases(tmp_p
 
     for store, database in zip(goldens, databases, strict=True):
         prepare_conversation_database(database, store.names, recorded_owner(database))
-        assert database.with_name(f"{database.name}{BACKUP_SUFFIX}").is_file()
+        assert database.with_name(f"{database.name}{_BACKUP_SUFFIX}").is_file()
     converted = _read_runs(tmp_path, ids)
 
     assert converted.status == "ok"

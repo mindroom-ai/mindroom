@@ -9,6 +9,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path  # noqa: TC003 - Required at runtime for AuditLog.__init__ parameter
 from typing import Literal
 
+__all__ = ["AuditLog", "AuditRecord"]
+
 
 @dataclass(frozen=True)
 class AuditRecord:

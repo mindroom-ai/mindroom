@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.providers.openai.codex_auth import CodexLoginStatus
 
-__all__ = ["CODEX_LOGINS", "CodexLoginChallenge", "CodexLoginManager", "CodexLoginUnavailableError"]
+__all__ = ["CODEX_LOGINS", "CodexLoginChallenge", "CodexLoginUnavailableError"]
 
 _LOGIN_TTL = 15 * 60
 _RESULT_TTL = 60
@@ -210,7 +210,7 @@ async def _run_login(cli: str, owner: _Owner, login: _Login, runtime_paths: Runt
     return replace(challenge, status=status, error=error, user_code="", verification_url="") if challenge else None
 
 
-class CodexLoginManager:
+class _CodexLoginManager:
     """Own at most one app-server per user in the primary runtime event loop."""
 
     def __init__(self) -> None:
@@ -311,5 +311,5 @@ class CodexLoginManager:
         self._recent.clear()
 
 
-CODEX_LOGINS = CodexLoginManager()
+CODEX_LOGINS = _CodexLoginManager()
 close_at_process_shutdown(CODEX_LOGINS.close_all)

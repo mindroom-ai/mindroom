@@ -19,6 +19,15 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
 
+__all__ = [
+    "NOT_PROJECT_CHANNEL",
+    "SlackAuthor",
+    "project_channel_refusal",
+    "slack_author",
+    "slack_channel",
+    "slack_channel_info",
+]
+
 _CACHE_TTL_SECONDS = 600
 _CACHE_MAX_ENTRIES = 4096
 # Slack answers these for someone we may never map; they are final, not outages.
