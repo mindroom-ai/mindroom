@@ -69,33 +69,38 @@ class TurnTimer:
     first_output_at: float | None = None
     first_decode_at: float | None = None
     last_decode_at: float | None = None
-    decode_events: int = 0
+    decode_chunks: int = 0
     saw_reasoning: bool = False
     text_decode_only: bool = False
     decode_unreliable: bool = False
     native_decode_duration: float | None = None
 
     def output(self, event: StreamEvent) -> StreamEvent:
-        """Return ``event``, tracking when the turn's output arrives."""
+        """Track and return an event that arrived on its own."""
+        if self._note_output(event):
+            self.decode_chunks += 1
+        return event
+
+    def _note_output(self, event: StreamEvent) -> bool:
+        """Record the event's timing and return whether it carries decode output."""
         if isinstance(event, StreamProgress) and event.hosted_tool and self.first_decode_at is not None:
             self.decode_unreliable = True
         if not isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
-            return event
+            return False
         now = time.monotonic()
         if self.first_output_at is None:
             self.first_output_at = now
         if isinstance(event, ToolCallReady):
-            return event
+            return False
         if isinstance(event, ReasoningDelta):
             self.saw_reasoning = True
             if self.text_decode_only:
                 self.decode_unreliable |= self.first_decode_at is not None
-                return event
+                return False
         if self.first_decode_at is None:
             self.first_decode_at = now
         self.last_decode_at = now
-        self.decode_events += 1
-        return event
+        return True
 
     def chunk(self, events: Sequence[StreamEvent]) -> Iterator[StreamEvent]:
         """Yield the events one provider chunk carried, noting its output, or progress when it carried none.
@@ -103,8 +108,12 @@ class TurnTimer:
         A chunk without events, such as a tool-call argument piece or a hosted tool's progress, still shows that
         the provider is working.
         """
+        counted = False
         for event in events or [StreamProgress()]:
-            yield self.output(event)
+            if self._note_output(event) and not counted:
+                self.decode_chunks += 1
+                counted = True
+            yield event
 
 
 def stamp_finished_turn(message: Message, identity: ModelIdentity, timer: TurnTimer) -> None:
@@ -116,9 +125,8 @@ def stamp_finished_turn(message: Message, identity: ModelIdentity, timer: TurnTi
         return
     metrics.time_to_first_token = timer.first_output_at - timer.started
     if (
-        metrics.decode_duration is not None
-        or timer.decode_unreliable
-        or timer.decode_events < 2
+        timer.decode_unreliable
+        or timer.decode_chunks < 2
         or timer.first_decode_at is None
         or timer.last_decode_at is None
         # The streamed text/reasoning window does not account for function-call arguments.

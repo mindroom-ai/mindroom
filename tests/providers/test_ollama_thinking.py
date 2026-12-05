@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from itertools import count
-from time import monotonic
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from mindroom.ai_run_metadata import ReplyUsage
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, ReasoningDelta, TextDelta, UsageReported
+from mindroom.llm.usage import RunMetrics
 from tests.providers.bare_adapter import completed, patch_turn_clock
 from tests.providers.gemini_ollama_support import ollama_ndjson, run_adapter
 from tests.providers.golden_support import hide_provider_environment
@@ -41,27 +40,47 @@ def _chunk(*, done: bool = False, **message: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_ollama_streams_native_thinking_as_reasoning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Native thinking streams apart from the answer, and provider decode timing wins over stream timing."""
-    clock = count(monotonic() + 1, 1.0)
-    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [{"thinking": "Plan."}, {"content": "Hi."}],
+        [{"thinking": "Plan.", "content": "Hi."}],
+        [{"content": "<think>Plan.</think>Hi."}],
+    ],
+    ids=["two-chunks", "one-native-chunk", "one-inline-chunk"],
+)
+async def test_ollama_thinking_and_text_need_distinct_chunks_for_native_decode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parts: list[dict[str, str]],
+) -> None:
+    """Native timing wins over stream timing only when output arrives in multiple chunks."""
+    patch_turn_clock(monkeypatch, 0, 1, 2)
     reply = ollama_ndjson(
-        _chunk(thinking="Plan"),
-        _chunk(thinking=" first."),
-        _chunk(content="Hi"),
-        _chunk(content=" there"),
-        {**_chunk(done=True), "eval_duration": 250_000_000},
+        *(_chunk(**part) for part in parts[:-1]),
+        {**_chunk(done=True, **parts[-1]), "eval_duration": 250_000_000},
     )
 
     _, events = await run_adapter(_OLLAMA, _REQUEST, tmp_path, reply)
 
     turn = completed(events)
-    assert (turn.message.content, turn.message.reasoning_content) == ("Hi there", "Plan first.")
-    assert "".join(event.text for event in events if isinstance(event, ReasoningDelta)) == "Plan first."
-    assert "".join(event.text for event in events if isinstance(event, TextDelta)) == "Hi there"
-    assert (turn.message.metrics.decode_duration, turn.message.metrics.decode_output_tokens) == (0.25, 5)
+    assert (turn.message.content, turn.message.reasoning_content) == ("Hi.", "Plan.")
+    assert [event for event in events if isinstance(event, ReasoningDelta | TextDelta)] == [
+        ReasoningDelta("Plan."),
+        TextDelta("Hi."),
+    ]
+    metrics = turn.message.metrics
+    split = len(parts) == 2
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == ((0.25, 5) if split else (None, 0))
     [partial] = [event.usage for event in events if isinstance(event, UsageReported) and not event.final]
     assert (partial.decode_duration, partial.decode_output_tokens) == (None, 0)
+    run = RunMetrics()
+    run.add(metrics, model_id=_OLLAMA["id"], provider="Ollama")
+    published = ReplyUsage.of(run, provider="Ollama", configured_provider="ollama", model_id=_OLLAMA["id"]).to_wire()
+    if split:
+        assert published["output_tokens_per_second"] == "20"
+    else:
+        assert "output_tokens_per_second" not in published
 
 
 @pytest.mark.asyncio

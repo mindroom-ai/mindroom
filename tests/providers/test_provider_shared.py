@@ -568,7 +568,7 @@ def test_a_turn_is_timed_from_its_first_output(output: TextDelta | ReasoningDelt
     first_output_at = timer.first_output_at
     assert first_output_at is not None
     if isinstance(output, ToolCallReady):
-        assert (timer.first_decode_at, timer.last_decode_at, timer.decode_events) == (None, None, 0)
+        assert (timer.first_decode_at, timer.last_decode_at, timer.decode_chunks) == (None, None, 0)
     assert timer.output(TextDelta("more")) == TextDelta("more")
     message = Message(role="assistant", content="Hi")
     stamp_finished_turn(message, ModelIdentity(id="m", provider="P"), timer)
@@ -615,6 +615,26 @@ def test_decode_only_times_measurable_output(
     assert (metrics.time_to_first_token, metrics.duration) == (0.5, 2.0)
     assert metrics.decode_duration == (span if decode_tokens else None)
     assert metrics.decode_output_tokens == decode_tokens
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-chunk", "two-chunks"])
+def test_decode_counts_chunks_not_output_events(monkeypatch: pytest.MonkeyPatch, *, split: bool) -> None:
+    """Reasoning and text from the same chunk are one sample, even when observed at different times."""
+    clock = iter((0.5, 0.75, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0)
+    events = [ReasoningDelta("Plan."), TextDelta("Hi.")]
+    chunks = [[event] for event in events] if split else [events]
+
+    assert [event for chunk in chunks for event in timer.chunk(chunk)] == events
+    assert timer.decode_chunks == len(chunks)
+    message = Message(role="assistant", metrics=MessageMetrics(tokens=TokenCounts(output_tokens=5)))
+    stamp_finished_turn(message, ModelIdentity(id="m", provider="P"), timer)
+
+    assert (timer.first_decode_at, timer.last_decode_at, timer.saw_reasoning) == (0.5, 0.75, True)
+    metrics = message.metrics
+    assert metrics.time_to_first_token == 0.5
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == ((0.25, 5) if split else (None, 0))
 
 
 @pytest.mark.parametrize(
