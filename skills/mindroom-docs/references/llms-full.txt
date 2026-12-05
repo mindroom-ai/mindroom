@@ -19608,6 +19608,7 @@ If OpenAI asks you to enable device-code authorization in your ChatGPT security 
 Leave Connections open until it shows **Connected**; future replies use your Codex login when they select a listed model.
 **Reconnect** keeps your existing sign-in until a new one succeeds, and **Disconnect** removes it from MindRoom.
 If your login is missing or no longer works, eligible replies use the configured fallback and MindRoom posts a one-time notice; without a fallback, sign in and retry the reply.
+Background system tasks such as thread summaries, routing, and context compaction use the configured fallback model instead of your personal Codex sign-in.
 
 ## Sessions And Dashboard Access
 
@@ -19974,6 +19975,9 @@ The knowledge graph database lives in the primary-only `knowledge_graph/` storag
 Knowledge indexes, including private agents' indexes and their publication and refresh-status files, live in the primary-only `knowledge_db/` storage directory, like knowledge Git directories, so no worker can write the index files the primary opens.
 
 The Slack app's credentials (`slack_app`: bot token, signing secret, and app-level token) and each person's Slack user token (`slack_oauth`) stay in the primary runtime: `slack` always runs there, and `slack_app` can never be granted to a worker through `worker_grantable_credentials`.
+
+Personal Codex sign-ins stay in `primary_runtime_scoped_credentials/`, outside worker mounts and the local shell sandbox, and use the runtime's credential encryption policy.
+Even when encryption is enabled, the CLI writes its login in plaintext in a private scratch directory that MindRoom removes before publishing the permanent login.
 
 Egress broker secrets (credential services named `egress_*`) are stored in primary-only credential stores and never reach worker-writable locations, matching the placement of primary-built tool settings.
 When the broker is enabled, the `shell` calls of agents with the `egress_credentials` tool receive a signed proxy token in their environment, and the broker injects the configured secret when such a request matches a service rule; other agents' calls get no token and no secret.

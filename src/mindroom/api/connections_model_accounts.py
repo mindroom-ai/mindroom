@@ -74,7 +74,7 @@ async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
     """List accounts configured for per-user sign-in, without borrowing or refreshing the OAuth token."""
     if not owner.models:
         return ModelAccountsResponse(accounts=[])
-    status, challenge = await CODEX_LOGINS.snapshot(owner.paths.storage_root, owner.user_id)
+    status, challenge = await CODEX_LOGINS.snapshot(owner.paths, owner.user_id)
     return ModelAccountsResponse(
         accounts=[
             ModelAccountEntry(
@@ -95,7 +95,7 @@ async def connect(request: Request, owner: _CurrentOwner, _body: EmptyMutation |
     if not owner.models:
         raise HTTPException(404, "No user-scoped Codex models are configured", headers=CONNECTIONS_HEADERS)
     try:
-        return await CODEX_LOGINS.start_login(owner.paths.storage_root, owner.user_id)
+        return await CODEX_LOGINS.start_login(owner.paths, owner.user_id)
     except CodexLoginUnavailableError as error:
         raise HTTPException(503, str(error), headers=CONNECTIONS_HEADERS) from None
 
@@ -104,7 +104,7 @@ async def connect(request: Request, owner: _CurrentOwner, _body: EmptyMutation |
 async def cancel(request: Request, owner: _CurrentOwner, _body: EmptyMutation | None = None) -> Response:
     """Cancel this user's in-flight login, leaving previously saved credentials alone."""
     require_connections_same_origin(request, owner.paths)
-    await CODEX_LOGINS.cancel_login(owner.paths.storage_root, owner.user_id)
+    await CODEX_LOGINS.cancel_login(owner.paths, owner.user_id)
     return Response(status_code=204, headers=CONNECTIONS_HEADERS)
 
 
@@ -112,5 +112,5 @@ async def cancel(request: Request, owner: _CurrentOwner, _body: EmptyMutation | 
 async def disconnect(request: Request, owner: _CurrentOwner, _body: EmptyMutation | None = None) -> Response:
     """Forget the signed-in account and allow a new disconnected notice on the next eligible turn."""
     require_connections_same_origin(request, owner.paths)
-    await CODEX_LOGINS.disconnect(owner.paths.storage_root, owner.user_id)
+    await CODEX_LOGINS.disconnect(owner.paths, owner.user_id)
     return Response(status_code=204, headers=CONNECTIONS_HEADERS)

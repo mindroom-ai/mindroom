@@ -586,12 +586,14 @@ class LockedTurns:
     def queue_fallback_login_notice(self, request: ResponseRequest, outcome: FinalDeliveryOutcome) -> None:
         """After settlement, send a best-effort notice if this foreground user hasn't been notified."""
         notice = outcome.login_fallback
+        origin = request.response_envelope.origin
         if (
             notice is None
             or not outcome.delivered_substantive_content
             or request.quiet
             or request.participation is not None
-            or not request.response_envelope.origin.may_answer_interactive_prompt
+            or not origin.may_answer_interactive_prompt
+            or origin.effective_automation_origin is not None
         ):
             return
 

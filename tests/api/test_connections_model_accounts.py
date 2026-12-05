@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -11,6 +13,7 @@ import pytest
 
 from mindroom.api import main
 from mindroom.config.main import Config
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, RequestOverrides, complete
 from mindroom.providers.login_notices import disconnected_notice_sent, mark_disconnected_notice_sent
@@ -40,7 +43,14 @@ _CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope
 @pytest.fixture
 def portal(tmp_path: Path) -> tuple[RuntimePaths, dict[str, dict[str, str]]]:
     """Publish a committed config for the mounted routes and mint signed upstream identities."""
-    paths = _runtime_paths(tmp_path, {**trusted_upstream_env(), "MINDROOM_PUBLIC_URL": _ORIGIN})
+    paths = _runtime_paths(
+        tmp_path,
+        {
+            **trusted_upstream_env(),
+            "MINDROOM_PUBLIC_URL": _ORIGIN,
+            "MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(b"p" * 32).decode(),
+        },
+    )
     main.initialize_api_app(main.app, paths)
     bind_test_embedded_runtime(main.app)
     headers = {
@@ -84,7 +94,11 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
         "access_token": unsigned_jwt({"exp": 4102444800}),
         "id_token": unsigned_jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}}),
     }
-    write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens})
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": tokens},
+        credentials_manager=get_runtime_credentials_manager(paths),
+    )
     auth_file = home / "auth.json"
     original = auth_file.read_bytes()
     mark_disconnected_notice_sent(root, _ALICE, "codex")
@@ -136,6 +150,45 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
 
 
 @pytest.mark.asyncio
+async def test_connect_replaces_unreadable_plaintext_with_encrypted_login(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    fake_cli: tuple[Path, Path],
+) -> None:
+    paths, headers = portal
+    root = paths.storage_root
+    publish_api_payload(main.app, {"models": {"default": _CODEX}})
+    home = user_codex_home(root, _ALICE)
+    write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}})
+    mark_disconnected_notice_sent(root, _ALICE, "codex")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        try:
+            status = await client.get(_PATH, headers=headers["alice"])
+            assert status.status_code == 200
+            assert not status.json()["accounts"][0]["connected"]
+            started = await client.post(f"{_PATH}/codex/connect", headers=headers["alice"], json={})
+            assert started.status_code == 200
+            fake_cli[1].write_text("ok", encoding="utf-8")
+            async with asyncio.timeout(5):
+                while True:
+                    status = await client.get(_PATH, headers=headers["alice"])
+                    assert status.status_code == 200
+                    account = status.json()["accounts"][0]
+                    if account["challenge"]["status"] != "pending":
+                        break
+                    await asyncio.sleep(0.01)
+            assert account["connected"]
+            assert account["challenge"]["status"] == "completed"
+            assert account["challenge"]["user_code"] == ""
+            published = (home / "auth.json").read_bytes()
+            assert published.startswith(b"MINDROOM-CREDENTIALS-V1\n")
+            assert b"new-access" not in published
+            assert b"new-refresh" not in published
+            assert not disconnected_notice_sent(root, _ALICE, "codex")
+        finally:
+            await CODEX_LOGINS.close_all()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "rejected"),
     [
@@ -167,6 +220,7 @@ async def test_portal_distinguishes_rejected_login_from_refresh_outage(
     write_codex_auth(
         home,
         {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 1}), "refresh_token": "saved"}},
+        credentials_manager=get_runtime_credentials_manager(paths),
     )
     auth_file = home / "auth.json"
     original = auth_file.read_bytes()

@@ -70,10 +70,15 @@ def post_token_refresh(
 
 def write_private_json(path: Path, payload: Mapping[str, Any]) -> None:
     """Replace ``path`` with ``payload`` as indented JSON that only its owner can read, never exposing a partial file."""
+    write_private_bytes(path, json.dumps(payload, indent=2).encode("utf-8"))
+
+
+def write_private_bytes(path: Path, payload: bytes) -> None:
+    """Atomically replace ``path`` with bytes that only its owner can read."""
     temp_path = path.with_name(f"{path.name}.tmp")
     temp_path.unlink(missing_ok=True)
     fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
-        temp_file.write(json.dumps(payload, indent=2))
+    with os.fdopen(fd, "wb") as temp_file:
+        temp_file.write(payload)
     temp_path.replace(path)
     path.chmod(0o600)

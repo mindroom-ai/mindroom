@@ -106,6 +106,10 @@ class _WireSettings:
         body, params = self.effective_extra_body(), self.request_params or {}
         return any(name in body or name in params for name in names)
 
+    def client_default_headers(self) -> Mapping[str, Any] | None:
+        """Return authored SDK defaults, before the client applies ambient headers."""
+        return (self.client_params or {}).get("default_headers", self.default_headers)
+
     def routing_headers(
         self,
         *,
@@ -123,7 +127,7 @@ class _WireSettings:
                     "OpenAI-Project": os.getenv("OPENAI_PROJECT_ID") if use_env and project is None else project,
                 },
                 parse_custom_headers_env("OPENAI_CUSTOM_HEADERS") if use_env else None,
-                options.get("default_headers", self.default_headers),
+                self.client_default_headers(),
             )
         extra = (self.request_params or {}).get("extra_headers", self.extra_headers)
         return non_secret_routing_headers(merge_headers(defaults, session, extra))
@@ -253,6 +257,12 @@ class ResponsesSettings(_WireSettings):
     def has_codex_home(self) -> bool:
         """Shared Codex can use the default home; user-scoped Codex needs an explicit runtime home."""
         return self.auth_scope == "shared" or self.codex_home is not None
+
+    def client_default_headers(self) -> Mapping[str, Any] | None:
+        """Merge both authored layers for personal Codex, whose auth headers are set separately."""
+        if self.auth_scope == "user":
+            return merge_headers(self.default_headers, (self.client_params or {}).get("default_headers"))
+        return super(ResponsesSettings, self).client_default_headers()  # slots dataclass replaces the class
 
     def request_fields(self) -> dict[str, Any]:
         """Return the request fields the Responses wire sends as configured, unset ones as None.

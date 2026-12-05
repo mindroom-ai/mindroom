@@ -132,6 +132,7 @@ def _sensitive_paths(policy: LocalSandboxPolicy) -> tuple[Path, ...]:
                     "oauth_state",
                     "private_oauth",
                     "browser-profiles",
+                    "primary_runtime_scoped_credentials",
                 )
             ),
             *(

@@ -31,6 +31,7 @@ from mindroom.providers.openai.codex_auth import (
     codex_session_headers,
     delete_codex_auth,
     login_required_error,
+    without_codex_auth_headers,
 )
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
 from mindroom.providers.openai.replay_estimate import (
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
 
     from openai import AsyncOpenAI
 
+    from mindroom.credentials.manager import CredentialsManager
     from mindroom.llm.provider import (
         Capabilities,
         ModelIdentity,
@@ -101,26 +103,30 @@ async def _handle_codex_rejection(
     error: Exception,
     client: AsyncOpenAI,
     codex_home: str,
-    request_headers: Mapping[str, Any] | None,
     *,
     refresh_login: bool,
+    credentials_manager: CredentialsManager | None,
 ) -> None:
     from openai import AuthenticationError  # noqa: PLC0415 - keep the SDK out of module import time
 
     if not isinstance(error, AuthenticationError) or not str(error.request.url).startswith(f"{CODEX_BASE_URL}/"):
         return
     token = client.api_key
-    # The SDK removes Authorization from error.request; check the authored overrides instead.
-    if any(
-        name.casefold() == "authorization" and value != f"Bearer {token}"
-        for name, value in merge_headers(client.default_headers, request_headers).items()
-    ):
-        return
     if refresh_login:
         # An access token can be rejected before its local expiry; the refresh token may still work.
-        await asyncio.to_thread(borrow_user_codex_key, codex_home, rejected_access_token=token)
+        await asyncio.to_thread(
+            borrow_user_codex_key,
+            codex_home,
+            rejected_access_token=token,
+            credentials_manager=credentials_manager,
+        )
         raise _RetryCodexLoginError from None
-    if await asyncio.to_thread(delete_codex_auth, Path(codex_home), rejected_access_token=token):
+    if await asyncio.to_thread(
+        delete_codex_auth,
+        Path(codex_home),
+        rejected_access_token=token,
+        credentials_manager=credentials_manager,
+    ):
         raise login_required_error() from None
 
 
@@ -154,6 +160,11 @@ class ResponsesAdapter:
     wire: ResponsesWire
     settings: ResponsesSettings
     clients: SDKClients
+    codex_credentials_manager: CredentialsManager | None = None
+
+    @property
+    def _personal_codex(self) -> bool:
+        return self.wire.route == "codex" and self.settings.auth_scope == "user"
 
     @property
     def native_history_route(self) -> NativeHistoryRoute:
@@ -173,17 +184,30 @@ class ResponsesAdapter:
     def _routing_headers(self, defaults: Mapping[str, Any] | None = None) -> dict[str, str]:
         settings = self.settings
         session = {}
+        account = None
         if self.wire.route == "codex":
             if settings.session_id:
                 session = codex_session_headers(settings.session_id)
             if (
                 defaults is None
                 and settings.has_codex_home
-                and "default_headers" not in (settings.client_params or {})
-                and (account := codex_account_id(codex_home=settings.codex_home)) is not None
+                and (self._personal_codex or "default_headers" not in (settings.client_params or {}))
             ):
-                session["ChatGPT-Account-ID"] = account
-        return settings.routing_headers(defaults=defaults, session=session)
+                account = codex_account_id(
+                    codex_home=settings.codex_home,
+                    credentials_manager=self.codex_credentials_manager,
+                )
+                if account is not None:
+                    session["ChatGPT-Account-ID"] = account
+        headers = settings.routing_headers(defaults=defaults, session=session)
+        if self._personal_codex:
+            # Authored request headers cannot route a personal request to a different account.
+            headers.pop("chatgpt-account-id", None)
+            if defaults is not None:
+                account = merge_headers(defaults).get("ChatGPT-Account-ID")
+            if account:
+                headers["chatgpt-account-id"] = account
+        return headers
 
     def _cache_route_key(self, headers: Mapping[str, str]) -> str:
         return v2_digest(
@@ -392,7 +416,8 @@ class ResponsesAdapter:
         try:
             client = await self.clients.client()
             headers = self._routing_headers(client.default_headers)
-            headers |= non_secret_routing_headers(injected, dynamic=True, tracked=headers)
+            routing_injected = without_codex_auth_headers(injected) if self._personal_codex else injected
+            headers |= non_secret_routing_headers(routing_injected, dynamic=True, tracked=headers)
             dispatched = self._cache_route_key(headers)
             cache_routing = cache_route_stamp(
                 self._cache_route_key(static),
@@ -405,6 +430,8 @@ class ResponsesAdapter:
             kwargs, replay = await asyncio.to_thread(self._request_args, request, dispatched)
             if injected:
                 kwargs["extra_headers"] = merge_headers(kwargs.get("extra_headers"), injected)
+            if self._personal_codex and (extra := without_codex_auth_headers(kwargs.pop("extra_headers", None))):
+                kwargs["extra_headers"] = extra
             accumulator = ResponsesStream(
                 provider=self.identity.provider,
                 store=request_store(self.wire, request),
@@ -421,13 +448,13 @@ class ResponsesAdapter:
                     yield event
         except sdk_failures() as error:
             home = self.settings.codex_home
-            if client is not None and home is not None and self.settings.auth_scope == "user":
+            if client is not None and home is not None and self._personal_codex:
                 await _handle_codex_rejection(
                     error,
                     client,
                     home,
-                    kwargs.get("extra_headers"),
                     refresh_login=refresh_login,
+                    credentials_manager=self.codex_credentials_manager,
                 )
             failure = self._marked(
                 provider_error(error, provider=self.identity.provider, endpoint=self.identity.endpoint),

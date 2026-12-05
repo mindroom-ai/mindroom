@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import stat
 import time
@@ -17,14 +18,17 @@ import pytest
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
+from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
+from mindroom.llm.request_context import bind_request_headers
 from mindroom.providers import registry
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.openai.codex_auth import (
     CodexAuthError,
     borrow_user_codex_key,
+    codex_account_id,
     codex_login_status,
     delete_codex_auth,
     user_codex_home,
@@ -42,6 +46,8 @@ from tests.providers.test_openai_family_wire import _completed, _responses_reply
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from mindroom.constants import RuntimePaths
+
 _ALICE = "@alice:example.org"
 _ALIAS = "@alice-bridge:example.org"
 _BOB = "@bob:example.org"
@@ -51,6 +57,13 @@ _REQUEST = ModelRequest(messages=(Message(role="user", content="Hello"),))
 
 def _payload(*, exp: int = 4102444800) -> dict[str, object]:
     return {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": exp})}}
+
+
+def _encrypted_paths(root: Path, key: bytes = b"a" * 32) -> RuntimePaths:
+    return resolve_runtime_paths(
+        storage_path=root,
+        process_env={"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(key).decode()},
+    )
 
 
 def test_scope_settings_and_admin_discovery(tmp_path: Path) -> None:
@@ -96,6 +109,68 @@ def test_user_auth_is_private_and_status_does_not_refresh(tmp_path: Path, monkey
     assert delete_codex_auth(home)
     assert not delete_codex_auth(home)
     assert not codex_login_status(codex_home=home).signed_in
+
+
+def test_encrypted_login_can_be_read_refreshed_and_conditionally_deleted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
+    home = user_codex_home(paths.storage_root, _ALICE)
+    assert not codex_login_status(codex_home=home, credentials_manager=manager).signed_in
+    assert not home.exists()
+
+    old = unsigned_jwt({"exp": 4102444800, "sub": "before-refresh"})
+    fresh = unsigned_jwt({"exp": 4102444800, "sub": "after-refresh"})
+    auth = {
+        "auth_mode": "chatgpt",
+        "tokens": {"access_token": old, "refresh_token": "old-refresh", "account_id": "acct"},
+    }
+    write_codex_auth(home, auth, credentials_manager=manager)
+    auth_path = home / "auth.json"
+    original = auth_path.read_bytes()
+    assert original.startswith(b"MINDROOM-CREDENTIALS-V1\n")
+    assert old.encode() not in original
+    assert b"old-refresh" not in original
+    assert stat.S_IMODE(auth_path.stat().st_mode) == 0o600
+    assert codex_login_status(codex_home=home, credentials_manager=manager).signed_in
+    assert codex_account_id(codex_home=home, credentials_manager=manager) == "acct"
+    assert borrow_user_codex_key(str(home), credentials_manager=manager) == (old, "acct")
+
+    refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh, "refresh_token": "new-refresh"}))
+    monkeypatch.setattr(httpx, "post", refresh)
+    assert borrow_user_codex_key(str(home), rejected_access_token=old, credentials_manager=manager) == (fresh, "acct")
+    refresh.assert_called_once()
+    updated = auth_path.read_bytes()
+    assert updated.startswith(b"MINDROOM-CREDENTIALS-V1\n")
+    assert updated != original
+    assert fresh.encode() not in updated
+    assert b"new-refresh" not in updated
+    assert not delete_codex_auth(home, rejected_access_token=old, credentials_manager=manager)
+    assert borrow_user_codex_key(str(home), credentials_manager=manager) == (fresh, "acct")
+    assert delete_codex_auth(home, rejected_access_token=fresh, credentials_manager=manager)
+    assert not auth_path.exists()
+
+
+@pytest.mark.parametrize("wrong_key", [False, True], ids=["plaintext", "wrong-key"])
+def test_unreadable_encrypted_store_fails_closed_and_can_be_reconnected(tmp_path: Path, wrong_key: bool) -> None:
+    home = user_codex_home(tmp_path, _ALICE)
+    previous_manager = get_runtime_credentials_manager(_encrypted_paths(tmp_path, b"b" * 32)) if wrong_key else None
+    write_codex_auth(home, _payload(), credentials_manager=previous_manager)
+    manager = get_runtime_credentials_manager(_encrypted_paths(tmp_path))
+    auth_path = home / "auth.json"
+    original = auth_path.read_bytes()
+    assert not codex_login_status(codex_home=home, credentials_manager=manager).signed_in
+    with pytest.raises(AuthenticationFailed, match=r"^Codex sign-in required$") as error:
+        borrow_user_codex_key(str(home), credentials_manager=manager)
+    assert error.value.code == PROVIDER_LOGIN_REQUIRED
+    assert auth_path.read_bytes() == original
+
+    write_codex_auth(home, _payload(), credentials_manager=manager)
+    assert auth_path.read_bytes().startswith(b"MINDROOM-CREDENTIALS-V1\n")
+    assert auth_path.read_bytes() != original
+    assert codex_login_status(codex_home=home, credentials_manager=manager).signed_in
 
 
 @pytest.mark.parametrize("refresh_fields", [{}, {"refresh_token": " "}], ids=["missing", "blank"])
@@ -189,6 +264,95 @@ async def test_user_scope_fails_closed_even_with_host_login(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("scope", "account_id"), [("user", "acct-user"), ("user", None), ("shared", "acct-shared")])
+@pytest.mark.parametrize("raw_request", [False, True], ids=["extra-headers", "request-params"])
+async def test_personal_codex_login_owns_authentication_and_account_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    account_id: str | None,
+    raw_request: bool,
+) -> None:
+    monkeypatch.setenv(
+        "OPENAI_CUSTOM_HEADERS",
+        "aUtHoRiZaTiOn: Bearer ambient\nCHatGPT-Account-ID: acct-ambient\nX-Ambient: kept",
+    )
+    paths = _encrypted_paths(tmp_path)
+    personal = scope == "user"
+    home = user_codex_home(tmp_path, _ALICE) if personal else tmp_path / "shared-codex"
+    manager = get_runtime_credentials_manager(paths) if personal else None
+    token = unsigned_jwt({"exp": 4102444800})
+    tokens = {"access_token": token}
+    if account_id is not None:
+        tokens["account_id"] = account_id
+    write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": tokens}, credentials_manager=manager)
+
+    authored_request = {"authorization": "Bearer wrong2", "chatgpt-account-id": "acct-wrong2", "X-Request": "kept"}
+    extra_kwargs = {
+        "auth_scope": scope,
+        "client_params": {
+            "api_key": "sk-wrong",
+            "default_headers": {
+                "Authorization": "Bearer wrong",
+                "ChatGPT-Account-ID": "acct-wrong",
+                "X-Client": "kept",
+            },
+        },
+        "default_headers": {
+            "AUTHORIZATION": "Bearer defaults",
+            "CHATGPT-ACCOUNT-ID": "acct-defaults",
+            "X-Defaults": "kept",
+        },
+        **(
+            {"request_params": {"extra_headers": authored_request}}
+            if raw_request
+            else {"extra_headers": authored_request}
+        ),
+        **({} if personal else {"codex_home": str(home)}),
+    }
+    bound = {"AuThOrIzAtIoN": "Bearer injected", "CHATGPT-ACCOUNT-ID": "acct-injected", "X-Injected": "kept"}
+    sent: list[httpx2.Headers] = []
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        sent.append(request.headers)
+        return encoded_response(_responses_reply(*_text_events("Codex answered"), _completed()))
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as http_client:
+        adapter = build_provider(
+            _CODEX.model_copy(update={"extra_kwargs": extra_kwargs}),
+            ProviderRuntime(
+                runtime_paths=paths,
+                execution_identity=build_requester_execution_identity(
+                    agent_name="agent",
+                    runtime_paths=paths,
+                    requester_id=_ALICE,
+                ),
+                codex_default_instructions="",
+                codex_requester_id=_ALICE,
+                http_client=http_client,
+            ),
+        )
+        assert isinstance(adapter, ResponsesAdapter)
+        client = await adapter.clients.client()
+        defaults = {name.casefold(): value for name, value in client.default_headers.items()}
+        assert client.api_key == (token if personal else "sk-wrong")
+        assert defaults["authorization"] == (f"Bearer {token}" if personal else "Bearer wrong")
+        assert defaults.get("chatgpt-account-id") == (account_id if personal else "acct-wrong")
+        with bind_request_headers(lambda: bound):
+            turn = await complete(adapter, _REQUEST)
+        if personal:
+            assert adapter._routing_headers().get("chatgpt-account-id") == account_id
+            assert turn.message.meta.cache_routing == adapter.cache_route_key
+
+    [headers] = sent
+    assert headers.get_list("authorization") == [f"Bearer {token}" if personal else "Bearer injected"]
+    expected_account = account_id if personal else "acct-injected"
+    assert headers.get_list("chatgpt-account-id") == ([expected_account] if expected_account else [])
+    assert headers.get("x-defaults") == ("kept" if personal else None)
+    assert headers["x-ambient"] == headers["x-client"] == headers["x-request"] == headers["x-injected"] == "kept"
+
+
+@pytest.mark.asyncio
 async def test_runtime_alias_cooldown_and_upstream_rejection_are_user_scoped(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -250,10 +414,15 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
     monkeypatch: pytest.MonkeyPatch,
     refreshed_reply: str,
 ) -> None:
-    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
+    paths = _encrypted_paths(tmp_path)
+    manager = get_runtime_credentials_manager(paths)
     home = user_codex_home(tmp_path, _ALICE)
     old, fresh, new_login = (unsigned_jwt({"exp": 4102444800, "sub": tag}) for tag in ("old", "fresh", "new"))
-    write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": {"access_token": old, "refresh_token": "saved"}})
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": old, "refresh_token": "saved"}},
+        credentials_manager=manager,
+    )
     refresh = Mock(return_value=httpx.Response(200, json={"access_token": fresh}))
     monkeypatch.setattr(httpx, "post", refresh)
     sent: list[str] = []
@@ -264,7 +433,11 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
             if refreshed_reply == "accepted":
                 return encoded_response(_responses_reply(*_text_events("Refreshed answer"), _completed()))
             if refreshed_reply == "reconnected":
-                write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": {"access_token": new_login}})
+                write_codex_auth(
+                    home,
+                    {"auth_mode": "chatgpt", "tokens": {"access_token": new_login}},
+                    credentials_manager=manager,
+                )
         return httpx.Response(401, json={"error": {"message": "Access denied"}})
 
     async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as http_client:
@@ -290,4 +463,4 @@ async def test_official_401_tries_refresh_once_before_forgetting_login(
             assert error.value.code == (PROVIDER_LOGIN_REQUIRED if refreshed_reply == "rejected" else None)
     refresh.assert_called_once()
     assert sent == [f"Bearer {old}", f"Bearer {fresh}"]
-    assert codex_login_status(codex_home=home).signed_in == (refreshed_reply != "rejected")
+    assert codex_login_status(codex_home=home, credentials_manager=manager).signed_in == (refreshed_reply != "rejected")

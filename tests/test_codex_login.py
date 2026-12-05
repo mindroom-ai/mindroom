@@ -10,14 +10,18 @@ import stat
 import sys
 from pathlib import Path
 from threading import Event
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 
+from mindroom.constants import resolve_runtime_paths
 from mindroom.providers.openai import codex_login
 from mindroom.providers.openai.codex_auth import CodexLoginStatus, codex_login_status, user_codex_home, write_codex_auth
 from mindroom.providers.openai.codex_login import CodexLoginManager, CodexLoginUnavailableError
 from mindroom.providers.pipeline import fallback
+
+if TYPE_CHECKING:
+    from mindroom.credentials.manager import CredentialsManager
 
 _USER = "@alice:example.org"
 _OTHER = "@bob:example.org"
@@ -35,6 +39,8 @@ def fake_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
 import json, os, pathlib, stat, sys, time
 assert sys.argv[1:] == ['app-server', '--listen', 'stdio://', '-c', 'cli_auth_credentials_store="file"']
 assert 'MINDROOM_TEST_UNPASSED' not in os.environ
+assert os.environ['HTTPS_PROXY'] == 'http://proxy.example.org:8443'
+assert os.environ['NO_PROXY'] == 'localhost,127.0.0.1'
 home = pathlib.Path(os.environ['CODEX_HOME'])
 assert home == pathlib.Path.cwd() == pathlib.Path(os.environ['HOME'])
 assert stat.S_IMODE(home.stat().st_mode) == 0o700
@@ -64,6 +70,8 @@ while True:
     )
     cli.chmod(0o700)
     monkeypatch.setenv("MINDROOM_TEST_UNPASSED", "secret fixture value")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.org:8443")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
     monkeypatch.setenv("PATH", str(tmp_path))
     return ready, complete
 
@@ -85,6 +93,7 @@ async def test_login_lifecycle(
 ) -> None:
     ready, finish = fake_cli
     manager = CodexLoginManager()
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
     home = user_codex_home(tmp_path, _USER)
     write_codex_auth(home, _ORIGINAL)
     alice_key, bob_key = (f"model:codex:user:{user_codex_home(tmp_path, owner).name}" for owner in (_USER, _OTHER))
@@ -95,23 +104,23 @@ async def test_login_lifecycle(
     start = manager.start_login
     try:
         first, second = await asyncio.gather(
-            start(tmp_path, _USER),
-            start(tmp_path, _USER),
+            start(paths, _USER),
+            start(paths, _USER),
         )
         assert first is second
         assert (first.login_id, first.user_code) == ("login-1", "TEST-CODE")
-        other_status, other_challenge = await manager.snapshot(tmp_path, _OTHER)
+        other_status, other_challenge = await manager.snapshot(paths, _OTHER)
         assert not other_status.signed_in
         assert other_challenge is None
         if outcome in {"completed", "failed"}:
             finish.write_text("ok" if outcome == "completed" else "fail", encoding="utf-8")
         elif outcome == "canceled":
-            await manager.cancel_login(tmp_path, _USER)
+            await manager.cancel_login(paths, _USER)
         elif outcome == "shutdown":
             await manager.close_all()
         async with asyncio.timeout(5):
             while True:
-                status, current = await manager.snapshot(tmp_path, _USER)
+                status, current = await manager.snapshot(paths, _USER)
                 if current is None or current.status != "pending":
                     break
                 await asyncio.sleep(0.01)
@@ -128,7 +137,7 @@ async def test_login_lifecycle(
             assert "TEST-CODE" not in (current.error or "")
         assert (alice_key in fallback._COOLDOWN_UNTIL) == (outcome != "completed")
         assert bob_key in fallback._COOLDOWN_UNTIL
-        assert await manager.disconnect(tmp_path, _USER)
+        assert await manager.disconnect(paths, _USER)
         assert not auth_file.exists()
         assert alice_key not in fallback._COOLDOWN_UNTIL
     finally:
@@ -142,17 +151,18 @@ async def test_login_capacity_missing_cli_and_disconnect_pending(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager = CodexLoginManager()
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
     monkeypatch.setattr(codex_login, "_MAX_ACTIVE_LOGINS", 1)
     try:
-        await manager.start_login(tmp_path, _USER)
+        await manager.start_login(paths, _USER)
         with pytest.raises(CodexLoginUnavailableError, match="Too many Codex sign-ins"):
-            await manager.start_login(tmp_path, _OTHER)
-        assert not await manager.disconnect(tmp_path, _USER)
+            await manager.start_login(paths, _OTHER)
+        assert not await manager.disconnect(paths, _USER)
         _reaped(fake_cli[0])
         monkeypatch.setenv("PATH", str(tmp_path / "not-installed"))
         assert not manager.cli_available()
         with pytest.raises(CodexLoginUnavailableError, match="Codex CLI is not installed"):
-            await manager.start_login(tmp_path, _OTHER)
+            await manager.start_login(paths, _OTHER)
     finally:
         await manager.close_all()
 
@@ -164,26 +174,27 @@ async def test_snapshot_never_pairs_completion_with_a_prepublication_credential_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager = CodexLoginManager()
+    paths = resolve_runtime_paths(storage_path=tmp_path, process_env={})
     started, release = Event(), Event()
 
-    def read(*, codex_home: Path) -> CodexLoginStatus:
-        status = codex_login_status(codex_home=codex_home)
+    def read(*, codex_home: Path, credentials_manager: CredentialsManager) -> CodexLoginStatus:
+        status = codex_login_status(codex_home=codex_home, credentials_manager=credentials_manager)
         if not started.is_set():
             started.set()
             assert release.wait(5)
         return status
 
     monkeypatch.setattr(codex_login, "codex_login_status", read)
-    await manager.start_login(tmp_path, _USER)
+    await manager.start_login(paths, _USER)
     try:
         async with asyncio.TaskGroup() as tasks:
-            stale = tasks.create_task(manager.snapshot(tmp_path, _USER))
+            stale = tasks.create_task(manager.snapshot(paths, _USER))
             try:
                 assert await asyncio.to_thread(started.wait, 5)
                 fake_cli[1].write_text("ok", encoding="utf-8")
                 async with asyncio.timeout(5):
                     while True:
-                        _, challenge = await manager.snapshot(tmp_path, _USER)
+                        _, challenge = await manager.snapshot(paths, _USER)
                         if challenge is not None and challenge.status == "completed":
                             break
                         await asyncio.sleep(0.01)

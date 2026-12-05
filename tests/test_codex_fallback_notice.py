@@ -35,7 +35,7 @@ from mindroom.providers.pipeline.wrapped import WrappedProvider
 from mindroom.reply_lifecycle import SpanOutcome
 from mindroom.response_sources import Owned
 from mindroom.runtime_shutdown import CONFIG_RELOAD_SHUTDOWN, ShutdownBudget
-from mindroom.turn_origin import TurnIntent
+from mindroom.turn_origin import TurnIntent, classify_turn_origin
 from tests.bot_helpers import (
     _configured_team_test_config,
     _configured_team_user,
@@ -122,7 +122,7 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
     paths = runner.deps.runtime_paths
     assert bot.client is not None
     unique_room_send_responses(bot.client)
-    install_model_providers(monkeypatch, {"default": _model(login_required_error(), turns=6)})
+    install_model_providers(monkeypatch, {"default": _model(login_required_error(), turns=7)})
     with patch_response_runner_module(
         typing_indicator=_noop_typing_indicator,
         should_use_streaming=AsyncMock(return_value=streaming),
@@ -130,7 +130,7 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
             return_value=ParticipationDecision(action="respond", reason="approved fixture"),
         ),
     ):
-        for index in range(6):
+        for index in range(7):
             event_id = f"$event-{index}"
             request = _plain_request(_target(reply_to_event_id=event_id), source_event_id=event_id)
             if index == 0:
@@ -143,12 +143,36 @@ async def test_visible_human_reply_posts_notice_once_until_reset(
                 request = replace(request, response_envelope=replace(envelope, origin=origin))
             if index == 2:
                 request = replace(request, participation=ParticipationConfig())
-            if index == 5:
+            if index == 3:
+                envelope = request.response_envelope
+                origin = classify_turn_origin(
+                    transport_sender_id="@router:localhost",
+                    requester_id=request.user_id,
+                    sender_entity_name="router",
+                    requester_entity_name=None,
+                    source_kind=envelope.origin.source_kind,
+                    original_sender=request.user_id,
+                    trusted_user_relay=True,
+                    routed=True,
+                    automation_origin="scheduled_task",
+                )
+                assert origin.intent is TurnIntent.ROUTER_HANDOFF
+                assert origin.may_answer_interactive_prompt
+                assert not request.quiet
+                request = replace(request, response_envelope=replace(envelope, origin=origin))
+            if index == 6:
                 reset_disconnected_notice(paths.storage_root, "@user:localhost", "codex")
+            sent_before = len(bot.client.room_send.await_args_list)
             await runner.generate_response(request)
             assert await wait_for_background_tasks(2)
+            if index == 3:
+                assert any(
+                    "The fallback answered." in call.kwargs["content"]["body"]
+                    for call in bot.client.room_send.await_args_list[sent_before:]
+                )
             notices = _notices(bot.client)
-            assert len(notices) == (0, 0, 0, 1, 1, 2)[index]
+            assert len(notices) == (0, 0, 0, 0, 1, 1, 2)[index]
+            assert disconnected_notice_sent(paths.storage_root, "@user:localhost", "codex") == (index >= 4)
     assert all("I used backup for this reply" in notice for notice in notices)
 
 
