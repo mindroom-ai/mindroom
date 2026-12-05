@@ -306,9 +306,10 @@ class FakeProvider:
         element_index: int,
         value: str,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one semantic value change."""
-        del allow_value_change
+        del allow_value_change, is_interrupted
         self.calls.append(("set_value", (app_id, state_id, element_index, value)))
 
     def scroll_element(
@@ -348,9 +349,10 @@ class FakeProvider:
         start: int | None = None,
         end: int | None = None,
         allow_value_change: bool = False,
+        is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
         """Record one semantic text selection."""
-        del allow_value_change
+        del allow_value_change, is_interrupted
         self.calls.append(("select_text", (app_id, state_id, element_index, text, start, end)))
 
     def paste(
