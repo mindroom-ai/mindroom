@@ -538,7 +538,16 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
         await release.wait()
 
     route, route_websocket = AsyncMock(), AsyncMock(side_effect=install_websocket_route)
-    page = cast("Page", Mock(route=route, route_web_socket=route_websocket))
+    page = cast(
+        "Page",
+        Mock(
+            route=route,
+            route_web_socket=route_websocket,
+            add_init_script=AsyncMock(),
+            frames=[],
+            context=Mock(new_cdp_session=AsyncMock(return_value=Mock(send=AsyncMock(), detach=AsyncMock()))),
+        ),
+    )
     provider = _LocalPlaywrightDesktopBrowser(mode="extension", output_dir=tmp_path)
 
     async def join_installation() -> None:
@@ -565,18 +574,34 @@ async def test_page_guard_callers_share_inflight_installation(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(tmp_path: Path) -> None:
+async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A v1.2 popup attach installs both network guards without a browser action targeting the popup."""
     server_hits: list[bytes] = []
     server = await asyncio.start_server(_make_loopback_http_ws_handler(server_hits), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     base_url = f"http://127.0.0.1:{port}"
-    async with server, extension_e2e_harness(tmp_path, allow_private_networks=False) as (_hub, sim, provider):
+    # The popup itself must land on an allowed destination, or MindRoom blanks it once adopted.
+    _patch_fake_dns(monkeypatch, {"public-popup.example.test": "93.184.216.34"})
+    async with (
+        server,
+        extension_e2e_harness(
+            tmp_path,
+            allow_private_networks=False,
+            extra_chromium_args=(
+                "--no-proxy-server",
+                "--host-resolver-rules=MAP public-popup.example.test 127.0.0.1",
+                f"--unsafely-treat-insecure-origin-as-secure=http://public-popup.example.test:{port}",
+            ),
+        ) as (_hub, sim, provider),
+    ):
         await provider.execute("start", {})
         context = await provider._primary_context()
         opener = await context.new_page()
         [opener_tab_id] = sim.attached_tab_ids
-        popup_url = f"{base_url}/popup"
+        popup_url = f"http://public-popup.example.test:{port}/popup"
         async with context.expect_page() as popup_info:
             await opener.evaluate("url => { window.open(url); }", popup_url)
             await sim.attach_agent_popup(opener_tab_id, popup_url)
@@ -585,7 +610,17 @@ async def test_extension_e2e_guards_new_agent_popup_without_targeting_it(tmp_pat
         await wait_for_condition(lambda: popup in provider.owned_pages)
         await wait_for_condition(lambda: not provider._background_tasks)
 
-        # Probe from the page, bypassing action dispatch; same-origin requests isolate the MindRoom guards.
+        assert popup.url == popup_url
+        # Adoption also blocks workers in the popup's already loaded document.
+        assert await popup.evaluate(
+            """async () => {
+                let registered = "resolved";
+                try { await navigator.serviceWorker.register("/sw.js"); } catch (err) { registered = err.name; }
+                return {registered, sharedWorker: typeof SharedWorker};
+            }""",
+        ) == {"registered": "SecurityError", "sharedWorker": "undefined"}
+        # Probe from the page, bypassing action dispatch. The loopback server allows CORS, so only a MindRoom
+        # guard stops these cross-origin requests.
         assert (await _probe_page_fetch(popup, f"{base_url}/probe")).startswith("blocked:")
         assert await _probe_page_websocket(popup, f"ws://127.0.0.1:{port}/ws") == {
             "event": "close",
