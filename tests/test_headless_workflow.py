@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, closing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 import nio
@@ -48,7 +49,7 @@ from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 from mindroom.turn_restrictions import AUTOMATION_WRITE_CAPABILITY, SLACK_WRITE_CAPABILITY, TurnRestrictions
 from mindroom.workflow_runs.engine import WorkflowEngine
 from mindroom.workflow_runs.limits import WorkflowLimits
-from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState
+from mindroom.workflow_runs.models import TERMINAL_RUN_STATES, WorkflowRunState, new_workflow_run_id
 from mindroom.workflow_runs.start import reserve_workflow
 from mindroom.workflow_runs.store import WorkflowRunStore, WorkflowRunStoreError
 from tests.conftest import install_model_providers
@@ -726,6 +727,57 @@ async def test_reconciliation_error_is_reported_directly(
             source="import time\ndef main(args): time.sleep(60)",
             max_wall_seconds=10,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["start", "resume"])
+async def test_inline_workflow_does_not_recover_another_conversations_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Even the same agent and requester cannot recover a foreign session's intent through a tool call."""
+    config = _config("workflow")
+    source = "def main(args): return 'initial'"
+    completed = await run_workflow(config, agent="coder", storage=tmp_path, source=source)
+    assert completed.state is WorkflowRunState.COMPLETED
+    directory = tmp_path / "control_state" / "workflow_runs"
+    with closing(WorkflowRunStore(directory / "workflow_runs.sqlite3")) as store:
+        owned = store.get_run(completed.run_id)
+        foreign_session = f"headless:{uuid4().hex}"
+        stale_owner = f"inline:{uuid4().hex}"
+        # Simulate a crash after reserving in the other conversation, before the first script attempt.
+        abandoned, _ = store.reserve_run(
+            replace(
+                owned,
+                run_id=new_workflow_run_id(),
+                room_id=foreign_session,
+                execution_identity=owned.execution_identity | {"session_id": foreign_session},
+                state=WorkflowRunState.STARTING,
+                owner=stale_owner,
+                origin_job_id=stale_owner,
+                attempt=0,
+                epoch=0,
+                script_run_id=None,
+                result=None,
+                finished_at=None,
+            ),
+        )
+        lock = directory / "locks" / f"{stale_owner}.lock"
+        lock.touch(mode=0o600)
+        arguments = {"source": "def main(args): return 42"}
+        if action == "resume":
+            arguments["run_id"] = owned.run_id
+        model = ScriptedModel([calls(tool_call("workflow_write", action, action=action, **arguments)), answer("Done")])
+        install_model_providers(monkeypatch, {"default": model})
+        async with HeadlessSession(config, agent="coder", storage=tmp_path, session_id=owned.room_id) as session:
+            assert (await session.send("Run a workflow")).text == "Done"
+        report = json.loads(_last_tool_result(model.requests[-1]))
+        assert report["status"] == "completed"
+        assert report["report"] == 42
+        assert (report["run_id"] == owned.run_id) == (action == "resume")
+        assert store.get_run(abandoned.run_id) == abandoned
+        assert lock.is_file()
 
 
 async def _restarted_workflow_action(
