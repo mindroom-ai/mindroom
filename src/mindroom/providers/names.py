@@ -3,6 +3,7 @@
 __all__ = [
     "PROVIDER_ROUTES",
     "ROUTE_PROVIDERS",
+    "display_provider_name",
     "is_openrouter_gemini_model",
     "normalized_provider_name",
     "provider_route",
@@ -51,6 +52,12 @@ def provider_route(provider: str) -> str:
     """
     canonical = normalized_provider_name(provider)
     return _PROVIDER_ALIASES.get(canonical, canonical)
+
+
+def display_provider_name(provider: str | None) -> str | None:
+    """Return a provider's display name, preserving the spelling of unknown providers."""
+    stripped = (provider or "").strip()
+    return ROUTE_PROVIDERS.get(provider_route(stripped), stripped) if stripped else None
 
 
 def is_openrouter_gemini_model(model: str) -> bool:

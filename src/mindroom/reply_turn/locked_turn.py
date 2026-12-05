@@ -604,7 +604,7 @@ class LockedTurns:
             requester = canonical_human_requester_id(request.user_id, config, paths)
             if requester is None or disconnected_notice_sent(paths.storage_root, requester, notice.provider):
                 return
-            label, _ = model_error_labels(model_payload(config, notice.fallback_model))
+            label, provider = model_error_labels(model_payload(config, notice.fallback_model))
             async with asyncio.timeout(5):
                 event_id = await self.deps.delivery_gateway.send_text(
                     SendTextRequest(
@@ -613,6 +613,7 @@ class LockedTurns:
                             notice,
                             fallback_label=label or notice.fallback_model,
                             connections_url=connections_model_accounts_url(paths),
+                            fallback_provider=provider,
                         ),
                         provenance=UNRESTRICTED_OUTPUT,
                         skip_mentions=True,

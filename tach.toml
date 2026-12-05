@@ -10844,7 +10844,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.providers.login_notices"
-depends_on = ["mindroom.origins"]
+depends_on = ["mindroom.origins", "mindroom.providers.names"]
 
 [[modules]]
 path = "mindroom.providers.pipeline"

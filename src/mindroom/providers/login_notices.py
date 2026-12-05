@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from mindroom.origins import configured_public_url
+from mindroom.providers.names import display_provider_name
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -72,8 +73,12 @@ def format_fallback_login_notice(
     *,
     fallback_label: str,
     connections_url: str | None,
+    fallback_provider: str | None = None,
 ) -> str:
     """Explain which model answered and how to connect the original provider."""
+    fallback_provider_name = display_provider_name(fallback_provider)
+    if fallback_provider_name and fallback_provider_name.casefold() not in fallback_label.casefold():
+        fallback_label = f"{fallback_label} ({fallback_provider_name})"
     provider = notice.provider.title()
     connect = (
         f"[Connect {provider}]({connections_url}) for future replies."
