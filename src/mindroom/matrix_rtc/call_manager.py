@@ -2137,6 +2137,7 @@ class CallManager:
                     event_id is not None
                     and origin.thread_id is None
                     and not self._shutting_down
+                    and self._is_accepting_work()
                     and self._retitle_thread is not None
                     and self._config.get_entity_thread_mode(
                         self._agent_name,

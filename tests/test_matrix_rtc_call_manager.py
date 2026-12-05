@@ -4097,7 +4097,10 @@ async def _talk_then_hang_up(manager: CallManager, client: AsyncMock, bridge: Fa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["threaded", "room-level", "room-mode", "send-failed", "shutdown"])
+@pytest.mark.parametrize(
+    "case",
+    ["threaded", "room-level", "room-mode", "send-failed", "shutdown", "not-accepting-work"],
+)
 async def test_call_stop_posts_transcript_to_validated_origin(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4123,15 +4126,26 @@ async def test_call_stop_posts_transcript_to_validated_origin(
         config.agents["helper"].room_thread_modes[origin.room_id] = "room"
     bridge = FakeBridge()
     retitle_thread = MagicMock()
+    accepting_work = True
     manager = _manager(
         client,
         bridge,
         tmp_path,
         config=config,
         tool_support=_origin_tool_support(),
+        is_accepting_work=lambda: accepting_work,
         retitle_thread=retitle_thread,
     )
     await _deliver(manager, manager.on_room_event(_room(), _member_unknown_event()))
+
+    if case == "not-accepting-work":
+
+        async def finish_send_during_drain(**_: object) -> str:
+            nonlocal accepting_work
+            accepting_work = False
+            return "$posted"
+
+        post.side_effect = finish_send_during_drain
 
     if case == "shutdown":
 
