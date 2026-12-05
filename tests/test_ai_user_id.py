@@ -68,7 +68,7 @@ from mindroom.llm.message_meta import MessageMeta, ModelProvenance
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import TextDelta, TurnCompleted, UsageReported
 from mindroom.llm.runs import RunRecord, RunRequirement, RunStatus, ToolExecution
-from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts
+from mindroom.llm.usage import MessageMetrics, ModelMetrics, RunMetrics, TokenCounts, team_run_usage
 from mindroom.media_inputs import MediaInputs
 from mindroom.memory.functions import MemoryPromptParts
 from mindroom.message_target import MessageTarget
@@ -661,6 +661,32 @@ def test_ai_run_metadata_splits_uncached_input_per_model() -> None:
     assert metadata[AI_RUN_METADATA_KEY]["usage"]["uncached_input_tokens"] == 600 + 110
 
 
+def test_ai_run_metadata_publishes_throughput_for_timed_legs_only() -> None:
+    """The numerator and denominator use the same requests across a team and prior attempts."""
+    leader = RunMetrics(tokens=TokenCounts(output_tokens=100), duration=3.0)
+    member = RunMetrics(tokens=TokenCounts(output_tokens=10), decode_duration=0.25, decode_output_tokens=10)
+    prior = RunMetrics(tokens=TokenCounts(output_tokens=21), decode_duration=0.5, decode_output_tokens=21)
+    team = team_run_usage(leader, [member])
+
+    metadata = build_ai_run_metadata_content(
+        prices={},
+        config=_metadata_config("openai", "test-model"),
+        model_name="default",
+        run_id="run-1",
+        session_id="session-1",
+        status=RunStatus.completed,
+        model="test-model",
+        model_provider="OpenAI",
+        tool_count=0,
+        metrics=team,
+        prior_usage=[prior],
+    )
+
+    usage = metadata[AI_RUN_METADATA_KEY]["usage"]
+    assert usage["output_tokens"] == 131
+    assert usage["output_tokens_per_second"] == "41.3333333333"
+
+
 def test_ai_run_metadata_splits_uncached_input_from_streamed_counters() -> None:
     """Without per-model details the run's own model decides how cache reads are counted."""
     metadata = build_ai_run_metadata_content(
@@ -676,7 +702,9 @@ def test_ai_run_metadata_splits_uncached_input_from_streamed_counters() -> None:
         metrics=RunMetrics(tokens=TokenCounts(input_tokens=1_674, cache_read_tokens=1_408, output_tokens=31)),
     )
 
-    assert metadata[AI_RUN_METADATA_KEY]["usage"]["uncached_input_tokens"] == 266
+    usage = metadata[AI_RUN_METADATA_KEY]["usage"]
+    assert usage["uncached_input_tokens"] == 266
+    assert "output_tokens_per_second" not in usage
 
 
 def test_ai_run_metadata_counts_a_configured_vertex_claude_models_cache_writes_as_new_input() -> None:

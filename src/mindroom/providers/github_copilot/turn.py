@@ -85,6 +85,8 @@ class _Turn:
     unoffered_batch: bool = False
     usage: MessageMetrics | None = None
     finish_reason: str | None = None
+    message_ids: set[str] = field(default_factory=set)
+    decode_unreliable: bool = False
 
     def announce(self, data: AssistantMessageData) -> None:
         requests = data.tool_requests or ()
@@ -152,6 +154,8 @@ class _Turn:
 
     def read(self, event: SessionEvent) -> StreamEvent:
         data = event.data
+        if isinstance(data, AssistantMessageData | AssistantMessageDeltaData):
+            self.message_ids.add(data.message_id)
         match data:
             case SessionErrorData():
                 raise classify_copilot_error(
@@ -165,12 +169,14 @@ class _Turn:
                     dlp_block=data.dlp_block is not None,
                 )
             case AssistantUsageData():
+                self.decode_unreliable |= self.usage is not None
                 return self.measure(data)
             case ExternalToolRequestedData():
                 self.external_request(data)
             case AssistantMessageData():
                 self.announce(data)
                 if chunk := self.text.add(data.message_id, data.content, complete=True):
+                    self.decode_unreliable = True
                     return TextDelta(chunk)
             case AssistantMessageDeltaData() if chunk := self.text.add(data.message_id, data.delta_content):
                 return TextDelta(chunk)
@@ -237,6 +243,7 @@ async def read_step(session: LiveSession, identity: ModelIdentity, timer: TurnTi
     session.answer = answer_of(content, calls)
     for call in calls:
         yield timer.output(ToolCallReady(call))
+    timer.decode_unreliable |= turn.decode_unreliable or len(turn.message_ids) > 1
     stop = (
         "tool_use"
         if calls

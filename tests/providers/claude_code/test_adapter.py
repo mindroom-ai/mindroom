@@ -11,7 +11,10 @@ import signal
 import stat
 import sys
 import threading
+import time
 from dataclasses import replace
+from itertools import count
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -1747,12 +1750,23 @@ async def test_a_preflight_closes_only_the_process_it_started(tmp_path: Path) ->
 # --- usage ------------------------------------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def quarter_second_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = count(time.monotonic() + 1.0, 0.25)
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+
+
 def _ledger(**counters: int) -> dict[str, int]:
     """Return one model's entry in the ledger a result carries."""
     return {"inputTokens": 0, "cacheCreationInputTokens": 0, "cacheReadInputTokens": 0, "outputTokens": 0, **counters}
 
 
-async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("quarter_second_chunks")
+@pytest.mark.parametrize("extra_output", [0, 3], ids=["input-only", "untimed-output"])
+async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(
+    tmp_path: Path,
+    extra_output: int,
+) -> None:
     message = {"input_tokens": 3, "cache_creation_input_tokens": 40, "cache_read_input_tokens": 200, "output_tokens": 9}
     # Claude Code also asked another model something for itself, which no model message of the turn shows.
     ledger = {
@@ -1762,7 +1776,7 @@ async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(tmp_path
             cacheReadInputTokens=200,
             outputTokens=9,
         ),
-        "claude-invented-small": _ledger(inputTokens=7, outputTokens=3),
+        "claude-invented-small": _ledger(inputTokens=7, outputTokens=extra_output),
     }
     cli = fake_cli(tmp_path, {"turns": [[{"text": "Hello.", "usage": message}, {"result": {"modelUsage": ledger}}]]})
 
@@ -1773,10 +1787,13 @@ async def test_what_a_turn_used_beyond_its_model_messages_is_added_once(tmp_path
         10,
         40,
         200,
-        12,
+        9 + extra_output,
     )
     # The context the answer held is still that of its model message.
     assert answer.usage.context.input_tokens == 3
+    assert (answer.usage.decode_duration, answer.usage.decode_output_tokens) == (
+        (None, 0) if extra_output else (0.25, 9)
+    )
 
 
 async def test_what_a_later_turn_used_is_what_the_ledger_of_its_process_grew_by(tmp_path: Path) -> None:
@@ -1793,6 +1810,30 @@ async def test_what_a_later_turn_used_is_what_the_ledger_of_its_process_grew_by(
     assert (first.usage.tokens.input_tokens, second.usage.tokens.input_tokens) == (3, 10)
     assert (first.usage.tokens.output_tokens, second.usage.tokens.output_tokens) == (5, 5)
     assert len(cli.events("spawn")) == 1
+
+
+@pytest.mark.usefixtures("quarter_second_chunks")
+@pytest.mark.parametrize(
+    ("steps", "count"),
+    [
+        (text_turn("Hello."), 5),
+        (text_turn("Hello.", thinking="A plan."), 0),
+        (text_turn("Hello.") + text_turn("Again."), 0),
+        (text_turn("Hello.", complete_only=True) + text_turn("Again.", complete_only=True), 0),
+    ],
+    ids=["one-stream", "thinking", "multiple-streams", "complete-only"],
+)
+async def test_claude_code_only_times_one_streamed_text_message(
+    tmp_path: Path,
+    steps: list[dict[str, Any]],
+    count: int,
+) -> None:
+    cli = fake_cli(tmp_path, {"turns": [steps]})
+
+    answer = await complete(cli.provider(), ModelRequest(messages=[user("Hi")]))
+
+    assert answer.usage.tokens.output_tokens == 5 * len(steps)
+    assert (answer.usage.decode_duration, answer.usage.decode_output_tokens) == (0.25 if count else None, count)
 
 
 async def test_a_plan_limit_reported_while_the_process_rested_still_gives_its_reset_time(tmp_path: Path) -> None:

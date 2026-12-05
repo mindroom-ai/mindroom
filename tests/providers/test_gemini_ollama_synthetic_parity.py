@@ -107,8 +107,8 @@ async def test_stream_events_match_the_finished_message(
     partial = [comparable_metrics(report.usage) for report in reports if not report.final]
     assert len(partial) == _chunks_reporting_usage(golden)
     assert partial[-1:] in ([], [comparable_metrics(final[0])])
-    # Every chunk carries output, usage, or a hosted tool's start, so none shows up as bare provider activity.
-    assert not [event for event in result.events if isinstance(event, StreamProgress) and not event.commits]
+    # Every chunk carries output, usage, or hosted work, so none shows up as bare provider activity.
+    assert not [event for event in result.events if isinstance(event, StreamProgress) and not event.hosted_tool]
 
 
 # ---------------------------------------------------------------------------

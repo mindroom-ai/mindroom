@@ -26,6 +26,7 @@ from mindroom.llm.errors import (
 from mindroom.llm.provider import ModelIdentity, ToolCallReady, TurnCompleted
 from mindroom.providers.assistant_turn import TurnTimer
 from mindroom.providers.github_copilot.turn import read_step
+from tests.providers.bare_adapter import completed, patch_turn_clock
 
 if TYPE_CHECKING:
     from mindroom.llm.provider import StreamEvent
@@ -63,6 +64,30 @@ async def _handoff(*events: SessionEvent) -> list[StreamEvent]:
     session = SimpleNamespace(queue=queue, names={"search": "search"}, provider=_IDENTITY.provider)
     async with asyncio.timeout(1):
         return [event async for event in read_step(session, _IDENTITY, TurnTimer())]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["snapshot", "second-message", "second-usage"])
+async def test_unstreamed_or_multi_message_copilot_output_does_not_publish_decode(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 0.25, 1)
+    first = _event("assistant.message_delta", messageId="one", deltaContent="Hello")
+    last_id = "two" if source == "second-message" else "one"
+    last = (
+        _event("assistant.message", messageId="one", content="Hello there.")
+        if source == "snapshot"
+        else _event("assistant.message_delta", messageId=last_id, deltaContent=" there.")
+    )
+    usage = _event("assistant.usage", model="test-model", outputTokens=20, finishReason="stop")
+    reports = [usage, usage] if source == "second-usage" else [usage]
+
+    events = await _handoff(first, last, *reports, _event("session.idle"))
+
+    metrics = completed(events).message.metrics
+    assert metrics.tokens.output_tokens == 20 * len(reports)
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == (None, 0)
 
 
 @pytest.mark.asyncio

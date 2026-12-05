@@ -83,7 +83,7 @@ _UUID4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
 GENERATED_ID = "<uuid4>"
 # A request as an httpx or an httpx2 client sent it; both packages give it the same fields.
 type SentRequest = httpx.Request | httpx2.Request
-_TIMING_METRIC_KEYS = ("duration", "time_to_first_token")
+_TIMING_METRIC_KEYS = ("duration", "time_to_first_token", "decode_duration", "decode_output_tokens")
 # Every golden input key the harness turns into the owned request; a new key fails loudly instead of silently.
 _HANDLED_INPUT_KEYS = frozenset(
     {
@@ -464,7 +464,7 @@ def regenerated_golden(golden: dict[str, Any], replay: Replay) -> dict[str, Any]
 
 
 def comparable_metrics(metrics: Any) -> dict[str, Any]:  # noqa: ANN401 - MessageMetrics
-    """Return a usage report without the wall-clock timings the goldens drop."""
+    """Return a usage report without the timing metrics the goldens drop."""
     values = metrics.to_dict()
     for key in _TIMING_METRIC_KEYS:
         values.pop(key, None)

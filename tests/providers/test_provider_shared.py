@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import httpx
@@ -567,6 +567,8 @@ def test_a_turn_is_timed_from_its_first_output(output: TextDelta | ReasoningDelt
     assert list(timer.chunk([output])) == [output]
     first_output_at = timer.first_output_at
     assert first_output_at is not None
+    if isinstance(output, ToolCallReady):
+        assert (timer.first_decode_at, timer.last_decode_at, timer.decode_chunks) == (None, None, 0)
     assert timer.output(TextDelta("more")) == TextDelta("more")
     message = Message(role="assistant", content="Hi")
     stamp_finished_turn(message, ModelIdentity(id="m", provider="P"), timer)
@@ -576,6 +578,104 @@ def test_a_turn_is_timed_from_its_first_output(output: TextDelta | ReasoningDelt
     assert 0 <= message.metrics.time_to_first_token <= message.metrics.duration <= time.monotonic() - timer.started
     assert message.provider_data is None
     assert message.meta.model == ModelProvenance("m", "P")
+
+
+@pytest.mark.parametrize("empty", [TextDelta(""), ReasoningDelta("")], ids=["text", "reasoning"])
+def test_empty_deltas_are_not_timed_output(empty: TextDelta | ReasoningDelta) -> None:
+    """An empty delta is passed through but cannot start TTFT or contribute a decode chunk."""
+    timer = TurnTimer()
+
+    assert list(timer.chunk([empty])) == [empty]
+    assert (timer.first_output_at, timer.first_decode_at, timer.last_decode_at) == (None, None, None)
+    assert timer.decode_chunks == 0
+    assert not timer.saw_reasoning
+
+
+@pytest.mark.parametrize(
+    ("first", "span", "reasoning_tokens", "decode_tokens"),
+    [
+        (TextDelta("Hi"), 0.125, 0, 10),
+        (TextDelta("Hi"), None, 0, 0),
+        (TextDelta("Hi"), 0.01, 0, 0),
+        (ToolCallReady(_CALL), None, 0, 0),
+        (TextDelta("Hi"), 0.125, 6, 4),
+        (ReasoningDelta("Plan"), 0.125, 6, 10),
+        (TextDelta("Hi"), 0.125, 9, 0),
+    ],
+    ids=["text", "single", "burst", "tool-call-only", "hidden-reasoning", "streamed-reasoning", "one-visible-token"],
+)
+def test_decode_only_times_measurable_output(
+    first: TextDelta | ReasoningDelta | ToolCallReady,
+    span: float | None,
+    reasoning_tokens: int,
+    decode_tokens: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timing covers only the output window, and the numerator excludes reasoning not in that window."""
+    clock = iter((0.5, 2.0) if span is None else (0.5, 0.5 + span, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0)
+    metrics = MessageMetrics(tokens=TokenCounts(output_tokens=10, reasoning_tokens=reasoning_tokens))
+
+    timer.output(first)
+    if span is not None:
+        timer.output(TextDelta(" there"))
+    timer.output(UsageReported(metrics))
+    stamp_finished_turn(Message(role="assistant", metrics=metrics), ModelIdentity(id="m", provider="P"), timer)
+
+    assert (metrics.time_to_first_token, metrics.duration) == (0.5, 2.0)
+    assert metrics.decode_duration == (span if decode_tokens else None)
+    assert metrics.decode_output_tokens == decode_tokens
+
+
+@pytest.mark.parametrize("native", [None, 0.125], ids=["fallback", "native"])
+def test_audio_tokens_need_native_decode_timing(monkeypatch: pytest.MonkeyPatch, native: float | None) -> None:
+    """A text stream's measured span does not account for billed audio output tokens."""
+    clock = iter((0.5, 0.75, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0, native_decode_duration=native)
+    timer.output(TextDelta("Hi"))
+    timer.output(TextDelta(" there"))
+    metrics = MessageMetrics(tokens=TokenCounts(output_tokens=10, audio_output_tokens=6))
+
+    stamp_finished_turn(Message(role="assistant", metrics=metrics), ModelIdentity(id="m", provider="P"), timer)
+
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == (native, 10 if native is not None else 0)
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-chunk", "two-chunks"])
+def test_decode_counts_chunks_not_output_events(monkeypatch: pytest.MonkeyPatch, *, split: bool) -> None:
+    """Reasoning and text from the same chunk count as one sample."""
+    clock = iter((0.5, 0.75, 2.0) if split else (0.5, 2.0))
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=clock.__next__))
+    timer = TurnTimer(started=0.0)
+    events = [ReasoningDelta("Plan."), TextDelta("Hi.")]
+    chunks = [[event] for event in events] if split else [events]
+
+    assert [event for chunk in chunks for event in timer.chunk(chunk)] == events
+    assert timer.decode_chunks == len(chunks)
+    message = Message(role="assistant", metrics=MessageMetrics(tokens=TokenCounts(output_tokens=5)))
+    stamp_finished_turn(message, ModelIdentity(id="m", provider="P"), timer)
+
+    assert (timer.first_decode_at, timer.last_decode_at, timer.saw_reasoning) == (0.5, 0.75 if split else 0.5, True)
+    metrics = message.metrics
+    assert metrics.time_to_first_token == 0.5
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == ((0.25, 5) if split else (None, 0))
+
+
+def test_chunk_events_share_an_arrival_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Consumer latency between deltas from the same chunk does not extend the decode window."""
+    now = 0.5
+    monkeypatch.setattr("mindroom.providers.assistant_turn.time", SimpleNamespace(monotonic=lambda: now))
+    timer = TurnTimer(started=0.0)
+    reasoning, text = ReasoningDelta("Plan."), TextDelta("Hi.")
+    events = timer.chunk([reasoning, text])
+
+    assert next(events) == reasoning
+    now = 2.0
+    assert list(events) == [text]
+
+    assert (timer.first_output_at, timer.first_decode_at, timer.last_decode_at) == (0.5, 0.5, 0.5)
 
 
 @pytest.mark.parametrize(

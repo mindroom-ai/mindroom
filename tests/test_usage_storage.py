@@ -121,7 +121,11 @@ def _rows(storage: ConversationStore) -> list[tuple[str | None, object]]:
 
 def test_run_save_keeps_only_usage_fields(usage_db: ConversationStore) -> None:
     """Copying the full run or dropping provider counters breaks the durable usage contract."""
-    _save(usage_db, _run())
+    run = _run()
+    assert run.metrics is not None
+    run.metrics.decode_duration = 0.25
+    run.metrics.decode_output_tokens = 3
+    _save(usage_db, run)
 
     rows = _rows(usage_db)
     assert len(rows) == 1
@@ -133,6 +137,8 @@ def test_run_save_keeps_only_usage_fields(usage_db: ConversationStore) -> None:
     assert payload["metrics"]["total_tokens"] == 10
     assert payload["metrics"]["cache_read_tokens"] == 2
     assert payload["metrics"]["cache_write_tokens"] == 4
+    assert "decode_duration" not in payload["metrics"]
+    assert "decode_output_tokens" not in payload["metrics"]
     assert payload["metrics"]["details"]["model"][0]["provider"] == "test-provider"
     assert "private" not in json.dumps(payload)
     assert "messages" not in payload

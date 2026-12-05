@@ -37,6 +37,7 @@ from mindroom.providers.openai.chat_wire import (
     chat_request_kwargs,
     chat_stop_reason,
     chat_turn_error,
+    native_tool_kind,
     wraps_openrouter_gemini_tool_results,
 )
 from mindroom.providers.openai.errors import provider_error, rejected_media, sdk_failures
@@ -273,11 +274,12 @@ class ChatAdapter:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Send one Chat Completions request and yield its deltas, usage, and finished turn."""
-        timer = TurnTimer()
+        timer = TurnTimer(text_decode_only=self.wire.route == "openrouter")
         # Reading and encoding attachments can be slow, so the body is built off the event loop.
         kwargs, injected = apply_request_headers(
             await asyncio.to_thread(self._request_kwargs, request, for_dispatch=True),
         )
+        timer.decode_unreliable = native_tool_kind(kwargs, self.identity.id) is not None
         dynamic = dynamic_routing_headers(kwargs, injected, tracked=self.settings.routing_headers()) if injected else {}
         cache_routing = (
             cache_route_stamp(
@@ -329,6 +331,7 @@ class ChatAdapter:
         # A stream assembles its tool calls from their pieces, so each is complete only now.
         for call in parts.tool_calls:
             yield timer.output(ToolCallReady(call))
+        timer.saw_reasoning |= bool(parts.provider_data.get("reasoning_details"))
         for event in finished_turn(
             self.identity,
             timer,

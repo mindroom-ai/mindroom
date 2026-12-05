@@ -34,6 +34,9 @@ __all__ = [
 
 ABNORMAL_STOP_REASONS: frozenset[StopReason] = frozenset({"content_filter", "incomplete", "output_limit", "refusal"})
 
+# Ignore short bursts that can share one network packet.
+_MIN_DECODE_DURATION_SECONDS = 0.05
+
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 
@@ -55,21 +58,53 @@ def _stamp_model(message: Message, identity: ModelIdentity) -> None:
 
 @dataclass(slots=True)
 class TurnTimer:
-    """When one turn's request started and when its first output arrived, as monotonic times.
+    """When one turn's request started and when its output arrived, as monotonic times.
 
-    Text, reasoning, and complete tool calls are output; usage reports and stream progress are not. An adapter passes
-    every output event it yields through ``output`` or ``chunk``, including the tool calls it completes only after its
-    stream ends.
+    Non-empty text and reasoning deltas and complete tool calls are output; usage reports and stream progress are not.
+    An adapter passes every output event it yields through ``output`` or ``chunk``, including tool calls it completes
+    only after its stream ends. ``text_decode_only`` measures visible text on routes that stream reasoning summaries.
     """
 
     started: float = field(default_factory=time.monotonic)
     first_output_at: float | None = None
+    first_decode_at: float | None = None
+    last_decode_at: float | None = None
+    decode_chunks: int = 0
+    saw_reasoning: bool = False
+    text_decode_only: bool = False
+    decode_unreliable: bool = False
+    native_decode_duration: float | None = None
 
     def output(self, event: StreamEvent) -> StreamEvent:
-        """Return ``event``, noting when it is the turn's first output."""
-        if self.first_output_at is None and isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
-            self.first_output_at = time.monotonic()
+        """Track and return an event that arrived on its own."""
+        if self._note_output(event):
+            self.decode_chunks += 1
         return event
+
+    def _note_output(self, event: StreamEvent, *, now: float | None = None) -> bool:
+        """Record the event's timing and return whether it carries decode output."""
+        if isinstance(event, StreamProgress) and event.hosted_tool:
+            # Hosted tool output can be billed without appearing in the decode window.
+            self.decode_unreliable = True
+        if not isinstance(event, TextDelta | ReasoningDelta | ToolCallReady):
+            return False
+        if not isinstance(event, ToolCallReady) and not event.text:
+            return False
+        if now is None:
+            now = time.monotonic()
+        if self.first_output_at is None:
+            self.first_output_at = now
+        if isinstance(event, ToolCallReady):
+            return False
+        if isinstance(event, ReasoningDelta):
+            self.saw_reasoning = True
+            if self.text_decode_only:
+                self.decode_unreliable |= self.first_decode_at is not None
+                return False
+        if self.first_decode_at is None:
+            self.first_decode_at = now
+        self.last_decode_at = now
+        return True
 
     def chunk(self, events: Sequence[StreamEvent]) -> Iterator[StreamEvent]:
         """Yield the events one provider chunk carried, noting its output, or progress when it carried none.
@@ -77,16 +112,45 @@ class TurnTimer:
         A chunk without events, such as a tool-call argument piece or a hosted tool's progress, still shows that
         the provider is working.
         """
+        now = time.monotonic()
+        counted = False
         for event in events or [StreamProgress()]:
-            yield self.output(event)
+            if self._note_output(event, now=now) and not counted:
+                self.decode_chunks += 1
+                counted = True
+            yield event
 
 
 def stamp_finished_turn(message: Message, identity: ModelIdentity, timer: TurnTimer) -> None:
-    """Record which model answered ``message`` and how long the request took."""
+    """Record which model answered ``message`` and how long the request and decode took."""
     _stamp_model(message, identity)
-    message.metrics.duration = time.monotonic() - timer.started
-    if timer.first_output_at is not None:
-        message.metrics.time_to_first_token = timer.first_output_at - timer.started
+    metrics = message.metrics
+    metrics.duration = time.monotonic() - timer.started
+    if timer.first_output_at is None:
+        return
+    metrics.time_to_first_token = timer.first_output_at - timer.started
+    if (
+        timer.decode_unreliable
+        or timer.decode_chunks < 2
+        or timer.first_decode_at is None
+        or timer.last_decode_at is None
+    ):
+        return
+    decode_duration = timer.native_decode_duration
+    decode_tokens = metrics.tokens.output_tokens
+    if decode_duration is None:
+        # The streamed text/reasoning window does not account for function-call arguments or audio.
+        if message.tool_calls or metrics.tokens.audio_output_tokens > 0:
+            return
+        reasoning_tokens = metrics.tokens.reasoning_tokens
+        if timer.text_decode_only and timer.saw_reasoning and reasoning_tokens == 0:
+            return  # The provider did not separate hidden reasoning from visible tokens.
+        decode_duration = timer.last_decode_at - timer.first_decode_at
+        if (timer.text_decode_only or not timer.saw_reasoning) and reasoning_tokens > 0:
+            decode_tokens = max(0, decode_tokens - reasoning_tokens)
+    if decode_duration >= _MIN_DECODE_DURATION_SECONDS and decode_tokens >= 2:
+        metrics.decode_duration = decode_duration
+        metrics.decode_output_tokens = decode_tokens
 
 
 def finished_turn(

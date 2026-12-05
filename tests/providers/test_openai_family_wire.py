@@ -68,6 +68,7 @@ from mindroom.llm.provider import (
     ProviderCallSink,
     ReasoningDelta,
     RequestOverrides,
+    StreamProgress,
     TextDelta,
     ToolSpec,
     TurnCompleted,
@@ -98,6 +99,7 @@ from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
 from tests.history_helpers import stamp_request_identity
+from tests.providers.bare_adapter import patch_turn_clock
 from tests.providers.golden_support import (
     PacedBytes,
     encoded_response,
@@ -228,6 +230,88 @@ async def _adapter_turn(built: _Built, request: ModelRequest) -> Any:  # noqa: A
 
 
 # --- Chat parsing ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chat_tool_call_ready_after_trailing_usage_does_not_extend_decode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 7, 8, 9)
+    reply = _chat_reply(
+        _chunk({"content": "Checking.", "tool_calls": [{**_CALL, "index": 0}]}, finish_reason="tool_calls"),
+    )
+    built = _Built(tmp_path, _OPENAI_CHAT, reply)
+
+    turn = await complete(built.adapter, ModelRequest(messages=[_user()]))
+
+    assert (turn.content, turn.tool_calls, turn.usage.tokens.output_tokens) == ("Checking.", [_CALL], 12)
+    assert (turn.usage.decode_duration, turn.usage.decode_output_tokens) == (None, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reasoning_tokens", "encrypted"),
+    [(1000, False), (None, False), (None, True)],
+    ids=["counted-summary", "unknown-summary", "encrypted-only"],
+)
+async def test_openrouter_only_times_visible_text_with_counted_reasoning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reasoning_tokens: int | None,
+    *,
+    encrypted: bool,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 8, 8.25, 8.5, 9)
+    details = [{"type": "reasoning.encrypted", "data": "c2VhbGVk", "index": 0}]
+    reply = _chat_reply(
+        _chunk({"reasoning_details": details} if encrypted else {"reasoning": "A summary."}),
+        _chunk({"content": "Pack "}),
+        _chunk({"content": "light."}, finish_reason="stop"),
+    )
+    usage = {**_USAGE, "completion_tokens": 1020, "total_tokens": 1062}
+    if reasoning_tokens is not None:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    reply["sse"][-2] = _chunk(usage=usage)
+    config = {"provider": "openrouter", "id": "google/gemini-4-neon", "api_key": "test-key"}
+
+    turn = await complete(_Built(tmp_path, config, reply).adapter, ModelRequest(messages=[_user()]))
+
+    assert turn.message.reasoning_content == (None if encrypted else "A summary.")
+    if encrypted:
+        assert turn.message.provider_data["reasoning_details"] == details
+    assert (turn.usage.decode_duration, turn.usage.decode_output_tokens) == (
+        (0.25, 20) if reasoning_tokens is not None else (None, 0)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["usage", "zero-usage", "online-model", "search-options"])
+async def test_chat_omits_decode_for_hosted_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 0.25, 0.5, 1)
+    reply = _chat_reply(_chunk({"content": "Pack "}), _chunk({"content": "light."}, finish_reason="stop"))
+    config: dict[str, Any] = {"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key"}
+    if source == "online-model":
+        config["id"] += ":online"
+    elif source == "search-options":
+        config = {**_OPENAI_CHAT, "extra_kwargs": {"request_params": {"web_search_options": {}}}}
+    else:
+        reply["sse"][-2] = _chunk(usage={**_USAGE, "server_tool_use": {"web_search_requests": int(source == "usage")}})
+    built = _Built(tmp_path, config, reply)
+
+    events = [event async for event in built.adapter.stream(ModelRequest(messages=[_user()]))]
+
+    progress = [event for event in events if isinstance(event, StreamProgress)]
+    assert progress == ([StreamProgress(hosted_tool=True)] if source == "usage" else [])
+    [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    metrics = turn.message.metrics
+    assert metrics.tokens.output_tokens == 12
+    expected = (0.25, 12) if source == "zero-usage" else (None, 0)
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == expected
 
 
 @pytest.mark.asyncio
@@ -3948,6 +4032,40 @@ def _reasoning_reply(*, summary: bool) -> dict[str, Any]:
     output = [_PACK_REASONING, _PACK_MESSAGE] if summary else [_PACK_MESSAGE]
     created, text = _text_events(_PACK)
     return _responses_reply(created, *([_PACK_SUMMARY_DELTA] if summary else []), text, _completed(output))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reasoning", ["before-text", "hidden-between", "summary-between"])
+async def test_responses_decode_measures_visible_text_not_the_reasoning_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reasoning: str,
+) -> None:
+    """Neither summaries nor hidden reasoning measure visible decode; reasoning between text deltas interrupts it."""
+    patch_turn_clock(monkeypatch, 0, 1, 9, 9.25, 9.5, 10)
+    created, text = _text_events("Pack ")
+    usage = {**_RESPONSE_USAGE, "output_tokens": 1020, "output_tokens_details": {"reasoning_tokens": 1000}}
+    ended = {**_completed(), "response": _response(output=[_PACK_REASONING, _PACK_MESSAGE], usage=usage)}
+    reply = _responses_reply(
+        created,
+        *([_PACK_SUMMARY_DELTA] if reasoning == "before-text" else []),
+        {**text, "sequence_number": 2, "output_index": 1},
+        *([_item_event("added", _PACK_REASONING)] if reasoning == "hidden-between" else []),
+        *([_PACK_SUMMARY_DELTA] if reasoning == "summary-between" else []),
+        {**text, "sequence_number": 3, "output_index": 1, "delta": "light."},
+        ended,
+    )
+    built = _Built(tmp_path, _OPENAI_RESPONSES, reply)
+
+    turn = await complete(built.adapter, ModelRequest(messages=[_user()]))
+
+    assert turn.message.reasoning_content == (None if reasoning == "hidden-between" else "Think. ")
+    metrics = turn.usage
+    assert metrics.duration is not None
+    assert metrics.time_to_first_token == pytest.approx(metrics.duration - 9.0)
+    assert (metrics.decode_output_tokens, metrics.decode_duration) == (
+        (20, 0.25) if reasoning == "before-text" else (0, None)
+    )
 
 
 @pytest.mark.asyncio

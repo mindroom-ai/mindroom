@@ -169,6 +169,8 @@ class OllamaProvider:
             chunks = await client.chat(**call)
             async with aclosing(cast("AsyncGenerator[ChatResponse]", chunks)) as responses:
                 async for chunk in responses:
+                    if chunk.done and isinstance(duration := chunk.eval_duration, int | float) and duration > 0:
+                        timer.native_decode_duration = duration / 1e9
                     for event in timer.chunk(_read_chunk(reply, chunk)):
                         yield event
         except Exception as error:
@@ -348,7 +350,7 @@ def _read_chunk(reply: _OllamaReply, chunk: ChatResponse) -> list[StreamEvent]:
         reply.done = True
         reply.done_reason = chunk.done_reason
         reply.usage = _usage(chunk)
-        events.append(UsageReported(reply.usage, final=False))
+        events.append(UsageReported(replace(reply.usage), final=False))
     message = chunk.message
     if message.thinking:
         events.extend(reply.add_text([ReasoningDelta(message.thinking)]))

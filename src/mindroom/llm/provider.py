@@ -301,10 +301,12 @@ class StreamProgress:
     ``commits`` marks the start of a hosted tool whose rerun would repeat work or cost (``hosted_tool_started``):
     once an attempt yields it, a retry could run the tool twice, so any later failure of the attempt is final.
     ``produced_work`` marks model output still buffered by the adapter; it can incur spend but does not block retries.
+    ``hosted_tool`` marks any hosted tool start, even if it does not block retries.
     """
 
     commits: bool = False
     produced_work: bool = False
+    hosted_tool: bool = False
 
 
 # Hosted tools whose rerun repeats no work: a tool search only looks up deferred tool definitions, and a compaction
@@ -319,7 +321,7 @@ def hosted_tool_started(name: str) -> StreamProgress:
     One rule decides for every route: a tool that only reads keeps the attempt retryable, and any other, such as web
     search, code execution, file search, image generation, or Gemini's search grounding, commits it.
     """
-    return StreamProgress(commits=not name.startswith(_READ_ONLY_HOSTED_TOOL_PREFIXES))
+    return StreamProgress(commits=not name.startswith(_READ_ONLY_HOSTED_TOOL_PREFIXES), hosted_tool=True)
 
 
 @dataclass(frozen=True, slots=True)
