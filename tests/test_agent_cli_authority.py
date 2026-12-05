@@ -30,7 +30,7 @@ from mindroom.config.agent import AgentConfig, RoomConfig
 from mindroom.config.approval import ApprovalRuleConfig
 from mindroom.config.judgment import LLMJudgmentConfig
 from mindroom.config.main import Config
-from mindroom.config.models import CompactionConfig, DefaultsConfig, ModelConfig
+from mindroom.config.models import DefaultsConfig, ModelConfig
 from mindroom.constants import RuntimePaths
 from mindroom.message_target import MessageTarget
 from mindroom.response_turn import ResponseTurnContext
@@ -645,14 +645,15 @@ async def test_unrelated_approval_reload_allows_prepared_singleton_shorthand_but
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("agent_cli_api")
-async def test_minimal_turn_cli_call_survives_compaction_and_non_catalog_reloads(tmp_path: Path) -> None:
-    """Editing `defaults.compaction.replay_window_tokens` and other non-catalog settings does not trigger RELOAD_STOPPED."""
+async def test_minimal_turn_cli_call_survives_non_catalog_reloads(tmp_path: Path) -> None:
+    """Editing non-catalog settings (`timezone`, `judgments`, `rooms`, `defaults.markdown`, history limits) does not trigger RELOAD_STOPPED."""
     runtime = _runtime_context(tmp_path)
     current = runtime.config.model_copy(deep=True)
-    current.defaults.compaction = CompactionConfig(replay_window_tokens=32000)
     current.timezone = "America/Los_Angeles"
     current.judgments["fast"] = LLMJudgmentConfig(provider="llm", model="default")
     current.rooms["lobby"] = RoomConfig(display_name="Lobby")
+    current.defaults.markdown = False
+    current.defaults.num_history_messages = 20
     runtime = replace(
         runtime,
         orchestrator=ready_runtime(runtime.config, runtime.runtime_paths),

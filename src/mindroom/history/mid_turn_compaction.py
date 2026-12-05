@@ -351,12 +351,10 @@ async def _prepare_request(compaction: _MidTurnCompaction, state: LoopState) -> 
     if scope_fold is not None:
         store, session = scope_fold
         remember_fork_frame(warm_frame_key(store.path, owner_scope(session), session.session_id), live_request)
-    if (policy := compaction.policy) is None:
-        return
     requested, focus = _consume_request(state.run.compaction_requests, compaction.scope)
-    if not requested and (
-        compaction.stopped or not policy.inputs.execution_plan.automatic_compaction or policy.limit is None
-    ):
+    if (compaction.stopped and not requested) or (policy := compaction.policy) is None:
+        return
+    if not requested and (not policy.inputs.execution_plan.automatic_compaction or policy.limit is None):
         return
     request_size = await _size_request_if_compaction_due(compaction, policy, state, live_request, requested=requested)
     if request_size is None:

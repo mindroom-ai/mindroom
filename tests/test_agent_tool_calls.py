@@ -1218,7 +1218,7 @@ _CONFIG_EDITS: dict[str, tuple[Callable[[Config], object], bool]] = {
     "router_model": (lambda config: setattr(config.router, "model", "spare"), True),
     "defaults_compaction": (
         lambda config: setattr(config.defaults, "compaction", CompactionConfig(replay_window_tokens=32000)),
-        True,
+        False,
     ),
     "triggers": (
         lambda config: setattr(config.triggers, "enabled", not config.triggers.enabled),

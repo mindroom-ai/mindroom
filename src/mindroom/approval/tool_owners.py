@@ -60,7 +60,7 @@ _NON_CATALOG_CONFIG_FIELDS = frozenset(
 )
 
 # `DefaultsConfig` fields that shape only prompts, streaming/UI presentation, Matrix dispatch/history replay,
-# compaction, thread summaries, or background automations—never prepared toolkits or permissions. Every other
+# thread summaries, or background automations—never prepared toolkits or permissions. Every other
 # `DefaultsConfig` field (including future ones) stays included in `_catalog_authority` (fail-closed).
 _NON_CATALOG_DEFAULTS_FIELDS = frozenset(
     {
@@ -68,7 +68,6 @@ _NON_CATALOG_DEFAULTS_FIELDS = frozenset(
         "cheap_model",
         "coalescing",
         "cold_cache",
-        "compaction",
         "enable_streaming",
         "large_message_strategy",
         "markdown",
@@ -101,7 +100,6 @@ _NON_CATALOG_AGENT_FIELDS = frozenset(
         "automations",
         "cheap_model",
         "cold_cache",
-        "compaction",
         "context_files",
         "display_name",
         "instructions",
@@ -319,10 +317,7 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
     only this agent's own template, ``teams`` is re-checked live in ``_prepared_requester_allowed``, and
     ``tool_approval`` is checked per called key in ``_call_approval_authority``. Tools that read excluded fields on
     invocation (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``,
-    ``thread_mode``/``room_thread_modes``, ``tool_trace_preview``) read ``current_config`` live; ``compact_context``
-    validates mid-turn admission against the active run's policy and falls through to scheduling against
-    ``current_config`` for the next reply when a hot-reload changed compaction settings, summary models, or summary
-    prompts mid-turn.
+    ``thread_mode``/``room_thread_modes``, ``tool_trace_preview``) read ``current_config`` live.
     """
     agent = config.agents.get(agent_name)
     if agent is None:
