@@ -296,8 +296,8 @@ def recover_interrupted_turn(
             store.save_interrupted_record(session, replace(run, status=RunStatus.error, error=_CRASH_LOOP_ERROR))
         if MATRIX_RESPONSE_EVENT_ID_METADATA_KEY not in (run.metadata or {}):
             attempts.append(run.run_id)
-            # Only interrupted work we recovered carries its budget. A run that finished before delivery doesn't.
-            if recovered or was_recovered:
+            # An unfinished attempt spends its requests even if it left nothing to recover into history.
+            if recovered or was_recovered or run.status is not RunStatus.completed:
                 # Current counts include earlier attempts; legacy rows only tell us their own spend.
                 if run.model_calls is None:
                     model_calls += run.model_calls_before_resume

@@ -435,11 +435,13 @@ async def test_restart_during_final_hook_regenerates_with_a_fresh_model_budget(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before_output", [True, False], ids=["before-output", "in-tool-batch"])
 async def test_restart_replay_does_not_start_a_request_after_spending_its_model_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    before_output: bool,
 ) -> None:
-    """The first request is already charged when a restart cuts short its tool batch."""
+    """A request counts once started, even if shutdown leaves no output to restore into history."""
     bot = _priced_bot(tmp_path)
     bot.config.agents["general"].max_model_calls_per_turn = 1
     await bot._take_over_replies()
@@ -449,19 +451,29 @@ async def test_restart_replay_does_not_start_a_request_after_spending_its_model_
     request = _user_request(source_event_id=source)
     session_id = request.response_envelope.target.session_id
 
-    first = await _run_turn(monkeypatch, bot, runner.generate_response(request), _stall("s1"), cut_short=True)
+    async def stall_before_output() -> None:
+        CostProbeTools.stalled.set()
+        await asyncio.Event().wait()
+
+    first_turn = [Await(stall_before_output)] if before_output else _stall("s1")
+    first = await _run_turn(monkeypatch, bot, runner.generate_response(request), first_turn, cut_short=True)
     assert len(first.requests) == 1
     [checkpoint] = _stored_runs(runner, session_id)
+    assert checkpoint.status is RunStatus.cancelled
     assert checkpoint.model_calls == 1
+    if before_output:
+        assert not checkpoint.content
+        assert not checkpoint.tools
     await _simulate_restart(bot, "gen-2")
     replay = await _run_turn(monkeypatch, bot, runner.generate_response(request), answer("Must not run"))
 
     assert replay.requests == []
-    recovered, stopped = _stored_runs(runner, session_id)
-    assert is_recovered_run(recovered)
+    interrupted, stopped = _stored_runs(runner, session_id)
+    assert is_recovered_run(interrupted) is not before_output
+    assert interrupted.status is (RunStatus.cancelled if before_output else RunStatus.completed)
     assert stopped.status is RunStatus.completed
     assert stopped.model_calls == 1
-    assert (stopped.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY) == [recovered.run_id]
+    assert (stopped.metadata or {}).get(CONTINUED_RUNS_METADATA_KEY) == [interrupted.run_id]
     reply = await bot._reply_runtime.store.replies.for_sources((source,))
     assert reply is not None
     assert reply.state is rl.ReplyState.COMPLETED
