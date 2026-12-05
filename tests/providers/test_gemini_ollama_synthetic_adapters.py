@@ -1327,12 +1327,16 @@ _STORED_SEARCH_RESULT = {"id": "search-1", "tool_type": "GOOGLE_SEARCH_WEB", "re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hosted", [False, True], ids=["summary-only", "hosted-in-text"])
+@pytest.mark.parametrize(
+    ("hosted", "markers"),
+    [(None, 0), ("tool-parts", 2), ("url-context", 1), ("tool-prompt-usage", 1), ("usage-only-chunk", 1)],
+    ids=["summary-only", "hosted-in-text", "url-context", "tool-prompt-usage", "usage-only-chunk"],
+)
 async def test_gemini_decode_counts_only_visible_tokens_and_skips_hosted_tool_waits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    hosted: bool,
+    hosted: str | None,
+    markers: int,
 ) -> None:
     """The summary is not token-by-token output, and Gemini's reported tool parts do not commit the attempt."""
     patch_turn_clock(monkeypatch, 0, 8, 16 if hosted else 8.25, 17)
@@ -1342,18 +1346,24 @@ async def test_gemini_decode_counts_only_visible_tokens_and_skips_hosted_tool_wa
     ]
     end = _gemini_chunk({"text": "raincoat."}, usage=False)
     end["usageMetadata"] = {"candidatesTokenCount": 20, "thoughtsTokenCount": 1000}
+    if hosted == "url-context":
+        end["candidates"][0]["urlContextMetadata"] = {
+            "urlMetadata": [{"retrievedUrl": "https://example.org"}],
+        }
+    if hosted == "tool-prompt-usage":
+        end["usageMetadata"]["toolUsePromptTokenCount"] = 5
     response = gemini_sse(
         _gemini_chunk({"text": "Consider the weather.", "thought": True}, finish=None, usage=False),
         _gemini_chunk({"text": "Pack a "}, finish=None, usage=False),
-        *(tools if hosted else []),
+        *(tools if hosted == "tool-parts" else []),
         end,
+        *([{"usageMetadata": {"toolUsePromptTokenCount": 5}}] if hosted == "usage-only-chunk" else []),
     )
 
     _, events = await run_adapter(GEMINI, _request(), tmp_path, response)
 
-    assert [event for event in events if isinstance(event, StreamProgress)] == [
-        StreamProgress(hosted_tool=True),
-    ] * (2 if hosted else 0)
+    progress = [event for event in events if isinstance(event, StreamProgress)]
+    assert progress == [StreamProgress(hosted_tool=True)] * markers
     metrics = _completed(events).message.metrics
     assert metrics.tokens.output_tokens == 1020
     assert (metrics.decode_duration, metrics.decode_output_tokens) == ((None, 0) if hosted else (0.25, 20))

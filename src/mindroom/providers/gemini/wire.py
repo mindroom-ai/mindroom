@@ -541,32 +541,36 @@ def read_chunk(reply: GeminiReply, chunk: GenerateContentResponse) -> list[Strea
     a partial report that replaces the one before. Only the usage of a finished candidate or of a blocked prompt, the
     reply's total, counts toward the reply's own usage. A candidate that ended in a malformed tool call reports its
     usage and nothing else; ``malformed_tool_call_error`` then ends the reply. A chunk that shows Google Search
-    grounding or code execution at work reports that hosted tool's start.
+    grounding or code execution at work reports that hosted tool's start. URL Context and tool prompt usage also mark
+    hosted work, without committing the attempt.
     """
+    usage_metadata = chunk.usage_metadata
+    has_tool_prompt = usage_metadata is not None and (usage_metadata.tool_use_prompt_token_count or 0) > 0
     if not chunk.candidates:
         if chunk.prompt_feedback is None or chunk.prompt_feedback.block_reason is None:
-            return []
+            return [StreamProgress(hosted_tool=True)] if has_tool_prompt else []
         # A blocked prompt gets feedback instead of a candidate, which ends the reply.
         reply.prompt_blocked = True
-        if chunk.usage_metadata is None:
+        if usage_metadata is None:
             return []
-        reply.usage = _usage_metrics(chunk.usage_metadata)
+        reply.usage = _usage_metrics(usage_metadata)
         return [UsageReported(reply.usage, final=False)]
     candidate = chunk.candidates[0]
     events: list[StreamEvent] = []
     finish_reason = None if candidate.finish_reason is None else candidate.finish_reason.value
     if finish_reason is not None:
         reply.finish_reason = finish_reason
-    if chunk.usage_metadata is not None:
-        usage = _usage_metrics(chunk.usage_metadata)
+    if usage_metadata is not None:
+        usage = _usage_metrics(usage_metadata)
         so_far = usage if reply.usage is None else reply.usage + usage
         if finish_reason is not None:
             reply.usage = so_far
         events.append(UsageReported(so_far, final=False))
     if finish_reason != MALFORMED_FUNCTION_CALL_FINISH_REASON:
         parts = candidate.content.parts if candidate.content is not None else None
-        if candidate.grounding_metadata is not None:
-            events.append(hosted_tool_started("google_search"))
+        grounded = candidate.grounding_metadata is not None
+        if grounded or candidate.url_context_metadata is not None or has_tool_prompt:
+            events.append(hosted_tool_started("google_search") if grounded else StreamProgress(hosted_tool=True))
         if any(part.executable_code is not None or part.code_execution_result is not None for part in parts or ()):
             events.append(hosted_tool_started("code_execution"))
         events.extend(event for part in parts or () for event in _read_part(reply, part))

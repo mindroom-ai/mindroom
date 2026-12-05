@@ -61,6 +61,7 @@ __all__ = [
     "chat_turn_error",
     "deepseek_request_thinks",
     "function_definition",
+    "native_tool_kind",
     "sdk_call_kwargs",
     "wraps_openrouter_gemini_tool_results",
 ]
@@ -425,22 +426,20 @@ def _deepseek_thinking(params: dict[str, Any], settings: ChatSettings) -> None:
     params["extra_body"] = {"thinking": switch, **(params.get("extra_body") or {})}
 
 
-def _reject_native_search(params: Mapping[str, Any], model_id: str) -> None:
-    """Fail a no-tools decision whose model or request runs hosted search or tools regardless of ``tool_choice``."""
+def native_tool_kind(params: Mapping[str, Any], model_id: str) -> str | None:
+    """Name the hosted search or tools a Chat request can run regardless of ``tool_choice``."""
     extra_body = params.get("extra_body")
     sources = [params, extra_body] if isinstance(extra_body, Mapping) else [params]
     model_ids = [model_id, *(str(source.get("model", "")) for source in sources)]
     if any(candidate.casefold() in _GROQ_COMPOUND_MODELS for candidate in model_ids) or any(
         source.get("compound_custom") is not None for source in sources
     ):
-        msg = "Participation decisions cannot disable native Groq Compound tools"
-        raise ValueError(msg)
+        return "Groq Compound tools"
     model_ids.extend(str(candidate) for source in sources for candidate in source.get("models") or [])
     if any(source.get("web_search_options") is not None for source in sources) or any(
         marker in candidate.casefold() for candidate in model_ids for marker in ("-search-api", "-search-preview")
     ):
-        msg = "Participation decisions cannot disable native Chat Completions search"
-        raise ValueError(msg)
+        return "Chat Completions search"
     plugins = (
         extra_body.get("plugins", params.get("plugins")) if isinstance(extra_body, Mapping) else params.get("plugins")
     )
@@ -448,8 +447,8 @@ def _reject_native_search(params: Mapping[str, Any], model_id: str) -> None:
         isinstance(plugin, Mapping) and plugin.get("id") == "web" and plugin.get("enabled") is not False
         for plugin in plugins or []
     ):
-        msg = "Participation decisions cannot disable native OpenRouter search"
-        raise ValueError(msg)
+        return "OpenRouter search"
+    return None
 
 
 def _add_tools(
@@ -486,8 +485,9 @@ def _add_route_params(
         _deepseek_thinking(params, settings)
     if wire.route == "kimi" and settings.prompt_cache_key:
         params.setdefault("prompt_cache_key", settings.prompt_cache_key)
-    if disables_tools(tool_choice):
-        _reject_native_search(params, model_id)
+    if disables_tools(tool_choice) and (native := native_tool_kind(params, model_id)) is not None:
+        msg = f"Participation decisions cannot disable native {native}"
+        raise ValueError(msg)
 
 
 @cache
@@ -794,7 +794,12 @@ class ChatStream:
             ):
                 metrics.context = TokenCounts(input_tokens=metrics.tokens.input_tokens)
         self.parts.usage = metrics
-        return [UsageReported(metrics, final=False)]
+        events: list[StreamEvent] = [UsageReported(metrics, final=False)]
+        if isinstance(tool_use := usage.get("server_tool_use"), Mapping) and any(
+            isinstance(count, int | float) and not isinstance(count, bool) and count > 0 for count in tool_use.values()
+        ):
+            events.append(StreamProgress(hosted_tool=True))
+        return events
 
     def finish(self) -> list[StreamEvent]:
         """End the consumed stream and return the text it held back; ``parts`` then holds the finished turn."""

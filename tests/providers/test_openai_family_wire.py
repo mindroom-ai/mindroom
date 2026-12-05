@@ -68,6 +68,7 @@ from mindroom.llm.provider import (
     ProviderCallSink,
     ReasoningDelta,
     RequestOverrides,
+    StreamProgress,
     TextDelta,
     ToolSpec,
     TurnCompleted,
@@ -249,15 +250,22 @@ async def test_chat_tool_call_ready_after_trailing_usage_does_not_extend_decode(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reasoning_tokens", [1000, None], ids=["counted", "unknown"])
-async def test_openrouter_only_times_visible_text_with_a_counted_reasoning_summary(
+@pytest.mark.parametrize(
+    ("reasoning_tokens", "encrypted"),
+    [(1000, False), (None, False), (None, True)],
+    ids=["counted-summary", "unknown-summary", "encrypted-only"],
+)
+async def test_openrouter_only_times_visible_text_with_counted_reasoning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reasoning_tokens: int | None,
+    *,
+    encrypted: bool,
 ) -> None:
-    patch_turn_clock(monkeypatch, 0, 8, 8.25, 9)
+    patch_turn_clock(monkeypatch, *([] if encrypted else [0]), 8, 8.25, 9)
+    details = [{"type": "reasoning.encrypted", "data": "c2VhbGVk", "index": 0}]
     reply = _chat_reply(
-        _chunk({"reasoning": "A summary."}),
+        _chunk({"reasoning_details": details} if encrypted else {"reasoning": "A summary."}),
         _chunk({"content": "Pack "}),
         _chunk({"content": "light."}, finish_reason="stop"),
     )
@@ -269,10 +277,41 @@ async def test_openrouter_only_times_visible_text_with_a_counted_reasoning_summa
 
     turn = await complete(_Built(tmp_path, config, reply).adapter, ModelRequest(messages=[_user()]))
 
-    assert turn.message.reasoning_content == "A summary."
+    assert turn.message.reasoning_content == (None if encrypted else "A summary.")
+    if encrypted:
+        assert turn.message.provider_data["reasoning_details"] == details
     assert (turn.usage.decode_duration, turn.usage.decode_output_tokens) == (
         (0.25, 20) if reasoning_tokens is not None else (None, 0)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["usage", "zero-usage", "online-model", "search-options"])
+async def test_chat_omits_decode_for_hosted_search(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    patch_turn_clock(monkeypatch, 0, 0.25, 1)
+    reply = _chat_reply(_chunk({"content": "Pack "}), _chunk({"content": "light."}, finish_reason="stop"))
+    config: dict[str, Any] = {"provider": "openrouter", "id": "openai/gpt-6-astra", "api_key": "test-key"}
+    if source == "online-model":
+        config["id"] += ":online"
+    elif source == "search-options":
+        config = {**_OPENAI_CHAT, "extra_kwargs": {"request_params": {"web_search_options": {}}}}
+    else:
+        reply["sse"][-2] = _chunk(usage={**_USAGE, "server_tool_use": {"web_search_requests": int(source == "usage")}})
+    built = _Built(tmp_path, config, reply)
+
+    events = [event async for event in built.adapter.stream(ModelRequest(messages=[_user()]))]
+
+    progress = [event for event in events if isinstance(event, StreamProgress)]
+    assert progress == ([StreamProgress(hosted_tool=True)] if source == "usage" else [])
+    [turn] = [event for event in events if isinstance(event, TurnCompleted)]
+    metrics = turn.message.metrics
+    assert metrics.tokens.output_tokens == 12
+    expected = (0.25, 12) if source == "zero-usage" else (None, 0)
+    assert (metrics.decode_duration, metrics.decode_output_tokens) == expected
 
 
 @pytest.mark.asyncio
