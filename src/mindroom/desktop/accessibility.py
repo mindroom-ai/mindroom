@@ -3383,6 +3383,8 @@ class _MacAccessibilityBackend:
             if observed_value == requested_value:
                 return
             time.sleep(_STATE_STABILIZATION_DELAY_SECONDS)
+        if is_interrupted is not None and is_interrupted():
+            raise os_safety.UserInterruptedError(input_sent=True)
         msg = "macOS accepted the accessibility value action but did not expose the requested value; the outcome is unknown."
         raise AccessibilityActionOutcomeUnknownError(msg)
 

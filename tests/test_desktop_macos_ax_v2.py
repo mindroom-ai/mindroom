@@ -19,6 +19,7 @@ from mindroom.custom_tools.desktop import _action_parameters, _AppArguments
 from mindroom.desktop import macos_capture, macos_input, macos_paste
 from mindroom.desktop.accessibility import (
     _MAX_ACCESSIBILITY_ELEMENTS,
+    _VALUE_VERIFICATION_ATTEMPTS,
     AccessibilityActionOutcomeUnknownError,
     AccessibilityBlockingSheetError,
     AccessibilityElement,
@@ -1301,6 +1302,48 @@ async def test_ax_text_action_honors_escape_before_writing(
     assert services.performed_actions == ([("button", "AXPress")] if after_focus and action == "set_value" else [])
     expected_writes = [("button", "focused", True)] if after_focus and action == "select_text" else []
     assert services.set_attribute_calls == expected_writes
+
+
+@pytest.mark.asyncio
+async def test_set_value_honors_escape_during_final_verification_wait(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Esc on the last verification wait reports an interruption after the AX write was sent."""
+    bridge, backend, services = ax_receipt_bridge
+    bridge.grant_local_control(60)
+    monkeypatch.setattr(bridge._escape_monitor, "start", lambda: True)
+    services.attributes["button"].update(role="AXTextArea", settable=True)
+    state = backend.get_app_state(APP_ID)
+    services.set_attribute_calls.clear()
+    services.apply_value_updates = False
+    waits = 0
+
+    def sleep(_seconds: float) -> None:
+        nonlocal waits
+        waits += 1
+        if waits == _VALUE_VERIFICATION_ATTEMPTS:
+            bridge._on_physical_escape()
+
+    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", sleep)
+    command = _command(
+        "set_value",
+        parameters={"app": APP_ID, "state_id": state.state_id, "element_index": 1, "value": "updated"},
+    )
+    key = controller_journal_key(bridge.policy.controller)
+    bridge._observations.remember(state, _command("get_app_state"), controller_key=key)
+    receipt = await bridge._execute_safely(bridge._prepare_command(command, key), key)
+
+    assert waits == _VALUE_VERIFICATION_ATTEMPTS
+    assert services.set_attribute_calls == [("button", "value", "updated")]
+    assert isinstance(receipt, DesktopResponse)
+    assert not receipt.ok
+    assert receipt.result == {
+        "interrupted_by_user": True,
+        "requires_requery": True,
+        "action": "set_value",
+        "action_outcome": "unknown",
+    }
 
 
 @pytest.mark.parametrize("drift", ["value", "identifier", "replacement", "disabled", "secure", "window"])

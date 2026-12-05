@@ -422,7 +422,7 @@ _DESKTOP_CONTROL_DESCRIPTION = (
     "Verification & anti-looping: verify each action's outcome from the returned fresh state before acting again. "
     "Never repeat an identical failing or no-op action more than twice—change strategy (e.g. full_state=true) or "
     "stop and ask the user. On interrupted_by_user=true (user pressed Esc), stop immediately and re-observe before "
-    "asking to resume. On partial batch completion, inspect the returned fresh state and never auto-repeat completed "
+    "asking to resume. On partial batch completion or a standalone partial, inspect fresh state; never retry completed "
     "steps. For an unknown-effect receipt, do not auto-repeat: inspect its observation or call get_app_state. "
     "Only for a missing or timed-out reply, use desktop_read(action='request_status', request_id=...)."
 )
