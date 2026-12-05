@@ -73,12 +73,16 @@ class CompactContextTools(Toolkit):
         room_id = runtime_context.room_id if runtime_context is not None else None
         thread_id = runtime_context.resolved_thread_id if runtime_context is not None else None
 
-        config = runtime_context.current_config if runtime_context is not None else self._config
+        live_config = runtime_context.current_config if runtime_context is not None else self._config
         compaction_requests = call.context.compaction_requests if call is not None else None
         if compaction_requests is not None:
+            # Mid-turn compaction runs in the enclosing loop's hook, whose policy was captured from self._config at run
+            # start. Validate mid-turn admission against that same config; if a hot-reload made compaction available
+            # only under live_config, fall through to schedule durable compaction before the next reply instead of
+            # queuing a mid-turn request that the active hook cannot execute.
             plan = resolve_manual_compaction_plan(
                 scope,
-                config,
+                self._config,
                 self._runtime_paths,
                 room_id,
                 thread_id,
@@ -86,18 +90,19 @@ class CompactContextTools(Toolkit):
                 active_model_name,
                 focus=focus,
             )
-            if isinstance(plan, str):
+            if not isinstance(plan, str):
+                compaction_requests[scope] = focus
+                logger.info("Mid-turn compaction requested", agent=self._agent_name, scope=scope.key)
+                return "Compaction will run now before the next model request in this scope."
+            if live_config is self._config:
                 return f"Error: Compaction is unavailable for this scope because {plan}."
-            compaction_requests[scope] = focus
-            logger.info("Mid-turn compaction requested", agent=self._agent_name, scope=scope.key)
-            return "Compaction will run now before the next model request in this scope."
 
         unavailable = await schedule_compaction_before_next_reply(
             scope=scope,
             agent_name=self._agent_name,
             session_id=session_id,
             runtime_paths=self._runtime_paths,
-            config=config,
+            config=live_config,
             execution_identity=self._execution_identity,
             active_model_name=active_model_name,
             room_id=room_id,

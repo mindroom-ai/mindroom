@@ -318,8 +318,10 @@ def _catalog_authority(config: Config, agent_name: str) -> dict[str, Any] | None
     ``agents`` keeps only this agent's own entry (with ``rooms`` subset-checked on reload), ``personal_agents`` keeps
     only this agent's own template, ``teams`` is re-checked live in ``_prepared_requester_allowed``, and
     ``tool_approval`` is checked per called key in ``_call_approval_authority``. Tools that read excluded fields on
-    invocation (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``compaction``, ``timezone``,
-    ``thread_mode``/``room_thread_modes``, ``tool_trace_preview``) read ``current_config`` live.
+    invocation (``debug.log_llm_requests``, ``triggers``, ``judgments``, ``timezone``,
+    ``thread_mode``/``room_thread_modes``, ``tool_trace_preview``) read ``current_config`` live; ``compact_context``
+    validates mid-turn admission against the active run's policy and falls through to scheduling against
+    ``current_config`` for the next reply when a hot-reload enabled compaction mid-turn.
     """
     agent = config.agents.get(agent_name)
     if agent is None:
