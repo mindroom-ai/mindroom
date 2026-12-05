@@ -28,6 +28,36 @@ def test_call_accepts_json_object() -> None:
     assert _read_call_arguments(args) == {"a": 1, "b": 2}
 
 
+@pytest.mark.parametrize("selector", [[], ["serper"], ["--toolkit", "serper"], ["serper", "--toolkit", "serper"]])
+def test_list_omits_toolkit_unless_requested(selector, capsys, monkeypatch) -> None:
+    class Client:
+        def operation(self, payload: dict[str, object]) -> dict[str, object]:
+            expected = {"operation": "tools.list", "cursor": "1", "limit": 2}
+            if selector:
+                expected["toolkit"] = "serper"
+            assert payload == expected
+            return {"items": [], "next_cursor": None}
+
+    monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
+    assert main(["tools", "list", *selector, "--limit", "2", "--cursor", "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"items": [], "next_cursor": None}
+
+
+def test_list_refuses_conflicting_toolkit_filters(capsys) -> None:
+    assert main(["tools", "list", "desktop", "--toolkit", "serper"]) == 2
+    assert "positional TOOLKIT and --toolkit must match" in capsys.readouterr().err
+
+
+def test_describe_sends_no_singleton_requirement(monkeypatch) -> None:
+    class Client:
+        def operation(self, payload: dict[str, object]) -> dict[str, object]:
+            assert payload == {"operation": "tools.describe", "toolkit": "serper"}
+            return {"toolkit": "serper", "functions": []}
+
+    monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
+    assert main(["tools", "describe", "serper"]) == 0
+
+
 def test_dotted_name_selects_toolkit_and_function() -> None:
 
     describe = _parse_arguments(["tools", "describe", "matrix_message.matrix_message"])
@@ -145,7 +175,7 @@ def test_shorthand_call_resolves_via_describe_and_matches_explicit(
     )
     capsys.readouterr()
 
-    assert seen[0] == {"operation": "tools.describe", "toolkit": selector}
+    assert seen[0] == {"operation": "tools.describe", "toolkit": selector, "require_single": True}
     assert (
         seen[1]
         == seen[2]
@@ -200,7 +230,7 @@ def test_shorthand_call_describe_failure_submits_nothing_and_omits_call_id(
     monkeypatch.setattr("mindroom.agent_cli.main.AgentCliClient", Client)
     assert main(["tools", "call", "pull_requests", '{"action":"list"}', "--call-id", call_id]) == expected_code
     envelope = json.loads(capsys.readouterr().out)
-    assert seen == [{"operation": "tools.describe", "toolkit": "pull_requests"}]
+    assert seen == [{"operation": "tools.describe", "toolkit": "pull_requests", "require_single": True}]
     assert "call_id" not in envelope
 
 

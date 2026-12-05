@@ -2541,7 +2541,7 @@ async def test_describe_includes_output_metadata(tmp_path: Path, *, paged: bool)
 
 
 @pytest.mark.asyncio
-async def test_describe_without_function_rejects_ambiguous_missing_and_empty_toolkits(tmp_path: Path) -> None:
+async def test_single_function_resolution_rejects_ambiguous_missing_and_empty_toolkits(tmp_path: Path) -> None:
     loaded: list[str] = []
     catalog = await _catalog(
         tmp_path,
@@ -2565,11 +2565,85 @@ async def test_describe_without_function_rejects_ambiguous_missing_and_empty_too
                 with pytest.raises(CliOperationError, match=pattern):
                     await owner.operation(
                         window=window,
-                        operation=ToolDescribeOperation(operation="tools.describe", toolkit=toolkit),
+                        operation=ToolDescribeOperation(
+                            operation="tools.describe",
+                            toolkit=toolkit,
+                            require_single=toolkit == "multi",
+                        ),
                     )
     finally:
         await owner.close()
     assert loaded == ["empty"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paged", [False, True], ids=["inline", "paged"])
+async def test_cli_and_python_discover_multi_function_toolkits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    running_api: TurnToolRegistry,  # noqa: F811 - pytest fixture
+    *,
+    paged: bool,
+) -> None:
+    def hidden() -> None:
+        pytest.fail("describing a tool must not invoke it")
+
+    async def authorize(key: ToolKey | str, arguments: dict[str, object]) -> None:
+        if key == ToolKey("desktop", "hidden"):
+            raise PermissionError
+
+    loaded: list[str] = []
+    large_text = "📄" * (19000 if paged else 1)
+    parameters = {"type": "object", "description": large_text}
+    read = passthrough_tool(name="read", parameters=parameters)(lambda **_: None)
+    other = _toolkit("other", _named_tool("solo"))
+    owner = await _native_owner(tmp_path, [], authorize, extra_toolkits=(other,))
+    owner.catalog.add_deferred(_deferred_toolkit("desktop", [read, _named_tool("control"), hidden], loaded))
+    running_api.register(owner)
+    grant = owner.issue(now_ns=time.time_ns(), expires_at_ns=time.time_ns() + 10**12)
+    address = get_api_server_address()
+    assert address is not None
+    try:
+        async with owner._window("bash") as window:
+            for key, value in AgentCliShellEnv(address.base_url, grant.raw_token, window=window).env().items():
+                monkeypatch.setenv(key, value)
+            cli_list = ["tools", "list", "desktop", "--limit", "1"]
+            assert await asyncio.to_thread(cli_main, cli_list) == 0
+            listing = json.loads(capsys.readouterr().out)
+            assert listing["items"][0]["deferred"] is True
+            assert listing["next_cursor"] is None
+            assert loaded == []
+
+            assert await asyncio.to_thread(cli_main, ["tools", "describe", "desktop"]) == 0
+            described = json.loads(capsys.readouterr().out)
+            assert described["toolkit"] == "desktop"
+            if paged:
+                assert described["context"]["operation"] == "context.read"
+            else:
+                assert [entry["function"] for entry in described["functions"]] == ["control", "read"]
+            assert loaded == ["desktop"]
+
+            assert await asyncio.to_thread(cli_main, cli_list) == 0
+            first = json.loads(capsys.readouterr().out)
+            assert first["items"][0]["function"] == "read"
+            assert await asyncio.to_thread(cli_main, [*cli_list, "--cursor", first["next_cursor"]]) == 0
+            assert json.loads(capsys.readouterr().out)["items"][0]["function"] == "control"
+
+            code = """assert any(row["toolkit"] == "other" for row in list_tools())
+assert any(row["toolkit"] == "other" for row in list_tools(limit=50))
+assert [row["function"] for row in list_tools("desktop", limit=1)] == ["read"]
+assert all(row["toolkit"] == "desktop" for row in list_tools(toolkit="desktop", limit=50))
+assert describe_tool("other")["function"] == "solo"
+entries = describe_tool("desktop")
+assert [row["function"] for row in entries] == ["control", "read"]
+assert describe_tool("desktop.read") == describe_tool("desktop", "read") == entries[1]
+len(entries[1]["input_schema"]["description"])
+"""
+            assert await asyncio.to_thread(cli_main, ["python", "-c", code]) == 0
+            assert json.loads(capsys.readouterr().out) == len(large_text)
+    finally:
+        await owner.close()
 
 
 @pytest.mark.asyncio
@@ -2819,7 +2893,7 @@ async def test_raw_result_ack_releases_cap_without_forgetting_call_id(tmp_path: 
 async def test_search_keeps_the_largest_ranked_prefix_within_16_kib(tmp_path: Path, monkeypatch) -> None:
     owner = await _native_owner(tmp_path, [], _allow)
     items = [{"toolkit": "data", "function": str(index), "description": "match ✓\t" * 140} for index in range(100)]
-    monkeypatch.setattr(owner.catalog, "metadata", lambda: items)
+    monkeypatch.setattr(owner.catalog, "metadata", lambda _toolkit=None: items)
     operation = ToolSearchOperation(operation="tools.search", query="match", limit=100)
     try:
         async with owner._window("search") as window:

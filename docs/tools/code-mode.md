@@ -66,7 +66,8 @@ guides = parallel([
 PYTHON
 ```
 
-Use `list_tools()` or `search_tools("website")` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
+Use `list_tools()`, `list_tools("website")` to filter by toolkit, or `search_tools("website")` to find a function the current grant allows.
+`describe_tool("website.website_read_url")` reads one function's schema; passing only the toolkit returns a descriptor for a single-function toolkit or a list of descriptors for a multi-function toolkit.
 Search prefers exact names and uses BM25 scoring for text matches.
 `describe_tool()` returns `input_schema` and includes `output_schema` and `returns` when the tool declares them.
 
@@ -165,7 +166,7 @@ For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the 
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
 If an item fails, the other items finish before the helper raises `PartialFailure`, whose `.results` and `.errors` identify the results and exceptions by position.
-`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`; omit the function only for a single-function toolkit, including a deferred one.
+`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`.
 Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check():` instead of this SDK, and `python_sandbox` has no MindRoom tool bridge.
 
 ## Limits, Approvals, And Security
@@ -182,7 +183,7 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](execution-and-coding.md#code_mode) runs snippets in a Monty sandbox without a shell grant.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-Use `describe_tool(toolkit, function=None)` to see compact schemas.
+Use `describe_tool(toolkit, function=None)` to see compact schemas; shell-free `code_mode` returns a list for a toolkit-only selector, even for a single-function toolkit.
 Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
 The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.

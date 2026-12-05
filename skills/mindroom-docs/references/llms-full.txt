@@ -5393,6 +5393,10 @@ Agents see the name and description of each available skill in the system prompt
 - `skill(action="reference", name=..., path=...)` reads a listed reference document, and lists the skill's references when called without `path`
 - `skill(action="script", name=..., path=...)` reads a listed script, and lists the skill's scripts when called without `path`
 
+For `path`, use the listed filename, optionally prefixed with `references/` for a reference or `scripts/` for a script.
+In minimal mode, `mindroom-agent context read skill:<name>` shows the loaded instructions and lists the support files.
+Use [`mindroom-agent tools call agent.skill`](https://docs.mindroom.chat/tools/agent-cli/#prompt-and-minimal_instructions) to read a listed file when the tool is available.
+
 `skill(action="script", ...)` never runs a script, whichever skill it comes from.
 Agents with a shell tool run scripts with it, where their shell commands run.
 
@@ -5508,7 +5512,7 @@ Move a directory back to `skills/<skill>/` to restore it.
 Archiving a skill forgets its ownership record, and a deleted skill's record is forgotten at the next review, so a skill restored or recreated after that starts a new inactivity period.
 A restored learned skill still carries `learned: true` and stays learner-owned; add `pinned: true` to keep the learner from editing or archiving it.
 Loading a workspace skill or one of its files through the skill tools counts as a use, also for agents without skill learning.
-Minimal-mode agents read skills through their command line, which records no use, so a learned skill used only in minimal mode is archived after `archive_after_days`.
+In minimal mode, only reads through the skill tool count as uses; reading the already-loaded `skill:<name>` context document does not.
 Archival is logged rather than announced, because other conversations may share the workspace.
 
 With `notify: true`, a review that changed skills posts an `m.notice` in the conversation naming those skills, such as ``💾 Skill review: created `deploy-checks` ``.
@@ -10102,7 +10106,8 @@ guides = parallel([
 PYTHON
 ```
 
-Use `list_tools()` or `search_tools("website")` to find a function the current grant allows, then use `describe_tool()` to read its input schema before calling it.
+Use `list_tools()`, `list_tools("website")` to filter by toolkit, or `search_tools("website")` to find a function the current grant allows.
+`describe_tool("website.website_read_url")` reads one function's schema; passing only the toolkit returns a descriptor for a single-function toolkit or a list of descriptors for a multi-function toolkit.
 Search prefers exact names and uses BM25 scoring for text matches.
 `describe_tool()` returns `input_schema` and includes `output_schema` and `returns` when the tool declares them.
 
@@ -10201,7 +10206,7 @@ For inline tool errors, `ToolError.call_id` and `ToolError.status` identify the 
 The default is `tail=2000` with up to 50 KiB of inline output per stream (stdout and stderr separately); redirect to a file if you need the full output.
 Both fan-out helpers take `max_concurrent` by keyword and return results in input order.
 If an item fails, the other items finish before the helper raises `PartialFailure`, whose `.results` and `.errors` identify the results and exceptions by position.
-`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`; omit the function only for a single-function toolkit, including a deferred one.
+`describe_tool()` accepts `TOOLKIT`, `TOOLKIT, FUNCTION`, or `TOOLKIT.FUNCTION`.
 Scheduled `watch_script` checks use pre-bound `tool()` and `state` in `def check():` instead of this SDK, and `python_sandbox` has no MindRoom tool bridge.
 
 ## Limits, Approvals, And Security
@@ -10218,7 +10223,7 @@ For shared CLI call budgets, receipt limits, and shell lifetimes, see [Approvals
 Unlike `mindroom-agent python`, [`code_mode(code, reset_state=False)`](https://docs.mindroom.chat/tools/execution-and-coding/#code_mode) runs snippets in a Monty sandbox without a shell grant.
 The sandbox has a 30-second Python compute limit. Time spent waiting for guest tool calls does not count; any timeout set by the called tool still applies.
 Discover tools with `list_tools(limit=100, offset=0, toolkit=None)` or `search_tools(query="", toolkit=None, limit=100)`.
-Use `describe_tool(toolkit, function=None)` to see compact schemas.
+Use `describe_tool(toolkit, function=None)` to see compact schemas; shell-free `code_mode` returns a list for a toolkit-only selector, even for a single-function toolkit.
 Call one with `tool("toolkit.function", **arguments)`, or call several with `batch(calls, max_concurrent=8)`, which clamps concurrency to 8.
 Each snippet can make up to 64 tool calls within the remaining turn budget, with no direct OS access, including shell or filesystem access.
 The guest catalog excludes `shell`, code-execution tools, approval-gated tools, and tools that wait for human input.
@@ -10279,7 +10284,14 @@ If shell permissions or deployment settings change after minimal mode was select
 ### Prompt and `minimal_instructions`
 
 When CLI access is available, the minimal prompt identifies the agent, lists its loaded workspace context files, and names the toolkits available through `mindroom-agent`.
-When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which also gives the skill's directory.
+When the agent has skills, it names them; the agent reads one with `mindroom-agent context read skill:<name>`, which gives its directory and lists its references and scripts.
+When `agent.skill` is available, the document shows how to call it to read a listed file:
+
+```bash
+mindroom-agent tools call agent.skill --json '{"action": "reference", "name": "<name>", "path": "<file>"}'
+```
+
+Use `"action": "script"` to read a listed script without running it.
 With file memory, it also names the workspace-relative `MEMORY.md` and `memory/` locations.
 When the agent may run [named workers](https://docs.mindroom.chat/tools/execution-and-coding/#named-workers), it names [`mindroom-agent workers run`](#run-commands-in-named-workers), because Bash itself takes no `worker`.
 File contents, the role, ordinary instructions, and tool guidance are not in the prompt; the agent reads them through `mindroom-agent context` when it needs them.
@@ -10319,7 +10331,7 @@ A [background script](https://docs.mindroom.chat/tools/background-scripts/#calli
 
 ```bash
 mindroom-agent --help
-mindroom-agent tools list
+mindroom-agent tools list [TOOLKIT]
 mindroom-agent tools search calendar
 mindroom-agent tools describe TOOLKIT [FUNCTION]
 mindroom-agent tools call TOOLKIT [FUNCTION] --json '{"argument":"value"}'
@@ -10331,7 +10343,8 @@ mindroom-agent workers run NAME -- COMMAND
 ```
 
 Tool names are qualified by toolkit, and `TOOLKIT.FUNCTION` works anywhere `TOOLKIT FUNCTION` does.
-Single-function toolkits can omit `FUNCTION` in `tools describe` and `tools call`; background scripts still require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
+`tools describe TOOLKIT` returns one descriptor for a single-function toolkit or a `functions` list for a toolkit with multiple functions.
+`tools call` can omit `FUNCTION` only for single-function toolkits; background scripts always require `TOOLKIT FUNCTION` or `TOOLKIT.FUNCTION`.
 A toolkit keeps its own tool name when a preset or another tool brings it in, so with `matrix_message` or `openclaw_compat` configured, attachments are listed with `attachments.attachment` (`{"action": "list"}`).
 Discovery and calls use the current agent's permissions and requester context.
 Use command-specific `--help` for arguments and options.
@@ -10348,7 +10361,7 @@ Use `--call-id UUID` to fix the call ID before submission; reusing an ID with th
 
 | Command | Options |
 | --- | --- |
-| `tools list` | `--cursor`, `--limit` (default 100) |
+| `tools list [TOOLKIT]` | `--toolkit` (alternative to `TOOLKIT`), `--cursor`, `--limit` (default 100) |
 | `tools search QUERY` | `--toolkit`, `--limit` (default 20) |
 | `tools describe TOOLKIT [FUNCTION]` | None |
 | `tools call TOOLKIT [FUNCTION] [JSON]` | `--call-id`, `--json`, `--json-file`, `--json-stdin`, `--timeout` |

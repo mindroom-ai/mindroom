@@ -14861,6 +14861,7 @@ expose = [
     "AgentToolCallMedia",
     "AgentToolCallStep",
     "AgentToolCallWaiting",
+    "AmbiguousToolkitError",
     "DeferredAgentToolkit",
     "HeadlessToolAuthority",
     "PreparedAgentToolBinding",

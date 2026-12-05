@@ -107,6 +107,9 @@ def _build_cli_authorizer(
         current = owner.catalog
 
         def check_authority(target: ToolKey | str) -> None:
+            # An unknown bare toolkit cannot build anything; only deferred materialization needs the broad check.
+            if isinstance(target, str) and not current.is_deferred(target):
+                return
             try:
                 check_prepared_catalog_authority(current, key=target)
             except PermissionError as exc:
@@ -114,8 +117,6 @@ def _build_cli_authorizer(
                     owner.end_run_for_reload()
                 raise CliCatalogReloadedError(_RELOADED) from exc
 
-        if isinstance(key, str) and (prepared := current.prepared_single_key(key)) is not None:
-            key = prepared
         # Before binding, so a refused catalog builds no deferred toolkit.
         check_authority(key)
         binding = None if isinstance(key, str) else bindings.get((id(current), key))
