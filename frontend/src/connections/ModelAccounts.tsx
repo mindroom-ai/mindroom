@@ -97,6 +97,7 @@ export function ModelAccounts() {
               challenge: null,
               ...(action === "disconnect" && {
                 connected: false,
+                has_credentials: false,
                 plan_type: null,
               }),
             },
@@ -186,11 +187,20 @@ export function ModelAccounts() {
     </Alert>
   );
   if (!account) return account === undefined ? alert || null : null;
-  const { connected, plan_type, display_name, cli_available, models } = account;
+  const {
+    connected,
+    has_credentials,
+    plan_type,
+    display_name,
+    cli_available,
+    models,
+  } = account;
+  const configured = models.length > 0;
+  const canDisconnect = connected || has_credentials;
   const connectLabel =
     busy === "connect"
       ? "Connecting…"
-      : connected
+      : canDisconnect
         ? "Reconnect"
         : "Connect Codex";
   return (
@@ -214,17 +224,21 @@ export function ModelAccounts() {
               <div className="min-w-0">
                 <h3 className="font-medium">{display_name}</h3>
                 <p className="text-sm text-muted-foreground">
-                  Models: {models.join(", ")}
+                  {configured
+                    ? `Models: ${models.join(", ")}`
+                    : "No models currently configured"}
                 </p>
                 <StatusLabel tone={connected ? "set" : "unset"}>
                   {connected
                     ? `Connected${plan_type ? ` · ${plan_type}` : ""}`
-                    : "Not connected"}
+                    : has_credentials
+                      ? "Needs reconnect"
+                      : "Not connected"}
                 </StatusLabel>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {(pending || cli_available) && (
+              {(pending || (configured && cli_available)) && (
                 <Button
                   {...buttonProps}
                   variant={pending ? "ghost" : "outline"}
@@ -233,14 +247,14 @@ export function ModelAccounts() {
                   {pending ? "Cancel" : connectLabel}
                 </Button>
               )}
-              {connected && (
+              {canDisconnect && (
                 <Button {...buttonProps} onClick={() => setConfirm(true)}>
                   Disconnect
                 </Button>
               )}
             </div>
           </div>
-          {!cli_available && (
+          {configured && !cli_available && (
             <p className="text-sm text-muted-foreground">
               The Codex CLI is not installed on this server, so it cannot start
               a sign-in.
@@ -252,7 +266,7 @@ export function ModelAccounts() {
       <ConfirmDialog
         open={confirm}
         title={`Disconnect ${display_name}?`}
-        description="MindRoom will stop using your ChatGPT account for these models. You can reconnect it at any time."
+        description="MindRoom will delete your saved ChatGPT sign-in."
         confirmLabel="Disconnect"
         onCancel={() => setConfirm(false)}
         onConfirm={() => {

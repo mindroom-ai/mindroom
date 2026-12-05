@@ -32,7 +32,7 @@ from mindroom.llm.provider import (
 )
 from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.llm.usage import MessageMetrics, TokenCounts
-from mindroom.native_compaction import native_checkpoint_state, native_replay
+from mindroom.native_compaction import checkpoint_items, native_checkpoint_state, native_replay
 from mindroom.providers.errors import classify_provider_error
 from mindroom.providers.openai.chat_wire import function_definition, sdk_call_kwargs
 from mindroom.providers.openai.codex_auth import codex_installation_metadata, codex_session_headers
@@ -123,6 +123,7 @@ class ResponsesReplay:
     native_route: str | None
     # Messages before this index in ``history`` rebuild from canonical text and calls without encrypted state.
     encrypted_from: int = 0
+    encrypted_route_key: str | None = None
 
 
 def _latest_response(messages: Sequence[Message]) -> tuple[int, Message, str] | None:
@@ -195,6 +196,12 @@ def _continuable(message: Message, before: Sequence[Message], cache_route_key: s
     return (message.provider_data or {}).get(_CONVERSATION_DIGEST_KEY) == conversation_digest(before)
 
 
+def _matches_encrypted_route(message: Message, encrypted_route_key: str | None) -> bool:
+    """Accept encrypted state unless the message records a different known route."""
+    stamped_route = message.meta.cache_routing
+    return encrypted_route_key is None or not is_v2_stamp(stamped_route) or stamped_route == encrypted_route_key
+
+
 def responses_replay(
     messages: Sequence[Message],
     *,
@@ -204,6 +211,7 @@ def responses_replay(
     reset_scope: str | None = None,
     strip_encrypted: bool = False,
     cache_route_key: str | None = None,
+    encrypted_route_key: str | None = None,
 ) -> ResponsesReplay:
     """Decide whether a request with storage setting ``store`` continues the latest stored response in ``messages``.
 
@@ -213,6 +221,11 @@ def responses_replay(
     request that sends no encrypted state (``strip_encrypted``) starts over.
     """
     route = native_compaction.route if native_compaction is not None else None
+    if encrypted_route_key is not None and route is not None and not strip_encrypted:
+        latest_checkpoint = next((message for message in reversed(messages) if checkpoint_items(message, route)), None)
+        if latest_checkpoint is not None and not _matches_encrypted_route(latest_checkpoint, encrypted_route_key):
+            # Rebuilding the checkpoint's message cannot recover the prefix it replaced.
+            route = None
     projected = native_replay(messages, route, reset_scope=reset_scope, stripped=strip_encrypted)
     history, encrypted_from = projected.messages, projected.encrypted_from
     latest = _latest_response(history)
@@ -230,6 +243,7 @@ def responses_replay(
         previous_response_id=None if chained is None else chained[2],
         native_route=projected.route,
         encrypted_from=encrypted_from,
+        encrypted_route_key=encrypted_route_key,
     )
 
 
@@ -248,6 +262,7 @@ def request_replay(
         reset_scope=wire.reset_scope,
         strip_encrypted=request.strip_encrypted_replay,
         cache_route_key=cache_route_key,
+        encrypted_route_key=cache_route_key if wire.route == "codex" else None,
     )
 
 
@@ -293,6 +308,11 @@ def _call_ids(messages: Sequence[Message]) -> dict[str, str]:
     return call_ids
 
 
+def _assistant_items(message: Message, index: int, replay: ResponsesReplay) -> list[dict[str, Any]]:
+    encrypted = index >= replay.encrypted_from and _matches_encrypted_route(message, replay.encrypted_route_key)
+    return assistant_replay_items(message, replay.native_route, encrypted=encrypted)
+
+
 def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
     """Convert the messages a request sends to Responses input items, under the tool-call ids the request sends.
 
@@ -311,7 +331,7 @@ def _input_items(replay: ResponsesReplay, provider: str) -> list[Any]:
                 call_id = call_ids.get(result.call_id, result.call_id)
                 items.append({"type": "function_call_output", "call_id": call_id, "output": result.content})
         else:
-            items.extend(assistant_replay_items(message, replay.native_route, encrypted=index >= replay.encrypted_from))
+            items.extend(_assistant_items(message, index, replay))
     return items
 
 
@@ -337,7 +357,7 @@ def replays_encrypted_state(replay: ResponsesReplay) -> bool:
         item.get("encrypted_content")
         for index, message in enumerate(canonical[replay.sent_from :], start=replay.sent_from)
         if message.role == "assistant"
-        for item in assistant_replay_items(message, replay.native_route, encrypted=index >= replay.encrypted_from)
+        for item in _assistant_items(message, index, replay)
     )
 
 

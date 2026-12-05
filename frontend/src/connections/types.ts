@@ -106,6 +106,7 @@ export interface ModelAccount {
   display_name: string;
   models: string[];
   connected: boolean;
+  has_credentials: boolean;
   plan_type: string | null;
   cli_available: boolean;
   challenge: ModelAccountChallenge | null;

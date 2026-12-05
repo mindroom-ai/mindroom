@@ -22,6 +22,7 @@ const disconnected: ModelAccount = {
   display_name: "Codex (ChatGPT)",
   models: ["Sol", "Astra"],
   connected: false,
+  has_credentials: false,
   plan_type: null,
   cli_available: true,
   challenge: null,
@@ -29,6 +30,7 @@ const disconnected: ModelAccount = {
 const connected: ModelAccount = {
   ...disconnected,
   connected: true,
+  has_credentials: true,
   plan_type: "pro",
 };
 const pending = (expiresIn = 900): ModelAccountChallenge => ({
@@ -71,10 +73,15 @@ beforeEach(() => {
         return json(challenge);
       }
       case `${path}/codex/cancel`:
-        account = { ...account!, challenge: null };
+        account =
+          account && (account.models.length || account.has_credentials)
+            ? { ...account, challenge: null }
+            : null;
         return new Response(null, { status: 204 });
       case `${path}/codex/disconnect`:
-        account = disconnected;
+        account = account?.models.length
+          ? { ...disconnected, models: account.models }
+          : null;
         return new Response(null, { status: 204 });
       default:
         throw new Error(`Unexpected request: ${url}`);
@@ -221,6 +228,59 @@ it("disconnects a connected account only after confirmation", async () => {
     expect.objectContaining({ method: "POST" }),
   );
   expect(screen.getByText("Not connected")).toBeVisible();
+});
+
+it("offers Disconnect when retained credentials need reconnecting", async () => {
+  account = { ...disconnected, has_credentials: true };
+  await show();
+  expect(screen.getByText("Needs reconnect")).toBeVisible();
+  expect(button("Disconnect")).toBeEnabled();
+});
+
+it("allows Disconnect but not a new sign-in after models are removed", async () => {
+  account = { ...connected, models: [] };
+  await show();
+  expect(screen.getByText("No models currently configured")).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: /Connect Codex|Reconnect/ }),
+  ).not.toBeInTheDocument();
+  await click("Disconnect");
+  const dialog = within(
+    screen.getByRole("dialog", { name: /Disconnect Codex/ }),
+  );
+  await act(async () =>
+    fireEvent.click(dialog.getByRole("button", { name: "Disconnect" })),
+  );
+  expect(fetch).toHaveBeenCalledWith(
+    `${path}/codex/disconnect`,
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(
+    screen.queryByRole("region", { name: "Model accounts" }),
+  ).not.toBeInTheDocument();
+});
+
+it("allows Cancel with no models or Codex CLI", async () => {
+  account = {
+    ...disconnected,
+    models: [],
+    cli_available: false,
+    challenge: pending(),
+  };
+  await show();
+  expect(screen.getByText("No models currently configured")).toBeVisible();
+  expect(screen.getByText(code)).toBeVisible();
+  expect(
+    screen.queryByText(/Codex CLI is not installed/),
+  ).not.toBeInTheDocument();
+  await click("Cancel");
+  expect(fetch).toHaveBeenCalledWith(
+    `${path}/codex/cancel`,
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(
+    screen.queryByRole("region", { name: "Model accounts" }),
+  ).not.toBeInTheDocument();
 });
 
 it.each([

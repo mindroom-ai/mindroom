@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import stat
 import time
 from dataclasses import replace
@@ -20,9 +21,11 @@ from mindroom.config.models import ModelConfig
 from mindroom.constants import resolve_runtime_paths
 from mindroom.credentials.manager import get_runtime_credentials_manager
 from mindroom.llm.errors import PROVIDER_LOGIN_REQUIRED, AuthenticationFailed, ProviderUnavailable
+from mindroom.llm.media import File
 from mindroom.llm.messages import Message
 from mindroom.llm.provider import ModelRequest, complete
 from mindroom.llm.request_context import bind_request_headers
+from mindroom.llm.request_identity import is_v2_stamp
 from mindroom.providers import registry
 from mindroom.providers.openai.build import ProviderRuntime, build_provider
 from mindroom.providers.openai.codex_auth import (
@@ -34,14 +37,17 @@ from mindroom.providers.openai.codex_auth import (
     user_codex_home,
     write_codex_auth,
 )
+from mindroom.providers.openai.response_replay import RESPONSE_OUTPUT_KEY
 from mindroom.providers.openai.responses import ResponsesAdapter
+from mindroom.providers.openai.responses_wire import replays_encrypted_state, request_replay
 from mindroom.providers.openai.settings import ResponsesSettings
 from mindroom.providers.pipeline import fallback
+from mindroom.token_counting.counts import count
 from mindroom.tool_system.worker_routing import build_requester_execution_identity
 from mindroom.usage.provider_limits import discover_accounts
 from tests.providers.golden_support import encoded_response, httpx2_transport
 from tests.providers.openai_family_support import unsigned_jwt
-from tests.providers.test_openai_family_wire import _completed, _responses_reply, _text_events
+from tests.providers.test_openai_family_wire import _completed, _item_event, _responses_reply, _text_events
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -96,10 +102,14 @@ def test_user_auth_is_private_and_status_does_not_refresh(tmp_path: Path, monkey
     assert home == tmp_path / "primary_runtime_scoped_credentials" / "model_accounts" / "codex" / key
     with pytest.raises(CodexAuthError):
         write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": {"access_token": " "}})
-    assert not codex_login_status(codex_home=home).signed_in
+    missing = codex_login_status(codex_home=home)
+    assert not missing.signed_in
+    assert not missing.has_credentials
     expired = unsigned_jwt({"exp": 1})
     write_codex_auth(home, _payload(exp=1))
-    assert not codex_login_status(codex_home=home).signed_in
+    expired_status = codex_login_status(codex_home=home)
+    assert not expired_status.signed_in
+    assert expired_status.has_credentials
     write_codex_auth(home, {"auth_mode": "chatgpt", "tokens": {"access_token": expired, "refresh_token": "refresh"}})
     monkeypatch.setattr(httpx, "post", lambda *_args, **_kwargs: pytest.fail("status must not refresh"))
     assert codex_login_status(codex_home=home).signed_in
@@ -350,6 +360,179 @@ async def test_personal_codex_login_owns_authentication_and_account_routing(
     assert headers.get_list("chatgpt-account-id") == ([expected_account] if expected_account else [])
     assert headers.get("x-defaults") == ("kept" if personal else None)
     assert headers["x-ambient"] == headers["x-client"] == headers["x-request"] == headers["x-injected"] == "kept"
+
+
+def _replay_runtime(paths: RuntimePaths, client: httpx2.AsyncClient) -> ProviderRuntime:
+    return ProviderRuntime(
+        runtime_paths=paths,
+        execution_identity=build_requester_execution_identity(
+            agent_name="agent",
+            runtime_paths=paths,
+            requester_id=_ALICE,
+        ),
+        codex_requester_id=_ALICE,
+        codex_default_instructions="",
+        http_client=client,
+    )
+
+
+def _save_account(paths: RuntimePaths, account: str, *, shared_home: Path | None = None) -> None:
+    write_codex_auth(
+        shared_home or user_codex_home(paths.storage_root, _ALICE),
+        {
+            "auth_mode": "chatgpt",
+            "tokens": {"account_id": account, "access_token": unsigned_jwt({"exp": 4102444800, "sub": account})},
+        },
+        credentials_manager=get_runtime_credentials_manager(paths) if shared_home is None else None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_first", [False, True], ids=["reconnect", "shared-to-user"])
+async def test_codex_rebuilds_foreign_reasoning_but_keeps_text_and_tool_history(
+    tmp_path: Path,
+    shared_first: bool,
+) -> None:
+    paths = _encrypted_paths(tmp_path)
+    home = tmp_path / "shared-codex" if shared_first else None
+    first_model = _CODEX if home is None else _CODEX.model_copy(update={"extra_kwargs": {"codex_home": str(home)}})
+    _save_account(paths, "account-a", shared_home=home)
+    text = "I will check the forecast."
+    reasoning = {"id": "rs_a", "type": "reasoning", "summary": [], "encrypted_content": "reasoning-for-a"}
+    call = {
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "weather",
+        "arguments": "{}",
+        "status": "completed",
+    }
+    message = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+    sent: list[httpx2.Request] = []
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        sent.append(request)
+        if request.headers["chatgpt-account-id"] == "account-a":
+            return encoded_response(
+                _responses_reply(
+                    *_text_events(text),
+                    _item_event("added", call),
+                    _completed([reasoning, message, call]),
+                ),
+            )
+        if b"reasoning-for-a" in request.content:
+            return httpx.Response(400, json={"error": {"code": "invalid_encrypted_content"}})
+        return encoded_response(_responses_reply(*_text_events("Sunny."), _completed()))
+
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        runtime = _replay_runtime(paths, client)
+        first = build_provider(first_model, runtime)
+        answer = (await complete(first, _REQUEST)).message
+        assert is_v2_stamp(answer.meta.cache_routing)
+        assert reasoning in (answer.provider_data or {})[RESPONSE_OUTPUT_KEY]
+        assert answer.tool_calls
+        assert answer.tool_calls[0]["call_id"] == "call_1"
+        follow_up = replace(
+            _REQUEST,
+            messages=[*_REQUEST.messages, answer, Message(role="tool", tool_call_id="call_1", content="sun")],
+        )
+        assert isinstance(first, ResponsesAdapter)
+        assert replays_encrypted_state(request_replay(first.wire, follow_up, cache_route_key=first.cache_route_key))
+
+        _save_account(paths, "account-b")
+        second = build_provider(_CODEX, runtime) if shared_first else first
+        result = await complete(second, follow_up)
+        assert result.message.content == "Sunny."
+        assert result.message.meta.cache_routing != answer.meta.cache_routing
+        assert isinstance(second, ResponsesAdapter)
+        assert not replays_encrypted_state(
+            request_replay(second.wire, follow_up, cache_route_key=second.cache_route_key),
+        )
+        rebuilt = replace(
+            follow_up,
+            messages=[follow_up.messages[0], replace(answer, provider_data=None), follow_up.messages[-1]],
+        )
+        assert second.request_tokens(follow_up) == second.request_tokens(rebuilt)
+
+    assert [request.headers["chatgpt-account-id"] for request in sent] == ["account-a", "account-b"]
+    items = json.loads(sent[1].content)["input"]
+    assert items[1:] == [
+        {"role": "assistant", "content": text},
+        {key: value for key, value in call.items() if key != "id"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "sun"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_codex_uses_new_account_checkpoint_only_after_replaying_full_history(tmp_path: Path) -> None:
+    paths = _encrypted_paths(tmp_path)
+    _save_account(paths, "account-a")
+    sent: list[httpx2.Request] = []
+
+    def upstream(request: httpx2.Request) -> httpx.Response:
+        account = request.headers["chatgpt-account-id"]
+        sent.append(request)
+        if account == "account-b" and b"checkpoint-for-account-a" in request.content:
+            return httpx.Response(400, json={"error": {"code": "invalid_encrypted_content"}})
+        checkpoint = {
+            "id": f"cmp_{account[-1]}",
+            "type": "compaction",
+            "encrypted_content": f"checkpoint-for-{account}",
+        }
+        output = [checkpoint] if len(sent) in {1, 3} else []
+        return encoded_response(_responses_reply(*_text_events(f"Answer from {account}"), _completed(output)))
+
+    notes = "A file from before the old checkpoint. " * 1_000
+    initial = Message(role="user", content="Read these notes", files=[File(content=notes, mime_type="text/plain")])
+    async with httpx2.AsyncClient(transport=httpx2_transport(upstream)) as client:
+        adapter = build_provider(_CODEX, _replay_runtime(paths, client))
+        assert isinstance(adapter, ResponsesAdapter)
+        native = adapter.native_compaction_settings(threshold=60_000, history_generation="g1", allow_authored=False)
+        assert native is not None
+        request = ModelRequest(messages=[initial], native_compaction=native)
+        old = (await complete(adapter, request)).message
+        assert isinstance(old.meta.native_compaction, dict)
+        assert old.meta.native_compaction["items"][0]["encrypted_content"] == "checkpoint-for-account-a"
+        follow_up = replace(request, messages=[initial, old, Message(role="user", content="Continue with account B")])
+        original_context = adapter.context_key(follow_up)
+        assert adapter.request_tokens(follow_up) < count(adapter.token_counter, notes)
+
+        _save_account(paths, "account-b")
+        assert adapter.context_key(follow_up) != original_context
+        assert adapter.request_tokens(follow_up) > count(adapter.token_counter, notes)
+        without_checkpoint = (await complete(adapter, follow_up)).message
+        next_request = replace(
+            follow_up,
+            messages=[*follow_up.messages, without_checkpoint, Message(role="user", content="Please continue")],
+        )
+        assert adapter.request_tokens(next_request) > count(adapter.token_counter, notes)
+        new = (await complete(adapter, next_request)).message
+        assert new.content == "Answer from account-b"
+        assert isinstance(new.meta.native_compaction, dict)
+        assert new.meta.native_compaction["route"] == native.route
+        final = replace(
+            next_request,
+            messages=[*next_request.messages, new, Message(role="user", content="Continue again")],
+        )
+        assert adapter.request_tokens(final) < count(adapter.token_counter, notes)
+        await complete(adapter, final)
+
+    for request_before_new_checkpoint in sent[1:3]:
+        inputs = json.loads(request_before_new_checkpoint.content)["input"]
+        assert inputs[0]["content"][0]["text"] == "Read these notes"
+        assert inputs[0]["content"][1]["type"] == "input_file"
+        assert inputs[1] == {"role": "assistant", "content": "Answer from account-a"}
+        assert not any(item.get("type") == "compaction" for item in inputs)
+    assert json.loads(sent[3].content)["input"] == [
+        {"id": "cmp_b", "type": "compaction", "encrypted_content": "checkpoint-for-account-b"},
+        {"role": "user", "content": "Continue again"},
+    ]
 
 
 @pytest.mark.asyncio

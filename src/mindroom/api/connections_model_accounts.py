@@ -28,13 +28,14 @@ class ModelAccountEntry(BaseModel):
     display_name: str = "Codex (ChatGPT)"
     models: list[str]
     connected: bool
+    has_credentials: bool
     plan_type: str | None
     cli_available: bool
     challenge: CodexLoginChallenge | None
 
 
 class ModelAccountsResponse(BaseModel):
-    """Model accounts the current configuration allows the portal user to connect."""
+    """Model accounts the portal user can connect or has already connected or started connecting."""
 
     accounts: list[ModelAccountEntry]
 
@@ -71,15 +72,16 @@ _CurrentOwner = Annotated[_Owner, Depends(_owner)]
 
 @router.get("")
 async def model_accounts(owner: _CurrentOwner) -> ModelAccountsResponse:
-    """List accounts configured for per-user sign-in, without borrowing or refreshing the OAuth token."""
-    if not owner.models:
-        return ModelAccountsResponse(accounts=[])
+    """List configured and existing model accounts without borrowing or refreshing their OAuth tokens."""
     status, challenge = await CODEX_LOGINS.snapshot(owner.paths, owner.user_id)
+    if not owner.models and not status.has_credentials and challenge is None:
+        return ModelAccountsResponse(accounts=[])
     return ModelAccountsResponse(
         accounts=[
             ModelAccountEntry(
                 models=owner.models,
                 connected=status.signed_in,
+                has_credentials=status.has_credentials,
                 plan_type=status.plan_type,
                 cli_available=CODEX_LOGINS.cli_available(),
                 challenge=challenge,

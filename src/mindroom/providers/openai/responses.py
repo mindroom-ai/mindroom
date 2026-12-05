@@ -270,7 +270,20 @@ class ResponsesAdapter:
         that cannot be read is sent as the media fallback's note, so it counts the media allowance instead.
         """
         counter, scope = self.token_counter, self.wire.reset_scope
-        size = partial(route_request_tokens, counter, request, start, self._parts, reset_scope=scope)
+        route = self._possible_cache_route_key()
+        media_messages = None
+        if self.wire.route == "codex" and request.native_compaction is not None:
+            suffix = replace(request, messages=request.messages[start:]) if start else request
+            media_messages = request_replay(self.wire, suffix, cache_route_key=route).history
+        size = partial(
+            route_request_tokens,
+            counter,
+            request,
+            start,
+            partial(self._parts, route=route),
+            reset_scope=scope,
+            media_messages=media_messages,
+        )
         if not responses_replay_uses_visual_tokens(self.identity.id):
             return size()
         try:
@@ -291,7 +304,11 @@ class ResponsesAdapter:
             and self.settings.has_body_overrides(("previous_response_id",))
             and (
                 self.settings.effective_body_field("previous_response_id")
-                or self._possible_replay(request).previous_response_id
+                or request_replay(
+                    self.wire,
+                    request,
+                    cache_route_key=self._possible_cache_route_key(),
+                ).previous_response_id
             )
         ):
             # An authored continuation can point outside the typed history or detach a typed history suffix.
@@ -315,14 +332,14 @@ class ResponsesAdapter:
             ),
         )
 
-    def _parts(self, request: ModelRequest, start: int, parts: RequestParts) -> None:
+    def _parts(self, request: ModelRequest, start: int, parts: RequestParts, *, route: str | None) -> None:
         # Each message replays as its own items, so the answer at ``start`` and what follows it render alone, and only
         # a whole request counts the instructions, tools, and settings (``static``).
-        original = self._possible_replay(request)
+        original = request_replay(self.wire, request, cache_route_key=route)
         rendered = replace(request, portable_replay=True, compact_on_demand=False)
         if start:
             rendered = replace(rendered, messages=request.messages[start:])
-        kwargs, replay = self._request_args(rendered)
+        kwargs, replay = self._request_args(rendered, route)
         responses_body_parts(
             sdk_request_body(kwargs, SDK_OPTION_KEYS),
             replay.history,
@@ -332,10 +349,10 @@ class ResponsesAdapter:
             static=not start,
         )
 
-    def _possible_replay(self, request: ModelRequest) -> ResponsesReplay:
-        # A bound route may still chain and carry server-side reasoning into the context. Only dispatch reads it.
-        route = None if has_bound_request_headers() else self.cache_route_key
-        return request_replay(self.wire, request, cache_route_key=route)
+    def _possible_cache_route_key(self) -> str | None:
+        # Only dispatch reads bound headers. Estimate Codex replay using the configured login; other routes with
+        # bound headers may still chain and carry server-side reasoning into the context.
+        return self.cache_route_key if self.wire.route == "codex" or not has_bound_request_headers() else None
 
     def _marked(self, failure: ProviderError) -> ProviderError:
         """Mark OpenRouter's rejection of encrypted replay items, as an HTTP 400 or as a failed response's error."""

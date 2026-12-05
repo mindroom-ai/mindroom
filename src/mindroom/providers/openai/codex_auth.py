@@ -175,6 +175,7 @@ class CodexLoginStatus:
 
     signed_in: bool
     plan_type: str | None = None
+    has_credentials: bool = False
 
 
 def codex_login_status(
@@ -182,15 +183,15 @@ def codex_login_status(
     codex_home: str | Path | None,
     credentials_manager: CredentialsManager | None = None,
 ) -> CodexLoginStatus:
-    """Return whether ``auth.json`` holds a usable or refreshable ChatGPT login, without refreshing or writing."""
+    """Report whether the login is usable or refreshable, and whether ``auth.json`` is still stored."""
     tokens = _chatgpt_tokens(codex_home=codex_home, credentials_manager=credentials_manager)
-    if tokens is None:
-        return CodexLoginStatus(signed_in=False)
-    refresh_token = tokens.get("refresh_token")
-    has_refresh = isinstance(refresh_token, str) and bool(refresh_token.strip())
-    if _usable_access_token(tokens) is None and not has_refresh:
-        return CodexLoginStatus(signed_in=False)
-    return CodexLoginStatus(signed_in=True, plan_type=_codex_plan_type(tokens))
+    if tokens is not None:
+        refresh_token = tokens.get("refresh_token")
+        has_refresh = isinstance(refresh_token, str) and bool(refresh_token.strip())
+        if _usable_access_token(tokens) is not None or has_refresh:
+            return CodexLoginStatus(signed_in=True, plan_type=_codex_plan_type(tokens), has_credentials=True)
+    auth_path = _codex_home_path(codex_home=codex_home) / "auth.json"
+    return CodexLoginStatus(signed_in=False, has_credentials=auth_path.exists())
 
 
 def codex_account_id(

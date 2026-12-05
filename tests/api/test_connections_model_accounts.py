@@ -38,6 +38,7 @@ _PATH = "/api/connections/model-accounts"
 _ALICE = "@alice:example.org"
 _BOB = "@bob:example.org"
 _CODEX = {"provider": "codex", "id": "gpt-6.2-sol", "extra_kwargs": {"auth_scope": "user"}}
+_SHARED_CODEX = {"provider": "codex", "id": "gpt-6.2-sol"}
 
 
 @pytest.fixture
@@ -120,6 +121,7 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
                 "display_name": "Codex (ChatGPT)",
                 "models": ["My Codex"],
                 "connected": True,
+                "has_credentials": True,
                 "plan_type": "pro",
                 "cli_available": True,
                 "challenge": None,
@@ -135,6 +137,7 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
             assert (await read("alice"))["challenge"] == challenge
             bob = await read("bob")
             assert (bob["connected"], bob["challenge"]) == (False, None)
+            assert not bob["has_credentials"]
             assert (await mutate("disconnect", "bob")).status_code == 204
             assert (await read("alice"))["challenge"] == challenge
             assert disconnected_notice_sent(root, _ALICE, "codex")
@@ -147,6 +150,85 @@ async def test_real_portal_flow_keeps_challenges_and_credentials_on_the_canonica
             assert not disconnected_notice_sent(root, _ALICE, "codex")
         finally:
             await CODEX_LOGINS.close_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True], ids=["stored-credentials", "pending-challenge"])
+async def test_removing_last_user_model_keeps_account_cleanup_available(
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    fake_cli: tuple[Path, Path],  # noqa: ARG001
+    *,
+    pending: bool,
+) -> None:
+    paths, headers = portal
+    publish_api_payload(main.app, {"models": {"default": _CODEX}})
+    home = user_codex_home(paths.storage_root, _ALICE)
+    auth_path = home / "auth.json"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+
+        async def mutate(action: str) -> httpx.Response:
+            return await client.post(f"{_PATH}/codex/{action}", headers=headers["alice"], json={})
+
+        try:
+            challenge = None
+            if pending:
+                started = await mutate("connect")
+                assert started.status_code == 200
+                challenge = started.json()
+                assert challenge["status"] == "pending"
+            else:
+                write_codex_auth(
+                    home,
+                    {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+                    credentials_manager=get_runtime_credentials_manager(paths),
+                )
+
+            publish_api_payload(main.app, {"models": {"default": _SHARED_CODEX}})
+            status = await client.get(_PATH, headers=headers["alice"])
+            assert status.status_code == 200
+            [account] = status.json()["accounts"]
+            assert account["models"] == []
+            assert (account["connected"], account["has_credentials"]) == (not pending, not pending)
+            assert account["challenge"] == challenge
+            assert (await mutate("connect")).status_code == 404
+            assert (await mutate("cancel" if pending else "disconnect")).status_code == 204
+            assert not auth_path.exists()
+            assert (await client.get(_PATH, headers=headers["alice"])).json() == {"accounts": []}
+        finally:
+            await CODEX_LOGINS.close_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotated", [False, True], ids=["enabled", "rotated"])
+async def test_disconnect_removes_an_unreadable_login(
+    tmp_path: Path,
+    portal: tuple[RuntimePaths, dict[str, dict[str, str]]],
+    *,
+    rotated: bool,
+) -> None:
+    paths, headers = portal
+    publish_api_payload(main.app, {"models": {"default": _CODEX}})
+    previous_paths = _runtime_paths(
+        tmp_path,
+        {"MINDROOM_CREDENTIALS_ENCRYPTION_KEY": base64.b64encode(b"o" * 32).decode()},
+    )
+    home = user_codex_home(paths.storage_root, _ALICE)
+    write_codex_auth(
+        home,
+        {"auth_mode": "chatgpt", "tokens": {"access_token": unsigned_jwt({"exp": 4102444800})}},
+        credentials_manager=get_runtime_credentials_manager(previous_paths) if rotated else None,
+    )
+    auth_path = home / "auth.json"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url=_ORIGIN) as client:
+        status = await client.get(_PATH, headers=headers["alice"])
+        assert status.status_code == 200
+        [account] = status.json()["accounts"]
+        assert (account["connected"], account["has_credentials"]) == (False, True)
+        assert auth_path.is_file()
+        assert (await client.post(f"{_PATH}/codex/disconnect", headers=headers["alice"], json={})).status_code == 204
+        assert not auth_path.exists()
+        status = await client.get(_PATH, headers=headers["alice"])
+        assert not status.json()["accounts"][0]["has_credentials"]
 
 
 @pytest.mark.asyncio
