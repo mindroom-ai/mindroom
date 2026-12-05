@@ -17,6 +17,7 @@ import nio
 import pytest
 from structlog.testing import capture_logs
 
+from mindroom.agent_reply_membership import AgentReplyMembershipIndex
 from mindroom.agents import create_agent
 from mindroom.ai import ai_response
 from mindroom.approval.tool_approval import BackgroundScriptToolOrigin, ToolApprovalDecision
@@ -65,7 +66,9 @@ from mindroom.tool_system.invocation import ToolCallContext, execute_tool_call, 
 from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.progress import report_tool_progress, tool_progress_reporter
 from mindroom.tool_system.runtime_context import (
+    DetachedRequesterContext,
     ToolRuntimeContext,
+    detached_requester_context,
     detached_tool_scope,
     emit_custom_event,
     tool_runtime_context,
@@ -582,6 +585,34 @@ async def test_a_call_without_an_identity_records_no_agent_name(tmp_path: Path) 
     log_path = runtime_paths.storage_root / "tracking" / "tool_calls.jsonl"
     [record] = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
     assert "agent_name" not in record
+
+
+@pytest.mark.asyncio
+async def test_detached_authority_without_bindings_uses_the_runner_hooks(tmp_path: Path) -> None:
+    """A requester-only scope does not override the hook bindings supplied by the runner."""
+    seen: list[str] = []
+
+    @hook(EVENT_TOOL_BEFORE_CALL)
+    async def before(ctx: ToolBeforeCallContext) -> None:
+        seen.append(ctx.tool_name)
+
+    async def echo(text: str) -> str:
+        return text
+
+    config = _config(tmp_path)
+    paths = runtime_paths_for(config)
+    authority = DetachedRequesterContext(
+        requester_id="@user:localhost",
+        config=config,
+        runtime_paths=paths,
+        agent_reply_memberships=AgentReplyMembershipIndex(),
+        config_provider=lambda: config,
+        budget_monitor=None,
+    )
+    registry = HookRegistry.from_plugins([_plugin("tool-policy", [before])])
+    with detached_requester_context(authority):
+        await _run_echo_through_middleware(Toolkit(name="demo", tools=[echo]), registry)
+    assert seen == ["echo"]
 
 
 @pytest.mark.asyncio

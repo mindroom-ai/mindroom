@@ -10,6 +10,7 @@ import tempfile
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -1275,14 +1276,19 @@ async def _audit(ctx: object) -> None:
     del ctx
 
 
-def _write_hook_plugins_config(tmp_path: Path, plugin_paths: list[str], *, role: str = "Helpful") -> None:
-    """Write the config file of the plugin reload tests: one agent and ``plugin_paths`` in order."""
+def _write_hook_plugins_config(
+    tmp_path: Path,
+    plugin_entries: list[str | dict[str, Any]],
+    *,
+    role: str = "Helpful",
+) -> None:
+    """Write the config file of the plugin reload tests: one agent and ``plugin_entries`` in order."""
     config_data = {
         "models": {"default": {"provider": "anthropic", "id": "claude-sonnet-5-5"}},
         "router": {"model": "default"},
         "agents": {"assistant": {"display_name": "Assistant", "role": role, "model": "default", "rooms": ["lobby"]}},
         "administrators": ["@owner:localhost"],
-        "plugins": plugin_paths,
+        "plugins": plugin_entries,
     }
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config_data, sort_keys=False), encoding="utf-8")
 
@@ -1298,7 +1304,7 @@ def _live_hook_context(orchestrator: _MultiAgentOrchestrator) -> ConfigReloadedC
         logger=MagicMock(),
         correlation_id="reload",
         _hook_registry_state=orchestrator.hook_registry_state,
-        _hook_registry_snapshot=orchestrator.hook_registry,
+        _hook_registry_snapshot=config_plugins(orchestrator.config, orchestrator.runtime_paths).hooks,
         changed_entities=(),
         added_entities=(),
         removed_entities=(),
@@ -1317,21 +1323,50 @@ async def test_a_hook_stays_active_through_a_config_edit_and_ends_with_a_plugin_
 ) -> None:
     """An edit that leaves the plugin entries alone keeps the live hooks; a plugin reload replaces them."""
     write_hook_plugin(tmp_path / "plugins" / "p", "p", [_audit])
-    _write_hook_plugins_config(tmp_path, ["./plugins/p"])
+    cutoff = date(2026, 12, 4)
+    entries: list[str | dict[str, Any]] = [{"path": "./plugins/p", "settings": {"cutoff": cutoff}}]
+    _write_hook_plugins_config(tmp_path, entries)
     _patch_orchestrator_plugin_update_test_runtime(monkeypatch)
     orchestrator = await initialize_from_config_file(orchestrator_runtime_paths(tmp_path))
     orchestrator.running = True
     context = _live_hook_context(orchestrator)
-    _write_hook_plugins_config(tmp_path, ["./plugins/p"], role="Edited")
+    assert context.is_active()
+    _write_hook_plugins_config(tmp_path, entries, role="Edited")
 
     assert await orchestrator.config_reload._update_config() is True
     assert orchestrator.config.agents["assistant"].role == "Edited"
+    assert orchestrator.config.plugins[0].settings["cutoff"] == cutoff
     assert context.is_active()
-    assert config_plugins(orchestrator.config, orchestrator.runtime_paths).hooks is orchestrator.hook_registry
+    assert _live_hook_context(orchestrator).is_active()
 
     await orchestrator.reload_plugins_now(source="test")
 
     assert not context.is_active()
+    assert _live_hook_context(orchestrator).is_active()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["Helpful", "Edited"], ids=["type-only", "with-agent-edit"])
+async def test_a_plugin_setting_type_edit_republishes_the_live_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    role: str,
+) -> None:
+    """Reload a setting whose YAML type changed even though the Python values compare equal."""
+    write_hook_plugin(tmp_path / "plugins" / "p", "p", [_audit])
+    _write_hook_plugins_config(tmp_path, [{"path": "./plugins/p", "settings": {"retry": 0}}])
+    _patch_orchestrator_plugin_update_test_runtime(monkeypatch)
+    orchestrator = await initialize_from_config_file(orchestrator_runtime_paths(tmp_path))
+    orchestrator.running = True
+    previous = _live_hook_context(orchestrator)
+    assert previous.is_active()
+    _write_hook_plugins_config(tmp_path, [{"path": "./plugins/p", "settings": {"retry": False}}], role=role)
+
+    assert await orchestrator.config_reload._update_config() is True
+    assert orchestrator.config.agents["assistant"].role == role
+    (hook_entry,) = orchestrator.hook_registry.hooks_for(EVENT_MESSAGE_RECEIVED)
+    assert hook_entry.settings["retry"] is False
+    assert not previous.is_active()
     assert _live_hook_context(orchestrator).is_active()
 
 

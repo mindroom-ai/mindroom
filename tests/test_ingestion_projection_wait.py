@@ -595,7 +595,10 @@ async def test_live_upload_in_another_room_does_not_block_ingestion(
         assert session.acked == [blocked, following]
         assert not live.done()
         [outcome] = outcomes
-        assert outcome.failed_deliveries == {("$edit", DeliveryStage.FINAL), ("$upload", DeliveryStage.FINAL)}
+        assert {(item.delivery_id, item.stage) for item in outcome.unsent} == {
+            ("$edit", DeliveryStage.FINAL),
+            ("$upload", DeliveryStage.FINAL),
+        }
         assert not outcome.busy_attempted_prompt_rooms
         assert await principal.claim_interactive_reaction(source_event_id="$reaction") is None
     finally:

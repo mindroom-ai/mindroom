@@ -69,7 +69,7 @@ from mindroom.event_journal import (
     delivery_transaction_id,
 )
 from mindroom.event_journal.approval_cards import terminal_content
-from mindroom.event_journal.matrix_delivery import RecoveryOutcome
+from mindroom.event_journal.matrix_delivery import RecoveryOutcome, StuckDelivery
 from mindroom.matrix.large_messages import (
     _MATRIX_EVENT_HARD_LIMIT,
     _calculate_delivery_event_size,
@@ -866,7 +866,7 @@ async def test_startup_counts_an_unsettled_card_once(tmp_path: Path, outbox_owed
     cards.approvals.pending_approval_cards = AsyncMock(return_value=(card,))
     cards.approvals.retire_approval_card = AsyncMock(return_value=False)
     worker = MagicMock(
-        recover=AsyncMock(return_value=RecoveryOutcome(recovered=0, failed=0)),
+        recover=AsyncMock(return_value=RecoveryOutcome(recovered=0)),
         flush=AsyncMock(return_value="$terminal-edit", side_effect=ValueError(row.error) if outbox_owed else None),
     )
     manager = approval_manager_for_test(test_runtime_paths(tmp_path), cards=cards)
@@ -925,7 +925,7 @@ async def test_startup_recovery_drops_a_transport_failure_settled_by_the_same_pa
     cards.approvals.pending_approval_cards = AsyncMock(
         return_value=(card_view(delivery_id=delivery_id, decided=True),),
     )
-    outcome = RecoveryOutcome(recovered=0, failed=1, failed_deliveries=frozenset({(delivery_id, DeliveryStage.FINAL)}))
+    outcome = RecoveryOutcome(recovered=0, unsent=(StuckDelivery("retry_required", delivery_id, DeliveryStage.FINAL),))
     worker = MagicMock(recover=AsyncMock(return_value=outcome))
     manager = approval_manager_for_test(
         test_runtime_paths(tmp_path),

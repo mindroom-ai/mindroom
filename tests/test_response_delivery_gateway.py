@@ -57,6 +57,7 @@ from mindroom.event_journal.matrix_delivery import (
     MatrixDeliveryWorker,
     PermanentDeliveryError,
     RecoveryOutcome,
+    StuckDelivery,
 )
 from mindroom.event_journal.replies import PreparedReplyRow, ReplyRowRequest
 from mindroom.event_journal.sqlite_backend import SqliteBackend
@@ -1542,7 +1543,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
                     thread_id=None,
                     response_intent=intent,
                 )
-                assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+                outcome = await gateway.recover_deliveries()
+                assert (outcome.recovered, outcome.failed) == (0, 1)
                 assert (await _turn_row(alice, DeliveryStage.FINAL)).response_intent == intent
                 transport.assert_awaited_once()
                 sleep.assert_not_awaited()
@@ -2060,7 +2062,9 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             nio.RoomSendResponse("$sent", _ROOM_ID),
         ]
         gateway.deps.runtime.client = healthy
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+        assert (await gateway.recover_deliveries()).unsent == (
+            StuckDelivery("recovery_exception", "$cause", DeliveryStage.FINAL, _ROOM_ID),
+        )
 
         frozen = await _turn_row(alice, DeliveryStage.FINAL)
         assert frozen.attempted
@@ -2089,7 +2093,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             result=None,
         )
 
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
         acknowledged = await _turn_row(alice, DeliveryStage.FINAL)
         assert acknowledged.acknowledged_event_id == "$sent"
         healthy.upload.assert_awaited_once()
@@ -2131,14 +2135,15 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert pending.response_intent["content"]["body"] == body
 
         # Recovery may also run before the client is repaired. It must not freeze the oversized payload.
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+        recovery = await gateway.recover_deliveries()
+        assert (recovery.recovered, recovery.failed) == (0, 1)
         assert await _turn_row(alice, DeliveryStage.FINAL) == pending
         client.room_send.assert_not_awaited()
         client.upload.side_effect = None
         client.upload.return_value = (nio.UploadResponse("mxc://localhost/deferred"), None)
         client.room_send.return_value = nio.RoomSendResponse("$sent", _ROOM_ID)
 
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
         row = await _turn_row(alice, DeliveryStage.FINAL)
         assert row.acknowledged_event_id == "$sent"
         assert row.result == {"sample_result": "kept"}
@@ -2205,7 +2210,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         client.upload.side_effect = None
         client.upload.return_value = (nio.UploadResponse("mxc://localhost/shutdown"), None)
         client.room_send.return_value = nio.RoomSendResponse("$after-restart", _ROOM_ID)
-        assert await DeliveryGateway(gateway.deps).recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
+        assert await DeliveryGateway(gateway.deps).recover_deliveries() == RecoveryOutcome(recovered=1)
         assert client.upload.await_count == 2
 
     async def test_acknowledged_turn_retry_needs_no_encryption_state(
@@ -2291,7 +2296,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             payload={"body": "done"},
         )
         client.room_send.return_value = nio.RoomSendResponse("$final", _ROOM_ID)
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
         assert await alice.load_matrix_delivery(delivery_id="$cause", stage=DeliveryStage.INITIAL) is None
         client.upload.assert_not_awaited()
 
@@ -2313,7 +2318,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             response_intent=intent,
         )
         outbox.room_membership_epochs[_ROOM_ID] = 1
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=0)
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0)
         row = await _turn_row(outbox, DeliveryStage.FINAL)
         assert row.retired
         assert not row.attempted
@@ -2344,7 +2349,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
         client = gateway.deps.runtime.client
         client.room_send.return_value = nio.RoomSendResponse("$answer", _ROOM_ID)
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
         sent = [send.kwargs["content"] for send in client.room_send.await_args_list]
         assert len(sent) > 1
         for continuation in sent[1:]:
@@ -2409,8 +2414,8 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             outcome = await gateway.recover_deliveries()
         sleep.assert_not_awaited()
         client.upload.assert_awaited_once()
-        assert outcome == RecoveryOutcome(recovered=1, failed=1)
-        assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
+        assert (outcome.recovered, outcome.failed) == (1, 1)
+        assert {(item.delivery_id, item.stage) for item in outcome.unsent} == {("$cause", DeliveryStage.FINAL)}
         assert not pending.attempted
         assert await _turn_row(alice, DeliveryStage.FINAL) == pending
         ready = await _turn_row(alice, DeliveryStage.FINAL, "$ready")
@@ -2463,8 +2468,9 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 
             await self._enqueue_ready_in_another_room(alice, client)
             outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
-            assert outcome == RecoveryOutcome(recovered=1, failed=1)
-            assert outcome.failed_deliveries == {("$cause", DeliveryStage.FINAL)}
+            assert (outcome.recovered, outcome.failed) == (1, 1)
+            assert not outcome.complete
+            assert outcome.unsent == (StuckDelivery("busy", "$cause", DeliveryStage.FINAL, _ROOM_ID),)
             assert (await _turn_row(alice, DeliveryStage.FINAL, "$ready")).acknowledged_event_id == "$ready-sent"
             assert await _turn_row(alice, DeliveryStage.FINAL) == busy
             assert not live.done()
@@ -2510,6 +2516,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
 
         assert not outcome.complete
         assert outcome.failed >= 1
+        assert outcome.unsent == (StuckDelivery(reason="owed_write", reply_id=final.reply_id),)
         client.upload.assert_awaited_once()
         sleep.assert_not_awaited()
         client.room_send.assert_not_awaited()
@@ -2560,18 +2567,82 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         try:
             await asyncio.wait_for(started.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
             outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
-            assert outcome == RecoveryOutcome(recovered=0, failed=1)
+            assert (outcome.recovered, outcome.failed) == (0, 1)
+            assert outcome.unsent == (StuckDelivery(reason="busy", reply_id=final.reply_id),)
             client.room_redact.assert_awaited_once()
         finally:
             release.set()
             settled = await asyncio.wait_for(settlement, timeout=SETTLE_TIMEOUT_SECONDS)
 
         assert not settled
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=0, failed=1)
+        outcome = await gateway.recover_deliveries()
+        assert (outcome.recovered, outcome.failed) == (0, 1)
+        assert outcome.unsent == (StuckDelivery(reason="redaction_pending", reply_id=final.reply_id),)
         client.room_redact.side_effect = None
         client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
         assert (await gateway.recover_deliveries()).complete
         assert not await alice.replies.with_pending_work()
+
+    async def test_recovery_classifies_owed_note_behind_live_send_as_busy(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+    ) -> None:
+        """An owed note inherits its predecessor's busy reason even after the send lock is released."""
+        gateway = _gateway(tmp_path, alice)
+        client = gateway.deps.runtime.client
+        sending = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send(**_kwargs: object) -> None:
+            sending.set()
+            await release.wait()
+            msg = "temporary send failure"
+            raise nio.LocalProtocolError(msg)
+
+        async def deliver() -> None:
+            async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID):
+                assert (await gateway.deliver_final(self._final_request("Answer"))).ending == Owed()
+
+        client.room_send.side_effect = send
+        client.room_redact.return_value = nio.RoomRedactError("temporary error", status_code="M_UNKNOWN")
+        live = asyncio.create_task(deliver())
+        try:
+            await asyncio.wait_for(sending.wait(), timeout=SETTLE_TIMEOUT_SECONDS)
+            final = await _turn_row(alice, DeliveryStage.FINAL)
+            assert final.reply_id is not None
+            assert final.span_id is not None
+            owed = rl.OwedWrite(final.span_id, NoteKind.RESTART)
+            await alice.replies.update(
+                final.reply_id,
+                lambda reply: rl.Transition(
+                    outcome=rl.Outcome.APPLIED,
+                    reply=replace(reply, owed_write=owed, redaction_pending=("$gone",)),
+                ),
+            )
+
+            busy_final = StuckDelivery("busy", "$cause", DeliveryStage.FINAL, _ROOM_ID)
+            outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert outcome.unsent == (busy_final, StuckDelivery(reason="redaction_pending", reply_id=final.reply_id))
+
+            pending_work = alice.replies.with_pending_work
+
+            async def release_before_debt() -> tuple[rl.Reply, ...]:
+                release.set()
+                await live
+                return await pending_work()
+
+            client.room_redact.return_value = nio.RoomRedactResponse("$redaction", _ROOM_ID)
+            with patch.object(type(alice.replies), "with_pending_work", AsyncMock(side_effect=release_before_debt)):
+                outcome = await asyncio.wait_for(gateway.recover_deliveries(), timeout=SETTLE_TIMEOUT_SECONDS)
+            assert not outcome.complete
+            assert outcome.failed == 2
+            assert outcome.unsent == (busy_final, StuckDelivery(reason="busy", reply_id=final.reply_id))
+            assert any(stage is DeliveryStage.EDIT for _, stage in await alice.unresolved_reply_rows(final.reply_id))
+            client.room_send.assert_awaited_once()
+        finally:
+            release.set()
+            await asyncio.wait_for(live, timeout=SETTLE_TIMEOUT_SECONDS)
 
     async def test_recovery_does_not_retry_a_blocked_initial_twice(
         self,
@@ -2605,10 +2676,71 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         )
         client.upload.reset_mock()
         outcome = await gateway.recover_deliveries()
-        assert outcome.failed_deliveries == {("$cause", DeliveryStage.INITIAL), ("$cause", DeliveryStage.FINAL)}
+        assert {(item.delivery_id, item.stage) for item in outcome.unsent if item.stage is not None} == {
+            ("$cause", DeliveryStage.INITIAL),
+            ("$cause", DeliveryStage.FINAL),
+        }
+        assert StuckDelivery("retry_required", "$cause", DeliveryStage.FINAL, _ROOM_ID) in outcome.unsent
         client.upload.assert_awaited_once()
         client.room_send.assert_not_awaited()
         assert any(stage is DeliveryStage.EDIT for _, stage in await alice.unresolved_reply_rows(final.reply_id))
+
+    @pytest.mark.parametrize("reply_row", [True, False], ids=["reply", "non-reply"])
+    async def test_recovery_keeps_a_row_behind_a_busy_predecessor_busy(
+        self,
+        tmp_path: Path,
+        alice: PrincipalStore,
+        reply_row: bool,
+    ) -> None:
+        """Releasing the lock does not unblock a successor while its skipped predecessor is still owed."""
+        if reply_row:
+            gateway = _gateway(tmp_path, alice)
+            gateway.deps.runtime.client.room_send.side_effect = nio.LocalProtocolError("temporary send failure")
+            request = self._final_request("Answer")
+            async with reply_span(alice, source_event_id="$cause", room_id=_ROOM_ID) as handle:
+                placeholder = initial_write(handle, Presentation(), placeholder_only=True)
+                await gateway.send_text(
+                    SendTextRequest(request.target, "Thinking...", reply_write=placeholder, provenance=SYSTEM_OUTPUT),
+                )
+                assert (await gateway.deliver_final(request)).ending == Owed()
+            lock_key = f"reply:{handle.reply_id}"
+        else:
+            lock_key = "$cause"
+            for stage in (DeliveryStage.INITIAL, DeliveryStage.FINAL):
+                await alice.enqueue_matrix_delivery(
+                    delivery_id=lock_key,
+                    stage=stage,
+                    room_id=_ROOM_ID,
+                    thread_id=None,
+                    payload={"msgtype": "m.text", "body": stage.value},
+                )
+                if stage is DeliveryStage.INITIAL:
+                    # The non-reply FINAL can overtake only an unattempted INITIAL.
+                    assert await alice.claim_matrix_delivery(delivery_id=lock_key, stage=stage)
+
+        send = AsyncMock()
+        worker = MatrixDeliveryWorker(store=alice, send=send)
+        lock = asyncio.Lock()
+        worker.delivery_locks[lock_key] = lock
+        await lock.acquire()
+        visited_predecessor = False
+
+        async def worker_for(_delivery_id: str) -> MatrixDeliveryWorker:
+            nonlocal visited_predecessor
+            if visited_predecessor:
+                lock.release()  # The live send let go without acknowledging the initial row.
+            visited_predecessor = True
+            return worker
+
+        outcome = await worker.recover(worker_for)
+        assert not outcome.complete
+        assert outcome.failed == 2
+        assert outcome.unsent == (
+            StuckDelivery("busy", "$cause", DeliveryStage.INITIAL, _ROOM_ID),
+            StuckDelivery("busy", "$cause", DeliveryStage.FINAL, _ROOM_ID),
+        )
+        assert not outcome.busy_attempted_prompt_rooms
+        send.assert_not_awaited()
 
     async def test_deferred_reply_fits_the_edit_after_its_create_binds(
         self,
@@ -2645,7 +2777,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
         assert client.room_send.await_count == 2  # The initial reply and its immediate retry.
         client.upload.return_value = (nio.UploadResponse("mxc://localhost/late-edit"), None)
 
-        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=2, failed=0)
+        assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=2)
         frozen = await _turn_row(alice, DeliveryStage.FINAL)
         assert frozen.acknowledged_event_id == "$edit"
         assert frozen.edits_event_id == "$placeholder"
@@ -2719,7 +2851,7 @@ class TestTurnDeliveryGoesThroughTheOutbox:
             return
 
         assert final.acknowledged_event_id == "$edit", final.permanent_failure_reason
-        assert outcome == RecoveryOutcome(recovered=2, failed=0)
+        assert outcome == RecoveryOutcome(recovered=2)
         assert pending.result is None
         assert pending.payload is None
         assert pending.response_intent is not None
@@ -4060,11 +4192,11 @@ class TestGenericDeliveryDeviceChangePolicy:
         assert recovered is not None
         if accepted_before_crash:
             assert sent == []
-            assert outcome == RecoveryOutcome(recovered=1, failed=0)
+            assert outcome == RecoveryOutcome(recovered=1)
             assert recovered.acknowledged_event_id == "$notice-old-device"
         else:
             assert len(sent) == 1
-            assert outcome == RecoveryOutcome(recovered=1, failed=0)
+            assert outcome == RecoveryOutcome(recovered=1)
             assert recovered.acknowledged_event_id == "$duplicate"
 
     async def test_source_less_delivery_is_adopted_by_its_frozen_content(
@@ -4114,7 +4246,7 @@ class TestGenericDeliveryDeviceChangePolicy:
         outcome = await gateway._response_delivery(send, handoff=None).recover()
 
         stored = await alice.load_matrix_delivery(delivery_id="scheduled-turn", stage=DeliveryStage.FINAL)
-        assert outcome == RecoveryOutcome(recovered=1, failed=0)
+        assert outcome == RecoveryOutcome(recovered=1)
         send.assert_not_awaited()
         assert stored is not None
         assert stored.acknowledged_event_id == "$prior"
@@ -4193,7 +4325,7 @@ class TestGenericDeliveryDeviceChangePolicy:
             outcome = await gateway._response_delivery(never_sends, handoff=None).recover()
 
         stored = await alice.load_matrix_delivery(delivery_id="segmented-turn", stage=DeliveryStage.FINAL)
-        assert outcome == RecoveryOutcome(recovered=1, failed=0)
+        assert outcome == RecoveryOutcome(recovered=1)
         assert stored is not None
         assert stored.acknowledged_event_id == "$prior-primary"
         # The second duplicate and the tail were missing: exactly those go out.
@@ -4258,7 +4390,7 @@ class TestGenericDeliveryDeviceChangePolicy:
         outcome = await gateway._response_delivery(send, handoff=None).recover()
 
         stored = await alice.load_matrix_delivery(delivery_id="$source", stage=DeliveryStage.FINAL)
-        assert outcome == RecoveryOutcome(recovered=1, failed=0)
+        assert outcome == RecoveryOutcome(recovered=1)
         send.assert_awaited_once()
         assert stored is not None
         assert stored.acknowledged_event_id == "$replacement"
@@ -4283,8 +4415,8 @@ class TestGenericDeliveryDeviceChangePolicy:
         second = await worker.recover()
 
         stored = await alice.load_matrix_delivery(delivery_id="turn-1", stage=DeliveryStage.FINAL)
-        assert first == RecoveryOutcome(recovered=0, failed=0)
-        assert second == RecoveryOutcome(recovered=0, failed=0)
+        assert first == RecoveryOutcome(recovered=0)
+        assert second == RecoveryOutcome(recovered=0)
         send.assert_awaited_once()
         assert stored is not None
         assert stored.permanent_failure_reason == "matrix event exceeds the hard size limit"
@@ -4663,7 +4795,7 @@ class TestTurnDeliverySerialization:
         assert stored is not None
         assert stored.acknowledged_event_id == "$final"
         assert sent == [DeliveryStage.FINAL]
-        assert await delivery.recover() == RecoveryOutcome(recovered=0, failed=0)
+        assert await delivery.recover() == RecoveryOutcome(recovered=0)
 
     async def test_process_shutdown_after_user_cancel_leaves_enqueued_send_for_recovery(
         self,
@@ -4713,7 +4845,7 @@ class TestTurnDeliverySerialization:
         assert stored is not None
         assert stored.acknowledged_event_id is None
         assert sent == []
-        assert await delivery.recover() == RecoveryOutcome(recovered=1, failed=0)
+        assert await delivery.recover() == RecoveryOutcome(recovered=1)
         assert sent == [DeliveryStage.FINAL]
 
     async def test_process_shutdown_during_recovery_marker_write_defers_matrix_send(
@@ -4772,7 +4904,7 @@ class TestTurnDeliverySerialization:
         assert stored.sending_device_id == "DEVICE1"
         assert stored.acknowledged_event_id is None
         assert sent == []
-        assert await delivery.recover() == RecoveryOutcome(recovered=1, failed=0)
+        assert await delivery.recover() == RecoveryOutcome(recovered=1)
         assert sent == [DeliveryStage.FINAL]
 
     async def test_process_shutdown_after_recovery_send_starts_finishes_acknowledgement(
@@ -4815,7 +4947,7 @@ class TestTurnDeliverySerialization:
         assert stored is not None
         assert stored.acknowledged_event_id == "$final"
         assert sent == [DeliveryStage.FINAL]
-        assert await delivery.recover() == RecoveryOutcome(recovered=0, failed=0)
+        assert await delivery.recover() == RecoveryOutcome(recovered=0)
 
     async def test_cancelled_final_finishes_after_claiming_starts(
         self,
@@ -4867,7 +4999,7 @@ class TestTurnDeliverySerialization:
         assert stored is not None
         assert stored.acknowledged_event_id == "$final"
         assert sent == [DeliveryStage.FINAL]
-        assert await delivery.recover() == RecoveryOutcome(recovered=0, failed=0)
+        assert await delivery.recover() == RecoveryOutcome(recovered=0)
 
     async def test_process_shutdown_after_claim_starts_leaves_send_for_recovery(
         self,
@@ -4924,7 +5056,7 @@ class TestTurnDeliverySerialization:
         assert stored is not None
         assert stored.acknowledged_event_id is None
         assert sent == []
-        assert await delivery.recover() == RecoveryOutcome(recovered=1, failed=0)
+        assert await delivery.recover() == RecoveryOutcome(recovered=1)
         assert sent == [DeliveryStage.FINAL]
 
     async def test_process_shutdown_before_matrix_send_leaves_marked_row_for_recovery(
@@ -4984,7 +5116,7 @@ class TestTurnDeliverySerialization:
         assert stored.acknowledged_event_id is None
         assert stored.sending_device_id == "DEVICE1"
         assert sent == []
-        assert await delivery.recover() == RecoveryOutcome(recovered=1, failed=0)
+        assert await delivery.recover() == RecoveryOutcome(recovered=1)
         assert sent == [DeliveryStage.FINAL]
 
 
@@ -5136,7 +5268,7 @@ async def test_a_late_bound_reply_edit_is_found_by_what_it_sent(
     gateway = _gateway(tmp_path, alice, sending_device_id="NEW-DEVICE")
     client = gateway.deps.runtime.client
     client.room_messages.return_value = nio.RoomMessagesResponse(_ROOM_ID, [prior], start="start", end=None)
-    assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1, failed=0)
+    assert await gateway.recover_deliveries() == RecoveryOutcome(recovered=1)
     assert (await _turn_row(alice, DeliveryStage.FINAL)).acknowledged_event_id == "$earlier-copy"
     client.room_send.assert_not_awaited()
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
-import json
 import sys
 import threading
 import tokenize
@@ -41,7 +40,7 @@ from mindroom.tool_system.registry import (
 from mindroom.tool_system.registry import factory_origin as tool_factory_origin
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
     from types import ModuleType
 
     from starlette.requests import HTTPConnection
@@ -55,6 +54,7 @@ if TYPE_CHECKING:
     from mindroom.oauth.providers import OAuthProvider
     from mindroom.plugin_lifecycle import PluginLifespan
     from mindroom.tool_system.declarations import ToolMetadata
+    from mindroom.tool_system.registry import ToolkitGrants
 
 __all__ = [
     "PLUGIN_NAME_SCOPE_KEY",
@@ -78,6 +78,7 @@ __all__ = [
     "refresh_plugins",
     "release_plugins",
     "staged_plugins",
+    "with_toolkit_grants",
     "worker_preload_plugin_paths",
 ]
 
@@ -87,6 +88,22 @@ _CONFIGURED_PLUGIN_ROOT_CACHE_MAX_SIZE = 128
 # Guards the canonical plugin modules in sys.modules, the module cache, the root packages, and the published generation.
 _PLUGIN_LOCK = threading.RLock()
 _CANDIDATE_NAMESPACES = itertools.count()
+_EMPTY_HOOKS = HookRegistry.empty()
+
+type _HookKey = tuple[tuple[Path, int, Hashable], ...]
+
+
+def _hook_cache_key(configured: Sequence[_ConfiguredPlugin]) -> _HookKey | None:
+    """Key loaded roots and compilation inputs; arbitrary in-process objects need not be internable."""
+    key = []
+    for plugin in configured:
+        if plugin.loaded is None:
+            continue
+        inputs = plugin.entry_config.hook_inputs_key()
+        if inputs is None:
+            return None
+        key.append((plugin.loaded.root, plugin.plugin_order, inputs))
+    return tuple(key)
 
 
 class _ConfiguredPluginRootCacheKey(NamedTuple):
@@ -146,19 +163,27 @@ class PluginGeneration:
     modules: Mapping[str, ModuleType] = field(default_factory=lambda: MappingProxyType({}))
     module_cache: Mapping[str, plugin_imports._ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
     primary_owned: bool = False
-    _hooks: dict[tuple[str, str], HookRegistry] = field(default_factory=dict, repr=False)
+    _hooks: weakref.WeakValueDictionary[_HookKey, HookRegistry] = field(
+        default_factory=weakref.WeakValueDictionary,
+        repr=False,
+    )
     _hooks_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
-    def hooks(self, configured: Sequence[_ConfiguredPlugin], key: tuple[str, str]) -> HookRegistry:
-        """Return the hooks of the configured plugins this generation loaded, one registry per equal plugin entries.
+    def _hook_registry(self, configured: Sequence[_ConfiguredPlugin]) -> HookRegistry:
+        """Share hook snapshots while live views hold them, by resolved roots and compilation inputs.
 
-        Hook contexts tell whether their registry is still live by identity, so configs whose plugin entries are equal
-        share one registry.
+        Hook contexts tell whether their registry is still live by identity.
         """
+        loaded = [plugin for plugin in configured if plugin.loaded is not None]
+        if not loaded:
+            return _EMPTY_HOOKS
+        key = _hook_cache_key(loaded)
+        if key is None:
+            return HookRegistry.from_plugins(loaded)
         with self._hooks_lock:
             registry = self._hooks.get(key)
             if registry is None:
-                registry = HookRegistry.from_plugins(plugin for plugin in configured if plugin.loaded is not None)
+                registry = HookRegistry.from_plugins(loaded)
                 self._hooks[key] = registry
             return registry
 
@@ -231,11 +256,22 @@ class ConfigPlugins:
     runtime_paths: RuntimePaths
     plugin_entries: tuple[PluginEntryConfig, ...]
     mcp_servers: Mapping[str, MCPServerConfig]
+    local_toolkits: ToolkitGrants = field(default_factory=lambda: MappingProxyType({}), repr=False)
+    local_hooks: tuple[HookCallback, ...] = field(default=(), repr=False)
 
     @classmethod
     def of(cls, generation: PluginGeneration, config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
         """Return ``config``'s view of ``generation``."""
         return cls(generation, runtime_paths, tuple(config.plugins), MappingProxyType(dict(config.mcp_servers)))
+
+    def for_config(self, config: Config, runtime_paths: RuntimePaths) -> ConfigPlugins:
+        """Apply another config within the same invocation, retaining its in-process grants and callbacks."""
+        return replace(
+            self,
+            runtime_paths=runtime_paths,
+            plugin_entries=tuple(config.plugins),
+            mcp_servers=MappingProxyType(dict(config.mcp_servers)),
+        )
 
     @cached_property
     def _configured(self) -> tuple[_ConfiguredPlugin, ...]:
@@ -275,16 +311,16 @@ class ConfigPlugins:
             unavailable=unavailable,
             unresolved_plugin_sources=frozenset(unresolved),
         )
-        return mask_runtime_unavailable_tools(registry, self.runtime_paths)
+        return with_toolkit_grants(
+            mask_runtime_unavailable_tools(registry, self.runtime_paths),
+            self.local_toolkits,
+            self.mcp_servers,
+        )
 
     @cached_property
     def hooks(self) -> HookRegistry:
         """Return the hooks of the configured plugins, with the config's plugin settings and hook overrides."""
-        key = (
-            str(self.runtime_paths.config_dir),
-            json.dumps([entry.model_dump(mode="json") for entry in self.plugin_entries], sort_keys=True),
-        )
-        return self.generation.hooks(self._configured, key)
+        return self.generation._hook_registry(self._configured).with_callbacks(self.local_hooks)
 
     @cached_property
     def skill_roots(self) -> tuple[Path, ...]:
@@ -538,6 +574,22 @@ def _mcp_tool_entries(mcp_servers: Mapping[str, MCPServerConfig]) -> dict[str, T
     from mindroom.mcp.registry import mcp_tool_entries  # noqa: PLC0415
 
     return mcp_tool_entries(mcp_servers)
+
+
+def with_toolkit_grants(
+    registry: ToolRegistry,
+    grants: ToolkitGrants,
+    mcp_servers: Mapping[str, MCPServerConfig],
+) -> ToolRegistry:
+    """Apply the same toolkit name reservations to preflight and loaded plugin registries."""
+    if not grants:
+        return registry
+    from mindroom.config.models import TOOL_PRESETS  # noqa: PLC0415 - keep tool registry imports slim.
+    from mindroom.mcp.registry import mcp_tool_name  # noqa: PLC0415 - MCP toolkits import the plugin system.
+
+    # The agent catalog reserves "agent" for generated functions.
+    reserved = TOOL_PRESETS.keys() | {"agent"} | {mcp_tool_name(server_id) for server_id in mcp_servers}
+    return registry.with_toolkit_grants(grants, reserved_names=reserved)
 
 
 def prepare_plugins(config: Config, runtime_paths: RuntimePaths) -> PluginGeneration:

@@ -6,17 +6,17 @@ import inspect
 import sys
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 from mindroom.logging_config import get_logger
-from mindroom.tool_system.declarations import ToolMetadata, ToolValidationInfo
+from mindroom.tool_system.declarations import ToolCategory, ToolFileAccess, ToolMetadata, ToolValidationInfo
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Collection, Iterator, Mapping
 
     from mindroom.tool_system.authoring import Toolkit
 
@@ -25,6 +25,7 @@ __all__ = [
     "PLUGIN_MODULE_PREFIX",
     "ToolMetadataValidationError",
     "ToolRegistry",
+    "ToolkitGrants",
     "builtin_tool_registry",
     "compose_tool_registry",
     "factory_origin",
@@ -48,6 +49,9 @@ _PLUGIN_ROOTS: set[Path] = set()
 
 class ToolMetadataValidationError(ValueError):
     """Raised when runtime tool metadata derived from authored config is invalid."""
+
+
+type ToolkitGrants = Mapping[str, Mapping[str, Toolkit]]
 
 
 def factory_origin(factory: object) -> tuple[str, str] | None:
@@ -131,6 +135,37 @@ class ToolRegistry:
     unavailable: Mapping[str, ToolMetadata] = field(default_factory=lambda: MappingProxyType({}))
     unresolved_plugin_sources: frozenset[str] = frozenset()
     runtime_unavailable: frozenset[str] = frozenset()
+    local_toolkits: ToolkitGrants = field(default_factory=lambda: MappingProxyType({}), repr=False)
+
+    @cached_property
+    def local_tool_names(self) -> frozenset[str]:
+        """Return toolkit names whose availability depends on an in-process grant."""
+        return frozenset(name for grant in self.local_toolkits.values() for name in grant)
+
+    def with_toolkit_grants(self, grants: ToolkitGrants, *, reserved_names: Collection[str]) -> ToolRegistry:
+        """Register metadata for borrowed toolkits, without sharing their instances across agents."""
+        if not grants:
+            return self
+        functions: dict[str, set[str]] = {}
+        for grant in grants.values():
+            for name, toolkit in grant.items():
+                if name in self.entries or name in self.unavailable or name in reserved_names:
+                    msg = f"In-process toolkit {name!r} conflicts with a registered tool"
+                    raise ToolMetadataValidationError(msg)
+                functions.setdefault(name, set()).update(toolkit.functions)
+        entries = {
+            name: ToolMetadata(
+                name=name,
+                display_name=name,
+                description="In-process toolkit",
+                category=ToolCategory.DEVELOPMENT,
+                file_access=ToolFileAccess.UNCONFINED,
+                function_names=tuple(sorted(names)),
+                supports_toolkit_filters=True,
+            )
+            for name, names in functions.items()
+        }
+        return replace(self, entries=MappingProxyType({**self.entries, **entries}), local_toolkits=grants)
 
     def get(self, name: str) -> ToolMetadata | None:
         """Return the metadata of one registered tool."""

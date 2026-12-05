@@ -120,7 +120,7 @@ class MCPServerState:
     catalog: MCPServerCatalog | None = None
     session: ClientSession | None = None
     session_owner_task: asyncio.Task[None] | None = None
-    session_close_event: asyncio.Event | None = None
+    session_close_request: asyncio.Future[float] | None = None
     semaphore: asyncio.Semaphore = field(init=False)
     connected: bool = False
     stale: bool = False

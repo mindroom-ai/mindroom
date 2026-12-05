@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from mindroom.automations.registry import AutomationCatalog, compile_automations
+from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.logging_config import get_logger
+from mindroom.tool_system.plugin_identity import LOCAL_HOOK_PLUGIN_NAME
 
 from .decorators import get_hook_metadata
 from .types import EVENT_BOT_READY, EVENT_CONFIG_RELOADED, EVENT_TURN_RESOLVE_PLAN, HookCallback, RegisteredHook
@@ -17,7 +19,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
 
     from mindroom.automations.registry import CheckFn
-    from mindroom.config.plugin import PluginEntryConfig
 
     from .types import HookScope
 
@@ -60,6 +61,15 @@ def _callback_source_lineno(callback: HookCallback) -> int:
 
 
 @dataclass(frozen=True, slots=True)
+class _LocalHooks:
+    discovered_hooks: tuple[HookCallback, ...]
+    name: str = LOCAL_HOOK_PLUGIN_NAME
+    entry_config: PluginEntryConfig = field(default_factory=lambda: PluginEntryConfig(path=LOCAL_HOOK_PLUGIN_NAME))
+    plugin_order: int = 0
+    discovered_automations: tuple[CheckFn, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class HookRegistry:
     """Compiled immutable snapshot of what loaded plugins provide: hooks by event, and automations by name."""
 
@@ -80,7 +90,7 @@ class HookRegistry:
 
         for plugin in plugins:
             discovered_names: set[str] = set()
-            for callback in plugin.discovered_hooks:
+            for callback_order, callback in enumerate(plugin.discovered_hooks):
                 metadata = get_hook_metadata(callback)
                 if metadata is None:
                     continue
@@ -139,7 +149,9 @@ class HookRegistry:
                         callback=callback,
                         settings=dict(plugin.entry_config.settings),
                         plugin_order=plugin.plugin_order,
-                        source_lineno=_callback_source_lineno(callback),
+                        source_lineno=callback_order
+                        if isinstance(plugin, _LocalHooks)
+                        else _callback_source_lineno(callback),
                         agents=agents,
                         rooms=metadata.rooms,
                         required=metadata.required,
@@ -171,6 +183,19 @@ class HookRegistry:
     def hooks_for(self, event_name: str) -> tuple[RegisteredHook, ...]:
         """Return compiled hooks for one event name."""
         return self._hooks_by_event.get(event_name, ())
+
+    def with_callbacks(self, callbacks: tuple[HookCallback, ...]) -> HookRegistry:
+        """Add invocation-local hooks, after configured hooks of the same priority, without changing automations."""
+        if not callbacks:
+            return self
+        local = HookRegistry.from_plugins([_LocalHooks(callbacks)])
+        return HookRegistry(
+            _hooks_by_event={
+                event: tuple(sorted((*self.hooks_for(event), *local.hooks_for(event)), key=lambda hook: hook.priority))
+                for event in self._hooks_by_event.keys() | local._hooks_by_event.keys()
+            },
+            automations=self.automations,
+        )
 
     def has_hooks(self, event_name: str) -> bool:
         """Return whether any hooks are registered for one event."""

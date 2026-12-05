@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING
 import httpx2
 import mcp.client.sse as mcp_sse_client
 from mcp.client.sse import sse_client
-from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
+from mcp.client.stdio import StdioServerParameters, get_default_environment
 from mcp.client.streamable_http import streamable_http_client
 
+from mindroom.mcp.stdio import open_stdio
 from mindroom.server_fetch_httpx2 import ServerFetchAsyncHTTPX2Transport
 from mindroom.server_fetch_url import validate_server_fetch_url
 
@@ -163,15 +164,6 @@ def _build_stdio_server_parameters(
 
 
 @asynccontextmanager
-async def _open_stdio(
-    server_config: MCPServerConfig,
-    runtime_paths: RuntimePaths,
-) -> AsyncIterator[_TransportStreams]:
-    async with stdio_client(_build_stdio_server_parameters(server_config, runtime_paths)) as streams:
-        yield streams
-
-
-@asynccontextmanager
 async def _streamable_http_client(
     url: str,
     *,
@@ -262,10 +254,18 @@ def build_transport_handle(
     runtime_paths: RuntimePaths,
     *,
     extra_headers: Mapping[str, str] | None = None,
+    close_request: asyncio.Future[float] | None = None,
 ) -> _MCPTransportHandle:
     """Build a deferred transport opener for one configured MCP server."""
     if server_config.transport == "stdio":
-        return _MCPTransportHandle(transport="stdio", opener=lambda: _open_stdio(server_config, runtime_paths))
+        return _MCPTransportHandle(
+            transport="stdio",
+            opener=lambda: open_stdio(
+                _build_stdio_server_parameters(server_config, runtime_paths),
+                close_timeout_seconds=server_config.close_timeout_seconds,
+                close_request=close_request,
+            ),
+        )
     private_networks = _PRIVATE_NETWORKS if server_config.allow_private_network else ()
     allow_loopback = server_config.allow_loopback
     if server_config.transport == "sse":

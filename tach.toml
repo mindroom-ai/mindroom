@@ -5387,10 +5387,12 @@ depends_on = [
 path = "mindroom.hooks.registry"
 depends_on = [
     "mindroom.automations.registry",
+    "mindroom.config.plugin",
     "mindroom.constants",
     "mindroom.hooks.decorators",
     "mindroom.hooks.types",
     "mindroom.logging_config",
+    "mindroom.tool_system.plugin_identity",
 ]
 
 [[modules]]
@@ -6868,6 +6870,7 @@ depends_on = [
     "mindroom.mcp.errors",
     "mindroom.tool_system.authoring",
     "mindroom.tool_system.filters",
+    "mindroom.tool_system.tool_function",
 ]
 visibility = [
     "mindroom.agents",
@@ -9898,6 +9901,7 @@ depends_on = [
     "mindroom.tool_system.registry",
     "mindroom.credentials.manager",
     "mindroom.tool_system.settings",
+    "mindroom.tool_system.toolkits",
 ]
 
 [[modules]]
@@ -9943,6 +9947,7 @@ depends_on = [
     "mindroom.egress_broker.env",
     "mindroom.http_validation",
     "mindroom.automations.registry",
+    "mindroom.config.models",
     "mindroom.config.plugin",
     "mindroom.hooks",
     "mindroom.mcp.registry",
@@ -11773,7 +11778,7 @@ expose = [
 from = ["mindroom.tool_system.context_scope"]
 
 [[interfaces]]
-expose = ["plugin_state_root", "validate_plugin_name"]
+expose = ["LOCAL_HOOK_PLUGIN_NAME", "plugin_state_root", "validate_plugin_name"]
 from = ["mindroom.tool_system.plugin_identity"]
 
 [[interfaces]]
@@ -15183,6 +15188,7 @@ visibility = [
 [[modules]]
 path = "mindroom.tool_system.toolkit_builder"
 depends_on = [
+    "mindroom.config.models",
     "mindroom.credentials.manager",
     "mindroom.custom_tools.agent_manager",
     "mindroom.custom_tools.compact_context",
@@ -19177,8 +19183,13 @@ path = "mindroom.mcp.results"
 depends_on = ["mindroom.json_utils", "mindroom.llm", "mindroom.mcp.errors", "mindroom.tool_system.tool_function"]
 
 [[modules]]
+path = "mindroom.mcp.stdio"
+depends_on = ["mindroom.background_tasks"]
+visibility = ["mindroom.mcp.transports"]
+
+[[modules]]
 path = "mindroom.mcp.transports"
-depends_on = ["mindroom.server_fetch_httpx2", "mindroom.server_fetch_url"]
+depends_on = ["mindroom.mcp.stdio", "mindroom.server_fetch_httpx2", "mindroom.server_fetch_url"]
 
 [[modules]]
 path = "mindroom.mcp.types"
@@ -19668,9 +19679,11 @@ depends_on = [
     "mindroom.ai",
     "mindroom.config.runtime",
     "mindroom.config.resolution",
+    "mindroom.config.tool_aliases",
     "mindroom.constants",
     "mindroom.delegation.lifecycle",
     "mindroom.entity_resolution",
+    "mindroom.hooks",
     "mindroom.llm",
     "mindroom.logging_config",
     "mindroom.matrix.state",
@@ -19680,10 +19693,13 @@ depends_on = [
     "mindroom.providers.model_http_client",
     "mindroom.response_turn",
     "mindroom.tool_system.agent_tools",
+    "mindroom.tool_system.authoring",
     "mindroom.tool_system.output_files",
     "mindroom.tool_system.placement",
     "mindroom.tool_system.plugins",
+    "mindroom.tool_system.registry",
     "mindroom.tool_system.runtime_context",
+    "mindroom.tool_system.toolkits",
     "mindroom.tool_system.worker_routing",
     "mindroom.turn_model",
     "mindroom.background_tasks",
@@ -20247,7 +20263,6 @@ depends_on = [
     "mindroom.custom_tools.workflow_peers",
     "mindroom.event_journal",
     "mindroom.file_locks",
-    "mindroom.hooks",
     "mindroom.mcp.toolkit",
     "mindroom.path_confinement",
     "mindroom.script_runs.broker",

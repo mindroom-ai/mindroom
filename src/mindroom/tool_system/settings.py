@@ -632,6 +632,7 @@ def offered_functions(
     metadata: ToolMetadata,
     settings: Mapping[str, object],
     *,
+    available_functions: tuple[str, ...] | None = None,
     validate_filters: bool = False,
     runs_in_worker: bool = False,
 ) -> tuple[frozenset[str] | None, bool]:
@@ -641,6 +642,7 @@ def offered_functions(
     toolkit declares no function names, as a plugin or MCP server may, and no allowlist names them. A toolkit that
     names no writing functions writes when it runs code. Request filter validation only when the declared functions
     and enable flags predict what the constructor registers, as they do for shell.
+    ``available_functions`` can supply the exact instance surface while keeping declared exclusions valid.
     """
     values = {config_field.name: config_field.default for config_field in metadata.config_fields or ()} | dict(settings)
     include, exclude = (
@@ -660,7 +662,7 @@ def offered_functions(
             return enabled if filtered is None else filtered
         return frozenset(name for name in enabled if tool_name_allowed(name, include=include, exclude=exclude))
 
-    available = metadata.function_names or include
+    available = available_functions if available_functions is not None else metadata.function_names or include
     if (
         metadata.name == "shell"
         and available is not None

@@ -52,6 +52,7 @@ from mindroom.tool_system.registry import ToolMetadataValidationError
 from mindroom.tool_system.settings import ToolConfigOverrideError, validate_authored_tool_entry_overrides
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from mindroom.config.personal_agents import PersonalAgentRoster, PersonalAgentTemplateConfig
@@ -98,6 +99,7 @@ def validate_config_with_runtime_tools(
     *,
     tolerate_plugin_load_errors: bool = False,
     roster: PersonalAgentRoster | None = None,
+    tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
     """Validate a config and retain the candidate tools and plugin skips for the config actually returned."""
     candidate = roster is not None
@@ -110,6 +112,7 @@ def validate_config_with_runtime_tools(
         expansion.data,
         runtime_paths,
         tolerate_plugin_load_errors=tolerate_plugin_load_errors,
+        tool_registry_overlay=tool_registry_overlay,
     )
     if expansion.probe_data is not None:
         # A template or override nobody uses yet must fail now, not at a later reload that onboards someone.
@@ -118,6 +121,7 @@ def validate_config_with_runtime_tools(
                 expansion.probe_data,
                 runtime_paths,
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
+                tool_registry_overlay=tool_registry_overlay,
             )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             msg = f"personal_agents would generate an invalid agent for a new user: {config_validation_summary(exc)}"
@@ -140,6 +144,7 @@ def validate_config_with_runtime_tools(
                 generated_data,
                 runtime_paths,
                 tolerate_plugin_load_errors=tolerate_plugin_load_errors,
+                tool_registry_overlay=tool_registry_overlay,
             )
         except (ValidationError, ConfigRuntimeValidationError) as exc:
             if candidate:
@@ -156,6 +161,7 @@ def _validate_runtime_data(
     runtime_paths: RuntimePaths,
     *,
     tolerate_plugin_load_errors: bool,
+    tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
 ) -> tuple[Config, ToolRegistry, tuple[SkippedPlugin, ...]]:
     config = Config.model_validate(data, context={"runtime_paths": runtime_paths})
     # A sandbox runner runs tool calls, never a model, and its config snapshot carries no models.
@@ -170,6 +176,7 @@ def _validate_runtime_data(
             config,
             runtime_paths,
             tolerate_plugin_load_errors=tolerate_plugin_load_errors,
+            tool_registry_overlay=tool_registry_overlay,
         )
     except (PluginValidationError, ToolConfigOverrideError, ToolMetadataValidationError) as exc:
         raise ConfigRuntimeValidationError(str(exc)) from exc
@@ -267,6 +274,7 @@ def _validate_authored_tool_entries(
     runtime_paths: RuntimePaths,
     *,
     tolerate_plugin_load_errors: bool,
+    tool_registry_overlay: Callable[[Config, ToolRegistry], ToolRegistry] | None = None,
 ) -> tuple[ToolRegistry, tuple[SkippedPlugin, ...]]:
     """Validate authored tool references against the tools this candidate config can build.
 
@@ -276,6 +284,8 @@ def _validate_authored_tool_entries(
     tools, skipped = plugins.candidate_tool_registry(config, runtime_paths)
     if skipped and not tolerate_plugin_load_errors:
         raise skipped[0].error
+    if tool_registry_overlay is not None:
+        tools = tool_registry_overlay(config, tools)
     _validate_tool_registry(config, tools)
     return tools, skipped
 
