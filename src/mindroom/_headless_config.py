@@ -173,13 +173,11 @@ def _check_mode(
         problems := minimal_mode_problems(config, paths, agent, identity, require_api_server=False, tools=tools)
     ):
         raise HeadlessConfigError([f"agent {agent!r}: {problem}" for problem in problems])
-    if workflow and "workflow" not in resolve_agent_tools(config, agent, tools).tool_names:
-        raise HeadlessConfigError([f"agent {agent!r} needs the workflow tool grant"])
-    if any(
-        "workflow" in resolve_agent_tools(config, name, tools).tool_names
-        for name in config.get_agent_delegation_closure(agent)
-    ) and (problems := workflow_problems(config, paths)):
-        raise HeadlessConfigError(problems)
+    if workflow:
+        if "workflow" not in resolve_agent_tools(config, agent, tools).tool_names:
+            raise HeadlessConfigError([f"agent {agent!r} needs the workflow tool grant"])
+        if problems := workflow_problems(config, paths):
+            raise HeadlessConfigError(problems)
 
 
 @dataclass(frozen=True)

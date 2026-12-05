@@ -15,7 +15,7 @@ import httpx
 import nio
 import pytest
 
-from mindroom import headless, logging_config
+from mindroom import _headless_workflow, headless, logging_config
 from mindroom._headless_workflow import _Owner
 from mindroom.agent_loop.spec import RunContext
 from mindroom.config.models import TOOL_PRESETS
@@ -578,28 +578,53 @@ def test_static_workflow_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         validate_config(_config("workflow"), agent="coder", storage=tmp_path, workflow=True)
 
 
-@pytest.mark.parametrize("preset", [False, True], ids=["direct", "preset"])
-def test_reachable_workflow_grants_require_local_placement(
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unavailable", "reason"),
+    [
+        ("no-local-opt-in", "require local placement"),
+        ("worker", "require local placement"),
+        ("control-state", "no overrides"),
+        ("no-supervisor", "require Linux or macOS process supervision"),
+    ],
+)
+async def test_reachable_workflow_grants_require_local_placement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    preset: bool,
+    unavailable: str,
+    reason: str,
 ) -> None:
-    """Preflight checks a reachable child's deferred or preset-expanded grant, not an unreachable one."""
-    config = _config(delegate_to=["helper"])
+    """Ordinary turns keep working without workflow, but the explicit workflow API refuses."""
+    config = _config("workflow", delegate_to=["helper"])
     monkeypatch.setitem(TOOL_PRESETS, "example_tools", ("workflow",))
-    config["agents"]["helper"] = {
-        "display_name": "Helper",
-        "tools": ["example_tools"] if preset else [{"name": "workflow", "defer": True}],
-    }
-    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "selective")
-    with pytest.raises(HeadlessConfigError, match="require local placement"):
-        validate_config(config, agent="coder", storage=tmp_path)
-    monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "local")
-    monkeypatch.setenv("MINDROOM_CONTROL_STATE_PATH", str(tmp_path / "external"))
-    with pytest.raises(HeadlessConfigError, match="no overrides"):
-        validate_config(config, agent="coder", storage=tmp_path)
-    config["agents"]["coder"]["delegate_to"] = []
+    config["agents"]["helper"] = {"display_name": "Helper", "tools": ["example_tools"]}
+    if unavailable == "no-local-opt-in":
+        monkeypatch.delenv("MINDROOM_SANDBOX_EXECUTION_MODE")
+        config["defaults"]["allow_shell_without_worker"] = False
+    elif unavailable == "worker":
+        monkeypatch.setenv("MINDROOM_SANDBOX_EXECUTION_MODE", "selective")
+    elif unavailable == "control-state":
+        monkeypatch.setenv("MINDROOM_CONTROL_STATE_PATH", str(tmp_path / "external"))
+    else:
+        monkeypatch.setattr(_headless_workflow, "background_script_supervision_supported", lambda: False)
     assert validate_config(config, agent="coder", storage=tmp_path)
+    with pytest.raises(HeadlessConfigError, match=reason):
+        validate_config(config, agent="coder", storage=tmp_path, workflow=True)
+    with pytest.raises(HeadlessConfigError, match=reason):
+        await run_workflow(config, agent="coder", storage=tmp_path, source="def main(args): return 'unused'")
+    model = ScriptedModel(
+        [
+            calls(tool_call("run_subagent", "child", agent_name="helper", task="Check it", title="Check it")),
+            answer("Checked"),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    async with HeadlessSession(config, agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Check this")).text == "Done"
+    assert len(model.requests) == 3
+    for request in model.requests:
+        assert {"workflow_read", "workflow_write"}.isdisjoint(tool.name for tool in request.tools)
 
 
 @pytest.mark.asyncio
@@ -708,17 +733,22 @@ async def _restarted_workflow_action(
     storage: Path,
     run: WorkflowRun,
     action: str,
+    *,
+    agent: str = "coder",
 ) -> str:
     arguments = {} if action == "list" else {"run_id": run.run_id}
     if action == "resume":
         arguments["source"] = "def main(args): return 'resumed'"
     function = "workflow_read" if action in {"get", "list"} else "workflow_write"
     model = ScriptedModel([calls(tool_call(function, "recover", action=action, **arguments)), answer("Done")])
+    config = _config_with_one_workflow()
+    if agent != "coder":
+        config["agents"][agent] = {"display_name": agent, "tools": ["workflow"]}
     with monkeypatch.context() as patch:
         install_model_providers(patch, {"default": model})
         async with HeadlessSession(
-            _config_with_one_workflow(),
-            agent="coder",
+            config,
+            agent=agent,
             storage=storage,
             session_id=run.room_id,
         ) as session:
@@ -726,8 +756,34 @@ async def _restarted_workflow_action(
     return _last_tool_result(model.requests[-1])
 
 
+async def _recover_with_standalone_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+    storage: Path,
+    config: dict[str, Any],
+    run: WorkflowRun,
+    first_action: str,
+) -> None:
+    directory = storage / "control_state" / "workflow_runs"
+    agent = "coder"
+    if first_action == "start-missing-lock":
+        (directory / "locks" / f"{run.owner}.lock").unlink()
+    if first_action == "start-other-agent":
+        agent = "other"
+        config["agents"][agent] = {"display_name": "Other", "tools": ["workflow"]}
+        # The tool used by the other agent cannot inspect or take the abandoned run, much less settle it.
+        response = await _restarted_workflow_action(monkeypatch, storage, run, "resume", agent=agent)
+        assert f"No workflow run {run.run_id} in your runs." in response
+        with closing(WorkflowRunStore(directory / "workflow_runs.sqlite3")) as store:
+            assert store.get_run(run.run_id).state is WorkflowRunState.RUNNING
+    result = await run_workflow(config, agent=agent, storage=storage, source="def main(args): return 'new'")
+    assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "new")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first_action", ["start", "start-missing-lock", "resume", "get", "list", "cancel"])
+@pytest.mark.parametrize(
+    "first_action",
+    ["start", "start-missing-lock", "start-other-agent", "resume", "get", "list", "cancel"],
+)
 async def test_first_workflow_call_after_owner_dies_recovers_the_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -771,13 +827,9 @@ asyncio.run(run_workflow(json.loads(config), agent="coder", storage=Path(storage
             caller.kill()
         await caller.wait()
 
-    lock = directory / "locks" / f"{live.owner}.lock"
-    assert lock.is_file()
+    assert (directory / "locks" / f"{live.owner}.lock").is_file()
     if first_action.startswith("start"):
-        if first_action == "start-missing-lock":
-            lock.unlink()
-        result = await run_workflow(config, agent="coder", storage=storage, source="def main(args): return 'new'")
-        assert (result.state, result.result) == (WorkflowRunState.COMPLETED, "new")
+        await _recover_with_standalone_workflow(monkeypatch, storage, config, live, first_action)
     else:
         report = json.loads(await _restarted_workflow_action(monkeypatch, storage, live, first_action))
         if first_action == "list":
@@ -898,6 +950,49 @@ async def test_minimal_subagent_workflow_preserves_lineage_and_send_headers(
     for req_headers in [lead, *lead_again]:
         assert (req_headers["x-run"], req_headers["x-depth"], req_headers["x-parent"]) == ("lead", "0", "-")
     assert all("x-workflow" not in hdrs for hdrs in [lead, helper, helper_again, *lead_again])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", [[], ["file"]], ids=["workflow-only", "workflow-and-file"])
+async def test_narrowed_subagent_workflow_node_inherits_persona_without_workflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kept: list[str],
+) -> None:
+    """A workflow's default agent copy keeps the authored prompt and all allowed tools except workflow."""
+    system = "Answer as the audit copy."
+    source = 'from mindroom.workflow import agent\ndef main(args): return agent("Answer")'
+    model = ScriptedModel(
+        [
+            calls(
+                tool_call(
+                    "run_subagent",
+                    "copy",
+                    agent_name="coder",
+                    task="Run a workflow",
+                    title="Audit",
+                    system_prompt=system,
+                    tools=["workflow", *kept],
+                ),
+            ),
+            calls(tool_call("workflow_write", "start", action="start", source=source)),
+            answer("node report"),
+            answer("copy done"),
+            answer("Done"),
+        ],
+    )
+    install_model_providers(monkeypatch, {"default": model})
+    config = _config("workflow", "file", "calculator", delegate_to=["coder"])
+    async with HeadlessSession(config, agent="coder", storage=tmp_path) as session:
+        assert (await session.send("Audit this")).text == "Done"
+    lead, child, node, child_after, _ = model.requests
+    assert "workflow_write" in {tool.name for tool in child.tools}
+    assert any(message.role == "system" and system in str(message.content) for message in node.messages)
+    names = {tool.name for tool in node.tools}
+    assert names.isdisjoint({"workflow_write", "workflow_read", "calculate"})
+    assert ("read_file" in names) == bool(kept)
+    assert "calculate" in {tool.name for tool in lead.tools}
+    assert json.loads(_last_tool_result(child_after))["report"] == "node report"
 
 
 @pytest.mark.asyncio

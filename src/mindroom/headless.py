@@ -22,6 +22,7 @@ from mindroom._headless_workflow import (
     execute_tool_workflow,
     execute_workflow,
     recover_tool_workflows,
+    workflow_problems,
 )
 from mindroom.agent_loop.model_loop import (
     ContinueText,
@@ -520,14 +521,15 @@ class HeadlessSession:
         budget = ModelCallBudget(limit) if limit is not None else None
         effective_headers = self._request_headers if request_headers is None else request_headers
         headers = partial(_headers_scope, agent, effective_headers)
-        authority = replace(
-            authority,
-            workflow_host=HeadlessWorkflowHost(
-                lead=identity,
-                execute=partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
-                recover=recover_tool_workflows,
-            ),
-        )
+        if not workflow_problems(config, paths):
+            authority = replace(
+                authority,
+                workflow_host=HeadlessWorkflowHost(
+                    lead=identity,
+                    execute=partial(execute_tool_workflow, workdir=opened.workdir, mcp=opened.mcp, headers=headers),
+                    recover=recover_tool_workflows,
+                ),
+            )
         task = asyncio.current_task()
         assert task is not None
         control = _TurnControl(task)
@@ -749,6 +751,7 @@ async def run_workflow(
                         mcp=mcp,
                         headers=partial(_headers_scope, agent, request_headers),
                         wall_deadline=wall_deadline,
+                        recover_storage=True,
                     ) as (run, store):
                         return _workflow_result(run, store)
     except (ScriptRunManagerError, WorkflowRunStoreError) as exc:

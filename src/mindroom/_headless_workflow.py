@@ -308,6 +308,7 @@ async def execute_workflow(
     wall_deadline: float | None = None,
     limits: WorkflowLimits | None = None,
     resume: WorkflowResume | None = None,
+    recover_storage: bool = False,
 ) -> AsyncIterator[tuple[WorkflowRun, WorkflowRunStore]]:
     """Reserve or reopen an inline root, then launch, settle and yield it while the store is still open."""
     authority, identity, paths = context.authority, context.execution_identity, context.runtime_paths
@@ -331,10 +332,10 @@ async def execute_workflow(
         engine.owner_access = owner.authorize
         engine.owner_limits = lambda _context, _agent: limits
         locks = stack.enter_context(open_directory_within_root(directory, "locks", create=True, mode=0o700))
-        # Reclaim this agent and requester's abandoned slots, even across their conversations.
+        # Standalone calls maintain their private storage; tool calls only reclaim their owner's slots.
         active = store.list_runs(
-            agent_name=identity.agent_name,
-            owner_user_id=identity.requester_id,
+            agent_name=None if recover_storage else identity.agent_name,
+            owner_user_id=None if recover_storage else identity.requester_id,
             include_finished=False,
         )
         await _recover_abandoned(engine, locks, active)

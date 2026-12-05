@@ -935,6 +935,7 @@ async def test_session_owns_model_started_workflows_across_sends(
                 tool_call("workflow_read", "get-foreign", action="get", run_id=run_id),
                 tool_call("workflow_write", "resume-foreign", action="resume", run_id=run_id),
                 tool_call("workflow_write", "cancel-foreign", action="cancel", run_id=run_id),
+                tool_call("workflow_write", "save-foreign", action="save", run_id=run_id, name="foreign"),
             )
         assert json.loads(listed)["runs"] == []
         assert all(f"No workflow run {run_id} in your runs." in response for response in refused)
