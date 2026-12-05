@@ -385,7 +385,7 @@ def test_tool_runtime_context_field_classification() -> None:
         "routing": "transport_agent_name persona _delegated_child fork_parent_scopes",  # identity/child routing
         "inherited": "turn_restrictions",  # only exact approval keeps the PR exception
         "provenance": (
-            "correlation_id message_received_depth membership_turn_id source_kind hook_source "
+            "correlation_id message_received_depth membership_turn_id source_kind silent hook_source "
             "turn_id parent_turn_id automation_origin"
         ),  # source journal and run/approval records
         "turn_local": (

@@ -158,6 +158,7 @@ def follow_up_envelope(
             source_kind=MESSAGE_SOURCE_KIND,
             silent=key.silent,
             trust=TurnTrust.TRUSTED_INTERNAL,
+            automation_origin=TurnIntent.JOB_FOLLOW_UP.value,
             # The runner adds the admitted and live jobs' denials before the turn can read those jobs.
             restrictions=UNATTENDED_TURN_RESTRICTIONS,
         ),
