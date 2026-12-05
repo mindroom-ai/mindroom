@@ -183,12 +183,15 @@ async def test_standard_shell_python_discovers_and_calls_code_mode_only_tools(
     prefix = "Discover and call these toolkits only through "
     blocks = [block for block in system_text(first.messages).split("\n\n") if block.startswith(prefix)]
     entries = builtin_tool_registry().entries
-    calculator = f"- calculator - {entries['calculator'].description}"
+    calculator = f"- calculator [calculate] - {entries['calculator'].description}"
+    filesystem = (
+        f"- filesystem [read_file, edit_file, write_file, grep, find_files, ls] - {entries['filesystem'].description}"
+    )
     if monty_enabled:
         assert blocks == [
             f"{prefix}`code_mode` (use `search_tools()` and `describe_tool()`) "
             f"or `mindroom-agent python` in the shell:\n{calculator}",
-            f"{prefix}`mindroom-agent` in the shell:\n- filesystem - {entries['filesystem'].description}",
+            f"{prefix}`mindroom-agent` in the shell:\n{filesystem}",
         ]
     else:
         assert blocks == [f"{prefix}`mindroom-agent` in the shell:\n{calculator}"]

@@ -2235,6 +2235,42 @@ def _create_sandbox_agent(
     )
 
 
+_MAX_PROMPT_TOOLKIT_FUNCTIONS = 8
+_MAX_PROMPT_ACTION_ENUM = 6
+_MAX_PROMPT_ACTION_CHARS = 48
+
+
+def _format_nested_function_summary(functions: Sequence[ToolFunction]) -> str:
+    """Summarize reachable registered function names (and concise action enums) for nested-only toolkits."""
+    unique: list[ToolFunction] = []
+    seen: set[str] = set()
+    for function in functions:
+        if function.name not in seen:
+            seen.add(function.name)
+            unique.append(function)
+    if not unique:
+        return ""
+    if len(unique) > _MAX_PROMPT_TOOLKIT_FUNCTIONS:
+        return f"{len(unique)} functions"
+    show_actions = len(unique) <= 2
+    parts: list[str] = []
+    for function in unique:
+        action_spec = ""
+        if show_actions and isinstance(properties := function.parameters.get("properties"), Mapping):
+            action_schema = properties.get("action")
+            enum = action_schema.get("enum") if isinstance(action_schema, Mapping) else None
+            if (
+                isinstance(enum, list)
+                and 1 <= len(enum) <= _MAX_PROMPT_ACTION_ENUM
+                and all(isinstance(item, str) for item in enum)
+            ):
+                joined = "|".join(enum)
+                if len(joined) <= _MAX_PROMPT_ACTION_CHARS:
+                    action_spec = f"(action={joined})"
+        parts.append(f"{function.name}{action_spec}")
+    return ", ".join(parts)
+
+
 def _append_tool_access_instructions(
     instructions: list[str],
     spec: AgentSpec,
@@ -2263,9 +2299,17 @@ def _append_tool_access_instructions(
         else:
             unreachable.append(toolkit)
             continue
+        reachable = [
+            fn
+            for fn in functions
+            if (monty_reachable and code_mode_callable(fn, tools=tools))
+            or (cli_reachable and _standard_cli_reaches(fn, cli_shell=cli_shell))
+        ]
         metadata = tools.get(toolkit)
         description = " ".join(metadata.description.split()) if metadata is not None else ""
-        row = f"- {toolkit} - {description}" if description else f"- {toolkit}"
+        fn_summary = _format_nested_function_summary(reachable)
+        label = f"{toolkit} [{fn_summary}]" if fn_summary else toolkit
+        row = f"- {label} - {description}" if description else f"- {label}"
         by_route.setdefault(route, []).append(row)
     instructions.extend(
         "\n".join((f"Discover and call these toolkits only through {route}:", *rows))

@@ -91,7 +91,7 @@ from tests.access_schema_support import joined_members_response, member_event, r
 from tests.agent_loop.helpers import collect, context, gated, spec, toolkit
 from tests.authorization_helpers import make_test_tool_runtime_context
 from tests.bot_helpers import _hook_plugin
-from tests.conftest import make_conversation_reader_mock, make_relation_lookup
+from tests.conftest import make_conversation_reader_mock, make_relation_lookup, persist_entity_accounts
 from tests.fakes.scripted_model import ScriptedModel, answer, calls, tool_call
 from tests.turn_model_helpers import turn_model
 
@@ -341,7 +341,7 @@ tool('calculator.calculate', action='add', a=40, b=2)
     description = builtin_tool_registry().entries["calculator"].description
     assert (
         "Discover and call these toolkits only through `code_mode` (use `search_tools()` and `describe_tool()`):\n"
-        f"- calculator - {description}"
+        f"- calculator [calculate] - {description}"
     ) in system_text(system)
     assert all("calculate" not in {tool.name for tool in request.tools} for request in model.requests)
     assert _result(record, 0, error=True) == MISSING_TOOL_ERROR_TEXT
@@ -1020,7 +1020,7 @@ assert list_tools(offset=10 ** 100) == []
 
 @pytest.mark.asyncio
 async def test_batch_clamps_concurrency_but_rejects_invalid_values(authority: DetachedRequesterContext) -> None:
-    """The concurrency cap does not change the strict discovery limits."""
+    """Both batch concurrency and discovery limits clamp above their max while rejecting invalid values."""
     barrier = asyncio.Barrier(8)
     active = peak = 0
 
@@ -1040,8 +1040,11 @@ for value in (0, True, 1.5):
     assert refusal(lambda: batch([], max_concurrent=value), 'invalid concurrency') == (
         'Expected max_concurrent to be a positive integer (clamped to 8).'
     )
-for thunk in (lambda: list_tools(limit=101), lambda: search_tools(limit=101)):
-    assert refusal(thunk, 'invalid limit') == 'Expected an integer between 1 and 100.'
+for value in (0, -1, True, 1.5, '10'):
+    for thunk in (lambda v=value: list_tools(limit=v), lambda v=value: search_tools(limit=v)):
+        assert refusal(thunk, 'invalid limit') == 'Expected limit to be a positive integer (clamped to 100).'
+assert len(list_tools(limit=500)) == 1
+assert len(search_tools('fetch', limit=500)) == 1
 assert batch([('data', 'fetch', {{}})] * 16, max_concurrent=16) == [{{'ok': True, 'result': 42}}] * 16
 'clamped'
 """,
@@ -1282,7 +1285,7 @@ async def test_unknown_guest_function_names_recover_with_hints(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("source", "message"),
-    [("cached", "NameError: name 'cached' is not defined"), ("json.loads('42')", "Did you forget to import 'json'?")],
+    [("cached", "NameError: name 'cached' is not defined"), ("re.search('a', 'a')", "Did you forget to import 're'?")],
 )
 async def test_name_error_keeps_montys_message_without_appending_hints(
     authority: DetachedRequesterContext,
@@ -1330,7 +1333,7 @@ async def test_import_error_hints_survive_long_traceback(
     assert "... (truncated)" in error
     assert f"ModuleNotFoundError: No module named '{module}" in error
     hint = (
-        "Hint: Use print(json.dumps(value, indent=2)) (with import json) instead of pprint."
+        "Hint: Use print(json.dumps(value, indent=2)) instead of pprint."
         if module == "pprint"
         else "Hint: Use batch([(toolkit, function, kwargs), ...], max_concurrent=8) for concurrent tool calls."
     )
@@ -2735,7 +2738,6 @@ async def test_repl_persists_python_namespace_and_resets_in_one_run(authority: D
     """Native snapshots retain functions, imports, aliases, cycles, and non-JSON values."""
     seed = """\
 assert state == {}
-import json
 import re
 cached = 'total: [40, 2]'
 def total():
@@ -2754,7 +2756,8 @@ state['total']
 """
     reset = """\
 assert state == {}
-for read in (lambda: cached, lambda: total, lambda: json, lambda: re):
+assert json.loads('[1, 2]') == [1, 2]
+for read in (lambda: cached, lambda: total, lambda: re):
     try:
         read()
     except NameError:
@@ -2779,7 +2782,7 @@ state['fresh'] = True
     assert "Result: 42" in _result(record, 1)
     error = _result(record, 2, error=True)
     assert 'File "main.py", line 2, in <module>' in error
-    assert 'File "main.py", line 8, in divide' in error
+    assert 'File "main.py", line 7, in divide' in error
     assert "<python-input-" not in error
     assert "ZeroDivisionError" in error
     assert "Result: reset" in _result(record, 3)
@@ -3214,3 +3217,135 @@ async def test_namespace_and_media_do_not_leak_to_run_record_or_tool_calls_jsonl
         assert base64.b64encode(raw).decode() not in log
     assert failed_bytes.decode() not in stored
     assert base64.b64encode(failed_bytes).decode() not in stored
+
+
+def test_code_mode_tool_description_documents_preimported_json_and_sandbox_quirks() -> None:
+    """The tool schema documents pre-imported json, limit clamping, and real Monty sandbox pitfalls."""
+    (function,) = adapt_toolkit(code_mode.CodeModeTools(), key="code_mode").functions
+    description = function.description
+    assert "requires import json" not in description
+    assert "`json` is pre-imported" in description
+    assert "limit clamped to 100" in description
+    assert "`background_after` or `mindroom_output_path`" in description
+    assert "`time.sleep()`" in description
+    assert "generator expressions are not iterators" in description
+
+
+def test_code_mode_only_prompt_surfaces_real_functions_and_concise_actions(tmp_path: Path) -> None:
+    """Nested-only toolkit lines come from live registered functions and narrowed action schemas."""
+    from mindroom.agents import _format_nested_function_summary  # noqa: PLC0415
+
+    config = Config.model_validate(
+        {
+            "administrators": [_REQUESTER],
+            "agents": {
+                "code": {
+                    "display_name": "Code",
+                    "tools": [
+                        "code_mode",
+                        {"matrix_api": {"defer": "code_mode"}},
+                        {"serper": {"defer": "code_mode", "enable_scrape_webpage": False}},
+                        {"website": {"defer": "code_mode"}},
+                        {"browser": {"defer": "code_mode"}},
+                    ],
+                },
+            },
+        },
+    )
+    paths = resolve_runtime_paths(config_path=tmp_path / "config.yaml", process_env={})
+    persist_entity_accounts(config, paths)
+    build = create_agent(
+        "code",
+        config,
+        paths,
+        execution_identity=None,
+        outside_matrix=False,
+        knowledge=None,
+        model=turn_model(config, paths, "code"),
+        provider=ScriptedModel([]),
+        plugins=config_plugins(config, paths),
+    )
+    system = system_text(prompt_for_turn(build))
+    entries = builtin_tool_registry().entries
+
+    assert "(send_event, get_state, put_state, redact, get_event, search)" not in system
+    assert (
+        "- matrix_api [matrix_api_read(action=get_state|get_event|search), "
+        "matrix_api_write(action=send_event|put_state|redact)] - "
+        f"{entries['matrix_api'].description}"
+    ) in system
+    assert (f"- serper [serper(action=web|news|scholar)] - {entries['serper'].description}") in system
+    assert f"- website [website_read_url] - {entries['website'].description}" in system
+    assert f"- browser [browser_read, browser_control] - {entries['browser'].description}" in system
+
+    many_functions = [tool(name=f"fn_{i}")(lambda i=i: i) for i in range(10)]
+    adapted_many = adapt_toolkit(Toolkit(name="many", tools=many_functions), key="many")
+    assert _format_nested_function_summary(adapted_many.functions) == "10 functions"
+
+
+@pytest.mark.asyncio
+async def test_json_is_preimported_persists_across_snapshots_and_survives_reset(
+    authority: DetachedRequesterContext,
+) -> None:
+    """Pre-imported json works on fresh cells, persists in snapshots, and is restored on reset_state=True."""
+    first = """\
+state['parsed'] = json.loads('{"nums": [1, 2]}')
+json.dumps(state['parsed'], sort_keys=True)
+"""
+    second = """\
+assert state['parsed'] == {'nums': [1, 2]}
+assert json.loads('{"ok": true}') == {'ok': True}
+json = 'shadowed'
+json
+"""
+    third = """\
+assert state == {}
+assert json.loads('[3, 4]') == [3, 4]
+import json
+json.dumps({'restored': True})
+"""
+    model = ScriptedModel(
+        [
+            _cm("first", first),
+            _cm("second", second),
+            _cm("third", third, reset_state=True),
+            answer("done"),
+        ],
+    )
+    _, record = await _run(model, authority)
+    assert 'Result: {"nums": [1, 2]}' in _result(record, 0)
+    assert "Result: shadowed" in _result(record, 1)
+    assert 'Result: {"restored": true}' in _result(record, 2)
+
+
+@pytest.mark.asyncio
+async def test_list_and_search_tools_clamp_large_limits_and_reject_invalid_values(
+    authority: DetachedRequesterContext,
+) -> None:
+    """list_tools and search_tools clamp limits above 100 instead of raising RuntimeError."""
+    functions = []
+    for index in range(105):
+
+        def _fn(index: int = index) -> int:
+            return index
+
+        _fn.__name__ = f"fn_{index:03d}"
+        functions.append(_fn)
+    catalog = adapt_toolkit(Toolkit(name="bulk", tools=functions), key="bulk")
+
+    result = await _script_result(
+        f"""{_REFUSAL}
+assert len(list_tools(limit=200)) == 100
+assert len(list_tools(limit=500)) == 100
+assert len(list_tools(limit=200, offset=100)) == 5
+assert len(search_tools('fn_', limit=200)) == 100
+assert len(search_tools('fn_', limit=500)) == 100
+for invalid in (0, -5, True, 1.5, '10'):
+    for call in (lambda v=invalid: list_tools(limit=v), lambda v=invalid: search_tools('fn_', limit=v)):
+        assert refusal(call, 'invalid limit') == 'Expected limit to be a positive integer (clamped to 100).'
+'clamped'
+""",
+        authority,
+        catalog,
+    )
+    assert "Result: clamped" in result
