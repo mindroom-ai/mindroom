@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = ["CODEX_LOGINS", "CodexLoginChallenge", "CodexLoginUnavailableError"]
 
+_START_TIMEOUT = 30
 _LOGIN_TTL = 15 * 60
 _RESULT_TTL = 60
 _MAX_ACTIVE_LOGINS = 16
@@ -83,14 +84,14 @@ def _http_client() -> httpx.AsyncClient:
 
 
 async def _poll(client: httpx.AsyncClient, device: dict[str, str], deadline: float, interval: int) -> tuple[str, str]:
-    async with asyncio.timeout(max(0, deadline - time.time())):
-        while time.time() < deadline:
+    async with asyncio.timeout(max(0, deadline - time.monotonic())):
+        while time.monotonic() < deadline:
             response = await client.post(f"{_DEVICE_AUTH_URL}/token", json=device)
             if response.status_code not in {403, 404}:
                 grant = codex_oauth_json(response)
                 code = codex_oauth_string(grant.get("authorization_code"))
                 return code, codex_oauth_string(grant.get("code_verifier"))
-            if (remaining := deadline - time.time()) <= 0:
+            if (remaining := deadline - time.monotonic()) <= 0:
                 break
             await asyncio.sleep(min(interval, remaining))
     raise TimeoutError
@@ -100,8 +101,11 @@ async def _run_login(owner: _Owner, login: _Login, paths: RuntimePaths) -> _Stat
     try:
         client = _http_client()
         try:
-            async with asyncio.timeout(30):
-                response = await client.post(f"{_DEVICE_AUTH_URL}/usercode", json={"client_id": CODEX_CLIENT_ID})
+            try:
+                async with asyncio.timeout(_START_TIMEOUT):
+                    response = await client.post(f"{_DEVICE_AUTH_URL}/usercode", json={"client_id": CODEX_CLIENT_ID})
+            except TimeoutError:
+                return "failed"
             if response.status_code == 404:
                 login.start_error = "Device code sign-in is not enabled on the OpenAI auth server."
                 return "failed"
@@ -112,10 +116,11 @@ async def _run_login(owner: _Owner, login: _Login, paths: RuntimePaths) -> _Stat
             if not isinstance(interval, int | str) or isinstance(interval, bool):
                 return "failed"
             delay = max(1, int(interval))
+            deadline = time.monotonic() + _LOGIN_TTL
             challenge = CodexLoginChallenge(secrets.token_hex(16), _VERIFICATION_URL, code, time.time() + _LOGIN_TTL)
             login.ready.set_result(challenge)
             try:
-                authorization_code, verifier = await _poll(client, device, challenge.expires_at, delay)
+                authorization_code, verifier = await _poll(client, device, deadline, delay)
             except TimeoutError:
                 return "expired"
             payload = await exchange_codex_code(client, authorization_code, verifier)

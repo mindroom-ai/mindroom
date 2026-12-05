@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import stat
+import time
 from datetime import UTC, datetime
 from threading import Event
 from typing import TYPE_CHECKING
@@ -43,7 +44,10 @@ _USER, _OTHER = "@alice:example.org", "@bob:example.org"
 _DEVICE = {"device_auth_id": "test-device", "user_code": "TEST-CODE"}
 _GRANT = {"authorization_code": "test-authorization", "code_verifier": "test-verifier"}
 _TOKENS = {"access_token": "new-access", "refresh_token": "new-refresh"}
-_ORIGINAL = {"auth_mode": "chatgpt", "tokens": {"access_token": "old-access", "refresh_token": "old-refresh"}}
+_ORIGINAL = {
+    "auth_mode": "chatgpt",
+    "tokens": {"access_token": unsigned_jwt({"exp": 4102444800}), "refresh_token": "old-refresh"},
+}
 _LEAKED = " ".join([*_DEVICE.values(), *_GRANT.values(), *_TOKENS.values()])
 _START, _POLL, _EXCHANGE = "/api/accounts/deviceauth/usercode", "/api/accounts/deviceauth/token", "/oauth/token"
 type _MockAuth = Callable[[Callable[[httpx.Request], Awaitable[httpx.Response]]], list[httpx.AsyncClient]]
@@ -72,12 +76,13 @@ def mock_auth(monkeypatch: pytest.MonkeyPatch) -> _MockAuth:
 def device_auth(mock_auth: _MockAuth) -> _DeviceAuth:
     """Hold a poll open until the user authorizes it or the client cancels."""
     authorized = asyncio.Event()
+    tokens = {**_TOKENS, "id_token": unsigned_jwt({})}
 
     async def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == _POLL:
             await authorized.wait()
-        return httpx.Response(200, json={_START: _DEVICE, _POLL: _GRANT, _EXCHANGE: _TOKENS}[path])
+        return httpx.Response(200, json={_START: _DEVICE, _POLL: _GRANT, _EXCHANGE: tokens}[path])
 
     return authorized, mock_auth(handler)
 
@@ -112,7 +117,8 @@ async def test_device_flow_exchanges_once_and_publishes_tokens(
 ) -> None:
     manager, paths = login
     sleep = AsyncMock()
-    monkeypatch.setattr(codex_login, "time", Mock(time=lambda: 1000.0))
+    wall = Mock(return_value=1000.0)
+    monkeypatch.setattr(codex_login, "time", Mock(time=wall, monotonic=lambda: 10.0))
     monkeypatch.setattr(codex_login, "asyncio", Mock(wraps=asyncio, sleep=sleep))
     monkeypatch.setenv("PATH", str(paths.storage_root))
     id_token = unsigned_jwt({"https://api.openai.com/auth": {"chatgpt_account_id": "fixture-account"}})
@@ -129,7 +135,10 @@ async def test_device_flow_exchanges_once_and_publishes_tokens(
             return httpx.Response(200, json=body if interval is None else {**body, "interval": interval})
         if path == _POLL:
             assert json.loads(request.content) == _DEVICE
-            return httpx.Response(next(polls), json=_GRANT)
+            status = next(polls)
+            if status == 403:
+                wall.return_value += 3600  # A wall-clock jump must not expire an in-flight poll.
+            return httpx.Response(status, json=_GRANT)
         assert request.headers["content-type"] == "application/x-www-form-urlencoded"
         assert parse_qs(request.content.decode()) == {
             "grant_type": ["authorization_code"],
@@ -158,7 +167,7 @@ async def test_device_flow_exchanges_once_and_publishes_tokens(
     auth_file = user_codex_home(paths.storage_root, _USER) / "auth.json"
     saved = json.loads(auth_file.read_bytes())
     assert saved["auth_mode"] == "chatgpt"
-    assert saved["tokens"] == {**_TOKENS, "id_token": id_token}
+    assert saved["tokens"] == {**_TOKENS, "id_token": id_token, "account_id": "fixture-account"}
     assert codex_account_id(codex_home=auth_file.parent) == "fixture-account"
     assert datetime.fromisoformat(saved["last_refresh"]).tzinfo == UTC
     assert saved["last_refresh"].endswith("Z")
@@ -180,6 +189,9 @@ async def test_device_flow_exchanges_once_and_publishes_tokens(
         (_POLL, httpx.Response(200, json={"authorization_code": "test-authorization"})),
         (_EXCHANGE, httpx.Response(401, text=_LEAKED)),
         (_EXCHANGE, httpx.Response(200, json={"access_token": "new-access"})),
+        pytest.param(_EXCHANGE, httpx.Response(200, json=_TOKENS), id="missing-id"),
+        pytest.param(_EXCHANGE, httpx.Response(200, json={**_TOKENS, "id_token": ""}), id="empty-id"),
+        pytest.param(_EXCHANGE, httpx.Response(200, json={**_TOKENS, "id_token": "not-a-jwt"}), id="bad-jwt"),
         (_EXCHANGE, httpx.ReadTimeout),
     ],
 )
@@ -194,6 +206,7 @@ async def test_failures_are_sanitized_and_never_replace_saved_credentials(
     home = user_codex_home(paths.storage_root, _USER)
     write_codex_auth(home, _ORIGINAL)
     original = (home / "auth.json").read_bytes()
+    assert codex_login_status(codex_home=home).signed_in
     attempts = 0
     caplog.set_level(logging.DEBUG)
 
@@ -229,6 +242,32 @@ async def test_failures_are_sanitized_and_never_replace_saved_credentials(
     assert (home / "auth.json").read_bytes() == original
 
 
+async def test_usercode_timeout_settles_failed(
+    login: _TestLogin,
+    mock_auth: _MockAuth,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, paths = login
+    attempt: asyncio.Task[object] | None = None
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempt
+        assert request.url.path == _START
+        attempt = asyncio.current_task()
+        await asyncio.Event().wait()
+        pytest.fail("The stalled usercode request was not canceled")
+
+    clients = mock_auth(handler)
+    monkeypatch.setattr(codex_login, "_START_TIMEOUT", 0)
+    with pytest.raises(CodexLoginUnavailableError, match="Could not start Codex sign-in"):
+        await manager.start_login(paths, _USER)
+    assert attempt is not None
+    assert attempt.result() == "failed"
+    assert (await manager.snapshot(paths, _USER))[1] is None
+    [client] = clients
+    assert client.is_closed
+
+
 @pytest.mark.parametrize("end", ["cancel", "shutdown", "disconnect", "expire"])
 async def test_pending(login: _TestLogin, monkeypatch: pytest.MonkeyPatch, device_auth: _DeviceAuth, end: str) -> None:
     manager, paths = login
@@ -241,12 +280,12 @@ async def test_pending(login: _TestLogin, monkeypatch: pytest.MonkeyPatch, devic
     if end == "expire":
         monkeypatch.setattr(codex_login, "_LOGIN_TTL", 0.05)
     await manager.start_login(paths, _USER)
-    with pytest.raises(CodexLoginUnavailableError, match="Too many Codex sign-ins"):
-        await manager.start_login(paths, _OTHER)
     if end == "expire":
         result = await _settled(manager, paths)
         assert (result.status, result.user_code, result.error) == ("expired", "", None)
     else:
+        with pytest.raises(CodexLoginUnavailableError, match="Too many Codex sign-ins"):
+            await manager.start_login(paths, _OTHER)
         if end == "cancel":
             await manager.cancel_login(paths, _USER)
         elif end == "shutdown":
@@ -267,7 +306,7 @@ async def test_snapshot_race(login: _TestLogin, device_auth: _DeviceAuth, monkey
     manager, paths = login
     started, release = Event(), Event()
     clock = Mock(return_value=1000.0)
-    monkeypatch.setattr(codex_login, "time", Mock(time=clock))
+    monkeypatch.setattr(codex_login, "time", Mock(wraps=time, time=clock))
 
     def read(*, codex_home: Path, credentials_manager: CredentialsManager) -> CodexLoginStatus:
         status = codex_login_status(codex_home=codex_home, credentials_manager=credentials_manager)

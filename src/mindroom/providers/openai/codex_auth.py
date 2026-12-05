@@ -168,9 +168,12 @@ async def exchange_codex_code(client: httpx.AsyncClient, code: str, verifier: st
         },
     )
     body = codex_oauth_json(response)
-    tokens = {key: codex_oauth_string(body.get(key)) for key in ("access_token", "refresh_token")}
-    if isinstance(id_token := body.get("id_token"), str):
-        tokens["id_token"] = id_token
+    tokens = {key: codex_oauth_string(body.get(key)) for key in ("access_token", "refresh_token", "id_token")}
+    if _jwt_payload(tokens["id_token"]) is None:
+        msg = "Invalid Codex OAuth ID token."
+        raise CodexAuthError(msg)
+    if (account_id := _id_token_claim(tokens, "chatgpt_account_id")) is not None:
+        tokens["account_id"] = account_id
     return {
         "auth_mode": "chatgpt",
         "tokens": tokens,
