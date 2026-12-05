@@ -674,7 +674,20 @@ per-file-ignores."src/mindroom/tools/__init__.py" = [
 
 [tool.vulture]
 paths = [ "src/mindroom", "vulture_whitelist.py" ]
-ignore_decorators = [ "@register_tool_with_metadata" ]
+ignore_decorators = [
+  "@*app.command",
+  "@*router.get",
+  "@*router.post",
+  "@app.get",
+  "@app.post",
+  "@app.put",
+  "@register_tool_with_metadata",
+  "@router.api_route",
+  "@router.delete",
+  "@router.patch",
+  "@router.put",
+  "@router.websocket",
+]
 min_confidence = 60
 sort_by_size = true
 

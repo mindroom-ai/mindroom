@@ -44,11 +44,10 @@ repos:
 
       - id: vulture
         name: vulture
-        entry: vulture
+        entry: python scripts/check_vulture.py
         language: python
         additional_dependencies: ["vulture==2.16"]
-        types: [python]
-        files: ^(src/|vulture_whitelist\.py$)
+        files: ^(src/|vulture_whitelist\.py$|pyproject\.toml$|scripts/check_vulture\.py$)
         pass_filenames: false
 
       - id: sync-config-models
