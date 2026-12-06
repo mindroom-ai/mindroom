@@ -2111,6 +2111,29 @@ class ToolJobRuntime:
             ]
         return tuple(sorted(ended, key=lambda job: (job.created_at, job.job_id)))
 
+    async def waitable_running_jobs(
+        self,
+        key: ConversationKey,
+        owner: ToolExecutionIdentity,
+        *,
+        reply_id: str | None,
+    ) -> tuple[BackgroundJob, ...]:
+        """Find visible running jobs in memory, across replies only when a follow-up passes no reply ID."""
+        async with self._lock:
+            if self._closed:
+                return ()
+            return tuple(
+                entry.job
+                for entry in self._by_conversation.get(_owner_bucket(key), {}).values()
+                if entry.job.status == "running"
+                and entry.claim is None
+                and entry.job.silent == key.silent
+                and (reply_id is None or entry.job.reply_id == reply_id)
+                and entry.job.kind != "workflow"
+                and not is_workflow_node_job(entry.job)
+                and self._visible(entry, owner, depth=0)
+            )
+
     async def conversation_working_state(self, key: ConversationKey) -> _ConversationWorkingState:
         """Inspect one conversation's approval, active-job, and unconsumed ended-job state.
 

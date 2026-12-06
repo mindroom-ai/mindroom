@@ -1483,6 +1483,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.ai",
+    "mindroom.tool_jobs.notices",
     "mindroom.tool_jobs.runtime",
     "mindroom.loop_hooks",
     "mindroom.response_lifecycle",
@@ -6859,6 +6860,7 @@ expose = [
     "BACKGROUND_JOBS_ENDED_NOTICE",
     "BACKGROUND_JOBS_FOLLOW_UP_PROMPT",
     "BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT",
+    "BACKGROUND_JOBS_STILL_RUNNING_NOTICE",
     "CODEX_DEFAULT_INSTRUCTIONS",
     "COMPACTION_SUMMARY_PROMPT",
     "CROSS_ROOM_THREAD_FORK_CONTEXT_TEMPLATE",
@@ -15042,6 +15044,7 @@ visibility = [
     "mindroom.agents",
     "mindroom.orchestration.tool_job_runtime",
     "mindroom.tool_jobs.execution",
+    "mindroom.tool_jobs.notices",
 ]
 
 [[modules]]
@@ -15113,11 +15116,16 @@ visibility = ["mindroom.orchestration.tool_job_runtime"]
 [[modules]]
 path = "mindroom.tool_jobs.notices"
 depends_on = [
+    "mindroom.agent_loop",
+    "mindroom.ai_runtime",
+    "mindroom.custom_tools.job",
     "mindroom.delegation.parent_updates",
     "mindroom.hooks.enrichment",
+    "mindroom.reply_scope",
     "mindroom.tool_jobs.conversation",
     "mindroom.tool_jobs.runtime",
     "mindroom.tool_system.context_scope",
+    "mindroom.turn_origin",
 ]
 visibility = [
     "mindroom.ai",

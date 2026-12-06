@@ -27,6 +27,7 @@ __all__ = [
     "accept_pre_output_steer",
     "bind_mid_turn_conversation_context",
     "bind_mid_turn_gate",
+    "has_waiting_human_messages",
     "queued_message_signal_context",
     "queued_notice_after_tool_batch",
     "queued_notice_on_resume_entry",
@@ -225,6 +226,14 @@ def reply_ended_for_follow_up() -> bool:
     """Return whether the current reply yielded so a waiting message carries on its work."""
     context = _queued_message_notice_context.get()
     return context is not None and context.ended_for_follow_up
+
+
+def has_waiting_human_messages() -> bool:
+    """Check for newer human messages, including Queue messages that do not interrupt."""
+    context = _queued_message_notice_context.get()
+    if context is None or (state := context.state) is None:
+        return False
+    return state.has_interrupting_messages() or bool(state.queued_snapshot())
 
 
 async def _waiting_decision(context: _QueuedMessageNoticeContext, *, steering: bool) -> _WaitingDecision:

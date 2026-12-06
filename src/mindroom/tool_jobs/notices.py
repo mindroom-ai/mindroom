@@ -1,4 +1,4 @@
-"""Tell a running reply, once each, about its conversation's background jobs that ended, and ask it to collect them."""
+"""Tell a reply about ended jobs during its work and offer one chance to wait for running jobs before it ends."""
 
 from __future__ import annotations
 
@@ -8,17 +8,23 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from typing import TYPE_CHECKING
 
+from mindroom.agent_loop.model_loop import ContinueText, PassText
+from mindroom.ai_runtime import has_waiting_human_messages
+from mindroom.custom_tools.job import is_job_function
 from mindroom.delegation.parent_updates import render_parent_handoff, undelivered_updates
-from mindroom.hooks.enrichment import runtime_enrichment_message
+from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
+from mindroom.reply_scope import current_span
 from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
 from mindroom.tool_jobs.runtime import describe_job, job_visible_to_current_follow_up, parent_channel
 from mindroom.tool_system.context_scope import get_tool_runtime_context
+from mindroom.turn_origin import TurnIntent
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-    from mindroom.agent_loop.model_loop import AfterToolBatchHook
+    from mindroom.agent_loop.model_loop import AfterToolBatchHook, ContinueAfterTextHook, LoopState, TextContinuation
     from mindroom.llm.messages import Message
+    from mindroom.llm.provider import TurnCompleted
     from mindroom.tool_jobs.runtime import BackgroundJob
 
 __all__ = [
@@ -26,6 +32,7 @@ __all__ = [
     "clear_turn_start_job_notes",
     "job_notice_context",
     "job_notice_hook",
+    "running_job_continuation_hook",
     "turn_start_job_context_messages",
 ]
 
@@ -38,6 +45,7 @@ class JobNotices:
     # The notes each attempt opens with until a compaction folds them.
     start_notes: tuple[str, ...] = ()
     started: bool = False
+    nudged_to_wait: bool = False
 
 
 _NOTICES: ContextVar[JobNotices | None] = ContextVar("tool_job_notices", default=None)
@@ -134,6 +142,46 @@ async def turn_start_job_context_messages() -> tuple[Message, ...]:
             notes.append(_job_notice_text(continued, notice))
         notices.start_notes = tuple(notes)
     return tuple(runtime_enrichment_message("background_jobs", note, event="handoff") for note in notices.start_notes)
+
+
+def running_job_continuation_hook(entity_name: str) -> ContinueAfterTextHook:
+    """Let the answering model wait for its jobs instead of ending, once per reply."""
+
+    async def continue_after_text(state: LoopState, turn: TurnCompleted) -> TextContinuation:
+        notices, context = _NOTICES.get(), get_tool_runtime_context()
+        if (
+            notices is None
+            or notices.nudged_to_wait
+            or context is None
+            or context.recipient != entity_name
+            or not state.can_request
+            or not state.has_tool_budget
+            or turn.stop_reason not in (None, "end")
+            or not turn.message.get_content_string().strip()
+        ):
+            return PassText()
+        function = state.offered.functions.get("job")
+        if function is None or not is_job_function(function) or (current := current_conversation()) is None:
+            return PassText()
+        follow_up = context.automation_origin == TurnIntent.JOB_FOLLOW_UP.value
+        span = current_span()
+        if span is None or (follow_up and context.silent):
+            return PassText()
+        runtime, key = current
+        reply_id = None if follow_up else span.reply_id
+        jobs = await runtime.waitable_running_jobs(key, context.execution_identity, reply_id=reply_id)
+        # Even messages that the queue policy lets wait should take precedence over this optional continuation.
+        if not jobs or has_waiting_human_messages():
+            return PassText()
+        text = context.current_config.render_prompt(
+            "BACKGROUND_JOBS_STILL_RUNNING_NOTICE",
+            count=len(jobs),
+            jobs="\n".join(map(describe_job, jobs)),
+        )
+        notices.nudged_to_wait = True
+        return ContinueText(continuation_notice_message(text))
+
+    return continue_after_text
 
 
 def job_notice_hook(entity_name: str) -> AfterToolBatchHook:

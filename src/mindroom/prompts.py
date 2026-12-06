@@ -15,6 +15,7 @@ __all__ = [
     "BACKGROUND_JOBS_ENDED_NOTICE",
     "BACKGROUND_JOBS_FOLLOW_UP_PROMPT",
     "BACKGROUND_JOBS_SILENT_FOLLOW_UP_PROMPT",
+    "BACKGROUND_JOBS_STILL_RUNNING_NOTICE",
     "CODEX_DEFAULT_INSTRUCTIONS",
     "COMPACTION_SUMMARY_PROMPT",
     "CROSS_ROOM_THREAD_FORK_CONTEXT_TEMPLATE",
@@ -246,6 +247,12 @@ BACKGROUND_JOBS_CONTINUED_NOTICE = (
     "were running. MindRoom continues them on its own, or ends one that cannot go on, so do not start their work "
     'again: when you need a result, wait for it with job(action="wait") and its job ID, otherwise go on; you are '
     "told when a job ends."
+)
+BACKGROUND_JOBS_STILL_RUNNING_NOTICE = (
+    "[RUNTIME NOTICE, NOT A USER MESSAGE] Background jobs you started that are still running ({count}):\n{jobs}\n"
+    'If you need their results, call job(action="wait", job_id=...) in this reply instead of ending. '
+    "Do not repeat what you already wrote. If you are done or the jobs should outlive this reply, "
+    "end with your final answer."
 )
 BACKGROUND_JOBS_FOLLOW_UP_PROMPT = (
     "[RUNTIME UPDATE, NOT A USER MESSAGE] Background jobs you started earlier in this conversation have ended; this "
@@ -717,6 +724,7 @@ PROMPT_TEMPLATE_FIELDS = MappingProxyType(
                 "openai_compat_history_guidance",
             },
         ),
+        "BACKGROUND_JOBS_STILL_RUNNING_NOTICE": frozenset({"count", "jobs"}),
         "SUBAGENT_IDENTITY_CONTEXT_TEMPLATE": frozenset({"display_name", "agent_name", "caller", "guidance"}),
         "TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset({"display_name", "team_purpose"}),
         "OPENAI_COMPAT_TEAM_LEADER_IDENTITY_CONTEXT_TEMPLATE": frozenset(

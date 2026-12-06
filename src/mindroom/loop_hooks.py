@@ -53,7 +53,7 @@ from mindroom.providers import registry as provider_registry
 from mindroom.skill_learning.capture import capture_final_request
 from mindroom.tool_jobs.consumption import acknowledge_saved_run
 from mindroom.tool_jobs.execution import agent_tool_middleware, job_definitions_hook
-from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook
+from mindroom.tool_jobs.notices import clear_turn_start_job_notes, job_notice_hook, running_job_continuation_hook
 from mindroom.tool_system.runtime_context import live_runtime_config
 from mindroom.tool_system.tool_hooks import resolve_tool_batch_hooks
 from mindroom.usage.storage import carry_request_usage
@@ -344,7 +344,11 @@ def _loop_hooks(
         before_request.append(checkpoint.before_request)
     storage = turn.storage
     notice_text = turn.config.get_prompt("QUEUED_MESSAGE_NOTICE_TEXT")
-    text_hooks = (*continue_after_text, *turn.continue_after_text)
+    text_hooks = (
+        *continue_after_text,
+        *turn.continue_after_text,
+        *((running_job_continuation_hook(job_notices_for),) if job_notices_for is not None and steering else ()),
+    )
     if queued_notices:
         text_hooks = tuple(
             ai_runtime.queued_notice_on_text_continuation(hook, notice_text, steering=steering) for hook in text_hooks

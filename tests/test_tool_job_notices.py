@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING, Never
 from unittest.mock import AsyncMock, call
 
 import pytest
+import pytest_asyncio
 
 from mindroom import ai
+from mindroom.ai_runtime import queued_message_signal_context
 from mindroom.attachments.storage import register_local_attachment
 from mindroom.config.agent import AgentConfig
 from mindroom.config.main import Config
@@ -23,9 +25,11 @@ from mindroom.delegation.parent_updates import (
 )
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.turn_recorder import TurnRecorder
-from mindroom.llm.messages import Message
+from mindroom.llm.messages import Message, is_continuation_notice
 from mindroom.llm.runs import RunRecord
+from mindroom.mid_turn import MidTurnGate, MidTurnMode, MidTurnOutcome
 from mindroom.prompts import BACKGROUND_JOBS_ENDED_NOTICE
+from mindroom.response_lifecycle import _Conversation as HumanQueue
 from mindroom.response_turn import TurnContinuationRunState
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.token_counting.counts import utf8_byte_bound
@@ -41,13 +45,25 @@ from mindroom.tool_jobs.notices import (
     job_notice_hook,
     turn_start_job_context_messages,
 )
-from mindroom.tool_jobs.runtime import BackgroundOutcome, register_background_runtime
+from mindroom.tool_jobs.runtime import (
+    FOLLOW_UP_ID_PREFIX,
+    BackgroundJob,
+    BackgroundOutcome,
+    call_job_id,
+    register_background_runtime,
+)
+from mindroom.tool_system.authoring import Toolkit
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from mindroom.tool_system.toolkits import adapt_callable
+from mindroom.turn_origin import TurnIntent
 from tests.conftest import make_turn_context
 from tests.delegation_helpers import _delegate_runtime_context, _runtime_paths
-from tests.fakes.scripted_model import ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.fakes.scripted_model import Await, ScriptedModel, ScriptStep, answer, calls, tool_call
+from tests.reply_span_helpers import reply_span
+from tests.scripted_agent_helpers import registered_toolkit
+from tests.test_agent_turn_runtime import EVENT_ID, REQUESTER_ID, ROOM_ID, THREAD_ID, _Reply, _reply, _stored, _stream
 from tests.tool_job_helpers import (
+    ProcessRuntime,
     always_owned,
     job_actor,
     job_tool,
@@ -60,10 +76,13 @@ from tests.tool_job_helpers import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
     from typing import Literal
 
     from mindroom.agent_modes import AgentMode
+    from mindroom.judgment.state import JudgmentRequest
+    from mindroom.reply_scope import SpanHandle
     from mindroom.response_turn import ResponseTurnContext
     from mindroom.session_storage.store import ConversationStore
     from mindroom.tool_jobs.runtime import ToolJobRuntime
@@ -157,6 +176,226 @@ async def _after_tool_batch_notice(context: ToolRuntimeContext) -> str:
     with tool_runtime_context(context), job_notice_context(JobNotices()):
         await job_notice_hook(context.recipient)([result], [result])
     return result.get_content_string()
+
+
+@pytest_asyncio.fixture
+async def nudge_runtime(tmp_path: Path) -> AsyncIterator[ProcessRuntime]:
+    """Own the runtime for the test's reply and settle any jobs left running when it ends."""
+    runtime = await tool_job_runtime(tmp_path)
+    try:
+        yield runtime
+    finally:
+        await runtime.shutdown()
+
+
+def _nudge_span(reply: _Reply, runtime: ProcessRuntime) -> AbstractAsyncContextManager[SpanHandle]:
+    pin_background_tool_jobs(reply.config, reply.runtime_paths)
+    register_background_runtime(reply.runtime_paths, runtime)
+    return reply_span(
+        runtime.journal.principal("assistant"),
+        source_event_id=reply.runtime.membership_turn_id or EVENT_ID,
+        room_id=ROOM_ID,
+        thread_id=THREAD_ID,
+        entity_name="assistant",
+    )
+
+
+async def _stay_running() -> BackgroundOutcome:
+    await asyncio.Event().wait()
+    raise AssertionError
+
+
+async def _seed_running_job(
+    runtime: ToolJobRuntime,
+    owner: ToolExecutionIdentity,
+    reply_id: str,
+    *,
+    silent: bool = False,
+) -> None:
+    await start_job(
+        runtime,
+        "running",
+        tool_name="probe",
+        depth=0,
+        adapter={},
+        owner=owner,
+        operation=_stay_running,
+        reply_id=reply_id,
+        silent=silent,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [True, False], ids=["wait-in-same-reply", "decline-once"])
+async def test_prose_gets_one_chance_to_wait_for_its_background_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nudge_runtime: ProcessRuntime,
+    *,
+    wait: bool,
+) -> None:
+    """A real managed call can finish in the same reply, or the model can choose to stop after one nudge."""
+    release = asyncio.Event()
+
+    async def report() -> str:
+        """Finish a report when the test releases it."""
+        await release.wait()
+        return "Report says healthy."
+
+    class ReportTools(Toolkit):
+        def __init__(self) -> None:
+            super().__init__(name="report_probe", tools=[report])
+
+    turns = [calls(tool_call("report", "start", background_after=0)), answer("Report is running.")]
+    with registered_toolkit("report_probe", ReportTools):
+        reply = _reply(tmp_path, monkeypatch, turns, tools=("report_probe",), background_jobs=True)
+        job_id = call_job_id(reply.identity, "run-1", "start")
+
+        async def finish_job() -> None:
+            assert (await lookup(nudge_runtime, job_id, owner=reply.identity, depth=0)).status == "running"
+            release.set()
+
+        if wait:
+            read = calls(tool_call("job", "read", action="wait", job_id=job_id))
+            reply.model.turns.append([Await(finish_job), *read])
+        final = "Report is healthy." if wait else "The report can finish later."
+        reply.model.turns.append(answer(final))
+        async with _nudge_span(reply, nudge_runtime) as span:
+            await _stream(reply)
+        job = await lookup(nudge_runtime, job_id, owner=reply.identity, depth=0)
+    record = _stored(reply)
+    [notice] = [message for message in record.messages if is_continuation_notice(message)]
+    assert f"`{job_id}` (report)" in notice.get_content_string()
+    assert 'job(action="wait", job_id=...)' in notice.get_content_string()
+    assert record.content == f"Report is running.\n\n{final}"
+    assert not reply.model.turns
+    assert job.reply_id == span.reply_id
+    assert job.status == ("completed" if wait else "running")
+    assert job.consumed is wait
+    if wait:
+        assert _tool_results(record)[-1] == "Report says healthy."
+
+
+@pytest.mark.asyncio
+async def test_unwaitable_jobs_do_not_extend_the_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nudge_runtime: ProcessRuntime,
+) -> None:
+    """Approval, cancellation and detached workflows do not give the model a reason to wait."""
+    reply = _reply(tmp_path, monkeypatch, [answer("Done.")], tools=(), background_jobs=True)
+    cleanup = asyncio.Event()
+
+    async def finish_cancelling(_job: BackgroundJob) -> None:
+        await cleanup.wait()
+
+    async with _nudge_span(reply, nudge_runtime) as span:
+        options = {
+            "tool_name": "probe",
+            "depth": 0,
+            "owner": reply.identity,
+            "operation": _stay_running,
+            "reply_id": span.reply_id,
+        }
+        await start_job(nudge_runtime, "approval", adapter={}, **options)
+        await nudge_runtime.set_awaiting_approval("approval", awaiting=True)
+        await start_job(nudge_runtime, "workflow", adapter={}, kind="workflow", **options)
+        await start_job(nudge_runtime, "cancelling", adapter={}, cancel=finish_cancelling, **options)
+        try:
+            await nudge_runtime.request_cancel("cancelling")
+            await _stream(reply)
+        finally:
+            cleanup.set()
+    assert _stored(reply).content == "Done."
+    assert len(reply.model.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("narrowed", [True, False], ids=["no-job-tool", "no-tool-budget"])
+async def test_running_job_requires_an_offered_job_tool_and_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nudge_runtime: ProcessRuntime,
+    *,
+    narrowed: bool,
+) -> None:
+    """A narrowed surface or already-spent tool budget leaves the accepted prose as the ending."""
+    turns = [answer("Done.")]
+    if not narrowed:
+        turns.insert(0, calls(tool_call("job", "list", action="list")))
+    reply = _reply(tmp_path, monkeypatch, turns, tools=(), background_jobs=True, max_tool_calls_per_turn=1)
+    async with _nudge_span(reply, nudge_runtime) as span:
+        await _seed_running_job(nudge_runtime, reply.identity, span.reply_id)
+        await _stream(reply, tool_names=() if narrowed else None)
+    assert len(reply.model.requests) == len(turns)
+    assert any(tool.name == "job" for tool in reply.model.requests[0].tools) is not narrowed
+    assert _stored(reply).content == "Done."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [MidTurnMode.QUEUE, MidTurnMode.AUTO])
+async def test_a_waiting_human_takes_precedence_over_the_jobs_nudge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nudge_runtime: ProcessRuntime,
+    mode: MidTurnMode,
+) -> None:
+    """Even Queue and Auto judged WAIT keep optional job notices from extending a reply."""
+
+    async def can_wait(_request: JudgmentRequest) -> bool:
+        return True
+
+    reply = _reply(tmp_path, monkeypatch, [answer("Done.")], tools=(), background_jobs=True)
+    queue = HumanQueue()
+    queue.bind_active_requester(REQUESTER_ID)
+    queue.add_waiting_human_message("$new", text="New question", requester_id=REQUESTER_ID, mode=mode)
+    gate = MidTurnGate(active_text="Check the report", evaluate=can_wait, requester_id=REQUESTER_ID)
+    if mode is MidTurnMode.AUTO:
+        assert await gate.decide(queue.interrupting_snapshot(), current=lambda: True) is MidTurnOutcome.WAIT
+    async with _nudge_span(reply, nudge_runtime) as span:
+        await _seed_running_job(nudge_runtime, reply.identity, span.reply_id)
+        with queued_message_signal_context(queue, mid_turn_gate=gate):
+            await _stream(reply)
+    assert len(reply.model.requests) == 1
+    assert _stored(reply).content == "Done."
+    assert [message.event_id for message in queue.pending_message_snapshot()] == ["$new"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("follow_up", "silent", "nudged"),
+    [(False, False, False), (True, False, True), (True, True, False)],
+    ids=["human-turn-ignores-old-job", "follow-up-sees-sibling", "silent-follow-up"],
+)
+async def test_only_visible_follow_ups_get_nudged_about_an_earlier_replys_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nudge_runtime: ProcessRuntime,
+    *,
+    follow_up: bool,
+    silent: bool,
+    nudged: bool,
+) -> None:
+    """Spanning earlier replies is specific to a non-silent job follow-up."""
+    turns = [answer("Done.")]
+    if nudged:
+        turns.append(answer("The other job can finish later."))
+    reply = _reply(tmp_path, monkeypatch, turns, tools=(), background_jobs=True)
+    if follow_up:
+        reply.runtime = replace(
+            reply.runtime,
+            automation_origin=TurnIntent.JOB_FOLLOW_UP.value,
+            membership_turn_id=f"{FOLLOW_UP_ID_PREFIX}sibling-ended",
+            silent=silent,
+        )
+    async with _nudge_span(reply, nudge_runtime):
+        await _seed_running_job(nudge_runtime, reply.identity, "earlier-reply", silent=silent)
+        await _stream(reply)
+    notices = [message for message in _stored(reply).messages if is_continuation_notice(message)]
+    assert len(notices) == int(nudged)
+    if nudged:
+        assert "`running` (probe)" in notices[0].get_content_string()
+    assert not reply.model.turns
 
 
 @pytest.mark.asyncio
