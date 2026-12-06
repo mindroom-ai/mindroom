@@ -24,10 +24,15 @@ from mindroom.logging_config import bound_log_context, get_logger
 from mindroom.matrix.client_delivery import send_message_result
 from mindroom.matrix.message_builder import build_message_content
 from mindroom.matrix.provenance import UNRESTRICTED_OUTPUT
+from mindroom.redaction import redact_sensitive_text
 from mindroom.requester_identity import is_human_requester_id
 from mindroom.runtime_resolution import resolve_agent_execution, resolve_agent_storage
 from mindroom.session_storage.agent_storage import create_session_storage
-from mindroom.skill_learning.compact import compact_recent_oversized_skill
+from mindroom.skill_learning.auto_compact import (
+    AUTO_COMPACTION_COOLDOWN_SECONDS,
+    AutoCompactionOutcome,
+    compact_recent_oversized_skill,
+)
 from mindroom.skill_learning.library import archive_unused_skills
 from mindroom.skill_learning.reviewer import editor_model_name, review_conversation
 from mindroom.skill_learning.tools import ReviewFile, ReviewProgress, library_turn
@@ -50,7 +55,6 @@ if TYPE_CHECKING:
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
     from mindroom.llm.runs import RunRecord
-    from mindroom.skill_learning.compact import AutoCompactionOutcome
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
 
 __all__ = ["SkillReviewRunner"]
@@ -61,6 +65,7 @@ _NOTICE_FILE_DIFF_CHARS = 4_000
 _NOTICE_DIFF_CHARS = 12_000
 _MAX_PENDING_CONVERSATIONS = 1024
 _MIN_COMPACTION_ERROR_BACKOFF_SECONDS = 300
+_MIN_AUTO_COMPACTION_TIMEOUT_SECONDS = 300
 
 
 def _store_recent[K, T](entries: OrderedDict[K, T], key: K, value: T) -> None:
@@ -148,7 +153,6 @@ class _WorkspaceCompactionState:
     agent: str
     next_at: float = float("-inf")
     failures: int = 0
-    skipped_revisions: dict[str, tuple[str, int | None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -294,7 +298,6 @@ class SkillReviewRunner:
             if state.agent in retired:
                 del self._compaction_state[root]
                 continue
-            state.skipped_revisions.clear()
             state.next_at = float("-inf") if state.failures else state.next_at
             state.failures = 0
 
@@ -408,15 +411,17 @@ class SkillReviewRunner:
         lifetime: object,
         state: _WorkspaceCompactionState,
     ) -> None:
-        settings = config.agents[scope.agent].skill_learning
         log_context = _review_log_context(scope, correlation_id)
 
-        def on_applied(outcome: AutoCompactionOutcome) -> None:
-            # A reload drains an accepted write before resetting failure backoff; keep this success cooldown.
-            state.agent, state.skipped_revisions = scope.agent, outcome.skipped_revisions
+        def cool_off() -> None:
+            state.agent = scope.agent
             state.failures = 0
-            state.next_at = time.monotonic() + settings.cooldown_seconds
+            state.next_at = time.monotonic() + AUTO_COMPACTION_COOLDOWN_SECONDS
             _store_recent(self._compaction_state, skills_root, state)
+
+        def on_applied(outcome: AutoCompactionOutcome) -> None:
+            # Record success before reload can reset failure backoff.
+            cool_off()
             logger.info(
                 "Automatically compacted learned skill",
                 skill=outcome.name,
@@ -427,35 +432,40 @@ class SkillReviewRunner:
             )
 
         with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
-            outcome = await compact_recent_oversized_skill(
-                config,
-                self.runtime_paths,
-                scope.agent,
-                skills_root=skills_root,
-                model_name=editor_model_name(config, self.runtime_paths, scope.agent, scope.identity),
-                session_id=scope.session,
-                identity=scope.identity,
-                skipped_revisions=state.skipped_revisions,
-                can_apply=lambda: self._is_current(scope.agent, lifetime),
-                timeout_seconds=settings.timeout_seconds,
-                on_applied=on_applied,
-            )
-            if outcome.status == "applied" or not self._is_current(scope.agent, lifetime):
+            try:
+                settings = config.agents[scope.agent].skill_learning
+                outcome = await compact_recent_oversized_skill(
+                    config,
+                    self.runtime_paths,
+                    scope.agent,
+                    skills_root=skills_root,
+                    model_name=editor_model_name(config, self.runtime_paths, scope.agent, scope.identity),
+                    session_id=scope.session,
+                    identity=scope.identity,
+                    can_apply=lambda: self._is_current(scope.agent, lifetime),
+                    timeout_seconds=max(settings.timeout_seconds, _MIN_AUTO_COMPACTION_TIMEOUT_SECONDS),
+                    on_applied=on_applied,
+                )
+            except Exception as exc:
+                outcome = AutoCompactionOutcome(
+                    "error",
+                    error=redact_sensitive_text(str(exc) or type(exc).__name__, max_length=500),
+                )
+            if not self._is_current(scope.agent, lifetime):
                 return
-            state.agent, state.skipped_revisions = scope.agent, outcome.skipped_revisions
-            _store_recent(self._compaction_state, skills_root, state)
             if outcome.status == "changed":
-                state.failures = 0
-                state.next_at = time.monotonic() + settings.cooldown_seconds
+                cool_off()
                 logger.info("Skill changed during automatic compaction; leaving it alone", skill=outcome.name)
             elif outcome.status == "error":
+                state.agent = scope.agent
                 state.failures += 1
                 backoff = retry_delay_seconds(
                     min(state.failures, 7),
-                    initial_delay_seconds=max(settings.cooldown_seconds, _MIN_COMPACTION_ERROR_BACKOFF_SECONDS),
-                    max_delay_seconds=86_400,
+                    initial_delay_seconds=_MIN_COMPACTION_ERROR_BACKOFF_SECONDS,
+                    max_delay_seconds=AUTO_COMPACTION_COOLDOWN_SECONDS,
                 )
                 state.next_at = time.monotonic() + backoff
+                _store_recent(self._compaction_state, skills_root, state)
                 logger.warning(
                     "Automatic skill compaction failed",
                     skill=outcome.name,
@@ -516,7 +526,7 @@ class SkillReviewRunner:
                 self._notices[task] = scope.agent
                 task.add_done_callback(lambda done: self._notices.pop(done, None))
         logger.info("Skill review finished", changed=sorted(progress.changes))
-        return skills_root
+        return None if progress.failed else skills_root
 
     async def _notify(self, scope: _ReviewScope, progress: ReviewProgress, lifetime: object) -> None:
         """Tell the conversation which skills its review changed, like Hermes' self-improvement summary."""

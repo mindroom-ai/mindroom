@@ -511,7 +511,8 @@ Matrix sync callback
 | `skill_learning/reviewer.py` | A bounded editor with skill-only tools, optionally preceded by a structured candidate filter |
 | `skill_learning/tools.py` | Skill tools shared by chat and the review: ownership, read-before-write, and landed-change tracking |
 | `skill_learning/transcript.py` | Scoped replay evidence, deterministic signals, redacted session digests and standing context indexes |
-| `skill_learning/compact.py` | Operator-initiated skill rewrites from bounded workspace evidence, with previews and recoverable backups |
+| `skill_learning/compact.py` | Shared skill compaction engine and CLI previews and rewrites with recoverable backups |
+| `skill_learning/auto_compact.py` | Post-review compaction of recently used oversized skills, with a durable workspace cooldown |
 | `skill_learning/tree.py` | Bounded no-follow workspace skill inventory and asset classification |
 | `skill_learning/validation.py` | Skill frontmatter, ownership, and content validation |
 | `skill_learning/library.py` | Confined workspace skill writes, ownership provenance, history snapshots, and archival |

@@ -159,6 +159,7 @@ class ReviewProgress:
 
     changes: dict[str, str] = field(default_factory=dict)
     files: dict[tuple[str, str], ReviewFile] = field(default_factory=dict)
+    failed: bool = False
 
 
 async def manage_skill_in_chat(

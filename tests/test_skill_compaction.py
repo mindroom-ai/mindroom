@@ -27,13 +27,12 @@ from mindroom.runtime_resolution import resolve_agent_runtime
 from mindroom.session_storage.agent_storage import create_session_storage
 from mindroom.session_storage.types import ConversationSession
 from mindroom.skill_learning import compact as compaction
-from mindroom.skill_learning.compact import (
+from mindroom.skill_learning.auto_compact import (
+    AUTO_COMPACTION_COOLDOWN_SECONDS,
     AutoCompactionOutcome,
-    CompactedSkill,
-    CompactedSupportFile,
     compact_recent_oversized_skill,
-    compact_skills,
 )
+from mindroom.skill_learning.compact import BACKUP_STAMP_FORMAT, CompactedSkill, CompactedSupportFile, compact_skills
 from mindroom.skill_learning.library import MAX_LEARNED_SKILL_TOTAL_BYTES, MAX_LEARNED_SUPPORT_FILE_CHARS
 from mindroom.skill_learning.tools import SkillChange, manage_skill_in_chat
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, build_requester_execution_identity
@@ -711,10 +710,10 @@ def _use(root: Path, **ages: int | None) -> None:
 
 async def _auto(
     library: _Library,
-    skipped: dict[str, tuple[str, int | None]] | None = None,
     *,
     timeout_seconds: float = 5,
     can_apply: Callable[[], bool] = lambda: True,
+    now: datetime = _NOW,
 ) -> AutoCompactionOutcome:
     return await compact_recent_oversized_skill(
         library.config,
@@ -724,10 +723,9 @@ async def _auto(
         model_name="default",
         session_id="session",
         identity=_IDENTITY,
-        skipped_revisions=skipped or {},
         can_apply=can_apply,
         timeout_seconds=timeout_seconds,
-        now=_NOW,
+        now=now,
     )
 
 
@@ -818,6 +816,7 @@ async def test_auto_compacts_only_the_hottest_eligible_skill_and_prunes_its_back
     assert len(model.requests) == 1
     assert result.backup_path is not None
     assert result.backup_path.parent == auto_backups
+    assert result.backup_path.name == _NOW.strftime(BACKUP_STAMP_FORMAT)
     assert (result.backup_path / "SKILL.md").read_bytes() == before["deploy-checks/SKILL.md"]
     assert sorted(p.name for p in auto_backups.iterdir()) == [
         *(f"202001{day:02d}T000000000000Z" for day in range(4, 8)),
@@ -829,53 +828,80 @@ async def test_auto_compacts_only_the_hottest_eligible_skill_and_prunes_its_back
 
 
 @pytest.mark.asyncio
-async def test_auto_skips_incomplete_or_impossible_evidence_until_the_revision_changes(
+async def test_auto_skips_incomplete_or_impossible_evidence(
     used_library: _Library,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Don't pay for truncated evidence or leave other eligible skills waiting behind an oversize asset."""
     root = used_library.root
-    _skill(root)
-    long_skill = _skill(root, directory="long", markdown=_markdown("long", "Detailed evidence.\n" * 4000))
+    _skill(root, directory="long", markdown=_markdown("long", "Detailed evidence.\n" * 1000))
     opaque = _skill(root, directory="opaque", markdown=_markdown("opaque"))
     (opaque / "asset.bin").write_bytes(b"\0" * (MAX_LEARNED_SKILL_TOTAL_BYTES + 1))
-    _use(root, **{"deploy-checks": 2}, long=0, opaque=1)
-    evidence = Mock(wraps=compaction._evidence)
-    monkeypatch.setattr(compaction, "_evidence", evidence)
-    model = _install(monkeypatch)
+    _use(root, long=1, opaque=0)
+    model = _install(monkeypatch, _plan(_markdown("long")))
+    used_library.config.models["default"].context_window = 4_000
+    assert (await _auto(used_library)).status == "none"
+    assert not model.requests
 
-    first = await _auto(used_library)
-    assert first.status == "applied"
-    assert first.directory == "deploy-checks"
-    assert first.skipped_revisions.keys() == {"long", "opaque"}
-    assert first.skipped_revisions["long"][1] == 64_000
-    assert first.skipped_revisions["opaque"][1] is None
-    assert len(model.requests) == 1
-    assert evidence.call_count == 2
-    unchanged = await _auto(used_library, first.skipped_revisions)
-    assert unchanged.status == "none"
-    assert unchanged.skipped_revisions == first.skipped_revisions
-    assert evidence.call_count == 2
-
-    used_library.config.models["default"].context_window = 35_000
-    expanded = await _auto(used_library, unchanged.skipped_revisions)
-    assert expanded.status == "none"
-    assert expanded.skipped_revisions["long"] == (first.skipped_revisions["long"][0], 70_000)
-    assert expanded.skipped_revisions["opaque"] == first.skipped_revisions["opaque"]
-    assert evidence.call_count == 3
-    used_library.config.models["default"].context_window = 32_000
-    smaller = await _auto(used_library, expanded.skipped_revisions)
-    assert smaller.status == "none"
-    assert smaller.skipped_revisions == expanded.skipped_revisions
-    assert evidence.call_count == 3
-
-    opaque.rename(root.parent / "gone")
-    (long_skill / "SKILL.md").write_text(_markdown("long", "Advice.\n" * 2000))
-    _install(monkeypatch, _plan(_markdown("long")))
-    retried = await _auto(used_library, smaller.skipped_revisions)
+    used_library.config.models["default"].context_window = 128_000
+    retried = await _auto(used_library)
     assert retried.status == "applied"
     assert retried.directory == "long"
-    assert not retried.skipped_revisions
+    assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_auto_backup_enforces_workspace_cooldown_across_fresh_attempts(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A different eligible skill waits for the exact daily boundary without any runner state."""
+    root = used_library.root
+    _skill(root)
+    second = _skill(root, directory="other", markdown=_markdown("other", "Advice.\n" * 2_000))
+    _use(root, **{"deploy-checks": 0}, other=1)
+    used_library.config.agents["helper"].skill_learning.cooldown_seconds = 0
+    first_model = _install(monkeypatch)
+    assert (await _auto(used_library)).status == "applied"
+    assert len(first_model.requests) == 1
+
+    eligible_at = _NOW + timedelta(seconds=AUTO_COMPACTION_COOLDOWN_SECONDS)
+    future_stamp = (eligible_at + timedelta(days=1)).strftime(BACKUP_STAMP_FORMAT)
+    (root / ".backups" / "auto" / "unrelated" / future_stamp).mkdir(parents=True)
+    (root / ".backups" / "auto" / "unrelated" / "20261301T000000000000Z").mkdir()
+    second_model = _install(monkeypatch, _plan(_markdown("other")))
+    assert (await _auto(used_library, now=eligible_at - timedelta(microseconds=1))).status == "none"
+    assert not second_model.requests
+    assert (await _auto(used_library, now=eligible_at)).status == "applied"
+    assert len(second_model.requests) == 1
+    assert (second / "SKILL.md").read_text() == _markdown("other")
+
+
+@pytest.mark.asyncio
+async def test_auto_prunes_backups_even_when_every_publish_fails(
+    used_library: _Library,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed publication still makes a recovery backup; keep only the newest five."""
+    root = used_library.root
+    skill = _skill(root)
+    original = (skill / "SKILL.md").read_bytes()
+    _use(root, **{"deploy-checks": 0})
+    publish_error = OSError("Cannot publish replacement")
+    monkeypatch.setattr(compaction, "_publish_replacement", Mock(side_effect=publish_error))
+    stamps = [_NOW + timedelta(days=day) for day in range(7)]
+    backup_root = root / ".backups" / "auto" / skill.name
+    model = ScriptedModel([answer(_plan().model_dump_json()) for _ in stamps])
+    install_model_providers(monkeypatch, {"default": model})
+    for count, now in enumerate(stamps, start=1):
+        result = await _auto(used_library, now=now)
+        assert result.status == "error"
+        assert str(publish_error) in (result.error or "")
+        assert (skill / "SKILL.md").read_bytes() == original
+        assert len(list(backup_root.iterdir())) == min(count, 5)
+    assert sorted(entry.name for entry in backup_root.iterdir()) == [
+        now.strftime(BACKUP_STAMP_FORMAT) for now in stamps[-5:]
+    ]
 
 
 @pytest.mark.asyncio

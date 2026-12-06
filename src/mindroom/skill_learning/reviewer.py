@@ -170,6 +170,7 @@ async def _triage(
     owner: HelperUsageOwner,
     limit: int,
     sections: Sequence[tuple[str, str]],
+    progress: ReviewProgress,
 ) -> _TriageDecision | None:
     try:
         model = provider_registry.build_model_provider(
@@ -198,10 +199,14 @@ async def _triage(
             requester_id=identity.requester_id if identity is not None else None,
         )
     except Exception:
+        progress.failed = True
         logger.exception("Skill review triage failed")
         return None
     decision = result.content
-    return decision if isinstance(decision, _TriageDecision) and decision.decision == "UPDATE" else None
+    if not isinstance(decision, _TriageDecision):
+        progress.failed = True
+        return None
+    return decision if decision.decision == "UPDATE" else None
 
 
 def _context_tokens(config: Config, model: ModelProvider, model_name: str, metrics: RunMetrics) -> int:
@@ -280,6 +285,7 @@ async def review_conversation(
             owner,
             triage_limit,
             sections,
+            progress,
         )
         if hypothesis is None:
             return

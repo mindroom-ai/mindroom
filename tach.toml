@@ -1235,7 +1235,7 @@ visibility = [
     "mindroom.matrix_rtc.call_tools",
     "mindroom.memory.auto_flush",
     "mindroom.delegation.execution",
-    "mindroom.skill_learning.compact",
+    "mindroom.skill_learning.auto_compact",
     "mindroom.skill_learning.reviewer",
     "mindroom.skill_learning.runner",
     "mindroom.knowledge_graph.clients",
@@ -1268,7 +1268,7 @@ visibility = [
     "mindroom.topic_generator",
     "mindroom.thread_summary.generation",
     "mindroom.voice.handler",
-    "mindroom.skill_learning.compact",
+    "mindroom.skill_learning.auto_compact",
     "mindroom.skill_learning.reviewer",
     "mindroom.matrix_rtc.call_tools",
     "mindroom.knowledge_graph.clients",
@@ -10133,6 +10133,7 @@ depends_on = ["mindroom.atomic_file", "mindroom.path_confinement", "mindroom.log
 visibility = [
     "mindroom.tool_system.skills",
     "mindroom.skill_learning.library",
+    "mindroom.skill_learning.auto_compact",
     "mindroom.skill_learning.compact",
     "mindroom.skill_learning.validation",
 ]
@@ -15908,7 +15909,7 @@ depends_on = [
     "mindroom.tool_system.skills",
     "mindroom.logging_config",
 ]
-visibility = ["mindroom.skill_learning.compact", "mindroom.skill_learning.runner", "mindroom.skill_learning.tools"]
+visibility = ["mindroom.skill_learning.auto_compact", "mindroom.skill_learning.compact", "mindroom.skill_learning.runner", "mindroom.skill_learning.tools"]
 
 [[interfaces]]
 from = ["mindroom.skill_learning.library"]
@@ -15936,13 +15937,14 @@ expose = [
 [[modules]]
 path = "mindroom.skill_learning.tree"
 depends_on = ["mindroom.path_confinement", "mindroom.skill_learning.validation", "mindroom.tool_system.skills"]
-visibility = ["mindroom.skill_learning.compact", "mindroom.skill_learning.library"]
+visibility = ["mindroom.skill_learning.auto_compact", "mindroom.skill_learning.compact", "mindroom.skill_learning.library"]
 
 [[modules]]
 path = "mindroom.skill_learning.validation"
 depends_on = ["mindroom.logging_config", "mindroom.tool_system.skill_usage", "mindroom.tool_system.skills"]
 visibility = [
     "mindroom.api.skills",
+    "mindroom.skill_learning.auto_compact",
     "mindroom.skill_learning.compact",
     "mindroom.skill_learning.library",
     "mindroom.skill_learning.tools",
@@ -15978,7 +15980,7 @@ depends_on = [
 ]
 visibility = [
     "mindroom.custom_tools.skill_manage",
-    "mindroom.skill_learning.compact",
+    "mindroom.skill_learning.auto_compact",
     "mindroom.skill_learning.reviewer",
     "mindroom.skill_learning.runner",
 ]
@@ -15989,12 +15991,7 @@ depends_on = [
     "mindroom.agent_loop.helper",
     "mindroom.ai_policy",
     "mindroom.atomic_file",
-    "mindroom.background_tasks",
     "mindroom.constants",
-    "mindroom.helper_usage",
-    "mindroom.logging_config",
-    "mindroom.session_storage.agent_storage",
-    "mindroom.skill_learning.tools",
     "mindroom.skill_learning.tree",
     "mindroom.skill_learning.validation",
     "mindroom.llm",
@@ -16007,7 +16004,30 @@ depends_on = [
     "mindroom.tool_system.skill_usage",
     "mindroom.tool_system.skills",
 ]
-visibility = ["mindroom.cli.skills", "mindroom.skill_learning.runner"]
+visibility = ["mindroom.cli.skills", "mindroom.skill_learning.auto_compact"]
+
+[[modules]]
+path = "mindroom.skill_learning.auto_compact"
+depends_on = [
+    "mindroom.agent_loop.helper",
+    "mindroom.ai_policy",
+    "mindroom.background_tasks",
+    "mindroom.helper_usage",
+    "mindroom.llm",
+    "mindroom.logging_config",
+    "mindroom.path_confinement",
+    "mindroom.providers.registry",
+    "mindroom.redaction",
+    "mindroom.session_storage.agent_storage",
+    "mindroom.skill_learning.compact",
+    "mindroom.skill_learning.library",
+    "mindroom.skill_learning.tools",
+    "mindroom.skill_learning.tree",
+    "mindroom.skill_learning.validation",
+    "mindroom.tool_system.skill_usage",
+    "mindroom.tool_system.skills",
+]
+visibility = ["mindroom.skill_learning.runner"]
 
 [[modules]]
 path = "mindroom.cli.skills"
@@ -16052,12 +16072,13 @@ depends_on = [
     "mindroom.entity_resolution",
     "mindroom.history.run_visibility",
     "mindroom.requester_identity",
+    "mindroom.redaction",
     "mindroom.matrix.provenance",
     "mindroom.session_storage.agent_storage",
     "mindroom.constants",
     "mindroom.matrix.client_delivery",
     "mindroom.runtime_resolution",
-    "mindroom.skill_learning.compact",
+    "mindroom.skill_learning.auto_compact",
     "mindroom.skill_learning.library",
     "mindroom.skill_learning.reviewer",
     "mindroom.skill_learning.tools",
