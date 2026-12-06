@@ -148,10 +148,7 @@ async def format_contents(
             message = replace(message, tool_name=call_names[message.tool_call_id])  # noqa: PLW2901
         role = _ROLE_MAP.get(message.role, message.role)
         parts = _message_parts(message, role, server_tool_parts=server_tool_parts)
-        if role == "model":
-            # Only add this on the wire; it doesn't carry reasoning for gemini_request_parts to count.
-            _sign_unsigned_function_calls(parts)
-        elif role == "user" and message.tool_calls is None and not _is_tool_result(message):
+        if role == "user" and message.tool_calls is None and not _is_tool_result(message):
             parts = await _with_media(message, parts, route)
         # Gemini rejects consecutive contents with the same role.
         if parts and contents and contents[-1]["role"] == role:
@@ -159,6 +156,9 @@ async def format_contents(
         elif parts:
             contents.append({"role": role, "parts": parts})
     for content in contents:
+        if content["role"] == "model":
+            # Only add this on the wire; it doesn't carry reasoning for gemini_request_parts to count.
+            _sign_unsigned_function_calls(content["parts"])
         # Gemini 4 rejects a last user turn that ends with anything but its function responses, as a request ending
         # with a model turn, so the text and media that follow tool results go before them.
         content["parts"].sort(key=lambda part: "function_response" in part)

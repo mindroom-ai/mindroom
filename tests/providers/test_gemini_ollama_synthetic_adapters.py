@@ -1749,29 +1749,31 @@ async def test_gemini_empty_text_parts_add_no_deltas_but_keep_their_signature(tm
 
 
 @pytest.mark.asyncio
-async def test_gemini_signs_only_the_first_parallel_foreign_tool_call(tmp_path: Path) -> None:
-    """Vertex can replay parallel calls from a fallback without any Gemini replay state."""
+@pytest.mark.parametrize("split_messages", [False, True], ids=["one-message", "adjacent-messages"])
+async def test_gemini_signs_only_the_first_parallel_foreign_tool_call(tmp_path: Path, *, split_messages: bool) -> None:
+    """Vertex gets one signature for parallel fallback calls, even across adjacent assistant messages."""
     cities = ("Paris", "London")
+    calls = [
+        {
+            "id": city,
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+        }
+        for city in cities
+    ]
+    batches = [[call] for call in calls] if split_messages else [calls]
     messages = (
         Message(role="user", content="Weather in Paris and London?"),
-        Message(
-            role="assistant",
-            tool_calls=[
-                {
-                    "id": city,
-                    "type": "function",
-                    "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
-                }
-                for city in cities
-            ],
-        ),
+        *(Message(role="assistant", tool_calls=batch) for batch in batches),
         *(Message(role="tool", tool_call_id=city, tool_name="get_weather", content="Sunny.") for city in cities),
     )
     request = _request(*messages, tools=[WEATHER])
 
     body, _ = await run_adapter(GEMINI_VERTEX, request, tmp_path, gemini_sse(_gemini_chunk({"text": "ok"})))
 
-    first, second = body["body"]["contents"][1]["parts"]
+    _, model, _ = body["body"]["contents"]
+    assert model["role"] == "model"
+    first, second = model["parts"]
     assert (first["functionCall"]["id"], second["functionCall"]["id"]) == cities
     assert first.get("thoughtSignature") == _FOREIGN_CALL_SIGNATURE
     assert "thoughtSignature" not in second
