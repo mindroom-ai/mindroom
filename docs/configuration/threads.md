@@ -131,7 +131,8 @@ Moving a fork to another room copies only the fork's own messages.
 ## Multi-Human Thread Protection
 
 When two or more people have contributed to a thread's conversation, agents answer only when explicitly mentioned, so they do not interrupt a human conversation.
-MindRoom commands and bare `/goal` or `!goal` usage do not count as conversation. A goal with a task does count.
+MindRoom commands and bare `/goal` or `!goal` usage do not count as conversation.
+A goal with a task does count.
 Nothing is routed in such threads, and they never automatically form ad hoc teams.
 Agents that already replied there can opt into [Adaptive Participation](#adaptive-participation) to judge untagged messages.
 
@@ -217,7 +218,8 @@ Missing credentials, a full limit, a timeout, a provider error, malformed output
 If compaction hid the assistant's earlier replies and no assistant reply follows the summary, the reply model judges first.
 If that check fails, the configured backend may still judge readable messages after the summary, without seeing the summary itself.
 The agent stays quiet if neither check can decide.
-MindRoom logs `Participation judged` with `judge=decisions` or `judge=reply_model`. A `fallback` reason such as `essential_input_redacted`, `timeout`, `abstained`, or `compacted_history` explains why a different judge was tried.
+MindRoom logs `Participation judged` with `judge=decisions` or `judge=reply_model`.
+A `fallback` reason such as `essential_input_redacted`, `timeout`, `abstained`, or `compacted_history` explains why a different judge was tried.
 
 ## Mid-Turn Coalescing
 

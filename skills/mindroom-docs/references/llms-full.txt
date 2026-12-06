@@ -3715,7 +3715,9 @@ Moving a fork to another room copies only the fork's own messages.
 
 ## Multi-Human Thread Protection
 
-When two or more people have posted in a thread, agents answer only when explicitly mentioned, so they do not interrupt a human conversation.
+When two or more people have contributed to a thread's conversation, agents answer only when explicitly mentioned, so they do not interrupt a human conversation.
+MindRoom commands and bare `/goal` or `!goal` usage do not count as conversation.
+A goal with a task does count.
 Nothing is routed in such threads, and they never automatically form ad hoc teams.
 Agents that already replied there can opt into [Adaptive Participation](#adaptive-participation) to judge untagged messages.
 
@@ -3771,7 +3773,7 @@ agents:
 
 An agent judges a message only when all of these hold:
 
-- The message is text in a thread with at least two human participants, including the sender.
+- The message is text in a thread with at least two human participants, including the sender, under the [multi-human rules above](#multi-human-thread-protection).
 - The message mentions neither an agent nor another human; mentioned messages follow the normal rules.
 - This agent has already replied in the thread and may still reply to the sender.
 
@@ -3791,14 +3793,18 @@ After a judgment backend approves, the agent replies normally with its own model
 
 ### Participation Context and Fallback
 
-A participation judgment sends the agent's display name, its guidance, and up to eight recent messages, where one reply's consecutive agent messages count as one, with Matrix identities replaced by aliases that tell people (`speaker_1`) from agents (`agent_1`).
+An external participation judgment sends the agent's display name, its guidance, and up to eight recent messages, where one reply's consecutive agent messages count as one, with Matrix identities replaced by aliases that tell people (`speaker_1`) from agents (`agent_1`).
 The newest message is sent whole, while long earlier messages are shortened to their start and end and the oldest drop out first, so the request fits 16 KB.
 The agent's own tool calls appear as `[used tools: shell, web_search]` and a file or image as `[sent a file]` or `[sent an image]`, with its caption when it has one, so threads where agents use tools and people share files are judged too.
 MindRoom does not send tool inputs or results, file names or contents, media, conversation summaries, system prompts, memory, or tool definitions.
 Message text is sent as it appears in the thread, so it can still contain private information: a file name someone typed, tool output an agent quoted in its reply, or the closing line of a reply that ended because a tool kept failing, which names the tool and its last error, redacted (see `max_tool_calls_per_turn` in [Agent Configuration](https://docs.mindroom.chat/configuration/agents/#configuration-options)).
 When anything the judge would see looks like a credential, including a tool name or sender, or the newest message alone exceeds 16 KB, the backend is skipped and the reply model decides instead.
-Missing credentials, a full limit, a timeout, a provider error, malformed output, or an abstention also fall back to the reply model's decision, and the agent stays quiet if that fails too.
-Each decision logs `Participation judged` with `judge=decisions` when the judgment backend decided, whichever `provider` it uses, or `judge=reply_model` with a `fallback` reason such as `essential_input_redacted`, `timeout`, or `abstained`.
+Missing credentials, a full limit, a timeout, a provider error, malformed output, or an abstention also fall back to the reply model's decision.
+If compaction hid the assistant's earlier replies and no assistant reply follows the summary, the reply model judges first.
+If that check fails, the configured backend may still judge readable messages after the summary, without seeing the summary itself.
+The agent stays quiet if neither check can decide.
+MindRoom logs `Participation judged` with `judge=decisions` or `judge=reply_model`.
+A `fallback` reason such as `essential_input_redacted`, `timeout`, `abstained`, or `compacted_history` explains why a different judge was tried.
 
 ## Mid-Turn Coalescing
 
