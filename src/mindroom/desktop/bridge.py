@@ -366,6 +366,7 @@ class DesktopBridge:
     _control_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _revoked_computer_controllers: set[str] = field(default_factory=set, init=False, repr=False)
     _user_interrupted_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+    _batch_sleep_task: asyncio.Future[None] | None = field(default=None, init=False, repr=False)
     _interrupted_controllers: dict[str, set[_ControlDomain]] = field(default_factory=dict, init=False, repr=False)
     _retired_interruptions: set[str] = field(default_factory=set, init=False, repr=False)
     _escape_pending: bool = field(default=False, init=False, repr=False)
@@ -520,6 +521,8 @@ class DesktopBridge:
             if not self._escape_kill_switch_armed:
                 return
             self._user_interrupted_event.set()
+            if (sleeper := self._batch_sleep_task) is not None:
+                sleeper.get_loop().call_soon_threadsafe(sleeper.cancel)
             self._escape_pending = True
             # Keep the leases but invalidate dialog consent, even after re-observation clears the latch.
             self._control_grants = {key: replace(grant) for key, grant in self._control_grants.items()}
@@ -2217,13 +2220,16 @@ class DesktopBridge:
                 if target[1] is not None and step.action in {"set_value", "type_text", "paste"}:
                     edited_targets.add(target)
                 if self._is_controller_interrupted(controller_key):
-                    return self._batch_interrupted_response(
-                        command,
-                        app_id=app_id,
-                        completed_steps=completed_steps,
-                        total_steps=total_steps,
-                        action_outcome="partial" if had_side_effect else "unknown",
-                    )
+                    break
+        # Include Esc arriving as the active scope disarms, without losing the batch's progress.
+        if self._is_controller_interrupted(controller_key):
+            return self._batch_interrupted_response(
+                command,
+                app_id=app_id,
+                completed_steps=completed_steps,
+                total_steps=total_steps,
+                action_outcome="partial" if had_side_effect else "not_sent",
+            )
         return _Execution(
             self._with_chromium_browser_hint(
                 {
@@ -2238,6 +2244,24 @@ class DesktopBridge:
             pinned_window_id=follow_up_pinned_window_id,
             previous_fingerprint=previous_fingerprint,
         )
+
+    async def _sleep_for_batch_step(self, seconds: float) -> None:
+        """Let the Esc monitor wake the serial batch's sleep without cancelling its executor."""
+        with self._control_lock:
+            if self._user_interrupted_event.is_set():
+                raise UserInterruptedError(input_sent=False)
+            sleeper = asyncio.ensure_future(self.sleep(seconds))
+            self._batch_sleep_task = sleeper
+        try:
+            await sleeper
+        except asyncio.CancelledError as exc:
+            owner = asyncio.current_task()
+            if self._user_interrupted_event.is_set() and owner is not None and not owner.cancelling():
+                raise UserInterruptedError(input_sent=False) from exc
+            raise
+        finally:
+            with self._control_lock:
+                self._batch_sleep_task = None
 
     async def _run_batch_step(
         self,
@@ -2267,7 +2291,7 @@ class DesktopBridge:
                 allow_window_fallback=step.allow_window_fallback,
                 prior_mutated=prior_mutated,
                 allow_value_change=allow_value_change,
-                sleep=self.sleep,
+                sleep=self._sleep_for_batch_step,
                 is_interrupted=self._user_interrupted_event.is_set,
                 monotonic_clock=self.monotonic_clock,
                 deadline_monotonic=deadline_monotonic,

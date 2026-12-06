@@ -76,7 +76,12 @@ from mindroom.desktop.protocol import (
     DesktopResponse,
     EncryptedDesktopMedia,
 )
-from mindroom.desktop.provider import BackgroundClickEffectUnverifiedError, DesktopProviderError, ScreenCapture
+from mindroom.desktop.provider import (
+    BackgroundClickEffectUnverifiedError,
+    DesktopProvider,
+    DesktopProviderError,
+    ScreenCapture,
+)
 from mindroom.desktop.reply_fitting import _WIDEST_METRICS, fits_inline, success_response
 from mindroom.desktop.shell import DesktopShell, DesktopShellError
 from mindroom.matrix.device_identity import PinnedMatrixDevice
@@ -7531,6 +7536,102 @@ async def test_batch_fails_closed_before_step_zero_on_validation_resolution_or_t
 
     assert provider.calls[calls_before:] == []
     bridge.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("wait_action", "prior_click"), [("wait", False), ("wait_for", False), ("wait", True)])
+async def test_escape_wakes_batch_wait_without_counting_it_as_completed(
+    transport: AsyncMock,
+    wait_action: str,
+    prior_click: bool,
+) -> None:
+    """Esc wakes a pending wait, stops later input, and preserves the receipt for any earlier input."""
+    sleeping = asyncio.Event()
+
+    async def block_sleep(_seconds: float) -> None:
+        sleeping.set()
+        await asyncio.Event().wait()  # Only interruption can end this sleep.
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        Mock(spec_set=DesktopProvider, wraps=provider),
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        sleep=block_sleep,
+        escape_monitor_factory=_ArmedEscapeMonitor,
+        display_sleep_assertion=DisplaySleepAssertion(create_assertion=lambda _: None),
+    )
+    try:
+        await _send(bridge, "get_app_state", 1, app=APP_ID, observation="tree")
+        state = _response(transport).result["state"]
+        assert isinstance(state, dict)
+        state_id = state["state_id"]
+        click = {"action": "click_element", "element_ref": state["elements"][0]["ref"]}
+        wait = (
+            {"action": "wait", "ms": 1_500}
+            if wait_action == "wait"
+            else {"action": "wait_for", "text": "Never shown", "timeout_ms": 1_500}
+        )
+        steps = [click, wait, click] if prior_click else [wait, click]
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            group.create_task(
+                _send(bridge, "batch", 2, expires_at_ms=20_000, app=APP_ID, state_id=state_id, steps=steps),
+            )
+            await sleeping.wait()
+            await asyncio.to_thread(bridge._on_physical_escape)
+
+        response = _response(transport)
+        assert not response.ok
+        assert response.result["interrupted_by_user"] is response.result["requires_requery"] is True
+        assert response.result["action_outcome"] == ("partial" if prior_click else "not_sent")
+        assert (response.result["completed_steps"], response.result["total_steps"]) == (int(prior_click), len(steps))
+        expected_input = [("click_element", (APP_ID, state_id, 0))] if prior_click else []
+        assert [call for call in provider.calls if call[0] == "click_element"] == expected_input
+
+        await _send(bridge, "get_app_state", 3, app=APP_ID, observation="tree")
+        refreshed = _response(transport).result["state"]
+        assert isinstance(refreshed, dict)
+        if prior_click:
+            assert "diff" not in refreshed
+        else:
+            assert refreshed["diff"]["base_state_id"] == state_id
+    finally:
+        bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_escape_after_read_only_batch_steps_keeps_known_outcome(transport: AsyncMock) -> None:
+    """Esc can arrive after the last step completes but before the active scope disarms."""
+
+    def escape_on_scope_exit(_assertion_id: int) -> None:
+        bridge._on_physical_escape()
+
+    provider = FakeProvider()
+    bridge = DesktopBridge(
+        object(),
+        Mock(spec_set=DesktopProvider, wraps=provider),
+        _policy(allow_control=True),
+        clock=lambda: NOW_SECONDS,
+        escape_monitor_factory=_ArmedEscapeMonitor,
+        display_sleep_assertion=DisplaySleepAssertion(
+            create_assertion=lambda _: 1,
+            release_assertion=escape_on_scope_exit,
+        ),
+    )
+    try:
+        await _send(bridge, "batch", 1, app=APP_ID, steps=[{"action": "wait_for", "text": "Save", "timeout_ms": 100}])
+        response = _response(transport)
+        assert not response.ok
+        assert response.result["interrupted_by_user"] is response.result["requires_requery"] is True
+        assert response.result["action_outcome"] == "not_sent"
+        assert (response.result["completed_steps"], response.result["total_steps"]) == (1, 1)
+        assert provider.calls == [("get_app_state", APP_ID)]
+
+        await _send(bridge, "request_status", 2, request_id=response.request_id)
+        assert _response(transport).result["state"] == "completed"
+    finally:
+        bridge.close()
 
 
 @pytest.mark.asyncio
