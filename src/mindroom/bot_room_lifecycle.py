@@ -454,7 +454,7 @@ class BotRoomLifecycle:
                 await self.deps.on_configured_room_joined(room_id)
 
         # A missing or newly joined prerequisite can make a denied room reachable on the next pass.
-        can_prune = joined_rooms is not None
+        can_prune = joined_rooms is not None and not self._pending_room_invites and not client.invited_rooms
         denied_invited: list[tuple[str, HttpError]] = []
         for room_id in desired_rooms:
             if room_id in current_rooms:

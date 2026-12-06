@@ -132,6 +132,7 @@ class MatrixServer:
         # No token: room creation skips the capabilities probe and keeps the server's default version.
         self.access_token: str | None = None
         self.rooms: dict[str, Any] = {}
+        self.invited_rooms: dict[str, nio.MatrixInvitedRoom] = {}
         self.state: dict[str, list[dict[str, Any]]] = {}
         self.aliases: dict[str, str] = {}
         self.messages: dict[str, dict[str, Any]] = {}

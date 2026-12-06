@@ -957,6 +957,8 @@ async def test_agent_rejoins_persisted_invited_rooms_on_startup(
         pytest.param(None, None, False, id="no-http-error"),
         pytest.param(HttpError(403, "M_FORBIDDEN"), "configured", False, id="configured"),
         pytest.param(HttpError(404, "M_NOT_FOUND"), "retained", False, id="retained"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "unrelated-pending", False, id="other-pending-invite"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "unrelated-invited", False, id="other-client-invite"),
         pytest.param(HttpError(403, "M_FORBIDDEN"), "pending", False, id="pending-invite"),
         pytest.param(HttpError(403, "M_FORBIDDEN"), "invited", False, id="new-client-invite"),
         pytest.param(HttpError(404, "M_NOT_FOUND"), "joined", False, id="new-client-join"),
@@ -977,7 +979,10 @@ async def test_startup_prunes_only_unreachable_invited_rooms(
     remember_invited_room(_invited_rooms_path(config, _INVITEE), room_id)
     lifecycle = bot._room_lifecycle
     lifecycle._welcomed_room_ids.add(room_id)
-    await lifecycle._record_pending_room_invite(other_room, sender)
+    if protection == "unrelated-pending":
+        await lifecycle._record_pending_room_invite(other_room, sender)
+    elif protection == "unrelated-invited":
+        client.invited_rooms[other_room] = _current_invite(other_room, sender)
 
     async def join(**_kwargs: object) -> bool:
         if protection == "pending":
@@ -1009,9 +1014,10 @@ async def test_startup_prunes_only_unreachable_invited_rooms(
     assert lifecycle.invited_room_ids() == (set() if pruned else {room_id})
     assert (room_id in lifecycle._welcomed_room_ids) is not pruned
     assert lifecycle.decrypt_notice_is_fenced(room_id) is not pruned
-    assert _pending_room_invites(config, _INVITEE) == (
-        {other_room: sender, room_id: sender} if protection == "pending" else {other_room: sender}
-    )
+    expected_pending = {other_room: sender} if protection == "unrelated-pending" else {}
+    if protection == "pending":
+        expected_pending[room_id] = sender
+    assert _pending_room_invites(config, _INVITEE) == expected_pending
     assert any(entry["event"] == "Failed to join room" for entry in logs) is not pruned
     if pruned:
         assert error is not None
