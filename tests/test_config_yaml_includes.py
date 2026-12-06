@@ -715,7 +715,7 @@ class TestWatchPaths:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Stat scans must cross the thread offload boundary, not block the loop."""
-        monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.001)
+        monkeypatch.setattr(file_watcher, "WATCH_SCAN_INTERVAL_SECONDS", 0.001)
         path = _write(tmp_path / "config.yaml", "a: 1\n")
         offloaded: list[str] = []
         stop_event = asyncio.Event()
@@ -743,7 +743,7 @@ class TestWatchPaths:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Editing an included file fires the watch callback."""
-        monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(file_watcher, "WATCH_SCAN_INTERVAL_SECONDS", 0.01)
         top = _write(tmp_path / "config.yaml", "a: 1\n")
         included = _write(tmp_path / "agents.yaml", "b: 2\n")
         changed = asyncio.Event()
@@ -772,7 +772,7 @@ class TestWatchPaths:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Several files changing in one update burst produce one callback once writes settle."""
-        monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(file_watcher, "WATCH_SCAN_INTERVAL_SECONDS", 0.01)
         files = [_write(tmp_path / name, "a: 1\n") for name in ("config.yaml", "b.yaml", "c.yaml")]
         callbacks: list[bool] = []
         changed = asyncio.Event()
@@ -803,7 +803,7 @@ class TestWatchPaths:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Changes arriving on consecutive scans defer the callback; the first quiet scan fires once."""
-        monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.001)
+        monkeypatch.setattr(file_watcher, "WATCH_SCAN_INTERVAL_SECONDS", 0.001)
         path = (tmp_path / "config.yaml").resolve()
         # Baseline, then four scans that each see a new mtime, then stable scans.
         scan_mtimes = [1, 2, 3, 4, 5]
@@ -835,7 +835,7 @@ class TestWatchPaths:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A file vanishing mid-burst keeps deferring; the fire happens once the set is stable."""
-        monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.001)
+        monkeypatch.setattr(file_watcher, "WATCH_SCAN_INTERVAL_SECONDS", 0.001)
         top = (tmp_path / "config.yaml").resolve()
         included = (tmp_path / "agents.yaml").resolve()
         scan_snapshots = [
@@ -870,7 +870,7 @@ class TestWatchPaths:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Deleting a watched file never fires; its reappearance fires after quiescence."""
-        monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(file_watcher, "WATCH_SCAN_INTERVAL_SECONDS", 0.01)
         top = _write(tmp_path / "config.yaml", "a: 1\n")
         included = _write(tmp_path / "agents.yaml", "b: 2\n")
         callbacks: list[bool] = []
@@ -905,7 +905,7 @@ class TestWatchPaths:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Growing the watched set (a reload re-derived includes) does not fire a change."""
-        monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(file_watcher, "WATCH_SCAN_INTERVAL_SECONDS", 0.01)
         top = _write(tmp_path / "config.yaml", "a: 1\n")
         extra = _write(tmp_path / "extra.yaml", "b: 2\n")
         watched: list[Path] = [top]
@@ -1008,7 +1008,7 @@ class TestFailedReloadWatchSet:
         root_include: bool,
     ) -> None:
         """Through the dynamic watcher, fixing only the broken new include triggers the retry."""
-        monkeypatch.setattr(file_watcher, "_WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+        monkeypatch.setattr(file_watcher, "WATCH_SCAN_INTERVAL_SECONDS", 0.01)
         models_source = "models:\n  default:\n    provider: ollama\n    id: test-model\n"
         config_path = _write(tmp_path / "config.yaml", models_source)
         lifecycle = make_config_reload_lifecycle(resolve_runtime_paths(config_path=config_path))

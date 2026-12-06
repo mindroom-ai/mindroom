@@ -84,19 +84,19 @@ def _import_legacy_ledger_rows(transaction: Transaction, agent_name: str, raw_le
         for index_event_id, raw_record in records.items()
         if isinstance(raw_record, Mapping)
     ]
-    groups = legacy_turn_rows._groups(entries)
+    groups = legacy_turn_rows.group_legacy_turn_records(entries)
     candidates = {event_id for group in groups for event_id in group.record.indexed_event_ids}
     occupied = frozenset(
         event_id for event_id in candidates if turn_rows.get_turn_record(transaction, agent_name, event_id) is not None
     )
-    deliveries = legacy_turn_rows._outstanding_final_deliveries(transaction).get(agent_name, {})
-    return legacy_turn_rows._convert(
+    deliveries = legacy_turn_rows.outstanding_final_deliveries(transaction).get(agent_name, {})
+    return legacy_turn_rows.convert_legacy_turn_groups(
         transaction,
         agent_name,
         groups,
         occupied=occupied,
         final_deliveries=deliveries,
-        logins=legacy_turn_rows._agent_logins(transaction).get(agent_name, ()),
+        logins=legacy_turn_rows.agent_logins(transaction).get(agent_name, ()),
     )
 
 

@@ -36,7 +36,7 @@ class PluginWatchState:
         _drop_unconfigured_plugin_root_snapshots(configured_roots, self.last_snapshot_by_root)
         for root in configured_roots:
             if root not in self.last_snapshot_by_root:
-                self.last_snapshot_by_root[root] = file_watcher._tree_snapshot(root)
+                self.last_snapshot_by_root[root] = file_watcher.tree_snapshot(root)
         return configured_roots
 
     def capture(self, config: Config) -> tuple[tuple[Path, ...], dict[Path, dict[Path, int]]]:
@@ -88,7 +88,7 @@ async def watch_plugins_task(orchestrator: _PluginWatcherRuntime) -> None:
 
     # Runs until cancelled: a supervised loop that returned would be restarted.
     while True:
-        await asyncio.sleep(file_watcher._WATCH_SCAN_INTERVAL_SECONDS)
+        await asyncio.sleep(file_watcher.WATCH_SCAN_INTERVAL_SECONDS)
 
         try:
             if not orchestrator.running:
@@ -116,7 +116,7 @@ async def watch_plugins_task(orchestrator: _PluginWatcherRuntime) -> None:
             if (
                 pending_changes
                 and last_change_at is not None
-                and loop.time() - last_change_at >= file_watcher._WATCH_TREE_DEBOUNCE_SECONDS
+                and loop.time() - last_change_at >= file_watcher.WATCH_TREE_DEBOUNCE_SECONDS
             ):
                 changed_paths = tuple(sorted(pending_changes))
                 pending_changes.clear()
@@ -154,13 +154,13 @@ async def _collect_plugin_root_changes(
         last_snapshot_by_root[root] = current_snapshot
         if previous_snapshot is None:
             continue
-        changed_paths.update(file_watcher._tree_changed_paths(previous_snapshot, current_snapshot))
+        changed_paths.update(file_watcher.tree_changed_paths(previous_snapshot, current_snapshot))
     return changed_paths
 
 
 def _capture_plugin_root_snapshots(configured_roots: tuple[Path, ...]) -> dict[Path, dict[Path, int]]:
     """Capture plugin root snapshots away from the event loop."""
-    return {root: file_watcher._tree_snapshot(root) for root in configured_roots}
+    return {root: file_watcher.tree_snapshot(root) for root in configured_roots}
 
 
 def _drop_unconfigured_plugin_root_snapshots(

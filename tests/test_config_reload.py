@@ -35,7 +35,7 @@ from mindroom.config.runtime import validate_config_with_runtime
 from mindroom.config.voice import SpeechServiceConfig
 from mindroom.constants import ROUTER_AGENT_NAME
 from mindroom.delivery_gateway import SendTextRequest
-from mindroom.file_watcher import _tree_snapshot
+from mindroom.file_watcher import tree_snapshot
 from mindroom.hooks.context import ConfigReloadedContext
 from mindroom.hooks.decorators import hook
 from mindroom.hooks.types import EVENT_MESSAGE_RECEIVED
@@ -356,8 +356,8 @@ async def test_plugin_watcher_debounces_changes_and_ignores_unconfigured_roots(
     tmp_path: Path,
 ) -> None:
     """Plugin watcher should coalesce local edits and ignore unconfigured plugin roots."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -413,8 +413,8 @@ async def test_plugin_watcher_idles_until_cancelled_once_shutdown_begins(
     tmp_path: Path,
 ) -> None:
     """A watcher that returned at shutdown would be restarted with a warning, so it idles until cancelled."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
     (plugin_root / "mindroom.plugin.json").write_text(
@@ -461,8 +461,8 @@ async def test_plugin_watcher_tracks_configured_absolute_root_outside_config_dir
     tmp_path: Path,
 ) -> None:
     """Plugin watcher should follow configured absolute roots, not just config_dir/plugins."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     runtime_root = tmp_path / "runtime"
     external_plugin_root = tmp_path / "external-plugin"
@@ -509,8 +509,8 @@ async def test_plugin_watcher_catches_first_save_after_startup(
     tmp_path: Path,
 ) -> None:
     """A save immediately after watcher startup should still trigger one reload."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -553,8 +553,8 @@ async def test_plugin_watcher_catches_first_save_after_config_switch(
     tmp_path: Path,
 ) -> None:
     """A save under a newly configured plugin root should not be absorbed into its first baseline."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     first_root = tmp_path / "plugins" / "first"
     first_root.mkdir(parents=True)
@@ -613,8 +613,8 @@ async def test_plugin_watcher_does_not_reload_on_config_switch_without_plugin_ed
     tmp_path: Path,
 ) -> None:
     """Switching configured plugin roots should not trigger a watcher reload on its own."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     first_root = tmp_path / "plugins" / "first"
     first_root.mkdir(parents=True)
@@ -664,8 +664,8 @@ async def test_plugin_watcher_ignores_cache_artifacts_created_during_reload(
     tmp_path: Path,
 ) -> None:
     """Plugin watcher should not self-trigger on cache artifacts created during reload."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -729,8 +729,8 @@ async def test_manual_plugin_reload_consumes_pending_watcher_changes(
     tmp_path: Path,
 ) -> None:
     """A manual reload should consume the current dirty save so the watcher does not reload it again."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.05)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.05)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -823,8 +823,8 @@ async def test_plugin_watcher_drops_pending_changes_when_reload_commits_during_s
     tmp_path: Path,
 ) -> None:
     """A reload committing mid-scan should consume pending edits."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.0)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.0)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.0)
     orchestrator, config, plugin_root, hooks_path = _plugin_watcher_race_runtime(tmp_path)
     second_scan_started = asyncio.Event()
     release_second_scan = asyncio.Event()
@@ -879,7 +879,7 @@ async def test_manual_plugin_reload_keeps_edit_landing_while_source_loads(
         source_loaded = True
         return PluginGeneration()
 
-    monkeypatch.setattr("mindroom.orchestration.plugin_watch.file_watcher._tree_snapshot", snapshot)
+    monkeypatch.setattr("mindroom.orchestration.plugin_watch.file_watcher.tree_snapshot", snapshot)
     with patch("mindroom.orchestrator.prepare_plugins", side_effect=load_source):
         await orchestrator.reload_plugins_now(source="command")
     changed_paths = await _collect_plugin_root_changes((plugin_root,), orchestrator.plugin_watch.last_snapshot_by_root)
@@ -919,7 +919,7 @@ def test_plugin_tree_snapshot_ignores_git_metadata(tmp_path: Path) -> None:
     git_ref.parent.mkdir(parents=True)
     git_ref.write_text("deadbeef\n", encoding="utf-8")
 
-    snapshot = _tree_snapshot(plugin_root)
+    snapshot = tree_snapshot(plugin_root)
 
     assert hooks_path in snapshot
     assert git_head not in snapshot
@@ -943,7 +943,7 @@ def test_plugin_tree_snapshot_never_reads_ignored_directories(monkeypatch: pytes
 
     monkeypatch.setattr(os, "stat", recording_stat)
 
-    snapshot = _tree_snapshot(plugin_root)
+    snapshot = tree_snapshot(plugin_root)
 
     assert list(snapshot) == [hooks_path]
     assert not [path for path in statted if "/.git/" in path or "/__pycache__/" in path]
@@ -955,8 +955,8 @@ async def test_plugin_watcher_does_not_retry_failed_reload_without_new_change(
     tmp_path: Path,
 ) -> None:
     """One broken save should trigger one failed reload attempt until another change arrives."""
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_SCAN_INTERVAL_SECONDS", 0.01)
-    monkeypatch.setattr("mindroom.file_watcher._WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_SCAN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr("mindroom.file_watcher.WATCH_TREE_DEBOUNCE_SECONDS", 0.01)
 
     plugin_root = tmp_path / "plugins" / "demo"
     plugin_root.mkdir(parents=True)
@@ -1589,8 +1589,7 @@ async def test_update_config_cancels_tasks_for_removed_plugins(
         assert updated is True
         assert task.cancelled()
         assert all(
-            cached.module.__file__ != str(hooks_path.resolve())
-            for cached in plugin_module._MODULE_IMPORT_CACHE.values()
+            cached.module.__file__ != str(hooks_path.resolve()) for cached in plugin_module.MODULE_IMPORT_CACHE.values()
         )
         assert not any(
             module_name == package_root or module_name.startswith(f"{package_root}.") for module_name in sys.modules

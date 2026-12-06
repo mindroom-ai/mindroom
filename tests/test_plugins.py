@@ -421,7 +421,7 @@ def test_validating_a_candidate_plugin_changes_nothing_live(tmp_path: Path) -> N
     config_with_plugin = _bind_runtime_paths(Config(plugins=["./plugins/demo"]), config_path)
 
     published = plugins_module._PUBLISHED
-    module_cache = dict(plugin_module._MODULE_IMPORT_CACHE)
+    module_cache = dict(plugin_module.MODULE_IMPORT_CACHE)
     modules = set(sys.modules)
 
     candidate, skipped = candidate_tool_registry(config_with_plugin, runtime_paths_for(config_with_plugin))
@@ -430,7 +430,7 @@ def test_validating_a_candidate_plugin_changes_nothing_live(tmp_path: Path) -> N
     assert skipped == ()
     assert "demo_plugin" not in _tools(config_with_plugin)
     assert plugins_module._PUBLISHED is published
-    assert module_cache == plugin_module._MODULE_IMPORT_CACHE
+    assert module_cache == plugin_module.MODULE_IMPORT_CACHE
     assert set(sys.modules) == modules
 
 
@@ -636,7 +636,7 @@ def test_resolve_plugin_root_relative_to_config_dir_not_cwd(tmp_path: Path) -> N
     other_cwd.mkdir(parents=True, exist_ok=True)
     os.chdir(other_cwd)
     try:
-        resolved = plugin_module._resolve_plugin_root("./plugins/demo", resolve_runtime_paths(config_path=config_path))
+        resolved = plugin_module.resolve_plugin_root("./plugins/demo", resolve_runtime_paths(config_path=config_path))
     finally:
         os.chdir(original_cwd)
 
@@ -659,14 +659,14 @@ def test_get_configured_plugin_roots_memoizes_resolved_roots(
     config = _bind_runtime_paths(Config(plugins=["./plugins/demo"]), config_path)
     runtime_paths = runtime_paths_for(config)
     resolve_calls: list[str] = []
-    original_resolve_plugin_root = plugin_module._resolve_plugin_root
+    original_resolve_plugin_root = plugin_module.resolve_plugin_root
 
     def counted_resolve_plugin_root(plugin_path: str, runtime_paths: RuntimePaths) -> Path:
         resolve_calls.append(plugin_path)
         return original_resolve_plugin_root(plugin_path, runtime_paths)
 
     plugins_module._clear_configured_plugin_roots_cache()
-    monkeypatch.setattr(plugin_module, "_resolve_plugin_root", counted_resolve_plugin_root)
+    monkeypatch.setattr(plugin_module, "resolve_plugin_root", counted_resolve_plugin_root)
     try:
         first_roots = get_configured_plugin_roots(config, runtime_paths)
         second_roots = get_configured_plugin_roots(config, runtime_paths)
@@ -1004,11 +1004,11 @@ def test_validate_with_runtime_does_not_mutate_live_tool_registry_on_success(tmp
         "plugins": ["./plugins/demo"],
     }
 
-    module_cache = dict(plugin_module._MODULE_IMPORT_CACHE)
+    module_cache = dict(plugin_module.MODULE_IMPORT_CACHE)
     validated = validate_config_with_runtime(authored_config, runtime_paths)
     assert validated.get_agent("assistant").tool_names == ["validated_plugin_tool"]
     assert "validated_plugin_tool" not in config_plugins(validated, runtime_paths).tools
-    assert module_cache == plugin_module._MODULE_IMPORT_CACHE
+    assert module_cache == plugin_module.MODULE_IMPORT_CACHE
 
 
 def test_validate_with_runtime_rejects_invalid_dedicated_hooks_module(tmp_path: Path) -> None:
@@ -1095,7 +1095,7 @@ def test_validate_with_runtime_does_not_mutate_live_registry_for_package_helper_
     runtime_paths = _runtime_paths(config_path)
 
     with _forgetting_modules("demo_pkg"):
-        module_cache = dict(plugin_module._MODULE_IMPORT_CACHE)
+        module_cache = dict(plugin_module.MODULE_IMPORT_CACHE)
         validated = validate_config_with_runtime(
             {
                 "models": {"default": {"provider": "openai", "id": "gpt-6-astra"}},
@@ -1113,7 +1113,7 @@ def test_validate_with_runtime_does_not_mutate_live_registry_for_package_helper_
         )
         assert validated.get_agent("assistant").tool_names == ["helper_tool"]
         assert "helper_tool" not in config_plugins(validated, runtime_paths).tools
-        assert module_cache == plugin_module._MODULE_IMPORT_CACHE
+        assert module_cache == plugin_module.MODULE_IMPORT_CACHE
         # Validation leaves no helper it imported, so loading the plugin imports and registers it again.
         assert "demo_pkg.helpers" not in sys.modules
         assert "helper_tool" in _load(validated, runtime_paths).tools
@@ -1494,7 +1494,7 @@ def test_removing_a_package_plugin_drops_its_modules_package_names(
         assert [name for name in sys.modules if name.partition(".")[0] == "state_pkg"] == []
         assert [
             entry
-            for entry in plugin_module._MODULE_IMPORT_CACHE.values()
+            for entry in plugin_module.MODULE_IMPORT_CACHE.values()
             if plugins_module._module_within(entry.module, plugin_root)
         ] == []
 
@@ -3280,8 +3280,8 @@ def test_failed_nested_plugin_module_reload_preserves_each_owner_s_installed_mod
     config, runtime_paths, module_path = _nested_module_plugins(tmp_path, capability)
     module_path = module_path.resolve()
     module_names = (
-        plugin_module._module_name("outer", module_path.parent.parent, module_path),
-        plugin_module._module_name("inner", module_path.parent, module_path),
+        plugin_module.module_name("outer", module_path.parent.parent, module_path),
+        plugin_module.module_name("inner", module_path.parent, module_path),
     )
     assert "nested_root_tool" in plugins_module.refresh_plugins(config, runtime_paths).tools
     installed = [sys.modules[module_name] for module_name in module_names]
@@ -3304,8 +3304,8 @@ def test_nested_plugin_roots_reuse_each_owners_module_across_loads(tmp_path: Pat
     config, runtime_paths, module_path = _nested_module_plugins(tmp_path, "hooks")
     module_path = module_path.resolve()
     module_names = (
-        plugin_module._module_name("outer", module_path.parent.parent, module_path),
-        plugin_module._module_name("inner", module_path.parent, module_path),
+        plugin_module.module_name("outer", module_path.parent.parent, module_path),
+        plugin_module.module_name("inner", module_path.parent, module_path),
     )
 
     plugins_module.refresh_plugins(config, runtime_paths)

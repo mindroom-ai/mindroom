@@ -103,7 +103,7 @@ def test_check_plugin_validates_all_registration_surfaces_and_restores_state(tmp
     plugin_root = _valid_plugin(tmp_path / "plugin")
     original_tool_metadata = dict(builtin_tool_registry().entries)
     published = plugins_module._PUBLISHED
-    original_module_import_cache = plugin_imports._MODULE_IMPORT_CACHE.copy()
+    original_module_import_cache = plugin_imports.MODULE_IMPORT_CACHE.copy()
     original_synthetic_modules = {name for name in sys.modules if name.startswith("mindroom_plugin_")}
 
     result = check_plugin(plugin_root)
@@ -114,7 +114,7 @@ def test_check_plugin_validates_all_registration_surfaces_and_restores_state(tmp
     assert result.skill_directories == ("skills",)
     assert original_tool_metadata == dict(builtin_tool_registry().entries)
     assert plugins_module._PUBLISHED is published
-    assert original_module_import_cache == plugin_imports._MODULE_IMPORT_CACHE
+    assert original_module_import_cache == plugin_imports.MODULE_IMPORT_CACHE
     assert {name for name in sys.modules if name.startswith("mindroom_plugin_")} == original_synthetic_modules
 
 

@@ -522,7 +522,7 @@ async def test_required_live_load_rolls_back_modules_cache_and_tasks(
     ScriptedProvider().install(monkeypatch)
     await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
     before, modules = plugins._PUBLISHED, plugins._canonical_plugin_modules()
-    cache = dict(plugin_imports._MODULE_IMPORT_CACHE)
+    cache = dict(plugin_imports.MODULE_IMPORT_CACHE)
     source.write_text(
         source.read_text() + "\nimport asyncio\ntask = asyncio.create_task(asyncio.Event().wait(), name=__name__)\n",
     )
@@ -534,7 +534,7 @@ async def test_required_live_load_rolls_back_modules_cache_and_tasks(
         await run_turn(data, agent="coder", prompt="go", storage=tmp_path)
     assert plugins._PUBLISHED is before
     assert plugins._canonical_plugin_modules() == modules
-    assert cache == plugin_imports._MODULE_IMPORT_CACHE
+    assert cache == plugin_imports.MODULE_IMPORT_CACHE
     tasks = [task for task in asyncio.all_tasks() if task.get_name() in modules]
     assert len(tasks) == 1
     assert tasks[0].cancelling()

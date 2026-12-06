@@ -42,7 +42,7 @@ __all__ = ["confirm_native_sign_in", "continue_native_sign_in", "redeem_native_s
 router = APIRouter(
     prefix="/api/connections/session/native",
     tags=["connections"],
-    route_class=connections_session._SignInRoute,
+    route_class=connections_session.SignInRoute,
 )
 
 _STATE_SECONDS = 120

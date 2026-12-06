@@ -811,7 +811,10 @@ async def test_a_failed_conversion_rolls_back_and_the_next_open_converts(journal
     journal.opened.remove(store)
 
     with (
-        patch("mindroom.event_journal.legacy_turn_rows._convert", side_effect=RuntimeError("conversion failed")),
+        patch(
+            "mindroom.event_journal.legacy_turn_rows.convert_legacy_turn_groups",
+            side_effect=RuntimeError("conversion failed"),
+        ),
         pytest.raises(RuntimeError, match="conversion failed"),
     ):
         journal.upgraded()

@@ -623,7 +623,7 @@ def _written_index_entry(room_fd: int, filename: str, payload: dict[str, object]
         return None
     # A rebuild indexes a file past the read cap, or one the bounded loader refuses whole, from its header.
     # Of that loader's limits only the node count can refuse a built payload's dump, and libyaml gives every value back.
-    whole = status.st_size <= MAX_READ_BYTES and _yaml_node_count(payload) <= yaml_io._MAX_UNTRUSTED_NODES
+    whole = status.st_size <= MAX_READ_BYTES and _yaml_node_count(payload) <= yaml_io.MAX_UNTRUSTED_NODES
     pair = _payload_index_entry(filename, payload if whole else {**payload, "messages": []})
     return None if pair is None else WrittenIndexEntry(filename, _file_identity(status), pair)
 

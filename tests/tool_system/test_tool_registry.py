@@ -233,8 +233,8 @@ def test_validating_a_candidate_never_disturbs_live_modules_another_thread_impor
     config = _bind_runtime_paths(Config(plugins=["./plugins/p"]), config_path)
     runtime_paths = runtime_paths_for(config)
     root = plugin_root.resolve()
-    helpers_name = plugin_imports._module_name("p", root, root / "helpers.py")
-    lazy_name = plugin_imports._module_name("p", root, root / "lazy.py")
+    helpers_name = plugin_imports.module_name("p", root, root / "helpers.py")
+    lazy_name = plugin_imports.module_name("p", root, root / "lazy.py")
 
     def block() -> None:
         entered.set()

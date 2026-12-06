@@ -435,7 +435,7 @@ def _config_with_available_plugins(
             continue
 
         try:
-            plugin_root = plugin_imports._resolve_plugin_root(plugin_entry.path, runtime_paths)
+            plugin_root = plugin_imports.resolve_plugin_root(plugin_entry.path, runtime_paths)
         except Exception:
             skipped_plugin_paths.append(plugin_entry.path)
             continue
@@ -1769,7 +1769,7 @@ def _execute_request_forkserver(
     """
     started_at = time.monotonic()
 
-    def execute(forkserver: sandbox_forkserver._SandboxForkserver) -> subprocess.CompletedProcess[str]:
+    def execute(forkserver: sandbox_forkserver.SandboxForkserver) -> subprocess.CompletedProcess[str]:
         spent = time.monotonic() - started_at
         return forkserver.execute(
             python_executable=subprocess_context.python_executable,

@@ -617,7 +617,7 @@ def test_thread_too_long_to_parse_whole_stays_indexed_and_is_not_rewritten(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The primary's own export of a thread above the YAML node limit is indexed and left alone while unchanged."""
-    monkeypatch.setattr(yaml_io, "_MAX_UNTRUSTED_NODES", 500)
+    monkeypatch.setattr(yaml_io, "MAX_UNTRUSTED_NODES", 500)
     output_dir = tmp_path / "thread_exports"
     room = _room()
     messages = [
@@ -1044,7 +1044,7 @@ def test_written_thread_entries_index_a_room_as_a_rebuild_from_disk_would(
     at_limit = yaml_io.safe_dump(payloads["$at-node-limit:localhost"], sort_keys=False, allow_unicode=True)
     monkeypatch.setattr(
         yaml_io,
-        "_MAX_UNTRUSTED_NODES",
+        "MAX_UNTRUSTED_NODES",
         sum(isinstance(event, yaml.NodeEvent) for event in yaml.parse(at_limit)),
     )
     # A scalar in the message list is one more node, though not a message.

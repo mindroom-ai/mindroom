@@ -52,6 +52,7 @@ __all__ = [
     "ForkserverStartupError",
     "ForkserverTimeoutError",
     "ForkserverUnreachableError",
+    "SandboxForkserver",
     "abandon_preload",
     "forkserver_supported",
     "get_sandbox_forkserver",
@@ -225,7 +226,7 @@ class _SocketLineReader:
         return line
 
 
-class _SandboxForkserver:
+class SandboxForkserver:
     """Runner-side manager for warm template processes keyed by interpreter."""
 
     def __init__(
@@ -557,37 +558,37 @@ def _hang_up(conn: socket.socket) -> None:
         conn.shutdown(socket.SHUT_RDWR)
 
 
-_forkserver: _SandboxForkserver | None = None
+_forkserver: SandboxForkserver | None = None
 _forkserver_lock = threading.Lock()
 
 
-def get_sandbox_forkserver() -> _SandboxForkserver:
+def get_sandbox_forkserver() -> SandboxForkserver:
     """Return the process-wide forkserver manager, creating it on first use."""
     global _forkserver
     with _forkserver_lock:
         if _forkserver is None:
-            _forkserver = _SandboxForkserver()
+            _forkserver = SandboxForkserver()
             atexit.register(_forkserver.shutdown)
         return _forkserver
 
 
 # The manager whose one template imports the worker's opt-in plugins first, until that preload is given up.
-_preloading_forkserver: _SandboxForkserver | None = None
+_preloading_forkserver: SandboxForkserver | None = None
 
 
-def start_preloading_forkserver(template_preload: str) -> _SandboxForkserver:
+def start_preloading_forkserver(template_preload: str) -> SandboxForkserver:
     """Add and return this process's manager of the one template that imports ``template_preload`` before it serves.
 
     The plain manager's templates never import it, for the requests it does not suit and once it is given up.
     """
     global _preloading_forkserver
     with _forkserver_lock:
-        _preloading_forkserver = _SandboxForkserver(template_preload=template_preload)
+        _preloading_forkserver = SandboxForkserver(template_preload=template_preload)
         atexit.register(_preloading_forkserver.shutdown)
         return _preloading_forkserver
 
 
-def preloading_forkserver() -> _SandboxForkserver | None:
+def preloading_forkserver() -> SandboxForkserver | None:
     """Return the manager of the preloading template, or None when there is no preload or it was given up."""
     return _preloading_forkserver
 
