@@ -27,8 +27,6 @@ from mindroom.tool_system.tool_function import ToolValue
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from PIL.Image import Image as PillowImage
-
     from mindroom.config.models import FileAccess
     from mindroom.file_access import AuthorizedFile
 
@@ -39,19 +37,13 @@ __all__ = [
     "view_agent_image",
 ]
 
-_MAX_IMAGE_BYTES = MAX_INLINE_IMAGE_BYTES
 # Untrusted images decode only in these formats, so Pillow never hands them to an external renderer such as Ghostscript.
 SUPPORTED_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
-_MAX_EDGE = MAX_IMAGE_EDGE
 
 
 def media_error(message: str, *, metadata: dict[str, object]) -> ToolValue:
     """Keep the artifact receipt while explicitly reporting unsuccessful viewing."""
     return ToolValue(content=json.dumps({**metadata, "view_status": "error", "message": message}, sort_keys=True))
-
-
-def _encode_image(image: PillowImage) -> tuple[bytes, str]:
-    return encode_png_or_jpeg(image, max_bytes=_MAX_IMAGE_BYTES)
 
 
 def image_result(data: bytes, *, metadata: dict[str, object]) -> ToolValue:  # noqa: PLR0911
@@ -82,17 +74,17 @@ def image_result(data: bytes, *, metadata: dict[str, object]) -> ToolValue:  # n
                 oriented = ImageOps.exif_transpose(source)
                 assert oriented is not None
                 original_format = source.format
-                resized = max(oriented.size) > _MAX_EDGE
-                oriented.thumbnail((_MAX_EDGE, _MAX_EDGE), PILImage.Resampling.LANCZOS)
+                resized = max(oriented.size) > MAX_IMAGE_EDGE
+                oriented.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE), PILImage.Resampling.LANCZOS)
                 converted = original_format not in {"PNG", "JPEG"} or bool(source.getexif().get(274))
-                if resized or animated or converted or len(data) > _MAX_IMAGE_BYTES:
-                    data, mime_type = _encode_image(oriented)
+                if resized or animated or converted or len(data) > MAX_INLINE_IMAGE_BYTES:
+                    data, mime_type = encode_png_or_jpeg(oriented, max_bytes=MAX_INLINE_IMAGE_BYTES)
                     converted = True
                 else:
                     mime_type = "image/png" if original_format == "PNG" else "image/jpeg"
-                if len(data) > _MAX_IMAGE_BYTES:
+                if len(data) > MAX_INLINE_IMAGE_BYTES:
                     return media_error(
-                        f"Prepared image exceeds the {_MAX_IMAGE_BYTES}-byte payload limit.",
+                        f"Prepared image exceeds the {MAX_INLINE_IMAGE_BYTES}-byte payload limit.",
                         metadata=metadata,
                     )
                 width, height = oriented.size

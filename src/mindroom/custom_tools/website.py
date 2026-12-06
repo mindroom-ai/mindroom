@@ -89,8 +89,9 @@ def _remove_unwanted_elements(soup: BeautifulSoup) -> None:
             element.decompose()
 
 
-def _best_text_candidate(candidates: list[Tag], *, min_chars: int = 40) -> str | None:
+def _best_text_candidate(candidates: list[Tag]) -> str | None:
     """Return the longest non-chrome text candidate."""
+    min_chars = 40
     scored: list[tuple[int, str]] = []
     for candidate in candidates:
         if _has_low_value_name(candidate):

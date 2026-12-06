@@ -104,7 +104,6 @@ __all__ = [
     "strip_matching_visible_tool_markers",
 ]
 
-_PROGRESS_PLACEHOLDER = PROGRESS_PLACEHOLDER
 _INTERRUPTED_RESPONSE_NOTE = INTERRUPTED_RESPONSE_NOTE
 _STREAM_ERROR_RESPONSE_NOTE = STREAM_ERROR_RESPONSE_NOTE
 
@@ -274,14 +273,14 @@ def _visible_text(
 
     Progress edits and live frames both show this text, so they never disagree about what is visible.
     """
-    text_to_send = accumulated_text if accumulated_text.strip() else _PROGRESS_PLACEHOLDER
+    text_to_send = accumulated_text if accumulated_text.strip() else PROGRESS_PLACEHOLDER
     response = interactive.parse_and_format_interactive(text_to_send, extract_mapping=True, warn_unparsed=False)
     display_text = response.formatted_text
     # A cut-off mention can be another valid user ID, so it waits.
     last_word = display_text.rsplit(maxsplit=1)[-1] if display_text[-1:].strip() else ""
     if check_cutoff_mention and "@" in last_word:
         display_text = display_text.removesuffix(last_word).rstrip()
-    return interactive.hide_unfinished_interactive(display_text) or _PROGRESS_PLACEHOLDER
+    return interactive.hide_unfinished_interactive(display_text) or PROGRESS_PLACEHOLDER
 
 
 def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _PreparedStreamingDelivery:
@@ -295,7 +294,7 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
     if snapshot.body.strip() and display_text != snapshot.body:
         # The journal is also the source for Stop/restart notes. Record what could
         # actually have been shown, not a withheld block or mention, or a transport placeholder.
-        shown = "" if display_text == _PROGRESS_PLACEHOLDER else display_text
+        shown = "" if display_text == PROGRESS_PLACEHOLDER else display_text
         presentation = with_display_body(presentation, shown, render_body(presentation)[1])
 
     latest_for_message = (
@@ -337,7 +336,7 @@ def _prepare_delivery_from_snapshot(snapshot: _StreamingDeliverySnapshot) -> _Pr
             placeholder_progress_sent=not snapshot.body.strip(),
             rendered_body=canonical_visible_body,
             visible_body_state=(
-                "placeholder_only" if canonical_visible_body == _PROGRESS_PLACEHOLDER else "visible_body"
+                "placeholder_only" if canonical_visible_body == PROGRESS_PLACEHOLDER else "visible_body"
             ),
             tool_trace_version=snapshot.tool_trace_version,
             ai_run_version=snapshot.ai_run_version,
@@ -721,7 +720,7 @@ class _StreamingResponse:
                 )
                 md = (
                     ""
-                    if display_text == _PROGRESS_PLACEHOLDER
+                    if display_text == PROGRESS_PLACEHOLDER
                     else visible_markdown(
                         self.config,
                         self.runtime_paths,
@@ -1152,7 +1151,7 @@ class _StreamingResponse:
         if ack is not None:
             state, body = ack.visible_body_state, ack.rendered_body
         elif self.event_id is not None and self.placeholder_progress_sent:
-            state, body = "placeholder_only", _PROGRESS_PLACEHOLDER
+            state, body = "placeholder_only", PROGRESS_PLACEHOLDER
         return StreamCompletion(
             span=deepcopy(self._span_answer()),
             event_id=self.event_id,

@@ -1039,19 +1039,18 @@ class ReactiveTriggerStore:
                 > 0
             )
 
-    def defer_health_notice(self, notice_id: int, *, now: float | None = None) -> RetryResult:
+    def defer_health_notice(self, notice_id: int, *, now: float | None = None) -> None:
         """Back off a failed notice delivery without discarding it."""
         ts = time.time() if now is None else now
         with self._write_transaction() as conn:
             row = conn.execute("SELECT attempt_count FROM trigger_health_notices WHERE id=?", (notice_id,)).fetchone()
             if row is None:
-                return "failed"
+                return
             attempt = int(row["attempt_count"]) + 1
             conn.execute(
                 "UPDATE trigger_health_notices SET attempt_count=?, next_retry_at=?, updated_at=? WHERE id=?",
                 (attempt, ts + _retry_backoff_seconds(attempt), ts, notice_id),
             )
-            return "retrying"
 
     def enqueue_firing(
         self,

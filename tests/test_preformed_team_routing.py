@@ -252,7 +252,6 @@ async def _team_memory_saves(
     def schedule_background_task(
         coro: object,
         name: str | None = None,
-        error_handler: object | None = None,  # noqa: ARG001
         owner: object | None = None,  # noqa: ARG001
         context: Context | None = None,
     ) -> asyncio.Task[Any]:

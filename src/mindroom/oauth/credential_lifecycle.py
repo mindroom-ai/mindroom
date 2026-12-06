@@ -1080,7 +1080,6 @@ def oauth_credentials_usable(
     runtime_paths: RuntimePaths,
     credentials: dict[str, object] | None,
     *,
-    now: float | None = None,
     scope_validator: Callable[[dict[str, Any]], bool] | None = None,
 ) -> bool:
     """Return whether stored OAuth credentials can currently authenticate provider calls.
@@ -1108,7 +1107,7 @@ def oauth_credentials_usable(
     if isinstance(token, str) and token:
         return (
             expires_at is None
-            or expires_at > (now if now is not None else time.time()) + _OAUTH_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS
+            or expires_at > time.time() + _OAUTH_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS
             or has_refresh_token
         )
     return expires_at is not None and has_refresh_token

@@ -163,14 +163,9 @@ def fork_reference(
     return None if root is None else thread_fork_reference(root.content)
 
 
-def fork_parent_thread_id(
-    history: Sequence[ResolvedVisibleMessage],
-    thread_id: str,
-    *,
-    room_id: str | None = None,
-) -> str | None:
+def fork_parent_thread_id(history: Sequence[ResolvedVisibleMessage], thread_id: str) -> str | None:
     """Return the thread a thread was forked from, read from its root in ``history``, or None for a plain thread."""
-    reference = fork_reference(history, thread_id, room_id=room_id)
+    reference = fork_reference(history, thread_id)
     return None if reference is None else reference.thread_id
 
 

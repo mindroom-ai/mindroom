@@ -383,7 +383,7 @@ Every command also works with `!` instead of `/` (`!help`), including in clients
 <!-- import sys -->
 <!-- sys.path.insert(0, 'src') -->
 <!-- from mindroom.commands.parsing import _get_command_entries -->
-<!-- for entry in _get_command_entries(format_code=True): -->
+<!-- for entry in _get_command_entries(): -->
 <!--     print(entry) -->
 <!-- CODE:END -->
 <!-- OUTPUT:START -->

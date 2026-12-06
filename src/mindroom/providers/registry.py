@@ -160,7 +160,7 @@ def _build_adapter(  # noqa: PLR0911 - one dispatch branch per provider family
 
         return build_github_copilot_provider(model_config, runtime_paths, execution_identity=execution_identity)
     if provider == "synthetic":
-        return build_synthetic_provider(model_config, runtime_paths)
+        return build_synthetic_provider(model_config)
     msg = f"Unsupported AI provider: {model_config.provider}"
     raise ValueError(msg)
 

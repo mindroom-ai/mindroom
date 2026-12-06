@@ -370,11 +370,10 @@ async def summarize_chunk(
     max_summary_tokens: int | None = None,
     model: ModelProvider | None = None,
     xml_budget: Literal["each_chunk", "last_chunk", "none"] = "each_chunk",
-    fork_only: bool = False,
 ) -> SummaryChunk | None:
     """Try the warm fork once, else summarize an XML prefix unless the caller requires a fork."""
     st = state if state is not None else ChunkState(summarizer.model, summarizer.fallback)
-    fork_only = fork_only or st.fork_only
+    fork_only = st.fork_only
     if st.fork is not None and runs:
         fork, st.fork = st.fork, None
         chunk = await _try_fork_summary(

@@ -895,7 +895,6 @@ async def _run_queued_summary(
         coro: Coroutine[object, object, None],
         *,
         name: str,
-        error_handler: object | None = None,  # noqa: ARG001
         owner: object | None = None,  # noqa: ARG001
         context: Context | None = None,
     ) -> asyncio.Task[None]:

@@ -21,7 +21,6 @@ from mindroom.ai_policy import team_ai_policy_scope, with_ai_policy_scope
 from mindroom.delegation.execution import delegation_call_job
 from mindroom.delegation.state import DelegationExecutor
 from mindroom.knowledge.utils import resolve_agent_knowledge_access
-from mindroom.logging_config import get_logger
 from mindroom.loop_hooks import HookTurn, agent_loop_hooks
 from mindroom.prompt_templates import openai_compat_identity, render_prompt_template
 from mindroom.providers import registry as provider_registry
@@ -59,8 +58,6 @@ if TYPE_CHECKING:
     from mindroom.tool_system.owner_tools import OwnerToolOffer
     from mindroom.tool_system.plugins import ConfigPlugins
     from mindroom.tool_system.worker_routing import ToolExecutionIdentity
-
-logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)

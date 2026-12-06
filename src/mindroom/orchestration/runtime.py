@@ -201,14 +201,13 @@ def is_permanent_startup_error(exc: Exception) -> bool:
 async def cancel_task(
     task: asyncio.Task | None,
     *,
-    suppress_exceptions: tuple[type[BaseException], ...] = (asyncio.CancelledError,),
     shutdown_intent: RuntimeShutdownIntent = GENERIC_SHUTDOWN,
 ) -> None:
     """Cancel a detached task and wait for it to finish."""
     if task is None:
         return
     request_task_cancel(task, cancel_source=shutdown_intent.cancel_source)
-    with suppress(*suppress_exceptions):
+    with suppress(asyncio.CancelledError):
         await task
 
 

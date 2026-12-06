@@ -59,11 +59,6 @@ class ExtensionBrowserController:
         self._page_ready: dict[int, asyncio.Event] = {}
         self._target_ownership: dict[str, bool] = {}
 
-    @property
-    def hub(self) -> BrowserExtensionHub | None:
-        """Return the active browser extension hub, if configured or started."""
-        return self._hub
-
     def _has_connected_peer(self) -> bool:
         """Return whether an extension peer is currently connected to the hub."""
         return self._hub is not None and self._hub.active_peer is not None

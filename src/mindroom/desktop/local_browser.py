@@ -159,11 +159,6 @@ class _LocalPlaywrightDesktopBrowser:
         self._stopping = False
 
     @property
-    def stable_targeting(self) -> bool:
-        """Return True because every tab maps to a bridge-owned immutable Page handle."""
-        return True
-
-    @property
     def provider_name(self) -> str:
         """Return the wire provider identifier for this mode."""
         return f"local_playwright_{self._mode}"

@@ -3168,16 +3168,15 @@ async def test_bridge_refuses_permissive_command_journal(tmp_path: Path, transpo
         )
 
 
-def test_setup_binding_check_accepts_multiple_controllers_and_rejects_corrupt_journal(tmp_path: Path) -> None:
-    """Setup's read-only pre-check accepts multi-controller v2 journals and fails closed on corruption."""
+def test_setup_binding_check_rejects_corrupt_journal(tmp_path: Path) -> None:
+    """Setup's read-only pre-check accepts a valid journal and fails closed on corruption."""
     journal_path = desktop_journal_path(tmp_path)
     DesktopBridge(object(), FakeProvider(), _policy(), journal_path=journal_path).close()
 
-    check_controller_binding(tmp_path, CONTROLLER)
-    check_controller_binding(tmp_path, replace(CONTROLLER, device_id="OTHER"))
+    check_controller_binding(tmp_path)
     journal_path.write_bytes(b"corrupt")
     with pytest.raises(DesktopCommandJournalError):
-        check_controller_binding(tmp_path, CONTROLLER)
+        check_controller_binding(tmp_path)
 
 
 OTHER_APP_ID = "com.example.Terminal"

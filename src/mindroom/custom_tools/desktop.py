@@ -1349,15 +1349,9 @@ def _folder_parameters(action: str, arguments: _LocalArguments) -> dict[str, obj
     return parameters
 
 
-def _bounded_integer(value: int, *, name: str, minimum: int, maximum: int | None = None) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < minimum
-        or (maximum is not None and value > maximum)
-    ):
-        bounds = f"from {minimum} to {maximum}" if maximum is not None else f"of at least {minimum}"
-        msg = f"Desktop argument {name} must be an integer {bounds}."
+def _bounded_integer(value: int, *, name: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        msg = f"Desktop argument {name} must be an integer of at least {minimum}."
         raise ValueError(msg)
     return value
 

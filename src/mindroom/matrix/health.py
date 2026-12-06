@@ -68,7 +68,6 @@ class _SyncIngestionProgress:
 class _MatrixSyncHealthSnapshot:
     """Snapshot of aggregated Matrix sync health across active entities."""
 
-    active_entities: tuple[str, ...]
     stale_entities: tuple[str, ...]
     last_sync_time: datetime | None
 
@@ -216,12 +215,10 @@ def get_matrix_sync_health_snapshot(
 
     if not active_states:
         return _MatrixSyncHealthSnapshot(
-            active_entities=(),
             stale_entities=(),
             last_sync_time=None,
         )
 
-    active_entities = tuple(entity_name for entity_name, _, _, _ in active_states)
     stale_entities = tuple(
         entity_name
         for entity_name, last_sync_time, loop_started_time, ingestion_progress in active_states
@@ -256,7 +253,6 @@ def get_matrix_sync_health_snapshot(
             last_sync_time for _, last_sync_time, _, _ in active_states if last_sync_time is not None
         )
     return _MatrixSyncHealthSnapshot(
-        active_entities=active_entities,
         stale_entities=stale_entities,
         last_sync_time=oldest_last_sync_time,
     )

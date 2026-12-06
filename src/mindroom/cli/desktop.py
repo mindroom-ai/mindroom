@@ -531,7 +531,7 @@ def desktop_setup(
             previous = None
             base_revision = exc.revision
         controller = PinnedMatrixDevice(controller_user_id, controller_device_id, controller_ed25519)
-        check_controller_binding(runtime_paths.storage_root, controller)
+        check_controller_binding(runtime_paths.storage_root)
         session = load_desktop_session(session_path)
         entry = NativeControllerEntry(
             controller=controller,

@@ -1665,7 +1665,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         image_id = container.attrs.get("Image")
         return image_id if isinstance(image_id, str) and image_id.strip() else None
 
-    def _container_logs_excerpt(self, container: _DockerContainer, *, tail: int = 50) -> str:
+    def _container_logs_excerpt(self, container: _DockerContainer) -> str:
         """Return a short tail of a worker container's logs for failure diagnostics.
 
         A worker that exits during startup (for example because its projected
@@ -1674,7 +1674,7 @@ class _DockerWorkerBackend(WorkerBackendDefaults):
         operators to inspect the container by hand.
         """
         try:
-            raw_logs = container.logs(tail=tail)
+            raw_logs = container.logs(tail=50)
         except self._docker_errors.DockerException:
             return ""
         raw_text = raw_logs.decode("utf-8", errors="replace") if isinstance(raw_logs, bytes) else str(raw_logs)

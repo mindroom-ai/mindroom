@@ -237,13 +237,12 @@ async def extract_visible_edit_body(
     *,
     config: Config,
     runtime_paths: RuntimePaths,
-    trusted_sender_ids: Collection[str] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Extract one visible edit body using runtime-derived sender trust."""
     return await extract_edit_body(
         event_source,
         client,
-        trusted_sender_ids=_resolved_trusted_sender_ids(config, runtime_paths, trusted_sender_ids),
+        trusted_sender_ids=trusted_visible_sender_ids(config, runtime_paths),
     )
 
 

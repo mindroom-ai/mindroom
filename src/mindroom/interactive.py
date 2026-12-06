@@ -180,8 +180,9 @@ _DEFAULT_QUESTION = "Please choose an option:"
 _INSTRUCTION_TEXT = "React with an emoji or type the number to respond."
 
 
-def _preview_text(text: str, max_length: int = 160) -> str:
+def _preview_text(text: str) -> str:
     """Return a compact preview for warning logs."""
+    max_length = 160
     compact = " ".join(text.split())
     if len(compact) <= max_length:
         return compact

@@ -1945,7 +1945,6 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
         ) -> asyncio.Task[None]:
             task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
@@ -2040,7 +2039,6 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
         ) -> asyncio.Task[None]:
             task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
@@ -2592,7 +2590,6 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
         ) -> asyncio.Task[None]:
             task: asyncio.Task[None] = asyncio.create_task(coro, name=name)
@@ -2690,7 +2687,6 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
             context: Context | None = None,
         ) -> asyncio.Task[None]:
@@ -2824,7 +2820,6 @@ class TestAgentBot(AgentBotTestBase):
             coro: Coroutine[Any, Any, None],
             *,
             name: str,
-            error_handler: object | None = None,  # noqa: ARG001
             owner: object | None = None,  # noqa: ARG001
             context: Context | None = None,
         ) -> asyncio.Task[None]:

@@ -43,9 +43,8 @@ def controller_journal_key(controller: PinnedMatrixDevice) -> str:
     return json.dumps([controller.user_id, controller.device_id, controller.ed25519])
 
 
-def check_controller_binding(storage_root: Path, controller: PinnedMatrixDevice) -> None:
+def check_controller_binding(storage_root: Path) -> None:
     """Verify that any existing command journal is readable with a supported schema, without modifying it."""
-    del controller
     path = desktop_journal_path(storage_root)
     if not _existing_private_journal(path):
         return
@@ -82,7 +81,6 @@ class DesktopCommandJournal:
     command bodies are never reconstructed; exact replay can only record an outcome.
     """
 
-    path: Path | None
     _database: sqlite3.Connection
     _max_entries: int = _MAX_ENTRIES
     _default_controller_key: str = ""
@@ -108,7 +106,7 @@ class DesktopCommandJournal:
             descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
             os.close(descriptor)
         database = sqlite3.connect(str(path) if path is not None else ":memory:")
-        journal = cls(path, database, max_entries, controller_key)
+        journal = cls(database, max_entries, controller_key)
         try:
             journal._initialize()
             if legacy_path is not None:
@@ -429,21 +427,11 @@ class DesktopCommandJournal:
             )
         ]
 
-    def pending_responses_with_controller(
-        self,
-        controller_key: str | None = None,
-    ) -> list[tuple[str, str, DesktopResponse]]:
-        """Read pending outcomes with their owning controller_key (all controllers when omitted)."""
-        if controller_key is None:
-            rows = self._database.execute(
-                "SELECT delivery_id,controller_key,response FROM responses WHERE delivered=0 ORDER BY rowid",
-            )
-        else:
-            rows = self._database.execute(
-                "SELECT delivery_id,controller_key,response FROM responses "
-                "WHERE controller_key=? AND delivered=0 ORDER BY rowid",
-                (controller_key,),
-            )
+    def pending_responses_with_controller(self) -> list[tuple[str, str, DesktopResponse]]:
+        """Read pending outcomes with their owning controller key."""
+        rows = self._database.execute(
+            "SELECT delivery_id,controller_key,response FROM responses WHERE delivered=0 ORDER BY rowid",
+        )
         return [(row[0], row[1], DesktopResponse.from_content(json.loads(row[2]))) for row in rows]
 
     def mark_delivered(self, delivery_id: str) -> None:

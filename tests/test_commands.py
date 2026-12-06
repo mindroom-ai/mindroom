@@ -432,10 +432,7 @@ def test_get_command_help() -> None:
 def test_compact_command_entries_characterize_welcome_subset() -> None:
     """Compact command docs preserve the existing welcome quick-command wording."""
     assert (
-        get_compact_command_entries(
-            (CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP),
-            format_code=True,
-        )
+        get_compact_command_entries((CommandType.HI, CommandType.LIST_SCHEDULES, CommandType.HELP))
         == WELCOME_QUICK_COMMAND_LINES
     )
 

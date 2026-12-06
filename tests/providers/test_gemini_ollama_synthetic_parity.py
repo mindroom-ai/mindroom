@@ -33,7 +33,6 @@ from tests.providers.gemini_ollama_support import (
     Golden,
     goldens,
     replay,
-    runtime_paths_for,
 )
 from tests.providers.golden_support import (
     comparable_metrics,
@@ -201,13 +200,13 @@ SYNTHETIC_CASES = {
 }
 
 
-async def _synthetic_events(case: SyntheticCase, root: Path) -> list[StreamEvent]:
+async def _synthetic_events(case: SyntheticCase) -> list[StreamEvent]:
     config = ModelConfig(
         provider="synthetic",
         id="lorem-ipsum",
         extra_kwargs={"chars_per_second": 0, **case.extra_kwargs},
     )
-    provider = build_synthetic_provider(config, runtime_paths_for(root))
+    provider = build_synthetic_provider(config)
     request = ModelRequest(messages=case.messages, tools=case.tools, tool_choice=case.tool_choice)
     return [event async for event in provider.stream(request)]
 
@@ -218,11 +217,11 @@ def _text(events: list[StreamEvent]) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", list(SYNTHETIC_CASES))
-async def test_synthetic_streams_the_pinned_plan_of_each_case(name: str, tmp_path: Path) -> None:
+async def test_synthetic_streams_the_pinned_plan_of_each_case(name: str) -> None:
     """The same seed, settings, and user messages produce the same chunks, text, and shell call."""
     case = SYNTHETIC_CASES[name]
 
-    events = await _synthetic_events(case, tmp_path)
+    events = await _synthetic_events(case)
 
     chunks = [event.text for event in events if isinstance(event, TextDelta)]
     text = _text(events)
@@ -245,10 +244,10 @@ async def test_synthetic_streams_the_pinned_plan_of_each_case(name: str, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_synthetic_continuation_finishes_the_interrupted_response(tmp_path: Path) -> None:
+async def test_synthetic_continuation_finishes_the_interrupted_response() -> None:
     """The text after the shell result completes the Lorem Ipsum the shell call interrupted."""
     texts = {
-        name: _text(await _synthetic_events(SYNTHETIC_CASES[name], tmp_path))
+        name: _text(await _synthetic_events(SYNTHETIC_CASES[name]))
         for name in ("forced_shell_call", "continuation_after_shell_result", "tool_choice_none")
     }
 

@@ -529,11 +529,7 @@ def oauth_expires_at_from_response(token_response: Mapping[str, Any]) -> float |
     return None
 
 
-def _token_data_needs_refresh(
-    token_data: Mapping[str, Any],
-    *,
-    now: float | None = None,
-) -> bool:
+def _token_data_needs_refresh(token_data: Mapping[str, Any]) -> bool:
     refresh_token = token_data.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token:
         return False
@@ -543,7 +539,7 @@ def _token_data_needs_refresh(
     expires_at = token_data.get("expires_at")
     if isinstance(expires_at, bool) or not isinstance(expires_at, int | float) or not math.isfinite(expires_at):
         return False
-    return float(expires_at) <= (now if now is not None else time.time()) + _DEFAULT_REFRESH_SKEW_SECONDS
+    return float(expires_at) <= time.time() + _DEFAULT_REFRESH_SKEW_SECONDS
 
 
 def _oauth_error_fields(error: object, description: object) -> tuple[str | None, str | None, str | None]:
@@ -615,11 +611,6 @@ def _oauth_refresh_error(
             f"{msg}: {detail}",
             oauth_error=error_code,
             oauth_error_description=error_description,
-        )
-    if is_terminal_oauth_refresh_error_code(error_code):
-        return OAuthRefreshRejectedError(
-            msg,
-            oauth_error=error_code,
         )
     return OAuthProviderError(msg)
 

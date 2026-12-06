@@ -20,7 +20,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from mindroom.file_locks import release_file_lock, try_exclusive_file_lock
-from mindroom.logging_config import get_logger
 from mindroom.sqlite_utils import enter_wal
 
 from .offloading import ThreadOffload, settled
@@ -36,8 +35,6 @@ if TYPE_CHECKING:
     from .backend import Operation, PublishSignals, Row
 
 __all__ = ["SqliteBackend"]
-
-logger = get_logger(__name__)
 
 _BUSY_TIMEOUT_MILLISECONDS = 10_000
 # The first SQLite release with a built-in ``octet_length``.

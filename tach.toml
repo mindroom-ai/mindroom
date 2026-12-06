@@ -4900,7 +4900,6 @@ depends_on = [
     "mindroom.attachments.storage",
     "mindroom.background_tasks",
     "mindroom.dispatch_source",
-    "mindroom.logging_config",
     "mindroom.media_inputs",
     "mindroom.timing",
     "mindroom.history.tool_pruning",

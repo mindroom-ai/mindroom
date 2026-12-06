@@ -2727,12 +2727,12 @@ def test_extract_ax_elements_interleaves_child_frames_and_extracts_dom_frame_own
     assert bds.extract_dom_frame_owners(owner_payload) == {"child-fid": ("main-fid", 20)}
 
     dom_nodes = {
-        1: bds.DomNodeInfo(1, "button", "", "", None, True, (0, 0, 60, 24), False),
-        20: bds.DomNodeInfo(20, "iframe", "", "", None, True, (0, 30, 200, 80), True),
-        21: bds.DomNodeInfo(21, "iframe", "", "", None, False, (0, 30, 200, 80), True),
-        22: bds.DomNodeInfo(22, "iframe", "", "", None, True, (0, 30, 200, 80), True),
-        23: bds.DomNodeInfo(23, "iframe", "", "", None, True, (0, 30, 200, 80), True),
-        2: bds.DomNodeInfo(2, "button", "", "", None, True, (0, 120, 60, 24), False),
+        1: bds.DomNodeInfo("button", "", "", None, True, (0, 0, 60, 24), False),
+        20: bds.DomNodeInfo("iframe", "", "", None, True, (0, 30, 200, 80), True),
+        21: bds.DomNodeInfo("iframe", "", "", None, False, (0, 30, 200, 80), True),
+        22: bds.DomNodeInfo("iframe", "", "", None, True, (0, 30, 200, 80), True),
+        23: bds.DomNodeInfo("iframe", "", "", None, True, (0, 30, 200, 80), True),
+        2: bds.DomNodeInfo("button", "", "", None, True, (0, 120, 60, 24), False),
     }
     ax_nodes = [
         {"nodeId": "r", "role": {"value": "RootWebArea"}, "childIds": ["b1", "f_ok", "f_hid", "f_ign", "f_out", "b2"]},
@@ -3264,7 +3264,7 @@ def test_scoped_assembly_never_appends_unresolved_child_frames() -> None:
                         "backendDOMNodeId": 1,
                     },
                 ],
-                dom_nodes={1: bds.DomNodeInfo(1, "button", "", "", None, True, (0, 0, 80, 30), False)},
+                dom_nodes={1: bds.DomNodeInfo("button", "", "", None, True, (0, 0, 80, 30), False)},
             ),
             "unresolved": bas._FrameRecord(
                 frame_id="unresolved",
@@ -3283,7 +3283,7 @@ def test_scoped_assembly_never_appends_unresolved_child_frames() -> None:
                         "backendDOMNodeId": 2,
                     },
                 ],
-                dom_nodes={2: bds.DomNodeInfo(2, "button", "", "", None, True, (0, 0, 80, 30), False)},
+                dom_nodes={2: bds.DomNodeInfo("button", "", "", None, True, (0, 0, 80, 30), False)},
             ),
         },
     )

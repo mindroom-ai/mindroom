@@ -114,7 +114,6 @@ class UserServiceConflictError(Exception):
 
     def __init__(self, name: str) -> None:
         super().__init__(f"service name '{name}' is already used by a service your administrator configured")
-        self.name = name
 
 
 def load_user_services(manager: CredentialsManager, target: ResolvedWorkerTarget | None) -> dict[str, EgressService]:

@@ -46,7 +46,6 @@ from tests.providers.family_support import (
     prompt_text,
     sends,
 )
-from tests.providers.gemini_ollama_support import runtime_paths_for
 from tests.providers.golden_support import (
     Wire,
     hide_provider_environment,
@@ -741,7 +740,6 @@ async def test_composed_pipeline_serves_the_synthetic_family(tmp_path: Path) -> 
     settings = {"min_response_chars": 200, "max_response_chars": 200, "chars_per_second": 0, "tool_call_probability": 1}
     adapter = build_synthetic_provider(
         ModelConfig(provider="synthetic", id="lorem-ipsum", extra_kwargs=settings),
-        runtime_paths_for(tmp_path),
     )
     received: list[ModelRequest] = []
 

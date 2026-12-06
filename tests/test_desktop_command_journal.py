@@ -487,36 +487,34 @@ def test_two_controllers_isolated_replay_and_sequences(tmp_path: Path) -> None:
     journal.close()
 
 
-def test_check_controller_binding_validates_schema_without_rejecting_other_controllers(tmp_path: Path) -> None:
-    """Multi-controller journals accept any controller while rejecting corrupt or unsupported schemas."""
+def test_check_controller_binding_validates_schema_without_modifying_journal(tmp_path: Path) -> None:
+    """The read-only pre-check accepts supported schemas and rejects corrupt or unsupported journals."""
     ctrl_a = PinnedMatrixDevice("@a:example.org", "DEV_A", "key-a")
-    ctrl_b = PinnedMatrixDevice("@b:example.org", "DEV_B", "key-b")
     path = desktop_journal_path(tmp_path)
 
     # Missing journal is allowed.
-    check_controller_binding(tmp_path, ctrl_a)
+    check_controller_binding(tmp_path)
 
-    # Valid v1 journal accepts any controller without modifying bytes.
+    # A valid v1 journal is accepted without modifying bytes.
     _write_v1_journal(path, controller_journal_key(ctrl_a))
     v1_bytes = path.read_bytes()
-    check_controller_binding(tmp_path, ctrl_a)
-    check_controller_binding(tmp_path, ctrl_b)
+    check_controller_binding(tmp_path)
     assert path.read_bytes() == v1_bytes
 
-    # Valid v2 journal accepts any controller.
+    # A valid v2 journal is accepted.
     DesktopCommandJournal.load(path, controller_key=controller_journal_key(ctrl_a)).close()
-    check_controller_binding(tmp_path, ctrl_b)
+    check_controller_binding(tmp_path)
 
     # Unsupported user_version fails closed.
     with sqlite3.connect(path) as db:
         db.execute("PRAGMA user_version=99")
     with pytest.raises(DesktopCommandJournalError, match="unsupported schema"):
-        check_controller_binding(tmp_path, ctrl_b)
+        check_controller_binding(tmp_path)
 
     # Corrupt file fails closed.
     path.write_bytes(b"not a sqlite database")
     with pytest.raises(DesktopCommandJournalError):
-        check_controller_binding(tmp_path, ctrl_a)
+        check_controller_binding(tmp_path)
 
 
 def test_failed_v1_migration_rolls_back_atomically(tmp_path: Path) -> None:

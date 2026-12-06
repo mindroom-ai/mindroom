@@ -17,7 +17,6 @@ from mindroom.constants import AI_RUN_METADATA_KEY, AI_RUN_METADATA_VERSION
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mindroom.budgets.pricing import PricedModel
     from mindroom.config.main import Config
     from mindroom.delegation.cost import SubagentCost
     from mindroom.history.types import PreparedHistoryState
@@ -37,7 +36,6 @@ def build_provisional_ai_run_content(
     model: str | None = None,
     model_provider: str | None = None,
     answering_model_name: str | None = None,
-    prices: Mapping[tuple[str, str], PricedModel] | None = None,
     metrics: RunMetrics | None = None,
     prior_usage: Sequence[RunMetrics] = (),
     messages: Sequence[Message] | None = None,
@@ -59,7 +57,7 @@ def build_provisional_ai_run_content(
             model=model,
             model_provider=model_provider,
             answering_model_name=answering_model_name,
-            prices=model_prices(config) if prices is None else prices,
+            prices=model_prices(config),
             metrics=metrics,
             prior_usage=prior_usage,
             messages=messages,

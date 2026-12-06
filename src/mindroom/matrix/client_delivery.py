@@ -48,7 +48,7 @@ from mindroom.timing import emit_timing_event
 from mindroom.tool_system.events import tool_markers_out_of_text
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Sequence
 
     from mindroom.matrix.provenance import OutboundProvenance
     from mindroom.matrix.runtime_media import RuntimeEncryptedMediaAttachment
@@ -461,7 +461,6 @@ async def send_frozen_outcome(
     message_type: str = "m.room.message",
     operation: str = "send_message",
     transaction_id: str | None = None,
-    write_allowed: Callable[[], bool] | None = None,
     transient_failure_recoverable: bool = False,
 ) -> MatrixSendOutcome:
     """Replay a durable payload as frozen, with only the usual wire encoding of tool markers."""
@@ -477,7 +476,7 @@ async def send_frozen_outcome(
         message_type=message_type,
         operation=operation,
         transaction_id=transaction_id,
-        write_allowed=write_allowed,
+        write_allowed=None,
         transient_failure_recoverable=transient_failure_recoverable,
     )
 
@@ -1104,9 +1103,8 @@ async def send_audio_message(
     waveform: Sequence[int] | None = None,
     thread_id: str | None = None,
     latest_thread_event_id: str | None = None,
-    extra_content: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Upload and send a Matrix voice message, preserving generated voice metadata over extra content."""
+    """Upload and send a Matrix voice message with generated voice metadata."""
     mxc_uri, upload_payload = await upload_media_bytes_as_mxc(
         client,
         room_id,
@@ -1118,10 +1116,10 @@ async def send_audio_message(
         return None
 
     audio_details = _voice_audio_details(duration_ms, waveform)
-    voice_content = dict(extra_content or {})
+    voice_content: dict[str, Any] = {}
     if audio_details is not None:
         upload_payload["info"]["duration"] = audio_details["duration"]
-        voice_content.update({"org.matrix.msc3245.voice": {}, "org.matrix.msc1767.audio": audio_details})
+        voice_content = {"org.matrix.msc3245.voice": {}, "org.matrix.msc1767.audio": audio_details}
     outcome = await _send_uploaded_media(
         client,
         room_id,

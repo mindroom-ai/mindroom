@@ -275,7 +275,6 @@ DEFAULT_KNOWLEDGE_REFRESH_SUBPROCESS_TIMEOUT_SECONDS = 3600.0
 
 # Search order for existing files: env var > ./config.yaml > ~/.mindroom/config.yaml
 _CONFIG_SEARCH_PATHS = [Path("config.yaml"), Path.home() / ".mindroom" / "config.yaml"]
-_RUNTIME_PATH_ENV_KEYS = frozenset({"MINDROOM_CONFIG_PATH", "MINDROOM_STORAGE_PATH", CONTROL_STATE_PATH_ENV})
 _SANDBOX_STARTUP_MANIFEST_RELATIVE_PATH = Path(".runtime") / "startup_manifest.json"
 STARTUP_MANIFEST_EAGER_SETUP_PLUGINS = "eager_setup_plugins"
 STARTUP_MANIFEST_SANDBOX_MOUNT = "sandbox_mount"
@@ -1565,11 +1564,7 @@ def safe_replace(tmp_path: Path, target_path: Path) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def ensure_writable_config_path(
-    *,
-    create_minimal: bool = False,
-    runtime_paths: RuntimePaths,
-) -> bool:
+def ensure_writable_config_path(*, runtime_paths: RuntimePaths) -> bool:
     """Ensure the writable config path exists when running from a managed template.
 
     Returns whether a config file exists after the call.
@@ -1587,10 +1582,4 @@ def ensure_writable_config_path(
         print(f"Seeded config from template {template_path} -> {config_path}")
         return True
 
-    if not create_minimal:
-        return False
-
-    config_path.write_text("agents: {}\nmodels: {}\n", encoding="utf-8")
-    config_path.chmod(0o600)
-    print(f"Created new config file at {config_path}")
-    return True
+    return False

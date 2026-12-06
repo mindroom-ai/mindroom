@@ -64,9 +64,9 @@ class _PluginCheckResult:
     skill_directories: tuple[str, ...]
 
 
-def _raise_plugin_error(error: BaseException, *, tool_name: str | None = None) -> NoReturn:
+def _raise_plugin_error(error: BaseException) -> NoReturn:
     """Re-raise ``error``, replacing missing ``agno`` imports with an actionable migration message."""
-    if (migration_error := plugin_imports.agno_migration_error(error, tool_name=tool_name)) is not None:
+    if (migration_error := plugin_imports.agno_migration_error(error)) is not None:
         raise migration_error from error
     raise error
 
