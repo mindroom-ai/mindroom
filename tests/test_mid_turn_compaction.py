@@ -3265,11 +3265,13 @@ async def test_meter_matches_the_tool_surface_and_its_budget(
 
     _, metered = model.requests
     text = metered.messages[-1].get_content_string()
+    [meter_line] = [line for line in text.splitlines() if line.startswith("[meter] ")]
+    segments = meter_line.split(" | ")
     if mode == "minimal":
-        assert "step 2, 1 tool\n" in text
+        assert "step 2, 1 tool" in segments
         assert "Threshold 50%: run `mindroom-agent tools call compact_context.compact_context" in text
     else:
-        assert "step 2, 1/6 tools\n" in text
+        assert "step 2, 1/6 tools" in segments
         assert "Threshold 50%: call compact_context(focus=...)" in text
 
 

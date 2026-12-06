@@ -171,7 +171,7 @@ def _stored_tiers(session: ConversationSession | None, boundary: Message | None)
 def _notice_tiers(text: str) -> set[_Tier]:
     # LEGACY_COMPAT: Context-budget notices written before the meter prefix and threshold labels.
     # Legacy format: prose notices without the meter prefix; the at-trigger warning starts with ``"Context reached the "``.
-    # Last legacy release: v2026.12.100.
+    # Last legacy release: v2026.12.209.
     # Handling: an at-trigger notice covers both tiers; any other notice without the prefix covers the half tier.
     # Coverage: tests/test_context_gauge.py::test_threshold_tiers_are_deduplicated_even_behind_a_newer_periodic_meter
     if _TIER_LABEL["high"] in text or "Context reached the " in text:
