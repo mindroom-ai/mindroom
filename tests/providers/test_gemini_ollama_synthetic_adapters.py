@@ -101,6 +101,7 @@ PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
     "1f15c4890000000d49444154789c636001000000050001a5f645400000000049454e44ae426082",
 )
+_FOREIGN_CALL_SIGNATURE = base64.b64encode(b"skip_thought_signature_validator").decode("ascii")
 
 
 @pytest.fixture(autouse=True)
@@ -1066,7 +1067,10 @@ async def test_gemini_replays_undecodable_tool_arguments_as_empty(tmp_path: Path
     sent, _ = await run_adapter(GEMINI, _request(*messages), tmp_path, gemini_sse(_gemini_chunk({"text": "ok"})))
 
     assert sent["body"]["contents"][1]["parts"] == [
-        {"functionCall": {"id": "call-1", "name": "get_weather", "args": {}}},
+        {
+            "functionCall": {"id": "call-1", "name": "get_weather", "args": {}},
+            "thoughtSignature": _FOREIGN_CALL_SIGNATURE,
+        },
     ]
 
 
@@ -1745,6 +1749,35 @@ async def test_gemini_empty_text_parts_add_no_deltas_but_keep_their_signature(tm
 
 
 @pytest.mark.asyncio
+async def test_gemini_signs_only_the_first_parallel_foreign_tool_call(tmp_path: Path) -> None:
+    """Vertex can replay parallel calls from a fallback without any Gemini replay state."""
+    cities = ("Paris", "London")
+    messages = (
+        Message(role="user", content="Weather in Paris and London?"),
+        Message(
+            role="assistant",
+            tool_calls=[
+                {
+                    "id": city,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+                }
+                for city in cities
+            ],
+        ),
+        *(Message(role="tool", tool_call_id=city, tool_name="get_weather", content="Sunny.") for city in cities),
+    )
+    request = _request(*messages, tools=[WEATHER])
+
+    body, _ = await run_adapter(GEMINI_VERTEX, request, tmp_path, gemini_sse(_gemini_chunk({"text": "ok"})))
+
+    first, second = body["body"]["contents"][1]["parts"]
+    assert (first["functionCall"]["id"], second["functionCall"]["id"]) == cities
+    assert first.get("thoughtSignature") == _FOREIGN_CALL_SIGNATURE
+    assert "thoughtSignature" not in second
+
+
+@pytest.mark.asyncio
 async def test_gemini_replays_a_reply_in_the_order_its_parts_arrived(tmp_path: Path) -> None:
     """Every part replays in arrival order, a signed one apart from the unsigned text before it; a legacy row merges."""
     call = {"functionCall": {"id": "call-1", "name": "get_weather", "args": {"city": "Paris"}}}
@@ -1776,7 +1809,7 @@ async def test_gemini_replays_a_reply_in_the_order_its_parts_arrived(tmp_path: P
         body, _ = await run_adapter(GEMINI, _request(*messages), tmp_path, gemini_sse(_gemini_chunk({"text": "ok"})))
         sent.append(body["body"]["contents"][1]["parts"])
 
-    function_call = {"functionCall": {"id": "call-1", "name": "get_weather", "args": {"city": "Paris"}}}
+    function_call = {**call, "thoughtSignature": _FOREIGN_CALL_SIGNATURE}
     assert sent[0] == [
         {"text": "Look"},
         {"text": "ing.", "thoughtSignature": "c2lnMQ=="},

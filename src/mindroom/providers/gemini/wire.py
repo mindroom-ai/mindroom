@@ -148,7 +148,10 @@ async def format_contents(
             message = replace(message, tool_name=call_names[message.tool_call_id])  # noqa: PLW2901
         role = _ROLE_MAP.get(message.role, message.role)
         parts = _message_parts(message, role, server_tool_parts=server_tool_parts)
-        if role == "user" and message.tool_calls is None and not _is_tool_result(message):
+        if role == "model":
+            # Only add this on the wire; it doesn't carry reasoning for gemini_request_parts to count.
+            _sign_unsigned_function_calls(parts)
+        elif role == "user" and message.tool_calls is None and not _is_tool_result(message):
             parts = await _with_media(message, parts, route)
         # Gemini rejects consecutive contents with the same role.
         if parts and contents and contents[-1]["role"] == role:
@@ -198,6 +201,13 @@ def gemini_request_parts(
 
 def _is_tool_result(message: Message) -> bool:
     return message.role == "tool" and message.tool_name is not None
+
+
+def _sign_unsigned_function_calls(parts: Sequence[dict[str, Any]]) -> None:
+    """Add Google's documented dummy signature to the first call of an otherwise unsigned model step."""
+    calls = [part for part in parts if "function_call" in part]
+    if calls and not any(part.get("thought_signature") for part in calls):
+        calls[0]["thought_signature"] = b"skip_thought_signature_validator"
 
 
 def _message_parts(message: Message, role: str, *, server_tool_parts: bool) -> list[dict[str, Any]]:
