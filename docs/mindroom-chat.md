@@ -9,7 +9,7 @@ Open it in a browser at [chat.mindroom.chat](https://chat.mindroom.chat), or sel
 On macOS, open it inside the [macOS App](installation/macos-app.md) or install the standalone MindRoom Chat desktop app from that app's **Overview** screen.
 On iPhone, iPad, and Apple silicon Macs, use the native client described in the [iOS App](ios.md) guide.
 
-In MindRoom Chat for macOS, pair your computer from an agent's room with **Give Mac Access**, then manage computer access in **Settings → This Mac**.
+In MindRoom Chat for macOS (Apple silicon), pair your Mac from an agent's room with **Give Mac Access**, then manage computer access in **Settings → This Mac**.
 There, enable **Browser Control** with the [MindRoom Browser Control](https://chromewebstore.google.com/detail/mindroom-browser-control/fhemaejefdfpeohidegklmbpbnbbinij) extension; see [Use the Signed-In Browser Profile](tools/desktop.md#use-the-signed-in-browser-profile).
 
 ## Navigation and Layout

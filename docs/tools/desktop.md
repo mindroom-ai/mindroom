@@ -246,13 +246,13 @@ See [Local Approval](#local-approval) for what each choice covers.
 
 ### Use the Signed-In Browser Profile
 
-Choose a mode in **Settings → This Mac → Browser Control** in MindRoom Chat for macOS:
+In MindRoom Chat for macOS (Apple silicon), choose a mode in **Settings → This Mac → Browser Control**:
 
 - **Browser extension** uses the **MindRoom Browser Control** extension in your signed-in Chromium profile.
 - **Dedicated profile** launches an isolated browser profile managed by MindRoom.
 - **Local CDP** connects to an existing Chromium browser's loopback debugging endpoint.
 
-MindRoom Chat shows the mode reported by the desktop helper, with **Dedicated profile** as its UI fallback; the native desktop config and CLI default `browser.mode` to `extension` when omitted.
+The native desktop config and CLI use `extension` when `browser.mode` is not set.
 
 To use **Browser extension** mode:
 
