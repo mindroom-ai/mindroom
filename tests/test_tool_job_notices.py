@@ -23,6 +23,7 @@ from mindroom.delegation.parent_updates import (
     render_parent_handoff,
     serialize_parent_channel,
 )
+from mindroom.dispatch_source import SILENT_SCHEDULE_SOURCE_KIND
 from mindroom.history.summary_input import build_summary_input
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.llm.messages import Message, is_continuation_notice
@@ -211,10 +212,11 @@ async def _seed_running_job(
     reply_id: str,
     *,
     silent: bool = False,
+    job_id: str = "running",
 ) -> None:
     await start_job(
         runtime,
-        "running",
+        job_id,
         tool_name="probe",
         depth=0,
         adapter={},
@@ -240,11 +242,14 @@ async def test_prose_gets_one_chance_to_wait_for_its_background_job(
     model_calls_left: int,
 ) -> None:
     """A nudge lets the model wait or stop, but never spend its last request consuming an unread result."""
-    release = asyncio.Event()
+    wait_requested = asyncio.Event()
 
     async def report() -> str:
-        """Finish a report when the test releases it."""
-        await release.wait()
+        """Finish only after the explicit job(wait) call claims this running job."""
+        await wait_requested.wait()
+        async with asyncio.timeout(5):
+            while job_id not in nudge_runtime.awaited_job_ids():  # noqa: ASYNC110 - Claims do not signal an event.
+                await asyncio.sleep(0)
         return "Report says healthy."
 
     class ReportTools(Toolkit):
@@ -257,13 +262,14 @@ async def test_prose_gets_one_chance_to_wait_for_its_background_job(
         reply.config.agents["assistant"].max_model_calls_per_turn = len(turns) + model_calls_left
         job_id = call_job_id(reply.identity, "run-1", "start")
 
-        async def finish_job() -> None:
+        async def before_wait() -> None:
             assert (await lookup(nudge_runtime, job_id, owner=reply.identity, depth=0)).status == "running"
-            release.set()
+            assert job_id not in nudge_runtime.awaited_job_ids()
+            wait_requested.set()
 
         if wait:
             read = calls(tool_call("job", "read", action="wait", job_id=job_id))
-            reply.model.turns.append([Await(finish_job), *read])
+            reply.model.turns.append([Await(before_wait), *read])
         final = "Report is healthy." if wait else "The report can finish later."
         reply.model.turns.append(answer(final))
         async with _nudge_span(reply, nudge_runtime) as span:
@@ -376,6 +382,23 @@ async def test_a_waiting_human_takes_precedence_over_the_jobs_nudge(
 
 
 @pytest.mark.asyncio
+async def test_silent_schedule_does_not_nudge_after_no_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nudge_runtime: ProcessRuntime,
+) -> None:
+    """The quiet result does not change just because this reply has a running job."""
+    turns = [answer("NO_REPLY"), answer("Unexpected visible report.")]
+    reply = _reply(tmp_path, monkeypatch, turns, tools=(), background_jobs=True)
+    reply.runtime = replace(reply.runtime, source_kind=SILENT_SCHEDULE_SOURCE_KIND, silent=True)
+    async with _nudge_span(reply, nudge_runtime) as span:
+        await _seed_running_job(nudge_runtime, reply.identity, span.reply_id, silent=True)
+        await _stream(reply, allow_no_report_response=True)
+    assert len(reply.model.requests) == 1
+    assert _stored(reply).content == "NO_REPLY"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("follow_up", "silent", "nudged"),
     [(False, False, False), (True, False, True), (True, True, False)],
@@ -390,7 +413,7 @@ async def test_only_visible_follow_ups_get_nudged_about_an_earlier_replys_job(
     silent: bool,
     nudged: bool,
 ) -> None:
-    """Spanning earlier replies is specific to a non-silent job follow-up."""
+    """A visible follow-up can wait on prior jobs not held by another open reply."""
     turns = [answer("Done.")]
     if nudged:
         turns.append(answer("The other job can finish later."))
@@ -402,13 +425,25 @@ async def test_only_visible_follow_ups_get_nudged_about_an_earlier_replys_job(
             membership_turn_id=f"{FOLLOW_UP_ID_PREFIX}sibling-ended",
             silent=silent,
         )
-    async with _nudge_span(reply, nudge_runtime):
+    async with _nudge_span(reply, nudge_runtime) as span:
         await _seed_running_job(nudge_runtime, reply.identity, "earlier-reply", silent=silent)
+        if nudged:
+            async with reply_span(
+                span.runtime.store,
+                source_event_id="$other-open-reply",
+                room_id=ROOM_ID,
+                thread_id=THREAD_ID,
+                runtime=span.runtime,
+            ) as other:
+                await _seed_running_job(nudge_runtime, reply.identity, other.reply_id, job_id="held")
+            # The span fixture leaves the other reply open in the journal.
         await _stream(reply)
     notices = [message for message in _stored(reply).messages if is_continuation_notice(message)]
     assert len(notices) == int(nudged)
     if nudged:
-        assert "`running` (probe)" in notices[0].get_content_string()
+        text = notices[0].get_content_string()
+        assert "`running` (probe)" in text
+        assert "`held`" not in text
     assert not reply.model.turns
 
 

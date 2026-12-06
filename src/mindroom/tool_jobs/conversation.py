@@ -116,7 +116,7 @@ async def unheld_jobs(
     current_reply_id: str | None = None,
     holds: dict[str, bool] | None = None,
 ) -> tuple[BackgroundJob, ...]:
-    """Leave ended jobs with their open reply, reading each parent once per pass (or conversation)."""
+    """Leave jobs with their open reply, reading each parent once per pass (or conversation)."""
     if replies is None:
         return jobs
     holds = {} if holds is None else holds

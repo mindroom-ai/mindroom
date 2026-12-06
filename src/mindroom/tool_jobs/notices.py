@@ -14,7 +14,7 @@ from mindroom.custom_tools.job import is_job_function
 from mindroom.delegation.parent_updates import render_parent_handoff, undelivered_updates
 from mindroom.hooks.enrichment import continuation_notice_message, runtime_enrichment_message
 from mindroom.reply_scope import current_span
-from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs
+from mindroom.tool_jobs.conversation import current_conversation, current_ended_jobs, unheld_jobs
 from mindroom.tool_jobs.runtime import describe_job, job_visible_to_current_follow_up, parent_channel
 from mindroom.tool_system.context_scope import get_tool_runtime_context
 from mindroom.turn_origin import TurnIntent
@@ -153,6 +153,7 @@ def running_job_continuation_hook(entity_name: str) -> ContinueAfterTextHook:
             notices is None
             or notices.nudged_to_wait
             or context is None
+            or context.silent
             or context.recipient != entity_name
             or not state.can_fit_requests(2)  # One request to call job(wait), one to read its result.
             or not state.has_tool_budget
@@ -165,11 +166,13 @@ def running_job_continuation_hook(entity_name: str) -> ContinueAfterTextHook:
             return PassText()
         follow_up = context.automation_origin == TurnIntent.JOB_FOLLOW_UP.value
         span = current_span()
-        if span is None or (follow_up and context.silent):
+        if span is None:
             return PassText()
         runtime, key = current
         reply_id = None if follow_up else span.reply_id
         jobs = await runtime.waitable_running_jobs(key, context.execution_identity, reply_id=reply_id)
+        if follow_up:
+            jobs = await unheld_jobs(jobs, span.runtime.store.replies, current_reply_id=span.reply_id)
         # Even messages that the queue policy lets wait should take precedence over this optional continuation.
         if not jobs or has_waiting_human_messages():
             return PassText()

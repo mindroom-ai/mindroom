@@ -2120,7 +2120,7 @@ class ToolJobRuntime:
     ) -> tuple[BackgroundJob, ...]:
         """Find visible running jobs in memory, across replies only when a follow-up passes no reply ID."""
         async with self._lock:
-            if self._closed:
+            if self._closed or self._shutdown_task is not None:
                 return ()
             return tuple(
                 entry.job
