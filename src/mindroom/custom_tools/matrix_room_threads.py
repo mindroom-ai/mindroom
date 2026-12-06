@@ -92,6 +92,7 @@ class _RoomThreads:
     snapshot: _RoomWorkflow | None = None
     page: FilteredThreadPage | None = None
     window: RoomReadHistoryWindow | None = None
+    include_standalone_roots: bool = True
 
 
 def _thread_metadata(source: dict[str, Any]) -> dict[str, Any]:
@@ -391,53 +392,62 @@ async def _read_thread_page(
     max_threads_pages: int = MAX_FILTERED_THREADS_PAGES,
 ) -> _RoomThreads:
     client = context.client
-    if workflow is None or workflow == "all":
-        roots, next_token, has_more, state = await get_room_threads_page_with_state(
-            client,
-            room_id,
-            limit=limit,
-            page_token=page_token,
-            workflow=workflow,
-            paginate=paginate,
-        )
-        window = await read_room_history_window(context, room_id, state_events=state.events)
-        snapshot = None if identities is None else await _workflow_snapshot(context, room_id, state, identities, window)
-        rows = await _thread_rows(client, room_id, roots, snapshot, window)
-        return _RoomThreads(rows, has_more, next_token, snapshot=snapshot, window=window)
-
-    assert identities is not None
-    if previous is not None and previous.snapshot is not None and previous.window is not None:
-        scan, window = previous.snapshot, previous.window
+    filter_workflow = workflow is not None and workflow != "all"
+    if previous is not None and previous.window is not None:
+        scan, window, standalone = previous.snapshot, previous.window, previous.include_standalone_roots
     else:
         state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
         window = await read_room_history_window(context, room_id, state_events=state.events)
-        scan = await _workflow_snapshot(context, room_id, state, identities, window)
+        scan = None if identities is None else await _workflow_snapshot(context, room_id, state, identities, window)
+        standalone = room_thread_mode_from_state_events(state.events) != "room"
+        if not filter_workflow and window.is_unrestricted:
+            roots, next_token, has_more, _ = await get_room_threads_page_with_state(
+                client,
+                room_id,
+                limit=limit,
+                page_token=page_token,
+                workflow=workflow,
+                paginate=paginate,
+                state=state,
+            )
+            rows = await _thread_rows(client, room_id, roots, scan, window)
+            return _RoomThreads(rows, has_more, next_token, snapshot=scan, window=window)
 
     async def accept(events: Sequence[ThreadRootEvent]) -> set[str]:
-        # Only resting automations can change buckets in the scan; idle rows stay in needs_you.
         valid = [
             event
             for event in events
             if _thread_row(room_id, event) is not None and await window.allows_timestamp(event.server_timestamp)
         ]
-        await _check_questions(client, valid, scan, window)
-        return {event.event_id for event in valid if scan.label(event.event_id)["workflow"] == workflow}
+        if filter_workflow and scan is not None:
+            # Only resting automations can change buckets in the scan; idle rows stay in needs_you.
+            await _check_questions(client, valid, scan, window)
+            return {event.event_id for event in valid if scan.label(event.event_id)["workflow"] == workflow}
+        return {event.event_id for event in valid}
 
     page = await get_filtered_room_threads_page(
         client,
         room_id,
         limit=limit,
         workflow=workflow,
-        include_standalone_roots=scan.include_standalone_roots,
+        include_standalone_roots=standalone,
         page_token=page_token,
         paginate=paginate,
         resume=previous.page if previous else None,
         max_threads_pages=max_threads_pages,
-        match_ids=scan.match_ids(workflow),
+        match_ids=scan.match_ids(workflow) if scan is not None and workflow not in (None, "all") else None,
         accept_events=accept,
     )
     rows = await _thread_rows(client, room_id, page.roots, scan, window)
-    return _RoomThreads(rows, page.has_more, page.next_token, snapshot=scan, page=page, window=window)
+    return _RoomThreads(
+        rows,
+        page.has_more,
+        page.next_token,
+        snapshot=scan,
+        page=page,
+        window=window,
+        include_standalone_roots=standalone,
+    )
 
 
 async def list_room_threads(

@@ -7,6 +7,7 @@ import nio
 from mindroom.custom_tools.matrix_conversation_operations import MatrixMessageOperations
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.matrix.event_info import origin_server_ts_from_event_source
 from mindroom.tool_system.authoring import Toolkit
 
 __all__ = ["ReactTools", "reaction_key_error"]
@@ -32,17 +33,17 @@ def reaction_key_error(emoji: str) -> str | None:
     return None
 
 
-async def _event_error(client: nio.AsyncClient, room_id: str, event_id: str) -> str | None:
-    """Return why ``event_id`` cannot be reacted to in ``room_id``, or None when the room holds it.
+async def _event_error(client: nio.AsyncClient, room_id: str, event_id: str) -> tuple[str | None, int | float | None]:
+    """Return a lookup error or the timestamp of the event in this room.
 
     Only a definite not-found says the event is elsewhere; any other failure may pass on a retry.
     """
     found = await client.room_get_event(room_id, event_id)
     if isinstance(found, nio.RoomGetEventResponse):
-        return None
+        return None, origin_server_ts_from_event_source(found.event.source)
     if isinstance(found, nio.RoomGetEventError) and found.status_code == "M_NOT_FOUND":
-        return f"Event {event_id} is not in this room."
-    return "Could not verify the event; try again."
+        return f"Event {event_id} is not in this room.", None
+    return "Could not verify the event; try again.", None
 
 
 class ReactTools(Toolkit):
@@ -71,8 +72,9 @@ class ReactTools(Toolkit):
         if (key_error := reaction_key_error(emoji)) is not None:
             return _payload("error", message=key_error)
         room_id = context.room_id
-        # A reaction that cannot be sent spends none of the budget below.
-        if (lookup_error := await _event_error(context.client, room_id, event_id)) is not None:
+        # A failed event lookup spends none of the budget below.
+        lookup_error, timestamp = await _event_error(context.client, room_id, event_id)
+        if lookup_error is not None:
             return _payload("error", room_id=room_id, message=lookup_error)
         # Shares matrix_message's per-room budget, so reacting is no way around it.
         if (rate_error := MatrixMessageTools._check_rate_limit(context, room_id)) is not None:
@@ -83,5 +85,6 @@ class ReactTools(Toolkit):
             room_id=room_id,
             thread_id=None,
             event_id=event_id,
+            target_timestamp=timestamp,
         )
         return _payload(result.status, **result.fields)

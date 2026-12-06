@@ -16,6 +16,7 @@ from mindroom.tool_system.registry import builtin_tool_registry
 from mindroom.tool_system.runtime_context import tool_runtime_context
 from tests.chat_ui_contract_fixture import ROOM_ID
 from tests.chat_ui_contract_fixture import make_chat_ui_context as _context
+from tests.test_matrix_tool_history_visibility import _member, _visibility
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -50,6 +51,22 @@ async def test_react_sends_annotation(tmp_path: Path) -> None:
     assert kwargs["room_id"] == ROOM_ID
     assert kwargs["message_type"] == "m.reaction"
     assert kwargs["content"]["m.relates_to"] == {"rel_type": "m.annotation", "event_id": "$target", "key": "🎉"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("join_at", "status"), [(0, "ok"), (10_000, "error")])
+async def test_react_checks_history_using_the_already_fetched_event(tmp_path: Path, join_at: int, status: str) -> None:
+    """The reaction-only tool verifies membership without fetching the event twice."""
+    context = _context(tmp_path)
+    context.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_visibility("joined", 0), _member(context.requester_id, join_at)],
+        ROOM_ID,
+    )
+    with tool_runtime_context(context):
+        result = await ReactTools().react("$target", "🎉")
+    assert f'"status": "{status}"' in result
+    context.client.room_get_event.assert_awaited_once_with(ROOM_ID, "$target")
+    assert context.client.room_send.await_count == int(status == "ok")
 
 
 @pytest.mark.asyncio

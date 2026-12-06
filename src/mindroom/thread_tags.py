@@ -1167,6 +1167,7 @@ async def list_tagged_threads(
     include_untagged: bool = False,
     state_events: Sequence[Mapping[str, Any]] | None = None,
     allows_timestamp: Callable[[object], Awaitable[bool]] | None = None,
+    allows_thread_root: Callable[[str], Awaitable[bool]] | None = None,
 ) -> ThreadTagsListing:
     """Return all currently tagged thread markers for a room."""
     normalized_tag = normalize_tag_name(tag) if tag is not None else None
@@ -1181,6 +1182,8 @@ async def list_tagged_threads(
             for root, state in candidates.items()
             if (tags := await state.visible_tags(allows_timestamp))
         }
+    if allows_thread_root is not None:
+        candidates = {root: state for root, state in candidates.items() if await allows_thread_root(root)}
     truncated = False
     if include_untagged and normalized_tag is None and normalized_include_tag is None:
         thread_root_ids, truncated = await enumerate_room_thread_root_ids(

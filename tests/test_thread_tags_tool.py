@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from unittest.mock import ANY, AsyncMock, patch
 
+import nio
 import pytest
 from pydantic import ValidationError
 
@@ -37,6 +38,9 @@ from tests.conftest import (
     runtime_paths_for,
     test_runtime_paths,
 )
+from tests.test_matrix_api_tool import _raw_event
+from tests.test_matrix_tool_history_visibility import _member, _visibility
+from tests.test_thread_tags import _thread_tag_state_event
 
 if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
@@ -443,6 +447,7 @@ async def test_list_thread_tags_defaults_to_context_thread_id() -> None:
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -488,6 +493,7 @@ async def test_list_thread_tags_explicit_thread_id_overrides_same_room_context()
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -698,6 +704,7 @@ async def test_list_thread_tags_uses_room_wide_listing_without_thread_context() 
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -743,6 +750,7 @@ async def test_list_thread_tags_lists_room_wide_when_no_thread_is_available() ->
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -791,6 +799,7 @@ async def test_list_thread_tags_room_wide_filters_by_include_tag_only() -> None:
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -834,6 +843,7 @@ async def test_list_thread_tags_room_wide_requires_tag_and_include_tag_together(
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -876,6 +886,7 @@ async def test_list_thread_tags_room_wide_requires_tag_without_excluded_tag() ->
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -909,6 +920,7 @@ async def test_list_thread_tags_room_wide_returns_empty_when_include_tag_matches
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -942,6 +954,7 @@ async def test_list_thread_tags_room_wide_returns_empty_when_exclude_tag_filters
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -983,6 +996,7 @@ async def test_list_thread_tags_room_wide_normalizes_mixed_case_include_and_excl
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -1021,6 +1035,7 @@ async def test_list_thread_tags_coerces_all_free_form_tag_filters() -> None:
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -1060,6 +1075,7 @@ async def test_list_thread_tags_preserves_long_canonical_filter_beside_prefix_si
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -1105,6 +1121,7 @@ async def test_list_thread_tags_explicit_same_room_target_can_list_room_wide_fro
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
     mock_normalize.assert_not_awaited()
 
@@ -1178,6 +1195,7 @@ async def test_list_thread_tags_include_untagged_headline_query_from_runtime_con
         include_untagged=True,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -1259,6 +1277,7 @@ async def test_list_thread_tags_include_untagged_suppresses_in_thread_context_fa
         include_untagged=True,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
     mock_normalize.assert_not_awaited()
 
@@ -1295,6 +1314,7 @@ async def test_list_thread_tags_include_untagged_tag_filter_excludes_untagged_th
         include_untagged=True,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -1441,6 +1461,7 @@ async def test_list_thread_tags_tag_filters_query_room_wide_inside_thread(
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -1488,6 +1509,7 @@ async def test_list_thread_tags_filters_thread_specific_payload() -> None:
         include_untagged=False,
         state_events=ANY,
         allows_timestamp=ANY,
+        allows_thread_root=ANY,
     )
 
 
@@ -1578,6 +1600,8 @@ async def test_untag_thread_canonical_skips_normalization() -> None:
     assert payload["status"] == "ok"
     assert payload["action"] == "untag"
     assert payload["thread_id"] == "$orphaned-root:localhost"
+    context.client.room_get_event.assert_not_awaited()
+    context.client.room_get_state.assert_awaited_once_with(context.room_id)
     mock_normalize.assert_not_awaited()
     mock_remove.assert_awaited_once_with(
         context.client,
@@ -1586,6 +1610,40 @@ async def test_untag_thread_canonical_skips_normalization() -> None:
         "topic",
         requester_user_id=context.requester_id,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("root_at", "tag_at", "status"), [(None, 40, "ok"), (None, 20, "error"), (20, 40, "error")])
+async def test_canonical_untag_requires_visible_orphan_state(root_at: int | None, tag_at: int, status: str) -> None:
+    """Only a genuinely missing root can be replaced by proof that its tag is visible."""
+    root = "$orphan"
+    ctx = _make_context()
+    ctx.client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            _visibility("joined"),
+            _member(ctx.requester_id, 30),
+            {**_thread_tag_state_event(root, "topic"), "origin_server_ts": tag_at},
+        ],
+        ctx.room_id,
+    )
+    fetched = (
+        nio.RoomGetEventError("missing", status_code="M_NOT_FOUND")
+        if root_at is None
+        else nio.RoomGetEventResponse.from_dict(_raw_event(event_id=root, origin_server_ts=root_at))
+    )
+    ctx.client.room_get_event = AsyncMock(return_value=fetched)
+    with (
+        patch(
+            "mindroom.custom_tools.thread_tags.remove_thread_tag",
+            new=AsyncMock(return_value=_state(root)),
+        ) as remove,
+        tool_runtime_context(ctx),
+    ):
+        result = json.loads(await ThreadTagsTools().thread_tags("untag", tag="topic", thread_id=root, canonical=True))
+    assert result["status"] == status
+    ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)
+    ctx.client.room_get_event.assert_awaited_once_with(ctx.room_id, root)
+    assert remove.await_count == int(status == "ok")
 
 
 # -- vocabulary-aware tool description --
@@ -1603,7 +1661,7 @@ def _vocabulary_runtime_paths(
         path.write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                     "room_id": room_id,
                     "built_at": datetime.now(UTC).isoformat(),
                     "tags": [{"tag": tag, "count": len(tags) - index} for index, tag in enumerate(tags)],

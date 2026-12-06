@@ -97,6 +97,9 @@ class ResolvedVisibleMessage:
     indeterminate, never room level.
     """
 
+    original_timestamp_known: bool = True
+    """Whether the timestamp came from the original rather than from an edit alone."""
+
     @classmethod
     def from_message_data(
         cls,
@@ -677,6 +680,7 @@ async def _apply_latest_edits_to_messages(
             latest_event_id=edit_event.event_id,
             edited_timestamp=edit_event.server_timestamp,
             thread_id_known=False,
+            original_timestamp_known=False,
         )
         synthesized_message.refresh_stream_status()
         messages_by_event_id[original_event_id] = synthesized_message

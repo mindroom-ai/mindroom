@@ -33,7 +33,6 @@ from mindroom.thread_tag_vocabulary import (
 from mindroom.thread_tags import (
     THREAD_TAGS_EVENT_TYPE,
     SetThreadTagsIfEmptyResult,
-    ThreadTagsError,
     set_thread_tags_if_empty,
 )
 from tests.conftest import test_runtime_paths
@@ -70,7 +69,7 @@ def _write_snapshot_file(
     *,
     built_at: datetime,
     tags: list[dict[str, object]],
-    version: int = 1,
+    version: int = thread_tag_vocabulary._SNAPSHOT_VERSION,
     persisted_room_id: str | None = None,
 ) -> None:
     path = _snapshot_file(runtime_paths, room_id)
@@ -249,10 +248,17 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
     [
         "not json",
         json.dumps(["wrong shape"]),
-        json.dumps({"version": 1, "room_id": _ROOM_A, "built_at": "not-a-date", "tags": []}),
         json.dumps(
             {
-                "version": 1,
+                "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
+                "room_id": _ROOM_A,
+                "built_at": "not-a-date",
+                "tags": [],
+            },
+        ),
+        json.dumps(
+            {
+                "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                 "room_id": _ROOM_A,
                 "built_at": "2026-07-12T05:00:00",
                 "tags": [],
@@ -260,7 +266,7 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
         ),
         json.dumps(
             {
-                "version": 1,
+                "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                 "room_id": _ROOM_A,
                 "built_at": "2026-07-12T05:00:00+00:00",
                 "tags": [{"tag": "bug"}],
@@ -268,7 +274,7 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
         ),
         json.dumps(
             {
-                "version": 2,
+                "version": 1,
                 "room_id": _ROOM_A,
                 "built_at": "2026-07-12T05:00:00+00:00",
                 "tags": [],
@@ -276,7 +282,7 @@ def test_load_snapshot_omits_automatic_tag_exclusions_from_model_vocabulary(tmp_
         ),
         json.dumps(
             {
-                "version": 1,
+                "version": thread_tag_vocabulary._SNAPSHOT_VERSION,
                 "room_id": _ROOM_B,
                 "built_at": "2026-07-12T05:00:00+00:00",
                 "tags": [],
@@ -445,14 +451,14 @@ async def test_maybe_rebuild_trusts_fresh_room_snapshot_on_disk(tmp_path: Path) 
         now=now,
     )
     assert refresh is not None
-    client.room_get_state.assert_not_awaited()
+    client.room_get_state.assert_awaited_once_with(_ROOM_A)
     snapshot = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
     assert snapshot is not None
     assert snapshot.tags == (_TagUsage(tag="bug", count=2),)
 
 
 @pytest.mark.asyncio
-async def test_failed_room_read_preserves_snapshot_and_backs_off(tmp_path: Path) -> None:
+async def test_failed_room_read_removes_snapshot_and_backs_off(tmp_path: Path) -> None:
     """A failed room read publishes nothing and suppresses immediate retry storms."""
     client = AsyncMock()
     client.room_get_state = AsyncMock(return_value=object())
@@ -466,19 +472,8 @@ async def test_failed_room_read_preserves_snapshot_and_backs_off(tmp_path: Path)
         tags=[{"tag": "previous", "count": 2}],
     )
 
-    with pytest.raises(ThreadTagsError):
-        await maybe_rebuild_tag_vocabulary(
-            client,
-            _ROOM_A,
-            _config(),
-            runtime_paths,
-            now=now,
-        )
-
-    snapshot = load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A)
-    assert snapshot is not None
-    assert snapshot.built_at == stale_time
-    assert snapshot.tags == (_TagUsage(tag="previous", count=2),)
+    assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, _config(), runtime_paths, now=now) is None
+    assert load_tag_vocabulary_snapshot(runtime_paths, _ROOM_A) is None
     client.room_get_state.reset_mock()
     retry_refresh = await maybe_rebuild_tag_vocabulary(
         client,
@@ -501,6 +496,77 @@ async def test_failed_room_read_preserves_snapshot_and_backs_off(tmp_path: Path)
         )
         is not None
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visibility", "timestamp"),
+    [("joined", 10), ("invited", 10), ("shared", True), ("shared", None)],
+)
+async def test_inaccessible_room_policy_clears_vocabulary(tmp_path: Path, visibility: str, timestamp: object) -> None:
+    """Even a fresh disk snapshot cannot be reused for a restricted room or a malformed policy."""
+    policy = {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": visibility}}
+    if timestamp is not None:
+        policy["origin_server_ts"] = timestamp
+    client = _client_with_room_state({_ROOM_A: [policy, _tag_state_event("$old", "hidden")]})
+    runtime_paths = _runtime_paths(tmp_path)
+    now = datetime(2026, 7, 12, 12, 0, tzinfo=UTC)
+    _write_snapshot_file(runtime_paths, _ROOM_A, built_at=now, tags=[{"tag": "hidden", "count": 1}])
+
+    assert await maybe_rebuild_tag_vocabulary(client, _ROOM_A, _config(), runtime_paths, now=now) is None
+    assert not _snapshot_file(runtime_paths, _ROOM_A).exists()
+    assert not thread_tag_vocabulary._rebuild_retry_not_before
+    client.room_get_state.assert_awaited_once_with(_ROOM_A)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_history", ["initial", "replaced", "unknown"])
+async def test_public_vocabulary_counts_tags_only_under_the_current_policy(
+    tmp_path: Path,
+    policy_history: str,
+) -> None:
+    """A relaxed room also verifies roots, including when the state has no create event."""
+    policy = {
+        "type": "m.room.history_visibility",
+        "state_key": "",
+        "origin_server_ts": 30,
+        "content": {"history_visibility": "shared"},
+    }
+    state = [
+        policy,
+        {**_tag_state_event("$new", "pre-policy-tag"), "origin_server_ts": 20},
+        {**_tag_state_event("$old", "pre-policy-root"), "origin_server_ts": 40},
+        {**_tag_state_event("$new", "current"), "origin_server_ts": 40},
+    ]
+    if policy_history != "unknown":
+        state.append({"type": "m.room.create", "state_key": "", "content": {}})
+    if policy_history == "replaced":
+        policy["unsigned"] = {"replaces_state": "$prior"}
+    client = _client_with_room_state({_ROOM_A: state})
+    client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(
+        {
+            "event_id": event_id,
+            "sender": "@owner:localhost",
+            "type": "m.room.message",
+            "origin_server_ts": 20 if event_id == "$old" else 35,
+            "content": {"msgtype": "m.text", "body": "root"},
+        },
+    )
+    snapshot = await maybe_rebuild_tag_vocabulary(
+        client,
+        _ROOM_A,
+        _config(),
+        _runtime_paths(tmp_path),
+        now=datetime(2026, 7, 12, 12, 0, tzinfo=UTC),
+    )
+
+    assert snapshot is not None
+    expected = [_TagUsage("current", 1)]
+    if policy_history == "initial":
+        expected.append(_TagUsage("pre-policy-root", 1))
+    assert snapshot.tags == tuple(expected)
+    client.room_get_state.assert_awaited_once_with(_ROOM_A)
+    assert client.room_get_event.await_count == (0 if policy_history == "initial" else 2)
 
 
 def _snapshot_with_n_tags(count: int) -> _TagVocabularySnapshot:

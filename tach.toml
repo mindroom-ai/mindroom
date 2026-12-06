@@ -4806,6 +4806,7 @@ depends_on = [
 [[modules]]
 path = "mindroom.custom_tools.thread_tags"
 depends_on = [
+    "mindroom.matrix.event_info",
     "mindroom.custom_tools.room_read_history",
     "mindroom.custom_tools.attachment_helpers",
     "mindroom.custom_tools.tool_payloads",
@@ -7223,6 +7224,7 @@ visibility = ["mindroom.custom_tools.matrix_voice_message"]
 path = "mindroom.matrix.history_visibility"
 depends_on = []
 visibility = [
+    "mindroom.thread_tag_vocabulary",
     "mindroom.custom_tools.room_read_history",
     "mindroom.matrix.thread_fork_access",
     "mindroom.orchestration.plugin_http_runtime",
@@ -8139,6 +8141,8 @@ depends_on = [
 [[modules]]
 path = "mindroom.thread_tag_vocabulary"
 depends_on = [
+    "mindroom.matrix.event_info",
+    "mindroom.matrix.history_visibility",
     "mindroom.constants",
     "mindroom.thread_tags",
     "mindroom.durable_write",
@@ -18780,6 +18784,7 @@ visibility = ["mindroom.custom_tools.code_mode", "mindroom.custom_tools.python_s
 [[modules]]
 path = "mindroom.custom_tools.react"
 depends_on = [
+    "mindroom.matrix.event_info",
     "mindroom.custom_tools.matrix_conversation_operations",
     "mindroom.custom_tools.matrix_message",
     "mindroom.custom_tools.tool_payloads",

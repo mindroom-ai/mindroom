@@ -513,9 +513,11 @@ async def get_room_threads_page_with_state(
     page_token: str | None = None,
     workflow: str | None,
     paginate: bool = True,
+    state: nio.RoomGetStateResponse | None = None,
 ) -> tuple[list[ThreadRootEvent], str | None, bool, nio.RoomGetStateResponse]:
     """Reuse the room state for mode gating and the caller's history policy."""
-    state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
+    if state is None:
+        state = await fetch_room_thread_state(client, room_id, workflow=workflow, page_token=page_token)
     standalone = room_thread_mode_from_state_events(state.events) != "room"
     if paginate:
         roots, next_token = await get_room_threads_page(
@@ -563,7 +565,7 @@ async def get_filtered_room_threads_page(
     room_id: str,
     *,
     limit: int,
-    workflow: str,
+    workflow: str | None,
     include_standalone_roots: bool,
     page_token: str | None = None,
     paginate: bool = True,
@@ -577,7 +579,14 @@ async def get_filtered_room_threads_page(
     if limit <= 0 or (match_ids is not None and not match_ids) or (resume is not None and state is None):
         return FilteredThreadPage([])
     if state is None:
-        state = _ThreadCursorState(room_id, _client_scope(client), workflow=workflow)
+        # A room may become restricted between an unfiltered native page and its continuation.
+        state = _ThreadCursorState(
+            room_id,
+            _client_scope(client),
+            workflow=workflow,
+            threads_token=page_token,
+            messages_done=page_token is not None,
+        )
     if not include_standalone_roots:
         state = replace(state, standalone=(), messages_done=True, messages_token=None)
     roots, cursor = await _read_buffered_page(

@@ -13,8 +13,9 @@ from mindroom.custom_tools.attachment_helpers import (
     resolve_requested_room_id,
     room_access_allowed,
 )
-from mindroom.custom_tools.room_read_history import read_room_history_window
+from mindroom.custom_tools.room_read_history import history_scoped_thread_id, read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
+from mindroom.matrix.event_info import origin_server_ts_from_event_source
 from mindroom.matrix.room_thread_pages import RoomThreadsPageError
 from mindroom.thread_tag_vocabulary import (
     format_tag_vocabulary_for_description,
@@ -35,9 +36,10 @@ from mindroom.thread_tags import (
 from mindroom.tool_system.authoring import Toolkit
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from mindroom.constants import RuntimePaths
+    from mindroom.custom_tools.room_read_history import RoomReadHistoryWindow
     from mindroom.tool_system.runtime_context import ToolRuntimeContext
     from mindroom.tool_system.tool_function import ToolFunction
 
@@ -84,7 +86,35 @@ async def _visible_tag_listing(
         include_untagged=include_untagged,
         state_events=response.events,
         allows_timestamp=window.allows_timestamp,
+        allows_thread_root=window.allows_event,
     )
+
+
+async def _canonical_untag_allowed(
+    context: ToolRuntimeContext,
+    room_id: str,
+    root_id: str,
+    window: RoomReadHistoryWindow,
+    state_events: Sequence[Mapping[str, object]],
+) -> bool:
+    if window.is_unrestricted:
+        return True
+    try:
+        response = await context.client.room_get_event(room_id, root_id)
+    except Exception:
+        return False
+    if isinstance(response, nio.RoomGetEventResponse):
+        return await window.allows_timestamp(origin_server_ts_from_event_source(response.event.source))
+    if isinstance(response, nio.RoomGetEventError) and response.status_code == "M_NOT_FOUND":
+        # Orphan cleanup can be authorized by visible tag state, but never by a hidden existing root.
+        for event in state_events:
+            if (
+                isinstance(event, dict)
+                and history_scoped_thread_id(event) == root_id
+                and await window.allows_timestamp(event.get("origin_server_ts"))
+            ):
+                return True
+    return False
 
 
 def _normalize_tool_tag(tag: str) -> str:
@@ -356,8 +386,36 @@ class ThreadTagsTools(Toolkit):
             assert thread_target.canonical_thread_id is not None
             target_thread_id = thread_target.canonical_thread_id
 
-        window = await read_room_history_window(context, resolved_room_id)
-        if not await window.allows_event(target_thread_id):
+        if canonical:
+            try:
+                response = await context.client.room_get_state(resolved_room_id)
+            except Exception:
+                response = None
+            state_events = response.events if isinstance(response, nio.RoomGetStateResponse) else None
+            window = (
+                None
+                if state_events is None
+                else await read_room_history_window(
+                    context,
+                    resolved_room_id,
+                    state_events=state_events,
+                )
+            )
+            visible = (
+                window is not None
+                and state_events is not None
+                and await _canonical_untag_allowed(
+                    context,
+                    resolved_room_id,
+                    target_thread_id,
+                    window,
+                    state_events,
+                )
+            )
+        else:
+            window = await read_room_history_window(context, resolved_room_id)
+            visible = await window.allows_event(target_thread_id)
+        if not visible or window is None:
             return self._payload(
                 "error",
                 action="untag",

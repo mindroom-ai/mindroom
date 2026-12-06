@@ -57,11 +57,22 @@ class RoomHistoryState:
     visibility: str
     visibility_event: Mapping[str, Any] | None
     joined_members: Mapping[str, Mapping[str, Any]]
+    create_event: Mapping[str, Any] | None = None
+
+    @property
+    def has_initial_visibility(self) -> bool:
+        """Whether state gives no indication that the current policy replaced an earlier one."""
+        if self.visibility_event is None:
+            return True
+        unsigned = self.visibility_event.get("unsigned")
+        if isinstance(unsigned, Mapping) and (unsigned.get("replaces_state") is not None or "prev_content" in unsigned):
+            return False
+        return self.create_event is not None
 
     @classmethod
     def from_events(cls, state_events: Iterable[Mapping[str, Any]]) -> RoomHistoryState:
         """Index the state once for any number of membership walks."""
-        visibility_event = None
+        create_event = visibility_event = None
         joined: dict[str, Mapping[str, Any]] = {}
         for event in state_events:
             if not isinstance(event, Mapping):
@@ -70,13 +81,15 @@ class RoomHistoryState:
             match event.get("type"):
                 case "m.room.history_visibility" if state_key == "":
                     visibility_event = event
+                case "m.room.create" if state_key == "":
+                    create_event = event
                 case "m.room.member" if isinstance(state_key, str):
                     if event["content"].get("membership") == "join":
                         joined[state_key] = event
                     else:
                         joined.pop(state_key, None)
         visibility = "shared" if visibility_event is None else visibility_event["content"].get("history_visibility")
-        return cls(visibility if isinstance(visibility, str) else "joined", visibility_event, joined)
+        return cls(visibility if isinstance(visibility, str) else "joined", visibility_event, joined, create_event)
 
     async def history_for(self, client: nio.AsyncClient, room_id: str, user_id: str) -> RoomHistory | None:
         """Read where the member's current view starts; None unless they are joined."""

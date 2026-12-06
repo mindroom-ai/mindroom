@@ -19,15 +19,18 @@ from typing import TYPE_CHECKING, cast
 from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
+import nio
+
 from mindroom.constants import tracking_dir
 from mindroom.durable_write import write_json_file_durable
 from mindroom.logging_config import get_logger
+from mindroom.matrix.event_info import origin_server_ts_from_event_source
+from mindroom.matrix.history_visibility import RoomHistoryState
 from mindroom.thread_tags import AUTOMATIC_THREAD_TAG_EXCLUSIONS, COERCED_TAG_MAX_LENGTH, list_tagged_threads
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
-
-    import nio
 
     from mindroom.config.main import Config
     from mindroom.constants import RuntimePaths
@@ -45,7 +48,8 @@ logger = get_logger(__name__)
 _VOCABULARY_DESCRIPTION_TAG_LIMIT = 20
 _REBUILD_BOUNDARY_HOUR = 0
 _VOCABULARY_DIRECTORY = "thread_tag_vocabulary"
-_SNAPSHOT_VERSION = 1
+# Earlier snapshots did not check history visibility and must not be offered after an upgrade.
+_SNAPSHOT_VERSION = 2
 _REBUILD_FAILURE_RETRY_DELAY = timedelta(minutes=5)
 _MAX_TRACKED_ROOM_SCOPES = 2048
 
@@ -225,9 +229,48 @@ def _release_rebuild_claim(scope_key: _VocabularyScopeKey, boundary: datetime) -
         _reserved_rebuild_boundaries.pop(scope_key, None)
 
 
-async def _count_tag_usage(client: nio.AsyncClient, room_id: str) -> Counter[str]:
-    """Count tag usage across threads in one room."""
-    listing = await list_tagged_threads(client, room_id)
+async def _public_room_state(client: nio.AsyncClient, room_id: str) -> nio.RoomGetStateResponse | None:
+    """Read the state needed to publish a room-wide vocabulary, failing closed on transport errors."""
+    try:
+        response = await client.room_get_state(room_id)
+    except Exception:
+        return None
+    return response if isinstance(response, nio.RoomGetStateResponse) else None
+
+
+async def _count_tag_usage(
+    client: nio.AsyncClient,
+    room_id: str,
+    state_events: Sequence[Mapping[str, object]],
+    *,
+    visibility_ts: int | None,
+    verify_roots: bool,
+) -> Counter[str]:
+    """Count only tags visible to the whole room, not to a particular membership."""
+
+    async def allows_timestamp(timestamp: object) -> bool:
+        return (
+            isinstance(timestamp, int)
+            and not isinstance(timestamp, bool)
+            and (visibility_ts is None or timestamp >= visibility_ts)
+        )
+
+    async def allows_root(root: str) -> bool:
+        try:
+            response = await client.room_get_event(room_id, root)
+        except Exception:
+            return False
+        return isinstance(response, nio.RoomGetEventResponse) and await allows_timestamp(
+            origin_server_ts_from_event_source(response.event.source),
+        )
+
+    listing = await list_tagged_threads(
+        client,
+        room_id,
+        state_events=state_events,
+        allows_timestamp=allows_timestamp if visibility_ts is not None else None,
+        allows_thread_root=allows_root if verify_roots else None,
+    )
     usage: Counter[str] = Counter()
     for state in listing.tag_state.values():
         usage.update(state.tags.keys())
@@ -287,13 +330,42 @@ async def maybe_rebuild_tag_vocabulary(
             if retry_not_before is not None and retry_not_before > now:
                 return None
 
+            response = await _public_room_state(client, room_id)
+            try:
+                state = None if response is None else RoomHistoryState.from_events(response.events)
+            except (AttributeError, KeyError, TypeError):
+                state = None
+            if response is None or state is None:
+                _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
+                _remember_boundary(_rebuild_retry_not_before, scope_key, now + _REBUILD_FAILURE_RETRY_DELAY)
+                return None
+            timestamp = origin_server_ts_from_event_source(state.visibility_event)
+            if state.visibility not in {"shared", "world_readable"} or (
+                state.visibility_event is not None and not isinstance(timestamp, int)
+            ):
+                _snapshot_path(runtime_paths, room_id).unlink(missing_ok=True)
+                _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
+                _rebuild_retry_not_before.pop(scope_key, None)
+                return None
+
             snapshot = load_tag_vocabulary_snapshot(runtime_paths, room_id)
-            if not _snapshot_is_stale(snapshot, now=now, timezone_name=config.timezone):
+            verify_roots = not state.has_initial_visibility
+            if (
+                not verify_roots
+                and not _snapshot_is_stale(snapshot, now=now, timezone_name=config.timezone)
+                and (timestamp is None or (snapshot is not None and snapshot.built_at.timestamp() * 1000 >= timestamp))
+            ):
                 _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)
                 _rebuild_retry_not_before.pop(scope_key, None)
                 return snapshot
 
-            usage = await _count_tag_usage(client, room_id)
+            usage = await _count_tag_usage(
+                client,
+                room_id,
+                response.events,
+                visibility_ts=timestamp if isinstance(timestamp, int) else None,
+                verify_roots=verify_roots,
+            )
             rebuilt = _TagVocabularySnapshot(built_at=now, tags=_ranked_tag_usage(usage))
             _write_snapshot(runtime_paths, room_id, rebuilt)
             _remember_boundary(_last_confirmed_fresh_boundaries, scope_key, boundary)

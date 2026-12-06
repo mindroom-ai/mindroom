@@ -647,12 +647,13 @@ class MatrixApiTools(Toolkit):
         )
 
     @classmethod
-    def _send_event_policy_error(
+    async def _send_event_policy_error(
         cls,
         context: ToolRuntimeContext,
         *,
         room_id: str,
         event_type: str,
+        content: dict[str, object],
     ) -> str | None:
         reserved_error = cls._reserved_event_type_error(
             action="send_event",
@@ -687,7 +688,33 @@ class MatrixApiTools(Toolkit):
                     "Use put_state instead."
                 ),
             )
+        if not await cls._relation_targets_visible(context, room_id, content):
+            return cls._error_payload(
+                action="send_event",
+                room_id=room_id,
+                event_type=event_type,
+                message="A related event is unavailable.",
+            )
         return None
+
+    @staticmethod
+    async def _relation_targets_visible(
+        context: ToolRuntimeContext,
+        room_id: str,
+        content: dict[str, object],
+    ) -> bool:
+        relates_to = content.get("m.relates_to")
+        if not isinstance(relates_to, dict):
+            return True
+        reply = relates_to.get("m.in_reply_to")
+        targets = [relates_to.get("event_id"), reply.get("event_id") if isinstance(reply, dict) else None]
+        if not any(isinstance(target, str) and target for target in targets):
+            return True
+        window = await read_room_history_window(context, room_id)
+        for target in targets:
+            if isinstance(target, str) and target and not await window.allows_event(target):
+                return False
+        return True
 
     async def _send_event(  # noqa: PLR0911
         self,
@@ -721,7 +748,12 @@ class MatrixApiTools(Toolkit):
         assert normalized_content is not None
 
         if (
-            policy_error := self._send_event_policy_error(context, room_id=room_id, event_type=normalized_event_type)
+            policy_error := await self._send_event_policy_error(
+                context,
+                room_id=room_id,
+                event_type=normalized_event_type,
+                content=normalized_content,
+            )
         ) is not None:
             return policy_error
 
@@ -1215,7 +1247,11 @@ class MatrixApiTools(Toolkit):
         if isinstance(response, nio.RoomGetEventResponse):
             raw_event = response.event.source
             window = await read_room_history_window(context, room_id)
-            if not isinstance(raw_event, dict) or not await window.allows_timestamp(raw_event.get("origin_server_ts")):
+            if (
+                not isinstance(raw_event, dict)
+                or not await window.allows_timestamp(raw_event.get("origin_server_ts"))
+                or not await window.allows_state_event(raw_event)
+            ):
                 return missing
             event_data = (
                 {**raw_event, "content": stripped}
@@ -1228,7 +1264,7 @@ class MatrixApiTools(Toolkit):
                 "room_id": room_id,
                 "event_id": normalized_event_id,
                 "found": True,
-                "event": event_data,
+                "event": await window.sanitize_event(event_data),
             }
             if "type" in raw_event:
                 payload["event_type"] = raw_event["type"]
