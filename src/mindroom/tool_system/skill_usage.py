@@ -38,7 +38,6 @@ class SkillUsage(BaseModel):
     created_by: Literal["learner"] | None = None
     created_at: AwareDatetime | None = None
     last_used_at: AwareDatetime | None = None
-    last_patched_at: AwareDatetime | None = None
 
     def last_activity_at(self) -> datetime | None:
         """Return the newest creation or use, not a background edit."""

@@ -5525,13 +5525,14 @@ The default is a dry run: it calls the model and reports proposed sizes without 
 Without `--skill`, the command considers every learner-owned skill in the selected agent's workspace; use `--force` to include skills already within their caps.
 For a private agent, pass `--requester` with the Matrix user ID that owns the workspace.
 Compaction uses `--model`, then `skill_learning.model`, then the agent's configured model, subject to the `memory` [AI policy](https://docs.mindroom.chat/configuration/#ai-policy-ai_policy).
-The model reads bounded excerpts of the skill and its text support files plus the standing context index; it may miss rules in truncated evidence.
+The model reads the skill and its text support files up to its evidence budget, along with the standing context index.
+If the preview warns that evidence was truncated, the model may have missed rules; see [the compaction flags](https://docs.mindroom.chat/cli/#skills-compact) before applying.
 
 To rewrite the skill, stop the instance or ensure nothing else is editing the workspace, then add `--apply`.
-This generates a fresh proposal, backs up the original directory under `skills/.backups/<UTC-timestamp>/<skill>/`, removes obsolete text support files, and leaves the skill's usage history unchanged.
-Binary assets stay unchanged and count toward the skill's byte and support-file caps.
-Apply refuses a skill that contains symlinks or other special files.
-To restore the original, replace the compacted directory with a copy of the printed backup.
+This generates a fresh proposal, removes obsolete text support files, and leaves the skill's usage history unchanged.
+Opaque assets stay unchanged and count toward the skill's byte and support-file caps.
+Symlinks and other special files stay in place and cannot be used as replacement paths.
+To restore the original text, copy the files from the printed backup into the existing skill directory and remove any files compaction added; the backup does not contain the whole skill.
 
 # Scheduling
 
@@ -20427,7 +20428,8 @@ Do not report or "fix" these; they are deliberate.
   A value kept for 24 hours lies unencrypted in a file of the primary, as the credential store's files do.
 - A skill review sends a bounded digest of scoped conversation evidence and an index of workspace-confined context files; it redacts credentials on a best-effort basis. Both model stages use the `memory` AI policy purpose; see [What a review sees](https://docs.mindroom.chat/skills/#what-a-review-sees).
   The check that refuses skill files holding a literal credential is a heuristic for common formats; a miss is not a vulnerability, because skills live in the agent's own workspace next to the conversation history that already held the value.
-- Operator skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy, and traverses and backs up the skill tree through no-follow descriptors.
+- Operator skill compaction sends bounded workspace skill text (also best-effort redacted) and a standing context index under the same `memory` policy, and requires `--force` to apply a rewrite based on truncated evidence.
+  Through no-follow descriptors, `--apply` backs up replaced or removed text files in `skills/.backups/<stamp>/<skill>/` and writes replacements atomically per file in place, preserving existing file modes and leaving hidden entries, opaque assets, and special entries untouched.
   It refuses to classify more than 64 MiB of active files or to apply if a full backup would exceed 64 MiB or require copying special entries such as symlinks.
   The replacement is staged in a hidden sibling before it becomes the live skill.
 - Automatic skill learning trusts the `metadata.mindroom` frontmatter flags and the provenance and usage in `skills/.usage.json` inside the workspace, which worker code can change; that only lets it make the learner edit or archive skills worker code could already change itself.
@@ -30972,6 +30974,9 @@ Existing Matrix avatars are kept unless you pass `--force`.
 ## skills compact
 
 Preview or apply a rewrite of one agent's oversized learner-owned workspace skills.
+With `--apply`, compaction backs up replaced and removed text files to `.backups/<stamp>/<skill>/` under the workspace's `skills/` directory.
+Replacement files are written atomically in place, one file at a time, preserving existing file modes and leaving hidden entries and opaque assets untouched.
+If any compaction evidence was truncated, choose a larger-context `--model` or pass `--force` to apply the rewrite anyway.
 See [Compacting learned skills](https://docs.mindroom.chat/skills/#compacting-learned-skills) for a canary run and recovery instructions.
 
 <!-- CODE:START -->
@@ -30998,8 +31003,8 @@ See [Compacting learned skills](https://docs.mindroom.chat/skills/#compacting-le
 │    --apply          --dry-run          Back up and write changes instead of            │
 │                                        previewing.                                     │
 │                                        [default: dry-run]                              │
-│    --force                             Include learner-owned skills that are within    │
-│                                        their caps.                                     │
+│    --force                             Include skills within their caps and allow      │
+│                                        applying with truncated evidence.               │
 │    --diff                              Show the unified SKILL.md diff.                 │
 │    --requester                   TEXT  Workspace owner's Matrix ID for a private       │
 │                                        agent.                                          │

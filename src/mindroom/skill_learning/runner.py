@@ -118,43 +118,6 @@ def _qualified_transcript(
     return build_session_digest(runs, summary=summary, is_human_sender=is_human_sender)
 
 
-def _shared_review_inputs(config: Config) -> tuple[object, ...]:
-    """Config used by review providers, model selection, prompts, skill catalog and requester scoping."""
-    return (
-        config.ai_policy,
-        config.models,
-        config.room_models,
-        config.defaults,
-        config.plugins,
-        config.debug,
-        config.budgets,
-        # The account roster affects whether historical messages count as human.
-        config.bot_accounts,
-        config.mindroom_user,
-        config.agents.keys(),
-        config.teams.keys(),
-        config.get_prompt("SKILL_REVIEW_PROMPT"),
-        config.get_prompt("SKILL_TRIAGE_PROMPT"),
-        config.get_prompt("CODEX_DEFAULT_INSTRUCTIONS"),
-        config.get_prompt("INLINE_MEDIA_FALLBACK_PROMPT"),
-    )
-
-
-def _agent_review_inputs(config: Config, name: str) -> tuple[object, ...] | None:
-    """Agent inputs used by the reviewer, standing context, catalog, workspace and provider policy."""
-    if (agent := config.agents.get(name)) is None:
-        return None
-    return (
-        agent.skill_learning,
-        agent.allow_ai_tags,
-        agent.model,
-        agent.private,
-        agent.context_files,
-        agent.worker_scope,
-        agent.skills,
-    )
-
-
 def _review_log_context(scope: _ReviewScope, correlation_id: str) -> dict[str, str]:
     """Return the log fields of the reviewed conversation and the response that made it due."""
     identity = scope.identity
@@ -300,17 +263,9 @@ class SkillReviewRunner:
             self._fenced_agents.difference_update(agents)
 
     async def on_config_reload(self, previous_config: Config, new_config: Config) -> None:
-        """Invalidate and drain the work that relied on inputs changed by config publication."""
+        """Invalidate and drain all work using the previous configuration."""
         if self._lifetimes:
-            shared_changed = _shared_review_inputs(previous_config) != _shared_review_inputs(new_config)
-            affected = {
-                name
-                for name in self._lifetimes
-                if shared_changed
-                or _agent_review_inputs(previous_config, name) != _agent_review_inputs(new_config, name)
-            }
-            if affected:
-                await self._invalidate(affected)
+            await self._invalidate(set(self._lifetimes))
         # A bot restart retires in-flight work, not its evidence. Only drop scopes no longer in this config.
         retired = previous_config.agents.keys() - new_config.agents.keys()
         for name in previous_config.agents.keys() & new_config.agents.keys():
@@ -374,10 +329,21 @@ class SkillReviewRunner:
             if not evidence.signals():
                 self._remember(key, P3Evidence(error_count=evidence.error_count, recovery=evidence.recovery))
             return
-        _store_recent(self._last_attempt_at, key, time.monotonic())
+        previous_attempt = self._last_attempt_at.get(key)
+        attempt_at = time.monotonic()
+        _store_recent(self._last_attempt_at, key, attempt_at)
+        progress = ReviewProgress()
         log_context = _review_log_context(scope, correlation_id)
-        with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
-            await self._run_review(config, scope, transcript, lifetime)
+        try:
+            with bound_log_context(**log_context), bind_llm_request_log_context(**log_context):
+                await self._run_review(config, scope, transcript, lifetime, progress)
+        except asyncio.CancelledError:
+            if not progress.changes and self._last_attempt_at.get(key) == attempt_at:
+                if previous_attempt is None:
+                    self._last_attempt_at.pop(key, None)
+                else:
+                    self._last_attempt_at[key] = previous_attempt
+            raise
         # A later chat skill_manage call may have moved this watermark while the review ran.
         if self._is_current(scope.agent, lifetime) and self._watermarks.get(key) == after_run_id:
             _store_recent(self._watermarks, key, run_id)
@@ -388,9 +354,9 @@ class SkillReviewRunner:
         scope: _ReviewScope,
         transcript: str,
         lifetime: object,
+        progress: ReviewProgress,
     ) -> None:
         settings = config.agents[scope.agent].skill_learning
-        progress = ReviewProgress()
         try:
             skills_root = await asyncio.to_thread(_skills_root, config, self.runtime_paths, scope)
             # Archival moves whole skill directories, so a chat skill_manage call waits instead of writing into one.

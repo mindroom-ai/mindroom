@@ -15935,7 +15935,6 @@ depends_on = [
 ]
 visibility = [
     "mindroom.custom_tools.skill_manage",
-    "mindroom.skill_learning.compact",
     "mindroom.skill_learning.reviewer",
     "mindroom.skill_learning.runner",
 ]
@@ -15955,7 +15954,6 @@ depends_on = [
     "mindroom.redaction",
     "mindroom.runtime_resolution",
     "mindroom.skill_learning.library",
-    "mindroom.skill_learning.tools",
     "mindroom.skill_learning.transcript",
     "mindroom.tool_system.skill_usage",
     "mindroom.tool_system.skills",

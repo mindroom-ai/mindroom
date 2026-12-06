@@ -281,7 +281,6 @@ def write_skill_file(
             _save_history(root_fd, name, relative_path, current.content)
         with open_directory_within_root(skill_fd, directory, create=True) as support_fd:
             _write_keeping_mode(support_fd, filename, content)
-        _record_patch(root_fd, name)
 
 
 def remove_skill_file(
@@ -306,7 +305,6 @@ def remove_skill_file(
         _save_history(root_fd, name, relative_path, current.content)
         with open_directory_within_root(skill_fd, directory) as support_fd:
             os.unlink(filename, dir_fd=support_fd)
-        _record_patch(root_fd, name)
 
 
 def _require_writable(
@@ -348,14 +346,6 @@ def _write_keeping_mode(directory_fd: int, filename: str, content: str) -> None:
         filename,
         content.encode(),
         file_mode=NEW_SKILL_FILE_MODE if file_mode is None else file_mode,
-    )
-
-
-def _record_patch(root_fd: int, name: str) -> None:
-    now = datetime.now(UTC)
-    update_skill_usages(
-        root_fd,
-        {name: lambda usage: usage.model_copy(update={"last_patched_at": now})},
     )
 
 

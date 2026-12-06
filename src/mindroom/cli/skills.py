@@ -20,7 +20,11 @@ def _compact(
     skill: list[str] | None = typer.Option(None, "--skill", "-s", help="Repeat to select skills by name."),  # noqa: B008
     model: str | None = typer.Option(None, "--model", help="Override the compaction model alias."),
     apply: bool = typer.Option(False, "--apply/--dry-run", help="Back up and write changes instead of previewing."),
-    force: bool = typer.Option(False, "--force", help="Include learner-owned skills that are within their caps."),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Include skills within their caps and allow applying with truncated evidence.",
+    ),
     diff: bool = typer.Option(False, "--diff", help="Show the unified SKILL.md diff."),
     requester: str | None = typer.Option(None, "--requester", help="Workspace owner's Matrix ID for a private agent."),
     config_path: Path | None = typer.Option(None, "--config", "-c", help="Select the MindRoom config file."),  # noqa: B008
@@ -69,6 +73,8 @@ def _compact(
                 f" | total {before.total_bytes:,} → {after.total_bytes:,} bytes"
                 f" | support files {before.support_files} → {after.support_files}"
             )
+        if result.truncated:
+            detail += " | WARNING: Compaction evidence truncated."
         typer.echo(f"{detail} — {message}" if (message := result.error or result.summary) else detail)
         if result.backup_path is not None:
             typer.echo(f"  Backup: {result.backup_path}")

@@ -748,20 +748,16 @@ def test_archive_moves_only_inactive_learned_skills(tmp_path: Path) -> None:
     library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
     _write_skill(root, "adopted", LEARNED.replace("deploy-checks", "adopted"))
     _write_skill(root, "handwritten", HANDWRITTEN)
+    # Older usage files may still contain patch telemetry; loading ignores it.
+    usage_path = root / ".usage.json"
+    usage = json.loads(usage_path.read_text())
+    usage["deploy-checks"].update(
+        created_at=(now - timedelta(days=45)).isoformat(),
+        last_used_at=(now - timedelta(days=40)).isoformat(),
+        last_patched_at=now.isoformat(),
+    )
+    usage_path.write_text(json.dumps(usage))
     with open_skills_root(root) as root_fd:
-        update_skill_usages(
-            root_fd,
-            {
-                "deploy-checks": lambda usage: usage.model_copy(
-                    update={
-                        "created_at": now - timedelta(days=45),
-                        "last_used_at": now - timedelta(days=40),
-                        "last_patched_at": now,
-                    },
-                ),
-            },
-        )
-
         activity = load_skill_usage(root_fd)["deploy-checks"].last_activity_at()
         assert activity == now - timedelta(days=40)
 
@@ -2295,34 +2291,6 @@ def test_learning_agents_offer_skill_manage(tmp_path: Path) -> None:
     assert "skill_manage" not in offered()
 
 
-def _review_reload_config(config: Config, change: str) -> Config:  # noqa: C901 - one arm per tested input
-    incoming = config.model_copy(deep=True)
-    match change:
-        case "disable":
-            incoming.agents["mind"].skill_learning.enabled = False
-        case "remove":
-            del incoming.agents["mind"]
-        case "agent-zone":
-            incoming.agents["mind"].allow_ai_tags = []
-        case "policy":
-            incoming.ai_policy = AIPolicyConfig(default="any", purposes={"memory": []})
-        case "model":
-            incoming.models["default"].id = "updated-model"
-        case "agent-private":
-            incoming.agents["mind"].private = AgentPrivateConfig(per="user")
-        case "inherited-agent-model":
-            incoming.agents["mind"].model = "alternative"
-        case "context-files":
-            incoming.agents["mind"].context_files = ["UPDATED.md"]
-        case "room-models":
-            incoming.room_models = {"!room:example.test": "alternative"}
-        case "defaults":
-            incoming.defaults.worker_scope = "user"
-        case "prompt":
-            incoming.prompts["SKILL_REVIEW_PROMPT"] = "Review only durable findings."
-    return incoming
-
-
 @pytest.mark.asyncio
 async def test_correction_during_cooldown_survives_notify_reload(
     tmp_path: Path,
@@ -2366,15 +2334,15 @@ async def test_correction_during_cooldown_survives_notify_reload(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload_while_running", [False, True])
-async def test_cancelled_review_leaves_its_evidence_for_the_next_turn(
+@pytest.mark.parametrize("while_running", [False, True])
+async def test_superseded_review_retries_its_evidence_without_cooldown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    reload_while_running: bool,
+    while_running: bool,
 ) -> None:
-    """Cancellation before the first await or during a review retains its unreviewed evidence."""
+    """A new message cancels the old review; its follow-up carries the evidence without waiting 30 minutes."""
     config, paths = _learner(tmp_path)
-    config.agents["mind"].skill_learning.cooldown_seconds = 0
+    config.agents["mind"].skill_learning.cooldown_seconds = 1_800
     _seed(config, paths, _correction("r1"), _run("r2", Message(role="user", content="Thanks")))
     started = asyncio.Event()
 
@@ -2382,22 +2350,17 @@ async def test_cancelled_review_leaves_its_evidence_for_the_next_turn(
         started.set()
         await asyncio.Future()
 
-    review = AsyncMock(side_effect=block_first_review if reload_while_running else None)
+    review = AsyncMock(side_effect=block_first_review if while_running else None)
     monkeypatch.setattr(runner_module, "review_conversation", review)
     runner = _runner(paths)
     task = await _finish_turn(runner, config)
     assert task is not None
-    if reload_while_running:
+    if while_running:
         await asyncio.wait_for(started.wait(), timeout=5)
-        incoming = config.model_copy(deep=True)
-        incoming.agents["mind"].skill_learning.notify = False
-        await runner.on_config_reload(config, incoming)
-        config = incoming
-    else:
-        runner.cancel(config, agent_name="mind", session_id="session", identity=None)
+    runner.cancel(config, agent_name="mind", session_id="session", identity=None)
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert review.await_count == int(reload_while_running)
+    assert review.await_count == int(while_running)
     review.reset_mock(side_effect=True)
     assert not runner._watermarks
 
@@ -2406,46 +2369,30 @@ async def test_cancelled_review_leaves_its_evidence_for_the_next_turn(
     assert next_review is not None
     await next_review
     review.assert_awaited_once()
+    assert "Always use the canary mode." in review.await_args.kwargs["transcript"]
     assert runner._watermarks == {"mind:session": "r2"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "change",
-    [
-        "disable",
-        "remove",
-        "agent-zone",
-        "agent-private",
-        "inherited-agent-model",
-        "context-files",
-        "policy",
-        "model",
-        "room-models",
-        "defaults",
-        "prompt",
-    ],
-)
-async def test_reload_invalidates_and_drains_affected_reviews_only(
+@pytest.mark.parametrize("change", ["unrelated", "remove", "agent-private"])
+async def test_reload_cancels_and_drains_all_reviews_but_retains_surviving_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
-    """Reload waits for cancelled reviews to unwind and mutes their notices, but leaves unaffected edits alone."""
+    """Any reload waits for every review to unwind; only retired scopes lose their evidence and cooldowns."""
     config, paths = _learner(tmp_path)
     config.agents["other"] = config.agents["mind"].model_copy(deep=True)
-    config.models["alternative"] = config.models["default"].model_copy(update={"id": "alternative"})
     agents = ("mind", "other")
     started = {name: asyncio.Event() for name in agents}
     cancelled = {name: asyncio.Event() for name in agents}
-    release = {name: asyncio.Event() for name in agents}
     drain = asyncio.Event()
 
     async def review(*, agent_name: str, progress: ReviewProgress, **_kwargs: object) -> None:
         progress.changes[agent_name] = "created"
         started[agent_name].set()
         try:
-            await release[agent_name].wait()
+            await asyncio.Future()
         except asyncio.CancelledError:
             cancelled[agent_name].set()
             await drain.wait()
@@ -2455,34 +2402,36 @@ async def test_reload_invalidates_and_drains_affected_reviews_only(
     monkeypatch.setattr(runner_module, "review_conversation", review)
     monkeypatch.setattr(runner_module, "send_message_result", send)
     runner = _runner(paths, object())
-    tasks: dict[str, asyncio.Task[None]] = {}
+    tasks = []
     for name in agents:
         _seed(config, paths, _correction("r1"), identity=ALICE, agent_name=name)
         task = await _finish_turn(runner, config, identity=ALICE, agent_name=name)
         assert task is not None
-        tasks[name] = task
+        tasks.append(task)
         await asyncio.wait_for(started[name].wait(), timeout=5)
-    incoming = _review_reload_config(config, change)
 
-    affected = agents if change in {"remove", "policy", "model", "room-models", "defaults", "prompt"} else ("mind",)
+    incoming = config.model_copy(deep=True)
+    if change == "remove":
+        del incoming.agents["mind"]
+    elif change == "agent-private":
+        incoming.agents["mind"].private = AgentPrivateConfig(per="user")
+    else:
+        incoming.agents["mind"].display_name = "Updated Mind"
     reload = asyncio.create_task(runner.on_config_reload(config, incoming))
     try:
-        for name in affected:
+        for name in agents:
             await asyncio.wait_for(cancelled[name].wait(), timeout=5)
         assert not reload.done()
     finally:
         drain.set()
         await reload
-    assert all(tasks[name].cancelled() for name in affected)
+
+    assert all(task.cancelled() for task in tasks)
+    surviving = {"mind:session", "other:session"} if change == "unrelated" else {"other:session"}
+    assert set(runner._pending) == set(runner._last_attempt_at) == surviving
+    assert all(evidence.signals() for evidence in runner._pending.values())
     assert not runner._watermarks
     send.assert_not_awaited()
-    if "other" not in affected:
-        assert not tasks["other"].done()
-        release["other"].set()
-        await asyncio.wait_for(tasks["other"], timeout=5)
-        assert await wait_for_background_tasks(5)
-        send.assert_awaited_once()
-        assert runner._watermarks == {"other:session": "r1"}
 
 
 @pytest.mark.asyncio
@@ -2555,6 +2504,7 @@ async def test_a_review_a_new_response_stops_after_its_writes_still_posts_its_no
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10)
         assert await wait_for_background_tasks(10)
     assert task.cancelled()
+    assert runner._last_attempt_at == attempted_at
     assert runner._watermarks == {"mind:session": "r0"}
     assert send.await_args.args[2]["body"] == "💾 Skill review: created `deploy-checks`"
 
@@ -2588,7 +2538,7 @@ async def test_a_response_starting_while_the_notice_is_sent_never_stops_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["notify-disabled", "bot-fenced", "shutdown"])
+@pytest.mark.parametrize("reason", ["unrelated-reload", "bot-fenced", "shutdown"])
 async def test_invalidation_drains_earned_notices_before_they_send(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2630,7 +2580,7 @@ async def test_invalidation_drains_earned_notices_before_they_send(
                 assert await _finish_turn(runner, config, identity=ALICE) is None
         else:
             incoming = config.model_copy(deep=True)
-            incoming.agents["mind"].skill_learning.notify = False
+            incoming.agents["mind"].display_name = "Updated Mind"
             await runner.on_config_reload(config, incoming)
 
     invalidation = asyncio.create_task(invalidate())
@@ -2701,10 +2651,10 @@ async def test_a_review_runs_in_a_fresh_context(tmp_path: Path, monkeypatch: pyt
 def test_a_usage_write_that_fails_never_fails_the_skill_change(tmp_path: Path) -> None:
     """Telemetry is bookkeeping for a change that already landed, so a failed write is only logged."""
     root = tmp_path / "skills"
-    library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
-    with patch("mindroom.tool_system.skill_usage.atomic_write_bytes_at", side_effect=OSError("disk full")):
-        library.write_skill_file(root, "deploy-checks", "references/a.md", "A.", expected_digest=None, learner=False)
-    assert (root / "deploy-checks/references/a.md").read_text() == "A."
+    with patch("mindroom.tool_system.skill_usage.atomic_write_bytes_at", side_effect=OSError("disk full")) as write:
+        library.create_skill(root, "deploy-checks", LEARNED, reserved_names=frozenset(), learner=True)
+    write.assert_called_once()
+    assert (root / "deploy-checks/SKILL.md").read_text() == LEARNED
 
 
 @pytest.mark.asyncio

@@ -17,10 +17,6 @@ __all__ = ["SkillTree", "inventory_skill_tree"]
 _MAX_TREE_ENTRIES = 4096
 
 
-def _hidden(path: str) -> bool:
-    return any(part.startswith(".") for part in path.split("/"))
-
-
 @dataclass(frozen=True)
 class SkillTree:
     """A bounded inventory, with active regular files counted regardless of their encoding."""
@@ -28,7 +24,6 @@ class SkillTree:
     entries: dict[str, os.stat_result]
     active_files: dict[str, os.stat_result]
     protected: frozenset[str]
-    special: frozenset[str]
 
     @property
     def support_files(self) -> int:
@@ -70,9 +65,11 @@ def _is_text(skill_fd: int, path: str, size: int) -> bool:
     return True
 
 
-def inventory_skill_tree(skill_fd: int, *, include_hidden: bool = False) -> SkillTree:
-    """Scan a pinned directory without following links; include hidden subtrees only when copying a skill."""
+def inventory_skill_tree(skill_fd: int) -> SkillTree:
+    """Scan visible entries in a pinned directory without following links."""
     entries: dict[str, os.stat_result] = {}
+    active_files: dict[str, os.stat_result] = {}
+    protected: set[str] = set()
     scanned = 0
     pending = [""]
     while pending:
@@ -86,17 +83,14 @@ def inventory_skill_tree(skill_fd: int, *, include_hidden: bool = False) -> Skil
                 if scanned > _MAX_TREE_ENTRIES:
                     msg = f"Skill tree has too many entries to verify its budget. {PRUNE_GUIDANCE}"
                     raise SkillEditError(msg)
-                if not include_hidden and entry.name.startswith("."):
+                if entry.name.startswith("."):
                     continue
                 path = f"{parent}/{entry.name}" if parent else entry.name
                 status = entries[path] = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(status.st_mode):
                     pending.append(path)
-    special = frozenset(
-        path for path, entry in entries.items() if not (stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode))
-    )
-    protected = special | {path for path in entries if _hidden(path)}
-    active_files = {
-        path: entry for path, entry in entries.items() if path not in protected and stat.S_ISREG(entry.st_mode)
-    }
-    return SkillTree(entries, active_files, protected, special)
+                elif stat.S_ISREG(status.st_mode):
+                    active_files[path] = status
+                else:
+                    protected.add(path)
+    return SkillTree(entries, active_files, frozenset(protected))

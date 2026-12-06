@@ -1208,6 +1208,9 @@ Existing Matrix avatars are kept unless you pass `--force`.
 ## skills compact
 
 Preview or apply a rewrite of one agent's oversized learner-owned workspace skills.
+With `--apply`, compaction backs up replaced and removed text files to `.backups/<stamp>/<skill>/` under the workspace's `skills/` directory.
+Replacement files are written atomically in place, one file at a time, preserving existing file modes and leaving hidden entries and opaque assets untouched.
+If any compaction evidence was truncated, choose a larger-context `--model` or pass `--force` to apply the rewrite anyway.
 See [Compacting learned skills](skills.md#compacting-learned-skills) for a canary run and recovery instructions.
 
 <!-- CODE:START -->
@@ -1234,8 +1237,8 @@ See [Compacting learned skills](skills.md#compacting-learned-skills) for a canar
 │    --apply          --dry-run          Back up and write changes instead of            │
 │                                        previewing.                                     │
 │                                        [default: dry-run]                              │
-│    --force                             Include learner-owned skills that are within    │
-│                                        their caps.                                     │
+│    --force                             Include skills within their caps and allow      │
+│                                        applying with truncated evidence.               │
 │    --diff                              Show the unified SKILL.md diff.                 │
 │    --requester                   TEXT  Workspace owner's Matrix ID for a private       │
 │                                        agent.                                          │
