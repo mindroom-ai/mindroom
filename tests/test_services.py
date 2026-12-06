@@ -1202,6 +1202,10 @@ def test_service_install_refuses_replacement_without_persistable_dashboard_key(
     error: str,
 ) -> None:
     """A shell-only auth setting through .env cannot conceal a missing service dashboard key."""
+    # Exercise the dashboard key check, not the attempt to save an unrelated provider key to .env.
+    for env_key in (*PROVIDER_ENV_KEYS.values(), COPILOT_GITHUB_TOKEN_ENV):
+        monkeypatch.delenv(env_key, raising=False)
+        monkeypatch.delenv(f"{env_key}_FILE", raising=False)
     runtime_paths = _shell_runtime(tmp_path)
     content = f"{name}=${{SHELL_ONLY_AUTH}}\n"
     runtime_paths.env_path.write_text(content, encoding="utf-8")
