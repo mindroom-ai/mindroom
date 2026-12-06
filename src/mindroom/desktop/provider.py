@@ -306,7 +306,7 @@ class DesktopProvider(Protocol):
         allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
-        """Scroll natively on an AX element or at normalized app coordinates after revalidating state."""
+        """Wheel-scroll at an element or app coordinates; use AXScrollToVisible for an element without a direction."""
         ...
 
     def select_text(
@@ -695,7 +695,7 @@ class PyAutoGuiDesktopProvider:
         pages: int,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
-        """Try native AX page scrolling first, falling back to wheel input at the element's center."""
+        """Send wheel input at the center of the validated scroll bounds."""
         clicks = _scroll_clicks(direction, pages)
         target = self._accessibility.scroll_element(
             app_id,
@@ -705,8 +705,6 @@ class PyAutoGuiDesktopProvider:
             pages,
             is_interrupted=is_interrupted,
         )
-        if target is None:
-            return
         if target.element.bounds is None:
             msg = f"Accessibility element {element_index} has no scrollable screen bounds."
             error = AccessibilityScrollPartialError if target.ax_scroll_sent else DesktopProviderError
@@ -882,7 +880,7 @@ class PyAutoGuiDesktopProvider:
         allow_window_fallback: bool = False,
         is_interrupted: Callable[[], bool] | None = None,
     ) -> None:
-        """Scroll natively on an AX element or a bounded amount at normalized app coordinates."""
+        """Wheel-scroll at an element or app coordinates; use AXScrollToVisible for an element without a direction."""
         if element_index is not None:
             if x is not None or y is not None:
                 msg = "scroll cannot combine element_index with x or y coordinates."

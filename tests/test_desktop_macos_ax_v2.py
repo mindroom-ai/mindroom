@@ -647,7 +647,7 @@ def test_snapshot_never_exposes_pressable_menu_bar_refs_and_guards_ax_value_type
 
 
 # ---------------------------------------------------------------------------
-# 3. Click count, modifiers, AXScrollToVisible, native scroll, select_text
+# 3. Click count, modifiers, AXScrollToVisible, wheel scrolling, select_text
 # ---------------------------------------------------------------------------
 
 
@@ -937,38 +937,22 @@ async def test_scroll_to_visible_reports_partial_when_fresh_bounds_are_unusable(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("action", "pages_sent"),
-    [("scroll_element", 0), ("scroll_element", 1), ("perform_action", 0)],
-)
-async def test_standalone_ax_dispatch_honors_escape_and_reports_progress(
+@pytest.mark.parametrize("action", ["scroll_element", "perform_action"])
+async def test_standalone_ax_dispatch_honors_escape_during_traversal(
     ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
     monkeypatch: pytest.MonkeyPatch,
     action: str,
-    pages_sent: int,
 ) -> None:
-    """Report standalone native scroll progress, and never dispatch AXPress after Esc during traversal."""
+    """Esc during traversal leaves the action unsent and the observation usable."""
     bridge, backend, services = ax_receipt_bridge
-    native_page = ("button", "AXScrollDownByPage")
-    if action == "scroll_element":
-        services.actions["button"] = UserList([native_page[1]])
     state = backend.get_app_state(APP_ID)
-    if pages_sent:
-        services.action_hooks[native_page] = bridge._user_interrupted_event.set
-    else:
-        read = services.AXUIElementCopyMultipleAttributeValues
+    read = services.AXUIElementCopyMultipleAttributeValues
 
-        def interrupt_during_traversal(
-            ref: object,
-            attrs: list[str],
-            options: int,
-            unused: object,
-        ) -> tuple[int, list[object]]:
-            bridge._user_interrupted_event.set()
-            return read(ref, attrs, options, unused)
+    def read_and_interrupt(ref: object, attrs: list[str], options: int, unused: object) -> tuple[int, list[object]]:
+        bridge._user_interrupted_event.set()
+        return read(ref, attrs, options, unused)
 
-        monkeypatch.setattr(services, "AXUIElementCopyMultipleAttributeValues", interrupt_during_traversal)
-
+    monkeypatch.setattr(services, "AXUIElementCopyMultipleAttributeValues", read_and_interrupt)
     args = {"direction": "down", "pages": 2} if action == "scroll_element" else {"action_name": "AXPress"}
     command = _command(action, parameters={"app": APP_ID, "state_id": state.state_id, "element_index": 1, **args})
     key = controller_journal_key(bridge.policy.controller)
@@ -979,9 +963,9 @@ async def test_standalone_ax_dispatch_honors_escape_and_reports_progress(
     assert isinstance(receipt, DesktopResponse)
     assert not receipt.ok
     assert receipt.result["interrupted_by_user"] is True
-    assert receipt.result["action_outcome"] == ("partial" if pages_sent else "not_sent")
-    assert services.performed_actions == [native_page] * pages_sent
-    assert (bridge._observations.previous_state(APP_ID, window_id=state.window_id) is None) == bool(pages_sent)
+    assert receipt.result["action_outcome"] == "not_sent"
+    assert not services.performed_actions
+    assert bridge._observations.previous_state(APP_ID, window_id=state.window_id) is not None
 
 
 @pytest.mark.parametrize("phase", ["traversal_sheet", "traversal_popover", "press_opens_sheet"])
@@ -1061,89 +1045,240 @@ def test_sheet_dismissal_refuses_text_actions_before_focus_changes(action: str) 
     assert services.focused_element is None
 
 
-def test_native_scroll_checks_for_a_sheet_between_pages() -> None:
-    """Only the first page is delivered if that page causes a sheet to appear."""
+def test_scroll_element_refuses_sheet_appearing_during_traversal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A sheet appearing after window validation prevents returning a wheel target."""
     backend, services, _ = _batched_backend()
     services.actions["button"] = UserList(["AXScrollDownByPage"])
     state = backend.get_app_state(APP_ID)
-    services.action_hooks["button", "AXScrollDownByPage"] = lambda: services.attributes["window-1"].update(
-        sheets=["modal"],
-    )
-    with pytest.raises(AccessibilityError, match=r"blocking sheet.*may be partial"):
+    read = services.AXUIElementCopyMultipleAttributeValues
+
+    def read_during_walk(ref: object, attrs: list[str], options: int, unused: object) -> tuple[int, list[object]]:
+        if ref == "button":
+            services.attributes["window-1"]["sheets"] = ["modal"]
+        return read(ref, attrs, options, unused)
+
+    monkeypatch.setattr(services, "AXUIElementCopyMultipleAttributeValues", read_during_walk)
+    with pytest.raises(AccessibilityBlockingSheetError, match=r"blocking sheet.*No input"):
         backend.scroll_element(APP_ID, state.state_id, 1, "down", 2)
-    assert services.performed_actions == [("button", "AXScrollDownByPage")]
+    assert not services.performed_actions
 
 
-def test_native_ax_scroll_by_page_and_scroll_to_visible_with_wheel_fallback(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("name", "scroll_x", "child_y", "child_height", "wheel_bounds"),
+    [
+        pytest.param("Feed", 20, 80, 40, DesktopRect(20, 40, 600, 400), id="scroll-area"),
+        pytest.param("Feed", -400, 80, 40, DesktopRect(10, 40, 190, 400), id="scroll-area-overhang"),
+        pytest.param("Notes", 20, 80, 40, DesktopRect(40, 80, 500, 40), id="visible-child"),
+        pytest.param("Notes", 20, 80, 900, DesktopRect(40, 80, 500, 360), id="center-in-window"),
+        pytest.param("Notes", 20, 80, 1600, DesktopRect(40, 80, 500, 360), id="center-outside-window"),
+        pytest.param("Notes", 20, 900, 40, DesktopRect(20, 40, 600, 400), id="offscreen-child"),
+    ],
+)
+def test_scroll_element_wheel_bounds(
+    name: str,
+    scroll_x: int,
+    child_y: int,
+    child_height: int,
+    wheel_bounds: DesktopRect,
 ) -> None:
-    """scroll_element prefers AXScroll*ByPage on the element or ancestor AXScrollArea before CGEvent wheel fallback."""
-    monkeypatch.setattr("mindroom.desktop.accessibility.time.sleep", lambda _seconds: None)
+    """Target the visible scroll viewport, regardless of advertised AX page actions."""
     backend, services, _ = _batched_backend()
-    services.app_attribute_errors["AXManualAccessibility"] = -25205
     services.attributes["window-1"]["children"] = UserList(["scroller"])
     services.attributes["scroller"] = {
         "role": "AXScrollArea",
         "title": "Feed",
         "enabled": True,
-        "position": SimpleNamespace(x=20, y=40),
+        "position": SimpleNamespace(x=scroll_x, y=40),
         "size": SimpleNamespace(width=600, height=400),
         "children": UserList(["child-item"]),
     }
     services.actions["scroller"] = UserList(["AXScrollDownByPage", "AXScrollUpByPage"])
     services.attributes["child-item"] = {
-        "role": "AXRow",
-        "title": "Post 1",
+        "role": "AXTextArea",
+        "title": "Notes",
         "enabled": True,
-        "position": SimpleNamespace(x=40, y=80),
-        "size": SimpleNamespace(width=500, height=40),
+        "position": SimpleNamespace(x=40, y=child_y),
+        "size": SimpleNamespace(width=500, height=child_height),
     }
-    services.actions["child-item"] = UserList(["AXScrollToVisible"])
+    state = backend.get_app_state(APP_ID)
+    element = next(el for el in state.elements if el.name == name)
+    for direction in ("down", "up"):
+        target = backend.scroll_element(APP_ID, state.state_id, element.index, direction, 2)
+        assert target is not None
+        assert target.element == replace(element, bounds=wheel_bounds)
+        assert target.process_id == 42
+        assert target.window == state.window
+        assert not target.ax_scroll_sent
+    assert not services.performed_actions
 
-    state = backend.get_app_state("com.example.Editor")
-    child_el = next(el for el in state.elements if el.name == "Post 1")
 
-    # Child inherits ancestor AXScrollArea's AXScrollDownByPage -> runs natively 2 times, returns None (no wheel).
-    assert backend.scroll_element("com.example.Editor", state.state_id, child_el.index, "down", 2) is None
-    assert services.performed_actions == [("scroller", "AXScrollDownByPage"), ("scroller", "AXScrollDownByPage")]
+@pytest.fixture
+def nested_scroll_backend() -> tuple[_MacAccessibilityBackend, _BatchedMacServices]:
+    """Build an inner viewport extending below its enclosing viewport."""
+    backend, services, _ = _batched_backend()
+    services.attributes["window-1"]["children"] = ["outer"]
+    services.attributes.update(
+        outer={
+            "role": "AXScrollArea",
+            "position": SimpleNamespace(x=20, y=100),
+            "size": SimpleNamespace(width=600, height=350),
+            "children": ["inner"],
+        },
+        inner={
+            "role": "AXScrollArea",
+            "title": "Inner",
+            "position": SimpleNamespace(x=40, y=400),
+            "size": SimpleNamespace(width=200, height=200),
+            "children": ["document"],
+        },
+        document={"role": "AXTextArea", "title": "Document"},
+    )
+    return backend, services
 
-    # AXScrollToVisible direct call succeeds.
-    services.performed_actions.clear()
-    backend.scroll_to_visible("com.example.Editor", state.state_id, child_el.index)
-    assert services.performed_actions == [("child-item", "AXScrollToVisible")]
 
-    # When AXScrollUpByPage returns kAXErrorActionUnsupported (-25206), returns fallback target for wheel scroll.
-    services.performed_actions.clear()
-    services.action_errors[("scroller", "AXScrollUpByPage")] = -25206
-    fallback = backend.scroll_element("com.example.Editor", state.state_id, child_el.index, "up", 1)
-    assert fallback is not None
-    assert fallback.element.name == "Post 1"
+@pytest.mark.parametrize(
+    ("name", "inner_y", "document_y", "document_height", "wheel_bounds"),
+    [
+        pytest.param("Inner", 400, 400, 50, DesktopRect(40, 400, 200, 50), id="inner"),
+        pytest.param("Document", 400, 400, 50, DesktopRect(40, 400, 200, 50), id="visible-child"),
+        pytest.param("Document", 400, 400, 1600, DesktopRect(40, 400, 200, 50), id="tall-child"),
+        pytest.param("Document", 400, 475, 40, DesktopRect(40, 400, 200, 50), id="offscreen-child"),
+        pytest.param("Inner", 450, 450, 50, None, id="hidden-inner"),
+        pytest.param("Document", 450, 450, 50, None, id="hidden-inner-child"),
+    ],
+)
+def test_scroll_element_clips_nested_viewports(
+    nested_scroll_backend: tuple[_MacAccessibilityBackend, _BatchedMacServices],
+    name: str,
+    inner_y: int,
+    document_y: int,
+    document_height: int,
+    wheel_bounds: DesktopRect | None,
+) -> None:
+    """Keep the wheel point inside every ancestor viewport or leave it unset."""
+    backend, services = nested_scroll_backend
+    services.attributes["inner"]["position"] = SimpleNamespace(x=40, y=inner_y)
+    services.attributes["document"].update(
+        position=SimpleNamespace(x=40, y=document_y),
+        size=SimpleNamespace(width=200, height=document_height),
+    )
+    state = backend.get_app_state(APP_ID)
+    element = next(el for el in state.elements if el.name == name)
+    target = backend.scroll_element(APP_ID, state.state_id, element.index, "down", 1)
+    assert target.element.bounds == wheel_bounds
+    assert not services.performed_actions
+
+
+@pytest.mark.parametrize(("name", "inner_width"), [("Inner", 75), ("Document", 100)])
+def test_scroll_element_clips_to_overhanging_sheet(
+    nested_scroll_backend: tuple[_MacAccessibilityBackend, _BatchedMacServices],
+    name: str,
+    inner_width: int,
+) -> None:
+    """Keep the portion of a nested viewport visible in the sheet beyond its host window."""
+    backend, services = nested_scroll_backend
+    services.attributes["window-1"].update(
+        position=SimpleNamespace(x=200, y=20),
+        size=SimpleNamespace(width=400, height=600),
+        children=["sheet"],
+    )
+    services.attributes["sheet"] = {
+        "role": "AXSheet",
+        "position": SimpleNamespace(x=100, y=40),
+        "size": SimpleNamespace(width=600, height=385),
+        "children": ["outer"],
+    }
+    services.attributes["outer"].update(
+        position=SimpleNamespace(x=110, y=100),
+        size=SimpleNamespace(width=580, height=350),
+    )
+    for reference, width in (("inner", inner_width), ("document", 75)):
+        services.attributes[reference].update(
+            position=SimpleNamespace(x=115, y=400),
+            size=SimpleNamespace(width=width, height=200),
+        )
+    state = backend.get_app_state(APP_ID)
+    assert state.has_attached_sheet
+    element = next(el for el in state.elements if el.name == name)
+    target = backend.scroll_element(APP_ID, state.state_id, element.index, "down", 1)
+    assert target.element.bounds == DesktopRect(115, 400, 75, 25)
+
+
+def test_scroll_element_reclips_after_ax_scroll_to_visible(
+    nested_scroll_backend: tuple[_MacAccessibilityBackend, _BatchedMacServices],
+) -> None:
+    """Re-read the viewport and the document after AX reveals a nested scroll area."""
+    backend, services = nested_scroll_backend
+    inner, document = services.attributes["inner"], services.attributes["document"]
+    inner["position"] = SimpleNamespace(x=40, y=500)
+    document.update(position=SimpleNamespace(x=40, y=500), size=SimpleNamespace(width=200, height=200))
+    services.actions["document"] = UserList(["AXScrollToVisible"])
+
+    def reveal() -> None:
+        inner["position"] = SimpleNamespace(x=40, y=420)
+        document["position"] = SimpleNamespace(x=40, y=430)
+
+    services.action_hooks["document", "AXScrollToVisible"] = reveal
+    state = backend.get_app_state(APP_ID)
+    element = next(el for el in state.elements if el.name == "Document")
+    target = backend.scroll_element(APP_ID, state.state_id, element.index, "down", 1)
+    assert target.ax_scroll_sent
+    assert target.element.bounds == DesktopRect(40, 430, 200, 20)
+    assert services.performed_actions == [("document", "AXScrollToVisible")]
+
+
+@pytest.mark.parametrize("advertised", [True, False])
+def test_scroll_to_visible_checks_raw_action_names(advertised: bool) -> None:
+    """Only send AXScrollToVisible when advertised, even beyond the public action cap."""
+    backend, services, _ = _batched_backend()
+    action = ("button", "AXScrollToVisible")
+    services.actions["button"] = UserList(f"AXCustom{i}" for i in range(8))
+    if advertised:
+        services.actions["button"].append(action[1])
+    else:
+        services.action_errors[action] = -25205  # kAXErrorAttributeUnsupported
+    state = backend.get_app_state(APP_ID)
+    assert action[1] not in state.elements[1].actions
+    if advertised:
+        backend.scroll_to_visible(APP_ID, state.state_id, 1)
+        assert services.performed_actions == [action]
+    else:
+        with pytest.raises(AccessibilityError, match="does not support AXScrollToVisible") as exc:
+            backend.scroll_to_visible(APP_ID, state.state_id, 1)
+        assert type(exc.value) is AccessibilityError
+        assert not services.performed_actions
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop_after", [0, 1])
-async def test_escape_stops_native_ax_scroll_between_pages(monkeypatch: pytest.MonkeyPatch, stop_after: int) -> None:
-    """A batch scroll never sends its next AX page after Esc."""
-    backend, services, _ = _batched_backend()
-    services.attributes["button"].update(role="AXScrollArea")
+async def test_escape_stops_batch_scroll_before_wheel_dispatch(
+    ax_receipt_bridge: tuple[DesktopBridge, _MacAccessibilityBackend, _BatchedMacServices],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted batch scroll sends neither AX page actions nor wheel input."""
+    bridge, backend, services = ax_receipt_bridge
+    services.attributes["button"].update(
+        role="AXScrollArea",
+        position=SimpleNamespace(x=100, y=100),
+        size=SimpleNamespace(width=200, height=100),
+    )
     services.actions["button"] = UserList(["AXScrollDownByPage"])
     state = backend.get_app_state(APP_ID)
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setitem(sys.modules, "pyautogui", SimpleNamespace())
-    provider = PyAutoGuiDesktopProvider(allowed_app_ids=frozenset({APP_ID}), accessibility_backend=backend)
+    monkeypatch.setattr(PyAutoGuiDesktopProvider, "_mapped_display", Mock())
+    wheel = Mock()
+    monkeypatch.setattr(PyAutoGuiDesktopProvider, "_scroll_input", wheel)
     with pytest.raises(UserInterruptedError) as exc:
         await execute_batch_step(
-            provider,
+            bridge.provider,
             _command("batch"),
             app_id=APP_ID,
             state_id=state.state_id,
             step_action="scroll_element",
             step_parameters={"element_index": 1, "direction": "down", "pages": 3},
-            is_interrupted=lambda: len(services.performed_actions) >= stop_after,
+            is_interrupted=lambda: True,
         )
-    assert exc.value.input_sent == bool(stop_after)
-    assert exc.value.action_outcome == ("partial" if stop_after else "not_sent")
-    assert services.performed_actions == [("button", "AXScrollDownByPage")] * stop_after
+    assert exc.value.action_outcome == "not_sent"
+    assert not services.performed_actions
+    wheel.assert_not_called()
 
 
 def test_ax_display_redacts_multiline_quoted_secret_before_clipping() -> None:

@@ -187,12 +187,13 @@ jobs:
           PY
           NOTARIZE=1 macos/build-macos-app.sh --dmg
           ditto -c -k --keepParent dist/macos/MindRoom.app dist/macos/MindRoom.zip
-      # Notarizing MindRoom.dmg notarizes every nested Mach-O binary by CDHash,
-      # including MindRoom Desktop Helper.app; archive it only after notarization succeeds.
+      # build-macos-app.sh staples the nested helper after DMG notarization.
+      # Validate the stapled ticket before archiving the standalone helper.
       - name: Package signed desktop helper
         id: package-helper
         run: |
           macos/verify-desktop-helper.sh "dist/macos/MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app"
+          xcrun stapler validate "dist/macos/MindRoom.app/Contents/Helpers/MindRoom Desktop Helper.app"
           tar -C dist/macos/MindRoom.app/Contents/Helpers -czf dist/macos/MindRoom-Desktop-Helper-arm64.tar.gz "MindRoom Desktop Helper.app"
           (cd dist/macos && shasum -a 256 MindRoom-Desktop-Helper-arm64.tar.gz > MindRoom-Desktop-Helper-arm64.tar.gz.sha256)
           (cd dist/macos && shasum -a 256 -c MindRoom-Desktop-Helper-arm64.tar.gz.sha256)
