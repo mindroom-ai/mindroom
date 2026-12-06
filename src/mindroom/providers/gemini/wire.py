@@ -65,6 +65,8 @@ _ROLE_MAP = {"assistant": "model", "tool": "user"}
 _INLINE_MEDIA_LIMIT_BYTES = 20 * 1024 * 1024
 # ``Message.provider_data`` key of a Gemini reply's parts in arrival order (``reply_provider_data``).
 _GEMINI_PARTS_KEY = "gemini_parts"
+# Google's documented sentinel works on Vertex AI and the Gemini API; google-genai needs it as bytes.
+_SKIP_THOUGHT_SIGNATURE = b"skip_thought_signature_validator"
 # The part fields of a server-side tool's call and result, such as a Google Search the model ran.
 _SERVER_TOOL_FIELDS = frozenset({"tool_call", "tool_response"})
 _FORMAT_TO_MIME = {
@@ -118,6 +120,8 @@ async def format_contents(
     route: MediaRoute,
     *,
     server_tool_parts: bool,
+    fallback_model: str | None = None,
+    strip_encrypted_replay: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Return the request contents and the system instruction for ``messages``, their system prompt as one text.
 
@@ -147,7 +151,12 @@ async def format_contents(
         if message.role == "tool" and message.tool_name is None and message.tool_call_id in call_names:
             message = replace(message, tool_name=call_names[message.tool_call_id])  # noqa: PLW2901
         role = _ROLE_MAP.get(message.role, message.role)
-        parts = _message_parts(message, role, server_tool_parts=server_tool_parts)
+        keep_signatures = _replays_signatures(
+            message,
+            fallback_model=fallback_model,
+            strip_encrypted_replay=strip_encrypted_replay,
+        )
+        parts = _message_parts(message, role, server_tool_parts=server_tool_parts, keep_signatures=keep_signatures)
         if role == "user" and message.tool_calls is None and not _is_tool_result(message):
             parts = await _with_media(message, parts, route)
         # Gemini rejects consecutive contents with the same role.
@@ -156,10 +165,32 @@ async def format_contents(
         elif parts:
             contents.append({"role": role, "parts": parts})
     for content in contents:
+        if content["role"] == "model":
+            # Cover older turns too, so adding a user turn doesn't change the signed prefix.
+            _ensure_function_call_signature(content["parts"])
         # Gemini 4 rejects a last user turn that ends with anything but its function responses, as a request ending
         # with a model turn, so the text and media that follow tool results go before them.
         content["parts"].sort(key=lambda part: "function_response" in part)
     return contents, system_text(messages) or None
+
+
+def _ensure_function_call_signature(parts: list[dict[str, Any]]) -> None:
+    """Sign the first function call if needed, even if an earlier text part is signed."""
+    for part in parts:
+        if "function_call" in part:
+            if not part.get("thought_signature"):
+                part["thought_signature"] = _SKIP_THOUGHT_SIGNATURE
+            return
+
+
+def _replays_signatures(
+    message: Message,
+    *,
+    fallback_model: str | None,
+    strip_encrypted_replay: bool = False,
+) -> bool:
+    """Keep signatures from this route unless the primary explicitly resets encrypted replay."""
+    return message.meta.fallback_model == fallback_model and (not strip_encrypted_replay or fallback_model is not None)
 
 
 def gemini_request_parts(
@@ -169,13 +200,15 @@ def gemini_request_parts(
     tools: Sequence[Mapping[str, Any]],
     server_tool_parts: bool,
     static: bool,
+    fallback_model: str | None = None,
+    strip_encrypted_replay: bool = False,
 ) -> None:
     """Add what the contents a request sends for ``messages`` give the model, and with ``static`` its system and tools.
 
     The system instruction and text parts count as the model reads them, without the escaping JSON adds; function
     calls, function responses, and the server-side tool parts it replays with ``server_tool_parts`` count as
     serialized. Gemini bills a replayed thought signature about as the reasoning its reply reported, so each reply that
-    replays one adds its reasoning tokens.
+    replays one adds its reasoning tokens. Only the wire formatter adds the synthetic skip signature.
     """
     if static:
         parts.text(system_text(messages))
@@ -183,7 +216,17 @@ def gemini_request_parts(
         if message.role == "system":
             continue
         role = _ROLE_MAP.get(message.role, message.role)
-        message_parts = _message_parts(message, role, server_tool_parts=server_tool_parts)
+        keep_signatures = _replays_signatures(
+            message,
+            fallback_model=fallback_model,
+            strip_encrypted_replay=strip_encrypted_replay,
+        )
+        message_parts = _message_parts(
+            message,
+            role,
+            server_tool_parts=server_tool_parts,
+            keep_signatures=keep_signatures,
+        )
         if any("thought_signature" in part for part in message_parts):
             parts.cost(message.metrics.tokens.reasoning_tokens)
         for part in message_parts:
@@ -200,23 +243,35 @@ def _is_tool_result(message: Message) -> bool:
     return message.role == "tool" and message.tool_name is not None
 
 
-def _message_parts(message: Message, role: str, *, server_tool_parts: bool) -> list[dict[str, Any]]:
+def _message_parts(
+    message: Message,
+    role: str,
+    *,
+    server_tool_parts: bool,
+    keep_signatures: bool,
+) -> list[dict[str, Any]]:
     """Return the text, function call, and function response parts of one message.
 
     A model message that stored its parts (``reply_provider_data``) replays them in their order, each text part with
-    its own signature, and its server-side tool parts when ``server_tool_parts`` is set.
+    its own signature, and its server-side tool parts when ``server_tool_parts`` is set, if replaying on its own route.
     """
     content = message.content
     stored = (message.provider_data or {}).get(_GEMINI_PARTS_KEY) if role == "model" else None
     if isinstance(stored, list):
-        return _stored_parts(stored, message.tool_calls or [], server_tool_parts=server_tool_parts)
+        return _stored_parts(
+            stored,
+            message.tool_calls or [],
+            server_tool_parts=server_tool_parts,
+            keep_signatures=keep_signatures,
+        )
+    provider_data = message.provider_data if keep_signatures else None
     if role == "model" and message.tool_calls:
-        parts = [] if content is None else [_text_part(str(content), message.provider_data)]
-        parts.extend(_function_call_part(call) for call in message.tool_calls)
+        parts = [] if content is None else [_text_part(str(content), provider_data)]
+        parts.extend(_function_call_part(call, keep_signatures=keep_signatures) for call in message.tool_calls)
         return parts
     if _is_tool_result(message):
         return [{"function_response": _function_response(tool_result_view(message))}]
-    return [_text_part(content, message.provider_data)] if isinstance(content, str) else []
+    return [_text_part(content, provider_data)] if isinstance(content, str) else []
 
 
 def _function_response(result: ToolResultView) -> dict[str, Any]:
@@ -239,6 +294,7 @@ def _stored_parts(
     tool_calls: Sequence[Mapping[str, Any]],
     *,
     server_tool_parts: bool,
+    keep_signatures: bool,
 ) -> list[dict[str, Any]]:
     """Return a stored reply's parts in order; a call the parts do not name follows them.
 
@@ -249,12 +305,19 @@ def _stored_parts(
     parts: list[dict[str, Any]] = []
     for entry in stored:
         if isinstance(entry, dict) and isinstance(entry.get("text"), str):
-            parts.append(_text_part(entry["text"], entry))
+            part = _text_part(entry["text"], entry if keep_signatures else None)
+            if part["text"] or "thought_signature" in part:
+                parts.append(part)
         elif isinstance(entry, dict) and (call := calls.pop(entry.get("function_call_id"), None)) is not None:
-            parts.append(_function_call_part(call))
-        elif isinstance(entry, dict) and server_tool_parts and entry.keys() & _SERVER_TOOL_FIELDS:
+            parts.append(_function_call_part(call, keep_signatures=keep_signatures))
+        elif isinstance(entry, dict) and server_tool_parts and keep_signatures and entry.keys() & _SERVER_TOOL_FIELDS:
             parts.append(_server_tool_part(entry))
-    return [*parts, *(_function_call_part(call) for call in calls.values())]
+    parts.extend(_function_call_part(call, keep_signatures=keep_signatures) for call in calls.values())
+    return parts
+
+
+def _decode_signature(value: object) -> bytes | None:
+    return (base64.b64decode(value) or None) if isinstance(value, str) and value else None
 
 
 # LEGACY_COMPAT: Gemini replies stored with one message-level thought signature.
@@ -264,26 +327,21 @@ def _stored_parts(
 # Handling: such a message replays as one text part carrying that signature, then its calls, as it did.
 # Coverage: tests/providers/test_gemini_ollama_synthetic_adapters.py::test_gemini_replays_a_reply_in_the_order_its_parts_arrived
 def _text_part(text: str, provider_data: Mapping[str, Any] | None) -> dict[str, Any]:
-    part: dict[str, Any] = {"text": text}
-    if provider_data and "thought_signature" in provider_data:
-        part["thought_signature"] = base64.b64decode(provider_data["thought_signature"])
-    return part
+    return _without_none(text=text, thought_signature=_decode_signature((provider_data or {}).get("thought_signature")))
 
 
 def _server_tool_part(entry: Mapping[str, Any]) -> dict[str, Any]:
     part = {key: value for key, value in entry.items() if key in _SERVER_TOOL_FIELDS}
-    if "thought_signature" in entry:
-        part["thought_signature"] = base64.b64decode(entry["thought_signature"])
+    if signature := _decode_signature(entry.get("thought_signature")):
+        part["thought_signature"] = signature
     return part
 
 
-def _function_call_part(call: Mapping[str, Any]) -> dict[str, Any]:
+def _function_call_part(call: Mapping[str, Any], *, keep_signatures: bool) -> dict[str, Any]:
     function = call["function"]
     function_call = _without_none(name=function["name"], args=call_arguments(function), id=call.get("id"))
-    part: dict[str, Any] = {"function_call": function_call}
-    if "thought_signature" in call:
-        part["thought_signature"] = base64.b64decode(call["thought_signature"])
-    return part
+    signature = _decode_signature(call.get("thought_signature")) if keep_signatures else None
+    return _without_none(function_call=function_call, thought_signature=signature)
 
 
 def _inline(data: bytes, mime_type: str) -> dict[str, Any]:
