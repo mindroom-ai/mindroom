@@ -770,6 +770,9 @@ Open it in a browser at [chat.mindroom.chat](https://chat.mindroom.chat), or sel
 On macOS, open it inside the [macOS App](https://docs.mindroom.chat/installation/macos-app/) or install the standalone MindRoom Chat desktop app from that app's **Overview** screen.
 On iPhone, iPad, and Apple silicon Macs, use the native client described in the [iOS App](https://docs.mindroom.chat/ios/) guide.
 
+In MindRoom Chat for macOS, pair your computer from an agent's room with **Give Mac Access**, then manage computer access in **Settings → This Mac**.
+There, enable **Browser Control** with the [MindRoom Browser Control](https://chromewebstore.google.com/detail/mindroom-browser-control/fhemaejefdfpeohidegklmbpbnbbinij) extension; see [Use the Signed-In Browser Profile](https://docs.mindroom.chat/tools/desktop/#use-the-signed-in-browser-profile).
+
 ## Navigation and Layout
 
 By default, the left rail shows **Home**, **Direct Messages**, **Activity**, your Matrix **Spaces**, and your account menu (and **Settings**) pinned at the bottom.
@@ -11975,10 +11978,17 @@ See [Local Approval](#local-approval) for what each choice covers.
 
 ### Use the Signed-In Browser Profile
 
-The `browser` tool's desktop target uses **MindRoom Browser Control** to work in your signed-in Chromium profile.
-The extension connects to the MindRoom Desktop bridge on the same computer using Native Messaging.
+Choose a mode in **Settings → This Mac → Browser Control** in MindRoom Chat for macOS:
 
-1. **Set up the local host.** In MindRoom Chat for macOS, open **Settings → This Mac → Browser Control**, turn on **Allow desktop browser control**, and select **Browser extension** mode.
+- **Browser extension** uses the **MindRoom Browser Control** extension in your signed-in Chromium profile.
+- **Dedicated profile** launches an isolated browser profile managed by MindRoom.
+- **Local CDP** connects to an existing Chromium browser's loopback debugging endpoint.
+
+MindRoom Chat shows the mode reported by the desktop helper, with **Dedicated profile** as its UI fallback; the native desktop config and CLI default `browser.mode` to `extension` when omitted.
+
+To use **Browser extension** mode:
+
+1. **Set up the local host.** In MindRoom Chat, select **Browser extension** and turn on **Allow desktop browser control**.
    The app registers the local Native Messaging host and syncs the unpacked extension folder.
    From a terminal, run `mindroom desktop install-browser-extension` to register the host for detected browsers and sync the local extension folder.
 2. **Install the extension in the profile you want to use.** Install [MindRoom Browser Control](https://chromewebstore.google.com/detail/mindroom-browser-control/fhemaejefdfpeohidegklmbpbnbbinij) from the Chrome Web Store (or click **Install from Chrome Web Store** in MindRoom Chat).
@@ -11987,29 +11997,29 @@ The extension connects to the MindRoom Desktop bridge on the same computer using
    Enable **Allow access to file URLs** on the extension's details page only if you want agents to access `file://` pages or upload local files through the browser.
 3. **Start the bridge.** Start computer access in the macOS app, or run `mindroom desktop run --browser-extension` from a terminal.
    The flag sets `browser.enabled` to `true` for that run; it does not switch a saved `profile` or `cdp` mode to `extension`.
-   For this setup, `browser.mode` must be `extension` (the default). If browser control is already enabled in that mode, `mindroom desktop run` uses your saved settings.
+   For this setup, `browser.mode` must be `extension`.
+   If browser control is already enabled in that mode, `mindroom desktop run` uses your saved settings.
    Starting the bridge still requires at least one allowed app, a read-only folder, or enabled shell access.
    To use `browser_control`, you need an allowed app (saved or passed with `--allow-app`) and a local control lease (granted in the app or with `--allow-control`).
 
 Open the extension's toolbar popup to check that it shows **Connected**.
-Use **Attach Active Tab** to attach the current tab, **Pause** to suspend agent tab control, or **Detach** and **Detach all** to release tabs without pausing.
+Use **Attach Active Tab** to attach the current tab, **Pause** to detach tabs and suspend agent control until you click **Resume**, or **Detach** and **Detach all** to release tabs without pausing.
 The extension groups agent-created tabs under a blue **MindRoom** tab group where supported; use **Close agent tabs** to close them.
 If more than one browser is connected, choose **Use This Browser** to switch which one MindRoom uses.
 Restricted pages, such as browser settings and the Chrome Web Store, cannot be attached.
 
+**Troubleshooting and updates**
+
+- **Disconnected**: The local Native Messaging host `chat.mindroom.browser` may not be registered yet, or the browser hasn't picked it up.
+  Enable Browser Control in **Browser extension** mode in MindRoom Chat or run `mindroom desktop install-browser-extension`, then reload the extension or restart the browser.
+- **Waiting for MindRoom**: The extension has reached the local Native Messaging host but is waiting for the bridge.
+  Start computer access in MindRoom Chat or run `mindroom desktop run` with browser control enabled.
+- **Updates**: Chrome Web Store installs update automatically through the browser.
+  For a manual unpacked install, click **Reload** in the popup when the update banner appears after a newer bundled version is synced.
+
 See [`browser`](https://docs.mindroom.chat/tools/web-scraping-and-browser/#browser) for desktop target configuration and supported actions, and the [Privacy Policy](https://docs.mindroom.chat/privacy/#browser-extension) for what data the extension handles.
 To allow loopback destinations (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) in the [desktop browser network checks](#security-model) without also allowing other private destinations, turn on **Allow localhost and loopback sites** in **Settings → This Mac → Browser Control** or set `browser.allow_loopback: true` in the desktop native config and restart the desktop bridge.
 For app-level control of the browser window, or for Safari and other browsers, allowlist the browser as an application.
-
-For independent browser calls in a parallel tool batch, list tabs first with `browser_read(action="tabs", target="desktop")`, then pass a different explicit `targetId` to each call.
-In extension mode, tabs attach lazily. A tab keeps its listed `targetId` when Playwright confirms its Chrome identity; a page that cannot be verified in the current connection cannot receive input.
-A compatible helper queues explicit reads of the same tab in arrival order; for example, you can submit a snapshot and screenshot together, but the helper runs them one at a time.
-Wait for each reply before sending input on that tab, including actions that use snapshot refs. Run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
-If the provider does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
-When calls run one at a time, a successful `navigate` or non-closing `act` makes its still-open tab the default. After a failure, a tab closure, or overlapping calls, do not assume which tab is the default: pass a `targetId` verified in the tab list, or explicitly `focus` the intended still-open tab before omitting `targetId`.
-If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
-Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
-A pre-armed JavaScript dialog answer only runs under the same live control grant. Revoke and Stop Access invalidate the answer, as does physical Esc during active control. If the tab stays open, you can handle the dialog yourself.
 
 ## Security Model
 
@@ -14074,7 +14084,7 @@ Use it when you need remote navigation, screenshots, and page reads without the 
 Both can drive two targets:
 
 - `target="host"` (default) controls MindRoom's own Chromium on the MindRoom host, or in the agent's worker when `browser` is listed in `worker_tools`.
-- `target="desktop"` controls the user's own signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/), which owns extension installation, the local control lease, and the trust model.
+- `target="desktop"` controls a signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium), a dedicated profile, or a browser connected over Local CDP through the [Matrix Desktop Bridge](https://docs.mindroom.chat/tools/desktop/), which owns extension installation, the local control lease, and the trust model.
 
 Call `browser_read(action="help")` or `browser_read(action="actions")` to list the actions and `act` request kinds.
 
@@ -14092,6 +14102,23 @@ Standalone snapshot responses report this under `warning`; `act()` observations 
 Desktop batch execution failures report progress when available, without including a recovery snapshot in the tool error. Do not retry the batch automatically, even when the failed step did not send input: earlier steps may have taken effect.
 Use a separate `browser_read(action="snapshot", target="desktop", diff=False)` with the original `targetId` to get current refs. If you omitted the ID or cannot verify the original tab, list tabs or stop rather than using the active tab by default.
 When an updated helper captures a recovery snapshot for a failed batch, the next snapshot of that tab returns a full baseline even with `diff=True`. This separate read shows later state, not a record of what happened at the time of failure.
+
+For independent browser calls in a parallel tool batch, list tabs first with `browser_read(action="tabs", target="desktop")`, then pass a different explicit `targetId` to each call.
+In extension mode, tabs attach lazily.
+A tab keeps its listed `targetId` when Playwright confirms its Chrome identity; a page that cannot be verified in the current connection cannot receive input.
+A compatible helper queues explicit reads of the same tab in arrival order; for example, you can submit a snapshot and screenshot together, but the helper runs them one at a time.
+Wait for each reply before sending input on that tab, including actions that use snapshot refs.
+Run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
+If the provider does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
+When calls run one at a time, a successful `navigate` or non-closing `act` makes its still-open tab the default.
+After a failure, a tab closure, or overlapping calls, do not assume which tab is the default: pass a `targetId` verified in the tab list, or explicitly `focus` the intended still-open tab before omitting `targetId`.
+
+If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
+Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
+A pre-armed JavaScript dialog answer only runs under the same live control grant.
+Revoke and Stop Access invalidate the answer, as does physical Esc during active control.
+If the tab stays open, you can handle the dialog yourself.
+
 `open`, `navigate`, and interactive `act` calls default to `observation="snapshot"`, settling the page and returning `snapshot`, `refCount`, `url`, `title`, `diff`, and `revision` in the same tool response — full snapshots on `open` and `navigate`, and compact incremental diffs on `act` (pass `observation="none"` to omit; `evaluate` and `close` default to `observation="none"`, and `evaluate` still accepts explicit `observation="snapshot"`).
 On `target="desktop"`, `open` creates new tabs in the background by default without stealing active tab or window focus; pass `focus=True` on `open` (or call `action="focus"`) to bring a tab to the foreground.
 On the host target, a ref-based `act` that fails because a ref is stale, missing, or detached can include a refreshed snapshot in the error. For stale refs in a failed desktop batch, use the separate read above.

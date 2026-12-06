@@ -343,7 +343,7 @@ Use it when you need remote navigation, screenshots, and page reads without the 
 Both can drive two targets:
 
 - `target="host"` (default) controls MindRoom's own Chromium on the MindRoom host, or in the agent's worker when `browser` is listed in `worker_tools`.
-- `target="desktop"` controls the user's own signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium) through the [Matrix Desktop Bridge](desktop.md), which owns extension installation, the local control lease, and the trust model.
+- `target="desktop"` controls a signed-in Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, or Chromium), a dedicated profile, or a browser connected over Local CDP through the [Matrix Desktop Bridge](desktop.md), which owns extension installation, the local control lease, and the trust model.
 
 Call `browser_read(action="help")` or `browser_read(action="actions")` to list the actions and `act` request kinds.
 
@@ -361,6 +361,23 @@ Standalone snapshot responses report this under `warning`; `act()` observations 
 Desktop batch execution failures report progress when available, without including a recovery snapshot in the tool error. Do not retry the batch automatically, even when the failed step did not send input: earlier steps may have taken effect.
 Use a separate `browser_read(action="snapshot", target="desktop", diff=False)` with the original `targetId` to get current refs. If you omitted the ID or cannot verify the original tab, list tabs or stop rather than using the active tab by default.
 When an updated helper captures a recovery snapshot for a failed batch, the next snapshot of that tab returns a full baseline even with `diff=True`. This separate read shows later state, not a record of what happened at the time of failure.
+
+For independent browser calls in a parallel tool batch, list tabs first with `browser_read(action="tabs", target="desktop")`, then pass a different explicit `targetId` to each call.
+In extension mode, tabs attach lazily.
+A tab keeps its listed `targetId` when Playwright confirms its Chrome identity; a page that cannot be verified in the current connection cannot receive input.
+A compatible helper queues explicit reads of the same tab in arrival order; for example, you can submit a snapshot and screenshot together, but the helper runs them one at a time.
+Wait for each reply before sending input on that tab, including actions that use snapshot refs.
+Run tab or browser lifecycle commands, resize, evaluate, and native desktop actions separately.
+If the provider does not advertise `parallel_explicit_targets: true`, send browser calls one at a time or update the helper.
+When calls run one at a time, a successful `navigate` or non-closing `act` makes its still-open tab the default.
+After a failure, a tab closure, or overlapping calls, do not assume which tab is the default: pass a `targetId` verified in the tab list, or explicitly `focus` the intended still-open tab before omitting `targetId`.
+
+If physical `Esc` interrupts a browser action, wait for the interrupted calls to return and take a fresh browser snapshot before resuming (or list tabs if no tab is open); a browser-side effect may already have happened, so do not retry it automatically.
+Esc also blocks further input during browser startup or tab setup, but lets the helper settle that setup within its existing browser timeout.
+A pre-armed JavaScript dialog answer only runs under the same live control grant.
+Revoke and Stop Access invalidate the answer, as does physical Esc during active control.
+If the tab stays open, you can handle the dialog yourself.
+
 `open`, `navigate`, and interactive `act` calls default to `observation="snapshot"`, settling the page and returning `snapshot`, `refCount`, `url`, `title`, `diff`, and `revision` in the same tool response — full snapshots on `open` and `navigate`, and compact incremental diffs on `act` (pass `observation="none"` to omit; `evaluate` and `close` default to `observation="none"`, and `evaluate` still accepts explicit `observation="snapshot"`).
 On `target="desktop"`, `open` creates new tabs in the background by default without stealing active tab or window focus; pass `focus=True` on `open` (or call `action="focus"`) to bring a tab to the foreground.
 On the host target, a ref-based `act` that fails because a ref is stale, missing, or detached can include a refreshed snapshot in the error. For stale refs in a failed desktop batch, use the separate read above.
