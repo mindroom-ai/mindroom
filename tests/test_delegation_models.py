@@ -211,19 +211,21 @@ async def test_run_subagent_description_fits_when_all_options_are_offered(tmp_pa
 
     assert description is not None
     assert len(description) <= 2048
-    assert "Subagents that support minimal mode: leader." in description
-    assert "background_after" in description
-    assert "profile" in description
-    assert "system_prompt" in description
-    assert "pause for the user's approval" in description
-    assert "stable subagent ID, and child-scoped audit reference" in description
+    assert "No new Matrix thread." in description
+    assert "Waits inline" not in description
+    assert "background_after" not in description
+    assert "Matrix approvals pause the child." in description
+    assert "stable subagent ID and audit ref" in description
     assert "Available models" not in description
     assert "Saved profiles" not in description
     assert "dedicated_worker" not in description
 
     properties = function.parameters["properties"]
     assert {"minimal", "system_prompt", "mount_dir", "mount_read_only"} <= properties.keys()
-    assert "Follow-ups reuse it until idle timeout" in properties["dedicated_worker"]["description"]
+    assert properties["minimal"]["description"].startswith("All targets: short prompt")
+    assert properties["minimal"]["description"].endswith("sandbox=true: Bash-only sandbox.")
+    assert "Explicit model or minimal=true overrides." in properties["profile"]["description"]
+    assert "follow-ups reuse it until idle timeout" in properties["dedicated_worker"]["description"]
     assert "small, standard, or large" in properties["resource_profile"]["description"]
     assert "no credentials" in properties["sandbox"]["description"]
     assert "workspace outside mount_dir" in properties["sandbox"]["description"]

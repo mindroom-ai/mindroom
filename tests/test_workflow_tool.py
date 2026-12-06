@@ -1890,6 +1890,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
     guide = await stack.call("workflow_read", action="help")
 
     assert 'workflow_read(action="help")' in write_description
+    assert "shell(cmd) -> .ok, .exit_code, .output." in write_description
     assert all(action in write_description for action in ("`start`", "`resume`", "`cancel`", "`save`"))
     assert "SDK:" not in write_description + read_description
     assert "Models:" not in write_description + read_description
@@ -1918,7 +1919,7 @@ async def test_workflow_help_teaches_the_sdk_and_lists_available_agents_models_a
     assert "[a-z0-9][a-z0-9_-]{0,63}" in guide
     assert "3-6 word" in guide
     assert "Models: haiku, opus (add an effort as in opus@high)." in guide
-    assert "Agents you can run with agent=: helper, roommate." in guide
+    assert "Agents you can run with agent_name=: helper, roommate." in guide
     assert "elsewhere" not in guide
     assert all(value in guide for value in ("daily", "Daily report.", "Report topic"))
     assert set(functions["workflow_read"].parameters["properties"]) == {
@@ -1953,7 +1954,7 @@ def test_offered_workflow_description_example_is_valid_python(stack: WorkflowSta
     functions = {function.name: function for function in adapt_toolkit(toolkit, key="workflow").functions}
     description = functions["workflow_write"].description or ""
     start = description.index("    from mindroom.workflow import ")
-    end = description.index("\n\nMindRoom calls `main(args)` synchronously and accepts a text or JSON report.", start)
+    end = description.index("\n\nagent(task,", start)
     example = textwrap.dedent(description[start:end])
 
     tree = ast.parse(example)
