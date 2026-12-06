@@ -24,6 +24,8 @@ from mindroom.approval.tool_owners import (
     required_approval_tool_names,
     validate_approval_tool_owners,
 )
+from mindroom.background_tasks import run_blocking_until_complete
+from mindroom.cancellation import current_task_is_process_shutdown
 from mindroom.delegation.cost import SubagentCost, receiving_subagent_cost
 from mindroom.delegation.execution import (
     answered_delegation_calls,
@@ -35,13 +37,14 @@ from mindroom.delegation.state import DelegationExecutor
 from mindroom.error_handling import StructuredReplyError
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import stored_turn_input
-from mindroom.history.run_checkpoint import wake_was_folded
+from mindroom.history.run_checkpoint import recover_failed_run, wake_was_folded
 from mindroom.history.session_context import ScopeSessionContext
 from mindroom.history.types import HistoryScope
 from mindroom.llm.events import ToolCompleted, ToolProgress, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.provider import TextDelta
 from mindroom.llm.runs import RunRecord, RunStatus
+from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import resolve_owner_run, restore_owner_run
 from mindroom.providers.login_notices import FallbackLoginCapture
 from mindroom.reply_scope import current_reply_event_id, current_span, current_span_stopped
@@ -55,6 +58,7 @@ from mindroom.response_turn import (
     TurnResume,
     TurnSinks,
     collect_streamed_response_content,
+    is_recoverable_failure_error,
     own_approved_calls,
     pause_without_approval_error,
     paused_attempt_from_response,
@@ -98,6 +102,8 @@ if TYPE_CHECKING:
     from mindroom.turn_model import TurnModel
 
 __all__ = ["AgentApprovalExecution", "continuation_model", "note_reply_model"]
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -280,7 +286,27 @@ async def _continue_persisted_agent(
         track_hidden_tools=True,
         preview_limits=config.defaults.tool_trace_preview.to_limits(),
     )
-    collected = await _collect_agent_continuation(events, presentation, run_id=continuation.run_id, progress=progress)
+    try:
+        collected = await _collect_agent_continuation(
+            events,
+            presentation,
+            run_id=continuation.run_id,
+            progress=progress,
+        )
+    except Exception as error:
+        # Collection drains the native driver, which has already saved the failed run and its approved tool results.
+        if not current_task_is_process_shutdown() and storage.store is not None and is_recoverable_failure_error(error):
+            try:
+                await run_blocking_until_complete(
+                    recover_failed_run,
+                    storage.store,
+                    storage.session,
+                    continuation.run_id,
+                    current_reply_event_id() or continuation.response_event_id,
+                )
+            except Exception:
+                logger.exception("Failed to recover approval resume history", run_id=continuation.run_id)
+        raise
     response = collected.response
     paused = paused_attempt_from_response(
         response,

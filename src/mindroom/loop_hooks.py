@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 from mindroom import ai_runtime
 from mindroom.agent_loop.model_loop import LoopHooks, SendRequest, StreamSteerHook
-from mindroom.agent_loop.output_limit import output_limit_policy
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.tools import PlannedCall, decline_planned_call, failed_answer
 from mindroom.ai_policy import refresh_active_ai_policy_scope, restricted_ai_policy_scope
 from mindroom.approval.receipt import approval_receipt_hook
@@ -351,6 +351,12 @@ def _loop_hooks(
         )
     if control is not None:
         text_hooks = (control.continue_after_text, *text_hooks)
+    output_limit = OutputLimitPolicy()
+
+    def retry_empty_output(messages: Sequence[Message]) -> Message | None:
+        """Do not retry a cut-off wrap-up while a newer message waits."""
+        return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
+
     return LoopHooks(
         before_request=tuple(before_request),
         stream_steer=_stream_steer if queued_notices and steering else None,
@@ -366,7 +372,8 @@ def _loop_hooks(
                 session_runs=(lambda: storage.session.runs) if storage is not None else (),
             ),
         ),
-        answer_tool_calls=_answer_tool_calls(),
+        answer_tool_calls=_answer_tool_calls(output_limit.answer_tool_calls),
+        retry_empty_output=retry_empty_output,
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
         plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=batch_hook_agent_name),
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
@@ -464,16 +471,15 @@ def _prune_in_turn_tool_images_hook(model: ModelProvider) -> BeforeRequestHook:
 _PAUSED_TOOL_CALL_RESULT = "Not run: a newer message arrived while you worked, so this turn ended before this call ran."
 
 
-def _answer_tool_calls() -> AnswerToolCalls:
+def _answer_tool_calls(output_limit: AnswerToolCalls) -> AnswerToolCalls:
     """Answer a cut-off response's calls, and end a run at calls it made after reading the pause notice, unrun.
 
     The pause notice asks for no new tool calls, and the newer message releases every wait at once, so a model that
     kept calling made each gated call a job waiting on a card of its own, without end.
     """
-    output_limit = output_limit_policy()
 
     def answer(messages: Sequence[Message], stop_reason: StopReason | None) -> list[Message] | None:
-        if not ai_runtime.told_to_pause(messages):
+        if not ai_runtime.told_to_pause(messages[:-1]):
             return output_limit(messages, stop_reason)
         return [
             failed_answer(

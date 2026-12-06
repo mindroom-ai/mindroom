@@ -19,15 +19,14 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from mindroom.agent_loop.model_loop import EMPTY_REQUEST, EndRun, LoopHooks, SendRequest, run_model_loop
-from mindroom.agent_loop.output_limit import output_limit_policy
-from mindroom.agent_loop.run import own_model_messages
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.agent_loop.spec import RunContext, UnstoredSession
 from mindroom.agent_loop.tools import PreparedTools
 from mindroom.ai_policy import is_model_allowed, with_agent_ai_policy_scope
 from mindroom.config.models import fallback_references
 from mindroom.custom_tools.dynamic_tools import DynamicToolsToolkit
 from mindroom.custom_tools.skill_manage import SkillManageTools
-from mindroom.helper_usage import HelperUsageOwner, record_run_usage
+from mindroom.helper_usage import HelperUsageOwner, record_helper_usage
 from mindroom.llm.messages import Message
 from mindroom.llm.prompt_cache import assess_idle_prompt_cache, carried_answered_audio, prompt_activity_window
 from mindroom.llm.provider import DeferredTools
@@ -516,9 +515,11 @@ def _review_hooks(config: Config, review: _ReviewRequest, metrics: RunMetrics) -
         state.tools = review.definitions
         return SendRequest()
 
+    output_limit = OutputLimitPolicy()
     return LoopHooks(
         before_request=(within_budget, offer_definitions),
-        answer_tool_calls=output_limit_policy(),
+        answer_tool_calls=output_limit.answer_tool_calls,
+        retry_empty_output=output_limit.retry_empty_output,
         rewrite_tool_calls=(
             (lambda calls, _names: resolve_call_tool_calls(calls, review.deferred_runnable))
             if review.deferred_runnable
@@ -589,11 +590,10 @@ async def review_conversation(
         async for _event in events:
             pass
     finally:
-        # Only the review's own replies, whose metrics give the usage report its requests. The usage counts against
-        # the conversation it reviewed, also when a timeout or a stop ended the review.
-        record.messages = messages[len(review.messages) :]
-        if record.messages:
-            await record_run_usage(
+        if record.model_calls:
+            # Attribute only the review's own requests, including when a budget or stop leaves no replayable replies.
+            record.messages = messages[len(review.messages) :]
+            await record_helper_usage(
                 record,
                 owner=HelperUsageOwner(
                     storage_factory=partial(
@@ -611,7 +611,7 @@ async def review_conversation(
     logger.info(
         "Skill review model run finished",
         forked=review.forked,
-        model_requests=len(own_model_messages(record)),
+        model_requests=record.model_calls or 0,
         input_tokens=_context_tokens(config, review.model, review.model_name, metrics),
         cache_read_tokens=metrics.tokens.cache_read_tokens,
     )

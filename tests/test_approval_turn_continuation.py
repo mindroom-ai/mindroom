@@ -32,6 +32,7 @@ from mindroom.constants import (
     AI_RUN_METADATA_KEY,
     CONTINUED_RUNS_METADATA_KEY,
     MATRIX_EVENT_ID_METADATA_KEY,
+    MATRIX_RESPONSE_EVENT_ID_METADATA_KEY,
     PRIOR_USAGE_BY_RUN_METADATA_KEY,
     PRIOR_USAGE_RUN_METADATA_KEY,
     SUBAGENT_COST_RUN_METADATA_KEY,
@@ -44,13 +45,13 @@ from mindroom.event_journal.approval_calls import ApprovalCall, ApprovalDecision
 from mindroom.goal_mode import GOAL_CONTINUATION_NOTICE_TEXT, GOAL_INSTRUCTIONS
 from mindroom.history.interrupted_replay import is_interrupted_replay_run
 from mindroom.history.mid_turn_compaction import without_run_usage
-from mindroom.history.run_checkpoint import STOPPED_BY_USER_NOTE, is_recovered_run
+from mindroom.history.run_checkpoint import FAILED_TURN_NOTE, STOPPED_BY_USER_NOTE, is_recovered_run
 from mindroom.history.storage import remove_history_of_redacted_events
 from mindroom.history.summary_message import compaction_summary_message
 from mindroom.history.turn_recorder import TurnRecorder
 from mindroom.history.types import owner_scope
 from mindroom.hooks.types import EnrichmentItem
-from mindroom.llm.errors import ProviderError
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ProviderError, ProviderUnavailable
 from mindroom.llm.events import RunFinished, ToolCompleted, ToolStarted
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import Message, is_continuation_notice, system_text
@@ -85,7 +86,12 @@ from mindroom.tool_system.plugins import config_plugins
 from mindroom.tool_system.runtime_context import current_execution_identity, tool_runtime_context
 from mindroom.tool_system.worker_routing import ToolExecutionIdentity, agent_workspace_root_path
 from mindroom.usage.storage import COMPACTED_REQUESTS_METADATA_KEY
-from tests.approval_continuation_helpers import RECEIPT_CALLS, approval_continuation, carries_approval_receipt
+from tests.approval_continuation_helpers import (
+    RECEIPT_CALLS,
+    approval_continuation,
+    carries_approval_receipt,
+    request_call_ids,
+)
 from tests.conftest import (
     bind_runtime_paths,
     install_model_providers,
@@ -1308,6 +1314,58 @@ async def _approve_add(
         progress=None,
         system_enrichment_items=system_enrichment_items,
         turn_recorder=turn_recorder,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "recovered"),
+    [pytest.param(None, True, id="unavailable"), pytest.param(QUOTA_EXHAUSTED, False, id="quota")],
+)
+async def test_approval_resume_replays_the_approved_tool_only_after_a_recoverable_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str | None,
+    *,
+    recovered: bool,
+) -> None:
+    """A failed resume still raises, but a later request can read safe native history without rerunning the tool."""
+    error = ProviderUnavailable("Provider failed after the approval", provider="Synthetic", code=code)
+
+    async def fail() -> None:
+        raise error
+
+    paths, config = _usage_config(tmp_path)
+    identity = _identity("failed-resume")
+    model = _CheckedModel([_add("approved", 10, 1), [Await(fail)], answer("Done.")])
+    install_model_providers(monkeypatch, {"default": model})
+    paused = await _paused_turn(config, paths, identity, "Add them.", show_tool_calls=False)
+
+    with pytest.raises(ProviderUnavailable) as raised:
+        await _approve_add(tmp_path, config, paths, identity, paused, "approved")
+
+    assert raised.value is error
+    [run] = stored_runs(config, paths, identity.session_id)
+    assert run.run_id == paused.run_id
+    assert run.status is (RunStatus.completed if recovered else RunStatus.error)
+    assert is_recovered_run(run) is recovered
+    [tool] = run.tools or ()
+    assert tool.tool_call_id == "approved"
+    assert isinstance(tool.result, str)
+    assert json.loads(tool.result) == {"operation": "addition", "result": 5}
+    if recovered:
+        assert (run.metadata or {})[MATRIX_RESPONSE_EVENT_ID_METADATA_KEY] == "$waiting"
+        assert run.messages[-1].content == FAILED_TURN_NOTE
+
+    ctx = make_turn_context("general", session_id=identity.session_id, requester_id=identity.requester_id)
+    await ai_response(replace(ctx, prompt="Continue.", execution_identity=identity), paths, config)
+
+    _, resumed, follow_up = model.requests
+    [result] = [message for message in resumed.messages if message.tool_call_id == "approved"]
+    assert result.content == tool.result
+    assert request_call_ids(follow_up) == (["approved"] if recovered else [])
+    assert [message.content for message in follow_up.messages if message.role == "tool"] == (
+        [tool.result] if recovered else []
     )
 
 

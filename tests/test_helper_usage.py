@@ -28,7 +28,6 @@ from mindroom.helper_usage import (
     get_helper_usage_owner,
     helper_usage_context,
     record_helper_usage,
-    record_run_usage,
 )
 from mindroom.history.session_context import (
     load_scope_session,
@@ -61,6 +60,7 @@ from mindroom.tool_system.runtime_context import (
     tool_runtime_context,
 )
 from mindroom.usage.stats import collect_admin_usage, collect_self_usage
+from mindroom.usage.storage import carry_request_usage
 from tests.ai_user_id_helpers import team_orchestrator
 from tests.approval_continuation_helpers import approval_continuation
 from tests.conftest import (
@@ -568,7 +568,7 @@ async def test_returned_helper_usage_write_finishes_after_cancellation(tmp_path:
 
 @pytest.mark.asyncio
 async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_path: Path) -> None:
-    """A helper that ran as a whole run records its time and its model's own answers, not history or summed retries."""
+    """A helper keeps carried and retained requests once, not history or summed retries."""
     config, paths, storage, _scope, _context = _forced_compaction_context(tmp_path, session=_session("session"))
     provenance = ModelProvenance("helper-model", "test-provider")
 
@@ -580,7 +580,7 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
         model="helper-model",
         model_provider="test-provider",
         created_at=1_700_000_000,
-        metrics=llm_usage.RunMetrics(tokens=TokenCounts(input_tokens=30, total_tokens=30)),
+        metrics=llm_usage.RunMetrics(tokens=TokenCounts(input_tokens=35, total_tokens=35)),
         messages=[
             # A reply the run's input carried from the thread, with the usage its own run counted.
             Message(
@@ -607,8 +607,15 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
             ),
         ],
     )
+    carry_request_usage(
+        run,
+        [
+            Message(role="assistant", created_at=1_700_000_000, metrics=metrics(5), meta=MessageMeta(model=provenance)),
+            run.messages[2],  # Its request is carried but the message is still retained.
+        ],
+    )
 
-    await record_run_usage(
+    await record_helper_usage(
         run,
         owner=HelperUsageOwner(
             storage_factory=partial(create_session_storage, "test_agent", config, paths, execution_identity=None),
@@ -622,6 +629,12 @@ async def test_a_helper_run_lists_each_answer_of_its_own_model_as_a_request(tmp_
     row = json.loads(stored)
     assert row["created_at"] == 1_700_000_000
     assert row["requests"] == [
+        {
+            "created_at": 1_700_000_000,
+            "metrics": {"input_tokens": 5, "total_tokens": 5},
+            "model": "helper-model",
+            "model_provider": "test-provider",
+        },
         {
             "created_at": 1_700_000_001,
             "metrics": {"input_tokens": 10, "total_tokens": 10},

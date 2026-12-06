@@ -32,7 +32,7 @@ from mindroom.delegation.state import (
 )
 from mindroom.delegation.storage import delegation_storage_config, open_child_storage
 from mindroom.event_journal.tool_jobs import TERMINAL_STATUSES
-from mindroom.history.run_checkpoint import is_recovered_run, recover_interrupted_run
+from mindroom.history.run_checkpoint import checkpoint_has_settled_usage, is_recovered_run, recover_interrupted_run
 from mindroom.history.session_context import create_scope_session_storage
 from mindroom.history.storage import new_scope_session
 from mindroom.history.types import HistoryScope
@@ -263,8 +263,8 @@ async def interrupt_child(
             # A run a restart or a stop cut short keeps its work as a turn the child's follow-ups replay.
             if recover_interrupted_run(storage, stand_in, response):
                 return
-            # Any other run keeps what the child wrote without replaying; why it stopped is its error, which is what
-            # it hands over, and the usage ledger stays as it is.
+            # Keep non-replayable runs hidden, but record any settled usage their checkpoint left out.
+            record_usage = checkpoint_has_settled_usage(response)
             response.status = RunStatus.cancelled if status == "cancelled" else RunStatus.error
             response.error = reason
             for tool in response.tools or ():
@@ -273,7 +273,7 @@ async def interrupt_child(
                     tool.is_error = True
                 tool.requires_confirmation = False
                 tool.external_execution_required = False
-            storage.save_run(stand_in, response, record_usage=False)
+            storage.save_run(stand_in, response, record_usage=record_usage)
 
         # The save runs in the parent's context; the child's run keeps its own stored cost, not the parent's.
         with receiving_subagent_cost(SubagentCost()):

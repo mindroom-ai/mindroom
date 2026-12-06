@@ -143,7 +143,7 @@ class WarmCacheUnavailableError(RuntimeError):
 
 
 class ModelOutputLimitError(RuntimeError):
-    """A run's model responses kept stopping at the output limit before their tool calls were complete."""
+    """A run stopped at the output limit before the model could return text or complete its tool calls."""
 
 
 class ModelSafeguardRefusal(ProviderError):  # noqa: N818

@@ -50,9 +50,10 @@ from mindroom.delegation.state import DelegationState
 from mindroom.error_handling import describe_reply_error, model_error_labels
 from mindroom.helper_usage import helper_usage_context
 from mindroom.history.interrupted_replay import NO_TURN_INPUT, TurnInput, persist_interrupted_replay_snapshot
-from mindroom.history.run_checkpoint import recover_stopped_run
+from mindroom.history.run_checkpoint import recover_failed_run, recover_stopped_run
 from mindroom.history.session_context import load_scrubbed_scope_session
 from mindroom.history.turn_recorder import TurnRecorder
+from mindroom.llm.errors import QUOTA_EXHAUSTED, ModelOutputLimitError, ProviderUnavailable, RateLimited
 from mindroom.llm.message_meta import EMPTY_META, MessageMeta
 from mindroom.llm.messages import wake_prompt_event
 from mindroom.llm.request_context import bind_llm_request_log_context
@@ -131,6 +132,7 @@ __all__ = [
     "detached_turn_context",
     "discard_empty_reply_messages",
     "is_empty_reply",
+    "is_recoverable_failure_error",
     "own_approved_calls",
     "pause_without_approval_error",
     "paused_attempt_from_response",
@@ -901,6 +903,8 @@ async def _record_interrupted(
     run: TurnRunState,
     continuation: TurnContinuationRunState,
     status: RunStatus,
+    *,
+    recover_failure: bool = False,
 ) -> None:
     """Record the turn cut short with its running attempt's partial output, and store it once in the turn's scope.
 
@@ -927,7 +931,22 @@ async def _record_interrupted(
     stopped = status is RunStatus.cancelled and sinks.stopped_by_user is not None and sinks.stopped_by_user()
     # A further cancellation, such as the one the streamer sends 0.5 s after a Stop, waits for the record too, so the
     # reply settles, and the conversation's next turn reads history, only once it is stored.
-    await run_blocking_until_complete(_persist_interrupted, ctx, adapter, run, response_event_id, stopped)
+    await run_blocking_until_complete(
+        _persist_interrupted,
+        ctx,
+        adapter,
+        run,
+        response_event_id,
+        stopped,
+        recover_failure,
+    )
+
+
+def is_recoverable_failure_error(error: Exception) -> bool:
+    """Allow native replay only for typed failures that do not call for rewriting the request."""
+    if isinstance(error, ProviderUnavailable):
+        return error.code != QUOTA_EXHAUSTED
+    return isinstance(error, RateLimited | TimeoutError | ModelOutputLimitError)
 
 
 def _persist_interrupted(
@@ -936,21 +955,22 @@ def _persist_interrupted(
     run: TurnRunState,
     response_event_id: str | None,
     stopped_by_user: bool,
+    recover_failure: bool,
 ) -> None:
     """Store the turn's interrupted record into the scope its runs are stored in, loading it when the turn had not.
 
-    A turn its user stopped keeps the run its attempt stored instead, once a response of that run had begun
-    (``recover_stopped_run``): the next turn's request then starts with what the stopped run sent, which a provider's
-    prompt cache still holds, where the record's prose account of the same work would be new input.
+    A user stop or a recoverable failure can keep the run its attempt stored instead: the next turn's request
+    then starts with what the run sent, which a provider's prompt cache still holds.
     """
     record = run.record
     try:
         scope_context = run.scope_context or adapter.load_scope()
         storage, session = scope_context.storage, scope_context.stored_or_first_session()
+        recover = recover_stopped_run if stopped_by_user else recover_failed_run if recover_failure else None
         if (
-            stopped_by_user
+            recover is not None
             and record.run_id is not None
-            and recover_stopped_run(storage, session, record.run_id, response_event_id)
+            and recover(storage, session, record.run_id, response_event_id)
         ):
             return
         persist_interrupted_replay_snapshot(
@@ -1016,7 +1036,15 @@ async def _settle_failure(
             ).to_wire(fallback=failure.reply.text.strip())
         publish_error_run_metadata(sinks, error_info=error_info)
         failure = replace(failure, error_info=error_info)
-    await _record_interrupted(ctx, adapter, sinks, run, continuation, RunStatus.error)
+    await _record_interrupted(
+        ctx,
+        adapter,
+        sinks,
+        run,
+        continuation,
+        RunStatus.error,
+        recover_failure=is_recoverable_failure_error(failure.reply.error),
+    )
     if sinks.on_failed is not None:
         sinks.on_failed(failure)
     return failure.reply

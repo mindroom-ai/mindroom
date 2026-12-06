@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from mindroom.history.types import HistoryScope
 from mindroom.llm.message_meta import InvalidStamp, ModelProvenance
-from mindroom.llm.runs import TeamRunRecord
+from mindroom.llm.runs import RunRecord, TeamRunRecord
 from mindroom.llm.usage import TOKEN_FIELDS, RequestUsage, TokenCounts
 
 if TYPE_CHECKING:
@@ -28,12 +28,11 @@ __all__ = [
     "helper_usage_snapshot",
     "project_model_entry",
     "project_token_counters",
-    "request_usage",
     "run_usage_snapshot",
     "stored_token_counts",
 ]
 
-# Run metadata key holding the projected usage of requests mid-turn compaction folded out of the run's messages.
+# Run metadata key holding projected usage for requests whose messages were folded or discarded.
 COMPACTED_REQUESTS_METADATA_KEY = "mindroom_compacted_requests"
 
 type IndependentUsageKind = Literal[
@@ -86,7 +85,7 @@ def run_usage_snapshot(record: AnyRunRecord, *, kind: IndependentUsageKind | Non
     """Return the ledger snapshot of ``record``'s usage, without the times of the save that records it.
 
     It keeps the run's attribution, its requester, its token counters in total and per model, and its requests: those
-    mid-turn compaction carried out of its messages, then those its messages answered (``_message_request_snapshot``),
+    carried out of replay, then those its messages answered (``_message_request_snapshot``),
     plus observed provider attempts, never conversation content. A run resumed from a row worker code wrote can hold
     values of any shape: an attribution value that is not a scalar is left out, and a parent or a counter of another
     shape becomes ``False`` for the reporter (``project_token_counters``). ``kind`` records the run as that helper,
@@ -111,11 +110,7 @@ def run_usage_snapshot(record: AnyRunRecord, *, kind: IndependentUsageKind | Non
     if isinstance(requester, str):
         snapshot["metadata"] = {"requester_id": requester}
     snapshot["metrics"] = {} if record.metrics is None else _project_run_metrics(record.metrics)
-    requests = (_message_request_snapshot(message) for message in record.messages)
-    snapshot["requests"] = [
-        *_carried_requests(record, metadata),
-        *(request for request in requests if request is not None),
-    ]
+    snapshot["requests"] = _run_request_snapshots(record)
     if record.provider_calls:
         snapshot["provider_calls"] = [call.to_dict() for call in record.provider_calls]
     if kind is not None:
@@ -123,49 +118,41 @@ def run_usage_snapshot(record: AnyRunRecord, *, kind: IndependentUsageKind | Non
     return snapshot
 
 
-def request_usage(message: Message) -> RequestUsage | None:
-    """Return the usage of the provider request ``message`` answered, or None when it is not one.
-
-    That is an assistant message of the run that holds it, not a history copy, that reported token counters, unless
-    they sum a retried request's attempts, which describe no one request. Its model is the one its provenance stamp
-    records; a message stored before stamps existed and a stamp of another shape name none alike, which
-    ``_message_request_snapshot`` tells apart.
-    """
-    if (
-        message.role != "assistant"
-        or message.from_history
-        or message.meta.aggregate_usage
-        or not message.metrics.reported
-    ):
-        return None
-    return RequestUsage(
-        created_at=message.created_at,
-        metrics=message.metrics,
-        model=message.meta.model if isinstance(message.meta.model, ModelProvenance) else None,
-    )
+def _run_request_snapshots(record: AnyRunRecord) -> list[dict[str, object]]:
+    """Project carried and retained requests alike for conversation and helper runs."""
+    return [
+        *_carried_requests(record),
+        *(request for message in record.messages if (request := _message_request_snapshot(message)) is not None),
+    ]
 
 
 def _message_request_snapshot(message: Message) -> dict[str, object] | None:
-    """Return the ledger snapshot of the request ``message`` answered (``request_usage``), or None when it is not one.
+    """Project the usage of a request this run answered, not history or the sum of a retried request's attempts.
 
     A provenance stamp of another shape, as a row worker code wrote can hold, stays visible to the reporter as invalid
     attribution (``False``), apart from a message stored before stamps existed, whose model the report infers.
     """
-    request = request_usage(message)
-    if request is None:
+    if message.role != "assistant" or message.from_history or message.meta.aggregate_usage:
         return None
-    snapshot = _project_request(request)
-    assert snapshot is not None, "a request reported counters, so it projects to a snapshot"
-    if isinstance(message.meta.model, InvalidStamp):
+    model = message.meta.model
+    snapshot = _project_request(
+        RequestUsage(
+            created_at=message.created_at,
+            metrics=message.metrics,
+            model=model if isinstance(model, ModelProvenance) else None,
+        ),
+    )
+    if snapshot is not None and isinstance(model, InvalidStamp):
         snapshot["model"] = snapshot["model_provider"] = False
     return snapshot
 
 
-def _carried_requests(record: AnyRunRecord, metadata: Mapping[str, object]) -> list[dict[str, object]]:
-    """Return the usage mid-turn compaction carried out of the run's messages, minus any message it still saves.
+def _carried_requests(record: AnyRunRecord) -> list[dict[str, object]]:
+    """Return the usage carried out of replay, minus any message the run still saves.
 
     A reply that failed after a compaction can still hold some folded messages, which already count.
     """
+    metadata = record.metadata if isinstance(record.metadata, dict) else {}
     carried = metadata.get(COMPACTED_REQUESTS_METADATA_KEY)
     if not isinstance(carried, list):
         return []
@@ -180,15 +167,15 @@ def _carried_requests(record: AnyRunRecord, metadata: Mapping[str, object]) -> l
     return requests
 
 
-def carry_request_usage(record: AnyRunRecord, folded: Sequence[Message]) -> None:
-    """Keep the usage of folded requests in the run, since their messages leave it.
+def carry_request_usage(record: AnyRunRecord, dropped: Sequence[Message]) -> None:
+    """Keep usage for requests whose messages are compacted or discarded.
 
     Each request keeps its message id, so a run that still saves that message (a reply that failed afterwards) is not
     counted twice.
     """
     requests = [
         {**request, "message_id": message.id}
-        for message in folded
+        for message in dropped
         if (request := _message_request_snapshot(message)) is not None
     ]
     if not requests:
@@ -200,7 +187,7 @@ def carry_request_usage(record: AnyRunRecord, folded: Sequence[Message]) -> None
 
 
 def helper_usage_snapshot(
-    usage: HelperUsage,
+    usage: HelperUsage | RunRecord,
     *,
     usage_id: str,
     kind: IndependentUsageKind,
@@ -208,20 +195,30 @@ def helper_usage_snapshot(
 ) -> dict[str, object]:
     """Return the snapshot of helper usage recorded as ``usage_id`` for ``requester_id``, with a run snapshot's keys.
 
+    Whole helper runs use the conversation ledger's request projection, including carried usage.
     A model or provider left unknown is omitted, and a request that reported no counters is not listed.
     """
+    if isinstance(usage, RunRecord):
+        provider, voice, requests = usage.model_provider, None, _run_request_snapshots(usage)
+    else:
+        provider, voice = usage.provider, usage.voice
+        requests = (
+            None
+            if voice is not None
+            else [request for request in map(_project_request, usage.requests) if request is not None]
+        )
     snapshot: dict[str, object] = {"run_id": usage_id, "parent_run_id": None, "team_id": None, "user_id": requester_id}
-    if usage.provider is not None:
-        snapshot["model_provider"] = usage.provider
+    if provider is not None:
+        snapshot["model_provider"] = provider
     if usage.model is not None:
         snapshot["model"] = usage.model
     snapshot["created_at"] = usage.created_at
-    if usage.voice is not None:
-        snapshot["voice_seconds"] = usage.voice.seconds
-        snapshot["voice_finalized"] = usage.voice.finalized
-    snapshot["metrics"] = _project_run_metrics(usage.metrics)
-    if usage.voice is None:
-        snapshot["requests"] = [request for request in map(_project_request, usage.requests) if request is not None]
+    if voice is not None:
+        snapshot["voice_seconds"] = voice.seconds
+        snapshot["voice_finalized"] = voice.finalized
+    snapshot["metrics"] = {} if usage.metrics is None else _project_run_metrics(usage.metrics)
+    if requests is not None:
+        snapshot["requests"] = requests
     if usage.provider_calls:
         snapshot["provider_calls"] = [call.to_dict() for call in usage.provider_calls]
     snapshot["kind"] = kind

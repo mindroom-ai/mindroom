@@ -29,14 +29,7 @@ from google.genai.types import (
 from mindroom.llm.errors import MALFORMED_TOOL_CALL, InvalidRequest, ProviderError
 from mindroom.llm.media import canonical_mime_type, file_text, image_mime_type, is_text_mime_type, rendered_label
 from mindroom.llm.messages import stored_tool_call, system_text, tool_result_view
-from mindroom.llm.provider import (
-    ReasoningDelta,
-    StreamProgress,
-    TextDelta,
-    ToolCallReady,
-    UsageReported,
-    hosted_tool_started,
-)
+from mindroom.llm.provider import ReasoningDelta, TextDelta, ToolCallReady, UsageReported, hosted_tool_started
 from mindroom.llm.tool_search import call_arguments
 from mindroom.llm.usage import MessageMetrics, TokenCounts
 from mindroom.providers.errors import (
@@ -577,15 +570,14 @@ def read_chunk(reply: GeminiReply, chunk: GenerateContentResponse) -> list[Strea
     Gemini repeats the reply's cumulative usage on every chunk, so each chunk that carries usage reports it first, as
     a partial report that replaces the one before. Only the usage of a finished candidate or of a blocked prompt, the
     reply's total, counts toward the reply's own usage. A candidate that ended in a malformed tool call reports its
-    usage and nothing else; ``malformed_tool_call_error`` then ends the reply. A chunk that shows Google Search
-    grounding or code execution at work reports that hosted tool's start. URL Context and tool prompt usage also mark
-    hosted work, without committing the attempt.
+    usage and nothing else; ``malformed_tool_call_error`` then ends the reply. Google Search grounding, URL Context,
+    tool prompt usage, code execution, and other server-side tool parts mark hosted work and commit the attempt.
     """
     usage_metadata = chunk.usage_metadata
     has_tool_prompt = usage_metadata is not None and (usage_metadata.tool_use_prompt_token_count or 0) > 0
     if not chunk.candidates:
         if chunk.prompt_feedback is None or chunk.prompt_feedback.block_reason is None:
-            return [StreamProgress(hosted_tool=True)] if has_tool_prompt else []
+            return [hosted_tool_started("tool_use_prompt")] if has_tool_prompt else []
         # A blocked prompt gets feedback instead of a candidate, which ends the reply.
         reply.prompt_blocked = True
         if usage_metadata is None:
@@ -605,9 +597,8 @@ def read_chunk(reply: GeminiReply, chunk: GenerateContentResponse) -> list[Strea
         events.append(UsageReported(so_far, final=False))
     if finish_reason != MALFORMED_FUNCTION_CALL_FINISH_REASON:
         parts = candidate.content.parts if candidate.content is not None else None
-        grounded = candidate.grounding_metadata is not None
-        if grounded or candidate.url_context_metadata is not None or has_tool_prompt:
-            events.append(hosted_tool_started("google_search") if grounded else StreamProgress(hosted_tool=True))
+        if candidate.grounding_metadata is not None or candidate.url_context_metadata is not None or has_tool_prompt:
+            events.append(hosted_tool_started("server_tool"))
         if any(part.executable_code is not None or part.code_execution_result is not None for part in parts or ()):
             events.append(hosted_tool_started("code_execution"))
         events.extend(event for part in parts or () for event in _read_part(reply, part))
@@ -648,7 +639,7 @@ def _read_part(reply: GeminiReply, part: Part) -> list[StreamEvent]:
         events.append(ToolCallReady(call))
     if server_tool := part.model_dump(mode="json", include=set(_SERVER_TOOL_FIELDS), exclude_none=True):
         reply.parts.append(server_tool if signature is None else {**server_tool, "thought_signature": signature})
-        events.append(StreamProgress(hosted_tool=True))
+        events.append(hosted_tool_started("server_tool"))
     return events
 
 

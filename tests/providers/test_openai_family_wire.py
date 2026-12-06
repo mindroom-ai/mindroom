@@ -31,6 +31,8 @@ from openai.types.responses import (
 from pydantic import BaseModel
 from structlog.testing import capture_logs
 
+from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.budgets.pricing import model_prices, price_provider_calls, price_run_usage
 from mindroom.config.main import Config
 from mindroom.config.models import ModelConfig, ModelPricing
@@ -44,6 +46,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelOutputLimitError,
     ModelSafeguardRefusal,
     ProviderError,
     ProviderUnavailable,
@@ -98,10 +101,12 @@ from mindroom.providers.registry import check_extra_kwargs, configured_model
 from mindroom.redaction import redact_sensitive_data
 from mindroom.token_counting.counts import count
 from mindroom.token_counting.requests import MEDIA_ALLOWANCE_TOKENS
+from tests.agent_loop.helpers import run_loop, spec
 from tests.history_helpers import stamp_request_identity
 from tests.providers.bare_adapter import patch_turn_clock
 from tests.providers.golden_support import (
     PacedBytes,
+    Wire,
     encoded_response,
     hide_provider_environment,
     httpx2_transport,
@@ -286,11 +291,23 @@ async def test_openrouter_only_times_visible_text_with_counted_reasoning(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["usage", "zero-usage", "online-model", "search-options"])
+@pytest.mark.parametrize(
+    ("source", "server_tool_use", "commits"),
+    [
+        pytest.param("usage", {"web_search_requests": 1}, True, id="web-search"),
+        pytest.param("usage", {"tool_search_requests": 1}, False, id="tool-search"),
+        pytest.param("usage", {"tool_search_requests": 1, "web_search_requests": 1}, True, id="mixed"),
+        pytest.param("usage", {"web_search_requests": 0, "tool_search_requests": -1}, None, id="non-positive"),
+        pytest.param("online-model", None, None, id="online-model"),
+        pytest.param("search-options", None, None, id="search-options"),
+    ],
+)
 async def test_chat_omits_decode_for_hosted_search(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source: str,
+    server_tool_use: dict[str, int] | None,
+    commits: bool | None,
 ) -> None:
     patch_turn_clock(monkeypatch, 0, 0.25, 0.5, 1)
     reply = _chat_reply(_chunk({"content": "Pack "}), _chunk({"content": "light."}, finish_reason="stop"))
@@ -299,19 +316,77 @@ async def test_chat_omits_decode_for_hosted_search(
         config["id"] += ":online"
     elif source == "search-options":
         config = {**_OPENAI_CHAT, "extra_kwargs": {"request_params": {"web_search_options": {}}}}
-    else:
-        reply["sse"][-2] = _chunk(usage={**_USAGE, "server_tool_use": {"web_search_requests": int(source == "usage")}})
+    elif server_tool_use is not None:
+        reply["sse"][-2] = _chunk(usage={**_USAGE, "server_tool_use": server_tool_use})
     built = _Built(tmp_path, config, reply)
 
     events = [event async for event in built.adapter.stream(ModelRequest(messages=[_user()]))]
 
     progress = [event for event in events if isinstance(event, StreamProgress)]
-    assert progress == ([StreamProgress(hosted_tool=True)] if source == "usage" else [])
+    assert progress == ([StreamProgress(commits=commits, hosted_tool=True)] if commits is not None else [])
     [turn] = [event for event in events if isinstance(event, TurnCompleted)]
     metrics = turn.message.metrics
     assert metrics.tokens.output_tokens == 12
-    expected = (0.25, 12) if source == "zero-usage" else (None, 0)
+    expected = (0.25, 12) if source == "usage" and commits is None else (None, 0)
     assert (metrics.decode_duration, metrics.decode_output_tokens) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("counter", "retry"), [("web_search_requests", False), ("tool_search_requests", True)])
+async def test_chat_empty_output_limit_retries_only_read_only_hosted_work(
+    tmp_path: Path,
+    counter: str,
+    *,
+    retry: bool,
+) -> None:
+    config = {"provider": "openrouter", "id": "openai/gpt-6-astra:online", "api_key": "test-key"}
+    cut_off = _chat_reply(_chunk({"reasoning": "Consider the weather."}, finish_reason="length"))
+    cut_off["sse"][-2] = _chunk(usage={**_USAGE, "server_tool_use": {counter: 1}})
+    recovery = _chat_reply(_chunk({"content": "Pack a raincoat."}, finish_reason="stop"))
+    wire = Wire(encoded_response(cut_off), encoded_response(recovery if retry else cut_off))
+    agent = spec(openai_family_adapter(config, tmp_path, wire.respond))
+    hooks = LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output)
+
+    if retry:
+        _, record = await run_loop(agent, [_user()], hooks=hooks)
+        assert record.content == "Pack a raincoat."
+    else:
+        with pytest.raises(ModelOutputLimitError, match="output token limit while reasoning"):
+            await run_loop(agent, [_user()], hooks=hooks)
+
+    assert len(wire.requests) == (2 if retry else 1)
+
+
+_GROQ_EXECUTED_TOOLS = [{"index": 0, "type": "search", "output": "Rain tomorrow."}]
+
+
+def test_groq_compound_executed_tools_mark_hosted_work() -> None:
+    stream = ChatStream(ChatWire(route="groq", system_role="system"))
+    payload = _chunk(
+        {"executed_tools": _GROQ_EXECUTED_TOOLS},
+        finish_reason="length",
+        x_groq={"usage": {**_USAGE, "server_tool_use": {"tool_search_requests": 1}}},
+    )
+
+    events = stream.add(ChatCompletionChunk.model_validate(payload["data"]))
+
+    assert [event for event in events if isinstance(event, StreamProgress)] == [
+        StreamProgress(commits=True, hosted_tool=True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_groq_compound_does_not_repeat_hosted_work_after_an_empty_output_limit(tmp_path: Path) -> None:
+    config = {"provider": "groq", "id": "groq/compound", "api_key": "test-key"}
+    cut_off = _chat_reply(_chunk({"executed_tools": _GROQ_EXECUTED_TOOLS}, finish_reason="length"))
+    recovery = _chat_reply(_chunk({"content": "Pack a raincoat."}, finish_reason="stop"))
+    wire = Wire(encoded_response(cut_off), encoded_response(recovery))
+    agent = spec(openai_family_adapter(config, tmp_path, wire.respond))
+
+    with pytest.raises(ModelOutputLimitError):
+        await run_loop(agent, [_user()], hooks=LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output))
+
+    assert len(wire.requests) == 1
 
 
 @pytest.mark.asyncio

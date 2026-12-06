@@ -9,11 +9,10 @@ from typing import TYPE_CHECKING
 
 from mindroom.constants import resolve_session_state_root
 from mindroom.history.storage import new_scope_session
-from mindroom.llm.usage import HelperUsage
 from mindroom.logging_config import get_logger
 from mindroom.session_storage.agent_storage import create_state_storage
 from mindroom.session_storage.lanes import run_session_storage_operation
-from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME, request_usage
+from mindroom.usage.storage import SYSTEM_USAGE_OWNER, SYSTEM_USAGE_STORAGE_NAME
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -21,6 +20,7 @@ if TYPE_CHECKING:
     from mindroom.constants import RuntimePaths
     from mindroom.history.session_context import ScopeSessionContext
     from mindroom.llm.runs import RunRecord
+    from mindroom.llm.usage import HelperUsage
     from mindroom.session_storage.store import ConversationStore
     from mindroom.session_storage.types import ConversationSession
     from mindroom.usage.storage import IndependentUsageKind
@@ -31,7 +31,6 @@ __all__ = [
     "helper_usage_context",
     "helper_usage_owner_context",
     "record_helper_usage",
-    "record_run_usage",
     "record_system_usage",
 ]
 
@@ -79,7 +78,7 @@ def helper_usage_owner_context(owner: HelperUsageOwner | None) -> Iterator[None]
 
 
 async def record_helper_usage(
-    usage: HelperUsage,
+    usage: HelperUsage | RunRecord,
     *,
     owner: HelperUsageOwner,
     kind: IndependentUsageKind,
@@ -96,31 +95,6 @@ async def record_helper_usage(
             usage=usage,
             initial_session=owner.initial_session,
         ),
-    )
-
-
-async def record_run_usage(
-    run: RunRecord,
-    *,
-    owner: HelperUsageOwner,
-    kind: IndependentUsageKind,
-    requester_id: str | None,
-) -> None:
-    """Keep the usage of a helper that ran as a whole agent run: a workflow participant's turn or a skill review."""
-    await record_helper_usage(_run_usage(run), owner=owner, kind=kind, requester_id=requester_id)
-
-
-def _run_usage(run: RunRecord) -> HelperUsage:
-    """Return the usage of ``run``: its model, time, and metrics, with each request its messages answered."""
-    assert run.metrics is not None
-    return HelperUsage(
-        run_id=run.run_id,
-        model=run.model,
-        provider=run.model_provider,
-        metrics=run.metrics,
-        requests=tuple(request for message in run.messages if (request := request_usage(message)) is not None),
-        created_at=run.created_at,
-        provider_calls=tuple(run.provider_calls),
     )
 
 
