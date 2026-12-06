@@ -183,7 +183,8 @@ def command_mention_names(
     runtime_paths: RuntimePaths,
 ) -> tuple[str, ...]:
     """Return the names and Matrix IDs of agents and teams a message's pills can use to aim a command."""
-    user_ids = _explicit_mentioned_user_ids(visible_content_from_content(content)) or ()
+    if not (user_ids := _explicit_mentioned_user_ids(visible_content_from_content(content))):
+        return ()
     registry = entity_identity_registry(config, runtime_paths)
     return tuple(
         name
@@ -453,15 +454,14 @@ def _is_command_message(msg: ResolvedVisibleMessage, config: Config, runtime_pat
     visible = visible_content_from_content(msg.content)
     if visible.get("msgtype") not in (None, "m.text", "m.emote"):
         return False
-    if mentions_owner_alone(msg.content, config, runtime_paths):
-        return False
     visible_body = visible.get("body")
     body = visible_body if isinstance(visible_body, str) else msg.body
     mention_names = command_mention_names(msg.content, config, runtime_paths)
-    return (
+    is_command = (
         command_parser.parse(body, mention_names) is not None
         or goal_has_task(command_input(body, mention_names)) is False
     )
+    return is_command and not mentions_owner_alone(msg.content, config, runtime_paths)
 
 
 def has_multiple_non_agent_users_in_thread(

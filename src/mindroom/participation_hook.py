@@ -1,10 +1,11 @@
 """The participation check of a reply, run before its first model request.
 
-An agent that already took part in a thread decides whether to reply again. The decision is asked of the configured
-judgment backend first, which reads tool calls and files as placeholders; when that backend abstains or cannot read
-the conversation, the reply's own model answers a decision request: the reply's request with the decision prompt
-appended to its exact messages and tool selection disabled, so the decision carries the reply's tools and settings,
-such as deferred tool search and native compaction, and the provider's prompt cache serves the reply that follows.
+An agent that already took part in a thread decides whether to reply again. The configured judgment backend usually
+goes first and reads tool calls and files as placeholders. The reply model judges if no backend can decide, or first
+if compaction hid the assistant's prior replies. If that first check fails, the configured backend can still judge
+readable messages after the summary, but never sees the summary itself.
+The reply-model check appends a decision prompt to the reply's exact messages and disables tool selection. It keeps
+the reply's tools and settings so the provider's prompt cache can serve the reply that follows.
 """
 
 from __future__ import annotations
@@ -212,7 +213,8 @@ async def _request_decision(
     state: LoopState,
     judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
 ) -> ParticipationDecision:
-    if gate.is_enabled is not None and not gate.is_enabled():
+    instructions = gate.instructions if gate.live_instructions is None else gate.live_instructions()
+    if instructions is None:
         return ParticipationDecision(action="error", reason="participation_disabled")
     fallback = "no_judgment_backend"
     compacted_conversation: tuple[JudgmentMessage, ...] = ()
@@ -231,7 +233,7 @@ async def _request_decision(
                 return outcome
             fallback = outcome
     logger.info("Participation judged", judge="reply_model", fallback=fallback)
-    decision = await _reply_model_decision(model, gate, state, judgment_model)
+    decision = await _reply_model_decision(model, instructions, state, judgment_model)
     # The configured judge checks its own AI policy, even if the reply model was denied for judgment.
     if decider is not None and compacted_conversation and decision.action == "error":
         outcome = await decider(compacted_conversation)
@@ -243,13 +245,13 @@ async def _request_decision(
 
 async def _reply_model_decision(
     model: ModelProvider,
-    gate: ParticipationGate,
+    instructions: str,
     state: LoopState,
     judgment_model: Callable[[], Awaitable[ModelProvider]] | None,
 ) -> ParticipationDecision:
     prompt = _DECISION_INSTRUCTION
-    if gate.instructions:
-        prompt += f"\nAgent participation guidance:\n{gate.instructions}"
+    if instructions:
+        prompt += f"\nAgent participation guidance:\n{instructions}"
     decision_messages = [deepcopy(message) for message in state.messages]
     decision_messages.append(Message(role="user", content=render_transient_context([prompt])))
     try:

@@ -41,9 +41,12 @@ from mindroom.participation import ParticipationDecision, ParticipationGate
 from mindroom.participation_hook import participation_hook
 from mindroom.participation_judgment import create_participation_decider
 from mindroom.providers import registry as provider_registry
+from mindroom.reply_turn.request import ResponseRequest
+from mindroom.response_runner import _participation_for_request
+from mindroom.response_sources import ResponseSources
 from mindroom.tool_system.events import ToolTraceEntry
 from tests.agent_loop.helpers import collect, context, spec
-from tests.conftest import install_model_providers, test_runtime_paths
+from tests.conftest import install_model_providers, request_envelope, test_runtime_paths
 from tests.fakes.scripted_model import Await, ScriptedModel, answer, calls, tool_call
 from tests.identity_helpers import entity_ids, persist_entity_accounts
 from tests.judgment_helpers import install_judgment_post
@@ -856,6 +859,68 @@ async def test_compaction_without_a_new_assistant_reply_falls_back_to_the_reply_
     assert any(message.content == summary.content for message in model.requests[0].messages)
     judged = [entry for entry in logs if entry["event"] == "Participation judged"]
     assert [(entry["judge"], entry["fallback"]) for entry in judged] == [("reply_model", "compacted_history")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instructions", ["Use the current edition.", "", None], ids=["updated", "cleared", "disabled"])
+async def test_compacted_participation_uses_reloaded_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    instructions: str | None,
+) -> None:
+    """An admitted gate picks up edited guidance or an opt-out before making any judgment request."""
+    old_guidance = "Use the printed edition."
+    config = Config.model_validate(
+        {
+            "agents": {"helper": {"display_name": "Helper", "participation": {"instructions": old_guidance}}},
+            "models": {"cheap": {"provider": "openai", "id": "cheap"}},
+            "judgments": {"default": {"provider": "llm", "model": "cheap"}},
+        },
+    )
+    paths = test_runtime_paths(tmp_path)
+    persist_entity_accounts(config, paths)
+    envelope = request_envelope(agent_name="helper", thread_id="$thread", prompt="Where is the handbook?")
+    request = ResponseRequest(
+        thread_history=(),
+        prompt=envelope.body,
+        response_envelope=envelope,
+        sources=ResponseSources((envelope.source_event_id,), (envelope.source_event_id,)),
+        participation=config.agents["helper"].participation,
+    )
+    current = config
+    gate = _participation_for_request(request, config, paths, config_provider=lambda: current)
+    assert gate is not None
+    assert gate.decider is not None
+    current = config.model_copy(deep=True)
+    current.agents["helper"].participation = ParticipationConfig(
+        enabled=instructions is not None,
+        instructions=instructions or "",
+    )
+    judge = ScriptedModel([answer('{"decision": true}')])
+    install_model_providers(monkeypatch, {"cheap": judge})
+    model = ScriptedModel([answer(_RESPOND), answer("On the wiki.")])
+    messages = [
+        compaction_summary_message("The assistant checked the handbook.", run_local=False),
+        Message(role="user", content=_msg("@alice:example.org", envelope.body)),
+    ]
+
+    record = await _reply(model, gate, messages)
+
+    assert judge.requests == []
+    if instructions is None:
+        assert not record.content
+        assert gate.decision == ParticipationDecision(action="error", reason="participation_disabled")
+        assert model.requests == []
+    else:
+        assert record.content == "On the wiki."
+        decision_request, _reply_request = model.requests
+        assert decision_request.tool_choice == "none"
+        prompt = str(decision_request.messages[-1].content)
+        assert old_guidance not in prompt
+        if instructions:
+            assert f"Agent participation guidance:\n{instructions}" in prompt
+        else:
+            assert "Agent participation guidance:" not in prompt
 
 
 @pytest.mark.asyncio
