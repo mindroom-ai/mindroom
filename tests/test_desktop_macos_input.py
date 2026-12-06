@@ -160,7 +160,7 @@ def test_scroll_wheel_uses_expected_axis_and_sign(
     """Global scroll moves to the target and posts the requested direction in Quartz's convention."""
     scroll(-500, 100, clicks=clicks, horizontal=horizontal, check=lambda _point: None)
     assert quartz.posted[0]["point"] == (-500, 100)
-    assert quartz.posted[1] == {"wheel": expected_wheel}
+    assert quartz.posted[1] == {"wheel": expected_wheel, "point": (-500, 100)}
 
 
 def test_drag_revalidates_after_hover_before_press(quartz: SimpleNamespace) -> None:

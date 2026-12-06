@@ -86,7 +86,7 @@ def _create_mouse_event(api: Any, kind: int, point: tuple[int, int], button: int
     return event
 
 
-def _create_scroll_event(api: Any, *, clicks: int, horizontal: bool) -> Any:  # noqa: ANN401
+def _create_scroll_event(api: Any, point: tuple[int, int], *, clicks: int, horizontal: bool) -> Any:  # noqa: ANN401
     # Callers pass +clicks for up/right and -clicks for down/left.
     # Quartz uses +up/-down on wheel1 and +left/-right on wheel2.
     event = api.CGEventCreateScrollWheelEvent(
@@ -99,6 +99,8 @@ def _create_scroll_event(api: Any, *, clicks: int, horizontal: bool) -> Any:  # 
     if event is None:
         msg = "macOS could not create a scroll event."
         raise RuntimeError(msg)
+    # A wheel event can inherit the pre-move cursor position because kCGEventMouseMoved is asynchronous.
+    api.CGEventSetLocation(event, point)
     return event
 
 
@@ -356,7 +358,7 @@ def scroll(
     api = _quartz()
     move(x, y, check=check)
     _run_check(check, (x, y))
-    event = _create_scroll_event(api, clicks=clicks, horizontal=horizontal)
+    event = _create_scroll_event(api, (x, y), clicks=clicks, horizontal=horizontal)
     api.CGEventPost(api.kCGHIDEventTap, event)
 
 
@@ -489,8 +491,7 @@ def scroll_background(
     check((x, y))
     _settle_pointer(_PidTarget(pid, window_id, window_rect, next(_CLICK_GROUP_IDS)), (x, y), on_post)
     check((x, y))
-    event = _create_scroll_event(api, clicks=clicks, horizontal=horizontal)
-    api.CGEventSetLocation(event, (x, y))
+    event = _create_scroll_event(api, (x, y), clicks=clicks, horizontal=horizontal)
     # Unlike mouse events, AppKit always reads wheel window locations as window-local, top-left coordinates.
     loc_x, loc_y = (x, y) if window_rect is None else (x - window_rect.x, y - window_rect.y)
     macos_skylight.set_window_location(event, float(loc_x), float(loc_y))
