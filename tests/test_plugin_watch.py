@@ -30,7 +30,7 @@ async def test_plugin_change_collection_offloads_tree_snapshots(
         to_thread_calls += 1
         return function(*args, **kwargs)
 
-    monkeypatch.setattr(file_watcher, "_tree_snapshot", fake_tree_snapshot)
+    monkeypatch.setattr(file_watcher, "tree_snapshot", fake_tree_snapshot)
     monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
 
     changed_paths = await plugin_watch._collect_plugin_root_changes((root,), last_snapshot_by_root)
@@ -62,7 +62,7 @@ async def test_plugin_change_collection_preserves_concurrently_replaced_snapshot
         last_snapshot_by_root[root] = replaced_snapshot
         return result
 
-    monkeypatch.setattr(file_watcher, "_tree_snapshot", fake_tree_snapshot)
+    monkeypatch.setattr(file_watcher, "tree_snapshot", fake_tree_snapshot)
     monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
 
     changed_paths = await plugin_watch._collect_plugin_root_changes((root,), last_snapshot_by_root)

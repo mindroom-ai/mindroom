@@ -25,11 +25,29 @@ if TYPE_CHECKING:
 
 __all__ = [
     "DNS_LABEL",
+    "MODULE_IMPORT_CACHE",
     "PLUGIN_API_VERSION",
+    "PLUGIN_CACHE",
+    "PLUGIN_MANIFEST",
+    "ModuleCacheEntry",
+    "PluginBase",
     "PluginValidationError",
     "SkippedPlugin",
     "agno_migration_error",
+    "collect_plugin_bases",
     "declared_tool_metadata",
+    "import_by_name",
+    "import_name",
+    "load_plugin_base",
+    "log_failed_plugin_entry",
+    "log_skipped_plugin_entry",
+    "module_name",
+    "outside_other_plugins",
+    "package_parts",
+    "plugin_package_name",
+    "prepare_module",
+    "resolve_plugin_root",
+    "restore_plugin_package_chain",
 ]
 
 logger = get_logger(__name__)
@@ -37,7 +55,7 @@ logger = get_logger(__name__)
 # The (major, minor) plugin API version `mindroom.plugin_api` exports; docs/plugins.md says when to bump it.
 PLUGIN_API_VERSION = (1, 56)
 _PLUGIN_API_PATTERN = re.compile(r"([0-9]+)\.([0-9]+)")
-_PLUGIN_MANIFEST = "mindroom.plugin.json"
+PLUGIN_MANIFEST = "mindroom.plugin.json"
 # One DNS label, as a plugin origin's host takes its plugin's name and a label the plugin picks.
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -89,7 +107,7 @@ class _PluginManifest:
 
 
 @dataclass(frozen=True)
-class _PluginBase:
+class PluginBase:
     """Loaded plugin details that depend only on the manifest."""
 
     name: str
@@ -117,7 +135,9 @@ class _PluginCacheEntry:
 
 
 @dataclass(frozen=True, eq=False)
-class _ModuleCacheEntry:
+class ModuleCacheEntry:
+    """One imported plugin module and the tools it registered while executing."""
+
     module: ModuleType
     # The tools the module registered while it executed.
     registrations: Mapping[str, ToolMetadata]
@@ -132,9 +152,9 @@ class SkippedPlugin:
     root: Path | None = None
 
 
-_PLUGIN_CACHE: dict[Path, _PluginCacheEntry] = {}
+PLUGIN_CACHE: dict[Path, _PluginCacheEntry] = {}
 # Keyed by module name, because nested plugin roots can import one file under several owners.
-_MODULE_IMPORT_CACHE: dict[str, _ModuleCacheEntry] = {}
+MODULE_IMPORT_CACHE: dict[str, ModuleCacheEntry] = {}
 
 
 class _SourceFileLoader(machinery.SourceFileLoader):
@@ -174,15 +194,15 @@ def _warn_once(message: str, *, path: Path) -> None:
     logger.warning(message, path=str(path))
 
 
-def _collect_plugin_bases(
+def collect_plugin_bases(
     plugin_entries: list[PluginEntryConfig],
     runtime_paths: RuntimePaths,
-) -> tuple[list[tuple[_PluginBase, PluginEntryConfig]], list[SkippedPlugin]]:
+) -> tuple[list[tuple[PluginBase, PluginEntryConfig]], list[SkippedPlugin]]:
     """Resolve the enabled plugin roots and manifests of one config, skipping and logging the entries that fail.
 
     The skipped entries are the ones whose tool names cannot even be inspected. Two manifests with one name raise.
     """
-    plugin_bases: list[tuple[_PluginBase, PluginEntryConfig]] = []
+    plugin_bases: list[tuple[PluginBase, PluginEntryConfig]] = []
     skipped: list[SkippedPlugin] = []
     for plugin_entry in plugin_entries:
         if not plugin_entry.enabled:
@@ -193,9 +213,9 @@ def _collect_plugin_bases(
             root, package = _locate_plugin(plugin_entry.path, runtime_paths)
             # Before its manifest loads, so a plugin whose manifest fails still adds no built-in tools.
             record_plugin_root(root)
-            plugin_base = replace(_load_plugin_base(root), package=package)
+            plugin_base = replace(load_plugin_base(root), package=package)
         except Exception as exc:
-            _log_failed_plugin_entry(plugin_entry, root, exc)
+            log_failed_plugin_entry(plugin_entry, root, exc)
             skipped.append(SkippedPlugin(plugin_entry.path, exc, root))
             continue
 
@@ -204,15 +224,15 @@ def _collect_plugin_bases(
     return plugin_bases, skipped
 
 
-def _log_failed_plugin_entry(plugin_entry: PluginEntryConfig, root: Path | None, exc: BaseException) -> None:
+def log_failed_plugin_entry(plugin_entry: PluginEntryConfig, root: Path | None, exc: BaseException) -> None:
     """Log one configured plugin that failed to load, not calling a required one skipped, since the primary refuses it."""
     if plugin_entry.required:
         logger.warning("Required plugin failed to load", plugin_path=plugin_entry.path, error=str(exc))
     else:
-        _log_skipped_plugin_entry(plugin_entry.path, root, exc)
+        log_skipped_plugin_entry(plugin_entry.path, root, exc)
 
 
-def _log_skipped_plugin_entry(
+def log_skipped_plugin_entry(
     plugin_path: str,
     root: Path | None,
     exc: BaseException,
@@ -235,7 +255,7 @@ def _log_skipped_plugin_entry(
 
 
 def _reject_duplicate_plugin_manifest_names(
-    plugin_bases: list[tuple[_PluginBase, PluginEntryConfig]],
+    plugin_bases: list[tuple[PluginBase, PluginEntryConfig]],
 ) -> None:
     """Fail plugin loading when configured manifests reuse the same plugin name."""
     manifest_paths_by_name: dict[str, list[Path]] = {}
@@ -254,7 +274,8 @@ def _reject_duplicate_plugin_manifest_names(
     raise PluginValidationError(msg)
 
 
-def _resolve_plugin_root(plugin_path: str, runtime_paths: RuntimePaths) -> Path:
+def resolve_plugin_root(plugin_path: str, runtime_paths: RuntimePaths) -> Path:
+    """Resolve a configured plugin path or package spec to its root directory."""
     return _locate_plugin(plugin_path, runtime_paths)[0]
 
 
@@ -337,12 +358,13 @@ def _parse_python_plugin_spec(plugin_path: str) -> tuple[str, str | None, bool] 
     return module_name, subpath, explicit
 
 
-def _load_plugin_base(root: Path) -> _PluginBase:
+def load_plugin_base(root: Path) -> PluginBase:
+    """Validate and load the manifest and declared paths at a plugin root."""
     if not root.exists() or not root.is_dir():
         msg = f"Configured plugin path does not exist: {root}"
         raise PluginValidationError(msg)
 
-    manifest_path = root / _PLUGIN_MANIFEST
+    manifest_path = root / PLUGIN_MANIFEST
     if not manifest_path.exists():
         msg = f"Plugin manifest missing: {manifest_path}"
         logger.error("Plugin manifest missing", path=str(manifest_path))
@@ -358,12 +380,12 @@ def _load_plugin_base(root: Path) -> _PluginBase:
         logger.exception("Failed to stat plugin manifest", path=str(manifest_path), error=str(exc))
         raise PluginValidationError(msg) from exc
 
-    cached = _PLUGIN_CACHE.get(manifest_path)
+    cached = PLUGIN_CACHE.get(manifest_path)
     if cached and cached.manifest_mtime == manifest_mtime:
         manifest = cached.manifest
     else:
         manifest = _parse_manifest(manifest_path)
-        _PLUGIN_CACHE[manifest_path] = _PluginCacheEntry(manifest_mtime=manifest_mtime, manifest=manifest)
+        PLUGIN_CACHE[manifest_path] = _PluginCacheEntry(manifest_mtime=manifest_mtime, manifest=manifest)
 
     tools_module_path = _resolve_module_path(root, manifest.tools_module, kind="tools")
     hooks_module_path = _resolve_module_path(root, manifest.hooks_module, kind="hooks")
@@ -373,7 +395,7 @@ def _load_plugin_base(root: Path) -> _PluginBase:
     origin_module_path = _resolve_module_path(root, manifest.origin_module, kind="origin")
     skill_dirs = _resolve_skill_dirs(root, manifest.skills)
 
-    return _PluginBase(
+    return PluginBase(
         name=manifest.name,
         mindroom_plugin_api=manifest.mindroom_plugin_api,
         root=root,
@@ -528,7 +550,8 @@ def _plugin_slug(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_]+", "_", name).strip("_") or "plugin"
 
 
-def _plugin_package_name(plugin_name: str, plugin_root: Path, prefix: str = PLUGIN_MODULE_PREFIX) -> str:
+def plugin_package_name(plugin_name: str, plugin_root: Path, prefix: str = PLUGIN_MODULE_PREFIX) -> str:
+    """Build the synthetic package name for one plugin root and namespace."""
     digest = hashlib.sha256(str(plugin_root.resolve()).encode()).hexdigest()
     return f"{prefix}{_plugin_slug(plugin_name)}_{digest}"
 
@@ -538,34 +561,35 @@ def _relative_module_name(plugin_root: Path, module_path: Path) -> str:
     return ".".join(_plugin_slug(part) for part in relative_path.parts)
 
 
-def _module_name(plugin_name: str, plugin_root: Path, module_path: Path, prefix: str = PLUGIN_MODULE_PREFIX) -> str:
-    package_name = _plugin_package_name(plugin_name, plugin_root, prefix)
+def module_name(plugin_name: str, plugin_root: Path, module_path: Path, prefix: str = PLUGIN_MODULE_PREFIX) -> str:
+    """Build a plugin module's full name under its synthetic package."""
+    package_name = plugin_package_name(plugin_name, plugin_root, prefix)
     return f"{package_name}.{_relative_module_name(plugin_root, module_path)}"
 
 
-def _package_parts(root: Path, module_path: Path) -> tuple[str, ...]:
+def package_parts(root: Path, module_path: Path) -> tuple[str, ...]:
     """Return the parts of the name a module file inside ``root`` has below it, a package by its ``__init__.py``."""
     parts = module_path.relative_to(root).with_suffix("").parts
     return parts[:-1] if parts[-1:] == ("__init__",) else parts
 
 
-def _outside_other_plugins(plugin: _PluginBase) -> _PluginBase:
+def outside_other_plugins(plugin: PluginBase) -> PluginBase:
     """Return ``plugin``, keeping names of its own when it lies in another plugin's directory, a manifest above it."""
-    if plugin.package is None or not any((parent / _PLUGIN_MANIFEST).exists() for parent in plugin.root.parents):
+    if plugin.package is None or not any((parent / PLUGIN_MANIFEST).exists() for parent in plugin.root.parents):
         return plugin
     return replace(plugin, package=None)
 
 
-def _import_name(plugin: _PluginBase, module_path: Path) -> str | None:
+def import_name(plugin: PluginBase, module_path: Path) -> str | None:
     """Return the name Python's import system gives one of a package plugin's modules, or None when it gives none."""
     if plugin.package is None:
         return None
-    parts = (*plugin.package.split("."), *_package_parts(plugin.root, module_path))
+    parts = (*plugin.package.split("."), *package_parts(plugin.root, module_path))
     return ".".join(parts) if all(part.isidentifier() for part in parts) else None
 
 
 def _package_chain_names(plugin_name: str, plugin_root: Path, module_path: Path, prefix: str) -> list[tuple[str, Path]]:
-    package_name = _plugin_package_name(plugin_name, plugin_root, prefix)
+    package_name = plugin_package_name(plugin_name, plugin_root, prefix)
     chain = [(package_name, plugin_root)]
     package_root = plugin_root
     relative_parent = module_path.relative_to(plugin_root).parent
@@ -608,7 +632,8 @@ def _install_plugin_package_chain(
         sys.modules[package_name] = package
 
 
-def _restore_plugin_package_chain(previous_packages: dict[str, ModuleType | None]) -> None:
+def restore_plugin_package_chain(previous_packages: dict[str, ModuleType | None]) -> None:
+    """Restore the package entries touched while preparing a plugin module."""
     for package_name, previous_module in previous_packages.items():
         if previous_module is None:
             sys.modules.pop(package_name, None)
@@ -616,7 +641,7 @@ def _restore_plugin_package_chain(previous_packages: dict[str, ModuleType | None
             sys.modules[package_name] = previous_module
 
 
-def _prepare_module(
+def prepare_module(
     name: str,
     root: Path,
     path: Path,
@@ -625,12 +650,12 @@ def _prepare_module(
     *,
     by_name: bool = False,
 ) -> _PreparedPluginModule:
-    """Make one plugin module, in sys.modules under its separate namespace, or for ``_import_by_name`` when ``by_name``."""
+    """Make one plugin module, in sys.modules under its separate namespace, or for ``import_by_name`` when ``by_name``."""
     previous_packages = {} if by_name else _snapshot_plugin_package_chain(name, root, path, prefix)
     _install_plugin_package_chain(name, root, path, prefix, packages=not by_name)
     loader = _PreparedModuleLoader(module_name, str(path)) if by_name else None
     if (spec := util.spec_from_file_location(module_name, path, loader=loader)) is None or spec.loader is None:
-        _restore_plugin_package_chain(previous_packages)
+        restore_plugin_package_chain(previous_packages)
         return None
 
     # Made before ``loader.module`` is set, so this one call creates it; the import's own call then returns it.
@@ -642,7 +667,7 @@ def _prepare_module(
     return module, previous_packages
 
 
-def _import_by_name(module: ModuleType) -> ModuleType:
+def import_by_name(module: ModuleType) -> ModuleType:
     """Import ``module``'s name, executing it as any import does: the packages' ``__init__.py`` first, under its lock."""
     loader = module.__spec__.loader if module.__spec__ is not None else None
     assert isinstance(loader, _PreparedModuleLoader)

@@ -259,7 +259,7 @@ def test_prepare_module_installs_package_chain(tmp_path: Path) -> None:
     module_path = package_dir / "tools.py"
     module_path.write_text("VALUE = 42\n", encoding="utf-8")
 
-    module_name = plugin_imports._module_name("demo", plugin_root, module_path)
+    module_name = plugin_imports.module_name("demo", plugin_root, module_path)
     package_names = [
         package_name
         for package_name, _ in plugin_imports._package_chain_names(
@@ -271,7 +271,7 @@ def test_prepare_module_installs_package_chain(tmp_path: Path) -> None:
     ]
 
     try:
-        module, _ = plugin_imports._prepare_module(
+        module, _ = plugin_imports.prepare_module(
             "demo",
             plugin_root,
             module_path,
@@ -317,11 +317,11 @@ def test_prepare_module_restores_package_chain_on_spec_failure(
     monkeypatch.setattr(util, "spec_from_file_location", lambda *_args, **_kwargs: None)
 
     try:
-        module_execution = plugin_imports._prepare_module(
+        module_execution = plugin_imports.prepare_module(
             "demo",
             plugin_root,
             module_path,
-            plugin_imports._module_name("demo", plugin_root, module_path),
+            plugin_imports.module_name("demo", plugin_root, module_path),
             PLUGIN_MODULE_PREFIX,
         )
 

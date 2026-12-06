@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SIGN_IN_NOT_ALLOWED",
+    "SignInRoute",
     "current_session",
     "hand_off",
     "router",
@@ -59,8 +60,11 @@ logger = get_logger(__name__)
 SIGN_IN_NOT_ALLOWED = "Connections sign-in is not allowed from this client"
 
 
-class _SignInRoute(APIRoute):
+class SignInRoute(APIRoute):
+    """Connections sign-in route that never echoes invalid request bodies."""
+
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        """Wrap the default handler to redact validation failures."""
         original = super().get_route_handler()
 
         async def handler(request: Request) -> Response:
@@ -77,7 +81,7 @@ class _SignInRoute(APIRoute):
         return handler
 
 
-router = APIRouter(prefix="/api/connections/session", tags=["connections"], route_class=_SignInRoute)
+router = APIRouter(prefix="/api/connections/session", tags=["connections"], route_class=SignInRoute)
 
 
 class _SignIn(BaseModel):

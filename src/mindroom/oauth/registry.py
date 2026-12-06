@@ -63,7 +63,7 @@ def _plugin_oauth_providers(plugins: ConfigPlugins, *, skip_broken_plugins: bool
                     msg = f"Plugin OAuth provider registration failed for {plugin_root}: {exc}"
                     raise plugin_imports.PluginValidationError(msg) from exc
                 raise
-            plugin_imports._log_skipped_plugin_entry(plugin_entry.path, plugin_root, exc)
+            plugin_imports.log_skipped_plugin_entry(plugin_entry.path, plugin_root, exc)
     return providers
 
 

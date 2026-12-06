@@ -22,7 +22,7 @@ import mindroom.api.sandbox_runner as sandbox_runner_module
 import mindroom.workers.backends.local as local_worker_module
 from mindroom import __version__, constants
 from mindroom.api import sandbox_exec, sandbox_runner_app
-from mindroom.api.sandbox_forkserver import _SandboxForkserver
+from mindroom.api.sandbox_forkserver import SandboxForkserver
 from mindroom.config.main import Config
 from mindroom.config.plugin import PluginEntryConfig
 from mindroom.constants import resolve_primary_runtime_paths
@@ -148,7 +148,7 @@ def _preload_spec(runtime_paths: RuntimePaths, plugins: list[PluginEntryConfig],
     )
 
 
-def _warm(preloading: _SandboxForkserver) -> None:
+def _warm(preloading: SandboxForkserver) -> None:
     """Start ``preloading``'s template for the interpreter and environment that this test's requests name."""
     python_executable, template_env, _cwd = sandbox_exec.resolve_subprocess_worker_context(None)
     preloading.warm(python_executable, template_env, 30.0)
@@ -159,7 +159,7 @@ def _serve_preload(
     plugins: list[PluginEntryConfig],
     *,
     budget_seconds: float = 60,
-) -> _SandboxForkserver:
+) -> SandboxForkserver:
     """Preload ``plugins`` as a worker's eager setup does: start the one template, and serve from it once it is up."""
     preloading = sandbox_forkserver_module.start_preloading_forkserver(
         _preload_spec(runtime_paths, plugins, budget_seconds=budget_seconds),
@@ -183,7 +183,7 @@ def _runs(pid: int) -> bool:
 
 
 @pytest.fixture
-def manager(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_SandboxForkserver]:
+def manager(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[SandboxForkserver]:
     """Return this test's plain forkserver, which records what every forkserver of the test does.
 
     ``spawned`` lists each template started, and ``dispatched`` tells for each request handed to a forkserver whether
@@ -191,23 +191,23 @@ def manager(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Sandbo
     """
     spawned: list[sandbox_forkserver_module._Template] = []
     dispatched: list[bool] = []
-    spawn = _SandboxForkserver._spawn_template
-    execute = _SandboxForkserver.execute
+    spawn = SandboxForkserver._spawn_template
+    execute = SandboxForkserver.execute
 
-    def recording_spawn(self: _SandboxForkserver, **kwargs: object) -> sandbox_forkserver_module._Template:
+    def recording_spawn(self: SandboxForkserver, **kwargs: object) -> sandbox_forkserver_module._Template:
         template = spawn(self, **kwargs)
         spawned.append(template)
         return template
 
-    def recording_execute(self: _SandboxForkserver, **kwargs: object) -> object:
+    def recording_execute(self: SandboxForkserver, **kwargs: object) -> object:
         dispatched.append(self is not forkserver)
         return execute(self, **kwargs)
 
-    forkserver = _SandboxForkserver()
+    forkserver = SandboxForkserver()
     forkserver.spawned = spawned
     forkserver.dispatched = dispatched
-    monkeypatch.setattr(_SandboxForkserver, "_spawn_template", recording_spawn)
-    monkeypatch.setattr(_SandboxForkserver, "execute", recording_execute)
+    monkeypatch.setattr(SandboxForkserver, "_spawn_template", recording_spawn)
+    monkeypatch.setattr(SandboxForkserver, "execute", recording_execute)
     monkeypatch.setattr(sandbox_forkserver_module, "get_sandbox_forkserver", lambda: forkserver)
     try:
         yield forkserver
@@ -282,7 +282,7 @@ def _write_hanging_plugin(root: Path) -> PluginEntryConfig:
 
 
 def test_only_opt_in_plugins_import_once_and_the_others_import_in_every_call(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """A plugin that sets ``worker_preload`` is imported once by the template; any other is imported by each call."""
@@ -303,7 +303,7 @@ def test_only_opt_in_plugins_import_once_and_the_others_import_in_every_call(
     assert template_pid not in plain_pids
 
 
-def test_a_runner_without_eager_setup_preloads_nothing(manager: _SandboxForkserver, tmp_path: Path) -> None:
+def test_a_runner_without_eager_setup_preloads_nothing(manager: SandboxForkserver, tmp_path: Path) -> None:
     """Docker workers and shared runners get no preload, so even an opt-in plugin is imported by each call."""
     runtime_paths = _runtime(tmp_path)
     opted = _write_plugin(tmp_path, "opted", worker_preload=True)
@@ -319,7 +319,7 @@ def test_a_runner_without_eager_setup_preloads_nothing(manager: _SandboxForkserv
 
 
 def test_a_changed_file_of_a_preloaded_plugin_takes_effect_when_the_worker_restarts(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """Opting in promises files that stay as they are while a worker runs, so no call looks for a change."""
@@ -343,7 +343,7 @@ def test_a_changed_file_of_a_preloaded_plugin_takes_effect_when_the_worker_resta
 
 
 def test_the_runner_sends_a_request_to_the_preloaded_template_only_when_its_plugins_start_with_the_preloaded_ones(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """The runner decides before it dispatches: every request the preload does not suit goes to the plain template."""
@@ -380,7 +380,7 @@ def test_the_runner_sends_a_request_to_the_preloaded_template_only_when_its_plug
 
 
 def test_a_request_that_imports_another_plugin_first_keeps_that_order(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """Plugins import in config order, so the preload serves only requests whose first plugins are the preloaded ones."""
@@ -402,7 +402,7 @@ def test_a_request_that_imports_another_plugin_first_keeps_that_order(
 
 
 def test_a_preloading_template_that_cannot_be_reached_hands_its_request_to_the_plain_one(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -425,7 +425,7 @@ def test_a_preloading_template_that_cannot_be_reached_hands_its_request_to_the_p
 
 
 def test_no_request_runs_in_the_preloading_template_before_the_setup_succeeded(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """Until a worker's setup ends well its calls run as without a preload, also while the template is up already."""
@@ -454,7 +454,7 @@ def test_no_request_runs_in_the_preloading_template_before_the_setup_succeeded(
     ids=["thread", "open-file"],
 )
 def test_a_plugin_that_breaks_its_promise_is_never_preloaded(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     at_import: str,
@@ -482,7 +482,7 @@ def test_a_plugin_that_breaks_its_promise_is_never_preloaded(
 
 
 def test_a_template_has_no_control_channel_and_hides_its_preload_from_tools(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """Nothing a tool can reach changes what later calls inherit: the template listens for requests only."""
@@ -499,7 +499,7 @@ def test_a_template_has_no_control_channel_and_hides_its_preload_from_tools(
 
 
 def test_a_request_the_preload_does_not_match_runs_where_those_plugins_were_never_imported(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """What a preloaded plugin registered globally at import never reaches a call that does not use that preload."""
@@ -518,7 +518,7 @@ def test_a_request_the_preload_does_not_match_runs_where_those_plugins_were_neve
 
 
 def test_a_plugin_whose_import_hangs_is_given_up_with_all_it_started_and_other_calls_run(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """A preload has its own time limit, after which calls run in a template that never tried it."""
@@ -546,7 +546,7 @@ def test_a_plugin_whose_import_hangs_is_given_up_with_all_it_started_and_other_c
 
 
 def test_a_preloading_template_that_ends_is_not_started_again_and_its_request_keeps_one_deadline(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -561,15 +561,15 @@ def test_a_preloading_template_that_ends_is_not_started_again_and_its_request_ke
     (helper,) = _started_processes(tmp_path)
     assert _runs(helper)
     budgets: list[tuple[bool, float, float]] = []
-    execute = _SandboxForkserver.execute
+    execute = SandboxForkserver.execute
 
-    def slow_to_notice(self: _SandboxForkserver, **kwargs: float) -> object:
+    def slow_to_notice(self: SandboxForkserver, **kwargs: float) -> object:
         budgets.append((self is preloading, kwargs["timeout_seconds"], kwargs["startup_timeout_seconds"]))
         if self is preloading:
             time.sleep(1.0)
         return execute(self, **kwargs)
 
-    monkeypatch.setattr(_SandboxForkserver, "execute", slow_to_notice)
+    monkeypatch.setattr(SandboxForkserver, "execute", slow_to_notice)
     manager.spawned[0].process.kill()
     manager.spawned[0].process.wait()
 
@@ -674,8 +674,8 @@ def test_a_plugin_is_preloaded_however_it_is_configured_except_under_the_home_di
     monkeypatch.syspath_prepend(str(tmp_path / "packages"))
 
     # The entry resolves and opts in, so only how it is configured can keep it out.
-    root = plugin_imports._resolve_plugin_root(path, runtime_paths)
-    assert plugin_imports._load_plugin_base(root).worker_preload is True
+    root = plugin_imports.resolve_plugin_root(path, runtime_paths)
+    assert plugin_imports.load_plugin_base(root).worker_preload is True
     config = Config(plugins=[absolute, PluginEntryConfig(path=path)])
     assert worker_preload_plugin_paths(config, runtime_paths) == (
         (absolute.path, path) if is_preloaded else (absolute.path,)
@@ -683,7 +683,7 @@ def test_a_plugin_is_preloaded_however_it_is_configured_except_under_the_home_di
 
 
 def test_relative_plugin_paths_are_resolved_against_the_config_for_preloading_and_calls(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     tmp_path: Path,
 ) -> None:
     """A relative path is read against the config's directory by the template and by each call it serves."""
@@ -713,11 +713,11 @@ def test_worker_preload_in_a_manifest_must_be_a_boolean(tmp_path: Path) -> None:
     opted = _write_plugin(tmp_path, "opted", worker_preload=True)
     unclear = _write_plugin(tmp_path, "unclear", worker_preload="yes")
 
-    assert plugin_imports._load_plugin_base(Path(plain.path)).worker_preload is False
-    assert plugin_imports._load_plugin_base(Path(opted.path)).worker_preload is True
+    assert plugin_imports.load_plugin_base(Path(plain.path)).worker_preload is False
+    assert plugin_imports.load_plugin_base(Path(opted.path)).worker_preload is True
 
     with pytest.raises(plugin_imports.PluginValidationError, match="worker_preload must be true or false"):
-        plugin_imports._load_plugin_base(Path(unclear.path))
+        plugin_imports.load_plugin_base(Path(unclear.path))
 
 
 def _dedicated_worker_app(
@@ -788,7 +788,7 @@ def _http_report(client: TestClient, plugins: list[PluginEntryConfig], name: str
 
 
 def test_eager_setup_runs_behind_the_health_check_and_preloads_only_opt_in_plugins(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -864,7 +864,7 @@ def _end_the_setup_budget_once(monkeypatch: pytest.MonkeyPatch, happened: Callab
 
 
 def test_a_setup_that_outlasts_its_budget_ends_the_preload_and_calls_run(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -893,7 +893,7 @@ def test_a_setup_that_outlasts_its_budget_ends_the_preload_and_calls_run(
 
 @pytest.mark.parametrize("worker_copy", ["does-not-opt-in", "missing"])
 def test_a_worker_imports_nothing_ahead_unless_its_own_manifests_opt_in(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     worker_copy: str,
@@ -925,7 +925,7 @@ def test_a_worker_imports_nothing_ahead_unless_its_own_manifests_opt_in(
 
 
 def test_a_call_that_arrives_during_the_setup_leaves_the_health_check_answering(
-    manager: _SandboxForkserver,  # noqa: ARG001
+    manager: SandboxForkserver,  # noqa: ARG001
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -962,7 +962,7 @@ def test_a_call_that_arrives_during_the_setup_leaves_the_health_check_answering(
 
 
 def test_a_worker_that_shuts_down_during_its_setup_ends_the_preload_at_once(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -990,7 +990,7 @@ def test_a_worker_that_shuts_down_during_its_setup_ends_the_preload_at_once(
 
 
 def test_a_failed_eager_setup_leaves_the_worker_healthy_and_its_first_call_reports_the_real_error(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1035,7 +1035,7 @@ def test_a_failed_eager_setup_leaves_the_worker_healthy_and_its_first_call_repor
 
 
 def test_a_worker_whose_manifest_asks_for_no_eager_setup_starts_as_before(
-    manager: _SandboxForkserver,
+    manager: SandboxForkserver,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:

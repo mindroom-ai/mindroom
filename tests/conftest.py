@@ -2795,10 +2795,10 @@ def plant_workspace_entry(path: Path, kind: str, victim: Path | None = None) -> 
         path.symlink_to(victim, target_is_directory=victim.is_dir())
 
 
-def cached_plugin_entry(module_path: Path) -> plugin_imports._ModuleCacheEntry:
+def cached_plugin_entry(module_path: Path) -> plugin_imports.ModuleCacheEntry:
     """Return the one plugin module cache entry for a file, whatever other plugins earlier tests left cached."""
     (entry,) = (
-        cached for cached in plugin_imports._MODULE_IMPORT_CACHE.values() if cached.module.__file__ == str(module_path)
+        cached for cached in plugin_imports.MODULE_IMPORT_CACHE.values() if cached.module.__file__ == str(module_path)
     )
     return entry
 
@@ -2979,8 +2979,8 @@ def _restore_published_plugins() -> Iterator[None]:
     The probe modules a test's plugins read go too.
     """
     published = plugins_module._PUBLISHED
-    module_cache = dict(plugin_imports._MODULE_IMPORT_CACHE)
-    manifest_cache = dict(plugin_imports._PLUGIN_CACHE)
+    module_cache = dict(plugin_imports.MODULE_IMPORT_CACHE)
+    manifest_cache = dict(plugin_imports.PLUGIN_CACHE)
     root_packages = dict(plugins_module._ROOT_PACKAGES)
     modules = {
         name: module
@@ -2995,10 +2995,10 @@ def _restore_published_plugins() -> Iterator[None]:
         del sys.modules[name]
     plugins_module._PUBLISHED = published
     plugins_module._PROCESS_STATE.clear()
-    plugin_imports._MODULE_IMPORT_CACHE.clear()
-    plugin_imports._MODULE_IMPORT_CACHE.update(module_cache)
-    plugin_imports._PLUGIN_CACHE.clear()
-    plugin_imports._PLUGIN_CACHE.update(manifest_cache)
+    plugin_imports.MODULE_IMPORT_CACHE.clear()
+    plugin_imports.MODULE_IMPORT_CACHE.update(module_cache)
+    plugin_imports.PLUGIN_CACHE.clear()
+    plugin_imports.PLUGIN_CACHE.update(manifest_cache)
     plugins_module._ROOT_PACKAGES.clear()
     plugins_module._ROOT_PACKAGES.update(root_packages)
     for name in [

@@ -162,7 +162,7 @@ class PluginGeneration:
     skipped: tuple[SkippedPlugin, ...] = ()
     # Every canonical plugin module the load left in sys.modules, and the module cache entries it built.
     modules: Mapping[str, ModuleType] = field(default_factory=lambda: MappingProxyType({}))
-    module_cache: Mapping[str, plugin_imports._ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
+    module_cache: Mapping[str, plugin_imports.ModuleCacheEntry] = field(default_factory=lambda: MappingProxyType({}))
     primary_owned: bool = False
     _hooks: weakref.WeakValueDictionary[_HookKey, HookRegistry] = field(
         default_factory=weakref.WeakValueDictionary,
@@ -282,7 +282,7 @@ class ConfigPlugins:
             if not entry.enabled:
                 continue
             try:
-                root = plugin_imports._resolve_plugin_root(entry.path, self.runtime_paths)
+                root = plugin_imports.resolve_plugin_root(entry.path, self.runtime_paths)
             except plugin_imports.PluginValidationError:
                 configured.append(_ConfiguredPlugin(entry, plugin_order, None, None))
                 continue
@@ -442,13 +442,13 @@ def _declared_plugin_tools(plugin: _ConfiguredPlugin) -> tuple[dict[str, ToolMet
     if plugin.root is None:
         return {}, plugin.entry_config.path
     try:
-        base = plugin_imports._load_plugin_base(plugin.root)
+        base = plugin_imports.load_plugin_base(plugin.root)
     except plugin_imports.PluginValidationError:
         return {}, plugin.entry_config.path
     return _declared_tools(base), base.name if base.tools_module_path is not None else None
 
 
-def _declared_tools(plugin: plugin_imports._PluginBase) -> dict[str, ToolMetadata]:
+def _declared_tools(plugin: plugin_imports.PluginBase) -> dict[str, ToolMetadata]:
     declared: dict[str, ToolMetadata] = {}
     for module_path in (plugin.tools_module_path, plugin.hooks_module_path):
         if module_path is not None:
@@ -466,11 +466,11 @@ def _canonical_plugin_modules() -> dict[str, ModuleType]:
     return _modules_named(tuple(_ROOT_PACKAGES), PLUGIN_MODULE_PREFIX)
 
 
-def _plugin_modules(plugin: plugin_imports._PluginBase) -> dict[str, ModuleType]:
+def _plugin_modules(plugin: plugin_imports.PluginBase) -> dict[str, ModuleType]:
     """Return one plugin's canonical modules: those under its own packages and under the package names of its root."""
     return _modules_named(
         (
-            plugin_imports._plugin_package_name(plugin.name, plugin.root),
+            plugin_imports.plugin_package_name(plugin.name, plugin.root),
             *([] if plugin.package is None else [plugin.package]),
             *(package for package, root in tuple(_ROOT_PACKAGES.items()) if root == plugin.root),
         ),
@@ -488,14 +488,14 @@ def _modules_named(packages: tuple[str, ...], *prefixes: str) -> dict[str, Modul
 
 
 def _evict_plugin_modules(
-    plugin: plugin_imports._PluginBase,
-) -> tuple[dict[str, ModuleType], dict[str, plugin_imports._ModuleCacheEntry]]:
+    plugin: plugin_imports.PluginBase,
+) -> tuple[dict[str, ModuleType], dict[str, plugin_imports.ModuleCacheEntry]]:
     """Remove one plugin's canonical modules and their module cache entries, and return both."""
     modules = _plugin_modules(plugin)
-    cache = {name: entry for name, entry in plugin_imports._MODULE_IMPORT_CACHE.items() if name in modules}
+    cache = {name: entry for name, entry in plugin_imports.MODULE_IMPORT_CACHE.items() if name in modules}
     _remove_modules(modules)
     for module_name in cache:
-        del plugin_imports._MODULE_IMPORT_CACHE[module_name]
+        del plugin_imports.MODULE_IMPORT_CACHE[module_name]
     return modules, cache
 
 
@@ -515,7 +515,7 @@ def _root_packages(root: Path, loaded_before: set[str]) -> set[str]:
     """Return the package names the modules imported since ``loaded_before`` reached ``root`` under."""
     packages: set[str] = set()
     for module_name, module in _imported_from_root(root, loaded_before).items():
-        relative = plugin_imports._package_parts(root, Path(cast("str", module.__file__)).resolve())
+        relative = plugin_imports.package_parts(root, Path(cast("str", module.__file__)).resolve())
         parts = tuple(module_name.split("."))
         depth = len(parts) - len(relative)
         # A vendored package maps to no root package.
@@ -526,13 +526,13 @@ def _root_packages(root: Path, loaded_before: set[str]) -> set[str]:
 
 def _install_canonical_modules(
     modules: Mapping[str, ModuleType],
-    module_cache: Mapping[str, plugin_imports._ModuleCacheEntry],
+    module_cache: Mapping[str, plugin_imports.ModuleCacheEntry],
 ) -> None:
     """Make ``modules`` the canonical plugin modules in sys.modules, and ``module_cache`` the module cache."""
     _remove_modules(_canonical_plugin_modules())
     _reinstate_modules(modules)
-    plugin_imports._MODULE_IMPORT_CACHE.clear()
-    plugin_imports._MODULE_IMPORT_CACHE.update(module_cache)
+    plugin_imports.MODULE_IMPORT_CACHE.clear()
+    plugin_imports.MODULE_IMPORT_CACHE.update(module_cache)
 
 
 def _remove_modules(modules: Mapping[str, ModuleType]) -> None:
@@ -565,7 +565,7 @@ def _installed_generation(
         plugins=MappingProxyType(dict(plugins)),
         skipped=skipped,
         modules=MappingProxyType(_canonical_plugin_modules()),
-        module_cache=MappingProxyType(dict(plugin_imports._MODULE_IMPORT_CACHE)),
+        module_cache=MappingProxyType(dict(plugin_imports.MODULE_IMPORT_CACHE)),
         primary_owned=primary_owned,
     )
 
@@ -613,11 +613,11 @@ def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[Plug
     """
     with _PLUGIN_LOCK:
         installed_modules = _canonical_plugin_modules()
-        installed_cache = dict(plugin_imports._MODULE_IMPORT_CACHE)
-        installed_manifests = dict(plugin_imports._PLUGIN_CACHE)
+        installed_cache = dict(plugin_imports.MODULE_IMPORT_CACHE)
+        installed_manifests = dict(plugin_imports.PLUGIN_CACHE)
         try:
             _install_canonical_modules({}, {})
-            plugin_imports._PLUGIN_CACHE.clear()
+            plugin_imports.PLUGIN_CACHE.clear()
             plugins, skipped, _ = _load_plugins(
                 config,
                 runtime_paths,
@@ -630,8 +630,8 @@ def staged_plugins(config: Config, runtime_paths: RuntimePaths) -> Iterator[Plug
             yield generation
         finally:
             _install_canonical_modules(installed_modules, installed_cache)
-            plugin_imports._PLUGIN_CACHE.clear()
-            plugin_imports._PLUGIN_CACHE.update(installed_manifests)
+            plugin_imports.PLUGIN_CACHE.clear()
+            plugin_imports.PLUGIN_CACHE.update(installed_manifests)
 
 
 def raise_if_required_plugin_skipped(config: Config, skipped: Iterable[SkippedPlugin]) -> None:
@@ -752,8 +752,8 @@ def worker_preload_plugin_paths(config: Config, runtime_paths: RuntimePaths) -> 
         try:
             if Path(entry.path).as_posix().startswith("~"):  # As ``expanduser`` reads it: ``./~/x`` is ``~/x`` too.
                 break
-            root = plugin_imports._resolve_plugin_root(entry.path, runtime_paths)
-            if not plugin_imports._load_plugin_base(root).worker_preload:
+            root = plugin_imports.resolve_plugin_root(entry.path, runtime_paths)
+            if not plugin_imports.load_plugin_base(root).worker_preload:
                 break
         except Exception:  # The load that follows reports a plugin that does not resolve.
             break
@@ -786,7 +786,7 @@ def candidate_tool_registry(
     import mindroom.tools  # noqa: F401, PLC0415 - built-ins register before any plugin may collide with them.
 
     with _PLUGIN_LOCK:
-        plugin_bases, skipped = plugin_imports._collect_plugin_bases(config.plugins, runtime_paths)
+        plugin_bases, skipped = plugin_imports.collect_plugin_bases(config.plugins, runtime_paths)
         unresolved = {plugin.path for plugin in skipped}
         plugin_tools: dict[str, tuple[str, ToolMetadata]] = {}
         unavailable: dict[str, ToolMetadata] = {}
@@ -826,7 +826,7 @@ def mask_runtime_unavailable_tools(registry: ToolRegistry, runtime_paths: Runtim
 
 
 def _execute_candidate_plugin(
-    plugin: plugin_imports._PluginBase,
+    plugin: plugin_imports.PluginBase,
     registrations: dict[str, ToolMetadata],
     completed: list[str],
 ) -> None:
@@ -869,11 +869,11 @@ def _module_within(module: ModuleType, root: Path) -> bool:
 
 def _skipped_plugin(
     entry: PluginEntryConfig,
-    plugin: plugin_imports._PluginBase,
+    plugin: plugin_imports.PluginBase,
     exc: BaseException,
 ) -> SkippedPlugin:
     """Log one plugin that failed to load and return the record of its skip."""
-    plugin_imports._log_failed_plugin_entry(entry, plugin.root, exc)
+    plugin_imports.log_failed_plugin_entry(entry, plugin.root, exc)
     if isinstance(exc, Exception):
         return SkippedPlugin(entry.path, exc, plugin.root)
     msg = f"Plugin materialization failed for {plugin.root}: {exc}"
@@ -893,12 +893,12 @@ def _add_plugin_tools(
         plugin_tools[tool_name] = (plugin_name, metadata)
 
 
-def _loaded_from_current_source(loaded: _LoadedPlugin, plugin: plugin_imports._PluginBase) -> bool:
+def _loaded_from_current_source(loaded: _LoadedPlugin, plugin: plugin_imports.PluginBase) -> bool:
     """Return whether ``loaded`` executed ``plugin``'s current modules under its current name."""
     return loaded.name == plugin.name and loaded.source == _plugin_source(plugin)
 
 
-def _plugin_source(plugin: plugin_imports._PluginBase) -> tuple[tuple[Path, float], ...] | None:
+def _plugin_source(plugin: plugin_imports.PluginBase) -> tuple[tuple[Path, float], ...] | None:
     """Return the paths and mtimes of one plugin's modules, or None when one cannot be read."""
     paths = dict.fromkeys(
         path for path in (plugin.tools_module_path, plugin.hooks_module_path, plugin.oauth_module_path) if path
@@ -926,7 +926,7 @@ def _load_plugins(
     import mindroom.tools  # noqa: F401, PLC0415 - built-ins register before any plugin may collide with them.
 
     installed_modules = _canonical_plugin_modules()
-    installed_cache = dict(plugin_imports._MODULE_IMPORT_CACHE)
+    installed_cache = dict(plugin_imports.MODULE_IMPORT_CACHE)
     try:
         loaded = _load_each_plugin(config, runtime_paths, previous=previous, primary_modules=primary_modules)
         if raise_on_required_skipped:
@@ -947,7 +947,7 @@ def _load_each_plugin(
     previous: PluginGeneration | None,
     primary_modules: bool,
 ) -> tuple[dict[Path, _LoadedPlugin], tuple[SkippedPlugin, ...], dict[str, ModuleType]]:
-    plugin_bases, skipped = plugin_imports._collect_plugin_bases(config.plugins, runtime_paths)
+    plugin_bases, skipped = plugin_imports.collect_plugin_bases(config.plugins, runtime_paths)
     plugins: dict[Path, _LoadedPlugin] = {}
     replaced: dict[str, ModuleType] = {}
     for collected, plugin_entry in plugin_bases:
@@ -955,7 +955,7 @@ def _load_each_plugin(
         if loaded is not None and _loaded_from_current_source(loaded, collected):
             plugins[collected.root] = _with_current_manifest(loaded, collected)
             continue
-        plugin_base = plugin_imports._outside_other_plugins(collected)
+        plugin_base = plugin_imports.outside_other_plugins(collected)
         # The plugin loads whole: each of its modules executes once, and the modules under its root's package names
         # leave with them, so they share one instance of each other and their tools register again.
         installed_modules, installed_cache = _evict_plugin_modules(plugin_base)
@@ -980,19 +980,19 @@ def _load_each_plugin(
 
 
 def _dispose_failed_plugin(
-    plugin: plugin_imports._PluginBase,
+    plugin: plugin_imports.PluginBase,
     installed_modules: dict[str, ModuleType],
-    installed_cache: dict[str, plugin_imports._ModuleCacheEntry],
+    installed_cache: dict[str, plugin_imports.ModuleCacheEntry],
 ) -> None:
     """Cancel the tasks of a failed plugin's newly executed modules and reinstate its installed ones."""
     installed = {id(module) for module in installed_modules.values()}
     executed, _ = _evict_plugin_modules(plugin)
     _cancel_module_tasks(module for module in executed.values() if id(module) not in installed)
     _reinstate_modules(installed_modules)
-    plugin_imports._MODULE_IMPORT_CACHE.update(installed_cache)
+    plugin_imports.MODULE_IMPORT_CACHE.update(installed_cache)
 
 
-def _with_current_manifest(loaded: _LoadedPlugin, plugin: plugin_imports._PluginBase) -> _LoadedPlugin:
+def _with_current_manifest(loaded: _LoadedPlugin, plugin: plugin_imports.PluginBase) -> _LoadedPlugin:
     """Return ``loaded``, whose modules are unchanged, with what ``plugin``'s manifest declares now; itself if equal."""
     if (
         loaded.mindroom_plugin_api == plugin.mindroom_plugin_api
@@ -1008,7 +1008,7 @@ def _with_current_manifest(loaded: _LoadedPlugin, plugin: plugin_imports._Plugin
     )
 
 
-def _materialize_plugin(plugin: plugin_imports._PluginBase, *, primary_modules: bool) -> _LoadedPlugin:
+def _materialize_plugin(plugin: plugin_imports.PluginBase, *, primary_modules: bool) -> _LoadedPlugin:
     # Read before any module executes, so a module edited while the load runs counts as changed at the next refresh.
     source = _plugin_source(plugin)
     tools_entry = _load_plugin_module(plugin, plugin.tools_module_path, kind="tools")
@@ -1069,7 +1069,7 @@ def _materialize_plugin(plugin: plugin_imports._PluginBase, *, primary_modules: 
 
 
 def _load_primary_module[T](
-    plugin: plugin_imports._PluginBase,
+    plugin: plugin_imports.PluginBase,
     module_path: Path | None,
     *,
     kind: str,
@@ -1225,7 +1225,7 @@ def get_configured_plugin_roots(
         if not plugin_entry.enabled:
             continue
         try:
-            roots.append(plugin_imports._resolve_plugin_root(plugin_entry.path, runtime_paths))
+            roots.append(plugin_imports.resolve_plugin_root(plugin_entry.path, runtime_paths))
         except plugin_imports.PluginValidationError:
             continue
     configured_roots = tuple(dict.fromkeys(roots))
@@ -1307,12 +1307,12 @@ def _iter_module_tasks(value: object) -> tuple[asyncio.Task[Any], ...]:
 
 
 def _load_plugin_module(
-    plugin: plugin_imports._PluginBase,
+    plugin: plugin_imports.PluginBase,
     module_path: Path | None,
     *,
     kind: str,
     prefix: str = PLUGIN_MODULE_PREFIX,
-) -> plugin_imports._ModuleCacheEntry | None:
+) -> plugin_imports.ModuleCacheEntry | None:
     """Execute one plugin module once per load, or return the instance this load already has.
 
     Another of the plugin's modules may have imported it already, and executing it again would leave that importer a
@@ -1323,12 +1323,12 @@ def _load_plugin_module(
     if module_path is None:
         return None
     canonical = prefix == PLUGIN_MODULE_PREFIX
-    import_name = plugin_imports._import_name(plugin, module_path) if canonical else None
-    module_name = import_name or plugin_imports._module_name(plugin.name, plugin.root, module_path, prefix)
+    import_name = plugin_imports.import_name(plugin, module_path) if canonical else None
+    module_name = import_name or plugin_imports.module_name(plugin.name, plugin.root, module_path, prefix)
     if (loaded := _loaded_module(module_name, canonical=canonical)) is not None:
         return loaded
 
-    prepared_module = plugin_imports._prepare_module(
+    prepared_module = plugin_imports.prepare_module(
         plugin.name,
         plugin.root,
         module_path,
@@ -1349,12 +1349,12 @@ def _load_plugin_module(
             if import_name is None:
                 _exec_plugin_source(module_path, module)
             else:
-                module = plugin_imports._import_by_name(module)
+                module = plugin_imports.import_by_name(module)
     except BaseException as exc:
         # Its tasks go with it: once it leaves sys.modules, the failed plugin's cleanup no longer finds them.
         _cancel_module_tasks((module,))
         sys.modules.pop(module_name, None)
-        plugin_imports._restore_plugin_package_chain(previous_packages)
+        plugin_imports.restore_plugin_package_chain(previous_packages)
         _raise_if_host_control_exception(exc)
         detail = plugin_imports.agno_migration_error(exc) or exc
         msg = f"Plugin {kind} module execution failed for {module_path}: {detail}"
@@ -1364,24 +1364,24 @@ def _load_plugin_module(
         if canonical:
             _ROOT_PACKAGES.update(dict.fromkeys(_root_packages(plugin.root, loaded_before), plugin.root))
 
-    entry = plugin_imports._ModuleCacheEntry(module=module, registrations=MappingProxyType(registrations))
+    entry = plugin_imports.ModuleCacheEntry(module=module, registrations=MappingProxyType(registrations))
     if canonical:
-        plugin_imports._MODULE_IMPORT_CACHE[module_name] = entry
+        plugin_imports.MODULE_IMPORT_CACHE[module_name] = entry
     return entry
 
 
-def _loaded_module(module_name: str, *, canonical: bool) -> plugin_imports._ModuleCacheEntry | None:
+def _loaded_module(module_name: str, *, canonical: bool) -> plugin_imports.ModuleCacheEntry | None:
     """Return the module this load has already, whether the loader or another plugin module imported it."""
-    cached = plugin_imports._MODULE_IMPORT_CACHE.get(module_name) if canonical else None
+    cached = plugin_imports.MODULE_IMPORT_CACHE.get(module_name) if canonical else None
     if cached is not None:
         return cached
     imported = sys.modules.get(module_name)
     if imported is None:
         return None
     # What it registered as it executed belongs to the module that imported it.
-    entry = plugin_imports._ModuleCacheEntry(module=imported, registrations=MappingProxyType({}))
+    entry = plugin_imports.ModuleCacheEntry(module=imported, registrations=MappingProxyType({}))
     if canonical:
-        plugin_imports._MODULE_IMPORT_CACHE[module_name] = entry
+        plugin_imports.MODULE_IMPORT_CACHE[module_name] = entry
     return entry
 
 

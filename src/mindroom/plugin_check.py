@@ -125,7 +125,7 @@ def resolve_plugin_root(plugin_path: str) -> Path:
     """Resolve a plugin argument in every form a ``plugins:`` entry takes, as one in the working directory would."""
     with TemporaryDirectory(prefix="mindroom-plugin-check-") as temporary_directory:
         runtime_paths = _throwaway_runtime_paths(Path(temporary_directory))
-        return plugin_imports._resolve_plugin_root(plugin_path, replace(runtime_paths, config_dir=Path.cwd()))
+        return plugin_imports.resolve_plugin_root(plugin_path, replace(runtime_paths, config_dir=Path.cwd()))
 
 
 def check_plugin(plugin_path: Path) -> _PluginCheckResult:
@@ -182,7 +182,7 @@ def _root_tests(plugin_root: Path) -> set[Path]:
     """Return the ``conftest.py`` and ``test_*.py`` files beside the plugin's manifest, except any it names as a module."""
     candidates = {plugin_root / "conftest.py", *plugin_root.glob("test_*.py")}
     try:
-        base = plugin_imports._load_plugin_base(plugin_root)
+        base = plugin_imports.load_plugin_base(plugin_root)
     except Exception:
         # `check_plugin` fails on this manifest, and the scan still lists the imports of every other file.
         return candidates
@@ -199,7 +199,7 @@ def _root_tests(plugin_root: Path) -> set[Path]:
 
 def imports_outside_plugin_api(plugin_root: Path) -> list[OutsideImport]:
     """Statically list each import from ``mindroom`` outside the plugin API in the plugin's Python files, by file and line."""
-    manifest = plugin_imports._PLUGIN_MANIFEST
+    manifest = plugin_imports.PLUGIN_MANIFEST
     if not (plugin_root / manifest).exists():
         # Not a plugin, such as an installed package a mistyped name resolved to: `check_plugin` fails on it at once.
         return []

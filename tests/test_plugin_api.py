@@ -960,7 +960,7 @@ def test_each_documented_manifest_field_is_read(tmp_path: Path) -> None:
     (root / "later").mkdir()
     (root / "later" / "mindroom.plugin.json").write_text(json.dumps({**_MANIFEST, "mindroom_plugin_api": "1.999"}))
 
-    plugin = plugin_imports._load_plugin_base(root)
+    plugin = plugin_imports.load_plugin_base(root)
 
     modules = (
         plugin.tools_module_path,
@@ -974,7 +974,7 @@ def test_each_documented_manifest_field_is_read(tmp_path: Path) -> None:
     assert modules == tuple(root / module for module in module_files)
     assert (plugin.skill_dirs, plugin.reserved_namespaces) == ([root / "skills"], ("com.example.demo.",))
     with pytest.raises(plugin_imports.PluginValidationError, match=r"needs plugin API 1\.999"):
-        plugin_imports._load_plugin_base(root / "later")
+        plugin_imports.load_plugin_base(root / "later")
 
 
 def test_the_entry_points_plugins_import_from_other_modules_keep_their_parameter_names_and_kinds() -> None:
