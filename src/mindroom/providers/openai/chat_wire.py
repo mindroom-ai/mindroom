@@ -27,6 +27,7 @@ from mindroom.llm.provider import (
     StructuredOutput,
     TextDelta,
     UsageReported,
+    hosted_tool_started,
     structured_output_tools,
 )
 from mindroom.llm.usage import MessageMetrics, TokenCounts
@@ -795,10 +796,19 @@ class ChatStream:
                 metrics.context = TokenCounts(input_tokens=metrics.tokens.input_tokens)
         self.parts.usage = metrics
         events: list[StreamEvent] = [UsageReported(metrics, final=False)]
-        if isinstance(tool_use := usage.get("server_tool_use"), Mapping) and any(
-            isinstance(count, int | float) and not isinstance(count, bool) and count > 0 for count in tool_use.values()
-        ):
-            events.append(StreamProgress(hosted_tool=True))
+        if isinstance(tool_use := usage.get("server_tool_use"), Mapping):
+            # Report one marker per chunk, preferring any tool that commits the attempt.
+            progress = max(
+                (
+                    hosted_tool_started(name)
+                    for name, count in tool_use.items()
+                    if isinstance(count, int | float) and not isinstance(count, bool) and count > 0
+                ),
+                key=lambda event: event.commits,
+                default=None,
+            )
+            if progress is not None:
+                events.append(progress)
         return events
 
     def finish(self) -> list[StreamEvent]:

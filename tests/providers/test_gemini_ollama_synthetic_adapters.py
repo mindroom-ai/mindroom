@@ -19,6 +19,8 @@ from google.genai.types import GenerateContentConfig, HttpOptions, ResourceScope
 from google.oauth2.credentials import Credentials
 from pydantic import BaseModel
 
+from mindroom.agent_loop.model_loop import LoopHooks
+from mindroom.agent_loop.output_limit import OutputLimitPolicy
 from mindroom.config.models import ModelConfig
 from mindroom.error_handling import describe_reply_error
 from mindroom.llm.errors import (
@@ -27,6 +29,7 @@ from mindroom.llm.errors import (
     AuthenticationFailed,
     ContextWindowExceeded,
     InvalidRequest,
+    ModelOutputLimitError,
     ProviderError,
     ProviderUnavailable,
     RateLimited,
@@ -53,6 +56,7 @@ from mindroom.providers.gemini import files as gemini_files
 from mindroom.providers.gemini import wire as gemini_wire
 from mindroom.providers.ollama.adapter import build_provider as build_ollama_provider
 from mindroom.providers.synthetic_adapter import build_provider as build_synthetic_provider
+from tests.agent_loop.helpers import run_loop, spec
 from tests.providers.bare_adapter import patch_turn_clock
 from tests.providers.gemini_ollama_support import (
     build_adapter,
@@ -1342,7 +1346,7 @@ async def test_gemini_decode_counts_only_visible_tokens_and_skips_hosted_tool_wa
     hosted: str | None,
     markers: int,
 ) -> None:
-    """The summary is not token-by-token output, and Gemini's reported tool parts do not commit the attempt."""
+    """The summary is not token-by-token output, and Gemini's hosted-tool signals commit the attempt."""
     patch_turn_clock(monkeypatch, 0, 8, 8.25, 9, 16, 17)
     tools = [
         _gemini_chunk({"toolCall": _SEARCH_CALL}, finish=None, usage=False),
@@ -1367,10 +1371,27 @@ async def test_gemini_decode_counts_only_visible_tokens_and_skips_hosted_tool_wa
     _, events = await run_adapter(GEMINI, _request(), tmp_path, response)
 
     progress = [event for event in events if isinstance(event, StreamProgress)]
-    assert progress == [StreamProgress(hosted_tool=True)] * markers
+    assert progress == [StreamProgress(commits=True, hosted_tool=True)] * markers
     metrics = _completed(events).message.metrics
     assert metrics.tokens.output_tokens == 1020
     assert (metrics.decode_duration, metrics.decode_output_tokens) == ((None, 0) if hosted else (0.25, 20))
+
+
+@pytest.mark.asyncio
+async def test_gemini_empty_output_limit_does_not_retry_after_hosted_tool_work(tmp_path: Path) -> None:
+    """URL Context execution makes a reasoning-only MAX_TOKENS stop final."""
+    url = "https://example.org"
+    cut_off = _gemini_chunk({"text": "Consider the page.", "thought": True}, finish="MAX_TOKENS")
+    cut_off["candidates"][0]["urlContextMetadata"] = {"urlMetadata": [{"retrievedUrl": url}]}
+    wire = Wire(gemini_sse(cut_off))
+    config = _config(GEMINI, generation_config={"tools": [{"url_context": {}}]})
+    agent = spec(build_adapter(config, tmp_path, wire.respond))
+    hooks = LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output)
+
+    with pytest.raises(ModelOutputLimitError, match="output token limit while reasoning"):
+        await run_loop(agent, [Message(role="user", content=f"Summarize {url}.")], hooks=hooks)
+
+    assert len(wire.requests) == 1
 
 
 @pytest.mark.asyncio
