@@ -418,8 +418,8 @@ class HelperUsage:
     does not list it. ``provider_calls`` lists dispatched attempts separately, including failed or interrupted ones.
     ``voice`` is set for a live voice session, which is billed by duration and lists no requests.
     ``created_at`` defaults to when the value is built, which is when a helper prompt finished; Mem0 dates it by its
-    first call, voice transcription by when its request was sent, a helper run by its start, a live voice or realtime
-    call by its start, and a compaction summary by when it was stored.
+    first call, voice transcription by when its request was sent, a live voice or realtime call by its start, and a
+    compaction summary by when it was stored.
     """
 
     run_id: str

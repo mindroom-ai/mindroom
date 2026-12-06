@@ -939,16 +939,10 @@ def test_continuation_notice_replays_between_answers_without_using_a_history_slo
     notice = Message.from_dict(continuation_notice_message("Continue working").to_dict())
     second = Message(role="assistant", content="Made the corrections")
     trailing = continuation_notice_message("One more update")
-    run = replace(_agent_run("earlier"), messages=[prompt, first, notice, second, trailing])
+    run = _agent_run("earlier", messages=[prompt, first, notice, second, trailing])
 
     for limit, expected in [(2, [first, notice, second]), (1, [second]), (0, [])]:
-        replayed = scope_history_messages(
-            [run],
-            scope=_AGENT,
-            num_history_runs=None,
-            num_history_messages=limit,
-            max_tool_calls_from_history=None,
-        )
+        replayed = _replay([run], num_history_messages=limit)
         assert [message.id for message in replayed] == [message.id for message in expected]
     assert is_continuation_notice(notice)
     assert not included_in_summary_input(notice)
@@ -962,16 +956,10 @@ def test_output_limit_correction_does_not_displace_the_user_prompt() -> None:
     correction = OutputLimitPolicy().retry_empty_output([prompt])
     assert correction is not None
     final = Message(role="assistant", content="The draft looks good.")
-    run = replace(_agent_run("earlier"), messages=[prompt, Message.from_dict(correction.to_dict()), final])
+    run = _agent_run("earlier", messages=[prompt, Message.from_dict(correction.to_dict()), final])
 
     for limit, expected in [(2, [prompt, final]), (None, [prompt, correction, final])]:
-        replayed = scope_history_messages(
-            [run],
-            scope=_AGENT,
-            num_history_runs=None,
-            num_history_messages=limit,
-            max_tool_calls_from_history=None,
-        )
+        replayed = _replay([run], num_history_messages=limit)
         assert [(message.role, message.content) for message in replayed] == [
             (message.role, message.content) for message in expected
         ]

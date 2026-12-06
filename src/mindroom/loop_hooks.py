@@ -70,7 +70,6 @@ if TYPE_CHECKING:
         LoopState,
         ModelCallBudget,
         PlanToolBatchHook,
-        RetryEmptyOutput,
         TurnLoopControl,
         TurnProgressHook,
     )
@@ -353,6 +352,11 @@ def _loop_hooks(
     if control is not None:
         text_hooks = (control.continue_after_text, *text_hooks)
     output_limit = OutputLimitPolicy()
+
+    def retry_empty_output(messages: Sequence[Message]) -> Message | None:
+        """Do not retry a cut-off wrap-up while a newer message waits."""
+        return None if ai_runtime.told_to_pause(messages) else output_limit.retry_empty_output(messages)
+
     return LoopHooks(
         before_request=tuple(before_request),
         stream_steer=_stream_steer if queued_notices and steering else None,
@@ -369,7 +373,7 @@ def _loop_hooks(
             ),
         ),
         answer_tool_calls=_answer_tool_calls(output_limit.answer_tool_calls),
-        retry_empty_output=_retry_empty_output(output_limit.retry_empty_output),
+        retry_empty_output=retry_empty_output,
         rewrite_tool_calls=resolve_call_tool_calls if deferred_tools.portable else None,
         plan_tool_batch=_tool_batch_planner(turn, scope.scope_id, tool_hook_registry, agent_name=batch_hook_agent_name),
         before_dispatch=checkpoint.before_dispatch if checkpoint is not None else None,
@@ -488,17 +492,6 @@ def _answer_tool_calls(output_limit: AnswerToolCalls) -> AnswerToolCalls:
         ]
 
     return answer
-
-
-def _retry_empty_output(output_limit: RetryEmptyOutput) -> RetryEmptyOutput:
-    """Do not retry a cut-off wrap-up while a newer message is still waiting."""
-
-    def retry(messages: Sequence[Message]) -> Message | None:
-        if ai_runtime.told_to_pause(messages):
-            return None
-        return output_limit(messages)
-
-    return retry
 
 
 __all__ = ["HookTurn", "agent_loop_hooks", "leader_loop_hooks", "offered_tool_output_version"]

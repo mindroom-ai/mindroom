@@ -105,6 +105,12 @@ def _names(events: Sequence[LoopEvent]) -> list[str]:
     return [type(event).__name__ for event in events]
 
 
+def _cut_off_calls(*tool_calls: dict[str, Any], metrics: MessageMetrics | None = None) -> list[ScriptStep]:
+    cut_off = calls(*tool_calls, metrics=metrics)
+    cut_off[-1] = replace(cut_off[-1], stop_reason="output_limit")
+    return cut_off
+
+
 def _steer_hook(ready: asyncio.Event, confirm: Callable[[], bool]) -> StreamSteerHook:
     async def wait() -> None:
         await ready.wait()
@@ -559,8 +565,7 @@ async def test_a_refused_call_is_published_as_not_succeeding() -> None:
 
 async def test_a_cut_off_response_records_and_announces_its_calls_without_running_them() -> None:
     """Calls of a response the output limit cut off are answered, recorded as failed, and announced, in call order."""
-    cut_off = calls(tool_call("add", "c1", a=1, b=1), tool_call("echo", "c2", text="huge"))
-    cut_off[-1] = replace(cut_off[-1], stop_reason="output_limit")
+    cut_off = _cut_off_calls(tool_call("add", "c1", a=1, b=1), tool_call("echo", "c2", text="huge"))
     model = ScriptedModel([cut_off, answer("Split it.")])
     messages = _prompt()
 
@@ -1919,17 +1924,6 @@ async def test_empty_or_reasoning_only_output_limit_raises_while_partial_text_co
     with pytest.raises(ModelOutputLimitError, match="before producing any text or tool calls"):
         await run_loop(spec(ScriptedModel([empty_limit])), _prompt())
 
-    context_window_limit = [
-        TurnCompleted(
-            message=Message(role="assistant"),
-            stop_reason="output_limit",
-            raw_stop_reason="model_context_window_exceeded",
-        ),
-    ]
-    with pytest.raises(ContextWindowExceeded, match="model_context_window_exceeded") as context_exc:
-        await run_loop(spec(ScriptedModel([context_window_limit])), _prompt())
-    assert context_exc.value.provider_code == "model_context_window_exceeded"
-
     partial_text = [
         TextDelta("Partial answer"),
         TurnCompleted(message=Message(role="assistant", content="Partial answer"), stop_reason="output_limit"),
@@ -2015,8 +2009,7 @@ async def test_empty_output_limit_retries_only_read_only_hosted_work(hosted_tool
 
 @pytest.mark.parametrize("tool_calls", [False, True], ids=["reasoning", "tool-calls"])
 async def test_output_limit_at_the_last_model_call_fails_without_retry(*, tool_calls: bool) -> None:
-    cut_off = calls(tool_call("echo", "one", text="truncated"), metrics=usage(7, 11))
-    cut_off[-1] = replace(cut_off[-1], stop_reason="output_limit")
+    cut_off = _cut_off_calls(tool_call("echo", "one", text="truncated"), metrics=usage(7, 11))
     model = ScriptedModel([cut_off if tool_calls else _empty_output_limit()])
     messages = _prompt()
     record = run_record()
@@ -2044,8 +2037,7 @@ async def test_output_limit_at_the_last_model_call_fails_without_retry(*, tool_c
 
 @pytest.mark.parametrize("last_has_calls", [False, True])
 async def test_empty_and_truncated_tool_responses_exhaust_one_retry_budget(*, last_has_calls: bool) -> None:
-    cut_off = calls(tool_call("echo", "one", text="truncated"))
-    cut_off[-1] = replace(cut_off[-1], stop_reason="output_limit")
+    cut_off = _cut_off_calls(tool_call("echo", "one", text="truncated"))
     steps = (
         [_empty_output_limit(), _empty_output_limit(), cut_off]
         if last_has_calls
@@ -2086,13 +2078,14 @@ async def test_context_window_output_limit_is_not_corrected(message: Message) ->
         ],
     )
 
-    with pytest.raises(ContextWindowExceeded, match="model_context_window_exceeded"):
+    with pytest.raises(ContextWindowExceeded, match="model_context_window_exceeded") as exc:
         await run_loop(
             spec(model),
             _prompt(),
             hooks=LoopHooks(retry_empty_output=OutputLimitPolicy().retry_empty_output),
         )
 
+    assert exc.value.provider_code == "model_context_window_exceeded"
     assert len(model.requests) == 1
 
 

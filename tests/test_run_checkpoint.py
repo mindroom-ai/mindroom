@@ -295,9 +295,7 @@ async def test_only_safe_failures_replay_native_messages(
     )
     assert [line.unredacted for line in utterances(run)] == ["Do the work", "Partial answer."]
     assert utterances(run, agent_work=True)[-1].unredacted.endswith(FAILED_TURN_NOTE)
-    with sqlite3.connect(tmp_path / "agents/general/sessions/general.db") as connection:
-        [(row,)] = connection.execute("SELECT usage_data FROM general_sessions_usage").fetchall()
-    ledger = json.loads(row)
+    [ledger] = _usage_rows(tmp_path)
     assert ledger["metrics"]["total_tokens"] == 28
     assert [entry["metrics"]["total_tokens"] for entry in ledger["requests"]] == [13, 15]
 
@@ -762,18 +760,14 @@ async def test_a_recovered_run_counts_the_usage_its_checkpoints_left_out(
 ) -> None:
     """A checkpoint records no usage; recovering the run records what its finished requests used, once."""
     await _crash_mid_call(tmp_path, monkeypatch, _crashing_turns())
-    crashed = _config(tmp_path / "crashed")
+    storage = tmp_path / "crashed"
+    crashed = _config(storage)
 
-    def recorded() -> list[int]:
-        with sqlite3.connect(tmp_path / "crashed/agents/general/sessions/general.db") as connection:
-            rows = connection.execute("SELECT usage_data FROM general_sessions_usage").fetchall()
-        return [json.loads(row[0])["metrics"]["total_tokens"] for row in rows]
-
-    assert recorded() == []
+    assert _recorded_usage(storage) == []
     assert _recover(crashed)
-    assert recorded() == [30]
+    assert _recorded_usage(storage) == [30]
     assert _recover(crashed)
-    assert recorded() == [30]
+    assert _recorded_usage(storage) == [30]
 
 
 def _stored_attempt(run_id: str, status: RunStatus, continued: Sequence[str] = ()) -> RunRecord:
@@ -1028,11 +1022,16 @@ async def test_a_kill_during_a_goal_s_second_request_recovers_accepted_prose_and
     assert _recorded_usage(tmp_path / "crashed") == [15]
 
 
-def _recorded_usage(storage: Path) -> list[int]:
-    """Return the total tokens of each run the usage ledger of the agent stored under ``storage`` holds."""
+def _usage_rows(storage: Path) -> list[dict[str, Any]]:
+    """Return the usage ledger rows of the agent stored under ``storage``."""
     with sqlite3.connect(storage / "agents/general/sessions/general.db") as connection:
         rows = connection.execute("SELECT usage_data FROM general_sessions_usage").fetchall()
-    return [json.loads(row[0])["metrics"]["total_tokens"] for row in rows]
+    return [json.loads(data) for (data,) in rows]
+
+
+def _recorded_usage(storage: Path) -> list[int]:
+    """Return the total tokens of each run in the usage ledger."""
+    return [row["metrics"]["total_tokens"] for row in _usage_rows(storage)]
 
 
 @pytest.mark.asyncio

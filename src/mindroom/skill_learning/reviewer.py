@@ -590,9 +590,9 @@ async def review_conversation(
         async for _event in events:
             pass
     finally:
-        # Attribute only the review's own requests, including when a budget or stop leaves no replayable replies.
-        record.messages = messages[len(review.messages) :]
         if record.model_calls:
+            # Attribute only the review's own requests, including when a budget or stop leaves no replayable replies.
+            record.messages = messages[len(review.messages) :]
             await record_helper_usage(
                 record,
                 owner=HelperUsageOwner(

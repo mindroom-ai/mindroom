@@ -21,7 +21,7 @@ from mindroom.constants import CONTINUED_RUNS_METADATA_KEY, LEGACY_COST_ID, MATR
 from mindroom.history.interrupted_replay import stored_turn_input
 from mindroom.history.run_visibility import is_model_history_visible_run, run_in_scope
 from mindroom.llm.messages import Message
-from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution
+from mindroom.llm.runs import RunRecord, RunStatus, ToolExecution, joined_texts
 from mindroom.llm.usage import team_run_usage
 from mindroom.logging_config import get_logger
 from mindroom.owner_run_options import restore_owner_run
@@ -126,8 +126,6 @@ def recover_interrupted_run(
     store: ConversationStore,
     session: ConversationSession,
     run: AnyRunRecord,
-    *,
-    stopped: bool = False,
 ) -> bool:
     """Finish the cancelled top-level ``run`` of ``session`` as a turn history replays; return whether it is one now.
 
@@ -137,20 +135,10 @@ def recover_interrupted_run(
     message gets one, the result its execution recorded when a sibling finished before the stop, the denial of a call
     its approval denied, else ``INTERRUPTED_CALL_RESULT``. A run that produced no prose and called no tool, not even
     one a mid-turn fold took into the scope's summary, holds no work to keep. Recovery records the run's usage.
-
-    ``stopped`` says the run's user stopped it, so no replay continues it: its turn then ends with one more assistant
-    message, the text of the response the stop cut off (``meta.cut_off_text``), which the reply showed, and
-    ``STOPPED_BY_USER_NOTE``. A stopped run that called no tool is kept too, once a response of it had begun.
     """
     if run.status is not RunStatus.cancelled or run.parent_run_id is not None:
         return False
-    return _recover_run_tail(
-        store,
-        session,
-        run,
-        ending_note=STOPPED_BY_USER_NOTE if stopped else None,
-        keep_cut_off_only=stopped,
-    )
+    return _recover_run_tail(store, session, run, ending_note=None)
 
 
 def _recover_run_tail(
@@ -190,14 +178,15 @@ def _recover_run_tail(
         call_id = call["id"]
         if call_id in answered:
             continue
-        if call_id not in places:
-            places[call_id] = len(tools)
+        place = places.get(call_id)
+        if place is None:
+            places[call_id] = place = len(tools)
             tools.append(ToolExecution(tool_call_id=call_id, tool_name=call["function"]["name"]))
-        execution = tools[places[call_id]]
+        execution = tools[place]
         # A call its approval denied never ran: it is answered with the denial the run recorded.
         denial = execution.confirmation_note if execution.confirmed is False else None
         if execution.result is None and (execution.is_error is None or denial is not None):
-            execution = tools[places[call_id]] = replace(
+            execution = tools[place] = replace(
                 execution,
                 result=denial or INTERRUPTED_CALL_RESULT,
                 is_error=True,
@@ -208,7 +197,7 @@ def _recover_run_tail(
     ending = []
     if ending_note is not None:
         shown = "".join(message.meta.cut_off_text or "" for message in reversed(cut_off))
-        ending = [Message(role="assistant", content=f"{shown.strip()}\n\n{ending_note}".lstrip())]
+        ending = [Message(role="assistant", content=joined_texts((shown, ending_note)))]
     recovered = replace(
         run,
         messages=[*messages[:end], *results, *messages[end:], *ending],
@@ -229,17 +218,20 @@ def recover_stopped_run(
 ) -> bool:
     """Finish run ``run_id``, of a reply its user stopped, as a turn of its own messages; return whether it is one now.
 
-    That is the stored cancelled run of an agent whose first response had begun (``recover_interrupted_run``), linked
-    to the message that shows the reply, so redacting the message removes it. A team's reply shows its members' text,
-    which its leader's run does not hold, so a team's run stays as it is, for the turn's own record of what it showed.
-    A run that finished before the stop reached it, such as one stopped while its toolkits closed, is its answer and
-    stays as it is.
+    Link the run to the message that shows the reply, so redacting the message removes it. A team's reply shows its
+    members' text, which its leader's run does not hold, so a team's run stays as it is. A run that finished before
+    the stop reached it, such as one stopped while its toolkits closed, also stays as it is.
+
+    A recovered run ends with an assistant message holding the text the stop cut off (``meta.cut_off_text``) and
+    ``STOPPED_BY_USER_NOTE``; no replay continues it. Even a run that called no tool is kept once it responded.
     """
     run = store.get_run(run_id)
-    if not isinstance(run, RunRecord):
+    if not isinstance(run, RunRecord) or run.parent_run_id is not None:
         return False
-    finished = run.status is RunStatus.completed and run.parent_run_id is None
-    if not finished and not recover_interrupted_run(store, session, run, stopped=True):
+    if run.status is not RunStatus.completed and (
+        run.status is not RunStatus.cancelled
+        or not _recover_run_tail(store, session, run, ending_note=STOPPED_BY_USER_NOTE, keep_cut_off_only=True)
+    ):
         return False
     if response_event_id is not None:
         link_response_event(store, session.session_id, run_id, response_event_id)

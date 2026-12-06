@@ -903,7 +903,7 @@ async def _record_interrupted(
     continuation: TurnContinuationRunState,
     status: RunStatus,
     *,
-    failure_error: Exception | None = None,
+    recover_failure: bool = False,
 ) -> None:
     """Record the turn cut short with its running attempt's partial output, and store it once in the turn's scope.
 
@@ -937,11 +937,11 @@ async def _record_interrupted(
         run,
         response_event_id,
         stopped,
-        failure_error,
+        recover_failure,
     )
 
 
-def _is_recoverable_failure_error(error: Exception | None) -> bool:
+def _is_recoverable_failure_error(error: Exception) -> bool:
     """Allow native replay only for typed failures that do not call for rewriting the request."""
     if isinstance(error, ProviderUnavailable):
         return error.code != QUOTA_EXHAUSTED
@@ -954,7 +954,7 @@ def _persist_interrupted(
     run: TurnRunState,
     response_event_id: str | None,
     stopped_by_user: bool,
-    failure_error: Exception | None,
+    recover_failure: bool,
 ) -> None:
     """Store the turn's interrupted record into the scope its runs are stored in, loading it when the turn had not.
 
@@ -965,17 +965,11 @@ def _persist_interrupted(
     try:
         scope_context = run.scope_context or adapter.load_scope()
         storage, session = scope_context.storage, scope_context.stored_or_first_session()
+        recover = recover_stopped_run if stopped_by_user else recover_failed_run if recover_failure else None
         if (
-            stopped_by_user
+            recover is not None
             and record.run_id is not None
-            and recover_stopped_run(storage, session, record.run_id, response_event_id)
-        ):
-            return
-        if (
-            record.original_status is RunStatus.error
-            and _is_recoverable_failure_error(failure_error)
-            and record.run_id is not None
-            and recover_failed_run(storage, session, record.run_id, response_event_id)
+            and recover(storage, session, record.run_id, response_event_id)
         ):
             return
         persist_interrupted_replay_snapshot(
@@ -1048,7 +1042,7 @@ async def _settle_failure(
         run,
         continuation,
         RunStatus.error,
-        failure_error=failure.reply.error,
+        recover_failure=_is_recoverable_failure_error(failure.reply.error),
     )
     if sinks.on_failed is not None:
         sinks.on_failed(failure)

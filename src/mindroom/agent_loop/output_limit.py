@@ -1,10 +1,4 @@
-"""Correct responses the output limit cut off, and stop the run when it keeps happening.
-
-A response stopped at the model's output limit is incomplete, so a tool call in it may be partial or missing, and
-partial arguments may still parse; none of its calls may run. Each call is answered with a result telling the model why,
-so the next request can split the work. If there are no calls or text, a runtime notice requests usable output.
-Both paths share the same per-run retry budget.
-"""
+"""Correct output-limit cutoffs without dispatching potentially incomplete tool calls."""
 
 from __future__ import annotations
 
@@ -48,7 +42,11 @@ def cut_off_tool_answers(message: Message) -> list[Message]:
 
 @dataclass(slots=True)
 class OutputLimitPolicy:
-    """Count all cut-off responses that require correction within one run."""
+    """Share two corrective retries between truncated calls and empty output-limit turns that reach the policy.
+
+    Text without calls and queued wrap-up pauses bypass correction. Committed hosted work and request caps bypass
+    empty-turn correction. A capped tool batch can reach the policy but cannot be retried.
+    """
 
     _cut_off_responses: int = 0
 

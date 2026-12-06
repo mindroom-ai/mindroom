@@ -167,15 +167,15 @@ def _carried_requests(record: AnyRunRecord) -> list[dict[str, object]]:
     return requests
 
 
-def carry_request_usage(record: AnyRunRecord, folded: Sequence[Message]) -> None:
-    """Keep the usage of folded requests in the run, since their messages leave it.
+def carry_request_usage(record: AnyRunRecord, dropped: Sequence[Message]) -> None:
+    """Keep usage for requests whose messages are compacted or discarded.
 
     Each request keeps its message id, so a run that still saves that message (a reply that failed afterwards) is not
     counted twice.
     """
     requests = [
         {**request, "message_id": message.id}
-        for message in folded
+        for message in dropped
         if (request := _message_request_snapshot(message)) is not None
     ]
     if not requests:
@@ -198,22 +198,27 @@ def helper_usage_snapshot(
     Whole helper runs use the conversation ledger's request projection, including carried usage.
     A model or provider left unknown is omitted, and a request that reported no counters is not listed.
     """
+    if isinstance(usage, RunRecord):
+        provider, voice, requests = usage.model_provider, None, _run_request_snapshots(usage)
+    else:
+        provider, voice = usage.provider, usage.voice
+        requests = (
+            None
+            if voice is not None
+            else [request for request in map(_project_request, usage.requests) if request is not None]
+        )
     snapshot: dict[str, object] = {"run_id": usage_id, "parent_run_id": None, "team_id": None, "user_id": requester_id}
-    provider = usage.model_provider if isinstance(usage, RunRecord) else usage.provider
     if provider is not None:
         snapshot["model_provider"] = provider
     if usage.model is not None:
         snapshot["model"] = usage.model
     snapshot["created_at"] = usage.created_at
-    voice = None if isinstance(usage, RunRecord) else usage.voice
     if voice is not None:
         snapshot["voice_seconds"] = voice.seconds
         snapshot["voice_finalized"] = voice.finalized
     snapshot["metrics"] = {} if usage.metrics is None else _project_run_metrics(usage.metrics)
-    if isinstance(usage, RunRecord):
-        snapshot["requests"] = _run_request_snapshots(usage)
-    elif voice is None:
-        snapshot["requests"] = [request for request in map(_project_request, usage.requests) if request is not None]
+    if requests is not None:
+        snapshot["requests"] = requests
     if usage.provider_calls:
         snapshot["provider_calls"] = [call.to_dict() for call in usage.provider_calls]
     snapshot["kind"] = kind

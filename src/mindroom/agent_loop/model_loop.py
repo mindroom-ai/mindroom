@@ -1117,7 +1117,7 @@ async def _stream_turn(  # noqa: C901, PLR0912, PLR0915
                     steered = event
                     break
                 tracker.observe(event)
-                if isinstance(event, UsageReported) and hooks.on_usage_updated is not None:
+                if isinstance(event, UsageReported):
                     if (received := tracker.reported.received) is not None and received.reported:
                         _notify_in_flight_usage(hooks, state, tracker, received)
                 elif isinstance(event, TextDelta):

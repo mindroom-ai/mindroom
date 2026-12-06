@@ -84,7 +84,7 @@ async def record_helper_usage(
     kind: IndependentUsageKind,
     requester_id: str | None,
 ) -> None:
-    """Record a helper's usage, including a helper run's discarded requests, without adding it to replay."""
+    """Record ``usage`` in ``owner``'s conversation for ``requester_id``, as ``kind`` under ``<kind>:<run id>``."""
     await run_session_storage_operation(
         owner.storage_factory,
         lambda storage: storage.save_independent_usage(

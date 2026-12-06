@@ -340,20 +340,13 @@ def describe_reply_error(
     raw_error = failure_text(error)
     safe_error = _redact_user_error_text(raw_error, max_length=_MAX_ERROR_DETAIL_CHARS)
     safe_summary = _truncate_error_text(safe_error, _MAX_ERROR_SUMMARY_CHARS)
-    if isinstance(error, AIPolicyError):
-        return _ReplyErrorInfo(
-            kind="runtime_error",
-            title="Blocked by AI policy",
-            summary=safe_summary,
-            code="ai_policy_blocked",
+    if isinstance(error, AIPolicyError | ModelOutputLimitError):
+        title, code = (
+            ("Blocked by AI policy", "ai_policy_blocked")
+            if isinstance(error, AIPolicyError)
+            else ("Output token limit reached", "output_limit")
         )
-    if isinstance(error, ModelOutputLimitError):
-        return _ReplyErrorInfo(
-            kind="runtime_error",
-            title="Output token limit reached",
-            summary=safe_summary,
-            code="output_limit",
-        )
+        return _ReplyErrorInfo(kind="runtime_error", title=title, summary=safe_summary, code=code)
     provider_error = error if isinstance(error, ProviderError) else None
     resolved_model = model_label.strip() if model_label and model_label.strip() else None
     model_text = resolved_model or "The model"
