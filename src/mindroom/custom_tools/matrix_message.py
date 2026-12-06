@@ -25,6 +25,7 @@ from mindroom.custom_tools.matrix_message_idempotency import (
     MatrixMessageIdempotencyError,
     claim_matrix_message_send,
 )
+from mindroom.custom_tools.room_read_history import read_room_history_window
 from mindroom.custom_tools.tool_payloads import custom_tool_payload, tool_context_or_error
 from mindroom.delegation.lifecycle import running_child_run
 from mindroom.requester_identity import is_human_requester_id
@@ -178,7 +179,13 @@ async def _resolve_dispatch_target(
             thread_id = "room"
     # A replayed keyed send delivers its stored target, so only a new request resolves its thread.
     if stored_intent is None and thread_id is not None and thread_id != "room":
-        thread_id = await explicit_thread_root(context, room_id=room_id, thread_id=thread_id)
+        window = await read_room_history_window(context, room_id)
+        thread_id = await explicit_thread_root(
+            context,
+            room_id=room_id,
+            thread_id=thread_id,
+            allows_event=None if window.is_unrestricted else window.allows_event,
+        )
     effective_thread_id = (
         stored_intent.thread_id
         if stored_intent is not None

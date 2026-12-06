@@ -807,8 +807,7 @@ async def test_matrix_api_redact_happy_path(reason: str, expected_reason: str | 
 async def test_matrix_api_redact_errors_when_thread_classification_fails() -> None:
     """Redact should fail closed when thread classification cannot be resolved, without spending write budget."""
     tool = MatrixApiTools()
-    ctx = _make_context()
-    ctx.client.room_get_event.side_effect = RuntimeError("lookup boom")
+    ctx = _make_context(relations=make_relation_lookup(failure=RuntimeError("lookup boom")))
 
     with tool_runtime_context(ctx):
         payload = json.loads(
@@ -2250,6 +2249,8 @@ async def test_matrix_api_cross_room_access_allowed_uses_target_room_id(
     tool = MatrixApiTools()
     ctx = _make_context()
     getattr(ctx.client, client_attr).return_value = response
+    if action == "redact":
+        ctx.client.room_get_event.return_value = _event_response(event_id="$evt:localhost", room_id="!other:localhost")
 
     with (
         patch("mindroom.custom_tools.matrix_api.room_access_allowed", return_value=True),

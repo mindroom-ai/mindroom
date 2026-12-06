@@ -17,6 +17,7 @@ from mindroom.matrix.history_visibility import (
     is_valid_history_timestamp,
     read_event_timestamp,
 )
+from mindroom.matrix.thread_forks import thread_fork_reference
 from mindroom.requester_identity import equivalent_requester_ids, is_human_requester_id, is_persisted_managed_entity_id
 from mindroom.thread_tags import THREAD_TAGS_EVENT_TYPE, parse_thread_tag_state_key
 
@@ -36,6 +37,7 @@ __all__ = [
 
 HISTORY_SCOPED_STATE_TYPES = frozenset({THREAD_TAGS_EVENT_TYPE, "io.mindroom.thread.tags"})
 _FULL_HISTORY = frozenset({"shared", "world_readable"})
+_MAX_SUMMARY_FORK_DEPTH = 8
 
 
 def _history_scoped_thread_id(event: Mapping[str, Any]) -> str | None:
@@ -205,25 +207,34 @@ class RoomReadHistoryWindow:
                 return False
         return not _summary_content(content) or await self._allows_summary(_summary_thread(content))
 
-    async def _allows_summary(self, thread_id: str | None, messages: ThreadHistoryResult | None = None) -> bool:
-        if thread_id is None:
+    async def _allows_summary(
+        self,
+        thread_id: str | None,
+        messages: ThreadHistoryResult | None = None,
+        *,
+        seen: frozenset[str] = frozenset(),
+    ) -> bool:
+        if thread_id is None or thread_id in seen or len(seen) >= _MAX_SUMMARY_FORK_DEPTH:
             return False
-        if thread_id not in self._thread_allowed:
-            allowed = False
-            if await self.allows_event(thread_id):
-                try:
-                    if messages is None:
-                        messages = await complete_thread_history(
-                            self._context.conversation_reader,
-                            self._room_id,
-                            thread_id,
-                        )
-                    allowed = messages.is_full_history and await self.allows_thread(thread_id, messages)
-                except Exception:
-                    # Unavailable history cannot justify exposing a derived title.
-                    allowed = False
+        if not seen and thread_id in self._thread_allowed:
+            return self._thread_allowed[thread_id]
+        allowed = False
+        if await self.allows_event(thread_id):
+            try:
+                if messages is None:
+                    messages = await complete_thread_history(
+                        self._context.conversation_reader,
+                        self._room_id,
+                        thread_id,
+                    )
+                allowed = messages.is_full_history and await self._allows_thread(thread_id, messages, seen)
+            except Exception:
+                # Unavailable history cannot justify exposing a derived title.
+                allowed = False
+        # Ancestor checks have a different depth budget and must not reuse or populate the top-level cache.
+        if not seen:
             self._thread_allowed[thread_id] = allowed
-        return self._thread_allowed[thread_id]
+        return allowed
 
     async def sanitize_event(self, event: dict[str, Any]) -> dict[str, Any]:
         """Remove predecessor content and bundled events the requester cannot read."""
@@ -279,12 +290,26 @@ class RoomReadHistoryWindow:
 
     async def allows_thread(self, thread_id: str, messages: Sequence[ResolvedVisibleMessage]) -> bool:
         """Verify a complete thread before reading or replacing an aggregate summary."""
+        return await self._allows_thread(thread_id, messages, frozenset())
+
+    async def _allows_thread(
+        self,
+        thread_id: str,
+        messages: Sequence[ResolvedVisibleMessage],
+        seen: frozenset[str],
+    ) -> bool:
         if self.is_unrestricted:
             return True
         for message in messages:
             if not await self._allows_message_source(message):
                 return False
-        return any(message.event_id == thread_id for message in messages)
+        root = next((message for message in messages if message.event_id == thread_id), None)
+        if root is None:
+            return False
+        reference = thread_fork_reference(root.content)
+        if reference is not None and reference.resolved_room_id(self._room_id) == self._room_id:
+            return await self._allows_summary(reference.thread_id, seen=seen | {thread_id})
+        return True
 
     async def allows_message(
         self,

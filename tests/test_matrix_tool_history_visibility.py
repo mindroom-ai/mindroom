@@ -14,7 +14,7 @@ import nio
 import pytest
 
 from mindroom.config.matrix import MindRoomUserConfig
-from mindroom.constants import ROOM_THREAD_MODE_EVENT_TYPE
+from mindroom.constants import FORK_CONTENT_KEY, ROOM_THREAD_MODE_EVENT_TYPE
 from mindroom.custom_tools.matrix_api import MatrixApiTools, _MatrixSearchResponse
 from mindroom.custom_tools.matrix_message import MatrixMessageTools
 from mindroom.custom_tools.matrix_room import MatrixRoomTools
@@ -717,7 +717,10 @@ async def test_single_thread_tags_lookup_does_not_fetch_unrelated_roots() -> Non
         result = json.loads(await ThreadTagsTools().thread_tags("list", thread_id="$reply"))
     assert result["thread_id"] == "$target"
     assert list(result["tags"]) == ["topic"]
-    assert ctx.client.room_get_event.await_args_list == [call(ctx.room_id, "$reply"), call(ctx.room_id, "$target")]
+    ctx.client.room_get_state.assert_awaited_once_with(ctx.room_id)
+    assert ctx.client.room_get_event.await_args_list == [
+        call(ctx.room_id, event) for event in ("$reply", "$reply", "$target")
+    ]
 
 
 @pytest.mark.parametrize("has_predecessor", [True, False])
@@ -1036,3 +1039,180 @@ async def test_cursorless_ranked_search_widens_full_pages_with_hidden_hits(
     assert result["count"] == len(expected_ids)
     assert result["next_batch"] is None
     assert wire_requests == expected_requests
+
+
+@pytest.mark.parametrize(
+    ("roots", "allowed"),
+    [
+        ([("$parent", 20, None), ("$fork", 45, "$parent")], False),
+        ([("$parent", 35, None), ("$fork", 45, "$parent")], True),
+        ([("$parent", 20, None), ("$child", 40, "$parent"), ("$fork", 45, "$child")], False),
+        ([("$fork", 45, "$fork")], False),
+    ],
+    ids=["hidden-parent", "visible-parent", "hidden-grandparent", "cycle"],
+)
+async def test_fork_summary_requires_readable_same_room_ancestry(
+    roots: list[tuple[str, int, str | None]],
+    *,
+    allowed: bool,
+) -> None:
+    """A fork can contain only post-join messages yet inherit its title from hidden history."""
+    ctx = _make_context(room_id=f"!fork-{roots[0][1]}-{len(roots)}:localhost", threads={"$fork": "$fork"})
+    client = ctx.client
+    client.access_token = "testing"  # noqa: S105
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [
+            _CREATE,
+            _visibility("joined"),
+            _member(_USER, 30),
+            {"type": ROOM_THREAD_MODE_EVENT_TYPE, "state_key": "", "content": {"mode": "room"}},
+        ],
+        ctx.room_id,
+    )
+    notice = _summary_notice("$title", "Inherited title", ts=55, pinned=True)
+    notice = replace(
+        notice,
+        content={**notice.content, "m.relates_to": {"rel_type": "m.thread", "event_id": "$fork"}},
+    )
+    events = {"$title": _raw_event(event_id="$title", room_id=ctx.room_id, origin_server_ts=55, content=notice.content)}
+    pages = {}
+    for root, timestamp, parent in roots:
+        content: dict[str, object] = {"msgtype": "m.text", "body": "A new topic"}
+        if parent is not None:
+            content[FORK_CONTENT_KEY] = {"thread_id": parent, "event_id": parent}
+        events[root] = _raw_event(event_id=root, room_id=ctx.room_id, origin_server_ts=timestamp, content=content)
+        messages = [make_visible_message(event_id=root, timestamp=timestamp, content=content)]
+        if root == "$fork":
+            messages.extend([make_visible_message(event_id="$reply", timestamp=50, body="New reply"), notice])
+        serve_conversation_reader(ctx.conversation_reader, messages, room_id=ctx.room_id, thread_id=root)
+        pages[root] = ctx.conversation_reader.read_strict.return_value
+    client.room_get_event.side_effect = lambda _, event_id: nio.RoomGetEventResponse.from_dict(events[event_id])
+    ctx.conversation_reader.read_strict.side_effect = lambda *, thread_id, **_: pages[thread_id]
+
+    async def list_roots(response_class: type, _method: str, _path: str, response_data: tuple[str]) -> object:
+        return response_class.from_dict({"chunk": [events["$fork"]]}, *response_data)
+
+    client._send.side_effect = list_roots
+    with tool_runtime_context(ctx):
+        thread = json.loads(await MatrixMessageTools().matrix_message("read", thread_id="$fork"))
+        listing = json.loads(await MatrixRoomTools().matrix_room("threads", include_summaries=True))
+        title = json.loads(await MatrixApiTools().matrix_api_read("get_event", event_id="$title"))
+        if not allowed:
+            rejected = json.loads(await ThreadSummaryTools().set_thread_summary("Replacement title", thread_id="$fork"))
+            assert rejected["message"] == "Thread history is not fully visible to the requester."
+
+    assert thread["status"] == "ok", thread
+    visible_ids = {item["event_id"] for item in thread["messages"]}
+    assert {"$fork", "$reply"} <= visible_ids
+    assert ("$title" in visible_ids) is allowed
+    (row,) = listing["threads"]
+    assert row["thread_id"] == "$fork"
+    assert row.get("summary") == ("Inherited title" if allowed else None)
+    assert row.get("summary_pinned") is (True if allowed else None)
+    assert title["found"] is allowed
+
+
+async def test_thread_targets_do_not_resolve_hidden_replies() -> None:
+    """Hidden and missing replies cannot disclose a root; visible replies in an old thread still work."""
+    ctx = _make_context(room_id="!reply-visibility:localhost", threads={"$old_root": "$old_root"})
+    client = ctx.client
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_CREATE, _visibility("joined"), _member(_USER, 30)],
+        ctx.room_id,
+    )
+    relation = {"rel_type": "m.thread", "event_id": "$old_root"}
+    content = {"msgtype": "m.text", "body": "Reply", "m.relates_to": relation}
+    timestamps = {"$old_root": 10, "$pre_join_reply": 20, "$post_join_reply": 40}
+    events = {
+        event_id: _raw_event(
+            event_id=event_id,
+            room_id=ctx.room_id,
+            origin_server_ts=timestamp,
+            content=content if event_id != "$old_root" else None,
+        )
+        for event_id, timestamp in timestamps.items()
+    }
+    client.room_get_event.side_effect = lambda _, event_id: (
+        nio.RoomGetEventResponse.from_dict(events[event_id])
+        if event_id in events
+        else nio.RoomGetEventError("Missing", status_code="M_NOT_FOUND")
+    )
+    reader = ctx.conversation_reader
+    empty = reader.read_strict.return_value
+    serve_conversation_reader(
+        reader,
+        [make_visible_message(event_id=key, timestamp=ts, body="Message") for key, ts in timestamps.items()],
+        room_id=ctx.room_id,
+        thread_id="$old_root",
+    )
+    history = reader.read_strict.return_value
+    reader.read_strict.side_effect = lambda *, thread_id, **_: history if thread_id == "$old_root" else empty
+    messages, tags, summaries = MatrixMessageTools(), ThreadTagsTools(), ThreadSummaryTools()
+    with tool_runtime_context(ctx):
+        for event_id, root_id, expected in (
+            ("$pre_join_reply", "$pre_join_reply", []),
+            ("$missing", "$missing", []),
+            ("$old_root", "$old_root", ["$post_join_reply"]),
+            ("$post_join_reply", "$old_root", ["$post_join_reply"]),
+        ):
+            read = json.loads(await messages.matrix_message("read", thread_id=event_id))
+            assert read["status"] == "ok", read
+            assert read["thread_id"] == root_id
+            assert [message["event_id"] for message in read["messages"]] == expected
+
+        for action in ("list", "tag", "untag"):
+            hidden = json.loads(await tags.thread_tags(action, tag="topic", thread_id="$pre_join_reply"))
+            missing = json.loads(await tags.thread_tags(action, tag="topic", thread_id="$missing"))
+            assert hidden["thread_id"] == "$pre_join_reply"
+            assert missing["status"] == "error"
+            assert {**hidden, "thread_id": "$missing"} == missing
+
+        hidden = json.loads(await summaries.set_thread_summary("New title", thread_id="$pre_join_reply"))
+        missing = json.loads(await summaries.set_thread_summary("New title", thread_id="$missing"))
+        assert hidden["thread_id"] == "$pre_join_reply"
+        assert missing["status"] == "error"
+        assert {**hidden, "thread_id": "$missing"} == missing
+
+
+async def test_redaction_dry_run_cannot_distinguish_hidden_from_missing_targets() -> None:
+    """Pre-join events and later state, edits and titles derived from them look absent."""
+    ctx = _make_context()
+    client = ctx.client
+    client.room_get_state.return_value = nio.RoomGetStateResponse(
+        [_CREATE, _visibility("joined"), _member(_USER, 30)],
+        ctx.room_id,
+    )
+    title = _summary_notice("$title", "Derived title", ts=45)
+    tagged = _thread_tag_state_event("$old", "topic")
+    events = {
+        "$old": _raw_event(event_id="$old", origin_server_ts=20),
+        "$tag": {**_raw_event(event_id="$tag", origin_server_ts=45), **tagged},
+        "$edit": _raw_event(
+            event_id="$edit",
+            origin_server_ts=45,
+            content={
+                "msgtype": "m.text",
+                "body": "Edited",
+                "m.relates_to": {"rel_type": "m.replace", "event_id": "$old"},
+            },
+        ),
+        "$title": _raw_event(
+            event_id="$title",
+            origin_server_ts=45,
+            content={**title.content, "m.relates_to": {"rel_type": "m.thread", "event_id": "$old"}},
+        ),
+    }
+    client.room_get_event.side_effect = lambda _, event_id: (
+        nio.RoomGetEventResponse.from_dict(events[event_id])
+        if event_id in events
+        else nio.RoomGetEventError("No event", status_code="M_FORBIDDEN" if event_id == "$forbidden" else "M_NOT_FOUND")
+    )
+    api = MatrixApiTools()
+    with tool_runtime_context(ctx):
+        missing = json.loads(await api.matrix_api_write("redact", event_id="$missing", dry_run=True))
+        assert missing["status"] == "error"
+        for event_id in ("$old", "$forbidden", "$tag", "$edit", "$title"):
+            result = json.loads(await api.matrix_api_write("redact", event_id=event_id, dry_run=True))
+            assert result["target_event_id"] == event_id
+            assert {**result, "target_event_id": "$missing"} == missing
+    client.room_redact.assert_not_awaited()

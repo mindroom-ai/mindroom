@@ -1095,19 +1095,25 @@ class MatrixApiTools(Toolkit):
         except Exception as exc:
             response = exc
         if not isinstance(response, nio.RoomGetEventResponse):
+            details = (
+                None
+                if isinstance(response, nio.RoomGetEventError)
+                and response.status_code in {"M_NOT_FOUND", "M_FORBIDDEN"}
+                else response
+            )
             return (
                 self._error_payload(
                     action="redact",
                     room_id=room_id,
                     target_event_id=event_id,
                     message="Failed to fetch the redaction target.",
-                    response=response,
+                    response=details,
                 ),
                 False,
             )
         target = response.event.source
         window = await read_room_history_window(context, room_id)
-        if not await window.allows_timestamp(target.get("origin_server_ts")):
+        if not isinstance(target, dict) or not await window.allows_raw_event(target):
             return self._error_payload(
                 action="redact",
                 room_id=room_id,
@@ -1149,6 +1155,16 @@ class MatrixApiTools(Toolkit):
 
         assert normalized_event_id is not None
 
+        # Do not classify hidden targets: the classification error would distinguish them from missing events.
+        state_policy_error, dangerous = await self._redaction_state_policy_error(
+            context,
+            room_id=room_id,
+            event_id=normalized_event_id,
+            allow_dangerous=allow_dangerous,
+        )
+        if state_policy_error is not None:
+            return state_policy_error
+
         # A redaction whose thread membership is unknown fails closed.
         if not await redaction_thread_membership_known(
             context.conversation_reader,
@@ -1162,15 +1178,6 @@ class MatrixApiTools(Toolkit):
                 target_event_id=normalized_event_id,
                 message="Failed to resolve redaction target thread mapping.",
             )
-        state_policy_error, dangerous = await self._redaction_state_policy_error(
-            context,
-            room_id=room_id,
-            event_id=normalized_event_id,
-            allow_dangerous=allow_dangerous,
-        )
-        if state_policy_error is not None:
-            return state_policy_error
-
         if dry_run:
             return self._payload(
                 "ok",

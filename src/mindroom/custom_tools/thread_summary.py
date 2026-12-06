@@ -76,11 +76,13 @@ class ThreadSummaryTools(Toolkit):
                 room_id=resolved_room_id,
                 message="summary must be a non-empty string.",
             )
+        window = await read_room_history_window(context, resolved_room_id)
         thread_target = await resolve_canonical_tool_thread_target(
             context,
             room_id=resolved_room_id,
             thread_id=thread_id,
             fail_closed_on_normalization_error=True,
+            allows_event=None if window.is_unrestricted else window.allows_event,
         )
         if thread_target.error is not None:
             return self._payload(
@@ -93,7 +95,6 @@ class ThreadSummaryTools(Toolkit):
         assert thread_target.canonical_thread_id is not None
         normalized_thread_id = thread_target.canonical_thread_id
 
-        window = await read_room_history_window(context, resolved_room_id)
         try:
             result = await set_manual_thread_summary(
                 context.client,
