@@ -5,7 +5,6 @@ from __future__ import annotations
 import platform
 import signal
 import subprocess
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,14 +20,15 @@ from mindroom.providers.github_copilot.token import (
     configured_copilot_token,
 )
 from mindroom.runtime_env_policy import is_unset_env_value
+from mindroom.services.runtime import resolve_service_environment
 
 from .config import (
     DEFAULT_API_HOST,
     DEFAULT_API_PORT,
     activate_cli_runtime,
+    ensure_dashboard_api_key,
     print_literal,
     warn_dashboard_without_key,
-    worker_dashboard_api_key_needed,
 )
 from .env_file import upsert_env_values
 from .help_format import examples
@@ -177,7 +177,7 @@ def start_login_service(runtime_paths: RuntimePaths, manager: ServiceManager | N
     """Install and start MindRoom as a login service after `mindroom run` setup, and return whether the service now runs it.
 
     `manager` comes from `require_login_service` for `--service`; without it, the user is asked first.
-    The service reads only `.env`, so the dashboard and provider keys exported in this shell are saved there first.
+    The service does not inherit shell keys, so non-empty dashboard and provider keys are saved in `.env` first.
     When asking, declining or a failed installation leaves MindRoom to start in this terminal.
     With `--service`, a failure exits with an error, because nobody may be watching a terminal run.
     """
@@ -209,33 +209,49 @@ def start_login_service(runtime_paths: RuntimePaths, manager: ServiceManager | N
 
 
 def _install_and_start_service(manager: ServiceManager, runtime_paths: RuntimePaths) -> InstallResult:
-    """Save the keys this shell exports to `.env`, the only environment the service reads, then install and start it.
-
-    Raises `ValueError`, before installing anything, when the service could not start with the dashboard settings in
-    `.env`, as `mindroom run` refuses them, or when the keys cannot be saved to `.env`.
-    """
+    """Prepare dashboard auth for the exact new unit environment before replacing the service."""
     from mindroom.api.auth import dashboard_requires_credential  # noqa: PLC0415  # lazy: FastAPI import
 
-    # The service's environment adds nothing `_build_auth_settings` reads, so `.env` alone decides; as everywhere in
-    # this process, `${NAME}` references in it expand from this shell.
-    dashboard_requires_credential(replace(runtime_paths, process_env={}))
-    # Without a config there is no service to install, and no `.env` to save keys for.
-    if runtime_paths.config_path.exists() and (shell_keys := _shell_service_keys(runtime_paths)):
-        upsert_env_values(runtime_paths.env_path, shell_keys)
+    _, uv_path = manager.check_uv_installed()
+    if uv_path is None:
+        msg = "uv not found. Install it from https://docs.astral.sh/uv/."
+        raise ValueError(msg)
+    service_environment = resolve_service_environment(uv_path, runtime_paths)
+    service_runtime = resolve_primary_runtime_paths(
+        config_path=runtime_paths.config_path,
+        process_env=service_environment,
+    )
+    has_credential = dashboard_requires_credential(service_runtime)
+    if shell_keys := _shell_service_keys(runtime_paths):
+        from mindroom.config.bundle import is_in_installed_bundle  # noqa: PLC0415
+
+        if is_in_installed_bundle(service_runtime.config_dir):
+            msg = f"Cannot save shell keys to {service_runtime.env_path}; set them in the config bundle source and install it."
+            raise ValueError(msg)
+        try:
+            upsert_env_values(runtime_paths.env_path, shell_keys)
+        except OSError as exc:
+            msg = f"Cannot save shell keys to {runtime_paths.env_path}: {exc}"
+            raise ValueError(msg) from exc
         print_literal(
             f"Saved {', '.join(shell_keys)} from your shell to ",
             runtime_paths.env_path,
             " for the service.",
             console=_console,
         )
-    _install_service_runtime(manager)
-    return manager.install_service()
+        service_runtime = resolve_primary_runtime_paths(
+            config_path=runtime_paths.config_path,
+            process_env=service_environment,
+        )
+        has_credential = dashboard_requires_credential(service_runtime)
+    ensure_dashboard_api_key(service_runtime, dashboard_has_credential=has_credential, non_loopback=True)
+    _install_service_runtime(manager, uv_path)
+    return manager.install_service(uv_path, service_environment)
 
 
-def _install_service_runtime(manager: ServiceManager) -> None:
+def _install_service_runtime(manager: ServiceManager, uv_path: Path) -> None:
     """Install the service's MindRoom version as a persistent uv tool, warning instead of failing when uv cannot."""
-    _, uv_path = manager.check_uv_installed()
-    if uv_path is not None and not manager.install_runtime(uv_path):
+    if not manager.install_runtime(uv_path):
         _console.print(
             "[yellow]Warning:[/yellow] Could not install this MindRoom version as a uv tool (see uv's output above), "
             "so the service runs from uv's cache, where `uv cache clean` removes it and the extras MindRoom installs.",
@@ -311,12 +327,7 @@ def _warn_if_service_dashboard_is_open(service_environment: Mapping[str, str]) -
 
     try:
         runtime_paths = _service_runtime_paths(service_environment)
-        # With dedicated workers, the service's `mindroom run` generates a key when it starts.
-        if (
-            runtime_paths is None
-            or worker_dashboard_api_key_needed(runtime_paths)
-            or dashboard_requires_credential(runtime_paths)
-        ):
+        if runtime_paths is None or dashboard_requires_credential(runtime_paths):
             return
     except ValueError:
         # The service stops with its own error.

@@ -76,7 +76,7 @@ class ServiceManager(NamedTuple):
     check_uv_installed: Callable[[], tuple[bool, Path | None]]
     install_uv: Callable[[], tuple[bool, str]]
     install_runtime: Callable[[Path], bool]
-    install_service: Callable[[], InstallResult]
+    install_service: Callable[[Path, dict[str, str]], InstallResult]
     uninstall_service: Callable[[], UninstallResult]
     start_service: Callable[[], ServiceActionResult]
     stop_service: Callable[[], ServiceActionResult]

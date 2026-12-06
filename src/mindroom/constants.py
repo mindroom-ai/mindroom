@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+from collections import ChainMap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -14,7 +15,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, TypeGuard, cast, overload
 
-from dotenv import dotenv_values
+from dotenv.main import DotEnv
+from dotenv.variables import parse_variables
 
 from mindroom import runtime_env_policy
 from mindroom.atomic_file import atomic_write_bytes_at
@@ -531,12 +533,18 @@ class RuntimeEnvFileError(ValueError):
     """The `.env` beside `config.yaml` cannot be read; its message names the file and the fix."""
 
 
-def _runtime_env_file_values_for_path(env_path: Path) -> dict[str, str]:
-    """Read string env values from one runtime-adjacent `.env` file, naming it when it is not UTF-8 text."""
+def _runtime_env_file_values_for_path(env_path: Path, process_env: Mapping[str, str]) -> dict[str, str]:
+    """Read a runtime `.env`, expanding references against its own entries and process env snapshot."""
     if not env_path.is_file():
         return {}
+    values: dict[str, str | None] = {}
+    # Match dotenv_values' precedence: earlier .env lines win over exported variables during interpolation.
+    expansion_env = ChainMap(values, dict[str, str | None](process_env))
     try:
-        values = dotenv_values(env_path, encoding="utf-8-sig")
+        for key, value in DotEnv(env_path, encoding="utf-8-sig").parse():
+            values[key] = (
+                None if value is None else "".join(part.resolve(expansion_env) for part in parse_variables(value))
+            )
     except UnicodeDecodeError as exc:
         msg = f"{env_path} is not UTF-8 text ({exc.reason} at byte {exc.start}); save it as UTF-8."
         raise RuntimeEnvFileError(msg) from exc
@@ -616,7 +624,7 @@ def resolve_runtime_paths(
     resolved_config_path = resolved_config_arg or find_config_path(process_env=resolved_process_env)
     config_dir = config_dir.expanduser().resolve() if config_dir is not None else resolved_config_path.parent
     env_path = config_dir / ".env"
-    env_file_values = _runtime_env_file_values_for_path(env_path)
+    env_file_values = _runtime_env_file_values_for_path(env_path, resolved_process_env)
 
     configured_storage_root = resolved_process_env.get("MINDROOM_STORAGE_PATH", "").strip()
     configured_storage_path = Path(configured_storage_root).expanduser().resolve() if configured_storage_root else None

@@ -61,6 +61,7 @@ If the active tree was edited since the installation, rollback also requires `--
 `mindroom run --bootstrap-config-bundle SOURCE --config TARGET/config.yaml` installs the bundle before MindRoom loads its environment.
 The target directory is the selected config file's directory, and the source must contain the same config filename at its root.
 Validation reads the bundle's `.env`, with exported process variables and an explicit `--storage-path` taking precedence, and startup then uses the installed tree.
+If the dashboard needs authentication, set it in the process environment or in the bundle source's `.env`; MindRoom will not generate a dashboard key in the installed tree.
 
 Without a revision, startup installs the bundle only when the target directory is absent and otherwise keeps it unchanged and unvalidated, returning `initialized` with no digest or fingerprint.
 Add `--bootstrap-config-bundle-revision REVISION` (which requires `--bootstrap-config-bundle`) to roll out a new bundle through restarts:

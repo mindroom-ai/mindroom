@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import nio
 import pytest
@@ -839,7 +839,7 @@ async def test_a_contact_room_is_never_kept_as_an_invited_room(
     await lifecycle.join_configured_rooms()
 
     assert lifecycle.invited_room_ids() == {ADHOC_ROOM}
-    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join")
+    lifecycle.deps.change_membership.assert_awaited_once_with(ADHOC_ROOM, "join", on_http_error=ANY)
 
 
 @pytest.mark.asyncio

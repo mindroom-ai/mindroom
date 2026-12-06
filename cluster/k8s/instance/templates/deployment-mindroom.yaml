@@ -356,6 +356,10 @@ spec:
               name: mindroom-primary-api-key-{{ .Values.customer }}
               key: MINDROOM_API_KEY
         {{- end }}
+        {{- if .Values.allowUnauthenticatedPrimary }}
+        - name: MINDROOM_ALLOW_UNAUTHENTICATED_DASHBOARD
+          value: "true"
+        {{- end }}
         - name: MINDROOM_SANDBOX_EXECUTION_MODE
           value: "selective"
         - name: MINDROOM_SANDBOX_PROXY_TOOLS

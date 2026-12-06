@@ -4364,7 +4364,7 @@ visibility = ["mindroom.cli.main", "mindroom.orchestrator"]
 
 [[modules]]
 path = "mindroom.api.api_socket_holder"
-depends_on = []
+depends_on = ["mindroom.origins", "mindroom.startup_errors"]
 visibility = ["mindroom.api.startup_probes", "mindroom.orchestrator"]
 
 [[modules]]
@@ -8602,6 +8602,7 @@ depends_on = [
     "mindroom.cli.owner",
     "mindroom.cli.setup_matrix",
     "mindroom.cli.setup_wizard",
+    "mindroom.config.bundle",
     "mindroom.config.main",
     "mindroom.config.personal_agents",
     "mindroom.config.runtime",
@@ -8803,10 +8804,12 @@ depends_on = [
     "mindroom.cli.env_file",
     "mindroom.cli.help_format",
     "mindroom.cli.interactive",
+    "mindroom.config.bundle",
     "mindroom.constants",
     "mindroom.matrix.provisioning_env",
     "mindroom.providers.github_copilot.token",
     "mindroom.services.manager",
+    "mindroom.services.runtime",
     "mindroom.runtime_env_policy",
 ]
 
@@ -8828,7 +8831,6 @@ depends_on = [
     "mindroom.origins",
     "mindroom.api.auth",
     "mindroom.api.startup_probes",
-    "mindroom.cli.api",
     "mindroom.cli.config_bundle",
     "mindroom.cli.config_reload",
     "mindroom.cli.debug_report",
@@ -8876,10 +8878,7 @@ depends_on = [
 
 [[modules]]
 path = "mindroom.services.launchd"
-depends_on = [
-    "mindroom.services.config",
-    "mindroom.services.runtime",
-]
+depends_on = ["mindroom.services.config"]
 
 [[modules]]
 path = "mindroom.services.runtime"
@@ -8887,10 +8886,7 @@ depends_on = ["mindroom.constants"]
 
 [[modules]]
 path = "mindroom.services.systemd"
-depends_on = [
-    "mindroom.services.config",
-    "mindroom.services.runtime",
-]
+depends_on = ["mindroom.services.config"]
 
 [[modules]]
 path = "mindroom.commands"
@@ -12942,7 +12938,7 @@ visibility = ["mindroom.api.main"]
 
 [[modules]]
 path = "mindroom.cli.api"
-depends_on = ["mindroom.constants"]
+depends_on = ["mindroom.constants", "mindroom.origins"]
 
 [[modules]]
 path = "mindroom.cli.config_reload"

@@ -146,11 +146,21 @@ def test_drag_releases_button_after_failed_pointer_check(quartz: SimpleNamespace
     assert all(event["point"][0] < 0 for event in quartz.posted)
 
 
-def test_horizontal_wheel_uses_second_axis(quartz: SimpleNamespace) -> None:
-    """Horizontal scroll reaches the target location and the correct wheel axis."""
-    scroll(-500, 100, clicks=-6, horizontal=True, check=lambda _point: None)
+@pytest.mark.parametrize(
+    ("clicks", "horizontal", "expected_wheel"),
+    [(6, True, (0, -6)), (-6, True, (0, 6)), (6, False, (6, 0)), (-6, False, (-6, 0))],
+)
+def test_scroll_wheel_uses_expected_axis_and_sign(
+    quartz: SimpleNamespace,
+    clicks: int,
+    expected_wheel: tuple[int, int],
+    *,
+    horizontal: bool,
+) -> None:
+    """Global scroll moves to the target and posts the requested direction in Quartz's convention."""
+    scroll(-500, 100, clicks=clicks, horizontal=horizontal, check=lambda _point: None)
     assert quartz.posted[0]["point"] == (-500, 100)
-    assert quartz.posted[1] == {"wheel": (0, -6)}
+    assert quartz.posted[1] == {"wheel": expected_wheel, "point": (-500, 100)}
 
 
 def test_drag_revalidates_after_hover_before_press(quartz: SimpleNamespace) -> None:
@@ -271,11 +281,30 @@ def test_right_click_hover_scroll_and_cg_post_to_pid_fallback(
     assert len(quartz.pid_posted) == 2
     wheel_pid, wheel_ev = quartz.pid_posted[1]
     assert wheel_pid == 42
-    assert wheel_ev["wheel"] == (0, -6)
+    assert wheel_ev["wheel"] == (0, 6)
     assert wheel_ev["point"] == (300, 400)
     assert wheel_ev["flags"] == 0
     assert wheel_ev["sl_fields"][40] == 42
     assert wheel_ev["sl_fields"][51] == 99
+
+
+@pytest.mark.usefixtures("quartz")
+@pytest.mark.parametrize("window_local", [False, True])
+@pytest.mark.parametrize(("rect", "expected_win_loc"), [(WINDOW_RECT, (150.0, 175.0)), (None, (250.0, 375.0))])
+def test_scroll_background_uses_window_local_wheel_coordinates(
+    skylight: SimpleNamespace,
+    window_local: bool,
+    rect: DesktopRect | None,
+    expected_win_loc: tuple[float, float],
+) -> None:
+    """Wheel hit-testing uses window coordinates regardless of the mouse coordinate convention."""
+    skylight.window_local = window_local
+    point = (250, 375)
+    scroll_background(42, *point, clicks=3, horizontal=False, window_id=99, window_rect=rect, check=lambda _: None)
+
+    [wheel] = [event for _, event, _ in skylight.posts if "wheel" in event]
+    assert wheel["point"] == point
+    assert wheel["win_loc"] == expected_win_loc
 
 
 @pytest.mark.parametrize(

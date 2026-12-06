@@ -19,6 +19,8 @@ from uuid import UUID
 
 import nio
 import pytest
+from nio.durable.transport import HttpError
+from structlog.testing import capture_logs
 
 from mindroom import background_tasks, bot_room_lifecycle
 from mindroom.authorization import is_sender_allowed_for_responder
@@ -89,6 +91,7 @@ def _membership_transport_for_invite_business_tests(
         target_membership: str,
         *,
         is_authorized: Callable[[], bool] | None = None,
+        on_http_error: Callable[[HttpError], None] | None = None,  # noqa: ARG001 - fake only returns an outcome
     ) -> bool:
         client = bot.client
         assert client is not None
@@ -174,12 +177,16 @@ def _invitee_user() -> AgentMatrixUser:
     )
 
 
-def _invitee_bot(tmp_path: Path) -> tuple[Config, AgentBot]:
-    """Return a journal-backed bot for an agent that accepts invites, and its config."""
-    config = bind_runtime_paths(
+def _invitee_config(tmp_path: Path) -> Config:
+    return bind_runtime_paths(
         Config(agents={_INVITEE: AgentConfig(display_name="Invitee")}),
         test_runtime_paths(tmp_path),
     )
+
+
+def _invitee_bot(tmp_path: Path) -> tuple[Config, AgentBot]:
+    """Return a journal-backed bot for an agent that accepts invites, and its config."""
+    config = _invitee_config(tmp_path)
     bot = make_test_agent_bot(agent_user=_invitee_user(), config=config, runtime_paths=runtime_paths_for(config))
     install_runtime_journal_support(bot)
     return config, bot
@@ -194,13 +201,15 @@ def _current_invite(room_id: str, inviter: str) -> nio.MatrixInvitedRoom:
 
 def _invitee_room_lifecycle(
     config: Config,
-    current_invite: nio.MatrixInvitedRoom,
     change_membership: AsyncMock,
+    *,
+    current_invite: nio.MatrixInvitedRoom | None = None,
 ) -> BotRoomLifecycle:
     """Return the invitee's room lifecycle on fakes, where invite work that starts joins through `change_membership`."""
     client = make_matrix_client_mock(user_id=_invitee_user().user_id)
     client.rooms = {}
-    client.invited_rooms = {current_invite.room_id: current_invite}
+    if current_invite is not None:
+        client.invited_rooms[current_invite.room_id] = current_invite
     runtime_paths = runtime_paths_for(config)
     return BotRoomLifecycle(
         BotRoomLifecycleDeps(
@@ -937,6 +946,256 @@ async def test_agent_rejoins_persisted_invited_rooms_on_startup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "protection", "pruned"),
+    [
+        pytest.param(HttpError(403, "M_FORBIDDEN"), None, True, id="forbidden"),
+        pytest.param(HttpError(404, "M_NOT_FOUND"), None, True, id="not-found"),
+        pytest.param(HttpError(403, "M_UNKNOWN"), None, False, id="other-errcode"),
+        pytest.param(HttpError(429, "M_LIMIT_EXCEEDED"), None, False, id="rate-limited"),
+        pytest.param(HttpError(503, "M_NOT_FOUND"), None, False, id="unavailable"),
+        pytest.param(None, None, False, id="no-http-error"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "configured", False, id="configured"),
+        pytest.param(HttpError(404, "M_NOT_FOUND"), "retained", False, id="retained"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "unrelated-pending", False, id="other-pending-invite"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "unrelated-invited", False, id="other-client-invite"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "unrelated-disallowed", True, id="other-disallowed-invite"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "pending", False, id="pending-invite"),
+        pytest.param(HttpError(403, "M_FORBIDDEN"), "invited", False, id="new-client-invite"),
+        pytest.param(HttpError(404, "M_NOT_FOUND"), "joined", False, id="new-client-join"),
+    ],
+)
+async def test_startup_prunes_only_unreachable_invited_rooms(
+    tmp_path: Path,
+    error: HttpError | None,
+    protection: str | None,
+    pruned: bool,
+) -> None:
+    """Only terminal failures for stale invited-only rooms stop retries across restarts."""
+    config, bot = _invitee_bot(tmp_path)
+    client = make_matrix_client_mock(user_id=bot.agent_user.user_id)
+    client.rooms = {}
+    bot.client = client
+    room_id, other_room, sender = "!saved:localhost", "!pending:localhost", "@alice:localhost"
+    config.agents[_INVITEE].accept_invites = [sender]
+    remember_invited_room(_invited_rooms_path(config, _INVITEE), room_id)
+    lifecycle = bot._room_lifecycle
+    lifecycle._welcomed_room_ids.add(room_id)
+    if protection == "unrelated-pending":
+        await lifecycle._record_pending_room_invite(other_room, sender)
+    elif protection in {"unrelated-invited", "unrelated-disallowed"}:
+        inviter = sender if protection == "unrelated-invited" else "@stranger:localhost"
+        client.invited_rooms[other_room] = _current_invite(other_room, inviter)
+
+    async def join(**_kwargs: object) -> bool:
+        if protection == "pending":
+            await lifecycle._record_pending_room_invite(room_id, sender)
+        elif protection == "invited":
+            client.invited_rooms[room_id] = _current_invite(room_id, sender)
+        elif protection == "joined":
+            client.rooms[room_id] = nio.MatrixRoom(room_id, bot.agent_user.user_id)
+        if error is not None:
+            raise error
+        return False
+
+    change_membership = AsyncMock(side_effect=join)
+    bot._ingestion_session = MagicMock(
+        wait_for_membership_idle=AsyncMock(),
+        next_batch=AsyncMock(return_value=None),
+        change_membership=change_membership,
+    )
+    lifecycle.deps = replace(
+        lifecycle.deps,
+        change_membership=_DURABLE_MEMBERSHIP_GATEWAY.__get__(bot, AgentBot),
+        get_configured_rooms=lambda: [room_id] if protection == "configured" else [],
+        get_retained_room_ids=lambda: {room_id} if protection == "retained" else set(),
+    )
+
+    with capture_logs() as logs:
+        await lifecycle.join_configured_rooms()
+
+    assert lifecycle.invited_room_ids() == (set() if pruned else {room_id})
+    assert (room_id in lifecycle._welcomed_room_ids) is not pruned
+    assert lifecycle.decrypt_notice_is_fenced(room_id) is not pruned
+    expected_pending = {other_room: sender} if protection == "unrelated-pending" else {}
+    if protection == "pending":
+        expected_pending[room_id] = sender
+    assert _pending_room_invites(config, _INVITEE) == expected_pending
+    assert any(entry["event"] == "Failed to join room" for entry in logs) is not pruned
+    if pruned:
+        assert error is not None
+        assert [
+            (entry["log_level"], entry["room_id"], entry["http_status"], entry["errcode"])
+            for entry in logs
+            if entry["event"] == "Forgot unreachable invited room"
+        ] == [("info", room_id, error.status, error.errcode)]
+        await lifecycle.join_configured_rooms()
+    change_membership.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_startup_joins_configured_and_retained_before_invited_only_rooms(tmp_path: Path) -> None:
+    """A saved restricted room can be joined once its configured prerequisite is joined."""
+    config = _invitee_config(tmp_path)
+    prerequisite, configured = "!m-required:localhost", "!z-configured:localhost"
+    retained = "!r-retained:localhost"
+    ad_hoc, restricted = "!a-ad-hoc:localhost", "!b-restricted:localhost"
+    invited_path = _invited_rooms_path(config, _INVITEE)
+    for room_id in (restricted, ad_hoc):
+        remember_invited_room(invited_path, room_id)
+    joined_rooms: list[str] = []
+
+    async def join(
+        room_id: str,
+        target_membership: str,
+        *,
+        on_http_error: Callable[[HttpError], None] | None = None,
+    ) -> bool:
+        assert target_membership == "join"
+        if room_id == restricted and prerequisite not in joined_rooms:
+            assert on_http_error is not None
+            on_http_error(HttpError(403, "M_FORBIDDEN"))
+            return False
+        joined_rooms.append(room_id)
+        return True
+
+    lifecycle = _invitee_room_lifecycle(config, AsyncMock(side_effect=join))
+    lifecycle.deps = replace(
+        lifecycle.deps,
+        get_configured_rooms=lambda: [configured, prerequisite],
+        get_retained_room_ids=lambda: {retained},
+    )
+
+    await lifecycle.join_configured_rooms()
+
+    assert joined_rooms == [prerequisite, retained, configured, ad_hoc, restricted]
+    assert lifecycle.invited_room_ids() == {ad_hoc, restricted}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prune_blocker",
+    [
+        "configured-join-failed",
+        "configured-reconcile-failed",
+        "invited-room-joined",
+        "invited-join-failed",
+        "unknown-membership",
+    ],
+)
+async def test_startup_keeps_denied_invited_rooms_when_other_memberships_are_unsettled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prune_blocker: str,
+) -> None:
+    """An invited room may be reachable once its prerequisite membership settles."""
+    config = _invitee_config(tmp_path)
+    restricted, other = "!a-restricted:localhost", "!b-prerequisite:localhost"
+    invited_path = _invited_rooms_path(config, _INVITEE)
+    remember_invited_room(invited_path, restricted)
+    if prune_blocker in {"invited-room-joined", "invited-join-failed"}:
+        remember_invited_room(invited_path, other)
+
+    async def join(
+        room_id: str,
+        target_membership: str,
+        *,
+        on_http_error: Callable[[HttpError], None] | None = None,
+    ) -> bool:
+        assert target_membership == "join"
+        if room_id == other and prune_blocker == "invited-room-joined":
+            return True
+        if on_http_error is not None:
+            on_http_error(HttpError(403, "M_FORBIDDEN") if room_id == restricted else HttpError(503))
+        return False
+
+    change_membership = AsyncMock(side_effect=join)
+    lifecycle = _invitee_room_lifecycle(config, change_membership)
+    if prune_blocker.startswith("configured-"):
+        lifecycle.deps = replace(lifecycle.deps, get_configured_rooms=lambda: [other])
+    if prune_blocker == "configured-reconcile-failed":
+        monkeypatch.setattr(bot_room_lifecycle, "get_joined_rooms", AsyncMock(return_value=[other]))
+    elif prune_blocker == "unknown-membership":
+        monkeypatch.setattr(bot_room_lifecycle, "get_joined_rooms", AsyncMock(return_value=None))
+
+    with capture_logs() as logs:
+        await lifecycle.join_configured_rooms()
+
+    attempts = [args[0] for args, _ in change_membership.await_args_list]
+    expected = {
+        "configured-join-failed": [other, restricted],
+        "configured-reconcile-failed": [other, restricted],
+        "invited-room-joined": [restricted, other],
+        "invited-join-failed": [restricted, other],
+        "unknown-membership": [restricted],
+    }
+    assert attempts == expected[prune_blocker]
+    assert restricted in lifecycle.invited_room_ids()
+    assert lifecycle.decrypt_notice_is_fenced(restricted)
+    assert any(
+        entry["event"] == "Failed to join room" and entry["room_id"] == restricted and entry["log_level"] == "warning"
+        for entry in logs
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_write", ["invited-rooms", "join-fences"])
+async def test_startup_continues_when_forgetting_an_unreachable_invited_room_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_write: str,
+) -> None:
+    """A prune write failure preserves the saved room without blocking other cleanup."""
+    config = _invitee_config(tmp_path)
+    stale, other = "!a-stale:localhost", "!b-stale:localhost"
+    invited_path = _invited_rooms_path(config, _INVITEE)
+    for room_id in (stale, other):
+        remember_invited_room(invited_path, room_id)
+
+    async def join(
+        _room_id: str,
+        target_membership: str,
+        *,
+        on_http_error: Callable[[HttpError], None] | None = None,
+    ) -> bool:
+        assert target_membership == "join"
+        assert on_http_error is not None
+        on_http_error(HttpError(404, "M_NOT_FOUND"))
+        return False
+
+    change_membership = AsyncMock(side_effect=join)
+    lifecycle = _invitee_room_lifecycle(config, change_membership)
+    if failed_write == "invited-rooms":
+        save = invited_rooms_store._save_invited_rooms
+        monkeypatch.setattr(
+            invited_rooms_store,
+            "_save_invited_rooms",
+            lambda path, rooms: stale in rooms and save(path, rooms),
+        )
+    else:
+        clear = lifecycle._clear_join_decrypt_notice_fence
+
+        async def clear_fence(room_id: str) -> None:
+            if room_id == stale:
+                msg = "read-only fence store"
+                raise OSError(msg)
+            await clear(room_id)
+
+        monkeypatch.setattr(lifecycle, "_clear_join_decrypt_notice_fence", clear_fence)
+
+    with capture_logs() as logs:
+        await lifecycle.join_configured_rooms()
+
+    assert [args[0] for args, _ in change_membership.await_args_list] == [stale, other]
+    assert lifecycle.invited_room_ids() == {stale}
+    assert [
+        (entry["log_level"], entry["room_id"], entry["exc_info"])
+        for entry in logs
+        if entry["event"] == "Failed to forget unreachable invited room"
+    ] == [("warning", stale, True)]
+
+
+@pytest.mark.asyncio
 async def test_accepted_agent_invite_persists_and_rejoins_on_startup(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1132,7 +1391,7 @@ async def test_only_authenticated_self_invites_start_invite_work(
     )
     room = _current_invite("!metadata:localhost", "@event-sender:localhost")
     change_membership = AsyncMock(return_value=True)
-    lifecycle = _invitee_room_lifecycle(config, room, change_membership)
+    lifecycle = _invitee_room_lifecycle(config, change_membership, current_invite=room)
     event = nio.InviteEvent.parse_event(
         {
             "type": event_type,
@@ -1216,7 +1475,7 @@ async def test_invite_sync_callback_does_not_start_work_when_identity_save_fails
     )
     room = _current_invite("!failed-pending-save:localhost", "@owner:localhost")
     change_membership = AsyncMock(return_value=True)
-    lifecycle = _invitee_room_lifecycle(config, room, change_membership)
+    lifecycle = _invitee_room_lifecycle(config, change_membership, current_invite=room)
     monkeypatch.setattr("mindroom.matrix.invited_rooms_store._save_pending_room_invites", lambda *_args: False)
     event = nio.InviteEvent.parse_event(
         {

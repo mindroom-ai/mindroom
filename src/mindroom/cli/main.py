@@ -15,9 +15,8 @@ import typer
 
 from mindroom.cli.setup_wizard import PROVIDER_CHOICES
 from mindroom.constants import RuntimeEnvFileError, ensure_writable_config_path, runtime_matrix_homeserver
-from mindroom.origins import with_api_port
+from mindroom.origins import is_loopback_host, with_api_port
 
-from .api import is_loopback_host
 from .banner import make_banner
 from .config import (
     DEFAULT_API_HOST,
@@ -27,7 +26,7 @@ from .config import (
     config_app,
     console,
     create_first_run_config,
-    ensure_worker_dashboard_api_key,
+    ensure_dashboard_api_key,
     format_validation_errors,
     load_config_quiet,
     print_config_search_locations,
@@ -260,7 +259,7 @@ def run(
         # Pick up the new config and .env before pairing and startup.
         runtime_paths = activate_cli_runtime(path=config_path, storage_path=storage_path)
     runtime_paths = with_api_port(
-        _protect_dashboard_from_workers(runtime_paths, config_path, storage_path),
+        _prepare_dashboard_auth(runtime_paths, config_path, storage_path, api_host=api_host if api else None),
         api_port,
     )
     # Report a broken config or missing model keys before any pairing waits for a human.
@@ -318,22 +317,27 @@ def run(
     )
 
 
-def _protect_dashboard_from_workers(
+def _prepare_dashboard_auth(
     runtime_paths: RuntimePaths,
     config_path: Path | None,
     storage_path: Path | None,
+    *,
+    api_host: str | None,
 ) -> RuntimePaths:
-    """Give the dashboard API a generated key when dedicated workers could reach it, then reload that runtime."""
+    """Validate dashboard auth and pick up a generated key before starting the API."""
     from mindroom.api.auth import dashboard_requires_credential  # noqa: PLC0415  # lazy: FastAPI import
 
     try:
-        dashboard_has_credential = dashboard_requires_credential(runtime_paths)
+        if runtime_paths.config_path.exists() and ensure_dashboard_api_key(
+            runtime_paths,
+            dashboard_has_credential=dashboard_requires_credential(runtime_paths),
+            non_loopback=api_host is not None and not is_loopback_host(api_host),
+        ):
+            return activate_cli_runtime(path=config_path, storage_path=storage_path)
     except ValueError as exc:
         # Refuse dashboard auth settings MindRoom cannot serve, such as a dashboard URL without trusted upstream auth.
         print_literal("[red]Error:[/red] ", exc)
         raise typer.Exit(1) from None
-    if ensure_worker_dashboard_api_key(runtime_paths, dashboard_has_credential=dashboard_has_credential):
-        return activate_cli_runtime(path=config_path, storage_path=storage_path)
     return runtime_paths
 
 
@@ -380,7 +384,15 @@ async def _run(
 
     if runtime_paths is None:
         # Links, OAuth callbacks, the OpenID audience, and the server Chat finds then name the port the API serves on.
-        runtime_paths = with_api_port(activate_cli_runtime(path=config_path, storage_path=storage_path), api_port)
+        runtime_paths = with_api_port(
+            _prepare_dashboard_auth(
+                activate_cli_runtime(path=config_path, storage_path=storage_path),
+                config_path,
+                storage_path,
+                api_host=api_host if api else None,
+            ),
+            api_port,
+        )
         # Validate again: pairing may have rewritten .env or owner placeholders in the config.
         _load_active_config_or_exit(runtime_paths)
 

@@ -33,6 +33,13 @@ _PYTHON_STRING_LITERAL_RE = re.compile(
     r"""(?P<prefix>[rubfRUBF]*)?(?P<quote>["'])(?P<value>[A-Z][A-Z0-9_]+)(?P=quote)""",
 )
 _PROJECTION_MATRIX_EXPECTATIONS = {
+    runtime_env_policy.ALLOW_UNAUTHENTICATED_DASHBOARD_ENV: {
+        "public_worker_startup_env": False,
+        "isolated_worker_runtime_env": False,
+        "trusted_tool_runtime_paths": False,
+        "execution_tool_runtime_paths": False,
+        "shell_passthrough_env": False,
+    },
     runtime_env_policy.MATRIX_APPSERVICE_TOKEN_ENV: {
         "public_worker_startup_env": False,
         "isolated_worker_runtime_env": False,

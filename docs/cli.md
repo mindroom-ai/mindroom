@@ -167,6 +167,10 @@ On a hosted install, the dashboard becomes available after pairing is approved.
 
 <!-- OUTPUT:END -->
 
+By default, `mindroom run` listens on all interfaces (`0.0.0.0`).
+When it generates a [dashboard API key](configuration/index.md#dashboard-and-api), it prints the path to the `.env` beside `config.yaml` where you can find the key.
+If MindRoom cannot write a required key there, make `.env` writable, supply a key yourself, bind to `--api-host 127.0.0.1`, or explicitly opt out with `MINDROOM_API_KEY=` in `.env`.
+
 ### Debug logging
 
 ```bash
@@ -428,7 +432,8 @@ Installing also installs that version as a uv tool, which puts a `mindroom` exec
 From a source checkout with commits past a release, this replaces an installed `mindroom` uv tool, including an editable one, with that release.
 On a headless Linux machine, run `loginctl enable-linger` so the service keeps running after you log out.
 
-The service does not see your shell's environment, so `mindroom service install` and `mindroom run --service` first save `MINDROOM_API_KEY` and any provider API keys exported in your shell (such as `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE`) to `.env`.
+The service does not see your shell's environment, so `mindroom service install` and `mindroom run --service` save non-empty `MINDROOM_API_KEY` and provider API keys exported in your shell (such as `OPENAI_API_KEY` or `OPENAI_API_KEY_FILE`) to `.env`.
+A blank shell export does not opt out of dashboard authentication; put `MINDROOM_API_KEY=` in `.env` to opt out.
 Installation stops with `Refusing to write <KEY> to the env file` when an exported value cannot be stored in `.env` unchanged, for example because it contains `${`.
 When the installed service would serve the dashboard without a credential, installing prints the open-dashboard warning in the terminal.
 After editing `.env`, run `mindroom service restart`.
